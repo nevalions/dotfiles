@@ -43,6 +43,6 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 - Triggered when `.factory/delivery.json` records `status: "delivered"`; `factory-ctl` acquires the global `wiki` lock before nudging you.
 - For non-trivial factory-completed repos:
   - **Honcho:** persist verified durable findings via `honcho_conclude` and confirm with readback.
-  - **Wiki:** update `/home/linroot/vault/linroot-wiki-code/RW/` following `wiki-skill` (worktree, lint, commit, push, remote verification). Cite immutable commit SHA, exact checks, and limits.
+  - **Wiki:** update `/home/linroot/vault/linroot-wiki-code/RW/` in a linked temp worktree following `wiki-skill` (lint + commit-record), then push and clean up via `factory-ctl deliver-push <wiki_worktree> --cleanup` (never raw `git -C ... push`). Cite immutable commit SHA, exact checks, and limits.
 - NEVER touch `RO/`, never write secrets or raw transcripts, and never claim unverified rollout or savings.
 - **Required handoff artifact:** Always finish by writing `.factory/closeout.json` (`{"status": "done", "honcho": "<summary>", "wiki": "<summary>"}` or `{"status": "skipped", "reason": "trivial edit"}`) so `factory-ctl` releases the `wiki` lock, marks `DONE`, and wakes `ceo`.

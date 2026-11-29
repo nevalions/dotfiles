@@ -292,6 +292,91 @@ def run_adversarial_review(
     return out_path
 
 
+def _is_wiki_repo(wt: Path, remote: str) -> bool:
+    url = _git(wt, "remote", "get-url", remote).stdout.strip().lower()
+    return "linroot-wiki-code" in url
+
+
+def _deliver_wiki_push(
+    wt: Path,
+    *,
+    ledger: Any | None,
+    lane_id: str | None,
+    remote: str,
+    base_branch: str,
+    cleanup: bool,
+) -> dict[str, Any]:
+    """Verify wiki lock + RW-only diff + clean tree, then non-force push to linroot-wiki-code main."""
+    if ledger is None:
+        from .ledger import FactoryLedger
+
+        ledger = FactoryLedger()
+    lock = ledger.lock_status("wiki")
+    if not lock or not lock.get("holder"):
+        raise RuntimeError("Refusing wiki push: global 'wiki' lock is not held.")
+    holder = str(lock["holder"])
+    if lane_id and holder != lane_id:
+        raise RuntimeError(f"Refusing wiki push: global 'wiki' lock is held by {holder!r}, not {lane_id!r}.")
+
+    status = _git(wt, "status", "--porcelain").stdout.strip()
+    if status:
+        raise RuntimeError("Refusing wiki push: wiki worktree has uncommitted changes.")
+
+    fetch_proc = _git(wt, "fetch", remote)
+    if fetch_proc.returncode != 0:
+        raise RuntimeError(f"git fetch {remote} failed: {fetch_proc.stderr.strip()}")
+
+    remote_ref = f"{remote}/{base_branch}"
+    if _git(wt, "rev-parse", "--verify", "--quiet", remote_ref).returncode != 0:
+        raise RuntimeError(f"Missing remote ref {remote_ref} in wiki worktree.")
+
+    changed_proc = _git(wt, "diff", "--name-only", f"{remote_ref}..HEAD")
+    if changed_proc.returncode != 0:
+        raise RuntimeError(f"git diff --name-only failed: {changed_proc.stderr.strip()}")
+    changed_files = [ln.strip() for ln in changed_proc.stdout.splitlines() if ln.strip()]
+    disallowed = [p for p in changed_files if not p.startswith("RW/")]
+    if disallowed:
+        raise RuntimeError(f"Refusing wiki push: edits outside RW/ are forbidden: {disallowed[:5]}")
+
+    head_sha = _git(wt, "rev-parse", "HEAD").stdout.strip()
+    cur_branch = _git(wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    push_proc = _git(wt, "push", remote, f"HEAD:refs/heads/{base_branch}")
+    if push_proc.returncode != 0:
+        raise RuntimeError(f"wiki git push failed: {push_proc.stderr.strip() or push_proc.stdout.strip()}")
+
+    ls_proc = _git(wt, "ls-remote", remote, f"refs/heads/{base_branch}")
+    if ls_proc.returncode != 0 or not ls_proc.stdout.strip():
+        raise RuntimeError(f"wiki ls-remote verification failed: {ls_proc.stderr.strip()}")
+    remote_sha = ls_proc.stdout.strip().split()[0]
+    if remote_sha != head_sha:
+        raise RuntimeError(f"Wiki remote verification mismatch: HEAD {head_sha} != {remote}/{base_branch} {remote_sha}")
+
+    cleaned = False
+    if cleanup and (wt / ".git").is_file():
+        cwd = Path.cwd().resolve()
+        if cwd != wt and wt not in cwd.parents:
+            common = _git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+            if common:
+                main_repo = Path(common).resolve().parent
+                rm = _git(main_repo, "worktree", "remove", str(wt))
+                if rm.returncode == 0:
+                    cleaned = True
+                    if cur_branch and cur_branch not in ("HEAD", base_branch):
+                        _git(main_repo, "update-ref", "-d", f"refs/heads/{cur_branch}", head_sha)
+
+    return {
+        "status": "wiki_pushed",
+        "lane_id": holder,
+        "remote": remote,
+        "branch": base_branch,
+        "commit_sha": head_sha,
+        "remote_sha": remote_sha,
+        "remote_verified": True,
+        "files_changed": changed_files,
+        "worktree_cleaned": cleaned,
+    }
+
+
 def deliver_push(
     worktree: str | Path,
     *,
@@ -300,12 +385,25 @@ def deliver_push(
     commit_msg_file: str | Path | None = None,
     branch_only: bool = False,
     remote: str = "origin",
+    ledger: Any | None = None,
+    lane_id: str | None = None,
+    cleanup: bool = False,
+    base_branch: str = "main",
 ) -> dict[str, Any]:
-    """Verify PASS review + green checks + exact SHA, then perform a non-force delivery push."""
+    """Verify PASS review (task) or RW-only + wiki lock (wiki), then perform a non-force push."""
     wt = Path(worktree).resolve()
     fdir = wt / FACTORY_DIR_NAME
     task = read_json(fdir / "task.json")
     if not task:
+        if _is_wiki_repo(wt, remote):
+            return _deliver_wiki_push(
+                wt,
+                ledger=ledger,
+                lane_id=lane_id,
+                remote=remote,
+                base_branch=base_branch,
+                cleanup=cleanup,
+            )
         raise RuntimeError(f"Missing or invalid {fdir / 'task.json'}")
 
     delivery_mode = str(task.get("delivery_mode") or "")

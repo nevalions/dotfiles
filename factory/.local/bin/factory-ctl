@@ -342,6 +342,7 @@ def cmd_clear_blocker(args: argparse.Namespace) -> int:
 
 
 def cmd_deliver_push(args: argparse.Namespace) -> int:
+    ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
     res = deliver_push(
         args.worktree,
         squash=bool(args.squash),
@@ -349,6 +350,9 @@ def cmd_deliver_push(args: argparse.Namespace) -> int:
         commit_msg_file=args.message_file,
         branch_only=bool(args.branch_only),
         remote=args.remote,
+        ledger=ledger,
+        lane_id=args.lane,
+        cleanup=bool(args.cleanup),
     )
     print(json.dumps(res, indent=2))
     return 0
@@ -479,13 +483,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_cb.add_argument("worktree", nargs="?", default=".")
     p_cb.set_defaults(func=cmd_clear_blocker)
 
-    p_dp = sub.add_parser("deliver-push", help="Verify PASS review + green checks + exact SHA, then squash/push and write .factory/delivery.json")
+    p_dp = sub.add_parser("deliver-push", help="Verified non-force push for task delivery or RW-only wiki closeout")
     p_dp.add_argument("worktree", nargs="?", default=".")
     p_dp.add_argument("--squash", action="store_true", help="Fetch, squash-merge task branch into base branch, and commit before pushing")
     p_dp.add_argument("-m", "--message", help="Commit message when using --squash")
     p_dp.add_argument("-F", "--message-file", help="Commit message file when using --squash")
     p_dp.add_argument("--branch-only", action="store_true", help="Push task feature branch instead of base branch")
     p_dp.add_argument("--remote", default="origin", help="Git remote name (default: origin)")
+    p_dp.add_argument("--lane", help="Optional lane ID to verify global wiki lock holder during wiki push")
+    p_dp.add_argument("--cleanup", action="store_true", help="Remove linked temp wiki worktree after verified wiki push")
     p_dp.set_defaults(func=cmd_deliver_push)
 
     p_wl = sub.add_parser("wiki-lock", help="Manage global serialized wiki closeout lock")

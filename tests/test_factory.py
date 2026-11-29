@@ -836,6 +836,60 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertEqual(delivered_stage.status, "RUN")
             self.assertIsNone(delivered_stage.blocker_summary)
 
+    def test_deliver_push_auto_detects_wiki_worktree_enforces_lock_and_rw_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-wiki-push-") as td:
+            base = Path(td)
+            origin = base / "linroot-wiki-code.git"
+            vault = base / "linroot-wiki-code"
+            wt = base / "wiki-wt"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+            vault.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(vault), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "linroot"], cwd=str(vault), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "nevalions@gmail.com"], cwd=str(vault), check=True, capture_output=True)
+            (vault / "RW").mkdir()
+            (vault / "RO").mkdir()
+            (vault / "RW" / "index.md").write_text("# Index\n", encoding="utf-8")
+            (vault / "RO" / "locked.md").write_text("# RO\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(vault), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init wiki"], cwd=str(vault), check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=str(vault), check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(vault), check=True, capture_output=True)
+
+            subprocess.run(["git", "worktree", "add", str(wt), "-b", "docs/test-ingest", "main"], cwd=str(vault), check=True, capture_output=True)
+            ledger = FactoryLedger(db_path=base / "state.db")
+
+            (wt / "RW" / "index.md").write_text("# Index\n- new note\n", encoding="utf-8")
+            subprocess.run(["git", "add", "RW/index.md"], cwd=str(wt), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "ingest: rw note"], cwd=str(wt), check=True, capture_output=True)
+
+            with self.assertRaisesRegex(RuntimeError, "wiki' lock is not held"):
+                deliver_push(wt, ledger=ledger)
+
+            ok, _ = ledger.acquire_lock("wiki", "lane-x")
+            self.assertTrue(ok)
+            with self.assertRaisesRegex(RuntimeError, "held by 'lane-x'"):
+                deliver_push(wt, ledger=ledger, lane_id="lane-other")
+
+            (wt / "RO" / "locked.md").write_text("# tampered\n", encoding="utf-8")
+            subprocess.run(["git", "add", "RO/locked.md"], cwd=str(wt), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "bad ro edit"], cwd=str(wt), check=True, capture_output=True)
+            with self.assertRaisesRegex(RuntimeError, "outside RW/"):
+                deliver_push(wt, ledger=ledger, lane_id="lane-x")
+
+            subprocess.run(["git", "reset", "--hard", "HEAD~1"], cwd=str(wt), check=True, capture_output=True)
+            res = deliver_push(wt, ledger=ledger, cleanup=True)
+            self.assertEqual(res["status"], "wiki_pushed")
+            self.assertEqual(res["lane_id"], "lane-x")
+            self.assertTrue(res["remote_verified"])
+            self.assertTrue(res["worktree_cleaned"])
+            self.assertEqual(res["files_changed"], ["RW/index.md"])
+            self.assertFalse(wt.exists())
+            remote_main = subprocess.check_output(
+                ["git", "--git-dir", str(origin), "rev-parse", "refs/heads/main"], text=True
+            ).strip()
+            self.assertEqual(remote_main, res["commit_sha"])
+
 
 class TestFactoryStats(unittest.TestCase):
     def _init_disposable_repo(self, repo_dir: Path) -> None:
