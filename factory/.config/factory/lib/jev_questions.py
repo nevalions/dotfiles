@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +18,9 @@ from typing import Any, Callable, Mapping
 
 SCHEMA_VERSION = 1
 DEFAULT_STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "factory"
-DEFAULT_CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "factory/gates.json"
+DEFAULT_CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "factory"
+DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "gates.json"
+DEFAULT_ENV_PATH = DEFAULT_CONFIG_DIR / ".env"
 DEFAULT_CALIBRATION_LOG = DEFAULT_STATE_DIR / "jev-calibration.jsonl"
 
 DEFAULT_ACTIVE_GATES: dict[str, bool] = {
@@ -189,6 +192,36 @@ class GateResult:
         }
 
 
+def load_typesafe_api_key(env_path: Path | None = None) -> str:
+    """Read TYPESAFE_API_KEY from env or a private 0600 ~/.config/factory/.env file without mutating os.environ."""
+    from_env = os.environ.get("TYPESAFE_API_KEY", "").strip()
+    if from_env:
+        return from_env
+    path = env_path or DEFAULT_ENV_PATH
+    try:
+        st = path.lstat()
+    except OSError:
+        return ""
+    if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077) != 0:
+        return ""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if line.startswith("TYPESAFE_API_KEY="):
+            val = line.split("=", 1)[1].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            return val.strip()
+    return ""
+
+
 class FactoryJevRouter:
     """Five-gate Jev router with shadow-mode calibration and safe None fallbacks."""
 
@@ -199,6 +232,7 @@ class FactoryJevRouter:
         sink: Any | None = None,
         active_gates: Mapping[str, bool] | None = None,
         calibration_log: Path | None = None,
+        env_path: Path | None = None,
         model: str | None = None,
     ) -> None:
         self.jg = load_jevgate()
@@ -207,7 +241,7 @@ class FactoryJevRouter:
         if jev_client is not None:
             self.jev = jev_client
         else:
-            api_key = os.environ.get("TYPESAFE_API_KEY", "").strip()
+            api_key = load_typesafe_api_key(env_path=env_path)
             self.jev = self.jg.Jev(
                 api_key,
                 model=model or self.jg.DEFAULT_MODEL,

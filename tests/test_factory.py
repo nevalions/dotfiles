@@ -27,6 +27,7 @@ from lib.jev_questions import (  # noqa: E402
     MODEL_BUILDER_FAST,
     FactoryJevRouter,
     load_jevgate,
+    load_typesafe_api_key,
 )
 from lib.ledger import FactoryLedger  # noqa: E402
 from lib.repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy  # noqa: E402
@@ -211,6 +212,21 @@ class TestJevFiveGates(unittest.TestCase):
             lane_id="l1", job_name="test", exit_code=1, failure_summary="ETIMEDOUT", changed_paths=[], retries_used=0,
         )
         self.assertEqual(r.decision["action"], "retry_ci")
+
+    def test_private_env_file_loader_enforces_0600_without_mutating_env(self) -> None:
+        old = os.environ.pop("TYPESAFE_API_KEY", None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                env_file = Path(td) / ".env"
+                env_file.write_text('TYPESAFE_API_KEY="ts_test_123"\n', encoding="utf-8")
+                os.chmod(env_file, 0o644)
+                self.assertEqual(load_typesafe_api_key(env_file), "")
+                os.chmod(env_file, 0o600)
+                self.assertEqual(load_typesafe_api_key(env_file), "ts_test_123")
+                self.assertNotIn("TYPESAFE_API_KEY", os.environ)
+        finally:
+            if old is not None:
+                os.environ["TYPESAFE_API_KEY"] = old
 
 
 class TestRepoPolicyAndWorktreeInclude(unittest.TestCase):
