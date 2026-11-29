@@ -1645,6 +1645,19 @@ class FactoryController:
             )
             return self.ledger.get_lane(lane.lane_id) or lane
 
+        delivered_sha = str(delivery.get("commit_sha") or "")
+        delivered_on_remote: bool | None = None
+        if delivered_sha:
+            anc = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", delivered_sha, f"origin/{lane.base_branch}"],
+                cwd=str(lane.repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if anc.returncode in (0, 1):
+                delivered_on_remote = anc.returncode == 0
+
         audit = self.cleanup_auditor(
             wt,
             summary={
@@ -1652,6 +1665,7 @@ class FactoryController:
                 "issue_id": lane.issue_id,
                 "delivery_mode": lane.delivery_mode,
                 "head_sha": head_sha,
+                "delivered_commit_ancestor_of_origin_base": delivered_on_remote,
                 "hq_approved": hq_approved,
                 "bead_closed": bead_closed,
                 "delivery": delivery,

@@ -244,6 +244,20 @@ def parse_review(worktree: str | Path) -> ReviewVerdict | None:
     return ReviewVerdict(verdict=verdict, candidate_sha256=sha, finding_keys=keys, raw_text=text)
 
 
+def _readonly_print_settings(wt: Path) -> str:
+    return json.dumps(
+        {
+            "trustedWorkspaces": [str(wt)],
+            "permissions": {
+                "deny": ["write_file(*)", "command(*)"],
+                "allow": [f"read_file({wt})"],
+            },
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
 def run_adversarial_review(
     worktree: str | Path,
     *,
@@ -252,7 +266,7 @@ def run_adversarial_review(
     dry_run: bool = False,
 ) -> Path:
     """Run a cold stateless agy --print review and write .factory/adversarial.md."""
-    wt = Path(worktree)
+    wt = Path(worktree).resolve()
     fdir = factory_dir(wt)
     out_path = fdir / "adversarial.md"
     if dry_run:
@@ -262,8 +276,8 @@ def run_adversarial_review(
         )
         return out_path
     prompt = (
-        "Cold adversarial review ONLY. Do NOT edit files. "
-        "Inspect .factory/task.json, .factory/plan.md, .factory/diff.patch, and .factory/checks.json. "
+        "Cold adversarial review ONLY. Do NOT edit files or run shell commands. "
+        "Read .factory/task.json, .factory/plan.md, .factory/diff.patch, and .factory/checks.json using read_file. "
         "Report ONLY concrete high/medium defects keyed [KEY-N] with file:line and failure scenario, "
         "or state 'NO BLOCKING DEFECTS FOUND'."
     )
@@ -274,8 +288,8 @@ def run_adversarial_review(
             model,
             "--effort",
             effort,
-            "--mode",
-            "plan",
+            "--settings",
+            _readonly_print_settings(wt),
             "--disable-slash-commands",
             "--print",
             prompt,
@@ -319,9 +333,9 @@ def run_cleanup_audit(
         }
     compact = json.dumps(dict(summary), ensure_ascii=False, sort_keys=True)
     prompt = (
-        "Cold stateless worktree cleanup safety audit ONLY. Do NOT edit files or run mutating commands. "
-        "Verify whether this completed factory worktree and task branch are 100% safe to delete without losing "
-        "unpushed work, unclosed Beads, or incomplete closeout. "
+        "Cold stateless worktree cleanup safety audit ONLY. Do NOT call any tools or run any shell commands; "
+        "decide strictly from the verified Facts JSON below whether this completed factory worktree and task branch "
+        "are 100% safe to delete without losing unpushed work, unclosed Beads, or incomplete closeout. "
         f"Facts: {compact}\n"
         "Respond with exactly two lines:\n"
         "CLEANUP_VERDICT: APPROVE | HOLD\n"
@@ -334,8 +348,8 @@ def run_cleanup_audit(
             model,
             "--effort",
             effort,
-            "--mode",
-            "plan",
+            "--settings",
+            _readonly_print_settings(wt),
             "--disable-slash-commands",
             "--print",
             prompt,
@@ -346,15 +360,22 @@ def run_cleanup_audit(
         timeout=180,
         check=False,
     )
-    raw = proc.stdout.strip() if proc.returncode == 0 else proc.stderr.strip()[:400]
-    verdict = parse_cleanup_verdict(raw) if proc.returncode == 0 else "HOLD"
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    raw = stdout if proc.returncode == 0 and stdout else (stderr[:400] if stderr else "")
+    verdict = parse_cleanup_verdict(stdout) if (proc.returncode == 0 and stdout) else "HOLD"
     reason = ""
-    for line in raw.splitlines():
+    for line in stdout.splitlines():
         if line.strip().upper().startswith("REASON:"):
             reason = line.split(":", 1)[1].strip()
             break
     if not reason:
-        reason = raw.splitlines()[-1][:200] if raw else f"agy exit {proc.returncode}"
+        if stdout:
+            reason = stdout.splitlines()[-1][:200]
+        elif stderr:
+            reason = f"agy exit {proc.returncode}: {stderr.splitlines()[-1][:180]}"
+        else:
+            reason = f"agy exit {proc.returncode} (empty stdout)"
     return {
         "model": model,
         "verdict": verdict,

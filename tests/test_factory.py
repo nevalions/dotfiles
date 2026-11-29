@@ -27,6 +27,7 @@ from lib.artifacts import (  # noqa: E402
     parse_cleanup_verdict,
     parse_review,
     preflight_candidate,
+    run_cleanup_audit,
     write_json,
 )
 from lib.beads import BeadIssue, _extract_json, pick_item  # noqa: E402
@@ -1126,6 +1127,33 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertTrue(any(c[0] == "agent_start" and c[1][0] == "ceo" and c[1][2] == "w9:p1" for c in herdr.calls))
             again = ctl.up(hq_cwd=base / "hq")
             self.assertEqual(again["action"], "already_running")
+
+    def test_run_cleanup_audit_uses_readonly_settings_without_mode_plan(self) -> None:
+        from unittest.mock import patch
+
+        captured: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured.append(list(cmd))
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout="CLEANUP_VERDICT: APPROVE\nREASON: all checks verified\n",
+                stderr="",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            with patch("lib.artifacts.subprocess.run", side_effect=fake_run):
+                res = run_cleanup_audit(td, summary={"bead_closed": True}, dry_run=False)
+        self.assertEqual(res["verdict"], "APPROVE")
+        self.assertEqual(res["reason"], "all checks verified")
+        self.assertEqual(len(captured), 1)
+        cmd = captured[0]
+        self.assertNotIn("--mode", cmd)
+        self.assertIn("--settings", cmd)
+        settings = json.loads(cmd[cmd.index("--settings") + 1])
+        self.assertIn("write_file(*)", settings["permissions"]["deny"])
+        self.assertIn("command(*)", settings["permissions"]["deny"])
 
 
 class TestFactoryStats(unittest.TestCase):
