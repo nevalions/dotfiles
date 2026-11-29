@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import curses
 from dataclasses import asdict
 import json
 import os
 import shutil
+import signal
 import sys
 import threading
+import time
 from pathlib import Path
 
 
@@ -30,9 +33,10 @@ def _bootstrap_lib() -> None:
 _bootstrap_lib()
 
 from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate  # noqa: E402
-from lib.beads import BeadIssue, collect_local_beads, create_bead, discover_local_bead_repos, list_beads, pick_item, render_beads_board  # noqa: E402
+from lib.beads import BeadIssue, collect_local_beads, create_bead, discover_local_bead_repos, get_bead_detail, list_beads, pick_item, render_beads_board  # noqa: E402
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
+from lib.hq_tui import _live_terminal_size, run_hq_tui  # noqa: E402
 from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
 from lib.ledger import FactoryLedger, LaneRecord  # noqa: E402
 from lib.repo_policy import resolve_repo_policy  # noqa: E402
@@ -294,8 +298,11 @@ def cmd_watch(args: argparse.Namespace) -> int:
     initial_fp = _source_fingerprint()
     stop = threading.Event()
     wake = threading.Event()
+    resized = threading.Event()
+    event_pending = threading.Event()
 
     def _on_event(_ev: dict) -> None:
+        event_pending.set()
         wake.set()
 
     def _sub_loop() -> None:
@@ -312,22 +319,50 @@ def cmd_watch(args: argparse.Namespace) -> int:
             else:
                 stop.wait(args.interval)
 
+    prev_sigwinch = None
+    install_sigwinch = hasattr(signal, "SIGWINCH") and threading.current_thread() is threading.main_thread()
+    if install_sigwinch:
+        prev_sigwinch = signal.getsignal(signal.SIGWINCH)
+
+        def _on_sigwinch(_signum: int, _frame: object) -> None:
+            resized.set()
+            wake.set()
+
+        signal.signal(signal.SIGWINCH, _on_sigwinch)
+
     thread = threading.Thread(target=_sub_loop, daemon=True)
     thread.start()
+    last_process_ts: float | None = None
     try:
         while not stop.is_set():
+            wake.clear()
             if _source_fingerprint() != initial_fp:
                 stop.set()
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
-            ctl.process_all()
+            now = time.monotonic()
+            resize_only = resized.is_set()
+            resized.clear()
+            has_event = event_pending.is_set()
+            if last_process_ts is None or has_event or not resize_only or (now - last_process_ts >= args.interval):
+                event_pending.clear()
+                ctl.process_all()
+                last_process_ts = time.monotonic()
             if not args.quiet:
                 if sys.stdout.isatty():
-                    sys.stdout.write("\033[2J\033[H")
-                print(ctl.render_board(), flush=True)
+                    term = _live_terminal_size((120, 24))
+                    board = ctl.render_board(width=term.columns, max_rows=max(1, term.lines - 7))
+                    clamped_board = "\n".join(board.splitlines()[: max(1, term.lines)])
+                    sys.stdout.write("\033[2J\033[H" + clamped_board)
+                    sys.stdout.flush()
+                else:
+                    print(ctl.render_board(), flush=True)
             wake.wait(timeout=args.interval)
-            wake.clear()
     except KeyboardInterrupt:
         stop.set()
+    finally:
+        stop.set()
+        if install_sigwinch and prev_sigwinch is not None:
+            signal.signal(signal.SIGWINCH, prev_sigwinch)
     return 0
 
 
@@ -352,10 +387,10 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
     def _fit_rows(snapshot: dict) -> tuple[int | None, int | None]:
         if args.limit is not None:
             max_rows = args.limit if args.limit > 0 else None
-            width = shutil.get_terminal_size((120, 24)).columns if sys.stdout.isatty() else None
+            width = _live_terminal_size((120, 24)).columns if sys.stdout.isatty() else None
             return max_rows, width
         if sys.stdout.isatty():
-            term_size = shutil.get_terminal_size((120, 24))
+            term_size = _live_terminal_size((120, 24))
             overhead = 5 if snapshot.get("errors") else 4
             return max(1, term_size.lines - overhead), term_size.columns
         return None, None
@@ -379,28 +414,72 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
     if args.once:
         snapshot = _collect()
         max_rows = args.limit if (args.limit is not None and args.limit > 0) else None
-        width = shutil.get_terminal_size((120, 24)).columns if sys.stdout.isatty() else None
+        width = _live_terminal_size((120, 24)).columns if sys.stdout.isatty() else None
         print(render_beads_board(snapshot, max_rows=max_rows, width=width))
         return 0
 
+    if sys.stdout.isatty() and sys.stdin.isatty() and not getattr(args, "plain", False):
+        db_path = Path(args.db) if getattr(args, "db", None) else None
+        try:
+            outcome = run_hq_tui(
+                _collect,
+                fetch_bead_detail_fn=get_bead_detail,
+                ledger_factory=lambda: FactoryLedger(db_path=db_path),
+                active_gates_fn=load_gate_modes,
+                interval=args.interval,
+                limit=args.limit,
+                source_fingerprint_fn=_source_fingerprint,
+            )
+            if outcome == "reload":
+                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+            return 0
+        except curses.error:
+            pass
+
     initial_fp = _source_fingerprint()
     stop = threading.Event()
+    wake = threading.Event()
+    resized = threading.Event()
+    prev_sigwinch = None
+    install_sigwinch = hasattr(signal, "SIGWINCH") and threading.current_thread() is threading.main_thread()
+    if install_sigwinch:
+        prev_sigwinch = signal.getsignal(signal.SIGWINCH)
+
+        def _on_sigwinch(_signum: int, _frame: object) -> None:
+            resized.set()
+            wake.set()
+
+        signal.signal(signal.SIGWINCH, _on_sigwinch)
+
+    last_snapshot: dict | None = None
+    last_collect_ts: float | None = None
+    refresh_period = max(0.5, args.interval)
     try:
         while not stop.is_set():
+            wake.clear()
             if _source_fingerprint() != initial_fp:
                 stop.set()
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
-            snapshot = _collect()
-            max_rows, width = _fit_rows(snapshot)
-            rendered = render_beads_board(snapshot, max_rows=max_rows, width=width)
+            now = time.monotonic()
+            resize_only = resized.is_set()
+            resized.clear()
+            if last_snapshot is None or not resize_only or (last_collect_ts is not None and now - last_collect_ts >= refresh_period):
+                last_snapshot = _collect()
+                last_collect_ts = time.monotonic()
+            max_rows, width = _fit_rows(last_snapshot)
+            rendered = render_beads_board(last_snapshot, max_rows=max_rows, width=width)
             if sys.stdout.isatty():
                 sys.stdout.write("\033[2J\033[H" + rendered)
                 sys.stdout.flush()
             else:
                 print(rendered, flush=True)
-            stop.wait(timeout=max(0.5, args.interval))
+            wake.wait(timeout=refresh_period)
     except KeyboardInterrupt:
         stop.set()
+    finally:
+        stop.set()
+        if install_sigwinch and prev_sigwinch is not None:
+            signal.signal(signal.SIGWINCH, prev_sigwinch)
     return 0
 
 
@@ -563,9 +642,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_wa.add_argument("--quiet", action="store_true")
     p_wa.set_defaults(func=cmd_watch)
 
-    p_bw = sub.add_parser("beads-watch", help="Show live read-only tracker of open beads across local repos")
+    p_bw = sub.add_parser("beads-watch", help="Interactive HQ TUI (Beads / Stats / Lanes) and read-only beads tracker")
     p_bw.add_argument("--once", action="store_true", help="Render once and exit")
     p_bw.add_argument("--json", action="store_true", help="Output JSON snapshot and exit")
+    p_bw.add_argument("--plain", action="store_true", help="Force legacy plain ANSI loop instead of interactive curses TUI")
     p_bw.add_argument("--interval", type=float, default=15.0, help="Refresh interval in seconds (default: 15.0)")
     p_bw.add_argument("--limit", type=int, default=None, help="Maximum rows to display (0 for unlimited)")
     p_bw.add_argument("--repo", action="append", help="Explicit repository path to scan (repeatable)")

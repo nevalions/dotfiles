@@ -1,0 +1,1297 @@
+"""Interactive stdlib curses TUI for factory-ctl beads-watch (Beads / Stats / Lanes)."""
+
+from __future__ import annotations
+
+import curses
+from dataclasses import dataclass, field
+from datetime import datetime, tzinfo
+import os
+import shutil
+import textwrap
+import threading
+import time
+from typing import Any, Callable, Sequence
+
+from .beads import BeadDetail, BeadIssue, format_updated_date, get_bead_detail
+from .ledger import EventRecord, FactoryLedger, LaneRecord
+from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_compact_kpis, render_stats
+
+TABS: tuple[str, ...] = ("beads", "stats", "lanes")
+SINCE_OPTIONS: tuple[str, ...] = ("all", "24h", "7d", "30d", "today")
+GROUP_BY_OPTIONS: tuple[str, ...] = BREAKDOWN_DIMENSIONS
+VALID_STYLES: frozenset[str] = frozenset(
+    {
+        "normal",
+        "header",
+        "tab_active",
+        "tab_inactive",
+        "selected",
+        "muted",
+        "detail",
+        "accent",
+        "error",
+        "divider",
+    }
+)
+
+
+@dataclass(frozen=True)
+class RenderedLine:
+    """Single styled line produced by the pure TUI layout engine."""
+
+    text: str
+    style: str = "normal"
+
+
+def _empty_beads_snapshot() -> dict[str, Any]:
+    return {
+        "repos_scanned": 0,
+        "repos_with_beads": 0,
+        "repo_paths": [],
+        "issues": [],
+        "status_counts": {},
+        "errors": {},
+    }
+
+
+@dataclass
+class HqTuiState:
+    """Mutable UI state for the interactive HQ TUI."""
+
+    active_tab: str = "beads"
+    beads_snapshot: dict[str, Any] = field(default_factory=_empty_beads_snapshot)
+    selected_key: tuple[str, str] | None = None
+    expanded_keys: set[tuple[str, str]] = field(default_factory=set)
+    detail_cache: dict[tuple[str, str], BeadDetail] = field(default_factory=dict)
+    detail_errors: dict[tuple[str, str], str] = field(default_factory=dict)
+    detail_loading: set[tuple[str, str]] = field(default_factory=set)
+    beads_scroll: int = 0
+    search_query: str = ""
+    search_mode: bool = False
+    status_filter: str | None = None
+    repo_filter: str | None = None
+
+    stats_report: dict[str, Any] | None = None
+    since_index: int = 0
+    group_by_index: int = 0
+    stats_scroll: int = 0
+
+    lanes: list[LaneRecord] = field(default_factory=list)
+    wiki_lock: dict[str, Any] | None = None
+    active_gates: dict[str, bool] = field(default_factory=dict)
+    selected_lane_id: str | None = None
+    expanded_lanes: set[str] = field(default_factory=set)
+    lane_events_cache: dict[str, list[EventRecord]] = field(default_factory=dict)
+    lane_events_loading: set[str] = field(default_factory=set)
+    lanes_scroll: int = 0
+
+    last_refreshed_at: datetime | None = None
+    refresh_in_flight: bool = False
+    status_message: str = ""
+    limit: int | None = None
+
+
+def bead_key(issue: BeadIssue) -> tuple[str, str]:
+    """Return the canonical `(repo_path, issue_id)` key for a bead."""
+    return (issue.repo_path or issue.repo, issue.id)
+
+
+def clamp_text(text: str, width: int) -> str:
+    """Sanitize control newlines/tabs and clamp `text` to at most `max(1, width)` chars."""
+    max_w = max(1, width)
+    clean = str(text or "").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    if len(clean) <= max_w:
+        return clean
+    if max_w <= 3:
+        return clean[:max_w]
+    return clean[: max_w - 3] + "..."
+
+
+def wrap_lines(text: str, width: int) -> list[str]:
+    """Wrap multi-line `text` to `max(1, width)` columns."""
+    max_w = max(1, width)
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    for para in raw.split("\n"):
+        stripped = para.rstrip()
+        if not stripped:
+            if out and out[-1] != "":
+                out.append("")
+            continue
+        wrapped = textwrap.wrap(
+            stripped,
+            width=max_w,
+            break_long_words=True,
+            break_on_hyphens=True,
+        )
+        out.extend(wrapped or [""])
+    while out and out[-1] == "":
+        out.pop()
+    return out or ["(none)"]
+
+
+def filter_beads(state: HqTuiState) -> list[BeadIssue]:
+    """Return beads matching active status, repo, and search filters."""
+    issues: list[BeadIssue] = list(state.beads_snapshot.get("issues") or [])
+    if state.limit is not None and state.limit > 0:
+        issues = issues[: state.limit]
+
+    status_f = (state.status_filter or "").strip().lower()
+    repo_f = (state.repo_filter or "").strip()
+    query = (state.search_query or "").strip().lower()
+
+    filtered: list[BeadIssue] = []
+    for issue in issues:
+        if status_f and issue.status.strip().lower() != status_f:
+            continue
+        if repo_f and issue.repo != repo_f and issue.repo_path != repo_f:
+            continue
+        if query:
+            haystack = " ".join(
+                (issue.repo, issue.id, issue.status, issue.title, issue.description)
+            ).lower()
+            if query not in haystack:
+                continue
+        filtered.append(issue)
+    return filtered
+
+
+def _is_lane_active(lane: LaneRecord) -> bool:
+    return lane.status not in ("DONE", "CLEANED", "CANCELLED")
+
+
+def match_lane_for_bead(issue: BeadIssue, lanes: Sequence[LaneRecord]) -> LaneRecord | None:
+    """Find the best matching `LaneRecord` for `issue`, preferring exact repo match and active lanes."""
+    if not lanes:
+        return None
+    exact_matches: list[LaneRecord] = []
+    name_matches: list[LaneRecord] = []
+    for ln in lanes:
+        if ln.issue_id != issue.id:
+            continue
+        if issue.repo_path and ln.repo_root == issue.repo_path:
+            exact_matches.append(ln)
+        elif issue.repo and ln.repo_name == issue.repo:
+            name_matches.append(ln)
+
+    candidates = exact_matches or name_matches
+    if not candidates:
+        return None
+    candidates.sort(key=lambda ln: (0 if _is_lane_active(ln) else 1, -ln.updated_at, ln.lane_id))
+    return candidates[0]
+
+
+def sync_beads_selection(state: HqTuiState) -> list[BeadIssue]:
+    """Ensure `state.selected_key` points to a valid visible bead when any exist."""
+    visible = filter_beads(state)
+    if not visible:
+        state.selected_key = None
+        state.beads_scroll = 0
+        return visible
+    keys = [bead_key(issue) for issue in visible]
+    if state.selected_key not in keys:
+        state.selected_key = keys[0]
+    return visible
+
+
+def sync_lanes_selection(state: HqTuiState) -> list[LaneRecord]:
+    """Ensure `state.selected_lane_id` points to a valid lane when any exist."""
+    lanes = list(state.lanes)
+    if not lanes:
+        state.selected_lane_id = None
+        state.lanes_scroll = 0
+        return lanes
+    ids = [ln.lane_id for ln in lanes]
+    if state.selected_lane_id not in ids:
+        state.selected_lane_id = ids[0]
+    return lanes
+
+
+def _format_refreshed_time(dt: datetime | None, tz: tzinfo | None) -> str:
+    if dt is None:
+        return "--:--:--"
+    if tz is not None and dt.tzinfo is not None:
+        local_dt = dt.astimezone(tz)
+    elif tz is not None:
+        local_dt = dt.replace(tzinfo=tz)
+    else:
+        local_dt = dt
+    return local_dt.strftime("%H:%M:%S")
+
+
+def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) -> RenderedLine:
+    if width >= 54:
+        labels = [
+            ("beads", "[1] Beads"),
+            ("stats", "[2] Stats"),
+            ("lanes", "[3] Lanes"),
+        ]
+    else:
+        labels = [
+            ("beads", "[1]B"),
+            ("stats", "[2]S"),
+            ("lanes", "[3]L"),
+        ]
+    parts: list[str] = []
+    for tab_id, label in labels:
+        if state.active_tab == tab_id:
+            parts.append(f"*{label}*")
+        else:
+            parts.append(f" {label} ")
+    left = " ".join(parts)
+    sync_tag = " [sync]" if state.refresh_in_flight else ""
+    right = f"{_format_refreshed_time(state.last_refreshed_at, tz)}{sync_tag}"
+    if len(left) + len(right) + 2 <= width:
+        gap = width - len(left) - len(right)
+        text = left + (" " * gap) + right
+    else:
+        text = left
+    return RenderedLine(clamp_text(text, width), "header")
+
+
+def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
+    if state.search_mode and state.active_tab == "beads":
+        prompt = f"Search: /{state.search_query}_  (Enter=keep, Esc=clear)"
+        return RenderedLine(clamp_text(prompt, width), "accent")
+    if state.status_message:
+        return RenderedLine(clamp_text(state.status_message, width), "accent")
+
+    if state.active_tab == "beads":
+        if width >= 96:
+            hint = "j/k:nav  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  1-3/Tab:view  q:quit"
+        elif width >= 58:
+            hint = "j/k:nav Enter:detail /:find f:st R:repo r:ref 1-3:tab q:quit"
+        else:
+            hint = "j/k Enter / f R r 1-3 q"
+    elif state.active_tab == "stats":
+        if width >= 88:
+            hint = "j/k:scroll  PgUp/PgDn:page  w:window  b:group-by  r:refresh  1-3/Tab:view  q:quit"
+        elif width >= 52:
+            hint = "j/k:scroll w:win b:group r:ref 1-3:tab q:quit"
+        else:
+            hint = "j/k w b r 1-3 q"
+    else:
+        if width >= 88:
+            hint = "j/k:nav  Enter/Space:details+events  r:refresh  1-3/Tab:view  q:quit"
+        elif width >= 52:
+            hint = "j/k:nav Enter:detail r:ref 1-3:tab q:quit"
+        else:
+            hint = "j/k Enter r 1-3 q"
+    return RenderedLine(clamp_text(hint, width), "muted")
+
+
+def _build_bead_dropdown_lines(
+    state: HqTuiState,
+    issue: BeadIssue,
+    width: int,
+    *,
+    tz: tzinfo | None = None,
+) -> list[RenderedLine]:
+    key = bead_key(issue)
+    content_width = max(12, width - 4)
+    raw_entries: list[tuple[str, str]] = []
+
+    if key in state.detail_loading and key not in state.detail_cache:
+        raw_entries.append(("Loading bead details...", "muted"))
+    elif key in state.detail_errors and key not in state.detail_cache:
+        raw_entries.append((f"Detail error: {state.detail_errors[key]}", "error"))
+    elif key in state.detail_cache:
+        detail = state.detail_cache[key]
+        raw_entries.append(
+            (
+                f"Type: {detail.issue_type} | Priority: P{detail.priority} | Status: {detail.status}",
+                "detail",
+            )
+        )
+        raw_entries.append(
+            (
+                f"Owner: {detail.owner or '-'} | Assignee: {detail.assignee or '-'}",
+                "detail",
+            )
+        )
+        raw_entries.append(
+            (
+                f"Created: {format_updated_date(detail.created_at, tz=tz)} | Updated: {format_updated_date(detail.updated_at, tz=tz)}",
+                "detail",
+            )
+        )
+        if detail.labels:
+            raw_entries.append((f"Labels: {', '.join(detail.labels)}", "detail"))
+
+        lane = match_lane_for_bead(issue, state.lanes)
+        if lane is not None:
+            raw_entries.append(
+                (
+                    f"Factory Lane: {lane.lane_id} | stage={lane.stage} | status={lane.status} | model={lane.builder_model} | repairs={lane.repair_rounds} | branch={lane.branch}",
+                    "accent",
+                )
+            )
+            if lane.blocker_summary:
+                raw_entries.append((f"Lane Blocker: {lane.blocker_summary}", "error"))
+
+        raw_entries.append(("Description:", "header"))
+        for line in wrap_lines(detail.description, content_width - 2):
+            raw_entries.append((f"  {line}", "detail"))
+
+        if detail.notes.strip():
+            raw_entries.append(("Notes:", "header"))
+            for line in wrap_lines(detail.notes, content_width - 2):
+                raw_entries.append((f"  {line}", "detail"))
+
+        if detail.acceptance_criteria.strip():
+            raw_entries.append(("Acceptance Criteria:", "header"))
+            for line in wrap_lines(detail.acceptance_criteria, content_width - 2):
+                raw_entries.append((f"  {line}", "detail"))
+
+        if detail.design.strip():
+            raw_entries.append(("Design:", "header"))
+            for line in wrap_lines(detail.design, content_width - 2):
+                raw_entries.append((f"  {line}", "detail"))
+
+        if detail.dependencies or detail.dependents:
+            raw_entries.append(("Dependencies:", "header"))
+            for dep in detail.dependencies:
+                for line in wrap_lines(f"- {dep}", content_width - 2):
+                    raw_entries.append((f"  {line}", "detail"))
+            for dept in detail.dependents:
+                for line in wrap_lines(f"- dependent: {dept}", content_width - 2):
+                    raw_entries.append((f"  {line}", "detail"))
+        else:
+            raw_entries.append(
+                (
+                    f"Dependencies: deps={detail.dependency_count} dependents={detail.dependent_count}",
+                    "detail",
+                )
+            )
+    else:
+        raw_entries.append(("Loading bead details...", "muted"))
+
+    wrapped_entries: list[tuple[str, str]] = []
+    for text, style in raw_entries:
+        if len(text) <= content_width:
+            wrapped_entries.append((text, style))
+        else:
+            for part in wrap_lines(text, content_width):
+                wrapped_entries.append((part, style))
+
+    rendered: list[RenderedLine] = []
+    total = len(wrapped_entries)
+    for idx, (text, style) in enumerate(wrapped_entries):
+        guide = "  └ " if idx == total - 1 else "  │ "
+        rendered.append(RenderedLine(clamp_text(f"{guide}{text}", width), style))
+    return rendered
+
+
+def _format_bead_row(
+    issue: BeadIssue,
+    width: int,
+    *,
+    is_selected: bool,
+    is_expanded: bool,
+    linked_lane: LaneRecord | None,
+    tz: tzinfo | None = None,
+) -> RenderedLine:
+    marker = f"{'>' if is_selected else ' '}{'v' if is_expanded else ' '}"
+    prio_col = f"P{issue.priority}"[:2]
+    style = "selected" if is_selected else "normal"
+
+    if width >= 105:
+        repo_col = (issue.repo or "-")[:16]
+        id_col = (issue.id or "-")[:16]
+        status_col = (issue.status or "-")[:11]
+        upd_col = format_updated_date(issue.updated_at or issue.created_at, tz=tz)[:16]
+        lane_col = (f"{linked_lane.stage}" if linked_lane is not None else "-")[:10]
+        prefix = f"{marker} {repo_col:<16} {id_col:<16} {status_col:<11} {prio_col:<2} {upd_col:<16} {lane_col:<10} "
+        title_w = max(8, width - len(prefix))
+        title_col = issue.title.replace("\r", " ").replace("\n", " ")[:title_w]
+        line = prefix + title_col
+    elif width >= 72:
+        repo_col = (issue.repo or "-")[:12]
+        id_col = (issue.id or "-")[:14]
+        status_col = (issue.status or "-")[:11]
+        lane_tag = f"[{linked_lane.stage}] " if linked_lane is not None else ""
+        prefix = f"{marker} {repo_col:<12} {id_col:<14} {status_col:<11} {prio_col:<2} "
+        title_w = max(8, width - len(prefix))
+        title_col = (lane_tag + issue.title.replace("\r", " ").replace("\n", " "))[:title_w]
+        line = prefix + title_col
+    else:
+        id_col = (issue.id or "-")[:14]
+        prefix = f"{marker} {id_col:<14} {prio_col:<2} "
+        title_w = max(4, width - len(prefix))
+        title_col = issue.title.replace("\r", " ").replace("\n", " ")[:title_w]
+        line = prefix + title_col
+
+    return RenderedLine(clamp_text(line, width), style)
+
+
+def render_beads_view(
+    state: HqTuiState,
+    width: int,
+    height: int,
+    *,
+    tz: tzinfo | None = None,
+) -> list[RenderedLine]:
+    """Render the `Beads` tab body within `(width, height)`."""
+    w = max(1, width)
+    h = max(1, height)
+    snapshot = state.beads_snapshot
+    all_issues: list[BeadIssue] = list(snapshot.get("issues") or [])
+    visible = sync_beads_selection(state)
+    repos_scanned = int(snapshot.get("repos_scanned") or 0)
+    repos_with_beads = int(snapshot.get("repos_with_beads") or 0)
+    status_counts: dict[str, int] = dict(snapshot.get("status_counts") or {})
+    errors: dict[str, str] = dict(snapshot.get("errors") or {})
+
+    breakdown = ", ".join(f"{k}:{v}" for k, v in sorted(status_counts.items())) if status_counts else "none"
+    filter_bits: list[str] = []
+    if state.status_filter:
+        filter_bits.append(f"status={state.status_filter}")
+    if state.repo_filter:
+        filter_bits.append(f"repo={state.repo_filter}")
+    if state.search_query:
+        filter_bits.append(f"q=/{state.search_query}/")
+    filter_str = f" | Filters: {', '.join(filter_bits)}" if filter_bits else ""
+
+    lines: list[RenderedLine] = [
+        RenderedLine(
+            clamp_text(
+                f"Beads: {len(visible)}/{len(all_issues)} open ({repos_with_beads}/{repos_scanned} repos) | {breakdown}{filter_str}",
+                w,
+            ),
+            "header",
+        )
+    ]
+    if errors and h >= 6:
+        err_summary = "; ".join(f"{repo}: {msg.splitlines()[0]}" for repo, msg in sorted(errors.items()))
+        lines.append(RenderedLine(clamp_text(f"Errors ({len(errors)}): {err_summary}", w), "error"))
+
+    if w >= 105:
+        col_hdr = f"   {'REPO':<16} {'ID':<16} {'STATUS':<11} {'P':<2} {'UPDATED':<16} {'LANE':<10} TITLE"
+    elif w >= 72:
+        col_hdr = f"   {'REPO':<12} {'ID':<14} {'STATUS':<11} {'P':<2} TITLE"
+    else:
+        col_hdr = f"   {'ID':<14} {'P':<2} TITLE"
+
+    lines.append(RenderedLine(clamp_text(col_hdr, w), "muted"))
+    lines.append(RenderedLine("-" * w, "divider"))
+
+    list_height = max(1, h - len(lines))
+    if not visible:
+        empty_msg = "(no beads match active filters)" if all_issues else "(no open beads found)"
+        lines.append(RenderedLine(clamp_text(empty_msg, w), "muted"))
+        return lines[:h]
+
+    stream: list[RenderedLine] = []
+    selected_span: tuple[int, int] | None = None
+    for issue in visible:
+        key = bead_key(issue)
+        is_selected = key == state.selected_key
+        is_expanded = key in state.expanded_keys
+        linked_lane = match_lane_for_bead(issue, state.lanes)
+        start_idx = len(stream)
+        stream.append(
+            _format_bead_row(
+                issue,
+                w,
+                is_selected=is_selected,
+                is_expanded=is_expanded,
+                linked_lane=linked_lane,
+                tz=tz,
+            )
+        )
+        if is_expanded:
+            stream.extend(_build_bead_dropdown_lines(state, issue, w, tz=tz))
+        end_idx = len(stream) - 1
+        if is_selected:
+            selected_span = (start_idx, end_idx)
+
+    max_scroll = max(0, len(stream) - list_height)
+    scroll = max(0, min(state.beads_scroll, max_scroll))
+    if selected_span is not None:
+        sel_start, sel_end = selected_span
+        if sel_start < scroll:
+            scroll = sel_start
+        elif sel_end >= scroll + list_height:
+            if (sel_end - sel_start + 1) <= list_height:
+                scroll = sel_end - list_height + 1
+            else:
+                scroll = sel_start
+        scroll = max(0, min(scroll, max_scroll))
+    state.beads_scroll = scroll
+
+    lines.extend(stream[scroll : scroll + list_height])
+    return lines[:h]
+
+
+def render_stats_view(state: HqTuiState, width: int, height: int) -> list[RenderedLine]:
+    """Render the `Stats` tab body within `(width, height)`."""
+    w = max(1, width)
+    h = max(1, height)
+    since_label = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
+    group_by = GROUP_BY_OPTIONS[state.group_by_index % len(GROUP_BY_OPTIONS)]
+
+    header = RenderedLine(
+        clamp_text(f"Pipeline Stats | Window: {since_label} [w] | Group: {group_by} [b]", w),
+        "header",
+    )
+    divider = RenderedLine("-" * w, "divider")
+    lines: list[RenderedLine] = [header, divider]
+
+    list_height = max(1, h - len(lines))
+    if state.stats_report is None:
+        lines.append(RenderedLine(clamp_text("Loading pipeline stats...", w), "muted"))
+        return lines[:h]
+
+    raw_text = render_stats(state.stats_report, group_by=group_by)
+    body: list[RenderedLine] = []
+    for raw_line in raw_text.splitlines():
+        if raw_line.startswith("==="):
+            continue
+        if raw_line.startswith("---"):
+            body.append(RenderedLine("-" * min(w, len(raw_line)), "divider"))
+            continue
+        style = "header" if raw_line.endswith(":") and not raw_line.startswith(" ") else "normal"
+        if len(raw_line) <= w:
+            body.append(RenderedLine(raw_line, style))
+        elif raw_line.startswith("  ") or ": " in raw_line:
+            for part in wrap_lines(raw_line, w):
+                body.append(RenderedLine(clamp_text(part, w), style))
+        else:
+            body.append(RenderedLine(clamp_text(raw_line, w), style))
+
+    max_scroll = max(0, len(body) - list_height)
+    scroll = max(0, min(state.stats_scroll, max_scroll))
+    state.stats_scroll = scroll
+    lines.extend(body[scroll : scroll + list_height])
+    return lines[:h]
+
+
+def _format_lane_row(
+    lane: LaneRecord,
+    width: int,
+    *,
+    is_selected: bool,
+    is_expanded: bool,
+    now_ts: float,
+) -> RenderedLine:
+    marker = f"{'>' if is_selected else ' '}{'v' if is_expanded else ' '}"
+    elapsed_s = int((lane.completed_at or now_ts) - lane.created_at)
+    mins, secs = divmod(max(0, elapsed_s), 60)
+    elapsed_col = f"{mins:02d}m{secs:02d}s"
+    style = "selected" if is_selected else "normal"
+
+    if width >= 105:
+        blocker = (lane.blocker_summary or "").replace("\r", " ").replace("\n", " ")
+        prefix = (
+            f"{marker} {lane.lane_id[:20]:<20} {lane.stage[:10]:<10} {lane.status[:14]:<14} "
+            f"{lane.lane_count:<5} {lane.builder_model[:20]:<20} {lane.repair_rounds:<3} {elapsed_col:<8} "
+        )
+        rem = max(4, width - len(prefix))
+        line = prefix + blocker[:rem]
+    elif width >= 72:
+        prefix = (
+            f"{marker} {lane.lane_id[:16]:<16} {lane.stage[:9]:<9} {lane.status[:12]:<12} "
+            f"{lane.repair_rounds:<3} {elapsed_col:<7} "
+        )
+        rem = max(4, width - len(prefix))
+        line = prefix + lane.builder_model[:rem]
+    else:
+        line = f"{marker} {lane.lane_id[:16]:<16} {lane.stage[:9]:<9} {lane.status[:12]:<12} R{lane.repair_rounds}"
+
+    return RenderedLine(clamp_text(line, width), style)
+
+
+def _build_lane_dropdown_lines(
+    state: HqTuiState,
+    lane: LaneRecord,
+    width: int,
+    *,
+    tz: tzinfo | None = None,
+) -> list[RenderedLine]:
+    content_width = max(12, width - 4)
+    findings_str = (
+        ", ".join(f"{k}:{v}" for k, v in sorted(lane.finding_counts.items()))
+        if lane.finding_counts
+        else "none"
+    )
+    entries: list[tuple[str, str]] = [
+        (f"Lane: {lane.lane_id} | Issue: {lane.issue_id} | Repo: {lane.repo_name}", "detail"),
+        (f"Repo Root: {lane.repo_root}", "detail"),
+        (f"Worktree: {lane.worktree_path}", "detail"),
+        (f"Branch: {lane.branch} -> {lane.base_branch}", "detail"),
+        (
+            f"Delivery: {lane.delivery_mode} ({lane.delivery_style}) | Model: {lane.builder_model} | Panes: {lane.lane_count}",
+            "detail",
+        ),
+        (
+            f"Repairs: {lane.repair_rounds} | Findings: {findings_str} | Candidate: {lane.last_candidate_sha or '-'}",
+            "detail",
+        ),
+    ]
+    if lane.blocker_summary:
+        entries.append((f"Blocker: {lane.blocker_summary}", "error"))
+
+    events = state.lane_events_cache.get(lane.lane_id)
+    if lane.lane_id in state.lane_events_loading and events is None:
+        entries.append(("Recent Events: loading...", "muted"))
+    elif events:
+        entries.append(("Recent Events:", "header"))
+        for ev in list(reversed(events))[:5]:
+            dt = datetime.fromtimestamp(ev.created_at, tz=tz) if tz is not None else datetime.fromtimestamp(ev.created_at)
+            ts_str = dt.strftime("%H:%M:%S")
+            payload_str = ", ".join(f"{k}={v}" for k, v in sorted(ev.payload.items()))
+            entries.append((f"  {ts_str} {ev.kind}: {payload_str}" if payload_str else f"  {ts_str} {ev.kind}", "detail"))
+    else:
+        entries.append(("Recent Events: (none)", "muted"))
+
+    wrapped_entries: list[tuple[str, str]] = []
+    for text, style in entries:
+        if len(text) <= content_width:
+            wrapped_entries.append((text, style))
+        else:
+            for part in wrap_lines(text, content_width):
+                wrapped_entries.append((part, style))
+
+    rendered: list[RenderedLine] = []
+    total = len(wrapped_entries)
+    for idx, (text, style) in enumerate(wrapped_entries):
+        guide = "  └ " if idx == total - 1 else "  │ "
+        rendered.append(RenderedLine(clamp_text(f"{guide}{text}", width), style))
+    return rendered
+
+
+def render_lanes_view(
+    state: HqTuiState,
+    width: int,
+    height: int,
+    *,
+    tz: tzinfo | None = None,
+) -> list[RenderedLine]:
+    """Render the `Lanes` tab body within `(width, height)`."""
+    w = max(1, width)
+    h = max(1, height)
+    lanes = sync_lanes_selection(state)
+    active_count = sum(1 for ln in lanes if _is_lane_active(ln))
+    wiki_holder = state.wiki_lock["holder"] if state.wiki_lock else "free"
+    active_gates = ", ".join(k for k, v in sorted(state.active_gates.items()) if v) or "none"
+
+    lines: list[RenderedLine] = [
+        RenderedLine(
+            clamp_text(
+                f"Factory Lanes: {active_count}/{len(lanes)} active | Wiki Lock: {wiki_holder} | Jev: {active_gates}",
+                w,
+            ),
+            "header",
+        )
+    ]
+    if state.stats_report is not None and h >= 7:
+        lines.append(RenderedLine(clamp_text(render_compact_kpis(state.stats_report), w), "muted"))
+
+    if w >= 105:
+        col_hdr = f"   {'LANE':<20} {'STAGE':<10} {'STATUS':<14} {'PANES':<5} {'MODEL':<20} {'REP':<3} {'ELAPSED':<8} BLOCKER"
+    elif w >= 72:
+        col_hdr = f"   {'LANE':<16} {'STAGE':<9} {'STATUS':<12} {'REP':<3} {'ELAPSED':<7} MODEL"
+    else:
+        col_hdr = f"   {'LANE':<16} {'STAGE':<9} {'STATUS':<12} REP"
+
+    lines.append(RenderedLine(clamp_text(col_hdr, w), "muted"))
+    lines.append(RenderedLine("-" * w, "divider"))
+
+    list_height = max(1, h - len(lines))
+    if not lanes:
+        lines.append(RenderedLine(clamp_text("(no factory lanes recorded)", w), "muted"))
+        return lines[:h]
+
+    now_ts = time.time()
+    stream: list[RenderedLine] = []
+    selected_span: tuple[int, int] | None = None
+    for ln in lanes:
+        is_selected = ln.lane_id == state.selected_lane_id
+        is_expanded = ln.lane_id in state.expanded_lanes
+        start_idx = len(stream)
+        stream.append(
+            _format_lane_row(
+                ln,
+                w,
+                is_selected=is_selected,
+                is_expanded=is_expanded,
+                now_ts=now_ts,
+            )
+        )
+        if is_expanded:
+            stream.extend(_build_lane_dropdown_lines(state, ln, w, tz=tz))
+        end_idx = len(stream) - 1
+        if is_selected:
+            selected_span = (start_idx, end_idx)
+
+    max_scroll = max(0, len(stream) - list_height)
+    scroll = max(0, min(state.lanes_scroll, max_scroll))
+    if selected_span is not None:
+        sel_start, sel_end = selected_span
+        if sel_start < scroll:
+            scroll = sel_start
+        elif sel_end >= scroll + list_height:
+            if (sel_end - sel_start + 1) <= list_height:
+                scroll = sel_end - list_height + 1
+            else:
+                scroll = sel_start
+        scroll = max(0, min(scroll, max_scroll))
+    state.lanes_scroll = scroll
+
+    lines.extend(stream[scroll : scroll + list_height])
+    return lines[:h]
+
+
+def render_hq_tui_frame(
+    state: HqTuiState,
+    width: int,
+    height: int,
+    *,
+    tz: tzinfo | None = None,
+) -> list[RenderedLine]:
+    """Render a complete TUI frame guaranteed to fit within `(width, height)`."""
+    w = max(1, width)
+    h = max(1, height)
+    if w < 20 or h < 5:
+        tiny_lines = [
+            RenderedLine(clamp_text("HQ TUI", w), "header"),
+            RenderedLine(clamp_text(f"Pane {w}x{h} too small", w), "muted"),
+            RenderedLine(clamp_text("Need >=20x5", w), "muted"),
+        ]
+        return tiny_lines[:h]
+
+    tab_line = _render_tab_bar(state, w, tz=tz)
+    footer_line = _render_footer(state, w)
+    body_height = max(1, h - 2)
+
+    if state.active_tab == "stats":
+        body = render_stats_view(state, w, body_height)
+    elif state.active_tab == "lanes":
+        body = render_lanes_view(state, w, body_height, tz=tz)
+    else:
+        body = render_beads_view(state, w, body_height, tz=tz)
+
+    while len(body) < body_height:
+        body.append(RenderedLine("", "normal"))
+
+    frame = [tab_line, *body[:body_height], footer_line]
+    return [RenderedLine(clamp_text(line.text, w), line.style if line.style in VALID_STYLES else "normal") for line in frame[:h]]
+
+
+def _normalize_key(key: int | str) -> str:
+    if isinstance(key, str):
+        return key
+    key_map = {
+        curses.KEY_DOWN: "KEY_DOWN",
+        curses.KEY_UP: "KEY_UP",
+        curses.KEY_LEFT: "KEY_LEFT",
+        curses.KEY_RIGHT: "KEY_RIGHT",
+        curses.KEY_NPAGE: "KEY_NPAGE",
+        curses.KEY_PPAGE: "KEY_PPAGE",
+        curses.KEY_HOME: "KEY_HOME",
+        curses.KEY_END: "KEY_END",
+        curses.KEY_ENTER: "KEY_ENTER",
+        curses.KEY_BACKSPACE: "KEY_BACKSPACE",
+        curses.KEY_BTAB: "KEY_BTAB",
+        curses.KEY_RESIZE: "KEY_RESIZE",
+        10: "\n",
+        13: "\r",
+        9: "\t",
+        27: "\x1b",
+        4: "\x04",
+        21: "\x15",
+        8: "\x7f",
+        127: "\x7f",
+    }
+    if key in key_map:
+        return key_map[key]
+    if 0 <= key <= 0x10FFFF:
+        return chr(key)
+    return ""
+
+
+def _move_beads_cursor(state: HqTuiState, delta: int | None, *, to_end: bool = False) -> None:
+    visible = sync_beads_selection(state)
+    if not visible:
+        return
+    keys = [bead_key(issue) for issue in visible]
+    if delta is None:
+        state.selected_key = keys[-1] if to_end else keys[0]
+        return
+    cur = keys.index(state.selected_key) if state.selected_key in keys else 0
+    nxt = max(0, min(len(keys) - 1, cur + delta))
+    state.selected_key = keys[nxt]
+
+
+def _move_lanes_cursor(state: HqTuiState, delta: int | None, *, to_end: bool = False) -> None:
+    lanes = sync_lanes_selection(state)
+    if not lanes:
+        return
+    ids = [ln.lane_id for ln in lanes]
+    if delta is None:
+        state.selected_lane_id = ids[-1] if to_end else ids[0]
+        return
+    cur = ids.index(state.selected_lane_id) if state.selected_lane_id in ids else 0
+    nxt = max(0, min(len(ids) - 1, cur + delta))
+    state.selected_lane_id = ids[nxt]
+
+
+def handle_key(
+    state: HqTuiState,
+    key: int | str,
+    *,
+    page_size: int = 10,
+) -> tuple[bool, set[str]]:
+    """Apply a single key event to `state`, returning `(should_quit, requested_actions)`."""
+    k = _normalize_key(key)
+    if not k or k == "KEY_RESIZE":
+        return (False, set())
+
+    actions: set[str] = set()
+    step = max(1, page_size)
+
+    if state.search_mode and state.active_tab == "beads":
+        if k == "\x1b":
+            state.search_query = ""
+            state.search_mode = False
+            state.beads_scroll = 0
+            sync_beads_selection(state)
+        elif k in ("\n", "\r", "KEY_ENTER"):
+            state.search_mode = False
+        elif k in ("\x7f", "\b", "KEY_BACKSPACE"):
+            state.search_query = state.search_query[:-1]
+            state.beads_scroll = 0
+            sync_beads_selection(state)
+        elif len(k) == 1 and k.isprintable():
+            state.search_query += k
+            state.beads_scroll = 0
+            sync_beads_selection(state)
+        return (False, actions)
+
+    state.status_message = ""
+
+    if k == "q":
+        return (True, actions)
+
+    if k in ("1", "2", "3"):
+        state.active_tab = TABS[int(k) - 1]
+        if state.active_tab == "stats" and state.stats_report is None:
+            actions.add("reload_stats")
+        return (False, actions)
+
+    if k in ("\t", "l", "KEY_RIGHT"):
+        idx = (TABS.index(state.active_tab) + 1) % len(TABS)
+        state.active_tab = TABS[idx]
+        if state.active_tab == "stats" and state.stats_report is None:
+            actions.add("reload_stats")
+        return (False, actions)
+
+    if k in ("KEY_BTAB", "h", "KEY_LEFT"):
+        idx = (TABS.index(state.active_tab) - 1) % len(TABS)
+        state.active_tab = TABS[idx]
+        if state.active_tab == "stats" and state.stats_report is None:
+            actions.add("reload_stats")
+        return (False, actions)
+
+    if k == "r":
+        state.detail_cache.clear()
+        state.detail_errors.clear()
+        state.lane_events_cache.clear()
+        actions.add("refresh")
+        actions.add("reload_stats")
+        if state.expanded_keys:
+            state.detail_loading.update(state.expanded_keys)
+            actions.add("fetch_bead_detail")
+        if state.expanded_lanes:
+            state.lane_events_loading.update(state.expanded_lanes)
+            actions.add("fetch_lane_events")
+        return (False, actions)
+
+    if state.active_tab == "beads":
+        if k in ("j", "KEY_DOWN"):
+            _move_beads_cursor(state, 1)
+        elif k in ("k", "KEY_UP"):
+            _move_beads_cursor(state, -1)
+        elif k in ("KEY_NPAGE", "\x04"):
+            _move_beads_cursor(state, step)
+        elif k in ("KEY_PPAGE", "\x15"):
+            _move_beads_cursor(state, -step)
+        elif k in ("g", "KEY_HOME"):
+            _move_beads_cursor(state, None, to_end=False)
+        elif k in ("G", "KEY_END"):
+            _move_beads_cursor(state, None, to_end=True)
+        elif k in ("\n", "\r", "KEY_ENTER", " "):
+            visible = sync_beads_selection(state)
+            if state.selected_key is not None and any(bead_key(i) == state.selected_key for i in visible):
+                if state.selected_key in state.expanded_keys:
+                    state.expanded_keys.remove(state.selected_key)
+                else:
+                    state.expanded_keys.add(state.selected_key)
+                    if state.selected_key not in state.detail_cache:
+                        state.detail_loading.add(state.selected_key)
+                        state.detail_errors.pop(state.selected_key, None)
+                        actions.add("fetch_bead_detail")
+        elif k == "/":
+            state.search_mode = True
+        elif k == "f":
+            counts = state.beads_snapshot.get("status_counts") or {}
+            base_statuses = ["in_progress", "open", "blocked"]
+            extra_statuses = sorted(s for s in counts if s not in base_statuses)
+            options: list[str | None] = [None, *base_statuses, *extra_statuses]
+            cur_idx = options.index(state.status_filter) if state.status_filter in options else 0
+            state.status_filter = options[(cur_idx + 1) % len(options)]
+            state.beads_scroll = 0
+            sync_beads_selection(state)
+        elif k == "R":
+            issues: list[BeadIssue] = list(state.beads_snapshot.get("issues") or [])
+            repo_names = sorted({issue.repo for issue in issues if issue.repo})
+            options_r: list[str | None] = [None, *repo_names]
+            cur_idx = options_r.index(state.repo_filter) if state.repo_filter in options_r else 0
+            state.repo_filter = options_r[(cur_idx + 1) % len(options_r)]
+            state.beads_scroll = 0
+            sync_beads_selection(state)
+        elif k == "c":
+            state.search_query = ""
+            state.search_mode = False
+            state.status_filter = None
+            state.repo_filter = None
+            state.beads_scroll = 0
+            sync_beads_selection(state)
+        elif k == "\x1b":
+            if state.expanded_keys:
+                state.expanded_keys.clear()
+            elif state.search_query or state.status_filter or state.repo_filter:
+                state.search_query = ""
+                state.status_filter = None
+                state.repo_filter = None
+                state.beads_scroll = 0
+                sync_beads_selection(state)
+        return (False, actions)
+
+    if state.active_tab == "stats":
+        if k in ("j", "KEY_DOWN"):
+            state.stats_scroll += 1
+        elif k in ("k", "KEY_UP"):
+            state.stats_scroll = max(0, state.stats_scroll - 1)
+        elif k in ("KEY_NPAGE", "\x04"):
+            state.stats_scroll += step
+        elif k in ("KEY_PPAGE", "\x15"):
+            state.stats_scroll = max(0, state.stats_scroll - step)
+        elif k in ("g", "KEY_HOME"):
+            state.stats_scroll = 0
+        elif k in ("G", "KEY_END"):
+            state.stats_scroll = 10**9
+        elif k == "w":
+            state.since_index = (state.since_index + 1) % len(SINCE_OPTIONS)
+            state.stats_scroll = 0
+            actions.add("reload_stats")
+        elif k == "b":
+            state.group_by_index = (state.group_by_index + 1) % len(GROUP_BY_OPTIONS)
+            state.stats_scroll = 0
+        return (False, actions)
+
+    if state.active_tab == "lanes":
+        if k in ("j", "KEY_DOWN"):
+            _move_lanes_cursor(state, 1)
+        elif k in ("k", "KEY_UP"):
+            _move_lanes_cursor(state, -1)
+        elif k in ("KEY_NPAGE", "\x04"):
+            _move_lanes_cursor(state, step)
+        elif k in ("KEY_PPAGE", "\x15"):
+            _move_lanes_cursor(state, -step)
+        elif k in ("g", "KEY_HOME"):
+            _move_lanes_cursor(state, None, to_end=False)
+        elif k in ("G", "KEY_END"):
+            _move_lanes_cursor(state, None, to_end=True)
+        elif k in ("\n", "\r", "KEY_ENTER", " "):
+            lanes = sync_lanes_selection(state)
+            if state.selected_lane_id is not None and any(ln.lane_id == state.selected_lane_id for ln in lanes):
+                if state.selected_lane_id in state.expanded_lanes:
+                    state.expanded_lanes.remove(state.selected_lane_id)
+                else:
+                    state.expanded_lanes.add(state.selected_lane_id)
+                    if state.selected_lane_id not in state.lane_events_cache:
+                        state.lane_events_loading.add(state.selected_lane_id)
+                        actions.add("fetch_lane_events")
+        elif k == "\x1b":
+            state.expanded_lanes.clear()
+        return (False, actions)
+
+    return (False, actions)
+
+
+def _init_color_attrs() -> dict[str, int]:
+    attrs: dict[str, int] = {
+        "normal": curses.A_NORMAL,
+        "header": curses.A_BOLD,
+        "tab_active": curses.A_BOLD | curses.A_REVERSE,
+        "tab_inactive": curses.A_DIM,
+        "selected": curses.A_REVERSE | curses.A_BOLD,
+        "muted": curses.A_DIM,
+        "detail": curses.A_NORMAL,
+        "accent": curses.A_BOLD,
+        "error": curses.A_BOLD,
+        "divider": curses.A_DIM,
+    }
+    if not curses.has_colors():
+        return attrs
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_CYAN, -1)
+        curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
+        curses.init_pair(3, curses.COLOR_YELLOW, -1)
+        curses.init_pair(4, curses.COLOR_RED, -1)
+        curses.init_pair(5, curses.COLOR_GREEN, -1)
+        attrs["header"] = curses.color_pair(1) | curses.A_BOLD
+        attrs["tab_active"] = curses.color_pair(2) | curses.A_BOLD
+        attrs["accent"] = curses.color_pair(5) | curses.A_BOLD
+        attrs["error"] = curses.color_pair(4) | curses.A_BOLD
+        attrs["selected"] = curses.color_pair(2) | curses.A_BOLD
+        attrs["detail"] = curses.A_NORMAL
+        attrs["muted"] = curses.A_DIM
+    except curses.error:
+        pass
+    return attrs
+
+
+def _live_terminal_size(fallback: tuple[int, int] = (120, 24)) -> os.terminal_size:
+    """Query the live PTY dimensions directly, bypassing stale LINES/COLUMNS env vars."""
+    try:
+        return os.get_terminal_size()
+    except (OSError, ValueError):
+        return shutil.get_terminal_size(fallback)
+
+
+def _sync_terminal_size(
+    stdscr: Any,
+    *,
+    get_term_size: Callable[[], os.terminal_size | tuple[int, int]] | None = None,
+) -> tuple[int, int]:
+    """Synchronize curses window dimensions with the live terminal size."""
+    if hasattr(curses, "update_lines_cols"):
+        try:
+            curses.update_lines_cols()
+        except curses.error:
+            pass
+    cur_h, cur_w = stdscr.getmaxyx()
+    if get_term_size is not None:
+        size = get_term_size()
+        if hasattr(size, "lines") and hasattr(size, "columns"):
+            new_w, new_h = int(size.columns), int(size.lines)
+        else:
+            new_w, new_h = int(size[0]), int(size[1])
+    else:
+        size = _live_terminal_size((cur_w, cur_h))
+        new_w, new_h = int(size.columns), int(size.lines)
+    if new_h > 0 and new_w > 0 and (new_h, new_w) != (cur_h, cur_w):
+        try:
+            curses.resizeterm(new_h, new_w)
+        except curses.error:
+            pass
+        try:
+            stdscr.clear()
+        except curses.error:
+            pass
+        return (new_h, new_w)
+    return (cur_h, cur_w)
+
+
+def run_hq_tui(
+    collect_beads_fn: Callable[[], dict[str, Any]],
+    *,
+    fetch_bead_detail_fn: Callable[[str, str], tuple[BeadDetail | None, str | None]] = get_bead_detail,
+    ledger_factory: Callable[[], FactoryLedger] | None = None,
+    active_gates_fn: Callable[[], dict[str, bool]] | None = None,
+    interval: float = 15.0,
+    limit: int | None = None,
+    source_fingerprint_fn: Callable[[], Any] | None = None,
+) -> str:
+    """Run the interactive curses HQ TUI and return `'quit'` or `'reload'`."""
+    initial_fp = source_fingerprint_fn() if source_fingerprint_fn is not None else None
+    result_holder = ["quit"]
+
+    def _tui_main(stdscr: Any) -> None:
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        stdscr.keypad(True)
+        stdscr.timeout(200)
+        attrs = _init_color_attrs()
+
+        state = HqTuiState(limit=limit)
+        state_lock = threading.Lock()
+        stop_event = threading.Event()
+        worker_wake = threading.Event()
+        force_refresh = threading.Event()
+        force_stats = threading.Event()
+        force_refresh.set()
+
+        def _load_ledger_and_stats(since_spec: str) -> tuple[list[LaneRecord], dict[str, Any] | None, dict[str, bool], dict[str, Any] | None]:
+            if ledger_factory is None:
+                return ([], None, {}, None)
+            ledger = ledger_factory()
+            lanes = ledger.list_lanes(active_only=False)
+            wiki_lock = ledger.lock_status("wiki")
+            gates = active_gates_fn() if active_gates_fn is not None else {}
+            since_ts = parse_since(since_spec)
+            stats_report = compute_stats(
+                ledger,
+                since=since_ts,
+                active_gates=gates,
+                include_jev=True,
+            )
+            return (lanes, wiki_lock, gates, stats_report)
+
+        def _worker() -> None:
+            last_full_refresh = 0.0
+            refresh_period = max(0.5, float(interval))
+            while not stop_event.is_set():
+                now = time.monotonic()
+                do_full = force_refresh.is_set() or (now - last_full_refresh >= refresh_period)
+                do_stats = force_stats.is_set()
+
+                with state_lock:
+                    pending_beads = [
+                        k for k in state.expanded_keys if k not in state.detail_cache and k not in state.detail_errors
+                    ]
+                    pending_lanes = [
+                        lid for lid in state.expanded_lanes if lid not in state.lane_events_cache
+                    ]
+                    since_spec = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
+
+                if do_full:
+                    force_refresh.clear()
+                    force_stats.clear()
+                    with state_lock:
+                        state.refresh_in_flight = True
+                    try:
+                        snap = collect_beads_fn()
+                    except Exception as exc:
+                        snap = {
+                            "repos_scanned": 0,
+                            "repos_with_beads": 0,
+                            "repo_paths": [],
+                            "issues": [],
+                            "status_counts": {},
+                            "errors": {"beads": str(exc)},
+                        }
+                    ledger_ok = True
+                    try:
+                        lanes, wiki_lock, gates, stats_report = _load_ledger_and_stats(since_spec)
+                    except Exception:
+                        ledger_ok = False
+                        lanes, wiki_lock, gates, stats_report = ([], None, {}, None)
+                    with state_lock:
+                        state.beads_snapshot = snap
+                        if ledger_ok:
+                            state.lanes = lanes
+                            state.wiki_lock = wiki_lock
+                            state.active_gates = gates
+                            if stats_report is not None:
+                                state.stats_report = stats_report
+                        state.last_refreshed_at = datetime.now()
+                        state.refresh_in_flight = False
+                        sync_beads_selection(state)
+                        sync_lanes_selection(state)
+                    last_full_refresh = time.monotonic()
+                elif do_stats:
+                    force_stats.clear()
+                    ledger_ok = True
+                    try:
+                        lanes, wiki_lock, gates, stats_report = _load_ledger_and_stats(since_spec)
+                    except Exception:
+                        ledger_ok = False
+                        lanes, wiki_lock, gates, stats_report = ([], None, {}, None)
+                    if ledger_ok:
+                        with state_lock:
+                            state.lanes = lanes
+                            state.wiki_lock = wiki_lock
+                            state.active_gates = gates
+                            if stats_report is not None:
+                                state.stats_report = stats_report
+
+                for req_key in pending_beads:
+                    if stop_event.is_set():
+                        break
+                    repo_path, issue_id = req_key
+                    detail, err = fetch_bead_detail_fn(repo_path, issue_id)
+                    with state_lock:
+                        state.detail_loading.discard(req_key)
+                        if detail is not None:
+                            state.detail_cache[req_key] = detail
+                            state.detail_errors.pop(req_key, None)
+                        else:
+                            state.detail_errors[req_key] = err or "failed to load bead details"
+
+                if pending_lanes and ledger_factory is not None:
+                    try:
+                        ledger = ledger_factory()
+                        for lane_id in pending_lanes:
+                            if stop_event.is_set():
+                                break
+                            evs = ledger.list_events(lane_id=lane_id)
+                            with state_lock:
+                                state.lane_events_loading.discard(lane_id)
+                                state.lane_events_cache[lane_id] = evs
+                    except Exception:
+                        with state_lock:
+                            for lane_id in pending_lanes:
+                                state.lane_events_loading.discard(lane_id)
+
+                worker_wake.wait(timeout=min(refresh_period, 0.5))
+                worker_wake.clear()
+
+        worker = threading.Thread(target=_worker, daemon=True)
+        worker.start()
+
+        try:
+            while True:
+                if source_fingerprint_fn is not None and source_fingerprint_fn() != initial_fp:
+                    result_holder[0] = "reload"
+                    break
+
+                height, width = _sync_terminal_size(stdscr)
+                with state_lock:
+                    frame = render_hq_tui_frame(state, width, height)
+
+                stdscr.erase()
+                for row_idx, line in enumerate(frame[:height]):
+                    attr = attrs.get(line.style, curses.A_NORMAL)
+                    try:
+                        stdscr.addnstr(row_idx, 0, line.text, max(1, width), attr)
+                    except curses.error:
+                        pass
+                stdscr.refresh()
+
+                try:
+                    ch = stdscr.getch()
+                except KeyboardInterrupt:
+                    result_holder[0] = "quit"
+                    break
+
+                if ch == -1:
+                    continue
+                if ch == curses.KEY_RESIZE:
+                    _sync_terminal_size(stdscr)
+                    continue
+
+                with state_lock:
+                    should_quit, actions = handle_key(state, ch, page_size=max(1, height - 6))
+                if should_quit:
+                    result_holder[0] = "quit"
+                    break
+                if "refresh" in actions:
+                    force_refresh.set()
+                if "reload_stats" in actions:
+                    force_stats.set()
+                if actions:
+                    worker_wake.set()
+        finally:
+            stop_event.set()
+            worker_wake.set()
+            worker.join(timeout=1.0)
+
+    curses.wrapper(_tui_main)
+    return result_holder[0]

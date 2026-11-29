@@ -43,6 +43,34 @@ class BeadIssue:
         return (_invert_timestamp(self.updated_at or self.created_at), self.priority, self.id)
 
 
+@dataclass(frozen=True)
+class BeadDetail:
+    """Full issue detail record returned by `bd show <id> --json`."""
+
+    id: str
+    title: str
+    status: str
+    priority: int = 2
+    issue_type: str = "task"
+    owner: str = ""
+    assignee: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+    created_by: str = ""
+    description: str = ""
+    notes: str = ""
+    design: str = ""
+    acceptance_criteria: str = ""
+    labels: tuple[str, ...] = ()
+    dependencies: tuple[str, ...] = ()
+    dependents: tuple[str, ...] = ()
+    dependency_count: int = 0
+    dependent_count: int = 0
+    comment_count: int = 0
+    repo: str = ""
+    repo_path: str = ""
+
+
 def _extract_json(stdout: str) -> Any:
     """Parse the first valid JSON value from `bd --json` output, ignoring leading warnings or trailing notes."""
     if not stdout or not stdout.strip():
@@ -253,6 +281,165 @@ def list_open_beads(
         issues.append(issue)
 
     return (issues, None)
+
+
+def _parse_int(raw_val: Any, default: int = 0) -> int:
+    if raw_val is None:
+        return default
+    try:
+        return int(raw_val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_labels(raw_labels: Any) -> tuple[str, ...]:
+    if not isinstance(raw_labels, list):
+        return ()
+    result: list[str] = []
+    for item in raw_labels:
+        if isinstance(item, str):
+            val = item.strip()
+            if val:
+                result.append(val)
+        elif isinstance(item, dict):
+            val = str(item.get("name") or item.get("label") or item.get("id") or "").strip()
+            if val:
+                result.append(val)
+    return tuple(result)
+
+
+def _format_dep_item(item: Any, *, prefix: str = "") -> str:
+    if isinstance(item, str):
+        val = item.strip()
+        if not val:
+            return ""
+        return f"{prefix}: {val}" if prefix else val
+    if isinstance(item, dict):
+        dep_id = str(item.get("id") or item.get("issue_id") or item.get("target") or "").strip()
+        dep_title = str(item.get("title") or "").strip()
+        dep_type = str(item.get("type") or item.get("dependency_type") or prefix or "").strip()
+        dep_status = str(item.get("status") or "").strip()
+        if not dep_id and not dep_title:
+            return ""
+        head = f"{dep_type}: {dep_id}" if dep_type and dep_id else (dep_id or dep_type)
+        if dep_status:
+            head = f"{head} [{dep_status}]"
+        if dep_title:
+            return f"{head} - {dep_title}" if head else dep_title
+        return head
+    return ""
+
+
+def _normalize_dep_tuple(raw: dict[str, Any], keys: tuple[tuple[str, str], ...]) -> tuple[str, ...]:
+    items: list[str] = []
+    seen: set[str] = set()
+    for field_name, prefix in keys:
+        val = raw.get(field_name)
+        if not isinstance(val, list):
+            continue
+        for entry in val:
+            formatted = _format_dep_item(entry, prefix=prefix)
+            if formatted and formatted not in seen:
+                seen.add(formatted)
+                items.append(formatted)
+    return tuple(items)
+
+
+def _extract_single_issue_dict(parsed: Any) -> dict[str, Any] | None:
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("issues"), list):
+            for item in parsed["issues"]:
+                if isinstance(item, dict) and item.get("id"):
+                    return item
+            return None
+        if isinstance(parsed.get("issue"), dict):
+            return parsed["issue"]
+        return parsed if parsed.get("id") else None
+    if isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, dict) and item.get("id"):
+                return item
+    return None
+
+
+def get_bead_detail(
+    repo_root: str | Path,
+    issue_id: str,
+    *,
+    timeout: float = 10.0,
+) -> tuple[BeadDetail | None, str | None]:
+    """Fetch full details for `issue_id` via `bd show <issue_id> --json`."""
+    clean_id = str(issue_id or "").strip()
+    if not clean_id:
+        return (None, "missing issue_id")
+
+    root_path = Path(repo_root).expanduser()
+    try:
+        resolved = root_path.resolve()
+    except OSError:
+        resolved = root_path
+    repo_name = resolved.name or str(resolved)
+    repo_path = str(resolved)
+
+    try:
+        proc = subprocess.run(
+            ["bd", "show", clean_id, "--json"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return (None, str(exc))
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"bd show exited with code {proc.returncode}").strip()
+        return (None, err)
+
+    parsed = _extract_json(proc.stdout)
+    if parsed is None:
+        if proc.stdout.strip():
+            return (None, "malformed JSON from bd show")
+        return (None, "empty output from bd show")
+
+    raw = _extract_single_issue_dict(parsed)
+    if raw is None:
+        return (None, f"issue {clean_id} not found in bd show output")
+
+    dependencies = _normalize_dep_tuple(
+        raw,
+        (("dependencies", ""), ("blocked_by", "blocked_by"), ("blocks", "blocks")),
+    )
+    dependents = _normalize_dep_tuple(raw, (("dependents", ""),))
+    dep_count = _parse_int(raw.get("dependency_count"), len(dependencies))
+    dept_count = _parse_int(raw.get("dependent_count"), len(dependents))
+
+    detail = BeadDetail(
+        id=str(raw.get("id") or clean_id),
+        title=str(raw.get("title") or ""),
+        status=str(raw.get("status") or ""),
+        priority=_parse_priority(raw.get("priority"), 2),
+        issue_type=str(raw.get("issue_type") or "task"),
+        owner=str(raw.get("owner") or ""),
+        assignee=str(raw.get("assignee") or ""),
+        created_at=str(raw.get("created_at") or ""),
+        updated_at=str(raw.get("updated_at") or ""),
+        created_by=str(raw.get("created_by") or ""),
+        description=str(raw.get("description") or ""),
+        notes=str(raw.get("notes") or ""),
+        design=str(raw.get("design") or ""),
+        acceptance_criteria=str(raw.get("acceptance_criteria") or ""),
+        labels=_normalize_labels(raw.get("labels")),
+        dependencies=dependencies,
+        dependents=dependents,
+        dependency_count=dep_count,
+        dependent_count=dept_count,
+        comment_count=_parse_int(raw.get("comment_count"), 0),
+        repo=repo_name,
+        repo_path=repo_path,
+    )
+    return (detail, None)
 
 
 def collect_local_beads(

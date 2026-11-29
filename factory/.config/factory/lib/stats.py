@@ -677,3 +677,55 @@ def render_stats(report: Mapping[str, Any], *, group_by: str | None = None) -> s
             )
 
     return "\n".join(lines)
+
+
+def build_pipeline_snapshot(
+    ledger: FactoryLedger,
+    *,
+    since: float | None = None,
+    repo: str | None = None,
+    calibration_log: Path | None = DEFAULT_CALIBRATION_LOG,
+    active_gates: Mapping[str, bool] | None = None,
+    include_jev: bool = True,
+    beads_snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a JSON-serializable pipeline snapshot for stats-tracking consumers."""
+    stats_report = compute_stats(
+        ledger,
+        since=since,
+        repo=repo,
+        calibration_log=calibration_log,
+        active_gates=active_gates,
+        include_jev=include_jev,
+    )
+    active_lanes = ledger.list_lanes(active_only=True)
+    if repo:
+        resolved_path = Path(repo).expanduser().resolve()
+        resolved_repo = str(resolved_path)
+        active_lanes = [
+            ln
+            for ln in active_lanes
+            if ln.repo_name == repo or ln.repo_root == resolved_repo or ln.repo_root == repo
+        ]
+
+    beads_summary: dict[str, Any] | None = None
+    if beads_snapshot is not None:
+        issues = beads_snapshot.get("issues") or []
+        status_counts = dict(beads_snapshot.get("status_counts") or {})
+        errors = beads_snapshot.get("errors") or {}
+        beads_summary = {
+            "repos_scanned": int(beads_snapshot.get("repos_scanned") or 0),
+            "repos_with_beads": int(beads_snapshot.get("repos_with_beads") or 0),
+            "status_counts": {str(k): int(v) for k, v in status_counts.items()},
+            "open_total": len(issues),
+            "error_count": len(errors),
+        }
+
+    return {
+        "schema_version": 1,
+        "generated_at": round(time.time(), 3),
+        "stats": stats_report,
+        "wiki_lock": ledger.lock_status("wiki"),
+        "active_lanes": [ln.to_dict() for ln in active_lanes],
+        "beads_summary": beads_summary,
+    }

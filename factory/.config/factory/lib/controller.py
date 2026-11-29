@@ -1935,28 +1935,78 @@ class FactoryController:
         self.ledger.record_event("lane_cleaned", result, lane_id=lane.lane_id)
         return result
 
-    def render_board(self) -> str:
+    @staticmethod
+    def _clamp_board_line(line: str, width: int | None) -> str:
+        if width is None:
+            return line
+        max_w = max(1, width)
+        if len(line) <= max_w:
+            return line
+        if max_w <= 3:
+            return line[:max_w]
+        return line[: max_w - 3] + "..."
+
+    def render_board(self, *, width: int | None = None, max_rows: int | None = None) -> str:
         lanes = self.ledger.list_lanes(active_only=False)
         wiki_lock = self.ledger.lock_status("wiki")
         kpis_line = render_compact_kpis(compute_stats(self.ledger, include_jev=False))
-        lines = [
-            f"=== WORKDAY AGENT FACTORY ({self.ledger.active_lane_count()}/{self.max_lanes} active) ===",
+        header_title = f"=== WORKDAY AGENT FACTORY ({self.ledger.active_lane_count()}/{self.max_lanes} active) ==="
+        lock_line = (
             f"Wiki Lock: {wiki_lock['holder'] if wiki_lock else 'free'} | "
-            f"Jev Active: {', '.join(k for k, v in self.jev.active_gates.items() if v) or 'none'}",
-            kpis_line,
+            f"Jev Active: {', '.join(k for k, v in self.jev.active_gates.items() if v) or 'none'}"
+        )
+
+        if width is None:
+            col_header = f"{'LANE':<24} {'STAGE':<10} {'STATUS':<14} {'PANES':<5} {'MODEL':<24} {'REP':<3} {'ELAPSED':<8} BLOCKER"
+            divider = "-" * 112
+        elif width >= 105:
+            col_header = f"{'LANE':<24} {'STAGE':<10} {'STATUS':<14} {'PANES':<5} {'MODEL':<24} {'REP':<3} {'ELAPSED':<8} BLOCKER"
+            divider = "-" * min(width, 112)
+        elif width >= 72:
+            col_header = f"{'LANE':<18} {'STAGE':<9} {'STATUS':<12} {'MODEL':<16} {'REP':<3} {'ELAPSED':<7} BLOCKER"
+            divider = "-" * width
+        else:
+            col_header = f"{'LANE':<16} {'STAGE':<9} {'STATUS':<12} {'REP':<3} ELAPSED"
+            divider = "-" * max(1, width)
+
+        lines = [
+            self._clamp_board_line(header_title, width),
+            self._clamp_board_line(lock_line, width),
+            self._clamp_board_line(kpis_line, width),
             "",
-            f"{'LANE':<24} {'STAGE':<10} {'STATUS':<14} {'PANES':<5} {'MODEL':<24} {'REP':<3} {'ELAPSED':<8} BLOCKER",
-            "-" * 112,
+            self._clamp_board_line(col_header, width),
+            self._clamp_board_line(divider, width),
         ]
+
+        visible_lanes = lanes[:max_rows] if (max_rows is not None and max_rows > 0) else lanes
         now = time.time()
-        for ln in lanes:
+        for ln in visible_lanes:
             elapsed_s = int((ln.completed_at or now) - ln.created_at)
             mins, secs = divmod(max(0, elapsed_s), 60)
-            lines.append(
-                f"{ln.lane_id[:24]:<24} {ln.stage:<10} {ln.status:<14} {ln.lane_count:<5} "
-                f"{ln.builder_model[:24]:<24} {ln.repair_rounds:<3} {mins:02d}m{secs:02d}s   "
-                f"{(ln.blocker_summary or '')[:32]}"
-            )
+            elapsed_str = f"{mins:02d}m{secs:02d}s"
+            blocker = (ln.blocker_summary or "").replace("\r", " ").replace("\n", " ")
+            if width is None or width >= 105:
+                row = (
+                    f"{ln.lane_id[:24]:<24} {ln.stage:<10} {ln.status:<14} {ln.lane_count:<5} "
+                    f"{ln.builder_model[:24]:<24} {ln.repair_rounds:<3} {elapsed_str:<8} "
+                    f"{blocker[:32]}"
+                )
+            elif width >= 72:
+                row = (
+                    f"{ln.lane_id[:18]:<18} {ln.stage[:9]:<9} {ln.status[:12]:<12} "
+                    f"{ln.builder_model[:16]:<16} {ln.repair_rounds:<3} {elapsed_str:<7} "
+                    f"{blocker[:16]}"
+                )
+            else:
+                row = (
+                    f"{ln.lane_id[:16]:<16} {ln.stage[:9]:<9} {ln.status[:12]:<12} "
+                    f"{ln.repair_rounds:<3} {elapsed_str}"
+                )
+            lines.append(self._clamp_board_line(row, width))
+
         if not lanes:
-            lines.append("(no lanes yet — run: factory-ctl spawn <repo> <issue-id>)")
+            lines.append(self._clamp_board_line("(no lanes yet — run: factory-ctl spawn <repo> <issue-id>)", width))
+        elif max_rows is not None and max_rows > 0 and len(lanes) > max_rows:
+            remaining = len(lanes) - max_rows
+            lines.append(self._clamp_board_line(f"... +{remaining} more", width))
         return "\n".join(lines)

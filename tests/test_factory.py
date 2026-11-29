@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any
 
@@ -32,17 +33,20 @@ from lib.artifacts import (  # noqa: E402
     write_json,
 )
 from lib.beads import (  # noqa: E402
+    BeadDetail,
     BeadIssue,
     _extract_json,
     collect_local_beads,
     discover_local_bead_repos,
     format_updated_date,
+    get_bead_detail,
     list_open_beads,
     pick_item,
     render_beads_board,
 )
 from lib.controller import FactoryController, _make_lane_id  # noqa: E402
 from lib.herdr_client import HerdrClient, HerdrError  # noqa: E402
+from lib.hq_tui import HqTuiState, _sync_terminal_size, handle_key, render_hq_tui_frame  # noqa: E402
 from lib.jev_questions import (  # noqa: E402
     MODEL_BUILDER_DEFAULT,
     MODEL_BUILDER_FAST,
@@ -50,9 +54,9 @@ from lib.jev_questions import (  # noqa: E402
     load_jevgate,
     load_typesafe_api_key,
 )
-from lib.ledger import FactoryLedger  # noqa: E402
+from lib.ledger import EventRecord, FactoryLedger, LaneRecord  # noqa: E402
 from lib.repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy  # noqa: E402
-from lib.stats import compute_stats, parse_since, render_compact_kpis, render_stats  # noqa: E402
+from lib.stats import build_pipeline_snapshot, compute_stats, parse_since, render_compact_kpis, render_stats  # noqa: E402
 
 
 class FakeHerdr(HerdrClient):
@@ -1815,6 +1819,403 @@ class TestLocalBeadsTracker(unittest.TestCase):
         self.assertTrue(all(len(line) <= target_width for line in lines), f"Line exceeded {target_width}: {[len(l) for l in lines]}")
         self.assertTrue(lines[0].startswith("Beads Tracker (localhost)"))
         self.assertTrue(lines[-1].startswith("... +14 more"))
+
+
+class TestBeadDetailAndSnapshot(unittest.TestCase):
+    def test_get_bead_detail_array_with_note_and_normalization(self) -> None:
+        payload = json.dumps(
+            [
+                {
+                    "id": "dotfiles-9i4",
+                    "title": "Interactive TUI",
+                    "status": "in_progress",
+                    "priority": 1,
+                    "issue_type": "feature",
+                    "owner": "linroot",
+                    "assignee": "builder",
+                    "created_at": "2026-11-29T10:00:00Z",
+                    "updated_at": "2026-11-29T11:00:00Z",
+                    "description": "Full bead description",
+                    "notes": "Important note",
+                    "acceptance_criteria": "Must fit pane width",
+                    "labels": [{"name": "tui"}, "factory"],
+                    "dependencies": [{"id": "dotfiles-100", "title": "Base", "type": "blocks"}],
+                }
+            ]
+        ) + "\nNOTE: bd --json output format will change in v2.0\n"
+        fake_proc = subprocess.CompletedProcess(args=["bd"], returncode=0, stdout=payload, stderr="")
+        with mock.patch("lib.beads.subprocess.run", return_value=fake_proc):
+            detail, err = get_bead_detail("/tmp/dotfiles", "dotfiles-9i4")
+
+        self.assertIsNone(err)
+        assert detail is not None
+        self.assertEqual(detail.id, "dotfiles-9i4")
+        self.assertEqual(detail.priority, 1)
+        self.assertEqual(detail.notes, "Important note")
+        self.assertEqual(detail.acceptance_criteria, "Must fit pane width")
+        self.assertEqual(detail.labels, ("tui", "factory"))
+        self.assertEqual(detail.dependencies, ("blocks: dotfiles-100 - Base",))
+        self.assertEqual(detail.dependency_count, 1)
+
+    def test_get_bead_detail_dict_and_error_cases(self) -> None:
+        dict_proc = subprocess.CompletedProcess(
+            args=["bd"],
+            returncode=0,
+            stdout=json.dumps({"issues": [{"id": "dotfiles-1", "title": "Env", "status": "open"}]}),
+            stderr="",
+        )
+        with mock.patch("lib.beads.subprocess.run", return_value=dict_proc):
+            detail, err = get_bead_detail("/tmp/dotfiles", "dotfiles-1")
+        self.assertIsNone(err)
+        assert detail is not None
+        self.assertEqual(detail.id, "dotfiles-1")
+
+        fail_proc = subprocess.CompletedProcess(args=["bd"], returncode=1, stdout="", stderr="issue not found")
+        with mock.patch("lib.beads.subprocess.run", return_value=fail_proc):
+            detail2, err2 = get_bead_detail("/tmp/dotfiles", "missing-1")
+        self.assertIsNone(detail2)
+        self.assertIn("issue not found", err2 or "")
+
+        bad_json = subprocess.CompletedProcess(args=["bd"], returncode=0, stdout="{broken", stderr="")
+        with mock.patch("lib.beads.subprocess.run", return_value=bad_json):
+            detail3, err3 = get_bead_detail("/tmp/dotfiles", "dotfiles-1")
+        self.assertIsNone(detail3)
+        self.assertIn("malformed JSON", err3 or "")
+
+    def test_build_pipeline_snapshot_json_serializable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            ledger.create_lane(
+                lane_id="dotfiles-9i4",
+                issue_id="dotfiles-9i4",
+                repo_root="/tmp/dotfiles",
+                repo_name="dotfiles",
+                worktree_path="/tmp/wt/dotfiles-9i4",
+                branch="factory/dotfiles-9i4",
+                base_branch="main",
+                base_sha="abc123",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+            )
+            beads_snap = {
+                "repos_scanned": 2,
+                "repos_with_beads": 1,
+                "status_counts": {"in_progress": 1, "open": 2},
+                "issues": [1, 2, 3],
+                "errors": {},
+            }
+            snap = build_pipeline_snapshot(ledger, include_jev=False, beads_snapshot=beads_snap)
+            encoded = json.dumps(snap)
+            decoded = json.loads(encoded)
+            self.assertEqual(decoded["schema_version"], 1)
+            self.assertIn("stats", decoded)
+            self.assertEqual(len(decoded["active_lanes"]), 1)
+            self.assertEqual(decoded["beads_summary"]["open_total"], 3)
+            self.assertEqual(decoded["beads_summary"]["repos_scanned"], 2)
+
+
+class TestHqTui(unittest.TestCase):
+    def _sample_state(self) -> HqTuiState:
+        issues = [
+            BeadIssue(
+                id="dotfiles-9i4",
+                title="Interactive curses TUI for factory-hq",
+                status="in_progress",
+                priority=1,
+                updated_at="2026-11-29T12:00:00Z",
+                description="Upgrade beads-watch with dropdowns",
+                repo="dotfiles",
+                repo_path="/tmp/dotfiles",
+            ),
+            BeadIssue(
+                id="ansible-12",
+                title="Rotate staging cert",
+                status="open",
+                priority=2,
+                updated_at="2026-11-29T11:00:00Z",
+                description="TLS renewal",
+                repo="ansible",
+                repo_path="/tmp/ansible",
+            ),
+            BeadIssue(
+                id="dotfiles-99",
+                title="Blocked dependency task",
+                status="blocked",
+                priority=3,
+                updated_at="2026-11-29T10:00:00Z",
+                description="Waiting on upstream",
+                repo="dotfiles",
+                repo_path="/tmp/dotfiles",
+            ),
+        ]
+        lane = LaneRecord(
+            lane_id="dotfiles-9i4",
+            issue_id="dotfiles-9i4",
+            repo_root="/tmp/dotfiles",
+            repo_name="dotfiles",
+            worktree_path="/tmp/wt/dotfiles-9i4",
+            branch="factory/dotfiles-9i4",
+            base_branch="main",
+            base_sha="abc123",
+            delivery_mode="deliver",
+            delivery_style="local_squash_no_ci",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+            workspace_id="w1",
+            orch_pane="p1",
+            brain_pane="p2",
+            build_pane="p3",
+            pi_run_id=None,
+            stage="implement",
+            status="RUNNING",
+            repair_rounds=1,
+            finding_counts={"scope": 1},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha="deadbeef",
+            last_ceo_wake_key=None,
+            blocker_summary=None,
+            created_at=1000.0,
+            updated_at=1100.0,
+            completed_at=None,
+        )
+        return HqTuiState(
+            beads_snapshot={
+                "repos_scanned": 2,
+                "repos_with_beads": 2,
+                "repo_paths": ["/tmp/dotfiles", "/tmp/ansible"],
+                "issues": issues,
+                "status_counts": {"in_progress": 1, "open": 1, "blocked": 1},
+                "errors": {},
+            },
+            lanes=[lane],
+            active_gates={"intake": True},
+        )
+
+    def test_beads_navigation_dropdown_and_linked_lane(self) -> None:
+        state = self._sample_state()
+        frame = render_hq_tui_frame(state, 120, 24, tz=timezone.utc)
+        self.assertEqual(state.selected_key, ("/tmp/dotfiles", "dotfiles-9i4"))
+
+        quit_flag, actions = handle_key(state, "j")
+        self.assertFalse(quit_flag)
+        self.assertEqual(actions, set())
+        self.assertEqual(state.selected_key, ("/tmp/ansible", "ansible-12"))
+
+        handle_key(state, "k")
+        self.assertEqual(state.selected_key, ("/tmp/dotfiles", "dotfiles-9i4"))
+
+        _, actions = handle_key(state, "\n")
+        self.assertIn("fetch_bead_detail", actions)
+        self.assertIn(("/tmp/dotfiles", "dotfiles-9i4"), state.expanded_keys)
+        loading_text = "\n".join(line.text for line in render_hq_tui_frame(state, 120, 24, tz=timezone.utc))
+        self.assertIn("Loading bead details...", loading_text)
+
+        state.detail_loading.discard(("/tmp/dotfiles", "dotfiles-9i4"))
+        state.detail_cache[("/tmp/dotfiles", "dotfiles-9i4")] = BeadDetail(
+            id="dotfiles-9i4",
+            title="Interactive curses TUI for factory-hq",
+            status="in_progress",
+            priority=1,
+            issue_type="feature",
+            owner="linroot",
+            assignee="builder",
+            created_at="2026-11-29T10:00:00Z",
+            updated_at="2026-11-29T12:00:00Z",
+            description="Detailed body text for dropdown",
+            notes="Some bead notes",
+            dependencies=("dotfiles-100 - Base",),
+            dependency_count=1,
+            repo="dotfiles",
+            repo_path="/tmp/dotfiles",
+        )
+        rendered_text = "\n".join(line.text for line in render_hq_tui_frame(state, 120, 30, tz=timezone.utc))
+        self.assertIn("Factory Lane: dotfiles-9i4", rendered_text)
+        self.assertIn("Detailed body text for dropdown", rendered_text)
+        self.assertIn("Some bead notes", rendered_text)
+        self.assertIn("dotfiles-100 - Base", rendered_text)
+
+        handle_key(state, " ")
+        self.assertNotIn(("/tmp/dotfiles", "dotfiles-9i4"), state.expanded_keys)
+
+    def test_beads_filtering_search_status_repo_clear(self) -> None:
+        state = self._sample_state()
+        handle_key(state, "/")
+        self.assertTrue(state.search_mode)
+        for ch in "staging":
+            handle_key(state, ch)
+        handle_key(state, "\n")
+        self.assertFalse(state.search_mode)
+        text = "\n".join(line.text for line in render_hq_tui_frame(state, 100, 20, tz=timezone.utc))
+        self.assertIn("ansible-12", text)
+        self.assertNotIn("dotfiles-9i4", text)
+
+        handle_key(state, "c")
+        self.assertEqual(state.search_query, "")
+
+        handle_key(state, "f")
+        self.assertEqual(state.status_filter, "in_progress")
+        handle_key(state, "R")
+        self.assertEqual(state.repo_filter, "ansible")
+        text_empty = "\n".join(line.text for line in render_hq_tui_frame(state, 100, 20, tz=timezone.utc))
+        self.assertIn("no beads match active filters", text_empty)
+
+        handle_key(state, "\x1b")
+        self.assertIsNone(state.status_filter)
+        self.assertIsNone(state.repo_filter)
+
+    def test_tab_switching_stats_and_lanes_views(self) -> None:
+        state = self._sample_state()
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            state.stats_report = compute_stats(ledger, include_jev=True)
+
+        _, actions = handle_key(state, "2")
+        self.assertEqual(state.active_tab, "stats")
+        self.assertEqual(actions, set())
+        _, actions = handle_key(state, "w")
+        self.assertIn("reload_stats", actions)
+        handle_key(state, "b")
+        stats_text = "\n".join(line.text for line in render_hq_tui_frame(state, 100, 24, tz=timezone.utc))
+        self.assertIn("Pipeline Stats | Window: 24h", stats_text)
+        self.assertIn("Group: model", stats_text)
+
+        handle_key(state, "\t")
+        self.assertEqual(state.active_tab, "lanes")
+        _, actions = handle_key(state, "\n")
+        self.assertIn("fetch_lane_events", actions)
+        state.lane_events_loading.discard("dotfiles-9i4")
+        state.lane_events_cache["dotfiles-9i4"] = [
+            EventRecord(
+                id=1,
+                lane_id="dotfiles-9i4",
+                kind="stage_transition",
+                payload={"from_stage": "plan", "to_stage": "implement"},
+                created_at=1100.0,
+            )
+        ]
+        lanes_text = "\n".join(line.text for line in render_hq_tui_frame(state, 100, 24, tz=timezone.utc))
+        self.assertIn("Branch: factory/dotfiles-9i4 -> main", lanes_text)
+        self.assertIn("stage_transition", lanes_text)
+
+    def test_responsive_viewport_bounds_across_sizes(self) -> None:
+        state = self._sample_state()
+        state.expanded_keys.add(("/tmp/dotfiles", "dotfiles-9i4"))
+        state.detail_cache[("/tmp/dotfiles", "dotfiles-9i4")] = BeadDetail(
+            id="dotfiles-9i4",
+            title="Long title " + ("x" * 120),
+            status="in_progress",
+            description="Long wrapped paragraph " * 12,
+            notes="Notes " * 10,
+            repo="dotfiles",
+            repo_path="/tmp/dotfiles",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            state.stats_report = compute_stats(ledger, include_jev=True)
+        state.expanded_lanes.add("dotfiles-9i4")
+
+        sizes = [(15, 4), (40, 12), (70, 18), (104, 24), (120, 32)]
+        for tab in ("beads", "stats", "lanes"):
+            state.active_tab = tab
+            for width, height in sizes:
+                frame = render_hq_tui_frame(state, width, height, tz=timezone.utc)
+                self.assertLessEqual(len(frame), height, f"{tab} exceeded height at {width}x{height}")
+                self.assertTrue(
+                    all(len(line.text) <= width for line in frame),
+                    f"{tab} exceeded width at {width}x{height}: {[len(l.text) for l in frame]}",
+                )
+
+    def test_sync_terminal_size_resizeterm_on_change(self) -> None:
+        class FakeScr:
+            def __init__(self, dims: tuple[int, int]) -> None:
+                self.dims = dims
+                self.cleared = 0
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return self.dims
+
+            def clear(self) -> None:
+                self.cleared += 1
+
+        scr = FakeScr((24, 80))
+        with mock.patch("lib.hq_tui.curses.resizeterm") as mock_resize:
+            dims_same = _sync_terminal_size(scr, get_term_size=lambda: os.terminal_size((80, 24)))
+            self.assertEqual(dims_same, (24, 80))
+            mock_resize.assert_not_called()
+            self.assertEqual(scr.cleared, 0)
+
+            dims_new = _sync_terminal_size(scr, get_term_size=lambda: os.terminal_size((110, 32)))
+            self.assertEqual(dims_new, (32, 110))
+            mock_resize.assert_called_once_with(32, 110)
+            self.assertEqual(scr.cleared, 1)
+
+    def test_sync_terminal_size_ignores_stale_env_lines_columns(self) -> None:
+        class FakeScr:
+            def __init__(self, dims: tuple[int, int]) -> None:
+                self.dims = dims
+                self.cleared = 0
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return self.dims
+
+            def clear(self) -> None:
+                self.cleared += 1
+
+        scr = FakeScr((24, 80))
+        with (
+            mock.patch.dict(os.environ, {"LINES": "24", "COLUMNS": "80"}, clear=False),
+            mock.patch("lib.hq_tui.os.get_terminal_size", return_value=os.terminal_size((132, 40))),
+            mock.patch("lib.hq_tui.curses.resizeterm") as mock_resize,
+        ):
+            dims = _sync_terminal_size(scr)
+            self.assertEqual(dims, (40, 132))
+            mock_resize.assert_called_once_with(40, 132)
+            self.assertEqual(scr.cleared, 1)
+
+
+class TestResponsiveBoard(unittest.TestCase):
+    def test_render_board_responsive_widths_and_max_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            for idx in range(5):
+                lane_id = f"dotfiles-{idx:03d}-very-long-lane-name"
+                ledger.create_lane(
+                    lane_id=lane_id,
+                    issue_id=f"dotfiles-{idx:03d}",
+                    repo_root="/tmp/dotfiles",
+                    repo_name="dotfiles",
+                    worktree_path=f"/tmp/wt/{idx}",
+                    branch=f"factory/dotfiles-{idx:03d}",
+                    base_branch="main",
+                    base_sha="abc123",
+                    delivery_mode="deliver",
+                    delivery_style="local_squash_no_ci",
+                    lane_count=2,
+                    builder_model="gemini-4-hydrogen-medium",
+                )
+                ledger.update_lane(lane_id, blocker_summary="waiting on long blocker " + ("z" * 40))
+
+            ctl = FactoryController(ledger=ledger, herdr=FakeHerdr(), dry_run=True)
+            unbounded = ctl.render_board()
+            self.assertIn("WORKDAY AGENT FACTORY", unbounded)
+            self.assertIn("dotfiles-004", unbounded)
+
+            for width, max_rows in ((60, 3), (88, 2), (120, 4)):
+                rendered = ctl.render_board(width=width, max_rows=max_rows)
+                lines = rendered.splitlines()
+                self.assertTrue(all(len(line) <= width for line in lines), f"Overflow at width={width}")
+                self.assertTrue(lines[-1].startswith("... +"))
+
+            for term_lines in (6, 10, 14):
+                board = ctl.render_board(width=70, max_rows=max(1, term_lines - 7))
+                clamped = board.splitlines()[: max(1, term_lines)]
+                self.assertLessEqual(len(clamped), term_lines)
+                self.assertTrue(clamped[0].startswith("=== WORKDAY AGENT FACTORY"))
 
 
 if __name__ == "__main__":
