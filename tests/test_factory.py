@@ -788,6 +788,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
 
             orig_build = ledger.get_lane(lane.lane_id).build_pane
             orig_brain = ledger.get_lane(lane.lane_id).brain_pane
+            splits_before_rot = len([c for c in herdr.calls if c[0] == "pane_split"])
 
             for idx in range(1, 4):
                 (Path(lane.worktree_path) / "app.py").write_text(f"def greet():\n    return 'r{idx}'\n", encoding="utf-8")
@@ -813,6 +814,8 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             closed_panes = [c[1][0] for c in herdr.calls if c[0] == "pane_close"]
             self.assertIn(orig_build, closed_panes)
             self.assertIn(orig_brain, closed_panes)
+            rot_split_targets = [c[1][0] for c in herdr.calls if c[0] == "pane_split"][splits_before_rot:]
+            self.assertEqual(rot_split_targets, [orig_brain, orig_build])
 
             write_json(fdir / "blocker.json", {"failure": "temp"})
             pf_blocked = preflight_candidate(lane.worktree_path, write_artifact=False)

@@ -1178,17 +1178,12 @@ class FactoryController:
         if not self.dry_run and not self.herdr.is_inside_herdr():
             return lane, False
         old_pane = lane.build_pane if role == "build" else lane.brain_pane
-        anchor = (
-            (lane.orch_pane or lane.brain_pane)
-            if role == "build"
-            else (lane.orch_pane or lane.build_pane)
-        )
-        if not old_pane or not anchor:
+        if not old_pane:
             return lane, False
         direction = "down" if (lane.lane_count == 3 and role == "build") else "right"
         wt_path = Path(lane.worktree_path)
         try:
-            split = self.herdr.pane_split(anchor, direction=direction, cwd=str(wt_path), focus=False)
+            split = self.herdr.pane_split(old_pane, direction=direction, cwd=str(wt_path), focus=False)
             new_pane = _extract_pane_id(split)
             if not new_pane:
                 return lane, False
