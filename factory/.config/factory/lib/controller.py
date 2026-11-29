@@ -76,6 +76,50 @@ def _read_beads_issue(repo_root: Path, issue_id: str) -> dict[str, Any]:
     return {}
 
 
+def _find_existing_worktree(repo_root: Path, issue_id: str) -> tuple[Path, str] | None:
+    """Find an existing live linked worktree matching this issue's branch."""
+    proc = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    slug = _slug(issue_id)
+    want_branches = {
+        f"factory/{slug}",
+        f"factory/{issue_id}",
+        f"task/{issue_id}",
+        f"task/{slug}",
+    }
+    root_resolved = repo_root.resolve()
+    cur_path: Path | None = None
+    cur_branch: str | None = None
+    prunable = False
+    entries: list[tuple[Path, str, bool]] = []
+    for raw in proc.stdout.splitlines() + [""]:
+        line = raw.strip()
+        if not line:
+            if cur_path and cur_branch:
+                entries.append((cur_path, cur_branch, prunable))
+            cur_path, cur_branch, prunable = None, None, False
+            continue
+        if line.startswith("worktree "):
+            cur_path = Path(line[9:].strip()).resolve()
+        elif line.startswith("branch refs/heads/"):
+            cur_branch = line[len("branch refs/heads/") :].strip()
+        elif line.startswith("prunable"):
+            prunable = True
+    for wt_path, branch, is_prunable in entries:
+        if is_prunable or wt_path == root_resolved or not wt_path.exists():
+            continue
+        if branch in want_branches:
+            return wt_path, branch
+    return None
+
+
 def _extract_pane_id(payload: dict[str, Any]) -> str | None:
     res = payload.get("result", payload)
     if not isinstance(res, dict):
@@ -281,42 +325,14 @@ class FactoryController:
         build_pane: str | None = None
 
         if root_pane:
-            if lane_count == 3:
-                orch_pane = root_pane
-                split_brain = self.herdr.pane_split(orch_pane, direction="right", cwd=str(wt_path), focus=False)
-                brain_pane = _extract_pane_id(split_brain)
-                split_build = self.herdr.pane_split(orch_pane, direction="down", cwd=str(wt_path), focus=False)
-                build_pane = _extract_pane_id(split_build)
-            else:
-                brain_pane = root_pane
-                split_build = self.herdr.pane_split(brain_pane, direction="right", cwd=str(wt_path), focus=False)
-                build_pane = _extract_pane_id(split_build)
-
-            if orch_pane:
-                orch_name = _agent_name("orch", lane_id)
-                self.herdr.agent_start(
-                    orch_name,
-                    kind="agy",
-                    pane_id=orch_pane,
-                    args=["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "accept-edits"],
-                )
-            if brain_pane:
-                brain_name = _agent_name("brain", lane_id)
-                self.herdr.agent_start(
-                    brain_name,
-                    kind="agy",
-                    pane_id=brain_pane,
-                    args=["--model", MODEL_BRAIN, "--effort", "high", "--mode", "accept-edits"],
-                )
-            if build_pane:
-                build_name = _agent_name("build", lane_id)
-                self.herdr.agent_start(
-                    build_name,
-                    kind="agy",
-                    pane_id=build_pane,
-                    args=["--model", builder_model, "--effort", builder_effort, "--mode", "accept-edits"],
-                )
-
+            orch_pane, brain_pane, build_pane = self._start_lane_panes(
+                lane_id=lane_id,
+                wt_path=wt_path,
+                root_pane=root_pane,
+                lane_count=lane_count,
+                builder_model=builder_model,
+                builder_effort=builder_effort,
+            )
             if orch_pane:
                 self.herdr.agent_prompt(
                     _agent_name("orch", lane_id),
@@ -351,6 +367,258 @@ class FactoryController:
         )
         self.ledger.record_event("lane_spawned", task_payload, lane_id=lane_id)
         return lane
+
+    def _start_lane_panes(
+        self,
+        *,
+        lane_id: str,
+        wt_path: Path,
+        root_pane: str,
+        lane_count: int,
+        builder_model: str,
+        builder_effort: str,
+    ) -> tuple[str | None, str | None, str | None]:
+        orch_pane: str | None = None
+        brain_pane: str | None = None
+        build_pane: str | None = None
+        if lane_count == 3:
+            orch_pane = root_pane
+            split_brain = self.herdr.pane_split(orch_pane, direction="right", cwd=str(wt_path), focus=False)
+            brain_pane = _extract_pane_id(split_brain)
+            split_build = self.herdr.pane_split(orch_pane, direction="down", cwd=str(wt_path), focus=False)
+            build_pane = _extract_pane_id(split_build)
+        else:
+            brain_pane = root_pane
+            split_build = self.herdr.pane_split(brain_pane, direction="right", cwd=str(wt_path), focus=False)
+            build_pane = _extract_pane_id(split_build)
+
+        if orch_pane:
+            self.herdr.agent_start(
+                _agent_name("orch", lane_id),
+                kind="agy",
+                pane_id=orch_pane,
+                args=["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "accept-edits"],
+            )
+        if brain_pane:
+            self.herdr.agent_start(
+                _agent_name("brain", lane_id),
+                kind="agy",
+                pane_id=brain_pane,
+                args=["--model", MODEL_BRAIN, "--effort", "high", "--mode", "accept-edits"],
+            )
+        if build_pane:
+            self.herdr.agent_start(
+                _agent_name("build", lane_id),
+                kind="agy",
+                pane_id=build_pane,
+                args=["--model", builder_model, "--effort", builder_effort, "--mode", "accept-edits"],
+            )
+        return orch_pane, brain_pane, build_pane
+
+    def find_lane(self, target: str, *, repo_root: Path | None = None) -> LaneRecord | None:
+        direct = self.ledger.get_lane(target)
+        if direct is not None and direct.status != "CLEANED":
+            return direct
+        resolved_root = str(repo_root.resolve()) if repo_root else None
+        for ln in reversed(self.ledger.list_lanes(active_only=False)):
+            if ln.status == "CLEANED":
+                continue
+            if ln.issue_id == target and (resolved_root is None or ln.repo_root == resolved_root):
+                return ln
+        return None
+
+    def _resume_nudge(self, lane: LaneRecord) -> tuple[str | None, str]:
+        fdir = Path(lane.worktree_path) / FACTORY_DIR_NAME
+        if (fdir / "blocker.json").exists():
+            if lane.orch_pane:
+                return _agent_name("orch", lane.lane_id), f"Load {self.prompts_dir / 'orchestrator.md'}. Read {fdir / 'blocker.json'} resume"
+            return _agent_name("brain", lane.lane_id), f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'blocker.json'} resume"
+        if lane.stage == "implement":
+            artifact = fdir / "review.md" if lane.repair_rounds > 0 and (fdir / "review.md").exists() else fdir / "plan.md"
+            verb = "repair" if lane.repair_rounds > 0 else "implement"
+            return _agent_name("build", lane.lane_id), f"Load {self.prompts_dir / 'builder.md'}. Read {artifact} {verb}"
+        if lane.stage == "review":
+            return _agent_name("brain", lane.lane_id), f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'diff.patch'} review"
+        if lane.stage == "deliver":
+            return _agent_name("build", lane.lane_id), f"Load {self.prompts_dir / 'builder.md'}. Read {fdir / 'review.md'} deliver"
+        if lane.stage == "closeout":
+            return _agent_name("brain", lane.lane_id), f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'delivery.json'} closeout"
+        if lane.orch_pane:
+            return _agent_name("orch", lane.lane_id), f"Load {self.prompts_dir / 'orchestrator.md'}. Read {fdir / 'task.json'} resume"
+        return _agent_name("brain", lane.lane_id), f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'task.json'} plan"
+
+    def resume(
+        self,
+        target: str,
+        *,
+        repo_path: str | Path | None = None,
+        focus: bool = True,
+        requested_mode: str = "auto",
+        lanes_opt: str = "auto",
+        worktree_base_dir: Path | None = None,
+        use_herdr_worktree: bool = True,
+    ) -> dict[str, Any]:
+        """Resume an existing factory lane or adopt/spawn a lane for an existing Bead."""
+        repo_root: Path | None = None
+        if repo_path is not None:
+            try:
+                repo_root = Path(resolve_repo_policy(repo_path).repo_root)
+            except ValueError:
+                repo_root = None
+
+        lane = self.find_lane(target, repo_root=repo_root)
+        if lane is not None:
+            wt_path = Path(lane.worktree_path)
+            if not wt_path.exists():
+                raise RuntimeError(
+                    f"Worktree for lane {lane.lane_id} is missing at {wt_path}; inspect git worktree list before recreating."
+                )
+            live_names: set[str] = set()
+            if not self.dry_run and self.herdr.is_inside_herdr():
+                try:
+                    for agent in self.herdr.agent_list():
+                        if isinstance(agent, dict) and agent.get("name"):
+                            live_names.add(str(agent["name"]))
+                except Exception:
+                    pass
+            expected = [_agent_name("brain", lane.lane_id), _agent_name("build", lane.lane_id)]
+            if lane.lane_count == 3:
+                expected.append(_agent_name("orch", lane.lane_id))
+            all_alive = bool(live_names) and all(name in live_names for name in expected)
+            reopened = False
+            if not all_alive and (self.dry_run or self.herdr.is_inside_herdr()):
+                wt_res = self.herdr.worktree_open(
+                    cwd=lane.repo_root,
+                    path=str(wt_path),
+                    branch=lane.branch,
+                    label=lane.lane_id,
+                    focus=focus,
+                )
+                ws_id = _extract_workspace_id(wt_res) or lane.workspace_id
+                root_pane = _extract_pane_id(wt_res)
+                if root_pane:
+                    effort = "low" if lane.builder_model.endswith("-low") else "medium"
+                    orch_p, brain_p, build_p = self._start_lane_panes(
+                        lane_id=lane.lane_id,
+                        wt_path=wt_path,
+                        root_pane=root_pane,
+                        lane_count=lane.lane_count,
+                        builder_model=lane.builder_model,
+                        builder_effort=effort,
+                    )
+                    lane = self.ledger.update_lane(
+                        lane.lane_id,
+                        workspace_id=ws_id,
+                        orch_pane=orch_p,
+                        brain_pane=brain_p,
+                        build_pane=build_p,
+                        status="RUN" if lane.status not in ("DONE", "CLEANED") else lane.status,
+                    )
+                    reopened = True
+
+            nudge_target, nudge_text = self._resume_nudge(lane)
+            if nudge_target and lane.status not in ("DONE", "CLEANED"):
+                self.herdr.agent_prompt(nudge_target, nudge_text, wait=False)
+            self.ledger.record_event("lane_resumed", {"reopened": reopened, "nudge_target": nudge_target}, lane_id=lane.lane_id)
+            return {"action": "resumed_lane", "reopened": reopened, "lane": lane.to_dict()}
+
+        if repo_path is None:
+            raise RuntimeError(f"No factory lane found for '{target}', and no git repository was specified.")
+        policy = resolve_repo_policy(repo_path)
+        repo_root = Path(policy.repo_root)
+        existing_wt = _find_existing_worktree(repo_root, target)
+        if existing_wt is not None:
+            wt_path, branch = existing_wt
+            if self.ledger.active_lane_count() >= self.max_lanes:
+                raise RuntimeError(
+                    f"Concurrency cap reached ({self.max_lanes} active lanes). Drain or finish a lane first."
+                )
+            beads = _read_beads_issue(repo_root, target)
+            title = str(beads.get("title") or target)
+            body = str(beads.get("description") or "")
+            delivery_mode = effective_delivery_mode(policy, requested_mode)
+            base_sha = _git_output(repo_root, "rev-parse", "HEAD")
+            lane_count = int(lanes_opt) if lanes_opt in ("2", "3") else 2
+            builder_model = MODEL_BUILDER_DEFAULT
+            lane_id = f"{_slug(policy.repo_name)}-{_slug(target)}"
+            fdir = factory_dir(wt_path)
+            if not (fdir / "task.json").exists():
+                write_json(fdir / "task.json", {
+                    "lane_id": lane_id,
+                    "issue_id": target,
+                    "title": title,
+                    "body": body,
+                    "repo_root": str(repo_root),
+                    "repo_name": policy.repo_name,
+                    "worktree_path": str(wt_path),
+                    "branch": branch,
+                    "base_branch": policy.default_branch,
+                    "base_sha": base_sha,
+                    "delivery_mode": delivery_mode,
+                    "repo_policy": policy.to_dict(),
+                    "lanes": lane_count,
+                    "builder_model": builder_model,
+                    "builder_effort": "medium",
+                    "budgets": {
+                        "max_repairs_per_finding": MAX_REPAIRS_PER_FINDING,
+                        "max_total_rounds": MAX_TOTAL_ROUNDS,
+                        "rotate_after_round": ROTATE_AFTER_ROUND,
+                    },
+                })
+            ws_id: str | None = None
+            orch_p = brain_p = build_p = None
+            if self.dry_run or self.herdr.is_inside_herdr():
+                wt_res = self.herdr.worktree_open(
+                    cwd=str(repo_root),
+                    path=str(wt_path),
+                    branch=branch,
+                    label=lane_id,
+                    focus=focus,
+                )
+                ws_id = _extract_workspace_id(wt_res)
+                root_pane = _extract_pane_id(wt_res)
+                if root_pane:
+                    orch_p, brain_p, build_p = self._start_lane_panes(
+                        lane_id=lane_id,
+                        wt_path=wt_path,
+                        root_pane=root_pane,
+                        lane_count=lane_count,
+                        builder_model=builder_model,
+                        builder_effort="medium",
+                    )
+            lane = self.ledger.create_lane(
+                lane_id=lane_id,
+                issue_id=target,
+                repo_root=str(repo_root),
+                repo_name=policy.repo_name,
+                worktree_path=str(wt_path),
+                branch=branch,
+                base_branch=policy.default_branch,
+                base_sha=base_sha,
+                delivery_mode=delivery_mode,
+                delivery_style=policy.delivery_style,
+                lane_count=lane_count,
+                builder_model=builder_model,
+                workspace_id=ws_id,
+                orch_pane=orch_p,
+                brain_pane=brain_p,
+                build_pane=build_p,
+            )
+            nudge_target, nudge_text = self._resume_nudge(lane)
+            if nudge_target:
+                self.herdr.agent_prompt(nudge_target, nudge_text, wait=False)
+            self.ledger.record_event("worktree_adopted", {"worktree": str(wt_path), "branch": branch}, lane_id=lane_id)
+            return {"action": "adopted_worktree", "reopened": True, "lane": lane.to_dict()}
+
+        spawned = self.spawn(
+            repo_root,
+            target,
+            requested_mode=requested_mode,
+            lanes_opt=lanes_opt,
+            worktree_base_dir=worktree_base_dir,
+            use_herdr_worktree=use_herdr_worktree,
+        )
+        return {"action": "spawned_for_resume", "reopened": True, "lane": spawned.to_dict()}
 
     def _wake_ceo(self, lane: LaneRecord, wake_key: str, packet: dict[str, Any], *, notify_user: bool = False) -> bool:
         if lane.last_ceo_wake_key == wake_key:

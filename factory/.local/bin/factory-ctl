@@ -8,7 +8,6 @@ import json
 import os
 import sys
 import threading
-import time
 from pathlib import Path
 
 
@@ -29,11 +28,15 @@ def _bootstrap_lib() -> None:
 _bootstrap_lib()
 
 from lib.artifacts import freeze_candidate  # noqa: E402
+from lib.beads import BeadIssue, create_bead, list_beads, pick_item  # noqa: E402
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.jev_questions import FactoryJevRouter  # noqa: E402
-from lib.ledger import FactoryLedger  # noqa: E402
+from lib.ledger import FactoryLedger, LaneRecord  # noqa: E402
 from lib.repo_policy import resolve_repo_policy  # noqa: E402
+
+STATUS_ICON = {"in_progress": "◐", "open": "○", "blocked": "●"}
+NEW_BEAD_KEY = "__new__"
 
 
 def _make_controller(args: argparse.Namespace) -> FactoryController:
@@ -49,6 +52,53 @@ def _make_controller(args: argparse.Namespace) -> FactoryController:
     )
 
 
+def _short_ts(ts: str) -> str:
+    if not ts:
+        return "          "
+    return ts[:16].replace("T", " ")
+
+
+def _format_bead_label(bead: BeadIssue, lane: LaneRecord | None = None) -> str:
+    icon = STATUS_ICON.get(bead.status, "·")
+    tag = f" [LANE:{lane.stage}/{lane.status}]" if lane else ""
+    ts = _short_ts(bead.updated_at or bead.created_at)
+    return f"{icon} P{bead.priority}  {bead.id:<16}  {ts}  {bead.title[:64]}{tag}"
+
+
+def _resolve_repo_and_issue(args: argparse.Namespace) -> tuple[str, str | None]:
+    explicit_repo = getattr(args, "repo", None)
+    first = getattr(args, "first", None)
+    second = getattr(args, "second", None)
+    if explicit_repo:
+        return explicit_repo, first
+    if first and second:
+        return first, second
+    if first:
+        if Path(first).exists() and Path(first).is_dir():
+            return first, None
+        return ".", first
+    return ".", None
+
+
+def _prompt_new_bead(repo_root: Path) -> BeadIssue | None:
+    try:
+        title = input("New bead title (blank to cancel): ").strip()
+    except EOFError:
+        return None
+    if not title:
+        return None
+    try:
+        prio_raw = input("Priority 0-4 [2]: ").strip() or "2"
+        desc = input("Short description (optional): ").strip()
+    except EOFError:
+        prio_raw, desc = "2", ""
+    try:
+        prio = max(0, min(4, int(prio_raw)))
+    except ValueError:
+        prio = 2
+    return create_bead(repo_root, title, description=desc, priority=prio)
+
+
 def cmd_up(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
     res = ctl.up(hq_cwd=args.cwd)
@@ -58,26 +108,149 @@ def cmd_up(args: argparse.Namespace) -> int:
 
 def cmd_spawn(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
-    repo = args.repo
-    issue = args.issue
-    if args.interactive and (not repo or not issue):
-        repo = repo or input("Repository path [.]: ").strip() or "."
-        issue = issue or input("Beads issue ID: ").strip()
-    if not repo or not issue:
-        print("Provide <repo> and <issue> (or --interactive).", file=sys.stderr)
-        return 2
+    repo_arg, issue = _resolve_repo_and_issue(args)
+    policy = resolve_repo_policy(repo_arg)
+    repo_root = Path(policy.repo_root)
+    title = args.title or ""
+    body = args.body or ""
+
+    if not issue:
+        beads = list_beads(repo_root)
+        lanes_by_issue = {
+            ln.issue_id: ln
+            for ln in ctl.ledger.list_lanes(active_only=False)
+            if ln.status != "CLEANED" and ln.repo_root == str(repo_root)
+        }
+        items: list[tuple[str, str]] = [
+            (NEW_BEAD_KEY, "[+] Create new bead in this repo"),
+        ]
+        bead_map: dict[str, BeadIssue] = {}
+        for b in beads:
+            bead_map[b.id] = b
+            items.append((b.id, _format_bead_label(b, lanes_by_issue.get(b.id))))
+        picked = pick_item(
+            items,
+            prompt=f"Spawn ({policy.repo_name})> ",
+            header=f"Repo: {policy.repo_name} ({policy.delivery_style}) — newest activity first",
+            use_fzf=not args.no_fzf,
+        )
+        if not picked:
+            print("Cancelled.", file=sys.stderr)
+            return 0
+        if picked == NEW_BEAD_KEY:
+            created = _prompt_new_bead(repo_root)
+            if created is None:
+                print("Cancelled.", file=sys.stderr)
+                return 0
+            issue = created.id
+            title = created.title
+            body = created.description
+        else:
+            issue = picked
+            chosen_bead = bead_map.get(issue)
+            if chosen_bead:
+                title = title or chosen_bead.title
+                body = body or chosen_bead.description
+            if issue in lanes_by_issue:
+                res = ctl.resume(
+                    issue,
+                    repo_path=repo_root,
+                    focus=True,
+                    requested_mode=args.mode,
+                    lanes_opt=args.lanes,
+                    worktree_base_dir=Path(args.worktree_dir) if args.worktree_dir else None,
+                    use_herdr_worktree=not args.git_worktree_only,
+                )
+                print(json.dumps(res, indent=2))
+                return 0
+
+    existing = ctl.find_lane(issue, repo_root=repo_root)
+    if existing is not None:
+        res = ctl.resume(
+            existing.lane_id,
+            repo_path=repo_root,
+            focus=True,
+            requested_mode=args.mode,
+            lanes_opt=args.lanes,
+            worktree_base_dir=Path(args.worktree_dir) if args.worktree_dir else None,
+            use_herdr_worktree=not args.git_worktree_only,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
     wt_base = Path(args.worktree_dir) if args.worktree_dir else None
     lane = ctl.spawn(
-        repo,
+        repo_root,
         issue,
-        title=args.title or "",
-        body=args.body or "",
+        title=title,
+        body=body,
         requested_mode=args.mode,
         lanes_opt=args.lanes,
         worktree_base_dir=wt_base,
         use_herdr_worktree=not args.git_worktree_only,
     )
     print(json.dumps(lane.to_dict(), indent=2))
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    repo_root: Path | None = None
+    repo_name = "all repos"
+    if not args.all_repos:
+        try:
+            pol = resolve_repo_policy(args.repo or ".")
+            repo_root = Path(pol.repo_root)
+            repo_name = pol.repo_name
+        except ValueError:
+            repo_root = None
+
+    target = args.target
+    if not target:
+        lanes = [
+            ln
+            for ln in ctl.ledger.list_lanes(active_only=False)
+            if ln.status != "CLEANED" and (repo_root is None or ln.repo_root == str(repo_root))
+        ]
+        lanes.sort(key=lambda ln: ln.updated_at, reverse=True)
+        seen_issues = {ln.issue_id for ln in lanes}
+
+        items: list[tuple[str, str]] = []
+        for ln in lanes:
+            items.append((
+                ln.lane_id,
+                f"[LANE] {ln.lane_id:<22}  {ln.stage:<9} {ln.status:<12}  ({ln.repo_name} / {ln.issue_id})",
+            ))
+        if repo_root is not None:
+            for b in list_beads(repo_root):
+                if b.id in seen_issues:
+                    continue
+                items.append((b.id, f"[BEAD] {_format_bead_label(b)}"))
+
+        if not items:
+            print(f"No resumable lanes or open beads found ({repo_name}).", file=sys.stderr)
+            return 1
+        target = pick_item(
+            items,
+            prompt=f"Resume ({repo_name})> ",
+            header="Select a factory lane or bead to resume (most recently worked first)",
+            use_fzf=not args.no_fzf,
+        )
+        if not target:
+            print("Cancelled.", file=sys.stderr)
+            return 0
+
+    wt_base = Path(args.worktree_dir) if args.worktree_dir else None
+    res = ctl.resume(
+        target,
+        repo_path=repo_root,
+        focus=not args.no_focus,
+        requested_mode=args.mode,
+        lanes_opt=args.lanes,
+        worktree_base_dir=wt_base,
+        use_herdr_worktree=not args.git_worktree_only,
+    )
+    print(json.dumps(res, indent=2))
     return 0
 
 
@@ -196,17 +369,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--cwd", help="Working directory for factory-hq")
     p_up.set_defaults(func=cmd_up)
 
-    p_sp = sub.add_parser("spawn", help="Spawn an isolated task worktree lane")
-    p_sp.add_argument("repo", nargs="?", help="Path to target git repository")
-    p_sp.add_argument("issue", nargs="?", help="Beads issue ID")
+    p_sp = sub.add_parser("spawn", help="Pick or create a bead in the current repo and spawn a task worktree lane")
+    p_sp.add_argument("first", nargs="?", help="Optional issue ID (or repo path when passing both repo and issue)")
+    p_sp.add_argument("second", nargs="?", help="Optional issue ID when first arg is a repo path")
+    p_sp.add_argument("--repo", help="Target git repository path (default: current directory)")
     p_sp.add_argument("--title", help="Override issue title")
     p_sp.add_argument("--body", help="Override issue body")
     p_sp.add_argument("--mode", default="auto", choices=("auto", "local-only", "commit-only", "pr", "deliver"))
     p_sp.add_argument("--lanes", default="auto", choices=("auto", "2", "3"))
     p_sp.add_argument("--worktree-dir", help="Override worktree parent directory")
     p_sp.add_argument("--git-worktree-only", action="store_true", help="Use git worktree add directly")
-    p_sp.add_argument("--interactive", action="store_true", help="Prompt for missing repo/issue")
+    p_sp.add_argument("--no-fzf", action="store_true", help="Use numbered prompt instead of fzf")
     p_sp.set_defaults(func=cmd_spawn)
+
+    p_re = sub.add_parser("resume", help="Pick an existing lane or bead and resume work in Herdr")
+    p_re.add_argument("target", nargs="?", help="Optional lane ID or Beads issue ID (opens picker if omitted)")
+    p_re.add_argument("--repo", help="Target git repository path (default: current directory)")
+    p_re.add_argument("--all-repos", action="store_true", help="List resumable factory lanes across all repos")
+    p_re.add_argument("--mode", default="auto", choices=("auto", "local-only", "commit-only", "pr", "deliver"))
+    p_re.add_argument("--lanes", default="auto", choices=("auto", "2", "3"))
+    p_re.add_argument("--worktree-dir", help="Override worktree parent directory")
+    p_re.add_argument("--git-worktree-only", action="store_true", help="Use git worktree add directly if creating")
+    p_re.add_argument("--no-focus", action="store_true", help="Do not focus the resumed Herdr workspace")
+    p_re.add_argument("--no-fzf", action="store_true", help="Use numbered prompt instead of fzf")
+    p_re.set_defaults(func=cmd_resume)
 
     p_st = sub.add_parser("status", help="Show global multi-repo factory board")
     p_st.add_argument("--json", action="store_true")
@@ -220,7 +406,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wa.set_defaults(func=cmd_watch)
 
     p_po = sub.add_parser("policy", help="Inspect resolved delivery policy for a repo")
-    p_po.add_argument("repo")
+    p_po.add_argument("repo", nargs="?", default=".")
     p_po.set_defaults(func=cmd_policy)
 
     p_fr = sub.add_parser("freeze-candidate", help="Freeze .factory/diff.patch and checks.json")

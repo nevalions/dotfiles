@@ -20,6 +20,7 @@ if str(FACTORY_CFG) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG))
 
 from lib.artifacts import factory_dir, freeze_candidate, parse_review, write_json  # noqa: E402
+from lib.beads import BeadIssue, _extract_json, pick_item  # noqa: E402
 from lib.controller import FactoryController  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.jev_questions import (  # noqa: E402
@@ -56,6 +57,11 @@ class FakeHerdr(HerdrClient):
 
     def worktree_create(self, cwd: str, branch: str, base: str | None = None, label: str | None = None, path: str | None = None, focus: bool = False) -> dict:
         self.calls.append(("worktree_create", (cwd, branch), {"base": base, "label": label, "path": path}))
+        ws = self._next("w")
+        return {"result": {"workspace": {"workspace_id": ws}, "root_pane": {"pane_id": f"{ws}:p1"}}}
+
+    def worktree_open(self, cwd: str, path: str, branch: str | None = None, label: str | None = None, focus: bool = False) -> dict:
+        self.calls.append(("worktree_open", (cwd, path), {"branch": branch, "label": label, "focus": focus}))
         ws = self._next("w")
         return {"result": {"workspace": {"workspace_id": ws}, "root_pane": {"pane_id": f"{ws}:p1"}}}
 
@@ -433,6 +439,64 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertEqual(final.repair_rounds, 3)
             self.assertEqual(final.ceo_wakes, 1)
             self.assertTrue((fdir / "blocker.json").exists())
+
+    def test_beads_sort_order_and_picker_and_resume(self) -> None:
+        raw = 'WARN[0000] dolt warning\n[{"id":"b-1","title":"Old"}]\nNOTE: trailing line\n'
+        parsed = _extract_json(raw)
+        self.assertEqual(parsed, [{"id": "b-1", "title": "Old"}])
+
+        issues = [
+            BeadIssue(id="b-old", title="Older", status="open", priority=1, updated_at="2026-11-28T10:00:00Z"),
+            BeadIssue(id="b-new", title="Newest", status="in_progress", priority=2, updated_at="2026-11-29T15:00:00Z"),
+            BeadIssue(id="b-mid", title="Middle", status="open", priority=0, updated_at="2026-11-29T12:00:00Z"),
+        ]
+        ordered = [i.id for i in sorted(issues, key=lambda b: b.sort_key())]
+        self.assertEqual(ordered, ["b-new", "b-mid", "b-old"])
+
+        from unittest.mock import patch
+        items = [("__new__", "[+] Create new bead"), ("b-new", "Newest"), ("b-mid", "Middle")]
+        with patch("builtins.input", return_value="0"):
+            self.assertEqual(pick_item(items, use_fzf=False), "__new__")
+        with patch("builtins.input", return_value="1"):
+            self.assertEqual(pick_item(items, use_fzf=False), "b-new")
+        with patch("builtins.input", return_value="q"):
+            self.assertIsNone(pick_item(items, use_fzf=False))
+
+        with tempfile.TemporaryDirectory(prefix="factory-resume-") as td:
+            base = Path(td)
+            repo = base / "resume-repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+
+            lane = ctl.spawn(repo, "res-1", title="Resume me", worktree_base_dir=wt_dir)
+            fdir = factory_dir(lane.worktree_path)
+            (fdir / "plan.md").write_text("# Plan\n", encoding="utf-8")
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane.lane_id).stage, "implement")
+
+            herdr.calls.clear()
+            resumed = ctl.resume("res-1", repo_path=repo)
+            self.assertEqual(resumed["action"], "resumed_lane")
+            self.assertTrue(resumed["reopened"])
+            self.assertTrue(any(c[0] == "worktree_open" for c in herdr.calls))
+            prompts = [c[1] for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertTrue(any("plan.md implement" in text for _, text in prompts))
+
+            pre_wt = wt_dir / "manual-res-2"
+            subprocess.run(["git", "worktree", "add", str(pre_wt), "-b", "factory/res-2", "main"], cwd=str(repo), check=True, capture_output=True)
+            adopted = ctl.resume("res-2", repo_path=repo, worktree_base_dir=wt_dir)
+            self.assertEqual(adopted["action"], "adopted_worktree")
+            self.assertEqual(Path(adopted["lane"]["worktree_path"]).resolve(), pre_wt.resolve())
 
 
 if __name__ == "__main__":

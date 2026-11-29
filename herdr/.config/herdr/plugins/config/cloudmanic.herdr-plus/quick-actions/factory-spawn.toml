@@ -1,5 +1,24 @@
-name = "Factory Spawn"
-description = "Spawn a new Workday Agent Factory task lane in a Git worktree"
-type = "input"
-command = "$HOME/.local/bin/factory-ctl spawn --interactive {{.Value}}"
-placeholder = "repo issue-id (or leave blank for picker)"
+name = "Agent Factory"
+description = "Spawn or resume an Agent Factory task lane for the current repo"
+type = "select"
+command = "$HOME/.local/bin/factory-ctl {{.Value}}"
+
+[[options]]
+label = "Spawn (pick or create bead)"
+value = "spawn"
+description = "Pick an existing bead in last-worked order or create a new one"
+
+[[options]]
+label = "Resume (pick lane or bead)"
+value = "resume"
+description = "Resume an existing factory lane or in-progress bead"
+
+[[options]]
+label = "Start factory-hq (CEO + Board)"
+value = "up"
+description = "Open factory-hq with CEO (Neon High) and watch board"
+
+[[options]]
+label = "Status board"
+value = "status"
+description = "Show all active factory lanes across repos"

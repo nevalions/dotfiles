@@ -124,7 +124,7 @@ class HerdrClient:
                     "workspace_id": workspace_id,
                 },
             }
-        if cmd == ("worktree", "create"):
+        if cmd in (("worktree", "create"), ("worktree", "open")):
             seq = self._next_dry_seq()
             ws_id = f"w{seq}"
             tab_id = f"{ws_id}:t1"
@@ -137,9 +137,9 @@ class HerdrClient:
             )
             focus = "--focus" in args
             return {
-                "id": "dry:worktree:create",
+                "id": f"dry:worktree:{cmd[1]}",
                 "result": {
-                    "type": "worktree_created",
+                    "type": "worktree_opened" if cmd[1] == "open" else "worktree_created",
                     "workspace": {
                         "workspace_id": ws_id,
                         "number": seq,
@@ -421,6 +421,23 @@ class HerdrClient:
             args.extend(["--label", label])
         if path is not None:
             args.extend(["--path", path])
+        args.append("--focus" if focus else "--no-focus")
+        return self._unwrap_result(self._run(args))
+
+    def worktree_open(
+        self,
+        cwd: str,
+        path: str,
+        branch: str | None = None,
+        label: str | None = None,
+        focus: bool = False,
+    ) -> dict[str, Any]:
+        """Open an existing Git worktree workspace in Herdr."""
+        args = ["worktree", "open", "--cwd", cwd, "--path", path]
+        if branch is not None:
+            args.extend(["--branch", branch])
+        if label is not None:
+            args.extend(["--label", label])
         args.append("--focus" if focus else "--no-focus")
         return self._unwrap_result(self._run(args))
 
