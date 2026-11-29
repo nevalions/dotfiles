@@ -558,13 +558,22 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
                 prompts_dir=PROMPTS_DIR,
                 dry_run=True,
             )
-            ctl.up(hq_cwd=base / "hq")
+            up_res = ctl.up(hq_cwd=base / "hq")
             lane = ctl.spawn(repo, "in-1", title="temp title", lanes_opt="3", worktree_base_dir=wt_dir)
             starts = {c[1][0]: c[2]["args"] for c in herdr.calls if c[0] == "agent_start"}
-            self.assertIn("plan", starts["ceo"])
+            self.assertIn("auto", starts["ceo"])
+            self.assertIn("--settings", starts["ceo"])
+            ceo_cfg = json.loads(Path(up_res["ceo_settings"]).read_text(encoding="utf-8"))
+            self.assertIn("write_file(*)", ceo_cfg["permissions"]["deny"])
+            self.assertIn("command(herdr agent prompt)", ceo_cfg["permissions"]["allow"])
+            self.assertIn("command(herdr notification show)", ceo_cfg["permissions"]["allow"])
+            self.assertIn(str((base / "hq").resolve()), ceo_cfg["trustedWorkspaces"])
             for role in ("orch", "brain", "build"):
                 key = f"{role}-{lane.lane_id}"
                 self.assertIn("auto", starts[key], f"{key} should launch in --mode auto")
+                self.assertIn("--settings", starts[key], f"{key} should pass --settings with trustedWorkspaces")
+            lane_cfg = json.loads((factory_dir(lane.worktree_path) / "pane-settings.json").read_text(encoding="utf-8"))
+            self.assertIn(str(Path(lane.worktree_path).resolve()), lane_cfg["trustedWorkspaces"])
             prompts = [c[1] for c in herdr.calls if c[0] == "agent_prompt"]
             self.assertTrue(any("task.json intake" in text for _, text in prompts))
 

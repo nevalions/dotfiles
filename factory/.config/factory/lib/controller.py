@@ -173,31 +173,154 @@ class FactoryController:
         self.max_lanes = max_lanes
         self.dry_run = dry_run
 
+    def _write_ceo_settings(self, hq_dir: Path) -> Path:
+        home = Path.home()
+        worktrees_dir = home / ".herdr/worktrees"
+        config_dir = self.prompts_dir.parent
+        wiki_dir = home / "vault/linroot-wiki-code"
+        settings = {
+            "trustedWorkspaces": [str(hq_dir), str(worktrees_dir), str(config_dir)],
+            "allowNonWorkspaceAccess": True,
+            "permissions": {
+                "deny": [
+                    "write_file(*)",
+                    "command(git commit)",
+                    "command(git push)",
+                    "command(git reset)",
+                    "command(git checkout)",
+                    "command(git rebase)",
+                    "command(git merge)",
+                    "command(rm)",
+                    "command(mv)",
+                    "command(cp)",
+                    "command(chmod)",
+                    "command(kubectl apply)",
+                    "command(kubectl delete)",
+                    "command(kubectl patch)",
+                    "command(herdr server stop)",
+                ],
+                "allow": [
+                    f"read_file({worktrees_dir})",
+                    f"read_file({config_dir})",
+                    f"read_file({hq_dir})",
+                    f"read_file({home / 'code'})",
+                    f"read_file({home / 'dotfiles'})",
+                    f"read_file({wiki_dir})",
+                    "command(herdr agent list)",
+                    "command(herdr agent get)",
+                    "command(herdr agent read)",
+                    "command(herdr agent prompt)",
+                    "command(herdr workspace list)",
+                    "command(herdr workspace get)",
+                    "command(herdr worktree list)",
+                    "command(herdr notification show)",
+                    "command(factory-ctl status)",
+                    "command(factory-ctl policy)",
+                    "command(factory-ctl wiki-lock)",
+                    "command(factory-ctl drain)",
+                    "command(factory-ctl resume)",
+                    "command(bd show)",
+                    "command(bd list)",
+                    "command(bd ready)",
+                    "command(git status)",
+                    "command(git diff)",
+                    "command(git log)",
+                    "command(git rev-parse)",
+                    "command(git worktree list)",
+                    "mcp(honcho_honcho/honcho_profile)",
+                    "mcp(honcho_honcho/honcho_context)",
+                    "mcp(honcho_honcho/honcho_search)",
+                ],
+            },
+        }
+        out = hq_dir / "ceo-settings.json"
+        write_json(out, settings)
+        return out
+
+    def _write_lane_settings(self, wt_path: Path) -> Path:
+        home = Path.home()
+        config_dir = self.prompts_dir.parent
+        wiki_dir = home / "vault/linroot-wiki-code"
+        settings = {
+            "trustedWorkspaces": [str(wt_path), str(config_dir)],
+            "allowNonWorkspaceAccess": True,
+            "permissions": {
+                "deny": [
+                    "command(herdr server stop)",
+                    "command(git push --force)",
+                    "command(kubectl apply)",
+                    "command(kubectl delete)",
+                    f"write_file({wiki_dir / 'RO'})",
+                ],
+                "allow": [
+                    f"read_file({wt_path})",
+                    f"read_file({config_dir})",
+                    f"read_file({wiki_dir})",
+                    f"write_file({wiki_dir / 'RW'})",
+                    "command(herdr agent list)",
+                    "command(herdr agent get)",
+                    "command(herdr agent read)",
+                    "command(herdr agent prompt)",
+                    "command(herdr notification show)",
+                    "command(factory-ctl)",
+                    "command(bd)",
+                    "command(pi-team-run)",
+                    "mcp(honcho_honcho/*)",
+                ],
+            },
+        }
+        out = factory_dir(wt_path) / "pane-settings.json"
+        write_json(out, settings)
+        return out
+
     def up(self, hq_cwd: str | Path | None = None) -> dict[str, Any]:
         """Initialize factory-hq workspace with read-only CEO pane and live board pane."""
-        cwd = str(Path(hq_cwd or Path.home() / ".local/state/factory").resolve())
-        Path(cwd).mkdir(parents=True, exist_ok=True)
+        hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
+        hq_dir.mkdir(parents=True, exist_ok=True)
+        cwd = str(hq_dir)
+        ceo_settings = self._write_ceo_settings(hq_dir)
         ws = self.herdr.workspace_create("factory-hq", cwd=cwd, focus=True)
         ws_id = _extract_workspace_id(ws)
         ceo_pane = _extract_pane_id(ws)
         board_pane = None
+        ceo_blocked = False
         if ceo_pane:
             split = self.herdr.pane_split(ceo_pane, direction="right", cwd=cwd, focus=False)
             board_pane = _extract_pane_id(split)
             ceo_prompt = self.prompts_dir / "ceo.md"
-            self.herdr.agent_start(
-                "ceo",
-                kind="agy",
-                pane_id=ceo_pane,
-                args=["--model", MODEL_CEO, "--effort", "high", "--mode", "plan"],
-            )
-            self.herdr.agent_prompt(
-                "ceo",
-                f"Load role instructions from {ceo_prompt}. Stay idle until factory-ctl sends a BLOCKED, CONFLICT, or DONE packet.",
-                wait=False,
-            )
-        self.ledger.record_event("factory_up", {"workspace_id": ws_id, "ceo_pane": ceo_pane, "board_pane": board_pane})
-        return {"workspace_id": ws_id, "ceo_pane": ceo_pane, "board_pane": board_pane}
+            worktrees_dir = Path.home() / ".herdr/worktrees"
+            try:
+                worktrees_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            ceo_args = [
+                "--model", MODEL_CEO,
+                "--effort", "high",
+                "--mode", "auto",
+                "--settings", str(ceo_settings),
+                "--add-dir", str(self.prompts_dir.parent),
+            ]
+            if worktrees_dir.exists():
+                ceo_args.extend(["--add-dir", str(worktrees_dir)])
+            try:
+                self.herdr.agent_start("ceo", kind="agy", pane_id=ceo_pane, args=ceo_args)
+            except HerdrError as exc:
+                err_text = f"{exc} {exc.stderr}".lower()
+                if "agent_not_ready" in err_text or "blocked during startup" in err_text:
+                    ceo_blocked = True
+                else:
+                    raise
+            if not ceo_blocked:
+                self.herdr.agent_prompt(
+                    "ceo",
+                    f"Load role instructions from {ceo_prompt}. Stay idle until factory-ctl sends a BLOCKED, CONFLICT, or DONE packet.",
+                    wait=False,
+                )
+        self.ledger.record_event(
+            "factory_up",
+            {"workspace_id": ws_id, "ceo_pane": ceo_pane, "board_pane": board_pane, "ceo_settings": str(ceo_settings), "ceo_blocked": ceo_blocked},
+        )
+        return {"workspace_id": ws_id, "ceo_pane": ceo_pane, "board_pane": board_pane, "ceo_settings": str(ceo_settings), "ceo_blocked": ceo_blocked}
 
     def spawn(
         self,
@@ -420,10 +543,11 @@ class FactoryController:
             split_build = self.herdr.pane_split(brain_pane, direction="right", cwd=str(wt_path), focus=False)
             build_pane = _extract_pane_id(split_build)
 
+        lane_settings = self._write_lane_settings(wt_path)
         specs: list[tuple[str | None, str, list[str]]] = [
-            (orch_pane, _agent_name("orch", lane_id), ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "auto"]),
-            (brain_pane, _agent_name("brain", lane_id), ["--model", MODEL_BRAIN, "--effort", "high", "--mode", "auto"]),
-            (build_pane, _agent_name("build", lane_id), ["--model", builder_model, "--effort", builder_effort, "--mode", "auto"]),
+            (orch_pane, _agent_name("orch", lane_id), ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings)]),
+            (brain_pane, _agent_name("brain", lane_id), ["--model", MODEL_BRAIN, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings)]),
+            (build_pane, _agent_name("build", lane_id), ["--model", builder_model, "--effort", builder_effort, "--mode", "auto", "--settings", str(lane_settings)]),
         ]
         for pane_id, name, args in specs:
             if not pane_id:

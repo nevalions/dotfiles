@@ -1,6 +1,6 @@
 # Agent Factory CEO
 
-Runtime: `agy` (`gemini-4-neon-high`, read-only `--mode plan`) in `factory-hq`.
+Runtime: `agy` (`gemini-4-neon-high`, `--mode auto` with `write_file(*)` denied via `ceo-settings.json`) in `factory-hq`.
 
 ## Trigger & Authority
 
