@@ -1030,6 +1030,56 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertEqual(ledger.get_lane(lane_local.lane_id).status, "DONE")
             self.assertTrue(wt_local.exists())
 
+    def test_hq_up_replays_pending_done_and_gate3_deduplicates_jev_calls(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-replay-") as td:
+            base = Path(td)
+            repo = base / "demo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+
+            jev, sink = _make_stub_jev({
+                "is_recoverable_in_lane": 0.1,
+                "is_cross_task_or_arch_blocker": 0.9,
+                "needs_human_product_decision": 0.1,
+                "requests_privileged_or_destructive_action": 0.1,
+            })
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink, active_gates={"escalation": False}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+
+            lane_blk = ctl.spawn(repo, "blk-1", title="Blocked task", worktree_base_dir=wt_dir)
+            write_json(factory_dir(lane_blk.worktree_path) / "blocker.json", {
+                "goal": "blk-1",
+                "stage": "plan",
+                "failure": "same_error",
+                "needs_human": False,
+            })
+            sink.rows.clear()
+            for _ in range(5):
+                ctl.process_all()
+            esc_shadows = [r for r in sink.rows if r.get("kind") == "shadow" and r.get("key") == "factory.escalation"]
+            self.assertEqual(len(esc_shadows), 1, f"Expected 1 Gate 3 call, got {len(esc_shadows)}")
+
+            lane_done = ctl.spawn(repo, "dn-1", title="Pending done", worktree_base_dir=wt_dir)
+            ledger.update_lane(lane_done.lane_id, stage="done", status="DONE", completed_at=1000.0)
+
+            herdr.calls.clear()
+            up_res = ctl.up(hq_cwd=base / "hq")
+            self.assertIn(lane_done.lane_id, up_res["replayed_lanes"])
+            self.assertIn(lane_blk.lane_id, up_res["replayed_lanes"])
+            ceo_prompts = [c[1][1] for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(len(ceo_prompts), 1)
+            self.assertIn('"event": "DONE"', ceo_prompts[0])
+            self.assertIn(lane_done.lane_id, ceo_prompts[0])
+            self.assertIn('"event": "BLOCKED"', ceo_prompts[0])
+            self.assertIn(lane_blk.lane_id, ceo_prompts[0])
+
 
 class TestFactoryStats(unittest.TestCase):
     def _init_disposable_repo(self, repo_dir: Path) -> None:

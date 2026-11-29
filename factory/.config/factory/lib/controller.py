@@ -400,6 +400,38 @@ class FactoryController:
             pass
         return hq_ws, ceo_ws
 
+    def _collect_pending_ceo_packets(self) -> list[dict[str, Any]]:
+        packets: list[dict[str, Any]] = []
+        for lane in self.ledger.list_lanes(active_only=False):
+            if lane.status in ("CLEANED", "CANCELLED"):
+                continue
+            wt = Path(lane.worktree_path)
+            fdir = wt / FACTORY_DIR_NAME
+            if lane.stage == "done" and lane.status == "DONE" and lane.delivery_mode != "local-only" and wt.exists():
+                hq_approved = (fdir / "hq_approved.json").is_file() or bool(
+                    self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved")
+                )
+                if not hq_approved:
+                    packets.append({
+                        "event": "DONE",
+                        "lane_id": lane.lane_id,
+                        "issue_id": lane.issue_id,
+                        "delivery_mode": lane.delivery_mode,
+                        "delivery_path": str(fdir / "delivery.json"),
+                        "closeout_path": str(fdir / "closeout.json"),
+                        "repair_rounds": lane.repair_rounds,
+                    })
+            elif lane.status == "NEEDS_CEO":
+                packets.append({
+                    "event": "BLOCKED",
+                    "lane_id": lane.lane_id,
+                    "stage": lane.stage,
+                    "blocker_path": str(fdir / "blocker.json"),
+                    "failure": lane.blocker_summary or "blocked",
+                    "needs_human": False,
+                })
+        return packets
+
     def up(self, hq_cwd: str | Path | None = None) -> dict[str, Any]:
         """Initialize singleton factory-hq workspace at top of list with CEO + live board."""
         existing_hq, existing_ceo_ws = self._find_existing_hq()
@@ -459,15 +491,38 @@ class FactoryController:
                     ceo_blocked = True
                 else:
                     raise
+            replayed_lanes: list[str] = []
             if not ceo_blocked:
-                self.herdr.agent_prompt(
-                    "ceo",
-                    f"Load role instructions from {ceo_prompt}. Stay idle until factory-ctl sends a BLOCKED, CONFLICT, or DONE packet.",
-                    wait=False,
-                )
+                pending_packets = self._collect_pending_ceo_packets()
+                if pending_packets:
+                    replayed_lanes = [str(p["lane_id"]) for p in pending_packets]
+                    events_blob = "\n".join(
+                        f"FACTORY_EVENT {json.dumps(p, ensure_ascii=False, sort_keys=True)}"
+                        for p in pending_packets
+                    )
+                    startup_prompt = (
+                        f"Load role instructions from {ceo_prompt}. "
+                        f"Process these pending factory events immediately:\n{events_blob}"
+                    )
+                else:
+                    startup_prompt = (
+                        f"Load role instructions from {ceo_prompt}. "
+                        "Stay idle until factory-ctl sends a BLOCKED, CONFLICT, or DONE packet."
+                    )
+                self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
+        else:
+            replayed_lanes = []
         self.ledger.record_event(
             "factory_up",
-            {"workspace_id": ws_id, "ceo_pane": ceo_pane, "board_pane": board_pane, "ceo_settings": str(ceo_settings), "ceo_blocked": ceo_blocked, "pinned_top": pinned_top},
+            {
+                "workspace_id": ws_id,
+                "ceo_pane": ceo_pane,
+                "board_pane": board_pane,
+                "ceo_settings": str(ceo_settings),
+                "ceo_blocked": ceo_blocked,
+                "pinned_top": pinned_top,
+                "replayed_lanes": replayed_lanes,
+            },
         )
         return {
             "action": "started",
@@ -477,6 +532,7 @@ class FactoryController:
             "ceo_settings": str(ceo_settings),
             "ceo_blocked": ceo_blocked,
             "pinned_top": pinned_top,
+            "replayed_lanes": replayed_lanes,
         }
 
     def spawn(
@@ -1078,6 +1134,9 @@ class FactoryController:
                 "failure": "herdr_pane_blocked",
                 "needs_human": False,
             }
+            wake_key = f"block:{lane.stage}:{pkt.get('failure', 'blocked')}"
+            if lane.status in ("NEEDS_CEO", "NEEDS_USER", "BLOCKED_LANE") and lane.last_ceo_wake_key == wake_key:
+                return lane
             recent = ""
             if lane.build_pane and not self.dry_run:
                 try:
@@ -1094,10 +1153,14 @@ class FactoryController:
             notify = bool(gate3.decision.get("notify_user")) or bool(pkt.get("needs_human"))
             if notify:
                 target = "user"
-            wake_key = f"block:{lane.stage}:{pkt.get('failure', 'blocked')}"
             if target == "orchestrator" and lane.orch_pane:
                 self.herdr.agent_prompt(_agent_name("orch", lane.lane_id), f"{fdir / 'blocker.json'} resolve", wait=False)
-                return self.ledger.update_lane(lane.lane_id, status="BLOCKED_LANE", blocker_summary=str(pkt.get("failure", "")))
+                return self.ledger.update_lane(
+                    lane.lane_id,
+                    status="BLOCKED_LANE",
+                    blocker_summary=str(pkt.get("failure", "")),
+                    last_ceo_wake_key=wake_key,
+                )
             new_status = "NEEDS_USER" if notify else "NEEDS_CEO"
             lane = self.ledger.update_lane(
                 lane.lane_id,
@@ -1425,12 +1488,19 @@ class FactoryController:
         if not self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved"):
             self.ledger.record_event("hq_approved", approval, lane_id=lane.lane_id)
         nudged: str | None = None
+        role_prompt: Path | None = None
         if lane.orch_pane:
             nudged = _agent_name("orch", lane.lane_id)
+            role_prompt = self.prompts_dir / "orchestrator.md"
         elif lane.brain_pane:
             nudged = _agent_name("brain", lane.lane_id)
-        if nudged:
-            self.herdr.agent_prompt(nudged, f"{fdir / 'hq_approved.json'} close_bead", wait=False)
+            role_prompt = self.prompts_dir / "brain.md"
+        if nudged and role_prompt:
+            self.herdr.agent_prompt(
+                nudged,
+                f"Load {role_prompt}. Read {fdir / 'hq_approved.json'} close_bead",
+                wait=False,
+            )
         return {
             "lane_id": lane.lane_id,
             "issue_id": lane.issue_id,
