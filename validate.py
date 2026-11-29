@@ -22,11 +22,16 @@ def run(command, *, cwd=ROOT, env=None):
 def validate(check):
     if check == "stow":
         with tempfile.TemporaryDirectory(prefix="dotfiles-stow-") as target:
+            env = {**os.environ, "HOME": target}
             return run(
                 ["stow", "--simulate", "--dir", str(ROOT), "--target", target,
                  "openclaude", "claude-skills", "git"],
                 cwd=target,
-                env={**os.environ, "HOME": target},
+                env=env,
+            ) and run(
+                ["stow", "--simulate", "--no-folding", "--dir", str(ROOT), "--target", target, "agy"],
+                cwd=target,
+                env=env,
             )
     if check == "lua":
         return run(["stylua", "--check", "."])
