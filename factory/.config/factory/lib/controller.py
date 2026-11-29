@@ -32,6 +32,7 @@ from .jev_questions import (
 )
 from .ledger import FactoryLedger, LaneRecord, PiTeamRunAdapter
 from .repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy
+from .stats import compute_stats, render_compact_kpis
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 DEFAULT_MAX_LANES = 4
@@ -659,6 +660,11 @@ class FactoryController:
                     wait=False,
                 )
         self.ledger.record_event("lane_spawned", {**task_payload, "startup_blocked": startup_blocked}, lane_id=lane_id)
+        self.ledger.record_event(
+            "stage_transition",
+            {"from_stage": None, "to_stage": "plan", "status": lane.status, "reason": "spawn"},
+            lane_id=lane_id,
+        )
         return lane
 
     def _start_lane_panes(
@@ -952,6 +958,11 @@ class FactoryController:
                 if nudge_target:
                     self.herdr.agent_prompt(nudge_target, nudge_text, wait=False)
             self.ledger.record_event("worktree_adopted", {"worktree": str(wt_path), "branch": branch, "startup_blocked": startup_blocked}, lane_id=lane_id)
+            self.ledger.record_event(
+                "stage_transition",
+                {"from_stage": None, "to_stage": "plan", "status": lane.status, "reason": "adopt_worktree"},
+                lane_id=lane_id,
+            )
             return {"action": "adopted_worktree", "reopened": True, "startup_blocked": startup_blocked, "lane": lane.to_dict()}
 
         spawned = self.spawn(
@@ -1107,6 +1118,11 @@ class FactoryController:
 
         if lane.stage == "plan" and (fdir / "plan.md").exists():
             lane = self.ledger.update_lane(lane.lane_id, stage="implement", status="RUN")
+            self.ledger.record_event(
+                "stage_transition",
+                {"from_stage": "plan", "to_stage": "implement", "status": "RUN", "reason": "plan_ready"},
+                lane_id=lane.lane_id,
+            )
             if lane.build_pane:
                 self.herdr.agent_prompt(
                     _agent_name("build", lane.lane_id),
@@ -1136,6 +1152,18 @@ class FactoryController:
                 if gate4.decision.get("needs_adversarial_review"):
                     run_adversarial_review(wt, model=MODEL_BRAIN, effort="high", dry_run=self.dry_run)
                 lane = self.ledger.update_lane(lane.lane_id, stage="review", status="RUN", last_candidate_sha=sha)
+                self.ledger.record_event(
+                    "stage_transition",
+                    {
+                        "from_stage": "implement",
+                        "to_stage": "review",
+                        "status": "RUN",
+                        "candidate_sha256": sha,
+                        "adversarial_review": bool(gate4.decision.get("needs_adversarial_review")),
+                        "reason": "candidate_frozen",
+                    },
+                    lane_id=lane.lane_id,
+                )
                 rotated_brain = False
                 if lane.repair_rounds >= ROTATE_AFTER_ROUND and lane.brain_pane:
                     lane, rotated_brain = self._rotate_pane(lane, "brain")
@@ -1160,6 +1188,17 @@ class FactoryController:
                 return lane
             if verdict.verdict == "PASS":
                 first_pass = 1 if lane.repair_rounds == 0 else 0
+                self.ledger.record_event(
+                    "review_verdict",
+                    {
+                        "verdict": "PASS",
+                        "candidate_sha256": verdict.candidate_sha256 or lane.last_candidate_sha,
+                        "repair_rounds": lane.repair_rounds,
+                        "finding_keys": list(verdict.finding_keys),
+                        "first_pass_accept": bool(first_pass),
+                    },
+                    lane_id=lane.lane_id,
+                )
                 if lane.delivery_mode == "local-only":
                     lane = self.ledger.update_lane(
                         lane.lane_id,
@@ -1167,6 +1206,11 @@ class FactoryController:
                         status="DONE",
                         first_pass_accept=first_pass,
                         completed_at=time.time(),
+                    )
+                    self.ledger.record_event(
+                        "stage_transition",
+                        {"from_stage": "review", "to_stage": "done", "status": "DONE", "reason": "pass_local_only"},
+                        lane_id=lane.lane_id,
                     )
                     self._wake_ceo(
                         lane,
@@ -1187,6 +1231,11 @@ class FactoryController:
                     status="RUN",
                     first_pass_accept=first_pass,
                 )
+                self.ledger.record_event(
+                    "stage_transition",
+                    {"from_stage": "review", "to_stage": "deliver", "status": "RUN", "reason": "review_pass"},
+                    lane_id=lane.lane_id,
+                )
                 if lane.build_pane:
                     self.herdr.agent_prompt(_agent_name("build", lane.lane_id), f"{fdir / 'review.md'} deliver", wait=False)
                 return lane
@@ -1198,7 +1247,19 @@ class FactoryController:
                 for key in keys:
                     counts[key] = counts.get(key, 0) + 1
                 over_finding = [k for k, v in counts.items() if v > MAX_REPAIRS_PER_FINDING]
-                if over_finding or new_rounds > MAX_TOTAL_ROUNDS:
+                cap_exceeded = bool(over_finding or new_rounds > MAX_TOTAL_ROUNDS)
+                self.ledger.record_event(
+                    "review_verdict",
+                    {
+                        "verdict": "FIX",
+                        "candidate_sha256": verdict.candidate_sha256 or lane.last_candidate_sha,
+                        "repair_rounds": new_rounds,
+                        "finding_keys": list(keys),
+                        "cap_exceeded": cap_exceeded,
+                    },
+                    lane_id=lane.lane_id,
+                )
+                if cap_exceeded:
                     pkt = {
                         "goal": lane.issue_id,
                         "stage": "review",
@@ -1226,6 +1287,18 @@ class FactoryController:
                     repair_rounds=new_rounds,
                     finding_counts=counts,
                 )
+                self.ledger.record_event(
+                    "stage_transition",
+                    {
+                        "from_stage": "review",
+                        "to_stage": "implement",
+                        "status": "RUN",
+                        "repair_round": new_rounds,
+                        "finding_keys": list(keys),
+                        "reason": "review_fix",
+                    },
+                    lane_id=lane.lane_id,
+                )
                 rotated_build = False
                 if new_rounds > ROTATE_AFTER_ROUND and lane.build_pane:
                     lane, rotated_build = self._rotate_pane(lane, "build")
@@ -1243,6 +1316,16 @@ class FactoryController:
                 return lane
 
             if verdict.verdict == "BLOCKED":
+                self.ledger.record_event(
+                    "review_verdict",
+                    {
+                        "verdict": "BLOCKED",
+                        "candidate_sha256": verdict.candidate_sha256 or lane.last_candidate_sha,
+                        "repair_rounds": lane.repair_rounds,
+                        "finding_keys": list(verdict.finding_keys),
+                    },
+                    lane_id=lane.lane_id,
+                )
                 pkt = {
                     "goal": lane.issue_id,
                     "stage": "review",
@@ -1259,6 +1342,11 @@ class FactoryController:
                 if not acquired:
                     return self.ledger.update_lane(lane.lane_id, status="WAIT_WIKI_LOCK", blocker_summary=f"wiki lock held by {holder}")
                 lane = self.ledger.update_lane(lane.lane_id, stage="closeout", status="RUN", blocker_summary=None)
+                self.ledger.record_event(
+                    "stage_transition",
+                    {"from_stage": "deliver", "to_stage": "closeout", "status": "RUN", "reason": "delivered"},
+                    lane_id=lane.lane_id,
+                )
                 if lane.brain_pane:
                     self.herdr.agent_prompt(_agent_name("brain", lane.lane_id), f"{fdir / 'delivery.json'} closeout", wait=False)
                 return lane
@@ -1272,6 +1360,17 @@ class FactoryController:
                     stage="done",
                     status="DONE",
                     completed_at=time.time(),
+                )
+                self.ledger.record_event(
+                    "stage_transition",
+                    {
+                        "from_stage": "closeout",
+                        "to_stage": "done",
+                        "status": "DONE",
+                        "closeout_status": closeout.get("status"),
+                        "reason": "closeout_complete",
+                    },
+                    lane_id=lane.lane_id,
                 )
                 self._wake_ceo(
                     lane,
@@ -1385,10 +1484,12 @@ class FactoryController:
     def render_board(self) -> str:
         lanes = self.ledger.list_lanes(active_only=False)
         wiki_lock = self.ledger.lock_status("wiki")
+        kpis_line = render_compact_kpis(compute_stats(self.ledger, include_jev=False))
         lines = [
             f"=== WORKDAY AGENT FACTORY ({self.ledger.active_lane_count()}/{self.max_lanes} active) ===",
             f"Wiki Lock: {wiki_lock['holder'] if wiki_lock else 'free'} | "
             f"Jev Active: {', '.join(k for k, v in self.jev.active_gates.items() if v) or 'none'}",
+            kpis_line,
             "",
             f"{'LANE':<24} {'STAGE':<10} {'STATUS':<14} {'PANES':<5} {'MODEL':<24} {'REP':<3} {'ELAPSED':<8} BLOCKER",
             "-" * 112,

@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS events (
     payload_json TEXT NOT NULL,
     created_at REAL NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_events_lane_created ON events (lane_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events (kind, created_at, id);
 """
 
 
@@ -143,6 +146,24 @@ class LaneRecord:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "completed_at": self.completed_at,
+        }
+
+
+@dataclass(frozen=True)
+class EventRecord:
+    id: int
+    lane_id: str | None
+    kind: str
+    payload: dict[str, Any]
+    created_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "lane_id": self.lane_id,
+            "kind": self.kind,
+            "payload": self.payload,
+            "created_at": self.created_at,
         }
 
 
@@ -303,6 +324,51 @@ class FactoryLedger:
                 "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
                 (lane_id, kind, json.dumps(payload, sort_keys=True), time.time()),
             )
+
+    @staticmethod
+    def _row_to_event(row: sqlite3.Row) -> EventRecord:
+        payload: dict[str, Any] = {}
+        raw = row["payload_json"]
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except ValueError:
+                payload = {}
+        return EventRecord(
+            id=int(row["id"]),
+            lane_id=row["lane_id"],
+            kind=row["kind"],
+            payload=payload,
+            created_at=float(row["created_at"]),
+        )
+
+    def list_events(
+        self,
+        *,
+        lane_id: str | None = None,
+        kind: str | None = None,
+        since: float | None = None,
+    ) -> list[EventRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if lane_id is not None:
+            clauses.append("lane_id = ?")
+            params.append(lane_id)
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(since)
+        query = "SELECT id, lane_id, kind, payload_json, created_at FROM events"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY created_at ASC, id ASC"
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._row_to_event(r) for r in rows]
 
     def acquire_lock(self, name: str, holder: str) -> tuple[bool, str]:
         """Atomically acquire a named global lock (e.g. 'wiki' or 'merge:<repo>')."""

@@ -31,9 +31,10 @@ from lib.artifacts import clear_blocker, freeze_candidate, preflight_candidate  
 from lib.beads import BeadIssue, create_bead, list_beads, pick_item  # noqa: E402
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
-from lib.jev_questions import FactoryJevRouter  # noqa: E402
+from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
 from lib.ledger import FactoryLedger, LaneRecord  # noqa: E402
 from lib.repo_policy import resolve_repo_policy  # noqa: E402
+from lib.stats import compute_stats, parse_since, render_stats  # noqa: E402
 
 STATUS_ICON = {"in_progress": "◐", "open": "○", "blocked": "●"}
 NEW_BEAD_KEY = "__new__"
@@ -377,6 +378,25 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_stats(args: argparse.Namespace) -> int:
+    ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+    since_ts = parse_since(args.since)
+    cal_log = Path(args.calibration_log) if args.calibration_log else DEFAULT_CALIBRATION_LOG
+    report = compute_stats(
+        ledger,
+        since=since_ts,
+        repo=args.repo,
+        calibration_log=cal_log,
+        active_gates=load_gate_modes(),
+        include_jev=True,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_stats(report, group_by=args.by))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="factory-ctl", description="Workday Herdr Agent Factory control plane.")
     p.add_argument("--db", help="Override SQLite ledger path")
@@ -458,6 +478,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("lane")
     p_cl.add_argument("--source-sha")
     p_cl.set_defaults(func=cmd_cleanup)
+
+    p_stats = sub.add_parser("stats", help="Show pipeline KPIs, stage timings, and Jev gate telemetry")
+    p_stats.add_argument("--since", help="Time window (today, 24h, 7d, 30d, 2w, YYYY-MM-DD, ISO-8601, all)")
+    p_stats.add_argument("--repo", help="Filter by repository name or path")
+    p_stats.add_argument("--by", choices=("repo", "model", "delivery_mode", "lanes"), help="Group breakdown by dimension")
+    p_stats.add_argument("--json", action="store_true", help="Output full JSON report")
+    p_stats.add_argument("--calibration-log", help="Override path to jev-calibration.jsonl")
+    p_stats.set_defaults(func=cmd_stats)
 
     return p
 

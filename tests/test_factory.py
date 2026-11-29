@@ -32,6 +32,7 @@ from lib.jev_questions import (  # noqa: E402
 )
 from lib.ledger import FactoryLedger  # noqa: E402
 from lib.repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy  # noqa: E402
+from lib.stats import compute_stats, parse_since, render_compact_kpis, render_stats  # noqa: E402
 
 
 class FakeHerdr(HerdrClient):
@@ -706,6 +707,355 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertTrue(cleared["removed"])
             self.assertFalse((fdir / "blocker.json").exists())
             self.assertFalse(clear_blocker(lane.worktree_path)["removed"])
+
+
+class TestFactoryStats(unittest.TestCase):
+    def _init_disposable_repo(self, repo_dir: Path) -> None:
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo_dir), check=True, capture_output=True)
+        (repo_dir / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+
+    def test_parse_since_variants_and_errors(self) -> None:
+        now = 1_700_000_000.0
+        self.assertIsNone(parse_since(None, now=now))
+        self.assertIsNone(parse_since("", now=now))
+        self.assertIsNone(parse_since("all", now=now))
+        self.assertIsNone(parse_since("ALL", now=now))
+
+        self.assertEqual(parse_since("30m", now=now), now - 1800)
+        self.assertEqual(parse_since("24H", now=now), now - 86400)
+        self.assertEqual(parse_since("7d", now=now), now - 7 * 86400)
+        self.assertEqual(parse_since("2w", now=now), now - 14 * 86400)
+
+        today_ts = parse_since("today", now=now)
+        self.assertIsNotNone(today_ts)
+        self.assertLessEqual(today_ts, now)
+        self.assertGreater(today_ts, now - 86400)
+
+        date_ts = parse_since("2026-11-29")
+        self.assertIsNotNone(date_ts)
+        utc_ts = parse_since("2026-11-29T12:30:00Z")
+        self.assertIsNotNone(utc_ts)
+
+        for bad in ("0d", "-5h", "bogus", "2026-99-99"):
+            with self.assertRaises(ValueError):
+                parse_since(bad, now=now)
+
+    def test_ledger_list_events_filtering_and_invalid_json(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-events-") as td:
+            ledger = FactoryLedger(db_path=Path(td) / "state.db")
+            ledger.record_event("stage_transition", {"from_stage": None, "to_stage": "plan"}, lane_id="lane-a")
+            ledger.record_event("review_verdict", {"verdict": "PASS"}, lane_id="lane-a")
+            ledger.record_event("stage_transition", {"from_stage": None, "to_stage": "plan"}, lane_id="lane-b")
+            with ledger._connect() as conn:
+                conn.execute(
+                    "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                    ("lane-c", "stage_transition", "{not-valid-json", 100.0),
+                )
+
+            all_st = ledger.list_events(kind="stage_transition")
+            self.assertEqual([e.lane_id for e in all_st], ["lane-c", "lane-a", "lane-b"])
+            self.assertEqual(all_st[0].payload, {})
+
+            lane_a_evs = ledger.list_events(lane_id="lane-a")
+            self.assertEqual([e.kind for e in lane_a_evs], ["stage_transition", "review_verdict"])
+
+            recent_st = ledger.list_events(kind="stage_transition", since=200.0)
+            self.assertEqual([e.lane_id for e in recent_st], ["lane-a", "lane-b"])
+
+    def test_controller_stage_transitions_verdicts_and_stats(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-stats-e2e-") as td:
+            base = Path(td)
+            repo = base / "stats-repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+
+            lane = ctl.spawn(repo, "st-1", title="Add stats", worktree_base_dir=wt_dir)
+            fdir = factory_dir(lane.worktree_path)
+
+            (fdir / "plan.md").write_text("# Plan\n", encoding="utf-8")
+            ctl.process_all()
+
+            (Path(lane.worktree_path) / "app.py").write_text("def greet():\n    return 'v1'\n", encoding="utf-8")
+            write_json(fdir / "candidate.json", {"checks": [{"command": "true", "exit_code": 0}]})
+            ctl.process_all()
+
+            cur = ledger.get_lane(lane.lane_id)
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {cur.last_candidate_sha}\nVERDICT: FIX\n- [KEY-ERR] Handle edge case\n",
+                encoding="utf-8",
+            )
+            ctl.process_all()
+
+            (Path(lane.worktree_path) / "app.py").write_text("def greet():\n    return 'v2'\n", encoding="utf-8")
+            write_json(fdir / "candidate.json", {"checks": [{"command": "true", "exit_code": 0}]})
+            ctl.process_all()
+
+            cur = ledger.get_lane(lane.lane_id)
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {cur.last_candidate_sha}\nVERDICT: PASS\n",
+                encoding="utf-8",
+            )
+            ctl.process_all()
+
+            write_json(fdir / "delivery.json", {"status": "delivered"})
+            ctl.process_all()
+
+            write_json(fdir / "closeout.json", {"status": "done"})
+            ctl.process_all()
+
+            done_lane = ledger.get_lane(lane.lane_id)
+            self.assertEqual(done_lane.stage, "done")
+            self.assertEqual(done_lane.status, "DONE")
+            subprocess.run(["git", "add", "app.py"], cwd=str(lane.worktree_path), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "v2"], cwd=str(lane.worktree_path), check=True, capture_output=True)
+            head_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=str(lane.worktree_path), text=True
+            ).strip()
+            ctl.cleanup(lane.lane_id, expected_source_sha=head_sha)
+
+            st_events = ledger.list_events(lane_id=lane.lane_id, kind="stage_transition")
+            reasons = [e.payload.get("reason") for e in st_events]
+            self.assertEqual(
+                reasons,
+                [
+                    "spawn",
+                    "plan_ready",
+                    "candidate_frozen",
+                    "review_fix",
+                    "candidate_frozen",
+                    "review_pass",
+                    "delivered",
+                    "closeout_complete",
+                ],
+            )
+
+            verdict_events = ledger.list_events(lane_id=lane.lane_id, kind="review_verdict")
+            self.assertEqual([e.payload.get("verdict") for e in verdict_events], ["FIX", "PASS"])
+            self.assertEqual(verdict_events[0].payload.get("finding_keys"), ["KEY-ERR"])
+
+            report = compute_stats(ledger, include_jev=False)
+            self.assertEqual(report["summary"]["total_lanes"], 1)
+            self.assertEqual(report["summary"]["completed_lanes"], 1)
+            self.assertEqual(report["summary"]["completion_rate"], 1.0)
+            self.assertEqual(report["summary"]["first_pass"], {"eligible": 1, "accepted": 0, "rate": 0.0})
+            self.assertEqual(report["summary"]["repairs"]["total_rounds"], 1)
+            self.assertEqual(report["summary"]["repairs"]["top_findings"], [{"key": "KEY-ERR", "count": 1}])
+            self.assertEqual(report["summary"]["lead_time_seconds"]["sample_count"], 1)
+
+            self.assertEqual(report["stages"]["plan"]["lanes_sampled"], 1)
+            self.assertEqual(report["stages"]["plan"]["visits"], 1)
+            self.assertEqual(report["stages"]["implement"]["lanes_sampled"], 1)
+            self.assertEqual(report["stages"]["implement"]["visits"], 2)
+            self.assertEqual(report["stages"]["review"]["lanes_sampled"], 1)
+            self.assertEqual(report["stages"]["review"]["visits"], 2)
+            self.assertEqual(report["stages"]["deliver"]["visits"], 1)
+            self.assertEqual(report["stages"]["closeout"]["visits"], 1)
+
+            self.assertEqual(report["verdicts"]["total"], 2)
+            self.assertEqual(report["verdicts"]["by_verdict"], {"FIX": 1, "PASS": 1})
+
+            board = ctl.render_board()
+            self.assertIn("WORKDAY AGENT FACTORY", board)
+            self.assertIn("KPIs: done=1/1 (100%)", board)
+
+    def test_historical_lanes_without_stage_events_degrade_gracefully(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-hist-") as td:
+            ledger = FactoryLedger(db_path=Path(td) / "state.db")
+            done_lane = ledger.create_lane(
+                lane_id="hist-done",
+                issue_id="h-1",
+                repo_root="/tmp/r1",
+                repo_name="r1",
+                worktree_path="/tmp/wt1",
+                branch="factory/h-1",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="local-only",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+            )
+            ledger.update_lane(done_lane.lane_id, stage="done", status="DONE", first_pass_accept=1, completed_at=done_lane.created_at + 120.0)
+
+            aborted_lane = ledger.create_lane(
+                lane_id="hist-aborted",
+                issue_id="h-2",
+                repo_root="/tmp/r1",
+                repo_name="r1",
+                worktree_path="/tmp/wt2",
+                branch="factory/h-2",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="local-only",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+            )
+            ledger.update_lane(aborted_lane.lane_id, stage="implement", status="CLEANED", completed_at=None)
+
+            report = compute_stats(ledger, include_jev=False)
+            self.assertEqual(report["summary"]["total_lanes"], 2)
+            self.assertEqual(report["summary"]["completed_lanes"], 1)
+            self.assertEqual(report["summary"]["completion_rate"], 0.5)
+            self.assertEqual(report["summary"]["lead_time_seconds"]["median"], 120.0)
+            for st in ("plan", "implement", "review", "deliver", "closeout"):
+                self.assertEqual(report["stages"][st]["lanes_sampled"], 0)
+                self.assertIsNone(report["stages"][st]["median_seconds"])
+
+            rendered = render_stats(report)
+            self.assertIn("n/a", rendered)
+            self.assertIn("KPIs: done=1/2 (50%)", render_compact_kpis(report))
+
+    def test_jev_calibration_aggregation_and_cli_stats(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-jev-stats-") as td:
+            base = Path(td)
+            db_path = base / "state.db"
+            cal_path = base / "jev-calibration.jsonl"
+            ledger = FactoryLedger(db_path=db_path)
+
+            ln1 = ledger.create_lane(
+                lane_id="repo1-i1",
+                issue_id="i1",
+                repo_root="/tmp/repo1",
+                repo_name="repo1",
+                worktree_path="/tmp/wt-r1",
+                branch="factory/i1",
+                base_branch="main",
+                base_sha="sha1",
+                delivery_mode="local-only",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+            )
+            ledger.update_lane(ln1.lane_id, stage="done", status="DONE", first_pass_accept=1, completed_at=ln1.created_at + 60.0)
+
+            ln2 = ledger.create_lane(
+                lane_id="repo2-i2",
+                issue_id="i2",
+                repo_root="/tmp/repo2",
+                repo_name="repo2",
+                worktree_path="/tmp/wt-r2",
+                branch="factory/i2",
+                base_branch="main",
+                base_sha="sha2",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=3,
+                builder_model="gemini-4-hydrogen-low",
+            )
+
+            rows = [
+                {
+                    "ts": 1000.0,
+                    "gate": "intake",
+                    "issue_id": "i1",
+                    "repo": "repo1",
+                    "latency_ms": 120,
+                    "input_tokens": 500,
+                    "cost_usd": 0.001,
+                    "answers": {"is_mechanical_edit": {"type": "noul", "p": 0.6, "margin": 0.6}},
+                },
+                {
+                    "kind": "shadow",
+                    "key": "factory.intake",
+                    "issue_id": "i1",
+                    "repo": "repo1",
+                    "agree": True,
+                    "error": None,
+                },
+                {
+                    "ts": 2000.0,
+                    "gate": "watchdog",
+                    "lane_id": ln2.lane_id,
+                    "latency_ms": 200,
+                    "input_tokens": 300,
+                    "cost_usd": 0.0005,
+                    "unsure": "timeout",
+                    "answers": {"is_making_progress": {"type": "unsure", "reason": "timeout", "margin": 0.0}},
+                },
+                {
+                    "kind": "shadow",
+                    "key": "factory.watchdog",
+                    "lane_id": ln2.lane_id,
+                    "agree": False,
+                    "error": None,
+                },
+            ]
+            cal_path.write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n{corrupt-json-line\n",
+                encoding="utf-8",
+            )
+
+            report_repo1 = compute_stats(
+                ledger,
+                since=900.0,
+                repo="repo1",
+                calibration_log=cal_path,
+                active_gates={"intake": False, "watchdog": True, "escalation": False, "diff_risk": False, "ci_failure": False},
+            )
+            self.assertEqual(report_repo1["jev"]["malformed_lines"], 1)
+            self.assertEqual(report_repo1["jev"]["total_ask_calls"], 1)
+            self.assertEqual(report_repo1["jev"]["total_shadow_comparisons"], 1)
+            intake_g = report_repo1["jev"]["gates"]["intake"]
+            self.assertEqual(intake_g["low_margin_calls"], 1)
+            self.assertEqual(intake_g["shadow_agree"], 1)
+            self.assertEqual(intake_g["shadow_agree_rate"], 1.0)
+
+            report_since = compute_stats(ledger, since=1500.0, calibration_log=cal_path)
+            self.assertEqual(report_since["jev"]["total_ask_calls"], 1)
+            self.assertEqual(report_since["jev"]["gates"]["watchdog"]["transport_unsure"], 1)
+            self.assertEqual(report_since["jev"]["gates"]["watchdog"]["shadow_disagree"], 1)
+
+            missing_report = compute_stats(ledger, calibration_log=base / "missing.jsonl")
+            self.assertFalse(missing_report["jev"]["available"])
+            self.assertEqual(missing_report["jev"]["total_ask_calls"], 0)
+
+            cli_bin = WORKTREE_ROOT / "factory/.local/bin/factory-ctl"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(cli_bin),
+                    "--db",
+                    str(db_path),
+                    "stats",
+                    "--calibration-log",
+                    str(cal_path),
+                    "--by",
+                    "model",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cli_data = json.loads(proc.stdout)
+            self.assertEqual(cli_data["summary"]["total_lanes"], 2)
+            self.assertEqual(cli_data["jev"]["total_ask_calls"], 2)
+
+            bad_proc = subprocess.run(
+                [sys.executable, str(cli_bin), "--db", str(db_path), "stats", "--since", "bad-window"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
 
 
 if __name__ == "__main__":
