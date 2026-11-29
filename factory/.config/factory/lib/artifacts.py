@@ -1,0 +1,193 @@
+"""Artifact helpers for <worktree>/.factory/ file-by-reference handoffs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+FACTORY_DIR_NAME = ".factory"
+VERDICT_RE = re.compile(r"^\s*(?:[-*]\s*)?VERDICT\s*:\s*(PASS|FIX|BLOCKED)\b", re.IGNORECASE | re.MULTILINE)
+SHA_RE = re.compile(r"\b([0-9a-f]{64})\b", re.IGNORECASE)
+FINDING_KEY_RE = re.compile(r"\[(KEY-[A-Za-z0-9_-]+)\]")
+
+
+def factory_dir(worktree: str | Path) -> Path:
+    path = Path(worktree) / FACTORY_DIR_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def write_json(path: Path, data: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def read_json(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _git(worktree: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(worktree),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def freeze_candidate(
+    worktree: str | Path,
+    base_sha: str,
+    *,
+    checks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Freeze tracked + untracked candidate diff into .factory/diff.patch and compute exact SHA-256."""
+    wt = Path(worktree)
+    fdir = factory_dir(wt)
+
+    status = _git(wt, "status", "--porcelain", "-uall")
+    changed_paths: list[str] = []
+    untracked_paths: list[str] = []
+    for line in status.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        code = line[:2]
+        rel = line[3:].strip()
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip()
+        if rel.startswith(f"{FACTORY_DIR_NAME}/") or rel == FACTORY_DIR_NAME:
+            continue
+        changed_paths.append(rel)
+        if code == "??":
+            untracked_paths.append(rel)
+
+    diff_proc = _git(wt, "diff", "--no-color", base_sha, "--", ".", f":(exclude){FACTORY_DIR_NAME}")
+    parts: list[str] = [diff_proc.stdout]
+    for rel in sorted(untracked_paths):
+        fpath = wt / rel
+        if fpath.is_file() and not fpath.is_symlink():
+            try:
+                content = fpath.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                content = "<unreadable>"
+            parts.append(f"\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(content.splitlines())} @@\n")
+            parts.extend(f"+{ln}\n" for ln in content.splitlines())
+
+    patch_text = "".join(parts)
+    patch_bytes = patch_text.encode("utf-8")
+    digest = hashlib.sha256(patch_bytes).hexdigest()
+
+    patch_path = fdir / "diff.patch"
+    patch_path.write_bytes(patch_bytes)
+
+    added = sum(1 for ln in patch_text.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in patch_text.splitlines() if ln.startswith("-") and not ln.startswith("---"))
+
+    checks_payload = {
+        "candidate_sha256": digest,
+        "checks": checks or [],
+        "all_passed": all(c.get("exit_code") == 0 for c in (checks or [])),
+    }
+    write_json(fdir / "checks.json", checks_payload)
+
+    existing = read_json(fdir / "candidate.json") or {}
+    candidate_payload = {
+        "candidate_sha256": digest,
+        "base_sha": base_sha,
+        "files_changed": sorted(set(changed_paths)),
+        "computed": {
+            "files": len(set(changed_paths)),
+            "added": added,
+            "removed": removed,
+        },
+        "checks": checks if checks is not None else existing.get("checks", []),
+        "summary": existing.get("summary", ""),
+    }
+    write_json(fdir / "candidate.json", candidate_payload)
+    return candidate_payload
+
+
+@dataclass(frozen=True)
+class ReviewVerdict:
+    verdict: str
+    candidate_sha256: str | None
+    finding_keys: tuple[str, ...]
+    raw_text: str
+
+
+def parse_review(worktree: str | Path) -> ReviewVerdict | None:
+    review_path = Path(worktree) / FACTORY_DIR_NAME / "review.md"
+    if not review_path.exists():
+        return None
+    text = review_path.read_text(encoding="utf-8", errors="replace")
+    m = VERDICT_RE.search(text)
+    if not m:
+        return None
+    verdict = m.group(1).upper()
+    sha_match = SHA_RE.search(text)
+    sha = sha_match.group(1).lower() if sha_match else None
+    keys = tuple(dict.fromkeys(FINDING_KEY_RE.findall(text)))
+    return ReviewVerdict(verdict=verdict, candidate_sha256=sha, finding_keys=keys, raw_text=text)
+
+
+def run_adversarial_review(
+    worktree: str | Path,
+    *,
+    model: str = "gemini-4-neon-high",
+    effort: str = "high",
+    dry_run: bool = False,
+) -> Path:
+    """Run a cold stateless agy --print review and write .factory/adversarial.md."""
+    wt = Path(worktree)
+    fdir = factory_dir(wt)
+    out_path = fdir / "adversarial.md"
+    if dry_run:
+        out_path.write_text(
+            "# Adversarial Review (dry-run)\n\nNo defects simulated in dry-run mode.\n",
+            encoding="utf-8",
+        )
+        return out_path
+    prompt = (
+        "Cold adversarial review ONLY. Do NOT edit files. "
+        "Inspect .factory/task.json, .factory/plan.md, .factory/diff.patch, and .factory/checks.json. "
+        "Report ONLY concrete high/medium defects keyed [KEY-N] with file:line and failure scenario, "
+        "or state 'NO BLOCKING DEFECTS FOUND'."
+    )
+    proc = subprocess.run(
+        [
+            "agy",
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--mode",
+            "plan",
+            "--disable-slash-commands",
+            "--print",
+            prompt,
+        ],
+        cwd=str(wt),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    body = proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else (
+        f"Adversarial review command exited {proc.returncode}: {proc.stderr.strip()[:500]}"
+    )
+    out_path.write_text(f"# Cold Adversarial Review ({model})\n\n{body}\n", encoding="utf-8")
+    return out_path

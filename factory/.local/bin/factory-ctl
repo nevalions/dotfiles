@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Workday Herdr Agent Factory CLI (`factory-ctl`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+
+def _bootstrap_lib() -> None:
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[2] / ".config/factory",
+        Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "factory",
+    ]
+    for cand in candidates:
+        if (cand / "lib" / "controller.py").exists():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            return
+    raise RuntimeError("Could not locate factory/lib/controller.py")
+
+
+_bootstrap_lib()
+
+from lib.artifacts import freeze_candidate  # noqa: E402
+from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
+from lib.herdr_client import HerdrClient  # noqa: E402
+from lib.jev_questions import FactoryJevRouter  # noqa: E402
+from lib.ledger import FactoryLedger  # noqa: E402
+from lib.repo_policy import resolve_repo_policy  # noqa: E402
+
+
+def _make_controller(args: argparse.Namespace) -> FactoryController:
+    db_path = Path(args.db) if getattr(args, "db", None) else None
+    dry_run = bool(getattr(args, "dry_run", False))
+    max_lanes = int(getattr(args, "max_lanes", DEFAULT_MAX_LANES))
+    return FactoryController(
+        ledger=FactoryLedger(db_path=db_path),
+        herdr=HerdrClient(dry_run=dry_run),
+        jev=FactoryJevRouter(),
+        max_lanes=max_lanes,
+        dry_run=dry_run,
+    )
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    res = ctl.up(hq_cwd=args.cwd)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_spawn(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    repo = args.repo
+    issue = args.issue
+    if args.interactive and (not repo or not issue):
+        repo = repo or input("Repository path [.]: ").strip() or "."
+        issue = issue or input("Beads issue ID: ").strip()
+    if not repo or not issue:
+        print("Provide <repo> and <issue> (or --interactive).", file=sys.stderr)
+        return 2
+    wt_base = Path(args.worktree_dir) if args.worktree_dir else None
+    lane = ctl.spawn(
+        repo,
+        issue,
+        title=args.title or "",
+        body=args.body or "",
+        requested_mode=args.mode,
+        lanes_opt=args.lanes,
+        worktree_base_dir=wt_base,
+        use_herdr_worktree=not args.git_worktree_only,
+    )
+    print(json.dumps(lane.to_dict(), indent=2))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    if args.json:
+        lanes = [ln.to_dict() for ln in ctl.ledger.list_lanes(active_only=args.active_only)]
+        print(json.dumps({"lanes": lanes, "wiki_lock": ctl.ledger.lock_status("wiki")}, indent=2))
+    else:
+        print(ctl.render_board())
+    return 0
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    if args.once:
+        ctl.process_all()
+        if not args.quiet:
+            print(ctl.render_board())
+        return 0
+
+    stop = threading.Event()
+    wake = threading.Event()
+
+    def _on_event(_ev: dict) -> None:
+        wake.set()
+
+    def _sub_loop() -> None:
+        while not stop.is_set():
+            panes: list[str] = []
+            for ln in ctl.ledger.list_lanes(active_only=True):
+                for pid in (ln.orch_pane, ln.brain_pane, ln.build_pane):
+                    if pid:
+                        panes.append(pid)
+            if panes and not ctl.dry_run:
+                ok = ctl.herdr.subscribe_events(panes, _on_event, stop)
+                if not ok:
+                    stop.wait(args.interval)
+            else:
+                stop.wait(args.interval)
+
+    thread = threading.Thread(target=_sub_loop, daemon=True)
+    thread.start()
+    try:
+        while not stop.is_set():
+            ctl.process_all()
+            if not args.quiet:
+                if sys.stdout.isatty():
+                    sys.stdout.write("\033[2J\033[H")
+                print(ctl.render_board(), flush=True)
+            wake.wait(timeout=args.interval)
+            wake.clear()
+    except KeyboardInterrupt:
+        stop.set()
+    return 0
+
+
+def cmd_policy(args: argparse.Namespace) -> int:
+    pol = resolve_repo_policy(args.repo)
+    print(json.dumps(pol.to_dict(), indent=2))
+    return 0
+
+
+def cmd_freeze(args: argparse.Namespace) -> int:
+    checks = json.loads(args.checks_json) if args.checks_json else []
+    res = freeze_candidate(args.worktree, args.base_sha, checks=checks)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_wiki_lock(args: argparse.Namespace) -> int:
+    ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+    if args.action == "status":
+        print(json.dumps(ledger.lock_status("wiki") or {"locked": False}, indent=2))
+        return 0
+    if not args.lane:
+        print("--lane is required for acquire/release", file=sys.stderr)
+        return 2
+    if args.action == "acquire":
+        ok, holder = ledger.acquire_lock("wiki", args.lane)
+        print(json.dumps({"acquired": ok, "holder": holder}, indent=2))
+        return 0 if ok else 1
+    released = ledger.release_lock("wiki", args.lane)
+    print(json.dumps({"released": released, "lane": args.lane}, indent=2))
+    return 0 if released else 1
+
+
+def cmd_drain(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    active = ctl.ledger.list_lanes(active_only=True)
+    summary = {
+        "active_count": len(active),
+        "lanes": [{"lane_id": ln.lane_id, "stage": ln.stage, "status": ln.status} for ln in active],
+        "wiki_lock": ctl.ledger.lock_status("wiki"),
+    }
+    ctl.ledger.record_event("factory_drain", summary)
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    res = ctl.cleanup(args.lane, expected_source_sha=args.source_sha)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="factory-ctl", description="Workday Herdr Agent Factory control plane.")
+    p.add_argument("--db", help="Override SQLite ledger path")
+    p.add_argument("--dry-run", action="store_true", help="Do not call live herdr/pi-team-run binaries")
+    p.add_argument("--max-lanes", type=int, default=DEFAULT_MAX_LANES)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_up = sub.add_parser("up", help="Start factory-hq workspace with CEO + live board")
+    p_up.add_argument("--cwd", help="Working directory for factory-hq")
+    p_up.set_defaults(func=cmd_up)
+
+    p_sp = sub.add_parser("spawn", help="Spawn an isolated task worktree lane")
+    p_sp.add_argument("repo", nargs="?", help="Path to target git repository")
+    p_sp.add_argument("issue", nargs="?", help="Beads issue ID")
+    p_sp.add_argument("--title", help="Override issue title")
+    p_sp.add_argument("--body", help="Override issue body")
+    p_sp.add_argument("--mode", default="auto", choices=("auto", "local-only", "commit-only", "pr", "deliver"))
+    p_sp.add_argument("--lanes", default="auto", choices=("auto", "2", "3"))
+    p_sp.add_argument("--worktree-dir", help="Override worktree parent directory")
+    p_sp.add_argument("--git-worktree-only", action="store_true", help="Use git worktree add directly")
+    p_sp.add_argument("--interactive", action="store_true", help="Prompt for missing repo/issue")
+    p_sp.set_defaults(func=cmd_spawn)
+
+    p_st = sub.add_parser("status", help="Show global multi-repo factory board")
+    p_st.add_argument("--json", action="store_true")
+    p_st.add_argument("--active-only", action="store_true")
+    p_st.set_defaults(func=cmd_status)
+
+    p_wa = sub.add_parser("watch", help="Run event-driven control loop and live TUI board")
+    p_wa.add_argument("--once", action="store_true", help="Process one tick and exit")
+    p_wa.add_argument("--interval", type=float, default=5.0)
+    p_wa.add_argument("--quiet", action="store_true")
+    p_wa.set_defaults(func=cmd_watch)
+
+    p_po = sub.add_parser("policy", help="Inspect resolved delivery policy for a repo")
+    p_po.add_argument("repo")
+    p_po.set_defaults(func=cmd_policy)
+
+    p_fr = sub.add_parser("freeze-candidate", help="Freeze .factory/diff.patch and checks.json")
+    p_fr.add_argument("worktree")
+    p_fr.add_argument("--base-sha", required=True)
+    p_fr.add_argument("--checks-json")
+    p_fr.set_defaults(func=cmd_freeze)
+
+    p_wl = sub.add_parser("wiki-lock", help="Manage global serialized wiki closeout lock")
+    p_wl.add_argument("action", choices=("acquire", "release", "status"))
+    p_wl.add_argument("--lane")
+    p_wl.set_defaults(func=cmd_wiki_lock)
+
+    p_dr = sub.add_parser("drain", help="Summarize active lanes for workday end")
+    p_dr.set_defaults(func=cmd_drain)
+
+    p_cl = sub.add_parser("cleanup", help="Exact-SHA guarded worktree/branch cleanup from factory-hq")
+    p_cl.add_argument("lane")
+    p_cl.add_argument("--source-sha")
+    p_cl.set_defaults(func=cmd_cleanup)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        print(f"factory-ctl error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

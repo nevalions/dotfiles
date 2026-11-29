@@ -1,0 +1,5 @@
+name = "Factory Spawn"
+description = "Spawn a new Workday Agent Factory task lane in a Git worktree"
+type = "input"
+command = "$HOME/.local/bin/factory-ctl spawn --interactive {{.Value}}"
+placeholder = "repo issue-id (or leave blank for picker)"

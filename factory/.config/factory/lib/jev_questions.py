@@ -1,0 +1,529 @@
+"""TypeSafe Jev (jevgate) 5-gate decision router for the Workday Agent Factory.
+
+Judgments come from Jev (atomic property Nouls); decisions live in deterministic
+Python truth tables with mandatory three-way `.at(gate)` handling where `None`
+always falls back to the safe incumbent path.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+SCHEMA_VERSION = 1
+DEFAULT_STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "factory"
+DEFAULT_CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "factory/gates.json"
+DEFAULT_CALIBRATION_LOG = DEFAULT_STATE_DIR / "jev-calibration.jsonl"
+
+DEFAULT_ACTIVE_GATES: dict[str, bool] = {
+    "intake": False,
+    "watchdog": True,
+    "escalation": False,
+    "diff_risk": False,
+    "ci_failure": False,
+}
+
+MODEL_CEO = "gemini-4-neon-high"
+MODEL_ORCHESTRATOR = "gemini-4-hydrogen-high"
+MODEL_BRAIN = "gemini-4-neon-high"
+MODEL_BUILDER_DEFAULT = "gemini-4-hydrogen-medium"
+MODEL_BUILDER_FAST = "gemini-4-hydrogen-low"
+
+
+def load_jevgate() -> Any:
+    """Load the vendored single-file jevgate module, registering sys.modules first."""
+    name = "factory_jevgate_single"
+    if name in sys.modules:
+        return sys.modules[name]
+    vendor_path = Path(__file__).resolve().parent / "jevgate_single.py"
+    spec = importlib.util.spec_from_file_location(name, vendor_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load vendored jevgate from {vendor_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_gate_modes(config_path: Path | None = None) -> dict[str, bool]:
+    modes = dict(DEFAULT_ACTIVE_GATES)
+    path = config_path or DEFAULT_CONFIG_PATH
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for key in modes:
+                    if isinstance(data.get(key), bool):
+                        modes[key] = data[key]
+        except (OSError, ValueError):
+            pass
+    env_override = os.environ.get("FACTORY_JEV_ACTIVE_GATES", "").strip()
+    if env_override:
+        if env_override == "all":
+            for key in modes:
+                modes[key] = True
+        elif env_override == "none":
+            for key in modes:
+                modes[key] = False
+        else:
+            enabled = {item.strip() for item in env_override.split(",") if item.strip()}
+            for key in modes:
+                modes[key] = key in enabled
+    return modes
+
+
+def _questions_intake(jg: Any) -> dict[str, Any]:
+    return {
+        "is_mechanical_edit": jg.noul(
+            "Is this task a bounded, mechanical edit following an established pattern "
+            "(config update, fixture, rename, boilerplate) without design ambiguity?"
+        ),
+        "needs_multi_slice_orchestration": jg.noul(
+            "Does this task span multiple dependent slices, cross-cutting subsystems, "
+            "or complex coordination that benefits from a dedicated task orchestrator?"
+        ),
+        "touches_high_risk_area": jg.noul(
+            "Does this task touch authentication, authorization, persisted data/migrations, "
+            "deployment/GitOps config, concurrency/locks, or destructive operations?"
+        ),
+    }
+
+
+def _questions_watchdog(jg: Any) -> dict[str, Any]:
+    return {
+        "is_making_progress": jg.noul(
+            "Does the recent pane activity (output events, file changes, and recency) "
+            "show the worker is still actively making forward progress?"
+        ),
+        "is_repeating_same_failure": jg.noul(
+            "Do the counters and repeat error count show the worker is stuck repeating "
+            "the same failing step without converging?"
+        ),
+    }
+
+
+def _questions_escalation(jg: Any) -> dict[str, Any]:
+    return {
+        "is_recoverable_in_lane": jg.noul(
+            "Can this blocker be resolved inside the current task worktree without "
+            "changing cross-task priorities, product scope, or external permissions?"
+        ),
+        "is_cross_task_or_arch_blocker": jg.noul(
+            "Is this blocker caused by a cross-task conflict, architectural ambiguity, "
+            "repeated repair failure, or insufficient model effort?"
+        ),
+        "needs_human_product_decision": jg.noul(
+            "Does resolving this blocker require a product/business decision or new "
+            "acceptance criteria from the human operator?"
+        ),
+        "requests_privileged_or_destructive_action": jg.noul(
+            "Does proceeding require a production deployment, credential/secret change, "
+            "broadened permissions, or a destructive/irreversible action?"
+        ),
+    }
+
+
+def _questions_diff_risk(jg: Any) -> dict[str, Any]:
+    return {
+        "changes_auth_or_access": jg.noul(
+            "Does `diff` change who is allowed to do something, or how a caller is "
+            "authenticated or authorized?"
+        ),
+        "changes_public_behavior": jg.noul(
+            "Does `diff` change behavior that an external user or an outside service can observe?"
+        ),
+        "touches_persisted_data": jg.noul(
+            "Does `diff` change the shape of stored data, or modify rows already stored?"
+        ),
+        "changes_deployment_or_config": jg.noul(
+            "Does `diff` change how the service is configured, deployed, or scheduled?"
+        ),
+        "matches_stated_issue": jg.noul(
+            "Does `diff` implement what `issue` describes without unrelated scope?"
+        ),
+        "needs_new_tests": jg.noul(
+            "Would a new test be needed to demonstrate the change in `diff` works?"
+        ),
+    }
+
+
+def _questions_ci_failure(jg: Any) -> dict[str, Any]:
+    return {
+        "is_transient_flake_or_infra": jg.noul(
+            "Does the normalized CI failure indicate a transient flake, network timeout, "
+            "or runner infrastructure issue unrelated to the code diff?"
+        ),
+        "is_regression_from_diff": jg.noul(
+            "Does the normalized CI failure point to a code, lint, type, or test regression "
+            "introduced by the changed paths?"
+        ),
+        "is_missing_env_or_permission": jg.noul(
+            "Does the normalized CI failure indicate missing credentials, secrets, "
+            "environment configuration, or repository permission denial?"
+        ),
+    }
+
+
+@dataclass(frozen=True)
+class GateResult:
+    gate: str
+    active: bool
+    decision: dict[str, Any]
+    candidate: dict[str, Any]
+    unsure_keys: tuple[str, ...]
+    probabilities: dict[str, float | None]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gate": self.gate,
+            "active": self.active,
+            "decision": self.decision,
+            "candidate": self.candidate,
+            "unsure_keys": list(self.unsure_keys),
+            "probabilities": self.probabilities,
+        }
+
+
+class FactoryJevRouter:
+    """Five-gate Jev router with shadow-mode calibration and safe None fallbacks."""
+
+    def __init__(
+        self,
+        *,
+        jev_client: Any | None = None,
+        sink: Any | None = None,
+        active_gates: Mapping[str, bool] | None = None,
+        calibration_log: Path | None = None,
+        model: str | None = None,
+    ) -> None:
+        self.jg = load_jevgate()
+        self.active_gates = dict(active_gates) if active_gates is not None else load_gate_modes()
+        self.sink = sink if sink is not None else self.jg.JsonlSink(calibration_log or DEFAULT_CALIBRATION_LOG)
+        if jev_client is not None:
+            self.jev = jev_client
+        else:
+            api_key = os.environ.get("TYPESAFE_API_KEY", "").strip()
+            self.jev = self.jg.Jev(
+                api_key,
+                model=model or self.jg.DEFAULT_MODEL,
+                breaker=self.jg.shared_breaker("factory-jev"),
+                sink=self.sink,
+            )
+
+    def _ask(self, state_obj: Mapping[str, Any], questions: Mapping[str, Any], *, context: Mapping[str, Any]) -> Any:
+        rendered = json.dumps(state_obj, ensure_ascii=False, sort_keys=True)
+        budget = max(1024, self.jg.STATE_TOKEN_LIMIT - self.jg.QUESTION_RESERVE_TOKENS)
+        trimmed = self.jg.trim(rendered, budget_tokens=budget)
+        return self.jev.ask(trimmed, questions, schema_version=SCHEMA_VERSION, context=dict(context))
+
+    def _extract_meta(self, verdict: Any, keys: tuple[str, ...], gate_threshold: float) -> tuple[tuple[str, ...], dict[str, float | None]]:
+        unsure: list[str] = []
+        probs: dict[str, float | None] = {}
+        for k in keys:
+            ans = verdict[k]
+            if isinstance(ans, self.jg.Noul):
+                probs[k] = round(ans.p, 4)
+            else:
+                probs[k] = None
+            if ans.at(gate_threshold) is None:
+                unsure.append(k)
+        return tuple(unsure), probs
+
+    def _apply_mode(
+        self,
+        gate_name: str,
+        incumbent_fn: Callable[[], dict[str, Any]],
+        candidate_fn: Callable[[], tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]],
+        context: Mapping[str, Any],
+    ) -> GateResult:
+        is_active = bool(self.active_gates.get(gate_name, False))
+        if is_active:
+            candidate, unsure, probs = candidate_fn()
+            return GateResult(
+                gate=gate_name,
+                active=True,
+                decision=candidate,
+                candidate=candidate,
+                unsure_keys=unsure,
+                probabilities=probs,
+            )
+        captured: dict[str, Any] = {"candidate": {}, "unsure": (), "probs": {}}
+
+        def _cand() -> dict[str, Any]:
+            cand, unsure, probs = candidate_fn()
+            captured["candidate"] = cand
+            captured["unsure"] = unsure
+            captured["probs"] = probs
+            return cand
+
+        decision = self.jg.shadow(
+            incumbent_fn,
+            _cand,
+            sink=self.sink,
+            key=f"factory.{gate_name}",
+            context=context,
+        )
+        return GateResult(
+            gate=gate_name,
+            active=False,
+            decision=decision,
+            candidate=captured["candidate"],
+            unsure_keys=captured["unsure"],
+            probabilities=captured["probs"],
+        )
+
+    def gate1_intake(
+        self,
+        *,
+        issue_id: str,
+        title: str,
+        body: str,
+        repo_name: str,
+        computed: Mapping[str, Any],
+    ) -> GateResult:
+        incumbent = lambda: {
+            "lanes": 2,
+            "builder_model": MODEL_BUILDER_DEFAULT,
+            "builder_effort": "medium",
+            "reason": "incumbent_default",
+        }
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            qs = _questions_intake(self.jg)
+            state = {
+                "issue": {"id": issue_id, "title": title, "body": body},
+                "repo": repo_name,
+                "computed": dict(computed),
+            }
+            v = self._ask(state, qs, context={"gate": "intake", "issue_id": issue_id, "repo": repo_name})
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, 0.7)
+            mech = v["is_mechanical_edit"].at(0.7)
+            multi = v["needs_multi_slice_orchestration"].at(0.7)
+            risky = v["touches_high_risk_area"].at(0.7)
+
+            if multi is True or risky is True:
+                cand = {
+                    "lanes": 3,
+                    "builder_model": MODEL_BUILDER_DEFAULT,
+                    "builder_effort": "medium",
+                    "reason": "complex_or_high_risk",
+                }
+            elif mech is True and multi is False and risky is False:
+                cand = {
+                    "lanes": 2,
+                    "builder_model": MODEL_BUILDER_FAST,
+                    "builder_effort": "low",
+                    "reason": "mechanical_fast_lane",
+                }
+            elif multi is False and risky is False:
+                cand = {
+                    "lanes": 2,
+                    "builder_model": MODEL_BUILDER_DEFAULT,
+                    "builder_effort": "medium",
+                    "reason": "standard_two_pane",
+                }
+            else:
+                cand = {
+                    "lanes": 3,
+                    "builder_model": MODEL_BUILDER_DEFAULT,
+                    "builder_effort": "medium",
+                    "reason": "unsure_safe_fallback",
+                }
+            return cand, unsure, probs
+
+        return self._apply_mode("intake", incumbent, evaluate, {"issue_id": issue_id, "repo": repo_name})
+
+    def gate2_watchdog(
+        self,
+        *,
+        lane_id: str,
+        window_ms: int,
+        output_events: int,
+        file_changes: int,
+        repeat_error_count: int,
+        last_progress_ms_ago: int | None,
+        extensions_used: int,
+    ) -> GateResult:
+        recent = last_progress_ms_ago is not None and last_progress_ms_ago <= min(window_ms, 90_000)
+
+        def incumbent() -> dict[str, Any]:
+            if extensions_used >= 2:
+                return {"action": "escalate", "reason": "extension_limit"}
+            if repeat_error_count >= 2:
+                return {"action": "interrupt", "reason": "repeat_errors"}
+            if recent and (output_events > 0 or file_changes > 0):
+                return {"action": "extend", "reason": "incumbent_recent_activity"}
+            return {"action": "escalate", "reason": "incumbent_idle"}
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            if extensions_used >= 2:
+                return {"action": "escalate", "reason": "extension_limit"}, (), {}
+            qs = _questions_watchdog(self.jg)
+            state = {
+                "windowMs": window_ms,
+                "outputEvents": output_events,
+                "fileChanges": file_changes,
+                "repeatErrorCount": repeat_error_count,
+                "lastProgressMsAgo": last_progress_ms_ago,
+            }
+            v = self._ask(state, qs, context={"gate": "watchdog", "lane_id": lane_id})
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, 0.7)
+            progress = v["is_making_progress"].at(0.7)
+            looping = v["is_repeating_same_failure"].at(0.7)
+
+            if looping is True:
+                cand = {"action": "interrupt", "reason": "jev_repeating_failure"}
+            elif progress is True and recent:
+                cand = {"action": "extend", "reason": "jev_progressing"}
+            elif progress is False or not recent:
+                cand = {"action": "escalate", "reason": "jev_stalled"}
+            else:
+                if recent and extensions_used == 0:
+                    cand = {"action": "extend", "reason": "unsure_first_extension"}
+                else:
+                    cand = {"action": "escalate", "reason": "unsure_after_extension"}
+            return cand, unsure, probs
+
+        return self._apply_mode("watchdog", incumbent, evaluate, {"lane_id": lane_id})
+
+    def gate3_escalation(
+        self,
+        *,
+        lane_id: str,
+        lanes: int,
+        blocker: Mapping[str, Any],
+        recent_output: str,
+    ) -> GateResult:
+        incumbent = lambda: {"target": "ceo", "notify_user": False, "reason": "incumbent_ceo"}
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            qs = _questions_escalation(self.jg)
+            state = {"blocker": dict(blocker), "recent_output": recent_output[-3000:], "lanes": lanes}
+            v = self._ask(state, qs, context={"gate": "escalation", "lane_id": lane_id})
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, 0.7)
+            recoverable = v["is_recoverable_in_lane"].at(0.7)
+            arch = v["is_cross_task_or_arch_blocker"].at(0.7)
+            human_prod = v["needs_human_product_decision"].at(0.7)
+            privileged = v["requests_privileged_or_destructive_action"].at(0.7)
+
+            if human_prod is True or privileged is True:
+                cand = {"target": "user", "notify_user": True, "reason": "human_or_privileged_gate"}
+            elif arch is True:
+                cand = {"target": "ceo", "notify_user": False, "reason": "ceo_arch_or_conflict"}
+            elif recoverable is True and lanes == 3 and human_prod is False and privileged is False:
+                cand = {"target": "orchestrator", "notify_user": False, "reason": "recoverable_in_lane"}
+            else:
+                cand = {"target": "ceo", "notify_user": False, "reason": "unsure_wake_ceo"}
+            return cand, unsure, probs
+
+        return self._apply_mode("escalation", incumbent, evaluate, {"lane_id": lane_id})
+
+    def gate4_diff_risk(
+        self,
+        *,
+        lane_id: str,
+        candidate_sha: str,
+        issue: Mapping[str, Any],
+        diff_text: str,
+        changed_paths: list[str],
+        computed: Mapping[str, Any],
+    ) -> GateResult:
+        incumbent = lambda: {
+            "needs_adversarial_review": False,
+            "review_depth": "standard",
+            "reason": "incumbent_brain_only",
+        }
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            qs = _questions_diff_risk(self.jg)
+            state = {
+                "issue": dict(issue),
+                "changed_paths": changed_paths,
+                "computed": dict(computed),
+                "diff": diff_text[:12000],
+            }
+            v = self._ask(
+                state,
+                qs,
+                context={"gate": "diff_risk", "lane_id": lane_id, "candidate_sha": candidate_sha},
+            )
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, 0.7)
+            risk_keys = (
+                "changes_auth_or_access",
+                "changes_public_behavior",
+                "touches_persisted_data",
+                "changes_deployment_or_config",
+            )
+            high_risk = any(v[k].at(0.7) is True for k in risk_keys)
+            any_unsettled = any(v[k].at(0.7) is None for k in risk_keys)
+            matches = v["matches_stated_issue"].at(0.7)
+
+            if high_risk or any_unsettled or matches is False or matches is None:
+                cand = {
+                    "needs_adversarial_review": True,
+                    "review_depth": "deep",
+                    "reason": "high_risk_or_unsettled",
+                }
+            else:
+                cand = {
+                    "needs_adversarial_review": False,
+                    "review_depth": "standard",
+                    "reason": "low_risk_verified",
+                }
+            return cand, unsure, probs
+
+        return self._apply_mode(
+            "diff_risk",
+            incumbent,
+            evaluate,
+            {"lane_id": lane_id, "candidate_sha": candidate_sha},
+        )
+
+    def gate5_ci_failure(
+        self,
+        *,
+        lane_id: str,
+        job_name: str,
+        exit_code: int,
+        failure_summary: str,
+        changed_paths: list[str],
+        retries_used: int,
+    ) -> GateResult:
+        incumbent = lambda: {"action": "fix_in_builder", "reason": "incumbent_builder_fix"}
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            qs = _questions_ci_failure(self.jg)
+            state = {
+                "job_name": job_name,
+                "exit_code": exit_code,
+                "failure_summary": failure_summary[:3000],
+                "changed_paths": changed_paths,
+                "retries_used": retries_used,
+            }
+            v = self._ask(state, qs, context={"gate": "ci_failure", "lane_id": lane_id, "job": job_name})
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, 0.75)
+            flake = v["is_transient_flake_or_infra"].at(0.75)
+            regression = v["is_regression_from_diff"].at(0.7)
+            missing_env = v["is_missing_env_or_permission"].at(0.7)
+
+            if missing_env is True:
+                cand = {"action": "escalate", "reason": "missing_env_or_permission"}
+            elif flake is True and retries_used < 1 and regression is False:
+                cand = {"action": "retry_ci", "reason": "transient_flake"}
+            elif regression is True:
+                cand = {"action": "fix_in_builder", "reason": "code_regression"}
+            else:
+                cand = {"action": "escalate", "reason": "unsure_ci_failure"}
+            return cand, unsure, probs
+
+        return self._apply_mode("ci_failure", incumbent, evaluate, {"lane_id": lane_id, "job": job_name})

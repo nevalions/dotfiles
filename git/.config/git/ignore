@@ -2,3 +2,5 @@
 # Claude Code worktrees (claude --worktree / EnterWorktree)
 .claude/worktrees/
 *.gate.lock*
+# Agent Factory task artifacts
+.factory/

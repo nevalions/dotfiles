@@ -1,0 +1,720 @@
+"""Core orchestration controller for the Workday Herdr Agent Factory."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from .artifacts import (
+    FACTORY_DIR_NAME,
+    factory_dir,
+    freeze_candidate,
+    parse_review,
+    read_json,
+    run_adversarial_review,
+    write_json,
+)
+from .herdr_client import HerdrClient
+from .jev_questions import (
+    MODEL_BRAIN,
+    MODEL_BUILDER_DEFAULT,
+    MODEL_CEO,
+    MODEL_ORCHESTRATOR,
+    FactoryJevRouter,
+)
+from .ledger import FactoryLedger, LaneRecord, PiTeamRunAdapter
+from .repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy
+
+PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
+DEFAULT_MAX_LANES = 4
+MAX_REPAIRS_PER_FINDING = 2
+MAX_TOTAL_ROUNDS = 6
+ROTATE_AFTER_ROUND = 2
+
+
+def _slug(text: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", text.strip()).strip("-").lower()
+    return cleaned[:24] or "task"
+
+
+def _agent_name(prefix: str, lane_id: str) -> str:
+    base = re.sub(r"[^a-z0-9_-]+", "-", lane_id.lower()).strip("-")
+    max_len = 32 - len(prefix) - 1
+    return f"{prefix}-{base[:max_len]}"
+
+
+def _git_output(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def _read_beads_issue(repo_root: Path, issue_id: str) -> dict[str, Any]:
+    proc = subprocess.run(
+        ["bd", "show", issue_id, "--json"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return {}
+    try:
+        data = json.loads(proc.stdout)
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return data[0]
+        if isinstance(data, dict):
+            return data
+    except ValueError:
+        pass
+    return {}
+
+
+def _extract_pane_id(payload: dict[str, Any]) -> str | None:
+    res = payload.get("result", payload)
+    if not isinstance(res, dict):
+        return None
+    for key in ("pane", "root_pane"):
+        node = res.get(key)
+        if isinstance(node, dict) and node.get("pane_id"):
+            return str(node["pane_id"])
+    if res.get("pane_id"):
+        return str(res["pane_id"])
+    return None
+
+
+def _extract_workspace_id(payload: dict[str, Any]) -> str | None:
+    res = payload.get("result", payload)
+    if not isinstance(res, dict):
+        return None
+    ws = res.get("workspace")
+    if isinstance(ws, dict) and ws.get("workspace_id"):
+        return str(ws["workspace_id"])
+    if res.get("workspace_id"):
+        return str(res["workspace_id"])
+    return None
+
+
+class FactoryController:
+    def __init__(
+        self,
+        *,
+        ledger: FactoryLedger | None = None,
+        herdr: HerdrClient | None = None,
+        jev: FactoryJevRouter | None = None,
+        pi_team: PiTeamRunAdapter | None = None,
+        prompts_dir: Path | None = None,
+        max_lanes: int = DEFAULT_MAX_LANES,
+        dry_run: bool = False,
+    ) -> None:
+        self.ledger = ledger or FactoryLedger()
+        self.herdr = herdr or HerdrClient(dry_run=dry_run)
+        self.jev = jev or FactoryJevRouter()
+        self.pi_team = pi_team or PiTeamRunAdapter()
+        self.prompts_dir = prompts_dir or PROMPTS_DIR
+        self.max_lanes = max_lanes
+        self.dry_run = dry_run
+
+    def up(self, hq_cwd: str | Path | None = None) -> dict[str, Any]:
+        """Initialize factory-hq workspace with read-only CEO pane and live board pane."""
+        cwd = str(Path(hq_cwd or Path.home() / ".local/state/factory").resolve())
+        Path(cwd).mkdir(parents=True, exist_ok=True)
+        ws = self.herdr.workspace_create("factory-hq", cwd=cwd, focus=True)
+        ws_id = _extract_workspace_id(ws)
+        ceo_pane = _extract_pane_id(ws)
+        board_pane = None
+        if ceo_pane:
+            split = self.herdr.pane_split(ceo_pane, direction="right", cwd=cwd, focus=False)
+            board_pane = _extract_pane_id(split)
+            ceo_prompt = self.prompts_dir / "ceo.md"
+            self.herdr.agent_start(
+                "ceo",
+                kind="agy",
+                pane_id=ceo_pane,
+                args=["--model", MODEL_CEO, "--effort", "high", "--mode", "plan"],
+            )
+            self.herdr.agent_prompt(
+                "ceo",
+                f"Load role instructions from {ceo_prompt}. Stay idle until factory-ctl sends a BLOCKED, CONFLICT, or DONE packet.",
+                wait=False,
+            )
+        self.ledger.record_event("factory_up", {"workspace_id": ws_id, "ceo_pane": ceo_pane, "board_pane": board_pane})
+        return {"workspace_id": ws_id, "ceo_pane": ceo_pane, "board_pane": board_pane}
+
+    def spawn(
+        self,
+        repo_path: str | Path,
+        issue_id: str,
+        *,
+        title: str = "",
+        body: str = "",
+        requested_mode: str = "auto",
+        lanes_opt: str = "auto",
+        worktree_base_dir: Path | None = None,
+        use_herdr_worktree: bool = True,
+    ) -> LaneRecord:
+        if self.ledger.active_lane_count() >= self.max_lanes:
+            raise RuntimeError(
+                f"Concurrency cap reached ({self.max_lanes} active lanes). Drain or finish a lane first."
+            )
+
+        policy = resolve_repo_policy(repo_path)
+        repo_root = Path(policy.repo_root)
+        delivery_mode = effective_delivery_mode(policy, requested_mode)
+        base_sha = _git_output(repo_root, "rev-parse", "HEAD")
+
+        if not title:
+            beads = _read_beads_issue(repo_root, issue_id)
+            title = str(beads.get("title") or issue_id)
+            if not body:
+                body = str(beads.get("description") or "")
+
+        gate1 = self.jev.gate1_intake(
+            issue_id=issue_id,
+            title=title,
+            body=body,
+            repo_name=policy.repo_name,
+            computed={
+                "delivery_style": policy.delivery_style,
+                "has_ci": policy.has_ci,
+                "validation_commands": policy.validation_commands,
+            },
+        )
+        lane_count = int(gate1.decision["lanes"])
+        builder_model = str(gate1.decision["builder_model"])
+        builder_effort = str(gate1.decision.get("builder_effort", "medium"))
+        if lanes_opt in ("2", "3"):
+            lane_count = int(lanes_opt)
+
+        lane_id = f"{_slug(policy.repo_name)}-{_slug(issue_id)}"
+        if self.ledger.get_lane(lane_id) is not None:
+            raise RuntimeError(f"Lane {lane_id} already exists in factory ledger.")
+
+        branch = f"factory/{_slug(issue_id)}"
+        wt_root = worktree_base_dir or (Path.home() / ".herdr/worktrees")
+        wt_root.mkdir(parents=True, exist_ok=True)
+        wt_path = (wt_root / lane_id).resolve()
+
+        ws_id: str | None = None
+        root_pane: str | None = None
+        if use_herdr_worktree and not self.dry_run and self.herdr.is_inside_herdr():
+            wt_res = self.herdr.worktree_create(
+                cwd=str(repo_root),
+                branch=branch,
+                base=policy.default_branch,
+                label=lane_id,
+                path=str(wt_path),
+                focus=False,
+            )
+            ws_id = _extract_workspace_id(wt_res)
+            root_pane = _extract_pane_id(wt_res)
+        else:
+            proc = subprocess.run(
+                ["git", "worktree", "add", str(wt_path), "-b", branch, base_sha],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"git worktree add failed: {proc.stderr.strip()}")
+            if self.dry_run:
+                ws_res = self.herdr.worktree_create(
+                    cwd=str(repo_root),
+                    branch=branch,
+                    base=policy.default_branch,
+                    label=lane_id,
+                    path=str(wt_path),
+                    focus=False,
+                )
+                ws_id = _extract_workspace_id(ws_res)
+                root_pane = _extract_pane_id(ws_res)
+
+        copied_includes = copy_worktree_includes(repo_root, wt_path, policy.worktree_include_files)
+
+        pi_run_id = None
+        if not self.dry_run:
+            pi_run_id = self.pi_team.start_run(str(wt_path), issue_id, delivery_mode)
+
+        fdir = factory_dir(wt_path)
+        task_payload = {
+            "lane_id": lane_id,
+            "issue_id": issue_id,
+            "title": title,
+            "body": body,
+            "repo_root": str(repo_root),
+            "repo_name": policy.repo_name,
+            "worktree_path": str(wt_path),
+            "branch": branch,
+            "base_branch": policy.default_branch,
+            "base_sha": base_sha,
+            "delivery_mode": delivery_mode,
+            "repo_policy": policy.to_dict(),
+            "lanes": lane_count,
+            "builder_model": builder_model,
+            "builder_effort": builder_effort,
+            "jev_gate1": gate1.to_dict(),
+            "copied_includes": copied_includes,
+            "pi_run_id": pi_run_id,
+            "budgets": {
+                "max_repairs_per_finding": MAX_REPAIRS_PER_FINDING,
+                "max_total_rounds": MAX_TOTAL_ROUNDS,
+                "rotate_after_round": ROTATE_AFTER_ROUND,
+            },
+            "prompts": {
+                "ceo": str(self.prompts_dir / "ceo.md"),
+                "orchestrator": str(self.prompts_dir / "orchestrator.md"),
+                "brain": str(self.prompts_dir / "brain.md"),
+                "builder": str(self.prompts_dir / "builder.md"),
+            },
+        }
+        write_json(fdir / "task.json", task_payload)
+
+        orch_pane: str | None = None
+        brain_pane: str | None = None
+        build_pane: str | None = None
+
+        if root_pane:
+            if lane_count == 3:
+                orch_pane = root_pane
+                split_brain = self.herdr.pane_split(orch_pane, direction="right", cwd=str(wt_path), focus=False)
+                brain_pane = _extract_pane_id(split_brain)
+                split_build = self.herdr.pane_split(orch_pane, direction="down", cwd=str(wt_path), focus=False)
+                build_pane = _extract_pane_id(split_build)
+            else:
+                brain_pane = root_pane
+                split_build = self.herdr.pane_split(brain_pane, direction="right", cwd=str(wt_path), focus=False)
+                build_pane = _extract_pane_id(split_build)
+
+            if orch_pane:
+                orch_name = _agent_name("orch", lane_id)
+                self.herdr.agent_start(
+                    orch_name,
+                    kind="agy",
+                    pane_id=orch_pane,
+                    args=["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "accept-edits"],
+                )
+            if brain_pane:
+                brain_name = _agent_name("brain", lane_id)
+                self.herdr.agent_start(
+                    brain_name,
+                    kind="agy",
+                    pane_id=brain_pane,
+                    args=["--model", MODEL_BRAIN, "--effort", "high", "--mode", "accept-edits"],
+                )
+            if build_pane:
+                build_name = _agent_name("build", lane_id)
+                self.herdr.agent_start(
+                    build_name,
+                    kind="agy",
+                    pane_id=build_pane,
+                    args=["--model", builder_model, "--effort", builder_effort, "--mode", "accept-edits"],
+                )
+
+            if orch_pane:
+                self.herdr.agent_prompt(
+                    _agent_name("orch", lane_id),
+                    f"Load {self.prompts_dir / 'orchestrator.md'}. Read {fdir / 'task.json'} start",
+                    wait=False,
+                )
+            elif brain_pane:
+                self.herdr.agent_prompt(
+                    _agent_name("brain", lane_id),
+                    f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'task.json'} plan",
+                    wait=False,
+                )
+
+        lane = self.ledger.create_lane(
+            lane_id=lane_id,
+            issue_id=issue_id,
+            repo_root=str(repo_root),
+            repo_name=policy.repo_name,
+            worktree_path=str(wt_path),
+            branch=branch,
+            base_branch=policy.default_branch,
+            base_sha=base_sha,
+            delivery_mode=delivery_mode,
+            delivery_style=policy.delivery_style,
+            lane_count=lane_count,
+            builder_model=builder_model,
+            workspace_id=ws_id,
+            orch_pane=orch_pane,
+            brain_pane=brain_pane,
+            build_pane=build_pane,
+            pi_run_id=pi_run_id,
+        )
+        self.ledger.record_event("lane_spawned", task_payload, lane_id=lane_id)
+        return lane
+
+    def _wake_ceo(self, lane: LaneRecord, wake_key: str, packet: dict[str, Any], *, notify_user: bool = False) -> bool:
+        if lane.last_ceo_wake_key == wake_key:
+            return False
+        text = json.dumps(packet, ensure_ascii=False, sort_keys=True)
+        self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
+        updates: dict[str, Any] = {
+            "ceo_wakes": lane.ceo_wakes + 1,
+            "last_ceo_wake_key": wake_key,
+        }
+        if notify_user:
+            self.herdr.notification_show(
+                f"Factory decision needed: {lane.lane_id}",
+                body=str(packet.get("failure") or packet.get("summary") or wake_key),
+                sound="request",
+            )
+            updates["human_escalations"] = lane.human_escalations + 1
+        self.ledger.update_lane(lane.lane_id, **updates)
+        self.ledger.record_event("ceo_wake", {"wake_key": wake_key, "notify_user": notify_user, "packet": packet}, lane_id=lane.lane_id)
+        return True
+
+    def process_lane(self, lane: LaneRecord, *, agent_statuses: dict[str, str] | None = None) -> LaneRecord:
+        wt = Path(lane.worktree_path)
+        fdir = wt / FACTORY_DIR_NAME
+        if not fdir.exists():
+            return lane
+
+        statuses = agent_statuses or {}
+        blocked_pane = any(
+            statuses.get(pid) == "blocked"
+            for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
+            if pid
+        )
+        blocker = read_json(fdir / "blocker.json")
+        if blocker is not None or blocked_pane:
+            pkt = blocker or {
+                "goal": lane.issue_id,
+                "stage": lane.stage,
+                "failure": "herdr_pane_blocked",
+                "needs_human": False,
+            }
+            recent = ""
+            if lane.build_pane and not self.dry_run:
+                try:
+                    recent = self.herdr.agent_read(_agent_name("build", lane.lane_id), lines=30)
+                except Exception:
+                    recent = ""
+            gate3 = self.jev.gate3_escalation(
+                lane_id=lane.lane_id,
+                lanes=lane.lane_count,
+                blocker=pkt,
+                recent_output=recent,
+            )
+            target = str(gate3.decision["target"])
+            notify = bool(gate3.decision.get("notify_user")) or bool(pkt.get("needs_human"))
+            if notify:
+                target = "user"
+            wake_key = f"block:{lane.stage}:{pkt.get('failure', 'blocked')}"
+            if target == "orchestrator" and lane.orch_pane:
+                self.herdr.agent_prompt(_agent_name("orch", lane.lane_id), f"{fdir / 'blocker.json'} resolve", wait=False)
+                return self.ledger.update_lane(lane.lane_id, status="BLOCKED_LANE", blocker_summary=str(pkt.get("failure", "")))
+            new_status = "NEEDS_USER" if notify else "NEEDS_CEO"
+            lane = self.ledger.update_lane(
+                lane.lane_id,
+                status=new_status,
+                blocker_summary=str(pkt.get("failure", "blocked")),
+            )
+            self._wake_ceo(
+                lane,
+                wake_key,
+                {
+                    "event": "BLOCKED",
+                    "lane_id": lane.lane_id,
+                    "stage": lane.stage,
+                    "blocker_path": str(fdir / "blocker.json"),
+                    "failure": pkt.get("failure", "blocked"),
+                    "recommended": pkt.get("recommended", ""),
+                    "needs_human": notify,
+                },
+                notify_user=notify,
+            )
+            return self.ledger.get_lane(lane.lane_id) or lane
+
+        if lane.stage == "plan" and (fdir / "plan.md").exists():
+            lane = self.ledger.update_lane(lane.lane_id, stage="implement", status="RUN")
+            if lane.build_pane:
+                self.herdr.agent_prompt(
+                    _agent_name("build", lane.lane_id),
+                    f"Load {self.prompts_dir / 'builder.md'}. Read {fdir / 'plan.md'} implement",
+                    wait=False,
+                )
+            return lane
+
+        if lane.stage == "implement" and (fdir / "candidate.json").exists():
+            cand_raw = read_json(fdir / "candidate.json") or {}
+            checks = cand_raw.get("checks") if isinstance(cand_raw.get("checks"), list) else []
+            frozen = freeze_candidate(wt, lane.base_sha, checks=checks)
+            sha = str(frozen["candidate_sha256"])
+            if sha != lane.last_candidate_sha:
+                diff_text = (fdir / "diff.patch").read_text(encoding="utf-8", errors="replace")
+                task = read_json(fdir / "task.json") or {}
+                gate4 = self.jev.gate4_diff_risk(
+                    lane_id=lane.lane_id,
+                    candidate_sha=sha,
+                    issue={"id": lane.issue_id, "title": task.get("title", ""), "body": task.get("body", "")},
+                    diff_text=diff_text,
+                    changed_paths=list(frozen.get("files_changed", [])),
+                    computed=dict(frozen.get("computed", {})),
+                )
+                write_json(fdir / "gate4.json", gate4.to_dict())
+                if gate4.decision.get("needs_adversarial_review"):
+                    run_adversarial_review(wt, model=MODEL_BRAIN, effort="high", dry_run=self.dry_run)
+                lane = self.ledger.update_lane(lane.lane_id, stage="review", status="RUN", last_candidate_sha=sha)
+                if lane.brain_pane:
+                    self.herdr.agent_prompt(
+                        _agent_name("brain", lane.lane_id),
+                        f"{fdir / 'diff.patch'} review",
+                        wait=False,
+                    )
+            return lane
+
+        if lane.stage == "review":
+            verdict = parse_review(wt)
+            if verdict is None:
+                return lane
+            if verdict.candidate_sha256 and lane.last_candidate_sha and verdict.candidate_sha256 != lane.last_candidate_sha:
+                return lane
+            if verdict.verdict == "PASS":
+                first_pass = 1 if lane.repair_rounds == 0 else 0
+                if lane.delivery_mode == "local-only":
+                    lane = self.ledger.update_lane(
+                        lane.lane_id,
+                        stage="done",
+                        status="DONE",
+                        first_pass_accept=first_pass,
+                        completed_at=time.time(),
+                    )
+                    self._wake_ceo(
+                        lane,
+                        f"done:{lane.last_candidate_sha}",
+                        {
+                            "event": "DONE",
+                            "lane_id": lane.lane_id,
+                            "issue_id": lane.issue_id,
+                            "delivery_mode": lane.delivery_mode,
+                            "candidate_sha256": lane.last_candidate_sha,
+                            "repair_rounds": lane.repair_rounds,
+                        },
+                    )
+                    return self.ledger.get_lane(lane.lane_id) or lane
+                lane = self.ledger.update_lane(
+                    lane.lane_id,
+                    stage="deliver",
+                    status="RUN",
+                    first_pass_accept=first_pass,
+                )
+                if lane.build_pane:
+                    self.herdr.agent_prompt(_agent_name("build", lane.lane_id), f"{fdir / 'review.md'} deliver", wait=False)
+                return lane
+
+            if verdict.verdict == "FIX":
+                new_rounds = lane.repair_rounds + 1
+                counts = dict(lane.finding_counts)
+                keys = verdict.finding_keys or ("KEY-GENERIC",)
+                for key in keys:
+                    counts[key] = counts.get(key, 0) + 1
+                over_finding = [k for k, v in counts.items() if v > MAX_REPAIRS_PER_FINDING]
+                if over_finding or new_rounds > MAX_TOTAL_ROUNDS:
+                    pkt = {
+                        "goal": lane.issue_id,
+                        "stage": "review",
+                        "failure": f"repair_cap_exceeded: rounds={new_rounds}, findings={over_finding}",
+                        "options": ["CEO provide targeted fix direction", "Escalate to human"],
+                        "recommended": "CEO inspect review.md and issue targeted directive",
+                        "risk": "non-converging repair loop",
+                        "needs_human": False,
+                    }
+                    write_json(fdir / "blocker.json", pkt)
+                    lane = self.ledger.update_lane(
+                        lane.lane_id,
+                        repair_rounds=new_rounds,
+                        finding_counts=counts,
+                        status="NEEDS_CEO",
+                        blocker_summary=pkt["failure"],
+                    )
+                    self._wake_ceo(lane, f"cap:{new_rounds}:{lane.last_candidate_sha}", {"event": "BLOCKED", "lane_id": lane.lane_id, **pkt})
+                    return self.ledger.get_lane(lane.lane_id) or lane
+
+                lane = self.ledger.update_lane(
+                    lane.lane_id,
+                    stage="implement",
+                    status="RUN",
+                    repair_rounds=new_rounds,
+                    finding_counts=counts,
+                )
+                rotate_note = " (fresh-findings-only)" if new_rounds > ROTATE_AFTER_ROUND else ""
+                if lane.build_pane:
+                    self.herdr.agent_prompt(
+                        _agent_name("build", lane.lane_id),
+                        f"{fdir / 'review.md'} repair{rotate_note}",
+                        wait=False,
+                    )
+                return lane
+
+            if verdict.verdict == "BLOCKED":
+                pkt = {
+                    "goal": lane.issue_id,
+                    "stage": "review",
+                    "failure": "brain_review_blocked",
+                    "needs_human": False,
+                }
+                write_json(fdir / "blocker.json", pkt)
+                return self.process_lane(lane, agent_statuses=statuses)
+
+        if lane.stage == "deliver":
+            delivery = read_json(fdir / "delivery.json")
+            if delivery and delivery.get("status") == "delivered":
+                acquired, holder = self.ledger.acquire_lock("wiki", lane.lane_id)
+                if not acquired:
+                    return self.ledger.update_lane(lane.lane_id, status="WAIT_WIKI_LOCK", blocker_summary=f"wiki lock held by {holder}")
+                lane = self.ledger.update_lane(lane.lane_id, stage="closeout", status="RUN", blocker_summary=None)
+                if lane.brain_pane:
+                    self.herdr.agent_prompt(_agent_name("brain", lane.lane_id), f"{fdir / 'delivery.json'} closeout", wait=False)
+                return lane
+
+        if lane.stage == "closeout":
+            closeout = read_json(fdir / "closeout.json")
+            if closeout and closeout.get("status") in ("done", "skipped"):
+                self.ledger.release_lock("wiki", lane.lane_id)
+                lane = self.ledger.update_lane(
+                    lane.lane_id,
+                    stage="done",
+                    status="DONE",
+                    completed_at=time.time(),
+                )
+                self._wake_ceo(
+                    lane,
+                    f"done:{lane.last_candidate_sha or lane.lane_id}",
+                    {
+                        "event": "DONE",
+                        "lane_id": lane.lane_id,
+                        "issue_id": lane.issue_id,
+                        "delivery_mode": lane.delivery_mode,
+                        "closeout": closeout,
+                        "repair_rounds": lane.repair_rounds,
+                    },
+                )
+                return self.ledger.get_lane(lane.lane_id) or lane
+
+        return lane
+
+    def process_all(self) -> list[LaneRecord]:
+        statuses: dict[str, str] = {}
+        if not self.dry_run and self.herdr.is_inside_herdr():
+            try:
+                for agent in self.herdr.agent_list():
+                    if isinstance(agent, dict) and agent.get("pane_id") and agent.get("status"):
+                        statuses[str(agent["pane_id"])] = str(agent["status"])
+            except Exception:
+                pass
+        updated: list[LaneRecord] = []
+        for lane in self.ledger.list_lanes(active_only=True):
+            updated.append(self.process_lane(lane, agent_statuses=statuses))
+        return updated
+
+    def cleanup(self, lane_id: str, *, expected_source_sha: str | None = None) -> dict[str, Any]:
+        """Exact-SHA guarded worktree & branch cleanup executed strictly outside the task worktree."""
+        lane = self.ledger.get_lane(lane_id)
+        if lane is None:
+            raise KeyError(f"Unknown lane: {lane_id}")
+        wt = Path(lane.worktree_path).resolve()
+        cwd = Path.cwd().resolve()
+        if cwd == wt or wt in cwd.parents:
+            raise RuntimeError("Refusing cleanup from inside the task worktree; run from factory-hq.")
+
+        if lane.workspace_id:
+            try:
+                self.herdr.workspace_close(lane.workspace_id)
+            except Exception:
+                pass
+
+        self.ledger.release_lock("wiki", lane.lane_id)
+
+        repo_root = Path(lane.repo_root)
+        if wt.exists():
+            status = subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=all"],
+                cwd=str(wt),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            dirty = [
+                ln for ln in status.stdout.splitlines()
+                if ln.strip() and not ln[3:].strip().startswith(f"{FACTORY_DIR_NAME}/")
+            ]
+            if dirty:
+                raise RuntimeError(f"Refusing cleanup: worktree has dirty/untracked files: {dirty[:5]}")
+            fdir = wt / FACTORY_DIR_NAME
+            if fdir.exists():
+                import shutil
+                shutil.rmtree(fdir)
+            rm_proc = subprocess.run(
+                ["git", "worktree", "remove", str(wt)],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if rm_proc.returncode != 0:
+                raise RuntimeError(f"git worktree remove failed: {rm_proc.stderr.strip()}")
+
+        branch_deleted = False
+        ref_name = f"refs/heads/{lane.branch}"
+        ref_check = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", ref_name],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ref_check.returncode == 0:
+            current_sha = ref_check.stdout.strip()
+            guard_sha = expected_source_sha or current_sha
+            if expected_source_sha and current_sha != expected_source_sha:
+                raise RuntimeError(
+                    f"Branch {lane.branch} moved ({current_sha} != {expected_source_sha}); refusing deletion."
+                )
+            del_proc = subprocess.run(
+                ["git", "update-ref", "-d", ref_name, guard_sha],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if del_proc.returncode != 0:
+                raise RuntimeError(f"git update-ref -d failed: {del_proc.stderr.strip()}")
+            branch_deleted = True
+
+        self.ledger.update_lane(lane.lane_id, status="CLEANED")
+        result = {"lane_id": lane.lane_id, "worktree_removed": True, "branch_deleted": branch_deleted}
+        self.ledger.record_event("lane_cleaned", result, lane_id=lane.lane_id)
+        return result
+
+    def render_board(self) -> str:
+        lanes = self.ledger.list_lanes(active_only=False)
+        wiki_lock = self.ledger.lock_status("wiki")
+        lines = [
+            f"=== WORKDAY AGENT FACTORY ({self.ledger.active_lane_count()}/{self.max_lanes} active) ===",
+            f"Wiki Lock: {wiki_lock['holder'] if wiki_lock else 'free'} | "
+            f"Jev Active: {', '.join(k for k, v in self.jev.active_gates.items() if v) or 'none'}",
+            "",
+            f"{'LANE':<24} {'STAGE':<10} {'STATUS':<14} {'PANES':<5} {'MODEL':<24} {'REP':<3} {'ELAPSED':<8} BLOCKER",
+            "-" * 112,
+        ]
+        now = time.time()
+        for ln in lanes:
+            elapsed_s = int((ln.completed_at or now) - ln.created_at)
+            mins, secs = divmod(max(0, elapsed_s), 60)
+            lines.append(
+                f"{ln.lane_id[:24]:<24} {ln.stage:<10} {ln.status:<14} {ln.lane_count:<5} "
+                f"{ln.builder_model[:24]:<24} {ln.repair_rounds:<3} {mins:02d}m{secs:02d}s   "
+                f"{(ln.blocker_summary or '')[:32]}"
+            )
+        if not lanes:
+            lines.append("(no lanes yet — run: factory-ctl spawn <repo> <issue-id>)")
+        return "\n".join(lines)

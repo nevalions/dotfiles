@@ -78,6 +78,7 @@ setup; choose the package matching the desktop instead of applying both.
 | **Atuin** | Shell history management | `atuin/` |
 | **Tmuxinator** | Project templating system | `tmuxinator/` |
 | **Herdr** | Terminal workspace manager for AI coding agents, with declarative project layouts | `herdr/` |
+| **Factory** | Workday Herdr Agent Factory (`factory-ctl`, role prompts, and `jevgate` router); apply with `stow --no-folding factory` | `factory/` |
 | **Claude skills** | Agent skills stowed into `~/.claude/skills/` | `claude-skills/` |
 | **Claude mods** | Claude Code mods (status line under the prompt: dir, model, context, 5h/7d usage, peak hours), loaded in place — not stowed | `claude-mods/` |
 | **Antigravity CLI** | Antigravity CLI (`agy`) status line script (dir, branch, model, context, session usage, 5h/7d quota limits); [installation](agy/README.md) | `agy/` |

@@ -29,7 +29,8 @@ def validate(check):
                 cwd=target,
                 env=env,
             ) and run(
-                ["stow", "--simulate", "--no-folding", "--dir", str(ROOT), "--target", target, "agy"],
+                ["stow", "--simulate", "--no-folding", "--dir", str(ROOT), "--target", target,
+                 "agy", "factory"],
                 cwd=target,
                 env=env,
             )

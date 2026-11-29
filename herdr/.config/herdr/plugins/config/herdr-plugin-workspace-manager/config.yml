@@ -143,6 +143,13 @@ layouts:
           - title: shell
             split: vertical
 
+  # For factory/ branches: single bare shell so factory-ctl manages panes cleanly.
+  - id: factory
+    tabs:
+      - title: factory
+        panes:
+          - title: shell
+
 # ---------------------------------------------------------------------------
 # Map repos to layouts. `repo` is the main checkout path; every linked worktree
 # of it gets the layout. layoutMatching routes by branch name, first match wins,
@@ -151,6 +158,9 @@ workspaces:
   - repo: ~/code/news-backend
     defaultLayout: news-backend
     layoutMatching:
+      - title: Agent Factory branches
+        worktreePattern: "factory/*"
+        layout: factory
       - title: Bugfix and hotfix branches
         worktreePattern: "{bugfix,hotfix}/*"
         layout: hotfix
@@ -161,6 +171,9 @@ workspaces:
   - repo: ~/code/news-frontend
     defaultLayout: news-frontend
     layoutMatching:
+      - title: Agent Factory branches
+        worktreePattern: "factory/*"
+        layout: factory
       - title: Bugfix and hotfix branches
         worktreePattern: "{bugfix,hotfix}/*"
         layout: hotfix
@@ -171,6 +184,9 @@ workspaces:
   - repo: ~/code/statsboard
     defaultLayout: statsboard
     layoutMatching:
+      - title: Agent Factory branches
+        worktreePattern: "factory/*"
+        layout: factory
       - title: Bugfix and hotfix branches
         worktreePattern: "{bugfix,hotfix}/*"
         layout: hotfix
