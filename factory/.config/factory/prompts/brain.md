@@ -11,6 +11,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 ## 1. Plan Stage
 
 - Read `.factory/task.json` (goal, issue ID, base revision, repo policy, spawn mode).
+- **Intake check (2-pane mode):** If `lanes == 2` and `.factory/task.json` has no `clarified_brief` and the title/body is terse, temporary, or missing clear scope/acceptance criteria, ask the user 2-4 crisp clarifying questions first. Record the answers under `clarified_brief` in `.factory/task.json` and append to the Beads issue (`bd update <id> --append-notes`) before writing `.factory/plan.md`.
 - Query Honcho (`honcho_context` / `honcho_search`) for standing user/repo decisions and inspect `/home/linroot/vault/linroot-wiki-code/RW/index.md` read-only.
 - Inspect target code directly; write exact file-level `.factory/plan.md` containing:
   - **Manifest:** exact source-to-destination file edits/creations/deletions.

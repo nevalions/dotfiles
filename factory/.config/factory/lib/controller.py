@@ -210,6 +210,7 @@ class FactoryController:
         lanes_opt: str = "auto",
         worktree_base_dir: Path | None = None,
         use_herdr_worktree: bool = True,
+        focus: bool = True,
     ) -> LaneRecord:
         if self.ledger.active_lane_count() >= self.max_lanes:
             raise RuntimeError(
@@ -262,7 +263,7 @@ class FactoryController:
                 base=policy.default_branch,
                 label=lane_id,
                 path=str(wt_path),
-                focus=False,
+                focus=focus,
             )
             ws_id = _extract_workspace_id(wt_res)
             root_pane = _extract_pane_id(wt_res)
@@ -372,13 +373,13 @@ class FactoryController:
             if orch_pane:
                 self.herdr.agent_prompt(
                     _agent_name("orch", lane_id),
-                    f"Load {self.prompts_dir / 'orchestrator.md'}. Read {fdir / 'task.json'} start",
+                    f"Load {self.prompts_dir / 'orchestrator.md'}. Read {fdir / 'task.json'} intake",
                     wait=False,
                 )
             elif brain_pane:
                 self.herdr.agent_prompt(
                     _agent_name("brain", lane_id),
-                    f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'task.json'} plan",
+                    f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'task.json'} intake",
                     wait=False,
                 )
         self.ledger.record_event("lane_spawned", {**task_payload, "startup_blocked": startup_blocked}, lane_id=lane_id)
@@ -420,9 +421,9 @@ class FactoryController:
             build_pane = _extract_pane_id(split_build)
 
         specs: list[tuple[str | None, str, list[str]]] = [
-            (orch_pane, _agent_name("orch", lane_id), ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "accept-edits"]),
-            (brain_pane, _agent_name("brain", lane_id), ["--model", MODEL_BRAIN, "--effort", "high", "--mode", "accept-edits"]),
-            (build_pane, _agent_name("build", lane_id), ["--model", builder_model, "--effort", builder_effort, "--mode", "accept-edits"]),
+            (orch_pane, _agent_name("orch", lane_id), ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "auto"]),
+            (brain_pane, _agent_name("brain", lane_id), ["--model", MODEL_BRAIN, "--effort", "high", "--mode", "auto"]),
+            (build_pane, _agent_name("build", lane_id), ["--model", builder_model, "--effort", builder_effort, "--mode", "auto"]),
         ]
         for pane_id, name, args in specs:
             if not pane_id:
@@ -716,6 +717,12 @@ class FactoryController:
             if pid
         )
         blocker = read_json(fdir / "blocker.json")
+        if blocker is None and blocked_pane and lane.stage == "plan" and not (fdir / "plan.md").exists():
+            return self.ledger.update_lane(
+                lane.lane_id,
+                status="AWAIT_INTAKE",
+                blocker_summary="Waiting for user intake answers in task pane",
+            )
         if blocker is not None or blocked_pane:
             pkt = blocker or {
                 "goal": lane.issue_id,

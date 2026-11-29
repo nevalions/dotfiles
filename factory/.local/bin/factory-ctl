@@ -188,6 +188,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         lanes_opt=args.lanes,
         worktree_base_dir=wt_base,
         use_herdr_worktree=not args.git_worktree_only,
+        focus=not args.no_focus,
     )
     print(json.dumps(lane.to_dict(), indent=2))
     return 0
@@ -379,6 +380,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--lanes", default="auto", choices=("auto", "2", "3"))
     p_sp.add_argument("--worktree-dir", help="Override worktree parent directory")
     p_sp.add_argument("--git-worktree-only", action="store_true", help="Use git worktree add directly")
+    p_sp.add_argument("--no-focus", action="store_true", help="Do not focus the new task workspace on spawn")
     p_sp.add_argument("--no-fzf", action="store_true", help="Use numbered prompt instead of fzf")
     p_sp.set_defaults(func=cmd_spawn)
 

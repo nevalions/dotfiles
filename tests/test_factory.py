@@ -542,6 +542,36 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertEqual(lane.status, "NEEDS_USER")
             self.assertIn("Startup prompt", lane.blocker_summary or "")
 
+    def test_auto_mode_and_intake_wait_does_not_wake_ceo(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-intake-") as td:
+            base = Path(td)
+            repo = base / "intake-repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            ctl.up(hq_cwd=base / "hq")
+            lane = ctl.spawn(repo, "in-1", title="temp title", lanes_opt="3", worktree_base_dir=wt_dir)
+            starts = {c[1][0]: c[2]["args"] for c in herdr.calls if c[0] == "agent_start"}
+            self.assertIn("plan", starts["ceo"])
+            for role in ("orch", "brain", "build"):
+                key = f"{role}-{lane.lane_id}"
+                self.assertIn("auto", starts[key], f"{key} should launch in --mode auto")
+            prompts = [c[1] for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertTrue(any("task.json intake" in text for _, text in prompts))
+
+            updated = ctl.process_lane(lane, agent_statuses={lane.orch_pane: "blocked"})
+            self.assertEqual(updated.status, "AWAIT_INTAKE")
+            self.assertEqual(updated.ceo_wakes, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

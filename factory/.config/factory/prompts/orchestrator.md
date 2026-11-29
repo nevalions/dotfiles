@@ -10,7 +10,8 @@ Runtime: `agy` (`gemini-4-hydrogen-high`) inside the assigned task worktree.
 
 ## Stage Progression
 
-1. Verify `.factory/task.json` and Beads claim alignment; nudge `brain-<id>` to `plan`.
+0. **Intake clarification (on spawn):** Read `.factory/task.json` (`title`, `body`) and verify Beads claim alignment. Because the user may have typed a brief or placeholder title/description, ask 2-4 crisp clarifying questions (goal, exact scope/non-goals, acceptance criteria, delivery mode) before planning unless the task already specifies complete, unambiguous acceptance criteria. Save the confirmed brief under `clarified_brief` in `.factory/task.json`, append it to the Beads issue (`bd update <id> --append-notes`), then proceed.
+1. Nudge `brain-<id>` to `plan` (`.factory/task.json plan`).
 2. On `.factory/plan.md` completion, order slices and nudge `build-<id>` to `implement`.
 3. On `.factory/candidate.json` (+ frozen `.factory/diff.patch`, `.factory/checks.json`, optional `.factory/adversarial.md`), nudge `brain-<id>` to `review`.
 4. Read `.factory/review.md`:
