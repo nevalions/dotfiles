@@ -1019,7 +1019,9 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             audit_state["verdict"] = "APPROVE"
             ctl.process_all()
             self.assertEqual(audit_state["calls"], 2)
-            self.assertEqual(ledger.get_lane(lane.lane_id).status, "CLEANED")
+            cleaned_lane = ledger.get_lane(lane.lane_id)
+            self.assertEqual(cleaned_lane.status, "CLEANED")
+            self.assertIsNone(cleaned_lane.blocker_summary)
             self.assertFalse(wt.exists())
             self.assertTrue(any(c[0] == "workspace_close" and c[1][0] == lane.workspace_id for c in herdr.calls))
             self.assertTrue(any(c[0] == "notification_show" and "Factory cleaned" in c[1][0] for c in herdr.calls))

@@ -1832,7 +1832,7 @@ class FactoryController:
                 raise RuntimeError(f"git update-ref -d failed: {del_proc.stderr.strip()}")
             branch_deleted = True
 
-        self.ledger.update_lane(lane.lane_id, status="CLEANED")
+        self.ledger.update_lane(lane.lane_id, status="CLEANED", blocker_summary=None)
         result = {"lane_id": lane.lane_id, "worktree_removed": True, "branch_deleted": branch_deleted}
         self.ledger.record_event("lane_cleaned", result, lane_id=lane.lane_id)
         return result
