@@ -40,6 +40,9 @@ DEFAULT_MAX_LANES = 4
 MAX_REPAIRS_PER_FINDING = 2
 MAX_TOTAL_ROUNDS = 6
 ROTATE_AFTER_ROUND = 2
+CLEANUP_AUDIT_VERSION = 2
+CLEANUP_TRANSIENT_RETRY_S = 60.0
+CLEANUP_TRANSIENT_MAX_RETRIES = 2
 
 CEO_HARD_DENY: tuple[str, ...] = (
     "write_file(*)",
@@ -1611,8 +1614,21 @@ class FactoryController:
             return lane
 
         prev_audit = read_json(fdir / "cleanup_audit.json")
-        if prev_audit and prev_audit.get("head_sha") == head_sha and prev_audit.get("verdict") == "HOLD":
-            return lane
+        prev_retries = 0
+        if (
+            prev_audit
+            and prev_audit.get("head_sha") == head_sha
+            and prev_audit.get("verdict") == "HOLD"
+            and prev_audit.get("audit_version") == CLEANUP_AUDIT_VERSION
+        ):
+            is_transient = bool(prev_audit.get("transient"))
+            prev_retries = int(prev_audit.get("retries") or 0)
+            audited_at = float(prev_audit.get("audited_at") or 0.0)
+            if not is_transient or prev_retries >= CLEANUP_TRANSIENT_MAX_RETRIES:
+                return lane
+            if (time.time() - audited_at) < CLEANUP_TRANSIENT_RETRY_S:
+                return lane
+            prev_retries += 1
 
         gate6 = self.jev.gate6_cleanup_ready(
             lane_id=lane.lane_id,
@@ -1629,9 +1645,13 @@ class FactoryController:
             write_json(
                 fdir / "cleanup_audit.json",
                 {
+                    "audit_version": CLEANUP_AUDIT_VERSION,
+                    "audited_at": time.time(),
                     "head_sha": head_sha,
                     "verdict": "HOLD",
                     "reason": reason,
+                    "transient": False,
+                    "retries": prev_retries,
                     "jev_gate6": gate6.to_dict(),
                 },
             )
@@ -1679,25 +1699,35 @@ class FactoryController:
         )
         verdict = str(audit.get("verdict") or "HOLD").upper()
         reason = str(audit.get("reason") or "hydrogen_cleanup_hold")
+        transient = bool(audit.get("transient"))
         write_json(
             fdir / "cleanup_audit.json",
             {
+                "audit_version": CLEANUP_AUDIT_VERSION,
+                "audited_at": time.time(),
                 "head_sha": head_sha,
                 "verdict": verdict,
                 "reason": reason,
+                "transient": transient,
+                "retries": prev_retries,
                 "jev_gate6": gate6.to_dict(),
                 "hydrogen_audit": audit,
             },
         )
         if verdict != "APPROVE":
-            self.ledger.record_event("cleanup_held", {"source": "hydrogen_high", "reason": reason}, lane_id=lane.lane_id)
-            lane = self.ledger.update_lane(lane.lane_id, blocker_summary=f"cleanup_hold: {reason}")
-            self._wake_ceo(
-                lane,
-                f"cleanup_hold:{head_sha}",
-                {"event": "BLOCKED", "lane_id": lane.lane_id, "stage": "cleanup", "failure": reason},
-                notify_user=True,
+            self.ledger.record_event(
+                "cleanup_held",
+                {"source": "hydrogen_high", "reason": reason, "transient": transient, "retries": prev_retries},
+                lane_id=lane.lane_id,
             )
+            lane = self.ledger.update_lane(lane.lane_id, blocker_summary=f"cleanup_hold: {reason}")
+            if not transient or prev_retries >= CLEANUP_TRANSIENT_MAX_RETRIES:
+                self._wake_ceo(
+                    lane,
+                    f"cleanup_hold:{head_sha}:{CLEANUP_AUDIT_VERSION}",
+                    {"event": "BLOCKED", "lane_id": lane.lane_id, "stage": "cleanup", "failure": reason},
+                    notify_user=True,
+                )
             return self.ledger.get_lane(lane.lane_id) or lane
 
         self.cleanup(lane.lane_id, expected_source_sha=head_sha)

@@ -1155,6 +1155,47 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
         self.assertIn("write_file(*)", settings["permissions"]["deny"])
         self.assertIn("command(*)", settings["permissions"]["deny"])
 
+    def test_stale_v1_cleanup_audit_auto_re_evaluates_without_manual_rm(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-v2-audit-") as td:
+            base = Path(td)
+            repo = base / "demo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            jev, sink = _make_stub_jev({
+                "is_delivery_verified_on_remote": 0.95,
+                "is_closeout_and_bead_complete": 0.94,
+                "has_uncommitted_or_unmerged_work_at_risk": 0.03,
+            })
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink, active_gates={"cleanup_ready": True}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                cleanup_auditor=lambda *_a, **_kw: {
+                    "model": "gemini-4-hydrogen-high",
+                    "verdict": "APPROVE",
+                    "reason": "verified_v2",
+                    "transient": False,
+                },
+            )
+            lane = ctl.spawn(repo, "v2-1", title="Stale audit test", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(wt), text=True).strip()
+            write_json(fdir / "delivery.json", {"status": "delivered", "remote_verified": True})
+            write_json(fdir / "closeout.json", {"status": "done"})
+            write_json(fdir / "hq_approved.json", {"approved": True})
+            write_json(fdir / "bead_closed.json", {"status": "closed"})
+            write_json(fdir / "cleanup_audit.json", {"head_sha": head_sha, "verdict": "HOLD", "reason": "agy exit 0"})
+            ledger.update_lane(lane.lane_id, stage="done", status="DONE", completed_at=1000.0)
+
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane.lane_id).status, "CLEANED")
+            self.assertFalse(wt.exists())
+
 
 class TestFactoryStats(unittest.TestCase):
     def _init_disposable_repo(self, repo_dir: Path) -> None:

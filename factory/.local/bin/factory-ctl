@@ -266,6 +266,21 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _source_fingerprint() -> tuple[tuple[str, int], ...]:
+    here = Path(__file__).resolve()
+    files: list[Path] = [here]
+    controller_file = Path(sys.modules[FactoryController.__module__].__file__ or "").resolve()
+    if controller_file.parent.is_dir():
+        files.extend(sorted(controller_file.parent.glob("*.py")))
+    fp: list[tuple[str, int]] = []
+    for f in files:
+        try:
+            fp.append((str(f), f.stat().st_mtime_ns))
+        except OSError:
+            pass
+    return tuple(fp)
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
     if args.once:
@@ -274,6 +289,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             print(ctl.render_board())
         return 0
 
+    initial_fp = _source_fingerprint()
     stop = threading.Event()
     wake = threading.Event()
 
@@ -298,6 +314,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
     thread.start()
     try:
         while not stop.is_set():
+            if _source_fingerprint() != initial_fp:
+                stop.set()
+                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
             ctl.process_all()
             if not args.quiet:
                 if sys.stdout.isatty():

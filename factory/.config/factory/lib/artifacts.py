@@ -330,6 +330,7 @@ def run_cleanup_audit(
             "verdict": verdict,
             "reason": "dry_run_simulated",
             "raw": f"CLEANUP_VERDICT: {verdict}",
+            "transient": False,
         }
     compact = json.dumps(dict(summary), ensure_ascii=False, sort_keys=True)
     prompt = (
@@ -381,6 +382,7 @@ def run_cleanup_audit(
         "verdict": verdict,
         "reason": reason,
         "raw": raw[:1000],
+        "transient": bool(proc.returncode != 0 or not stdout),
     }
 
 
