@@ -106,8 +106,14 @@ class FakeHerdr(HerdrClient):
         self.calls.append(("pane_close", (pane_id,), {}))
         return {"ok": True}
 
+    def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
+        return [{"pane_id": f"{workspace_id}:p1"}] if workspace_id else []
+
     def agent_start(self, name: str, kind: str, pane_id: str, args: list[str] | None = None, timeout_ms: int = 30000) -> dict:
         self.calls.append(("agent_start", (name, kind, pane_id), {"args": args}))
+        ws = pane_id.split(":", 1)[0] if ":" in pane_id else "w1"
+        self.agents = [a for a in self.agents if a.get("name") != name]
+        self.agents.append({"name": name, "pane_id": pane_id, "workspace_id": ws, "agent_status": "idle"})
         return {"ok": True}
 
     def agent_prompt(self, target: str, text: str, wait: bool = False, timeout_ms: int | None = None) -> dict:
@@ -1079,6 +1085,47 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertIn(lane_done.lane_id, ceo_prompts[0])
             self.assertIn('"event": "BLOCKED"', ceo_prompts[0])
             self.assertIn(lane_blk.lane_id, ceo_prompts[0])
+
+    def test_agent_start_retries_pane_busy_and_up_recovers_orphan_hq(self) -> None:
+        attempts = {"n": 0}
+
+        class FlakyStartHerdr(HerdrClient):
+            def _run(self, args: list[str], timeout: float = 30.0) -> dict[str, Any]:
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise HerdrError(
+                        "agent_pane_busy",
+                        returncode=1,
+                        stderr='{"error":{"code":"agent_pane_busy","message":"agent target pane w1:p1 is not an available shell"}}',
+                    )
+                return {"result": {"type": "agent_started", "agent": {"name": "ceo"}}}
+
+        flaky = FlakyStartHerdr(dry_run=False)
+        res = flaky.agent_start("ceo", kind="agy", pane_id="w1:p1", busy_retries=5, busy_delay_s=0.0)
+        self.assertEqual(attempts["n"], 3)
+        self.assertEqual(res["type"], "agent_started")
+
+        with tempfile.TemporaryDirectory(prefix="factory-recover-") as td:
+            base = Path(td)
+            herdr = FakeHerdr()
+            herdr.workspaces.append({"workspace_id": "w9", "label": "factory-hq"})
+            ledger = FactoryLedger(db_path=base / "state.db")
+            jev, sink = _make_stub_jev({})
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            recovered = ctl.up(hq_cwd=base / "hq")
+            self.assertEqual(recovered["action"], "recovered_ceo")
+            self.assertEqual(recovered["workspace_id"], "w9")
+            self.assertEqual(recovered["ceo_pane"], "w9:p1")
+            self.assertEqual(sum(1 for c in herdr.calls if c[0] == "workspace_create"), 0)
+            self.assertTrue(any(c[0] == "agent_start" and c[1][0] == "ceo" and c[1][2] == "w9:p1" for c in herdr.calls))
+            again = ctl.up(hq_cwd=base / "hq")
+            self.assertEqual(again["action"], "already_running")
 
 
 class TestFactoryStats(unittest.TestCase):

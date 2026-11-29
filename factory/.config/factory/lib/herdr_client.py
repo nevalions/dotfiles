@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -231,6 +232,14 @@ class HerdrClient:
                 "result": {
                     "type": "pane_closed",
                     "pane_id": pane_id,
+                },
+            }
+        if cmd == ("pane", "list"):
+            return {
+                "id": "dry:pane:list",
+                "result": {
+                    "type": "pane_list",
+                    "panes": [],
                 },
             }
         if cmd == ("agent", "list"):
@@ -556,6 +565,15 @@ class HerdrClient:
         """Close an existing Herdr pane."""
         return self._unwrap_result(self._run(["pane", "close", pane_id]))
 
+    def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
+        """List Herdr panes, optionally filtered by workspace ID."""
+        args = ["pane", "list"]
+        if workspace_id:
+            args.extend(["--workspace", workspace_id])
+        result = self._unwrap_result(self._run(args))
+        panes = result.get("panes", [])
+        return list(panes) if isinstance(panes, list) else []
+
     def agent_list(self) -> list[dict[str, Any]]:
         """List recognized Herdr agents."""
         result = self._unwrap_result(self._run(["agent", "list"]))
@@ -577,8 +595,10 @@ class HerdrClient:
         pane_id: str,
         args: list[str] | None = None,
         timeout_ms: int = 30000,
+        busy_retries: int = 10,
+        busy_delay_s: float = 0.4,
     ) -> dict[str, Any]:
-        """Start an interactive agent inside an existing shell pane."""
+        """Start an interactive agent inside an existing shell pane, retrying transient shell init races."""
         cmd = [
             "agent",
             "start",
@@ -593,7 +613,19 @@ class HerdrClient:
         if args:
             cmd.extend(["--", *args])
         subprocess_timeout = max(30.0, timeout_ms / 1000.0 + 5.0)
-        return self._unwrap_result(self._run(cmd, timeout=subprocess_timeout))
+        attempts = max(1, int(busy_retries) + 1)
+        for attempt in range(attempts):
+            try:
+                return self._unwrap_result(self._run(cmd, timeout=subprocess_timeout))
+            except HerdrError as exc:
+                err_text = f"{exc} {exc.stderr}".lower()
+                is_busy = "agent_pane_busy" in err_text or "not an available shell" in err_text
+                if is_busy and attempt + 1 < attempts:
+                    if busy_delay_s > 0:
+                        time.sleep(busy_delay_s)
+                    continue
+                raise
+        raise HerdrError(f"herdr agent start {name} exhausted retries")
 
     def agent_prompt(
         self,

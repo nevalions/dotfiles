@@ -432,12 +432,92 @@ class FactoryController:
                 })
         return packets
 
+    def _launch_ceo_in_pane(self, ceo_pane: str, ceo_settings: Path) -> tuple[bool, list[str]]:
+        ceo_prompt = self.prompts_dir / "ceo.md"
+        worktrees_dir = Path.home() / ".herdr/worktrees"
+        try:
+            worktrees_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        ceo_args = [
+            "--model", MODEL_CEO,
+            "--effort", "high",
+            "--mode", "auto",
+            "--settings", str(ceo_settings),
+            "--add-dir", str(self.prompts_dir.parent),
+        ]
+        if worktrees_dir.exists():
+            ceo_args.extend(["--add-dir", str(worktrees_dir)])
+        ceo_blocked = False
+        try:
+            self.herdr.agent_start("ceo", kind="agy", pane_id=ceo_pane, args=ceo_args)
+        except HerdrError as exc:
+            err_text = f"{exc} {exc.stderr}".lower()
+            if "agent_not_ready" in err_text or "blocked during startup" in err_text:
+                ceo_blocked = True
+            else:
+                raise
+        replayed_lanes: list[str] = []
+        if not ceo_blocked:
+            pending_packets = self._collect_pending_ceo_packets()
+            if pending_packets:
+                replayed_lanes = [str(p["lane_id"]) for p in pending_packets]
+                events_blob = "\n".join(
+                    f"FACTORY_EVENT {json.dumps(p, ensure_ascii=False, sort_keys=True)}"
+                    for p in pending_packets
+                )
+                startup_prompt = (
+                    f"Load role instructions from {ceo_prompt}. "
+                    f"Process these pending factory events immediately:\n{events_blob}"
+                )
+            else:
+                startup_prompt = (
+                    f"Load role instructions from {ceo_prompt}. "
+                    "Stay idle until factory-ctl sends a BLOCKED, CONFLICT, or DONE packet."
+                )
+            self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
+        return ceo_blocked, replayed_lanes
+
     def up(self, hq_cwd: str | Path | None = None) -> dict[str, Any]:
         """Initialize singleton factory-hq workspace at top of list with CEO + live board."""
+        hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
+        hq_dir.mkdir(parents=True, exist_ok=True)
+        cwd = str(hq_dir)
+
         existing_hq, existing_ceo_ws = self._find_existing_hq()
         if existing_hq:
             moved = self.herdr.workspace_move(existing_hq, insert_index=0)
             self.herdr.workspace_focus(existing_hq)
+            if not existing_ceo_ws:
+                try:
+                    panes = self.herdr.pane_list(existing_hq)
+                except Exception:
+                    panes = []
+                if panes and isinstance(panes[0], dict) and panes[0].get("pane_id"):
+                    ceo_pane = str(panes[0]["pane_id"])
+                    ceo_settings = self._write_ceo_settings(hq_dir)
+                    ceo_blocked, replayed_lanes = self._launch_ceo_in_pane(ceo_pane, ceo_settings)
+                    self.ledger.record_event(
+                        "factory_up",
+                        {
+                            "action": "recovered_ceo",
+                            "workspace_id": existing_hq,
+                            "ceo_pane": ceo_pane,
+                            "ceo_settings": str(ceo_settings),
+                            "ceo_blocked": ceo_blocked,
+                            "pinned_top": moved,
+                            "replayed_lanes": replayed_lanes,
+                        },
+                    )
+                    return {
+                        "action": "recovered_ceo",
+                        "workspace_id": existing_hq,
+                        "ceo_pane": ceo_pane,
+                        "ceo_settings": str(ceo_settings),
+                        "ceo_blocked": ceo_blocked,
+                        "pinned_top": moved,
+                        "replayed_lanes": replayed_lanes,
+                    }
             return {
                 "action": "already_running",
                 "workspace_id": existing_hq,
@@ -448,9 +528,6 @@ class FactoryController:
                 f"Another CEO agent is already running in workspace {existing_ceo_ws}; close it before running factory-ctl up."
             )
 
-        hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
-        hq_dir.mkdir(parents=True, exist_ok=True)
-        cwd = str(hq_dir)
         ceo_settings = self._write_ceo_settings(hq_dir)
         ws = self.herdr.workspace_create("factory-hq", cwd=cwd, focus=True)
         ws_id = _extract_workspace_id(ws)
@@ -460,6 +537,7 @@ class FactoryController:
         ceo_pane = _extract_pane_id(ws)
         board_pane = None
         ceo_blocked = False
+        replayed_lanes: list[str] = []
         if ceo_pane:
             split = self.herdr.pane_split(ceo_pane, direction="right", cwd=cwd, focus=False)
             board_pane = _extract_pane_id(split)
@@ -468,50 +546,7 @@ class FactoryController:
                 if self.ledger.db_path != (Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "factory/state.db"):
                     watch_cmd = f"factory-ctl --db {shlex.quote(str(self.ledger.db_path))} watch"
                 self.herdr.pane_run(board_pane, watch_cmd)
-            ceo_prompt = self.prompts_dir / "ceo.md"
-            worktrees_dir = Path.home() / ".herdr/worktrees"
-            try:
-                worktrees_dir.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                pass
-            ceo_args = [
-                "--model", MODEL_CEO,
-                "--effort", "high",
-                "--mode", "auto",
-                "--settings", str(ceo_settings),
-                "--add-dir", str(self.prompts_dir.parent),
-            ]
-            if worktrees_dir.exists():
-                ceo_args.extend(["--add-dir", str(worktrees_dir)])
-            try:
-                self.herdr.agent_start("ceo", kind="agy", pane_id=ceo_pane, args=ceo_args)
-            except HerdrError as exc:
-                err_text = f"{exc} {exc.stderr}".lower()
-                if "agent_not_ready" in err_text or "blocked during startup" in err_text:
-                    ceo_blocked = True
-                else:
-                    raise
-            replayed_lanes: list[str] = []
-            if not ceo_blocked:
-                pending_packets = self._collect_pending_ceo_packets()
-                if pending_packets:
-                    replayed_lanes = [str(p["lane_id"]) for p in pending_packets]
-                    events_blob = "\n".join(
-                        f"FACTORY_EVENT {json.dumps(p, ensure_ascii=False, sort_keys=True)}"
-                        for p in pending_packets
-                    )
-                    startup_prompt = (
-                        f"Load role instructions from {ceo_prompt}. "
-                        f"Process these pending factory events immediately:\n{events_blob}"
-                    )
-                else:
-                    startup_prompt = (
-                        f"Load role instructions from {ceo_prompt}. "
-                        "Stay idle until factory-ctl sends a BLOCKED, CONFLICT, or DONE packet."
-                    )
-                self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
-        else:
-            replayed_lanes = []
+            ceo_blocked, replayed_lanes = self._launch_ceo_in_pane(ceo_pane, ceo_settings)
         self.ledger.record_event(
             "factory_up",
             {
