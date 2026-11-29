@@ -61,6 +61,157 @@ class PiTeamRunTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
 
+    def test_deleted_admission_worktree_does_not_block_unrelated_repo(self):
+        a, _ = self.linked_pair()
+        self.run_json('start', a, '--run-id', 'historic-a')
+        subprocess.run(['git', '-C', str(self.repo_dir), 'worktree', 'remove', a], check=True, capture_output=True)
+        other = Path(self.tmp.name) / 'unrelated'
+        other.mkdir()
+        self.assertEqual(self.run_json('start', str(other))['status'], 'active')
+        blocked = self.run_cli('start', str(self.repo_dir))
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn('historic-a', blocked.stderr)
+
+    def test_deleted_legacy_key_with_historical_admission_receipt(self):
+        a, _ = self.linked_pair()
+        common = str(self.repo_dir / '.git')
+        self.run_json('start', a, '--run-id', 'historic-a')
+        db = self.xdg_state / 'pi-team-run' / 'state.db'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            receipt = conn.execute("SELECT detail FROM events WHERE run_id='historic-a' AND event_type='admission_identity'").fetchone()
+            self.assertIsNotNone(receipt)
+            payload = json.loads(receipt[0])
+            self.assertEqual(payload['canonical_key'], common)
+            payload['raw_key'] = a
+            conn.execute("UPDATE runs SET repo_key=? WHERE run_id='historic-a'", (a,))
+            conn.execute("UPDATE events SET detail=? WHERE run_id='historic-a' AND event_type='admission_identity'", (json.dumps(payload),))
+        subprocess.run(['git', '-C', str(self.repo_dir), 'worktree', 'remove', a], check=True, capture_output=True)
+        other = Path(self.tmp.name) / 'unrelated'
+        other.mkdir()
+        self.assertEqual(self.run_json('start', str(other))['status'], 'active')
+        self.assertNotEqual(self.run_cli('start', str(self.repo_dir)).returncode, 0)
+
+    def test_reused_legacy_path_cannot_prove_original_repo_free(self):
+        a, _ = self.linked_pair()
+        self.run_json('start', a, '--run-id', 'unknown-a')
+        db = self.xdg_state / 'pi-team-run' / 'state.db'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("DELETE FROM events WHERE run_id='unknown-a' AND event_type='admission_identity'")
+            conn.execute("UPDATE runs SET repo_key=? WHERE run_id='unknown-a'", (a,))
+        subprocess.run(['git', '-C', str(self.repo_dir), 'worktree', 'remove', a], check=True, capture_output=True)
+        subprocess.run(['git', 'init', a], check=True, capture_output=True)
+        for target in (str(self.repo_dir), a):
+            result = self.run_cli('start', target)
+            self.assertNotEqual(result.returncode, 0, msg=result.stdout)
+            self.assertIn('legacy', result.stderr.lower())
+        self.assertEqual(self.run_json('status', 'unknown-a')['status'], 'active')
+
+    def test_legacy_scoped_admin_binding_survives_deleted_checkout(self):
+        a, _ = self.linked_pair()
+        self.run_json('start', a, '--issue', 'repo-1', '--run-id', 'old-scoped')
+        db = self.xdg_state / 'pi-team-run' / 'state.db'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("DELETE FROM events WHERE event_type='admission_identity'")
+        subprocess.run(['git', '-C', str(self.repo_dir), 'worktree', 'remove', a], check=True, capture_output=True)
+        other = Path(self.tmp.name) / 'other'
+        other.mkdir()
+        self.assertEqual(self.run_json('start', str(other))['status'], 'active')
+        self.assertNotEqual(self.run_cli('start', str(self.repo_dir)).returncode, 0)
+
+    def test_ambiguous_scope_cannot_authorize_parallel_issue(self):
+        a, b = self.linked_pair()
+        self.run_json('start', a, '--issue', 'repo-1', '--run-id', 'old-scoped')
+        db = self.xdg_state / 'pi-team-run' / 'state.db'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("DELETE FROM events WHERE event_type='admission_identity'")
+            conn.execute("UPDATE runs SET worktree='/unproven/admin' WHERE run_id='old-scoped'")
+        self.assertNotEqual(self.run_cli('start', b, '--issue', 'repo-2').returncode, 0)
+
+    def test_per_run_historical_receipts_do_not_collide_on_reused_alias(self):
+        dirs = [Path(self.tmp.name) / name for name in ('repo-a', 'repo-b', 'repo-c')]
+        for d in dirs:
+            d.mkdir()
+        for idx, d in enumerate(dirs[:2]):
+            self.run_json('start', str(d), '--run-id', f'old-{idx}')
+        db = self.xdg_state / 'pi-team-run' / 'state.db'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            for idx in range(2):
+                rid = f'old-{idx}'
+                rec = conn.execute("SELECT detail FROM events WHERE run_id=? AND event_type='admission_identity'", (rid,)).fetchone()
+                detail = json.loads(rec[0])
+                detail['raw_key'] = '/missing/reused-alias'
+                conn.execute('UPDATE runs SET repo_key=?,issue=? WHERE run_id=?', ('/missing/reused-alias', f'issue-{idx}', rid))
+                conn.execute("UPDATE events SET detail=? WHERE run_id=? AND event_type='admission_identity'", (json.dumps(detail), rid))
+        for d in dirs[:2]:
+            self.assertNotEqual(self.run_cli('start', str(d)).returncode, 0)
+        self.assertEqual(self.run_json('start', str(dirs[2]))['status'], 'active')
+
+    def test_moved_common_directory_identity_still_blocks_original_run(self):
+        subprocess.run(['git', 'init', str(self.repo_dir)], check=True, capture_output=True)
+        self.run_json('start', str(self.repo_dir), '--run-id', 'moved-repo')
+        moved = self.repo_dir.with_name('moved-repo')
+        self.repo_dir.rename(moved)
+        result = self.run_cli('start', str(moved))
+        self.assertNotEqual(result.returncode, 0, msg=result.stdout)
+        self.assertIn('moved-repo', result.stderr)
+
+    def prepare_recoverable_local_run(self):
+        a, _ = self.linked_pair()
+        run_id = 'recover-local'
+        run = self.run_json('start', a, '--issue', 'repo-1', '--local-only', '--run-id', run_id)
+        for stage in ('admit', 'implement'):
+            self.run_json('checkpoint', run_id, stage, '--evidence', f'ev:{stage}')
+        attempt = 'wa-' + '1' * 32
+        db = self.xdg_state / 'pi-team-run' / 'state.db'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("INSERT INTO writer_attempts(attempt_id,repo_key,worktree,issue,bound,run_id,status,exit_code,created_at,closed_at) VALUES (?,?,?,'repo-1',1,?,'closed',0,'then','now')", (attempt, run['repo_key'], run['worktree'], run_id))
+        self.run_json('checkpoint', run_id, 'check', '--rev', 'a' * 64, '--writer-attempt', attempt, '--evidence', 'checks:pass:1')
+        self.run_json('checkpoint', run_id, 'review', '--rev', 'a' * 64, '--evidence', 'review:pass:1')
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("UPDATE runs SET status='active', current_stage='review', completed_at=NULL, reserved=1 WHERE run_id=?", (run_id,))
+        return run_id, db, attempt
+
+    def test_recover_verified_local_only_gates_and_idempotence(self):
+        run_id, db, _ = self.prepare_recoverable_local_run()
+        before = db.read_bytes()
+        preview = self.run_json('recover', run_id)
+        self.assertTrue(preview['eligible'])
+        self.assertEqual(db.read_bytes(), before)
+        self.assertEqual(self.run_json('status', run_id)['status'], 'active')
+        result = self.run_json('recover', run_id, '--apply')
+        self.assertTrue(result['changed'])
+        row = self.run_json('status', run_id)
+        self.assertEqual(row['status'], 'completed')
+        self.assertFalse(row['reserved'])
+        self.assertIsNone(row['current_stage'])
+        self.assertFalse(self.run_json('recover', run_id, '--apply')['changed'])
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM events WHERE event_type='recover' AND run_id=?", (run_id,)).fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT count(*) FROM checkpoints WHERE run_id=? AND stage IN ('commit','publish','integrate')", (run_id,)).fetchone()[0], 0)
+
+    def test_recover_refuses_missing_gates_waits_open_writer_and_dispatch_owner(self):
+        run_id, db, attempt = self.prepare_recoverable_local_run()
+        mutations = [
+            ("UPDATE writer_attempts SET status='open',closed_at=NULL WHERE attempt_id=?", (attempt,)),
+            ("UPDATE checkpoints SET rev=? WHERE run_id=? AND stage='review'", ('b' * 64, run_id)),
+            ("DELETE FROM checkpoints WHERE run_id=? AND stage='implement'", (run_id,)),
+            ("INSERT INTO waits(run_id,generation,stage,target,created_at) VALUES (?,1,'review','coordinator','now')", (run_id,)),
+            ("CREATE TABLE dispatch_runs(run_id TEXT PRIMARY KEY)", ()),
+        ]
+        original = db.read_bytes()
+        for statement, values in mutations:
+            db.write_bytes(original)
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute(statement, values)
+                if statement.startswith('CREATE TABLE dispatch_runs'):
+                    conn.execute('INSERT INTO dispatch_runs(run_id) VALUES (?)', (run_id,))
+            before = db.read_bytes()
+            result = self.run_cli('recover', run_id, '--apply')
+            self.assertNotEqual(result.returncode, 0, msg=(statement, result.stdout))
+            self.assertEqual(db.read_bytes(), before)
+            self.assertEqual(self.run_json('status', run_id)['status'], 'active')
+        db.write_bytes(original)
+
     def test_monitor_resumes_same_scope_and_checkpoints_verified_head(self) -> None:
         run = self.run_json('start', str(self.repo_dir))
         run_id = run['run_id']
@@ -911,11 +1062,11 @@ class PiTeamRunTests(unittest.TestCase):
 
         scoped_start = self.run_cli('start', b, '--issue', 'repo-1')
         self.assertNotEqual(scoped_start.returncode, 0)
-        self.assertIn('does not exist', scoped_start.stderr.lower())
+        self.assertIn('ambiguous legacy identity', scoped_start.stderr.lower())
 
         unscoped_start = self.run_cli('start', str(self.repo_dir))
         self.assertNotEqual(unscoped_start.returncode, 0)
-        self.assertIn('does not exist', unscoped_start.stderr.lower())
+        self.assertIn('ambiguous legacy identity', unscoped_start.stderr.lower())
 
         if not os.access('/usr/bin/bwrap', os.X_OK):
             self.skipTest('/usr/bin/bwrap is required')
@@ -926,7 +1077,7 @@ class PiTeamRunTests(unittest.TestCase):
         ]
         writer = self.run_cli('writer-exec', '--cwd', b, '--issue', 'repo-1', '--', *bwrap_argv)
         self.assertNotEqual(writer.returncode, 0)
-        self.assertIn('does not exist', writer.stderr.lower())
+        self.assertIn('ambiguous legacy identity', writer.stderr.lower())
         self.assertFalse(marker.exists())
 
         with closing(sqlite3.connect(f'{db.resolve().as_uri()}?mode=ro', uri=True)) as conn:
@@ -1044,87 +1195,82 @@ class PiTeamRunTests(unittest.TestCase):
         self.assertFalse(shadow_marker.exists())
         self.assertFalse(hook_marker.exists())
 
-    def test_short_sqlite_transaction_resolves_unfamiliar_keys_outside_lock_and_retries_new_keys(self) -> None:
+    def test_admission_uses_receipts_without_git_inside_transaction_and_rechecks_races(self):
         a, b = self.linked_pair()
-        other = Path(self.tmp.name) / 'other-repo'
+        other = Path(self.tmp.name) / 'other'
         other.mkdir()
-        other_run = self.run_json('start', str(other))['run_id']
-        db = self.xdg_state / 'pi-team-run' / 'state.db'
-
+        self.run_json('start', str(other))
         script = runpy.run_path(str(BIN_PATH))
-        cmd_start = script['cmd_start']
+        start = script['cmd_start']
         real_canon = script['canonicalize_repo']
         parser = script['build_parser']()
-
-        resolving_other = threading.Event()
+        db = self.xdg_state / 'pi-team-run' / 'state.db'
+        resolving = threading.Event()
         allow_finish = threading.Event()
-        tx_probe_ok: list[bool] = []
+        results = []
 
-        def delayed_canon(repo: str, *, git_bin: str = 'git') -> str:
-            if repo == str(other):
-                with closing(sqlite3.connect(str(db), timeout=0.05, isolation_level=None)) as probe:
-                    probe.execute('BEGIN IMMEDIATE')
-                    probe.execute('ROLLBACK')
-                tx_probe_ok.append(True)
-                resolving_other.set()
-                self.assertTrue(allow_finish.wait(timeout=5.0))
+        def delayed_canon(repo, *, git_bin='git'):
+            self.assertEqual(repo, b)
+            with closing(sqlite3.connect(db, timeout=0.05, isolation_level=None)) as probe:
+                probe.execute('BEGIN IMMEDIATE')
+                probe.execute('ROLLBACK')
+            resolving.set()
+            self.assertTrue(allow_finish.wait(timeout=5))
             return real_canon(repo, git_bin=git_bin)
 
-        result_holder: list[tuple[int, dict] | BaseException] = []
-
-        def run_start() -> None:
+        def raced_start():
             try:
-                with patch.dict(cmd_start.__globals__, {'canonicalize_repo': delayed_canon}):
-                    result_holder.append(cmd_start(parser.parse_args(['start', b, '--issue', 'repo-1']), db))
+                with patch.dict(start.__globals__, {'canonicalize_repo': delayed_canon}):
+                    results.append(start(parser.parse_args(['start', b, '--issue', 'repo-2']), db))
             except BaseException as exc:
-                result_holder.append(exc)
+                results.append(exc)
 
-        t = threading.Thread(target=run_start)
-        t.start()
-        self.assertTrue(resolving_other.wait(timeout=5.0))
-        ckpt = self.run_json('checkpoint', other_run, 'admit', '--evidence', 'ev:unblocked')
-        self.assertEqual(ckpt['current_stage'], 'implement')
-        allow_finish.set()
-        t.join(timeout=5.0)
-        self.assertFalse(t.is_alive())
-        self.assertEqual(tx_probe_ok, [True])
-        self.assertIsInstance(result_holder[0], tuple)
-        code, payload = result_holder[0]
-        self.assertEqual(code, 0)
-        self.assertEqual(payload['issue'], 'repo-1')
-
-        # Now verify new-key race: while resolving an unfamiliar key outside tx, another run inserts a conflicting key.
-        third = Path(self.tmp.name) / 'third-repo'
-        third.mkdir()
-        self.run_json('start', str(third))
-        self.run_json('cancel', payload['run_id'], 'admit')
-
-        resolving_third = threading.Event()
-        allow_race_finish = threading.Event()
-        race_holder: list[BaseException | tuple[int, dict]] = []
-
-        def race_canon(repo: str, *, git_bin: str = 'git') -> str:
-            if repo == str(third):
-                resolving_third.set()
-                self.assertTrue(allow_race_finish.wait(timeout=5.0))
-            return real_canon(repo, git_bin=git_bin)
-
-        def run_raced_start() -> None:
-            try:
-                with patch.dict(cmd_start.__globals__, {'canonicalize_repo': race_canon}):
-                    race_holder.append(cmd_start(parser.parse_args(['start', b, '--issue', 'repo-2']), db))
-            except BaseException as exc:
-                race_holder.append(exc)
-
-        t2 = threading.Thread(target=run_raced_start)
-        t2.start()
-        self.assertTrue(resolving_third.wait(timeout=5.0))
+        thread = threading.Thread(target=raced_start)
+        thread.start()
+        self.assertTrue(resolving.wait(timeout=5))
         self.run_json('start', a)
-        allow_race_finish.set()
-        t2.join(timeout=5.0)
-        self.assertFalse(t2.is_alive())
-        self.assertIsInstance(race_holder[0], script['CliError'])
-        self.assertIn('active run already exists', str(race_holder[0]).lower())
+        allow_finish.set()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertIsInstance(results[0], script['CliError'])
+        self.assertIn('active run already exists', str(results[0]))
+
+    def test_symbolic_slash_ids_remain_distinct_and_supported(self):
+        first = self.run_json('start', 'owner/repo')
+        self.assertEqual(first['repo_key'], 'owner/repo')
+        self.assertEqual(self.run_json('start', 'owner/another')['status'], 'active')
+        self.assertNotEqual(self.run_cli('start', 'owner/repo').returncode, 0)
+
+    def test_recover_old_schema_refuses_without_preview_crash_or_migration(self):
+        script = runpy.run_path(str(BIN_PATH))
+        db = self.xdg_state / 'pi-team-run' / 'state.db'
+        db.parent.mkdir(parents=True)
+        for version in (1, 2, 3):
+            if db.exists():
+                db.unlink()
+            with closing(sqlite3.connect(db)) as conn, conn:
+                for stmt in script['V1_SCHEMA']:
+                    conn.execute(stmt)
+                if version >= 2:
+                    for stmt in script['V2_MIGRATION']:
+                        conn.execute(stmt)
+                if version >= 3:
+                    for stmt in script['V3_MIGRATION']:
+                        conn.execute(stmt)
+                conn.execute(f'PRAGMA user_version={version}')
+                conn.execute("INSERT INTO runs(run_id,repo_key,status,current_stage,created_at,updated_at) VALUES ('old-run','owner/repo','active','admit','then','then')")
+            db.chmod(0o600)
+            original = db.read_bytes()
+            for extra in ((), ('--apply',)):
+                result = self.run_cli('recover', 'old-run', *extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertIn('verified local-only completion', result.stderr)
+                self.assertEqual(db.read_bytes(), original)
+
+    def test_recover_absent_ledger_does_not_initialize_state(self):
+        self.assertNotEqual(self.run_cli('recover', 'absent', '--apply').returncode, 0)
+        self.assertFalse(self.xdg_state.exists())
 
     def test_writer_exec_unreadable_pidfd_after_wait_and_identity_failure_keep_fence_open(self) -> None:
         if not os.access('/usr/bin/bwrap', os.X_OK) or not hasattr(os, 'pidfd_open'):

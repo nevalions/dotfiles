@@ -5563,15 +5563,17 @@ def _execute_run_pipeline(
 def _read_ledger_snapshot(
     db_path: Path,
     repo_key: str,
+    *,
+    resolve_identities: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], set[tuple[str, str]], dict[str, str]]:
     """Read active runs and repo dedupe/park maps strictly read-only without holding a tx."""
     if not db_path.exists():
         return [], {}, set(), {}
     with PTR.open_read_only(db_path) as conn:
         active_rows = [
-            dict(r)
+            dict(r, historical_key=PTR.historical_repo_key(conn, r, repo_key) if resolve_identities else None)
             for r in conn.execute(
-                "SELECT run_id, repo_key, status FROM runs WHERE status IN ('active', 'waiting')"
+                "SELECT * FROM runs WHERE status IN ('active', 'waiting')"
             ).fetchall()
         ]
         dispatch_rows: dict[str, dict[str, Any]] = {}
@@ -5593,8 +5595,12 @@ def _read_ledger_snapshot(
     return active_rows, dispatch_rows, terminal_fps, parked_fps
 
 
-def _is_path_like_repo_key(raw: str) -> bool:
-    return raw in ('.', '..') or raw.startswith(('/', './', '../', '~/'))
+def _snapshot_admission_key(row: dict[str, Any], target: str) -> str:
+    if row['historical_key'] is not None:
+        return row['historical_key']
+    if row['repo_key'] == target:
+        return target
+    raise DispatchError(f'ambiguous legacy identity for run {row["run_id"]}; resume its coordinator')
 
 
 def cmd_dry_run(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -5622,7 +5628,7 @@ def cmd_dry_run(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     active_rows, dispatch_rows, terminal_fps, parked_fps = _read_ledger_snapshot(db_path, repo_key)
     for row in active_rows:
-        if row['repo_key'] == repo_key or canonicalize_repo(row['repo_key']) == repo_key:
+        if _snapshot_admission_key(row, repo_key) == repo_key:
             drow = dispatch_rows.get(row['run_id'])
             if drow is not None:
                 return 0, {
@@ -5845,7 +5851,7 @@ def cmd_tick(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 return 1, {'outcome': 'blocked', 'reason': 'concurrent_tick_active', 'repo_key': located_repo_key}
 
             rechecked = _locate_active_run_by_policy_path(db_path, policy_lookup_paths)
-            active_rows, dispatch_rows, _, _ = _read_ledger_snapshot(db_path, located_repo_key)
+            active_rows, dispatch_rows, _, _ = _read_ledger_snapshot(db_path, located_repo_key, resolve_identities=False)
             matched_active_row = None
             conflicting_active_row = None
             for row in active_rows:
@@ -5902,9 +5908,8 @@ def cmd_tick(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
         active_rows, dispatch_rows, terminal_fps, parked_fps = _read_ledger_snapshot(db_path, repo_key)
         existing_dispatch_run: dict[str, Any] | None = None
-        known_non_matching_keys: set[str] = set()
         for row in active_rows:
-            if row['repo_key'] == repo_key or canonicalize_repo(row['repo_key']) == repo_key:
+            if _snapshot_admission_key(row, repo_key) == repo_key:
                 drow = dispatch_rows.get(row['run_id'])
                 if drow is not None:
                     existing_dispatch_run = drow
@@ -5915,7 +5920,6 @@ def cmd_tick(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     'run_id': row['run_id'],
                     'repo_key': repo_key,
                 }
-            known_non_matching_keys.add(row['repo_key'])
 
         if existing_dispatch_run is not None:
             return _run_active_dispatch_recovery(
@@ -5955,135 +5959,116 @@ def cmd_tick(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 terminal_fps=terminal_fps,
                 parked_fps=parked_fps,
             )
-            pending_legacy_key: str | None = None
             stale_selection = False
 
             with _acquire_stop_gate_lock(locks_dir, repo_key):
                 with open_dispatch_tx(db_path) as conn:
                     tx_active_rows = conn.execute(
-                        "SELECT run_id, repo_key, status FROM runs WHERE status IN ('active', 'waiting')"
+                        "SELECT * FROM runs WHERE status IN ('active', 'waiting')"
                     ).fetchall()
                     for row in tx_active_rows:
-                        r_key = row['repo_key']
-                        if r_key == repo_key:
+                        if PTR.admission_repo_key(conn, row, repo_key) == repo_key:
                             return 1, {
                                 'outcome': 'blocked',
                                 'reason': 'interactive_run_active',
                                 'run_id': row['run_id'],
                                 'repo_key': repo_key,
                             }
-                        if r_key not in known_non_matching_keys:
-                            if _is_path_like_repo_key(r_key):
-                                pending_legacy_key = r_key
-                                break
-                            known_non_matching_keys.add(r_key)
 
-                    if pending_legacy_key is None:
-                        if _repo_stop_path(state_dir, repo_key).exists():
-                            return 1, {'outcome': 'cancelled', 'reason': 'repo_stop_marker_active', 'repo_key': repo_key}
+                    if _repo_stop_path(state_dir, repo_key).exists():
+                        return 1, {'outcome': 'cancelled', 'reason': 'repo_stop_marker_active', 'repo_key': repo_key}
 
-                        fresh_terminal_fps: set[tuple[str, str]] = set()
-                        fresh_parked_fps: dict[str, str] = {}
-                        for row in conn.execute(
-                            "SELECT issue_id, fingerprint FROM dispatch_runs WHERE repo_key = ? AND outcome IN ('candidate_ready', 'blocked', 'cancelled')",
-                            (repo_key,),
-                        ).fetchall():
-                            fresh_terminal_fps.add((row['issue_id'], row['fingerprint']))
-                        for row in conn.execute(
-                            'SELECT issue_id, fingerprint FROM dispatch_parks WHERE repo_key = ?',
-                            (repo_key,),
-                        ).fetchall():
-                            fresh_parked_fps[row['issue_id']] = row['fingerprint']
+                    fresh_terminal_fps: set[tuple[str, str]] = set()
+                    fresh_parked_fps: dict[str, str] = {}
+                    for row in conn.execute(
+                        "SELECT issue_id, fingerprint FROM dispatch_runs WHERE repo_key = ? AND outcome IN ('candidate_ready', 'blocked', 'cancelled')",
+                        (repo_key,),
+                    ).fetchall():
+                        fresh_terminal_fps.add((row['issue_id'], row['fingerprint']))
+                    for row in conn.execute(
+                        'SELECT issue_id, fingerprint FROM dispatch_parks WHERE repo_key = ?',
+                        (repo_key,),
+                    ).fetchall():
+                        fresh_parked_fps[row['issue_id']] = row['fingerprint']
 
-                        now_dt = utc_now()
-                        now_iso = format_utc(now_dt)
-                        deadline_iso = format_utc(datetime.fromtimestamp(now_dt.timestamp() + policy['timeouts']['run_sec'], tz=timezone.utc))
-                        for park in sel['newly_parked']:
+                    now_dt = utc_now()
+                    now_iso = format_utc(now_dt)
+                    deadline_iso = format_utc(datetime.fromtimestamp(now_dt.timestamp() + policy['timeouts']['run_sec'], tz=timezone.utc))
+                    for park in sel['newly_parked']:
+                        conn.execute(
+                            """
+                            INSERT INTO dispatch_parks (repo_key, issue_id, fingerprint, reason, parked_at)
+                            VALUES (?, ?, ?, ?, ?)
+                            ON CONFLICT(repo_key, issue_id) DO UPDATE SET
+                                fingerprint = excluded.fingerprint,
+                                reason = excluded.reason,
+                                parked_at = excluded.parked_at
+                            """,
+                            (repo_key, park['issue_id'], park['fingerprint'], park['reason'], now_iso),
+                        )
+                        fresh_parked_fps[park['issue_id']] = park['fingerprint']
+
+                    if sel['status'] != 'selected':
+                        return 0, {
+                            'outcome': 'no_work',
+                            'repo_key': repo_key,
+                            'policy_digest': policy_digest,
+                            'parked': sel['newly_parked'],
+                            'skipped_unchanged': sel['skipped_unchanged'],
+                        }
+
+                    issue_id = sel['issue_id']
+                    if (
+                        (issue_id, sel['spec_fingerprint']) in fresh_terminal_fps
+                        or fresh_parked_fps.get(issue_id) == sel['park_fingerprint']
+                    ):
+                        terminal_fps = fresh_terminal_fps
+                        parked_fps = fresh_parked_fps
+                        stale_selection = True
+                    else:
+                        run_id = f'disp-{now_dt.strftime("%Y%m%dT%H%M%SZ")}-{os.urandom(4).hex()}'
+                        actor = f'{policy["tracker"]["actor"]}:{run_id}'
+                        try:
                             conn.execute(
                                 """
-                                INSERT INTO dispatch_parks (repo_key, issue_id, fingerprint, reason, parked_at)
-                                VALUES (?, ?, ?, ?, ?)
-                                ON CONFLICT(repo_key, issue_id) DO UPDATE SET
-                                    fingerprint = excluded.fingerprint,
-                                    reason = excluded.reason,
-                                    parked_at = excluded.parked_at
+                                INSERT INTO runs (
+                                    run_id, repo_key, status, current_stage, wait_generation,
+                                    commit_only, no_ci, with_deploy, with_honcho, with_wiki, note, created_at, updated_at
+                                ) VALUES (?, ?, 'active', 'admit', 0, 1, 0, 0, 0, 0, 'pi-team-dispatch reservation', ?, ?)
                                 """,
-                                (repo_key, park['issue_id'], park['fingerprint'], park['reason'], now_iso),
+                                (run_id, repo_key, now_iso, now_iso),
                             )
-                            fresh_parked_fps[park['issue_id']] = park['fingerprint']
-
-                        if sel['status'] != 'selected':
-                            return 0, {
-                                'outcome': 'no_work',
-                                'repo_key': repo_key,
-                                'policy_digest': policy_digest,
-                                'parked': sel['newly_parked'],
-                                'skipped_unchanged': sel['skipped_unchanged'],
-                            }
-
-                        issue_id = sel['issue_id']
-                        if (
-                            (issue_id, sel['spec_fingerprint']) in fresh_terminal_fps
-                            or fresh_parked_fps.get(issue_id) == sel['park_fingerprint']
+                        except sqlite3.IntegrityError as exc:
+                            return 1, {'outcome': 'blocked', 'reason': f'reservation_conflict:{exc}', 'repo_key': repo_key}
+                        if _stat_git_common_dir(Path(repo_key)) != (
+                            policy['git_common_dir_dev'],
+                            policy['git_common_dir_ino'],
                         ):
-                            terminal_fps = fresh_terminal_fps
-                            parked_fps = fresh_parked_fps
-                            stale_selection = True
-                        else:
-                            run_id = f'disp-{now_dt.strftime("%Y%m%dT%H%M%SZ")}-{os.urandom(4).hex()}'
-                            actor = f'{policy["tracker"]["actor"]}:{run_id}'
-                            try:
-                                conn.execute(
-                                    """
-                                    INSERT INTO runs (
-                                        run_id, repo_key, status, current_stage, wait_generation,
-                                        commit_only, no_ci, with_deploy, with_honcho, with_wiki, note, created_at, updated_at
-                                    ) VALUES (?, ?, 'active', 'admit', 0, 1, 0, 0, 0, 0, 'pi-team-dispatch reservation', ?, ?)
-                                    """,
-                                    (run_id, repo_key, now_iso, now_iso),
-                                )
-                            except sqlite3.IntegrityError as exc:
-                                return 1, {'outcome': 'blocked', 'reason': f'reservation_conflict:{exc}', 'repo_key': repo_key}
-                            if _stat_git_common_dir(Path(repo_key)) != (
-                                policy['git_common_dir_dev'],
-                                policy['git_common_dir_ino'],
-                            ):
-                                raise DispatchError('Git common-directory identity drifted prior to reservation')
-                            conn.execute(
-                                """
-                                INSERT INTO dispatch_runs (
-                                    run_id, repo_key, repo_root, beads_dir, beads_db_path,
-                                    beads_dir_dev, beads_dir_ino, beads_db_dev, beads_db_ino,
-                                    git_common_dir_dev, git_common_dir_ino,
-                                    issue_id, actor, policy_path, policy_digest, base_sha, fingerprint,
-                                    dispatch_state, attempt, max_attempts, spend_usd, max_spend_usd,
-                                    deadline_at, created_at, updated_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claiming', 0, ?, 0.0, ?, ?, ?, ?)
-                                """,
-                                (
-                                    run_id, repo_key, policy['repo_root'],
-                                    tracker['beads_dir'], tracker['beads_db_path'],
-                                    tracker['beads_dir_dev'], tracker['beads_dir_ino'],
-                                    tracker['beads_db_dev'], tracker['beads_db_ino'],
-                                    policy['git_common_dir_dev'], policy['git_common_dir_ino'],
-                                    issue_id, actor,
-                                    str(policy_real), policy_digest, policy['base_sha'], sel['spec_fingerprint'],
-                                    policy['budget']['max_attempts'], policy['budget']['max_spend_usd'],
-                                    deadline_iso, now_iso, now_iso,
-                                ),
-                            )
-                            break
-
-            if pending_legacy_key is not None:
-                if canonicalize_repo(pending_legacy_key) == repo_key:
-                    return 1, {
-                        'outcome': 'blocked',
-                        'reason': 'interactive_run_active',
-                        'run_id': next(r['run_id'] for r in tx_active_rows if r['repo_key'] == pending_legacy_key),
-                        'repo_key': repo_key,
-                    }
-                known_non_matching_keys.add(pending_legacy_key)
-                continue
+                            raise DispatchError('Git common-directory identity drifted prior to reservation')
+                        conn.execute(
+                            """
+                            INSERT INTO dispatch_runs (
+                                run_id, repo_key, repo_root, beads_dir, beads_db_path,
+                                beads_dir_dev, beads_dir_ino, beads_db_dev, beads_db_ino,
+                                git_common_dir_dev, git_common_dir_ino,
+                                issue_id, actor, policy_path, policy_digest, base_sha, fingerprint,
+                                dispatch_state, attempt, max_attempts, spend_usd, max_spend_usd,
+                                deadline_at, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claiming', 0, ?, 0.0, ?, ?, ?, ?)
+                            """,
+                            (
+                                run_id, repo_key, policy['repo_root'],
+                                tracker['beads_dir'], tracker['beads_db_path'],
+                                tracker['beads_dir_dev'], tracker['beads_dir_ino'],
+                                tracker['beads_db_dev'], tracker['beads_db_ino'],
+                                policy['git_common_dir_dev'], policy['git_common_dir_ino'],
+                                issue_id, actor,
+                                str(policy_real), policy_digest, policy['base_sha'], sel['spec_fingerprint'],
+                                policy['budget']['max_attempts'], policy['budget']['max_spend_usd'],
+                                deadline_iso, now_iso, now_iso,
+                            ),
+                        )
+                        break
             if stale_selection:
                 continue
 

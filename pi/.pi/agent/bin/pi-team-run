@@ -1022,44 +1022,87 @@ def scoped_worktree(repo: str, repo_key: str, issue: str, *, git_bin: str = 'git
     return str(Path(paths[1]).resolve())
 
 
-def _same_repo_key(stored: str, repo_key: str, *, git_bin: str = 'git') -> bool:
-    """Compare stored run repo_key against canonical repo_key, failing closed if unresolvable."""
-    return stored == repo_key or canonicalize_repo(stored, git_bin=git_bin) == repo_key
+def _is_historical_path_key(raw: str) -> bool:
+    return raw in ('.', '..') or raw.startswith(('/', './', '../', '~/'))
 
 
-class _RetryActiveKeys(Exception):
-    """Internal sentinel to release a write lock before resolving unfamiliar active keys."""
+def record_admission_identity(conn: sqlite3.Connection, run_id: str, raw_key: str, canonical_key: str, now: str) -> None:
+    """Record repository identity in the same transaction as admission, never by later path resolution."""
+    kind = 'path' if os.path.isabs(canonical_key) else 'symbolic'
+    info = os.stat(canonical_key) if kind == 'path' else None
+    detail = json.dumps({'version': 1, 'raw_key': raw_key, 'canonical_key': canonical_key,
+                         'kind': kind, 'device': info.st_dev if info else None,
+                         'inode': info.st_ino if info else None}, sort_keys=True)
+    conn.execute('INSERT INTO events(run_id,event_type,detail,created_at) VALUES (?,?,?,?)',
+                 (run_id, 'admission_identity', detail, now))
 
-    def __init__(self, unresolved_keys: set[str]) -> None:
-        super().__init__('retry active key resolution')
-        self.unresolved_keys = unresolved_keys
+
+def historical_repo_key(conn: sqlite3.Connection, row: sqlite3.Row, target: str | None = None) -> str | None:
+    """Read positive admission evidence. A live checkout lookup never proves historical exclusion."""
+    raw = row['repo_key']
+    records = conn.execute("SELECT detail,created_at FROM events WHERE run_id=? AND event_type='admission_identity'",
+                           (row['run_id'],)).fetchall()
+    if records:
+        if len(records) != 1:
+            raise CliError(f'conflicting admission identities for run {row["run_id"]}')
+        created = conn.execute('SELECT created_at FROM runs WHERE run_id=?', (row['run_id'],)).fetchone()[0]
+        try:
+            identity = json.loads(records[0]['detail'])
+            key = identity['canonical_key']
+            if (identity['version'] != 1 or identity['raw_key'] != raw or records[0]['created_at'] != created
+                    or not isinstance(key, str) or not key
+                    or identity['kind'] not in ('path', 'symbolic')
+                    or (identity['kind'] == 'path' and (not os.path.isabs(key)
+                        or type(identity['device']) is not int or type(identity['inode']) is not int))
+                    or (identity['kind'] == 'symbolic' and _is_historical_path_key(key))):
+                raise ValueError('invalid identity fields')
+            if target and identity['kind'] == 'path' and key != target and os.path.isabs(target):
+                info = os.stat(target)
+                if (info.st_dev, info.st_ino) == (identity['device'], identity['inode']):
+                    return target
+            return key
+        except (TypeError, KeyError, ValueError, OSError) as exc:
+            raise CliError(f'invalid historical identity for run {row["run_id"]}: {exc}') from None
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_runs'").fetchone():
+        columns = {x[1] for x in conn.execute('PRAGMA table_info(dispatch_runs)')}
+        if {'repo_key', 'repo_root', 'git_common_dir_dev', 'git_common_dir_ino', 'created_at'} <= columns:
+            dispatch = conn.execute('SELECT * FROM dispatch_runs WHERE run_id=?', (row['run_id'],)).fetchone()
+            created = conn.execute('SELECT created_at FROM runs WHERE run_id=?', (row['run_id'],)).fetchone()[0]
+            if (dispatch and raw in (dispatch['repo_key'], dispatch['repo_root'])
+                    and os.path.isabs(dispatch['repo_key']) and dispatch['created_at'] == created
+                    and type(dispatch['git_common_dir_dev']) is int and type(dispatch['git_common_dir_ino']) is int):
+                if target and target != dispatch['repo_key'] and os.path.isabs(target):
+                    info = os.stat(target)
+                    if (info.st_dev, info.st_ino) == (dispatch['git_common_dir_dev'], dispatch['git_common_dir_ino']):
+                        return target
+                return dispatch['repo_key']
+    if ('issue' in row.keys() and 'worktree' in row.keys() and row['issue'] and row['worktree']):
+        admin = Path(row['worktree'])
+        if admin.is_absolute() and admin.parent.name == 'worktrees' and str(admin.parent.parent) == raw:
+            return raw
+    if not _is_historical_path_key(raw):
+        return raw
+    return None
+
+
+def admission_repo_key(conn: sqlite3.Connection, row: sqlite3.Row, target: str) -> str:
+    """Return a proven key or refuse ambiguous legacy admission across all repositories."""
+    historical = historical_repo_key(conn, row, target)
+    if historical is not None:
+        return historical
+    if row['repo_key'] == target:
+        return target
+    raise CliError(f'ambiguous legacy identity for run {row["run_id"]} ({row["repo_key"]!r}); '
+                   'current or missing checkout paths cannot prove the original repository free; resume its coordinator')
 
 
 @contextmanager
-def _open_short_active_write_tx(
-    db_path: Path,
-    repo_key: str,
-    *,
-    git_bin: str = 'git',
-    max_attempts: int = 8,
-):
-    """Resolve unfamiliar active repo keys outside BEGIN IMMEDIATE, then yield inside one short write tx."""
-    resolved_keys: dict[str, str] = {repo_key: repo_key}
-    for _ in range(max_attempts):
-        try:
-            with open_write_tx(db_path) as conn:
-                active_rows = conn.execute(
-                    "SELECT run_id, repo_key, status, issue, worktree, local_only FROM runs WHERE status IN ('active', 'waiting')"
-                ).fetchall()
-                missing = {row['repo_key'] for row in active_rows if row['repo_key'] not in resolved_keys}
-                if missing:
-                    raise _RetryActiveKeys(missing)
-                yield conn, active_rows, resolved_keys
-                return
-        except _RetryActiveKeys as retry:
-            for key in sorted(retry.unresolved_keys):
-                resolved_keys[key] = canonicalize_repo(key, git_bin=git_bin)
-    raise CliError('active repository keys changed repeatedly during admission; retry')
+def _open_short_active_write_tx(db_path: Path, repo_key: str):
+    """Resolve only durable admission evidence under the transaction; never probe legacy checkout paths."""
+    with open_write_tx(db_path) as conn:
+        active_rows = conn.execute("SELECT * FROM runs WHERE status IN ('active', 'waiting')").fetchall()
+        identities = {row['run_id']: admission_repo_key(conn, row, repo_key) for row in active_rows}
+        yield conn, active_rows, identities
 
 
 def _check_writer_fence_for_start(
@@ -1095,6 +1138,13 @@ def _check_writer_fence_for_start(
             )
 
 
+def trusted_scoped_run(conn: sqlite3.Connection, row: sqlite3.Row, repo_key: str) -> bool:
+    if not row['issue'] or not row['worktree'] or historical_repo_key(conn, row) is None:
+        return False
+    admin = Path(row['worktree'])
+    return admin.is_absolute() and admin.parent.name == 'worktrees' and str(admin.parent.parent) == repo_key
+
+
 def cmd_start(args: argparse.Namespace, db_path: Path) -> tuple[int, dict]:
     """Start a new active pipeline run for a repository."""
     if args.commit_only and (args.no_ci or args.with_deploy):
@@ -1113,11 +1163,11 @@ def cmd_start(args: argparse.Namespace, db_path: Path) -> tuple[int, dict]:
     repo_key = canonicalize_repo(args.repo, git_bin=TRUSTED_GIT_BIN)
     worktree = scoped_worktree(args.repo, repo_key, args.issue, git_bin=TRUSTED_GIT_BIN) if args.issue is not None else None
     now = format_utc(utc_now())
-    with _open_short_active_write_tx(db_path, repo_key, git_bin=TRUSTED_GIT_BIN) as (conn, active_rows, resolved_keys):
+    with _open_short_active_write_tx(db_path, repo_key) as (conn, active_rows, resolved_keys):
         _check_writer_fence_for_start(conn, repo_key, args.issue, worktree)
         for existing in active_rows:
-            if resolved_keys[existing['repo_key']] == repo_key:
-                if (existing['repo_key'] == repo_key and args.issue and existing['issue'] and args.issue != existing['issue']
+            if resolved_keys[existing['run_id']] == repo_key:
+                if (existing['repo_key'] == repo_key and trusted_scoped_run(conn, existing, repo_key) and args.issue and args.issue != existing['issue']
                         and worktree != existing['worktree']):
                     continue
                 raise CliError(
@@ -1154,6 +1204,7 @@ def cmd_start(args: argparse.Namespace, db_path: Path) -> tuple[int, dict]:
             'INSERT INTO events (run_id, event_type, stage, detail, created_at) VALUES (?, ?, ?, ?, ?)',
             (run_id, 'start', STAGES[0], args.note, now),
         )
+        record_admission_identity(conn, run_id, repo_key, repo_key, now)
         run = fetch_run(conn, run_id)
         payload = build_run_dict(conn, run)
     return 0, payload
@@ -1196,10 +1247,9 @@ def cmd_discover(args: argparse.Namespace, db_path: Path) -> tuple[int, list]:
     result = []
     with open_read_only(db_path) as conn:
         for row in conn.execute("SELECT * FROM runs WHERE status IN ('active', 'waiting') ORDER BY created_at"):
-            stored = row['repo_key']
-            if stored != key:
-                if not os.path.exists(stored) or canonicalize_repo(stored) != key:
-                    continue
+            historical = historical_repo_key(conn, row, key)
+            if historical != key and not (historical is None and row['repo_key'] == key):
+                continue
             issue = row['issue'] if 'issue' in row.keys() else None
             root = None
             if issue and row['worktree']:
@@ -2141,11 +2191,11 @@ def _writer_exec(args, db_path, resources):
         _verify_linked_worktree_backlink(resolved_cwd, Path(worktree))
         switch_host = _switch_host(db_path, resolved_cwd)
 
-    with _open_short_active_write_tx(db_path, repo_key, git_bin=TRUSTED_GIT_BIN) as (conn, active_rows, resolved_keys):
-        same_repo_runs = [row for row in active_rows if resolved_keys[row['repo_key']] == repo_key]
+    with _open_short_active_write_tx(db_path, repo_key) as (conn, active_rows, resolved_keys):
+        same_repo_runs = [row for row in active_rows if resolved_keys[row['run_id']] == repo_key]
         bound_run = None
         for row in same_repo_runs:
-            if row['issue'] is None:
+            if not trusted_scoped_run(conn, row, repo_key):
                 raise CliError(
                     f'writer fence: exclusive unscoped run {row["run_id"]} ({row["status"]}) active for {repo_key}'
                 )
@@ -3324,6 +3374,57 @@ def cmd_writer_recovery(args: argparse.Namespace, db_path: Path) -> tuple[int, d
     raise CliError(f'unknown writer-recovery action: {args.recovery_action!r}')
 
 
+def _verify_recoverable_run(conn: sqlite3.Connection, run: sqlite3.Row) -> None:
+    """Require durable local-only completion, preserving every unresolved authorization boundary."""
+    require_interactive_run(conn, run['run_id'])
+    if fetch_active_wait(conn, run['run_id']) is not None:
+        raise CliError('recovery refuses an unresolved wait; resume the coordinator')
+    if 'local_only' not in run.keys() or not run['local_only'] or run['status'] == 'cancelled':
+        raise CliError('recovery requires verified local-only completion; resume normal checkpoint or cancel')
+    if run['status'] not in ('active', 'completed'):
+        raise CliError('recovery refuses waiting or unknown run state')
+    if historical_repo_key(conn, run) != run['repo_key']:
+        raise CliError('recovery requires the original canonical admission identity')
+    if conn.execute("SELECT 1 FROM writer_attempts WHERE status='open' AND bound=0 AND repo_key=?", (run['repo_key'],)).fetchone():
+        raise CliError('recovery refuses an open exclusive writer')
+    latest = _validate_local_only_writer_attempt(conn, run, 'recovery')
+    checkpoints = {r['stage']: r for r in conn.execute('SELECT * FROM checkpoints WHERE run_id=?', (run['run_id'],))}
+    expected = active_stages_for_run(run)
+    if set(checkpoints) != set(expected) or any(checkpoints[s]['disposition'] != 'completed' for s in expected):
+        raise CliError('authorized gates remain incomplete; resume normal checkpoint')
+    checked, reviewed = checkpoints['check'], checkpoints['review']
+    if (not checked['rev'] or not SHA256_REV_RE.fullmatch(checked['rev'])
+            or reviewed['rev'] != checked['rev']
+            or checked['writer_attempt_id'] != latest['attempt_id']
+            or reviewed['writer_attempt_id'] != latest['attempt_id']
+            or reviewed['check_checkpoint_id'] != checked['id']
+            or not reviewed['evidence'].startswith('review:pass:')
+            or not reviewed['evidence'][len('review:pass:'):].strip()):
+        raise CliError('recovery requires exact check/review digest and closed writer linkage')
+    if (run['status'] == 'active' and run['current_stage'] != 'review') or (
+            run['status'] == 'completed' and run['current_stage'] is not None):
+        raise CliError('run stage disagrees with durable completion gates')
+
+
+def cmd_recover(args: argparse.Namespace, db_path: Path) -> tuple[int, dict]:
+    """Inspect or idempotently finalize a durably verified local-only run without publishing."""
+    if not db_path.exists():
+        raise CliError(f'run not found: {args.run_id}')
+    context = open_write_tx if args.apply else open_read_only
+    with context(db_path) as conn:
+        run = fetch_run(conn, args.run_id)
+        _verify_recoverable_run(conn, run)
+        changed = bool(run['status'] != 'completed' or run['reserved'])
+        if args.apply and changed:
+            now = format_utc(utc_now())
+            conn.execute("UPDATE runs SET status='completed',reserved=0,current_stage=NULL,updated_at=?,completed_at=? WHERE run_id=?",
+                         (now, now, run['run_id']))
+            conn.execute("INSERT INTO events(run_id,event_type,detail,created_at) VALUES (?,'recover',?,?)",
+                         (run['run_id'], 'verified local-only gates; no remaining authorized work or open writer', now))
+        return 0, {'run_id': run['run_id'], 'eligible': True, 'changed': bool(args.apply and changed),
+                   'action': 'complete_local_only' if changed else 'already_complete'}
+
+
 def cmd_cancel(args: argparse.Namespace, db_path: Path) -> tuple[int, dict]:
     """Cancel a non-terminal run at its current stage and free its repo key."""
     stage = validate_stage(args.stage)
@@ -3549,6 +3650,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument('--with-wiki', action='store_true', help='Opt in to optional wiki stage')
     p_start.add_argument('--note', help='Optional nonsecret run note')
 
+    p_recover = sub.add_parser('recover', parents=[common], help='Verify and finish durable local-only gates without publishing')
+    p_recover.add_argument('run_id')
+    p_recover.add_argument('--apply', action='store_true')
+
     p_discover = sub.add_parser('discover', parents=[common], help='List unfinished runs for this checkout')
     p_discover.add_argument('checkout', nargs='?', default='.')
 
@@ -3674,6 +3779,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     handlers = {
         'start': cmd_start,
+        'recover': cmd_recover,
         'status': cmd_status,
         'preflight': cmd_preflight,
         'discover': cmd_discover,

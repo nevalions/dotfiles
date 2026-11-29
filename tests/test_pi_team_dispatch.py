@@ -430,6 +430,23 @@ class PiTeamDispatchFailClosedTests(unittest.TestCase):
             )
         return rkey, future_dt
 
+    def test_missing_quarantine_repo_with_unrelated_receipt_keeps_policy_recovery(self):
+        run_id = 'disp-quarantined'
+        self._seed_claiming_run(run_id, 'disp-1', 'actor-1', dispatch_state='quarantined')
+        other = self.base / 'other-repo'
+        other.mkdir()
+        with patch.dict(os.environ, {'XDG_STATE_HOME': str(self.base / 'xdg-state')}):
+            parser = self.mod.PTR.build_parser()
+            self.mod.PTR.cmd_start(parser.parse_args(['start', str(other), '--run-id', 'unrelated']), self.db_path)
+            self.repo.rename(self.base / 'missing-repo')
+            result = self.mod.cmd_tick(SimpleNamespace(policy='/tmp/pol.json', policy_sha256=None))
+        self.assertEqual(result[0], 1)
+        self.assertEqual(result[1]['outcome'], 'quarantined')
+        self.assertEqual(result[1]['run_id'], run_id)
+        with self.mod.PTR.open_read_only(self.db_path) as conn:
+            self.assertEqual(conn.execute('SELECT status FROM runs WHERE run_id=?', (run_id,)).fetchone()[0], 'active')
+            self.assertEqual(conn.execute('SELECT dispatch_state FROM dispatch_runs WHERE run_id=?', (run_id,)).fetchone()[0], 'quarantined')
+
     def test_bound_bd_claim_identity_mismatch_quarantines_without_signaling(self) -> None:
         if not hasattr(os, 'pidfd_open'):
             self.skipTest('os.pidfd_open unavailable')
@@ -1140,6 +1157,56 @@ class PiTeamDispatchTests(unittest.TestCase):
         finally:
             beads_bak.rename(beads_path)
         self.assertEqual(self._run_ledger('cancel', int_run_id, 'admit', '--json').returncode, 0)
+
+    def test_ambiguous_reused_legacy_path_blocks_dispatch_admission(self):
+        issue = self._create_issue('Legacy ambiguity')
+        policy = self._write_policy(issue_allowlist=[issue])
+        started = self._run_ledger('start', str(self.worktree), '--run-id', 'unknown-a', '--json')
+        self.assertEqual(started.returncode, 0, msg=started.stderr)
+        db = self.xdg_state / 'pi-team-run' / 'state.db'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("UPDATE runs SET repo_key=? WHERE run_id='unknown-a'", (str(self.worktree),))
+            conn.execute("DELETE FROM events WHERE run_id='unknown-a' AND event_type='admission_identity'")
+        self._git(self.repo, 'worktree', 'remove', str(self.worktree))
+        self.worktree.mkdir()
+        self._git(self.worktree, 'init')
+        for command in ('dry-run', 'tick'):
+            result = self._run_dispatch(command, '--policy', str(policy), '--json')
+            self.assertNotEqual(result.returncode, 0, msg=result.stdout)
+            self.assertIn('legacy', result.stderr.lower())
+        self.assertEqual(self._show_issue(issue)['status'], 'open')
+
+    def test_historical_deleted_worktree_allows_unrelated_dispatch(self):
+        other = self.base / 'historical-repo'
+        other.mkdir()
+        self._git(other, 'init', '-b', 'main')
+        self._git(other, 'config', 'user.name', 'Test User')
+        self._git(other, 'config', 'user.email', 'test@local.invalid')
+        self._git(other, 'commit', '--allow-empty', '-m', 'initial')
+        old = self.base / 'historical-wt'
+        self._git(other, 'worktree', 'add', str(old), '-b', 'task-old')
+        started = self._run_ledger('start', str(old), '--run-id', 'historical-a', '--json')
+        self.assertEqual(started.returncode, 0, msg=started.stderr)
+        db = self.xdg_state / 'pi-team-run' / 'state.db'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            rec = conn.execute("SELECT detail FROM events WHERE run_id='historical-a' AND event_type='admission_identity'").fetchone()
+            self.assertIsNotNone(rec)
+            detail = json.loads(rec[0])
+            detail['raw_key'] = str(old)
+            conn.execute("UPDATE runs SET repo_key=? WHERE run_id='historical-a'", (str(old),))
+            conn.execute("UPDATE events SET detail=? WHERE run_id='historical-a' AND event_type='admission_identity'", (json.dumps(detail),))
+        self._git(other, 'worktree', 'remove', str(old))
+        issue = self._create_issue('Unrelated historical reservation')
+        policy = self._write_policy(issue_allowlist=[issue])
+        dry = self._run_dispatch('dry-run', '--policy', str(policy), '--json')
+        self.assertEqual(dry.returncode, 0, msg=dry.stderr + dry.stdout)
+        self.assertEqual(json.loads(dry.stdout)['outcome'], 'selected')
+        tick = self._run_dispatch('tick', '--policy', str(policy), '--json')
+        self.assertEqual(tick.returncode, 0, msg=tick.stderr + tick.stdout)
+        self.assertEqual(json.loads(tick.stdout)['outcome'], 'candidate_ready')
+        blocked = self._run_ledger('start', str(other), '--json')
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn('historical-a', blocked.stderr)
 
     def test_linked_worktree_race_and_manual_interactive_reservation_race(self) -> None:
         i1 = self._create_issue('Linked race')
