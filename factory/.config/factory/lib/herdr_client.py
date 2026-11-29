@@ -412,6 +412,7 @@ class HerdrClient:
         label: str | None = None,
         path: str | None = None,
         focus: bool = False,
+        trust_repository: bool = True,
     ) -> dict[str, Any]:
         """Create and open a Git worktree workspace in Herdr."""
         args = ["worktree", "create", "--cwd", cwd, "--branch", branch]
@@ -422,23 +423,32 @@ class HerdrClient:
         if path is not None:
             args.extend(["--path", path])
         args.append("--focus" if focus else "--no-focus")
+        if trust_repository:
+            args.append("--trust-repository")
         return self._unwrap_result(self._run(args))
 
     def worktree_open(
         self,
         cwd: str,
-        path: str,
+        path: str | None = None,
         branch: str | None = None,
         label: str | None = None,
         focus: bool = False,
+        trust_repository: bool = True,
     ) -> dict[str, Any]:
-        """Open an existing Git worktree workspace in Herdr."""
-        args = ["worktree", "open", "--cwd", cwd, "--path", path]
-        if branch is not None:
+        """Open an existing Git worktree workspace in Herdr (--path and --branch are mutually exclusive)."""
+        args = ["worktree", "open", "--cwd", cwd]
+        if path is not None:
+            args.extend(["--path", path])
+        elif branch is not None:
             args.extend(["--branch", branch])
+        else:
+            raise ValueError("worktree_open requires either path or branch")
         if label is not None:
             args.extend(["--label", label])
         args.append("--focus" if focus else "--no-focus")
+        if trust_repository:
+            args.append("--trust-repository")
         return self._unwrap_result(self._run(args))
 
     def pane_split(

@@ -19,7 +19,7 @@ from .artifacts import (
     run_adversarial_review,
     write_json,
 )
-from .herdr_client import HerdrClient
+from .herdr_client import HerdrClient, HerdrError
 from .jev_questions import (
     MODEL_BRAIN,
     MODEL_BUILDER_DEFAULT,
@@ -40,6 +40,14 @@ ROTATE_AFTER_ROUND = 2
 def _slug(text: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", text.strip()).strip("-").lower()
     return cleaned[:24] or "task"
+
+
+def _make_lane_id(repo_name: str, issue_id: str) -> str:
+    r = _slug(repo_name)
+    i = _slug(issue_id)
+    if i == r or i.startswith(f"{r}-"):
+        return i
+    return f"{r}-{i}"
 
 
 def _agent_name(prefix: str, lane_id: str) -> str:
@@ -236,7 +244,7 @@ class FactoryController:
         if lanes_opt in ("2", "3"):
             lane_count = int(lanes_opt)
 
-        lane_id = f"{_slug(policy.repo_name)}-{_slug(issue_id)}"
+        lane_id = _make_lane_id(policy.repo_name, issue_id)
         if self.ledger.get_lane(lane_id) is not None:
             raise RuntimeError(f"Lane {lane_id} already exists in factory ledger.")
 
@@ -323,9 +331,10 @@ class FactoryController:
         orch_pane: str | None = None
         brain_pane: str | None = None
         build_pane: str | None = None
+        startup_blocked: list[str] = []
 
         if root_pane:
-            orch_pane, brain_pane, build_pane = self._start_lane_panes(
+            orch_pane, brain_pane, build_pane, startup_blocked = self._start_lane_panes(
                 lane_id=lane_id,
                 wt_path=wt_path,
                 root_pane=root_pane,
@@ -333,18 +342,6 @@ class FactoryController:
                 builder_model=builder_model,
                 builder_effort=builder_effort,
             )
-            if orch_pane:
-                self.herdr.agent_prompt(
-                    _agent_name("orch", lane_id),
-                    f"Load {self.prompts_dir / 'orchestrator.md'}. Read {fdir / 'task.json'} start",
-                    wait=False,
-                )
-            elif brain_pane:
-                self.herdr.agent_prompt(
-                    _agent_name("brain", lane_id),
-                    f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'task.json'} plan",
-                    wait=False,
-                )
 
         lane = self.ledger.create_lane(
             lane_id=lane_id,
@@ -365,7 +362,26 @@ class FactoryController:
             build_pane=build_pane,
             pi_run_id=pi_run_id,
         )
-        self.ledger.record_event("lane_spawned", task_payload, lane_id=lane_id)
+        if startup_blocked:
+            msg = (
+                f"Startup prompt (e.g. workspace trust) blocked {', '.join(startup_blocked)} in workspace {ws_id or lane_id}. "
+                f"Approve in Herdr, then run: factory-ctl resume {lane_id}"
+            )
+            lane = self.ledger.update_lane(lane_id, status="NEEDS_USER", blocker_summary=msg)
+        elif root_pane:
+            if orch_pane:
+                self.herdr.agent_prompt(
+                    _agent_name("orch", lane_id),
+                    f"Load {self.prompts_dir / 'orchestrator.md'}. Read {fdir / 'task.json'} start",
+                    wait=False,
+                )
+            elif brain_pane:
+                self.herdr.agent_prompt(
+                    _agent_name("brain", lane_id),
+                    f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'task.json'} plan",
+                    wait=False,
+                )
+        self.ledger.record_event("lane_spawned", {**task_payload, "startup_blocked": startup_blocked}, lane_id=lane_id)
         return lane
 
     def _start_lane_panes(
@@ -377,10 +393,21 @@ class FactoryController:
         lane_count: int,
         builder_model: str,
         builder_effort: str,
-    ) -> tuple[str | None, str | None, str | None]:
+    ) -> tuple[str | None, str | None, str | None, list[str]]:
         orch_pane: str | None = None
         brain_pane: str | None = None
         build_pane: str | None = None
+        blocked: list[str] = []
+
+        live_by_pane: dict[str, dict[str, Any]] = {}
+        if not self.dry_run and self.herdr.is_inside_herdr():
+            try:
+                for agent in self.herdr.agent_list():
+                    if isinstance(agent, dict) and agent.get("pane_id"):
+                        live_by_pane[str(agent["pane_id"])] = agent
+            except Exception:
+                pass
+
         if lane_count == 3:
             orch_pane = root_pane
             split_brain = self.herdr.pane_split(orch_pane, direction="right", cwd=str(wt_path), focus=False)
@@ -392,28 +419,28 @@ class FactoryController:
             split_build = self.herdr.pane_split(brain_pane, direction="right", cwd=str(wt_path), focus=False)
             build_pane = _extract_pane_id(split_build)
 
-        if orch_pane:
-            self.herdr.agent_start(
-                _agent_name("orch", lane_id),
-                kind="agy",
-                pane_id=orch_pane,
-                args=["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "accept-edits"],
-            )
-        if brain_pane:
-            self.herdr.agent_start(
-                _agent_name("brain", lane_id),
-                kind="agy",
-                pane_id=brain_pane,
-                args=["--model", MODEL_BRAIN, "--effort", "high", "--mode", "accept-edits"],
-            )
-        if build_pane:
-            self.herdr.agent_start(
-                _agent_name("build", lane_id),
-                kind="agy",
-                pane_id=build_pane,
-                args=["--model", builder_model, "--effort", builder_effort, "--mode", "accept-edits"],
-            )
-        return orch_pane, brain_pane, build_pane
+        specs: list[tuple[str | None, str, list[str]]] = [
+            (orch_pane, _agent_name("orch", lane_id), ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "accept-edits"]),
+            (brain_pane, _agent_name("brain", lane_id), ["--model", MODEL_BRAIN, "--effort", "high", "--mode", "accept-edits"]),
+            (build_pane, _agent_name("build", lane_id), ["--model", builder_model, "--effort", builder_effort, "--mode", "accept-edits"]),
+        ]
+        for pane_id, name, args in specs:
+            if not pane_id:
+                continue
+            existing = live_by_pane.get(pane_id)
+            if existing is not None:
+                if existing.get("agent_status") == "blocked" or existing.get("status") == "blocked":
+                    blocked.append(name)
+                continue
+            try:
+                self.herdr.agent_start(name, kind="agy", pane_id=pane_id, args=args)
+            except HerdrError as exc:
+                err_text = f"{exc} {exc.stderr}".lower()
+                if "agent_not_ready" in err_text or "blocked during startup" in err_text:
+                    blocked.append(name)
+                else:
+                    raise
+        return orch_pane, brain_pane, build_pane, blocked
 
     def find_lane(self, target: str, *, repo_root: Path | None = None) -> LaneRecord | None:
         direct = self.ledger.get_lane(target)
@@ -474,23 +501,32 @@ class FactoryController:
                     f"Worktree for lane {lane.lane_id} is missing at {wt_path}; inspect git worktree list before recreating."
                 )
             live_names: set[str] = set()
+            live_panes: set[str] = set()
             if not self.dry_run and self.herdr.is_inside_herdr():
                 try:
                     for agent in self.herdr.agent_list():
-                        if isinstance(agent, dict) and agent.get("name"):
-                            live_names.add(str(agent["name"]))
+                        if isinstance(agent, dict):
+                            if agent.get("name"):
+                                live_names.add(str(agent["name"]))
+                            if agent.get("pane_id"):
+                                live_panes.add(str(agent["pane_id"]))
                 except Exception:
                     pass
             expected = [_agent_name("brain", lane.lane_id), _agent_name("build", lane.lane_id)]
+            expected_panes = [p for p in (lane.brain_pane, lane.build_pane) if p]
             if lane.lane_count == 3:
                 expected.append(_agent_name("orch", lane.lane_id))
-            all_alive = bool(live_names) and all(name in live_names for name in expected)
+                if lane.orch_pane:
+                    expected_panes.append(lane.orch_pane)
+            all_alive = (bool(live_names) and all(name in live_names for name in expected)) or (
+                bool(expected_panes) and len(expected_panes) == lane.lane_count and all(p in live_panes for p in expected_panes)
+            )
             reopened = False
+            startup_blocked: list[str] = []
             if not all_alive and (self.dry_run or self.herdr.is_inside_herdr()):
                 wt_res = self.herdr.worktree_open(
                     cwd=lane.repo_root,
                     path=str(wt_path),
-                    branch=lane.branch,
                     label=lane.lane_id,
                     focus=focus,
                 )
@@ -498,7 +534,7 @@ class FactoryController:
                 root_pane = _extract_pane_id(wt_res)
                 if root_pane:
                     effort = "low" if lane.builder_model.endswith("-low") else "medium"
-                    orch_p, brain_p, build_p = self._start_lane_panes(
+                    orch_p, brain_p, build_p, startup_blocked = self._start_lane_panes(
                         lane_id=lane.lane_id,
                         wt_path=wt_path,
                         root_pane=root_pane,
@@ -506,21 +542,41 @@ class FactoryController:
                         builder_model=lane.builder_model,
                         builder_effort=effort,
                     )
+                    next_status = "NEEDS_USER" if startup_blocked else ("RUN" if lane.status not in ("DONE", "CLEANED") else lane.status)
+                    blocker_msg = (
+                        f"Startup prompt blocked {', '.join(startup_blocked)} in workspace {ws_id or lane.lane_id}; approve in Herdr then run factory-ctl resume {lane.lane_id}"
+                        if startup_blocked
+                        else None
+                    )
                     lane = self.ledger.update_lane(
                         lane.lane_id,
                         workspace_id=ws_id,
                         orch_pane=orch_p,
                         brain_pane=brain_p,
                         build_pane=build_p,
-                        status="RUN" if lane.status not in ("DONE", "CLEANED") else lane.status,
+                        status=next_status,
+                        blocker_summary=blocker_msg,
                     )
                     reopened = True
 
             nudge_target, nudge_text = self._resume_nudge(lane)
-            if nudge_target and lane.status not in ("DONE", "CLEANED"):
-                self.herdr.agent_prompt(nudge_target, nudge_text, wait=False)
-            self.ledger.record_event("lane_resumed", {"reopened": reopened, "nudge_target": nudge_target}, lane_id=lane.lane_id)
-            return {"action": "resumed_lane", "reopened": reopened, "lane": lane.to_dict()}
+            if not startup_blocked and nudge_target and lane.status not in ("DONE", "CLEANED"):
+                if lane.status == "NEEDS_USER":
+                    lane = self.ledger.update_lane(lane.lane_id, status="RUN", blocker_summary=None)
+                target_handle = nudge_target
+                if target_handle not in live_names and lane.brain_pane and target_handle.startswith("brain-"):
+                    target_handle = lane.brain_pane
+                elif target_handle not in live_names and lane.build_pane and target_handle.startswith("build-"):
+                    target_handle = lane.build_pane
+                elif target_handle not in live_names and lane.orch_pane and target_handle.startswith("orch-"):
+                    target_handle = lane.orch_pane
+                self.herdr.agent_prompt(target_handle, nudge_text, wait=False)
+            self.ledger.record_event(
+                "lane_resumed",
+                {"reopened": reopened, "nudge_target": nudge_target, "startup_blocked": startup_blocked},
+                lane_id=lane.lane_id,
+            )
+            return {"action": "resumed_lane", "reopened": reopened, "startup_blocked": startup_blocked, "lane": lane.to_dict()}
 
         if repo_path is None:
             raise RuntimeError(f"No factory lane found for '{target}', and no git repository was specified.")
@@ -540,7 +596,7 @@ class FactoryController:
             base_sha = _git_output(repo_root, "rev-parse", "HEAD")
             lane_count = int(lanes_opt) if lanes_opt in ("2", "3") else 2
             builder_model = MODEL_BUILDER_DEFAULT
-            lane_id = f"{_slug(policy.repo_name)}-{_slug(target)}"
+            lane_id = _make_lane_id(policy.repo_name, target)
             fdir = factory_dir(wt_path)
             if not (fdir / "task.json").exists():
                 write_json(fdir / "task.json", {
@@ -567,18 +623,18 @@ class FactoryController:
                 })
             ws_id: str | None = None
             orch_p = brain_p = build_p = None
+            startup_blocked = []
             if self.dry_run or self.herdr.is_inside_herdr():
                 wt_res = self.herdr.worktree_open(
                     cwd=str(repo_root),
                     path=str(wt_path),
-                    branch=branch,
                     label=lane_id,
                     focus=focus,
                 )
                 ws_id = _extract_workspace_id(wt_res)
                 root_pane = _extract_pane_id(wt_res)
                 if root_pane:
-                    orch_p, brain_p, build_p = self._start_lane_panes(
+                    orch_p, brain_p, build_p, startup_blocked = self._start_lane_panes(
                         lane_id=lane_id,
                         wt_path=wt_path,
                         root_pane=root_pane,
@@ -604,11 +660,18 @@ class FactoryController:
                 brain_pane=brain_p,
                 build_pane=build_p,
             )
-            nudge_target, nudge_text = self._resume_nudge(lane)
-            if nudge_target:
-                self.herdr.agent_prompt(nudge_target, nudge_text, wait=False)
-            self.ledger.record_event("worktree_adopted", {"worktree": str(wt_path), "branch": branch}, lane_id=lane_id)
-            return {"action": "adopted_worktree", "reopened": True, "lane": lane.to_dict()}
+            if startup_blocked:
+                lane = self.ledger.update_lane(
+                    lane_id,
+                    status="NEEDS_USER",
+                    blocker_summary=f"Startup prompt blocked {', '.join(startup_blocked)} in workspace {ws_id or lane_id}; approve in Herdr then run factory-ctl resume {lane_id}",
+                )
+            else:
+                nudge_target, nudge_text = self._resume_nudge(lane)
+                if nudge_target:
+                    self.herdr.agent_prompt(nudge_target, nudge_text, wait=False)
+            self.ledger.record_event("worktree_adopted", {"worktree": str(wt_path), "branch": branch, "startup_blocked": startup_blocked}, lane_id=lane_id)
+            return {"action": "adopted_worktree", "reopened": True, "startup_blocked": startup_blocked, "lane": lane.to_dict()}
 
         spawned = self.spawn(
             repo_root,

@@ -21,8 +21,8 @@ if str(FACTORY_CFG) not in sys.path:
 
 from lib.artifacts import factory_dir, freeze_candidate, parse_review, write_json  # noqa: E402
 from lib.beads import BeadIssue, _extract_json, pick_item  # noqa: E402
-from lib.controller import FactoryController  # noqa: E402
-from lib.herdr_client import HerdrClient  # noqa: E402
+from lib.controller import FactoryController, _make_lane_id  # noqa: E402
+from lib.herdr_client import HerdrClient, HerdrError  # noqa: E402
 from lib.jev_questions import (  # noqa: E402
     MODEL_BUILDER_DEFAULT,
     MODEL_BUILDER_FAST,
@@ -497,6 +497,50 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             adopted = ctl.resume("res-2", repo_path=repo, worktree_base_dir=wt_dir)
             self.assertEqual(adopted["action"], "adopted_worktree")
             self.assertEqual(Path(adopted["lane"]["worktree_path"]).resolve(), pre_wt.resolve())
+
+    def test_lane_id_dedup_worktree_open_flags_and_startup_blocked(self) -> None:
+        self.assertEqual(_make_lane_id("dotfiles", "dotfiles-x1g"), "dotfiles-x1g")
+        self.assertEqual(_make_lane_id("jevgate", "issue-7"), "jevgate-issue-7")
+
+        captured_cmds: list[list[str]] = []
+
+        class RecordingHerdr(HerdrClient):
+            def _run(self, args: list[str], timeout: float = 30.0) -> dict[str, Any]:
+                captured_cmds.append(list(args))
+                return {"result": {"workspace": {"workspace_id": "w1"}, "root_pane": {"pane_id": "w1:p1"}}}
+
+        rec = RecordingHerdr(dry_run=False)
+        rec.worktree_open(cwd="/tmp/repo", path="/tmp/wt", branch="factory/x", label="x")
+        self.assertIn("--path", captured_cmds[0])
+        self.assertNotIn("--branch", captured_cmds[0])
+        self.assertIn("--trust-repository", captured_cmds[0])
+
+        class BlockedStartHerdr(FakeHerdr):
+            def agent_start(self, name: str, kind: str, pane_id: str, args: list[str] | None = None, timeout_ms: int = 30000) -> dict:
+                raise HerdrError(
+                    'agent_not_ready: blocked during startup',
+                    returncode=1,
+                    stderr='{"error":{"code":"agent_not_ready","message":"blocked during startup"}}',
+                )
+
+        with tempfile.TemporaryDirectory(prefix="factory-blocked-") as td:
+            base = Path(td)
+            repo = base / "dotfiles"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            jev, sink = _make_stub_jev({})
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=BlockedStartHerdr(),
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane = ctl.spawn(repo, "dotfiles-x1g", title="Test startup block", worktree_base_dir=wt_dir)
+            self.assertEqual(lane.lane_id, "dotfiles-x1g")
+            self.assertEqual(lane.status, "NEEDS_USER")
+            self.assertIn("Startup prompt", lane.blocker_summary or "")
 
 
 if __name__ == "__main__":
