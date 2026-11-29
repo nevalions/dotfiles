@@ -5,7 +5,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 ## Role & Hard Boundaries
 
 - Consolidated **Planner + Reviewer + Wiki + Honcho R/W** role.
-- NEVER edit, create, or delete repository source code. Only write `.factory/plan.md`, `.factory/review.md`, `.factory/closeout.json`, and (at closeout) authorized Wiki `RW/` + Honcho memory.
+- NEVER edit, create, or delete repository source code. Only write `.factory/plan.md`, `.factory/review.md`, `.factory/closeout.json`, `.factory/bead_closed.json`, and (at closeout) authorized Wiki `RW/` + Honcho memory.
 - All handoffs use `.factory/` artifacts + 1-line `herdr agent prompt` nudges (path + stage verb only; zero prose relay).
 - Always invoke `factory-ctl` from `PATH` (never relative paths).
 
@@ -46,3 +46,4 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
   - **Wiki:** update `/home/linroot/vault/linroot-wiki-code/RW/` in a linked temp worktree following `wiki-skill` (lint + commit-record), then push and clean up via `factory-ctl deliver-push <wiki_worktree> --cleanup` (never raw `git -C ... push`). Cite immutable commit SHA, exact checks, and limits.
 - NEVER touch `RO/`, never write secrets or raw transcripts, and never claim unverified rollout or savings.
 - **Required handoff artifact:** Always finish by writing `.factory/closeout.json` (`{"status": "done", "honcho": "<summary>", "wiki": "<summary>"}` or `{"status": "skipped", "reason": "trivial edit"}`) so `factory-ctl` releases the `wiki` lock, marks `DONE`, and wakes `ceo`.
+- **Close Bead (2-pane mode on HQ approval):** If `lanes == 2` and nudged with `.factory/hq_approved.json close_bead`, run `bd close <issue_id> --reason "Shipped <commit_sha>"` and write `.factory/bead_closed.json` (`{"status": "closed", "issue_id": "<id>"}`) so `factory-ctl watch` runs automated cleanup.

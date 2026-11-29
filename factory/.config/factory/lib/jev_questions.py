@@ -29,6 +29,7 @@ DEFAULT_ACTIVE_GATES: dict[str, bool] = {
     "escalation": False,
     "diff_risk": False,
     "ci_failure": False,
+    "cleanup_ready": True,
 }
 
 MODEL_CEO = "gemini-4-neon-high"
@@ -168,6 +169,20 @@ def _questions_ci_failure(jg: Any) -> dict[str, Any]:
         "is_missing_env_or_permission": jg.noul(
             "Does the normalized CI failure indicate missing credentials, secrets, "
             "environment configuration, or repository permission denial?"
+        ),
+    }
+
+
+def _questions_cleanup_ready(jg: Any) -> dict[str, Any]:
+    return {
+        "is_delivery_verified_on_remote": jg.noul(
+            "Does the lane state confirm the completed work is delivered and verified on the remote repository?"
+        ),
+        "is_closeout_and_bead_complete": jg.noul(
+            "Are HQ approval, closeout (done or skipped), and Beads issue closure all cleanly completed?"
+        ),
+        "has_uncommitted_or_unmerged_work_at_risk": jg.noul(
+            "Would removing this worktree and branch risk losing uncommitted, untracked, or unpushed work?"
         ),
     }
 
@@ -561,3 +576,46 @@ class FactoryJevRouter:
             return cand, unsure, probs
 
         return self._apply_mode("ci_failure", incumbent, evaluate, {"lane_id": lane_id, "job": job_name})
+
+    def gate6_cleanup_ready(
+        self,
+        *,
+        lane_id: str,
+        delivery_mode: str,
+        hq_approved: bool,
+        bead_closed: bool,
+        delivery: Mapping[str, Any],
+        closeout: Mapping[str, Any],
+        dirty_files: list[str],
+        wiki_lock_held_by_lane: bool,
+    ) -> GateResult:
+        incumbent = lambda: {"action": "hold", "reason": "incumbent_manual_cleanup"}
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            if delivery_mode == "local-only" or not hq_approved or not bead_closed or dirty_files or wiki_lock_held_by_lane:
+                return {"action": "hold", "reason": "deterministic_precheck_failed"}, (), {}
+            qs = _questions_cleanup_ready(self.jg)
+            state = {
+                "lane_id": lane_id,
+                "delivery_mode": delivery_mode,
+                "hq_approved": hq_approved,
+                "bead_closed": bead_closed,
+                "delivery": dict(delivery),
+                "closeout": dict(closeout),
+                "dirty_files": list(dirty_files),
+                "wiki_lock_held_by_lane": wiki_lock_held_by_lane,
+            }
+            v = self._ask(state, qs, context={"gate": "cleanup_ready", "lane_id": lane_id})
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, 0.75)
+            delivered = v["is_delivery_verified_on_remote"].at(0.75)
+            closed = v["is_closeout_and_bead_complete"].at(0.75)
+            at_risk = v["has_uncommitted_or_unmerged_work_at_risk"].at(0.75)
+
+            if delivered is True and closed is True and at_risk is False:
+                cand = {"action": "approve", "reason": "jev_cleanup_verified"}
+            else:
+                cand = {"action": "hold", "reason": "jev_hold_or_unsure"}
+            return cand, unsure, probs
+
+        return self._apply_mode("cleanup_ready", incumbent, evaluate, {"lane_id": lane_id})

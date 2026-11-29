@@ -19,6 +19,7 @@
       "command(factory-ctl status)",
       "command(factory-ctl policy)",
       "command(factory-ctl preflight)",
+      "command(factory-ctl approve-done)",
       "command(factory-ctl wiki-lock)",
       "command(factory-ctl drain)",
       "command(factory-ctl resume)",

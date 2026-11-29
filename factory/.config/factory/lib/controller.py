@@ -9,7 +9,7 @@ import shlex
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .artifacts import (
     FACTORY_DIR_NAME,
@@ -20,6 +20,7 @@ from .artifacts import (
     preflight_candidate,
     read_json,
     run_adversarial_review,
+    run_cleanup_audit,
     write_json,
 )
 from .herdr_client import HerdrClient, HerdrError
@@ -213,6 +214,7 @@ class FactoryController:
         prompts_dir: Path | None = None,
         max_lanes: int = DEFAULT_MAX_LANES,
         dry_run: bool = False,
+        cleanup_auditor: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.ledger = ledger or FactoryLedger()
         self.herdr = herdr or HerdrClient(dry_run=dry_run)
@@ -221,6 +223,7 @@ class FactoryController:
         self.prompts_dir = prompts_dir or PROMPTS_DIR
         self.max_lanes = max_lanes
         self.dry_run = dry_run
+        self.cleanup_auditor = cleanup_auditor or run_cleanup_audit
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -283,6 +286,7 @@ class FactoryController:
             "command(factory-ctl status)",
             "command(factory-ctl policy)",
             "command(factory-ctl preflight)",
+            "command(factory-ctl approve-done)",
             "command(factory-ctl wiki-lock)",
             "command(factory-ctl drain)",
             "command(factory-ctl resume)",
@@ -1402,6 +1406,189 @@ class FactoryController:
 
         return lane
 
+    def approve_done(self, target: str) -> dict[str, Any]:
+        """Record HQ approval for a DONE lane and nudge Orchestrator (or Brain in 2-pane) to close the Bead."""
+        lane = self.find_lane(target)
+        if lane is None:
+            raise KeyError(f"Unknown lane: {target}")
+        if lane.stage != "done" and lane.status != "DONE":
+            raise RuntimeError(f"Lane {lane.lane_id} is in {lane.stage}/{lane.status}; expected done/DONE.")
+        wt = Path(lane.worktree_path)
+        fdir = factory_dir(wt)
+        approval = {
+            "approved": True,
+            "lane_id": lane.lane_id,
+            "issue_id": lane.issue_id,
+            "approved_at": time.time(),
+        }
+        write_json(fdir / "hq_approved.json", approval)
+        if not self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved"):
+            self.ledger.record_event("hq_approved", approval, lane_id=lane.lane_id)
+        nudged: str | None = None
+        if lane.orch_pane:
+            nudged = _agent_name("orch", lane.lane_id)
+        elif lane.brain_pane:
+            nudged = _agent_name("brain", lane.lane_id)
+        if nudged:
+            self.herdr.agent_prompt(nudged, f"{fdir / 'hq_approved.json'} close_bead", wait=False)
+        return {
+            "lane_id": lane.lane_id,
+            "issue_id": lane.issue_id,
+            "approved": True,
+            "nudged": nudged,
+        }
+
+    def _is_bead_closed(self, lane: LaneRecord, fdir: Path) -> bool:
+        closed_doc = read_json(fdir / "bead_closed.json")
+        if closed_doc and str(closed_doc.get("status") or "").lower() == "closed":
+            return True
+        if not self.dry_run:
+            beads = _read_beads_issue(Path(lane.repo_root), lane.issue_id)
+            if str(beads.get("status") or "").lower() == "closed":
+                return True
+        return False
+
+    def _process_done_cleanup(self, lane: LaneRecord) -> LaneRecord:
+        if lane.stage != "done" or lane.status != "DONE":
+            return lane
+        if lane.delivery_mode == "local-only":
+            return lane
+        wt = Path(lane.worktree_path).resolve()
+        cwd = Path.cwd().resolve()
+        if not wt.exists() or cwd == wt or wt in cwd.parents:
+            return lane
+        fdir = wt / FACTORY_DIR_NAME
+        hq_approved = (fdir / "hq_approved.json").is_file() or bool(
+            self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved")
+        )
+        if not hq_approved:
+            return lane
+        bead_closed = self._is_bead_closed(lane, fdir)
+        if not bead_closed:
+            return lane
+
+        delivery = read_json(fdir / "delivery.json") or {}
+        closeout = read_json(fdir / "closeout.json") or {}
+        if delivery.get("status") != "delivered" or not bool(delivery.get("remote_verified")):
+            return lane
+        if closeout.get("status") not in ("done", "skipped"):
+            return lane
+
+        wiki_lock = self.ledger.lock_status("wiki")
+        wiki_held_by_lane = bool(wiki_lock and wiki_lock.get("holder") == lane.lane_id)
+        if wiki_held_by_lane:
+            return lane
+
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=str(wt),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        dirty_files = [
+            ln[3:].strip()
+            for ln in status_proc.stdout.splitlines()
+            if ln.strip() and not ln[3:].strip().startswith(f"{FACTORY_DIR_NAME}/")
+        ]
+        if dirty_files:
+            return lane
+
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(wt),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+        if not head_sha:
+            return lane
+
+        prev_audit = read_json(fdir / "cleanup_audit.json")
+        if prev_audit and prev_audit.get("head_sha") == head_sha and prev_audit.get("verdict") == "HOLD":
+            return lane
+
+        gate6 = self.jev.gate6_cleanup_ready(
+            lane_id=lane.lane_id,
+            delivery_mode=lane.delivery_mode,
+            hq_approved=hq_approved,
+            bead_closed=bead_closed,
+            delivery=delivery,
+            closeout=closeout,
+            dirty_files=dirty_files,
+            wiki_lock_held_by_lane=wiki_held_by_lane,
+        )
+        if gate6.decision.get("action") != "approve":
+            reason = str(gate6.decision.get("reason") or "jev_cleanup_hold")
+            write_json(
+                fdir / "cleanup_audit.json",
+                {
+                    "head_sha": head_sha,
+                    "verdict": "HOLD",
+                    "reason": reason,
+                    "jev_gate6": gate6.to_dict(),
+                },
+            )
+            self.ledger.record_event("cleanup_held", {"source": "jev_gate6", "reason": reason}, lane_id=lane.lane_id)
+            lane = self.ledger.update_lane(lane.lane_id, blocker_summary=f"cleanup_hold: {reason}")
+            self._wake_ceo(
+                lane,
+                f"cleanup_hold:{head_sha}",
+                {"event": "BLOCKED", "lane_id": lane.lane_id, "stage": "cleanup", "failure": reason},
+                notify_user=True,
+            )
+            return self.ledger.get_lane(lane.lane_id) or lane
+
+        audit = self.cleanup_auditor(
+            wt,
+            summary={
+                "lane_id": lane.lane_id,
+                "issue_id": lane.issue_id,
+                "delivery_mode": lane.delivery_mode,
+                "head_sha": head_sha,
+                "hq_approved": hq_approved,
+                "bead_closed": bead_closed,
+                "delivery": delivery,
+                "closeout": closeout,
+                "dirty_files": dirty_files,
+                "wiki_lock_held_by_lane": wiki_held_by_lane,
+            },
+            model=MODEL_ORCHESTRATOR,
+            effort="high",
+            dry_run=self.dry_run,
+        )
+        verdict = str(audit.get("verdict") or "HOLD").upper()
+        reason = str(audit.get("reason") or "hydrogen_cleanup_hold")
+        write_json(
+            fdir / "cleanup_audit.json",
+            {
+                "head_sha": head_sha,
+                "verdict": verdict,
+                "reason": reason,
+                "jev_gate6": gate6.to_dict(),
+                "hydrogen_audit": audit,
+            },
+        )
+        if verdict != "APPROVE":
+            self.ledger.record_event("cleanup_held", {"source": "hydrogen_high", "reason": reason}, lane_id=lane.lane_id)
+            lane = self.ledger.update_lane(lane.lane_id, blocker_summary=f"cleanup_hold: {reason}")
+            self._wake_ceo(
+                lane,
+                f"cleanup_hold:{head_sha}",
+                {"event": "BLOCKED", "lane_id": lane.lane_id, "stage": "cleanup", "failure": reason},
+                notify_user=True,
+            )
+            return self.ledger.get_lane(lane.lane_id) or lane
+
+        self.cleanup(lane.lane_id, expected_source_sha=head_sha)
+        self.herdr.notification_show(
+            f"Factory cleaned: {lane.lane_id}",
+            body=f"Bead {lane.issue_id} closed and workspace removed.",
+            sound="done",
+        )
+        return self.ledger.get_lane(lane.lane_id) or lane
+
     def process_all(self) -> list[LaneRecord]:
         statuses: dict[str, str] = {}
         if not self.dry_run and self.herdr.is_inside_herdr():
@@ -1417,6 +1604,9 @@ class FactoryController:
         updated: list[LaneRecord] = []
         for lane in self.ledger.list_lanes(active_only=True):
             updated.append(self.process_lane(lane, agent_statuses=statuses))
+        for lane in self.ledger.list_lanes(active_only=False):
+            if lane.status == "DONE" and lane.stage == "done":
+                updated.append(self._process_done_cleanup(lane))
         return updated
 
     def cleanup(self, lane_id: str, *, expected_source_sha: str | None = None) -> dict[str, Any]:

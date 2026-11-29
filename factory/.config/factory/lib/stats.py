@@ -15,7 +15,7 @@ from .jev_questions import DEFAULT_CALIBRATION_LOG, load_gate_modes
 from .ledger import FactoryLedger, LaneRecord
 
 CANONICAL_STAGES = ("plan", "implement", "review", "deliver", "closeout")
-JEV_GATES = ("intake", "watchdog", "escalation", "diff_risk", "ci_failure")
+JEV_GATES = ("intake", "watchdog", "escalation", "diff_risk", "ci_failure", "cleanup_ready")
 BREAKDOWN_DIMENSIONS = ("repo", "model", "delivery_mode", "lanes")
 
 _RELATIVE_RE = re.compile(r"^(\d+)([mhdw])$", re.IGNORECASE)

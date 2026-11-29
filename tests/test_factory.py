@@ -19,7 +19,16 @@ PROMPTS_DIR = FACTORY_CFG / "prompts"
 if str(FACTORY_CFG) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG))
 
-from lib.artifacts import clear_blocker, deliver_push, factory_dir, freeze_candidate, parse_review, preflight_candidate, write_json  # noqa: E402
+from lib.artifacts import (  # noqa: E402
+    clear_blocker,
+    deliver_push,
+    factory_dir,
+    freeze_candidate,
+    parse_cleanup_verdict,
+    parse_review,
+    preflight_candidate,
+    write_json,
+)
 from lib.beads import BeadIssue, _extract_json, pick_item  # noqa: E402
 from lib.controller import FactoryController, _make_lane_id  # noqa: E402
 from lib.herdr_client import HerdrClient, HerdrError  # noqa: E402
@@ -253,6 +262,53 @@ class TestJevFiveGates(unittest.TestCase):
             lane_id="l1", job_name="test", exit_code=1, failure_summary="ETIMEDOUT", changed_paths=[], retries_used=0,
         )
         self.assertEqual(r.decision["action"], "retry_ci")
+
+    def test_gate6_cleanup_ready_approve_hold_and_unsure(self) -> None:
+        self.assertEqual(parse_cleanup_verdict("CLEANUP_VERDICT: APPROVE\nREASON: ok"), "APPROVE")
+        self.assertEqual(parse_cleanup_verdict("CLEANUP_VERDICT: HOLD\nREASON: dirty"), "HOLD")
+        self.assertEqual(parse_cleanup_verdict("ambiguous text"), "HOLD")
+
+        jev_ok, sink = _make_stub_jev({
+            "is_delivery_verified_on_remote": 0.92,
+            "is_closeout_and_bead_complete": 0.90,
+            "has_uncommitted_or_unmerged_work_at_risk": 0.05,
+        })
+        r_ok = FactoryJevRouter(jev_client=jev_ok, sink=sink, active_gates={"cleanup_ready": True}).gate6_cleanup_ready(
+            lane_id="l1",
+            delivery_mode="deliver",
+            hq_approved=True,
+            bead_closed=True,
+            delivery={"status": "delivered", "remote_verified": True},
+            closeout={"status": "done"},
+            dirty_files=[],
+            wiki_lock_held_by_lane=False,
+        )
+        self.assertEqual(r_ok.decision["action"], "approve")
+
+        r_local = FactoryJevRouter(jev_client=jev_ok, sink=sink, active_gates={"cleanup_ready": True}).gate6_cleanup_ready(
+            lane_id="l1",
+            delivery_mode="local-only",
+            hq_approved=True,
+            bead_closed=True,
+            delivery={"status": "delivered", "remote_verified": True},
+            closeout={"status": "done"},
+            dirty_files=[],
+            wiki_lock_held_by_lane=False,
+        )
+        self.assertEqual(r_local.decision["action"], "hold")
+
+        jev_unsure, sink2 = _make_stub_jev({})
+        r_unsure = FactoryJevRouter(jev_client=jev_unsure, sink=sink2, active_gates={"cleanup_ready": True}).gate6_cleanup_ready(
+            lane_id="l1",
+            delivery_mode="deliver",
+            hq_approved=True,
+            bead_closed=True,
+            delivery={"status": "delivered", "remote_verified": True},
+            closeout={"status": "done"},
+            dirty_files=[],
+            wiki_lock_held_by_lane=False,
+        )
+        self.assertEqual(r_unsure.decision["action"], "hold")
 
     def test_private_env_file_loader_enforces_0600_without_mutating_env(self) -> None:
         old = os.environ.pop("TYPESAFE_API_KEY", None)
@@ -889,6 +945,90 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
                 ["git", "--git-dir", str(origin), "rev-parse", "refs/heads/main"], text=True
             ).strip()
             self.assertEqual(remote_main, res["commit_sha"])
+
+    def test_hq_approve_done_bead_close_and_auto_cleanup_watcher(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-autoclean-") as td:
+            base = Path(td)
+            repo = base / "demo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+
+            jev, sink = _make_stub_jev({
+                "is_delivery_verified_on_remote": 0.94,
+                "is_closeout_and_bead_complete": 0.92,
+                "has_uncommitted_or_unmerged_work_at_risk": 0.04,
+            })
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            audit_state = {"verdict": "HOLD", "calls": 0}
+
+            def fake_auditor(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                audit_state["calls"] += 1
+                return {"model": "gemini-4-hydrogen-high", "verdict": audit_state["verdict"], "reason": "test_verdict"}
+
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink, active_gates={"cleanup_ready": True}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                cleanup_auditor=fake_auditor,
+            )
+
+            up_res = ctl.up(hq_cwd=base / "hq")
+            ceo_cfg = json.loads(Path(up_res["ceo_settings"]).read_text(encoding="utf-8"))
+            self.assertIn("command(factory-ctl approve-done)", ceo_cfg["permissions"]["allow"])
+
+            lane = ctl.spawn(repo, "ac-1", title="Auto cleanup", lanes_opt="3", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (wt / "app.py").write_text("def greet():\n    return 'cleaned'\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(wt), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: ac"], cwd=str(wt), check=True, capture_output=True)
+            write_json(fdir / "delivery.json", {"status": "delivered", "remote_verified": True})
+            write_json(fdir / "closeout.json", {"status": "done"})
+            ledger.update_lane(lane.lane_id, stage="done", status="DONE", completed_at=1000.0)
+
+            herdr.calls.clear()
+            approved = ctl.approve_done(lane.lane_id)
+            self.assertTrue(approved["approved"])
+            self.assertEqual(approved["nudged"], f"orch-{lane.lane_id}")
+            self.assertTrue(any("hq_approved.json close_bead" in c[1][1] for c in herdr.calls if c[0] == "agent_prompt"))
+
+            ctl.process_all()
+            self.assertEqual(audit_state["calls"], 0)
+            self.assertEqual(ledger.get_lane(lane.lane_id).status, "DONE")
+
+            write_json(fdir / "bead_closed.json", {"status": "closed", "issue_id": "ac-1"})
+            ctl.process_all()
+            self.assertEqual(audit_state["calls"], 1)
+            self.assertEqual(ledger.get_lane(lane.lane_id).status, "DONE")
+            self.assertTrue(wt.exists())
+
+            ctl.process_all()
+            self.assertEqual(audit_state["calls"], 1)
+
+            (fdir / "cleanup_audit.json").unlink()
+            audit_state["verdict"] = "APPROVE"
+            ctl.process_all()
+            self.assertEqual(audit_state["calls"], 2)
+            self.assertEqual(ledger.get_lane(lane.lane_id).status, "CLEANED")
+            self.assertFalse(wt.exists())
+            self.assertTrue(any(c[0] == "workspace_close" and c[1][0] == lane.workspace_id for c in herdr.calls))
+            self.assertTrue(any(c[0] == "notification_show" and "Factory cleaned" in c[1][0] for c in herdr.calls))
+
+            lane_local = ctl.spawn(repo, "ac-2", title="Local keep", requested_mode="local-only", worktree_base_dir=wt_dir)
+            wt_local = Path(lane_local.worktree_path)
+            fdir_local = factory_dir(wt_local)
+            write_json(fdir_local / "delivery.json", {"status": "delivered", "remote_verified": True})
+            write_json(fdir_local / "closeout.json", {"status": "skipped"})
+            ledger.update_lane(lane_local.lane_id, stage="done", status="DONE", completed_at=1000.0)
+            app2 = ctl.approve_done(lane_local.lane_id)
+            self.assertEqual(app2["nudged"], f"brain-{lane_local.lane_id}")
+            write_json(fdir_local / "bead_closed.json", {"status": "closed", "issue_id": "ac-2"})
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane_local.lane_id).status, "DONE")
+            self.assertTrue(wt_local.exists())
 
 
 class TestFactoryStats(unittest.TestCase):

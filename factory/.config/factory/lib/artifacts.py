@@ -12,6 +12,7 @@ from typing import Any, Mapping
 
 FACTORY_DIR_NAME = ".factory"
 VERDICT_RE = re.compile(r"^\s*(?:[-*]\s*)?VERDICT\s*:\s*(PASS|FIX|BLOCKED)\b", re.IGNORECASE | re.MULTILINE)
+CLEANUP_VERDICT_RE = re.compile(r"^\s*(?:[-*]\s*)?CLEANUP_VERDICT\s*:\s*(APPROVE|HOLD)\b", re.IGNORECASE | re.MULTILINE)
 SHA_RE = re.compile(r"\b([0-9a-f]{64})\b", re.IGNORECASE)
 FINDING_KEY_RE = re.compile(r"\[(KEY-[A-Za-z0-9_-]+)\]")
 
@@ -290,6 +291,76 @@ def run_adversarial_review(
     )
     out_path.write_text(f"# Cold Adversarial Review ({model})\n\n{body}\n", encoding="utf-8")
     return out_path
+
+
+def parse_cleanup_verdict(text: str) -> str:
+    m = CLEANUP_VERDICT_RE.search(text or "")
+    return m.group(1).upper() if m else "HOLD"
+
+
+def run_cleanup_audit(
+    worktree: str | Path,
+    *,
+    summary: Mapping[str, Any],
+    model: str = "gemini-4-hydrogen-high",
+    effort: str = "high",
+    dry_run: bool = False,
+    dry_run_verdict: str = "APPROVE",
+) -> dict[str, Any]:
+    """Run a cold stateless agy --print cleanup safety audit and return verdict dict."""
+    wt = Path(worktree).resolve()
+    if dry_run:
+        verdict = "APPROVE" if str(dry_run_verdict).upper() == "APPROVE" else "HOLD"
+        return {
+            "model": model,
+            "verdict": verdict,
+            "reason": "dry_run_simulated",
+            "raw": f"CLEANUP_VERDICT: {verdict}",
+        }
+    compact = json.dumps(dict(summary), ensure_ascii=False, sort_keys=True)
+    prompt = (
+        "Cold stateless worktree cleanup safety audit ONLY. Do NOT edit files or run mutating commands. "
+        "Verify whether this completed factory worktree and task branch are 100% safe to delete without losing "
+        "unpushed work, unclosed Beads, or incomplete closeout. "
+        f"Facts: {compact}\n"
+        "Respond with exactly two lines:\n"
+        "CLEANUP_VERDICT: APPROVE | HOLD\n"
+        "REASON: <concise 1-line reason>"
+    )
+    proc = subprocess.run(
+        [
+            "agy",
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--mode",
+            "plan",
+            "--disable-slash-commands",
+            "--print",
+            prompt,
+        ],
+        cwd=str(wt),
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    raw = proc.stdout.strip() if proc.returncode == 0 else proc.stderr.strip()[:400]
+    verdict = parse_cleanup_verdict(raw) if proc.returncode == 0 else "HOLD"
+    reason = ""
+    for line in raw.splitlines():
+        if line.strip().upper().startswith("REASON:"):
+            reason = line.split(":", 1)[1].strip()
+            break
+    if not reason:
+        reason = raw.splitlines()[-1][:200] if raw else f"agy exit {proc.returncode}"
+    return {
+        "model": model,
+        "verdict": verdict,
+        "reason": reason,
+        "raw": raw[:1000],
+    }
 
 
 def _is_wiki_repo(wt: Path, remote: str) -> bool:

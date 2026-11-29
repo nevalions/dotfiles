@@ -395,6 +395,13 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_approve_done(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    res = ctl.approve_done(args.lane)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def cmd_stats(args: argparse.Namespace) -> int:
     ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
     since_ts = parse_since(args.since)
@@ -506,6 +513,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("lane")
     p_cl.add_argument("--source-sha")
     p_cl.set_defaults(func=cmd_cleanup)
+
+    p_ad = sub.add_parser("approve-done", help="Record HQ DONE approval and nudge lane lead to close the Bead")
+    p_ad.add_argument("lane")
+    p_ad.set_defaults(func=cmd_approve_done)
 
     p_stats = sub.add_parser("stats", help="Show pipeline KPIs, stage timings, and Jev gate telemetry")
     p_stats.add_argument("--since", help="Time window (today, 24h, 7d, 30d, 2w, YYYY-MM-DD, ISO-8601, all)")

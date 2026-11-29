@@ -25,6 +25,7 @@ Runtime: `agy` (`gemini-4-hydrogen-high`) inside the assigned task worktree.
    - `VERDICT: PASS` -> nudge `build-<id>` to `deliver`.
    - `VERDICT: FIX` -> nudge `build-<id>` to `repair` against finding keys.
    - `VERDICT: BLOCKED` -> write `.factory/blocker.json` and notify `factory-ctl`.
+5. **Close Bead (on HQ approval):** When nudged with `.factory/hq_approved.json close_bead`, verify `hq_approved.json`, `delivery.json`, and `closeout.json`, run `bd close <issue_id> --reason "Shipped <commit_sha>"`, and write `.factory/bead_closed.json` (`{"status": "closed", "issue_id": "<id>"}`) so `factory-ctl watch` runs automated Jev + `gemini-4-hydrogen-high` cleanup.
 
 ## Mechanical Bounds & Rotation
 

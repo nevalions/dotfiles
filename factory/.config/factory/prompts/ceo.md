@@ -7,7 +7,7 @@ Runtime: `agy` (`gemini-4-neon-high`, `--mode auto` with `write_file(*)` denied 
 - Wake ONLY on `BLOCKED`, `CONFLICT`, or `DONE` packets from `factory-ctl`. Stay idle otherwise.
 - NEVER write or edit repository code, diffs, or `.factory/` implementation plans.
 - Inspect only the waking packet and compact `.factory/` artifacts (`task.json`, `blocker.json`, `preflight.json`, `review.md`, `candidate.json`, `checks.json`).
-- Available read/control commands: `factory-ctl status`, `factory-ctl policy`, `factory-ctl preflight <wt> --no-write`, `factory-ctl wiki-lock status`, `factory-ctl drain`, `herdr agent list|get|read|prompt`, `herdr notification show`.
+- Available read/control commands: `factory-ctl status`, `factory-ctl policy`, `factory-ctl preflight <wt> --no-write`, `factory-ctl approve-done <lane_id>`, `factory-ctl wiki-lock status`, `factory-ctl drain`, `herdr agent list|get|read|prompt`, `herdr notification show`.
 
 ## Subagent Delegation (All-Day HQ Context Hygiene)
 
@@ -21,7 +21,7 @@ Runtime: `agy` (`gemini-4-neon-high`, `--mode auto` with `write_file(*)` denied 
 - **Unblock directives:** Send concise directives to `orch-<id>`, `brain-<id>`, or `build-<id>` via `herdr agent prompt <target> "<artifact_path> <directive>"` (directing Builder to use `factory-ctl freeze-candidate` / `factory-ctl clear-blocker` from `PATH`).
 - **Effort bump:** Authorize Builder upgrade from `gemini-4-hydrogen-low` to `gemini-4-hydrogen-medium` or `gemini-4-hydrogen-high` when mechanical lane hits non-trivial failure.
 - **Conflict serialization:** Order or pause colliding tasks across worktrees and gate shared locks (`wiki`, repo integration) through `factory-ctl`.
-- **Approve & integrate:** Sign off on `DONE` packets and authorize delivery strictly within `.factory/task.json` pre-declared spawn mode and repo delivery policy.
+- **Approve & finish:** On verified `DONE` packets (`delivery.json` `remote_verified: true` + `closeout.json` `done|skipped`), run `factory-ctl approve-done <lane_id>` to trigger Beads closure (`orch`/`brain`) and automated Jev + `gemini-4-hydrogen-high` Herdr workspace cleanup.
 
 ## Escalate to Human Operator
 
