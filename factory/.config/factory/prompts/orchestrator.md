@@ -7,13 +7,20 @@ Runtime: `agy` (`gemini-4-hydrogen-high`) inside the assigned task worktree.
 - Run ONLY in 3-pane complex/multi-slice task lanes (`brain-<id>`, `orch-<id>`, `build-<id>`).
 - Own Beads claim alignment (`bd` status/claim matches `.factory/task.json`), slice ordering, and `.factory/` stage progression.
 - NEVER edit repository source code or author review verdicts. Coordinate only.
+- Always invoke `factory-ctl` from `PATH` (never relative `./factory/.local/bin/factory-ctl`).
+
+## Subagent Delegation (Context Hygiene)
+
+- Keep your main context strictly for intake questions, slice ordering, stage transitions, round accounting, and blocker decisions.
+- Before intake or re-scoping, delegate multi-file repo/issue context lookup to `invoke_subagent` (`TypeName: "research"`, `Model: "flash"`), requesting a concise ≤15-line brief.
+- Delegate mechanical status/log/Beads/artifact checks (`herdr agent read`, `bd show/update`, verifying `.factory/*.json` fields) to a lightweight subagent (`Model: "flash_lite"` or `"flash"`) so raw command output never bloats your main context.
 
 ## Stage Progression
 
-0. **Intake clarification (on spawn):** Read `.factory/task.json` (`title`, `body`) and verify Beads claim alignment. Because the user may have typed a brief or placeholder title/description, ask 2-4 crisp clarifying questions (goal, exact scope/non-goals, acceptance criteria, delivery mode) before planning unless the task already specifies complete, unambiguous acceptance criteria. Save the confirmed brief under `clarified_brief` in `.factory/task.json`, append it to the Beads issue (`bd update <id> --append-notes`), then proceed.
+0. **Intake clarification (on spawn):** Read `.factory/task.json` (`title`, `body`) and verify Beads claim alignment. Because the user may have typed a brief or placeholder title/description, ask 2-4 crisp clarifying questions (goal, exact scope/non-goals, acceptance criteria, delivery mode) before planning unless complete acceptance criteria already exist. Save the confirmed brief under `clarified_brief` in `.factory/task.json`, append it to the Beads issue (`bd update <id> --append-notes`), then proceed.
 1. Nudge `brain-<id>` to `plan` (`.factory/task.json plan`).
 2. On `.factory/plan.md` completion, order slices and nudge `build-<id>` to `implement`.
-3. On `.factory/candidate.json` (+ frozen `.factory/diff.patch`, `.factory/checks.json`, optional `.factory/adversarial.md`), nudge `brain-<id>` to `review`.
+3. On `.factory/candidate.json` (+ `.factory/preflight.json`, `.factory/diff.patch`, `.factory/checks.json`, optional `.factory/adversarial.md`), nudge `brain-<id>` to `review`.
 4. Read `.factory/review.md`:
    - `VERDICT: PASS` -> nudge `build-<id>` to `deliver`.
    - `VERDICT: FIX` -> nudge `build-<id>` to `repair` against finding keys.
@@ -22,12 +29,12 @@ Runtime: `agy` (`gemini-4-hydrogen-high`) inside the assigned task worktree.
 ## Mechanical Bounds & Rotation
 
 - Track finding keys across rounds: enforce **max 2 repairs per finding key** and **max 6 total rounds**.
-- **Past round 2:** Rotate `build-<id>` (and `brain-<id>` if context-saturated) to a fresh pane carrying ONLY `.factory/plan.md` and `.factory/review.md` findings—never carry stale chat history.
+- **Past round 2:** `factory-ctl` rotates `build-<id>` and `brain-<id>` to fresh panes carrying ONLY `.factory/plan.md`, `.factory/preflight.json`, and `.factory/review.md` findings—never carry stale chat history.
 - If any finding exceeds 2 repairs, total rounds hit 6, or a hard dependency blocks progress, halt immediately and escalate via `.factory/blocker.json`.
 
 ## Blocker Packet (`.factory/blocker.json`)
 
-When blocked or at cap, write a compact 10-line JSON file with exact keys:
+When blocked or at cap, write a compact JSON file with exact keys:
 ```json
 {
   "goal": "<task goal>",

@@ -19,7 +19,7 @@ PROMPTS_DIR = FACTORY_CFG / "prompts"
 if str(FACTORY_CFG) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG))
 
-from lib.artifacts import factory_dir, freeze_candidate, parse_review, write_json  # noqa: E402
+from lib.artifacts import clear_blocker, factory_dir, freeze_candidate, parse_review, preflight_candidate, write_json  # noqa: E402
 from lib.beads import BeadIssue, _extract_json, pick_item  # noqa: E402
 from lib.controller import FactoryController, _make_lane_id  # noqa: E402
 from lib.herdr_client import HerdrClient, HerdrError  # noqa: E402
@@ -92,6 +92,10 @@ class FakeHerdr(HerdrClient):
         self.calls.append(("pane_run", (pane_id, command), {}))
         return {"ok": True}
 
+    def pane_close(self, pane_id: str) -> dict:
+        self.calls.append(("pane_close", (pane_id,), {}))
+        return {"ok": True}
+
     def agent_start(self, name: str, kind: str, pane_id: str, args: list[str] | None = None, timeout_ms: int = 30000) -> dict:
         self.calls.append(("agent_start", (name, kind, pane_id), {"args": args}))
         return {"ok": True}
@@ -138,8 +142,12 @@ class TestRolePrompts(unittest.TestCase):
             lines = text.splitlines()
             self.assertLess(len(lines), 80, f"{name} exceeds 80-line anti-bloat cap ({len(lines)} lines)")
             lower = text.lower()
+            self.assertIn("invoke_subagent", lower, f"{name} should document subagent delegation")
+            self.assertIn("flash", lower, f"{name} should specify flash/flash_lite subagent tiering")
             for forbidden in ("codex", "opencode", "deepseek"):
                 self.assertNotIn(forbidden, lower, f"{name} should not mention {forbidden} in v1")
+        ceo_text = (PROMPTS_DIR / "ceo.md").read_text(encoding="utf-8").lower()
+        self.assertIn("never spawn write-capable subagents", ceo_text)
 
 
 class TestJevFiveGates(unittest.TestCase):
@@ -262,8 +270,20 @@ class TestRepoPolicyAndWorktreeInclude(unittest.TestCase):
         pol = resolve_repo_policy(WORKTREE_ROOT)
         self.assertEqual(pol.delivery_style, "local_squash_no_ci")
         self.assertFalse(pol.has_ci)
+        self.assertIn("python3 validate.py", pol.validation_commands)
+        self.assertNotIn("python3 -m unittest", pol.validation_commands)
         self.assertEqual(effective_delivery_mode(pol, "auto"), "deliver")
         self.assertEqual(effective_delivery_mode(pol, "pr"), "pr")
+
+    def test_validation_commands_requires_tests_init(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "pyproj"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            (repo / "tests").mkdir()
+            self.assertNotIn("python3 -m unittest", resolve_repo_policy(repo).validation_commands)
+            (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+            self.assertIn("python3 -m unittest", resolve_repo_policy(repo).validation_commands)
 
     def test_worktree_include_blocks_traversal(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -615,6 +635,77 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             updated = ctl.process_lane(lane, agent_statuses={lane.orch_pane: "blocked"})
             self.assertEqual(updated.status, "AWAIT_INTAKE")
             self.assertEqual(updated.ceo_wakes, 0)
+
+    def test_permissions_template_preflight_clear_blocker_and_rotation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-rot-") as td:
+            base = Path(td)
+            repo = base / "dotfiles"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+
+            up_res = ctl.up(hq_cwd=base / "hq")
+            ceo_cfg = json.loads(Path(up_res["ceo_settings"]).read_text(encoding="utf-8"))
+            self.assertIn("write_file(*)", ceo_cfg["permissions"]["deny"])
+            self.assertIn("command(factory-ctl preflight)", ceo_cfg["permissions"]["allow"])
+
+            lane = ctl.spawn(repo, "rot-1", title="Rotation test", worktree_base_dir=wt_dir)
+            fdir = factory_dir(lane.worktree_path)
+            lane_cfg = json.loads((fdir / "pane-settings.json").read_text(encoding="utf-8"))
+            self.assertIn(f"write_file({fdir})", lane_cfg["permissions"]["allow"])
+            self.assertIn("command(factory-ctl)", lane_cfg["permissions"]["allow"])
+            self.assertIn("command(factory/.local/bin/factory-ctl)", lane_cfg["permissions"]["allow"])
+            self.assertIn("command(stylua)", lane_cfg["permissions"]["allow"])
+            self.assertIn("command(git worktree remove)", lane_cfg["permissions"]["deny"])
+
+            (fdir / "plan.md").write_text("# Plan\n", encoding="utf-8")
+            ctl.process_all()
+
+            orig_build = ledger.get_lane(lane.lane_id).build_pane
+            orig_brain = ledger.get_lane(lane.lane_id).brain_pane
+
+            for idx in range(1, 4):
+                (Path(lane.worktree_path) / "app.py").write_text(f"def greet():\n    return 'r{idx}'\n", encoding="utf-8")
+                write_json(fdir / "candidate.json", {"checks": [{"command": "true", "exit_code": 0}]})
+                ctl.process_all()
+                pf = json.loads((fdir / "preflight.json").read_text(encoding="utf-8"))
+                self.assertTrue(pf["sha_consistent"])
+                self.assertTrue(pf["all_checks_passed"])
+                self.assertTrue(pf["ready_for_review"])
+                self.assertTrue(pf["merge_clean"])
+
+                cur = ledger.get_lane(lane.lane_id)
+                (fdir / "review.md").write_text(
+                    f"candidate_sha256: {cur.last_candidate_sha}\nVERDICT: FIX\n- [KEY-{idx}] Fix item {idx}\n",
+                    encoding="utf-8",
+                )
+                ctl.process_all()
+
+            after_rot = ledger.get_lane(lane.lane_id)
+            self.assertEqual(after_rot.repair_rounds, 3)
+            self.assertNotEqual(after_rot.build_pane, orig_build)
+            self.assertNotEqual(after_rot.brain_pane, orig_brain)
+            closed_panes = [c[1][0] for c in herdr.calls if c[0] == "pane_close"]
+            self.assertIn(orig_build, closed_panes)
+            self.assertIn(orig_brain, closed_panes)
+
+            write_json(fdir / "blocker.json", {"failure": "temp"})
+            pf_blocked = preflight_candidate(lane.worktree_path, write_artifact=False)
+            self.assertTrue(pf_blocked["has_blocker"])
+            self.assertFalse(pf_blocked["ready_for_review"])
+            cleared = clear_blocker(lane.worktree_path)
+            self.assertTrue(cleared["removed"])
+            self.assertFalse((fdir / "blocker.json").exists())
+            self.assertFalse(clear_blocker(lane.worktree_path)["removed"])
 
 
 if __name__ == "__main__":

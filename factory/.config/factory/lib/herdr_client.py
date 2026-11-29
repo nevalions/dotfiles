@@ -224,6 +224,15 @@ class HerdrClient:
                     "command": command,
                 },
             }
+        if cmd == ("pane", "close"):
+            pane_id = args[2] if len(args) > 2 else "w1:p2"
+            return {
+                "id": "dry:pane:close",
+                "result": {
+                    "type": "pane_closed",
+                    "pane_id": pane_id,
+                },
+            }
         if cmd == ("agent", "list"):
             return {
                 "id": "dry:agent:list",
@@ -542,6 +551,10 @@ class HerdrClient:
     def pane_run(self, pane_id: str, command: str) -> dict[str, Any]:
         """Run a shell command inside an existing Herdr pane."""
         return self._unwrap_result(self._run(["pane", "run", pane_id, command]))
+
+    def pane_close(self, pane_id: str) -> dict[str, Any]:
+        """Close an existing Herdr pane."""
+        return self._unwrap_result(self._run(["pane", "close", pane_id]))
 
     def agent_list(self) -> list[dict[str, Any]]:
         """List recognized Herdr agents."""

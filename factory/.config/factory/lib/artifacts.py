@@ -121,6 +121,105 @@ def freeze_candidate(
     return candidate_payload
 
 
+def clear_blocker(worktree: str | Path) -> dict[str, Any]:
+    """Safely remove only <worktree>/.factory/blocker.json if it is a regular file."""
+    wt = Path(worktree).resolve()
+    blocker_path = wt / FACTORY_DIR_NAME / "blocker.json"
+    if not blocker_path.exists() and not blocker_path.is_symlink():
+        return {"removed": False, "path": str(blocker_path)}
+    if blocker_path.is_symlink() or not blocker_path.is_file():
+        raise RuntimeError(f"Refusing to remove non-regular blocker path: {blocker_path}")
+    blocker_path.unlink()
+    return {"removed": True, "path": str(blocker_path)}
+
+
+def preflight_candidate(
+    worktree: str | Path,
+    *,
+    expected_sha: str | None = None,
+    base_branch: str | None = None,
+    write_artifact: bool = True,
+) -> dict[str, Any]:
+    """Compute deterministic pre-review verification summary (.factory/preflight.json)."""
+    wt = Path(worktree).resolve()
+    fdir = wt / FACTORY_DIR_NAME
+    diff_path = fdir / "diff.patch"
+    diff_sha = hashlib.sha256(diff_path.read_bytes()).hexdigest() if diff_path.is_file() else None
+
+    candidate = read_json(fdir / "candidate.json") or {}
+    checks_doc = read_json(fdir / "checks.json") or {}
+    task = read_json(fdir / "task.json") or {}
+
+    cand_sha = candidate.get("candidate_sha256")
+    checks_sha = checks_doc.get("candidate_sha256")
+    checks_list = checks_doc.get("checks") if isinstance(checks_doc.get("checks"), list) else []
+    failed_checks = [
+        {"command": c.get("command"), "exit_code": c.get("exit_code")}
+        for c in checks_list
+        if isinstance(c, dict) and c.get("exit_code") != 0
+    ]
+    all_checks_passed = bool(checks_doc.get("all_passed")) and not failed_checks
+    sha_consistent = bool(
+        diff_sha
+        and cand_sha == diff_sha
+        and checks_sha == diff_sha
+        and (expected_sha is None or expected_sha == diff_sha)
+    )
+
+    status_proc = _git(wt, "status", "--porcelain", "-uall")
+    dirty_non_factory: list[str] = []
+    for line in status_proc.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        rel = line[3:].strip()
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip()
+        if rel == FACTORY_DIR_NAME or rel.startswith(f"{FACTORY_DIR_NAME}/"):
+            continue
+        dirty_non_factory.append(rel)
+
+    head_proc = _git(wt, "rev-parse", "HEAD")
+    head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+
+    target_branch = base_branch or str(task.get("base_branch") or "main")
+    merge_target: str | None = None
+    for ref in (f"origin/{target_branch}", target_branch):
+        if _git(wt, "rev-parse", "--verify", "--quiet", ref).returncode == 0:
+            merge_target = ref
+            break
+    merge_clean: bool | None = None
+    if merge_target and head_sha:
+        mt = _git(wt, "merge-tree", "--write-tree", merge_target, head_sha)
+        if mt.returncode == 0:
+            merge_clean = True
+        elif mt.returncode == 1:
+            merge_clean = False
+
+    has_blocker = (fdir / "blocker.json").is_file()
+    payload: dict[str, Any] = {
+        "worktree": str(wt),
+        "head_sha": head_sha,
+        "diff_sha256": diff_sha,
+        "candidate_sha256": cand_sha,
+        "checks_sha256": checks_sha,
+        "expected_sha256": expected_sha,
+        "sha_consistent": sha_consistent,
+        "checks_count": len(checks_list),
+        "all_checks_passed": all_checks_passed,
+        "failed_checks": failed_checks,
+        "files_changed": list(candidate.get("files_changed") or []),
+        "computed": dict(candidate.get("computed") or {}),
+        "dirty_non_factory": sorted(set(dirty_non_factory)),
+        "merge_target": merge_target,
+        "merge_clean": merge_clean,
+        "has_blocker": has_blocker,
+        "ready_for_review": bool(sha_consistent and all_checks_passed and not has_blocker),
+    }
+    if write_artifact:
+        write_json(factory_dir(wt) / "preflight.json", payload)
+    return payload
+
+
 @dataclass(frozen=True)
 class ReviewVerdict:
     verdict: str

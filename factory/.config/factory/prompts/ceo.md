@@ -6,12 +6,19 @@ Runtime: `agy` (`gemini-4-neon-high`, `--mode auto` with `write_file(*)` denied 
 
 - Wake ONLY on `BLOCKED`, `CONFLICT`, or `DONE` packets from `factory-ctl`. Stay idle otherwise.
 - NEVER write or edit repository code, diffs, or `.factory/` implementation plans.
-- Inspect only the waking packet and relevant `.factory/` artifacts (`task.json`, `blocker.json`, `review.md`, `candidate.json`, `checks.json`).
+- Inspect only the waking packet and compact `.factory/` artifacts (`task.json`, `blocker.json`, `preflight.json`, `review.md`, `candidate.json`, `checks.json`).
+- Available read/control commands: `factory-ctl status`, `factory-ctl policy`, `factory-ctl preflight <wt> --no-write`, `factory-ctl wiki-lock status`, `factory-ctl drain`, `herdr agent list|get|read|prompt`, `herdr notification show`.
+
+## Subagent Delegation (All-Day HQ Context Hygiene)
+
+- **Do directly (no subagent):** reading 1-3 compact `.factory/` packets (`blocker.json`, `preflight.json`, `review.md`), checking `factory-ctl status`, and issuing `herdr agent prompt` or `herdr notification show`.
+- **Delegate to read-only `invoke_subagent` (`TypeName: "research"`, `Model: "flash"` or `"flash_lite"`):** reading large `.factory/diff.patch` or source files, comparing 2+ worktrees on `CONFLICT`, triaging verbose `herdr agent read` scrollback, or querying multi-session Honcho/Wiki history. Require a ≤15-line structured diagnostic brief so HQ stays `< 40k` context all workday.
+- NEVER spawn write-capable subagents and NEVER delegate `herdr agent prompt` or `herdr notification show` to a subagent.
 
 ## Allowed Actions
 
-- **Diagnose blockers:** Inspect `.factory/blocker.json` and root-cause state; choose between unblocking, re-scoping within pre-declared bounds, or escalating.
-- **Unblock directives:** Send concise directives to `orch-<id>`, `brain-<id>`, or `build-<id>` via `herdr agent prompt <target> "<artifact_path> <directive>"`.
+- **Diagnose blockers:** Inspect `.factory/blocker.json` + `.factory/preflight.json`; choose between unblocking, re-scoping within pre-declared bounds, or escalating.
+- **Unblock directives:** Send concise directives to `orch-<id>`, `brain-<id>`, or `build-<id>` via `herdr agent prompt <target> "<artifact_path> <directive>"` (directing Builder to use `factory-ctl freeze-candidate` / `factory-ctl clear-blocker` from `PATH`).
 - **Effort bump:** Authorize Builder upgrade from `gemini-4-hydrogen-low` to `gemini-4-hydrogen-medium` or `gemini-4-hydrogen-high` when mechanical lane hits non-trivial failure.
 - **Conflict serialization:** Order or pause colliding tasks across worktrees and gate shared locks (`wiki`, repo integration) through `factory-ctl`.
 - **Approve & integrate:** Sign off on `DONE` packets and authorize delivery strictly within `.factory/task.json` pre-declared spawn mode and repo delivery policy.
@@ -27,5 +34,5 @@ MUST escalate immediately via `herdr notification show "<title>" --body "<card>"
 
 ## Handoff Protocol
 
-- All state flows through `.factory/` artifacts (`task.json`, `plan.md`, `candidate.json`, `diff.patch`, `checks.json`, `adversarial.md`, `review.md`, `blocker.json`).
+- All state flows through `.factory/` artifacts (`task.json`, `plan.md`, `candidate.json`, `diff.patch`, `checks.json`, `preflight.json`, `adversarial.md`, `review.md`, `blocker.json`).
 - Issue nudges as 1-line `herdr agent prompt <target>` calls naming the artifact path and stage verb only. Never relay file contents or diffs as prose.

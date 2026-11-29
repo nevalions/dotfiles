@@ -13,9 +13,11 @@ from typing import Any
 
 from .artifacts import (
     FACTORY_DIR_NAME,
+    clear_blocker,
     factory_dir,
     freeze_candidate,
     parse_review,
+    preflight_candidate,
     read_json,
     run_adversarial_review,
     write_json,
@@ -36,6 +38,51 @@ DEFAULT_MAX_LANES = 4
 MAX_REPAIRS_PER_FINDING = 2
 MAX_TOTAL_ROUNDS = 6
 ROTATE_AFTER_ROUND = 2
+
+CEO_HARD_DENY: tuple[str, ...] = (
+    "write_file(*)",
+    "command(git commit)",
+    "command(git push)",
+    "command(git reset)",
+    "command(git checkout)",
+    "command(git rebase)",
+    "command(git merge)",
+    "command(rm)",
+    "command(mv)",
+    "command(cp)",
+    "command(chmod)",
+    "command(kubectl apply)",
+    "command(kubectl delete)",
+    "command(kubectl patch)",
+    "command(herdr server stop)",
+)
+
+LANE_HARD_DENY: tuple[str, ...] = (
+    "command(herdr server stop)",
+    "command(git push --force)",
+    "command(git push -f)",
+    "command(git reset --hard)",
+    "command(git worktree remove)",
+    "command(kubectl apply)",
+    "command(kubectl delete)",
+    "command(kubectl patch)",
+    "write_file({wiki_dir}/RO)",
+)
+
+
+def _expand_rules(rules: list[str], mapping: dict[str, str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in rules:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        rendered = raw
+        for key, val in mapping.items():
+            rendered = rendered.replace("{" + key + "}", val)
+        if rendered not in seen:
+            seen.add(rendered)
+            out.append(rendered)
+    return out
 
 
 def _slug(text: str) -> str:
@@ -174,103 +221,150 @@ class FactoryController:
         self.max_lanes = max_lanes
         self.dry_run = dry_run
 
+    def _load_permissions_template(self) -> dict[str, Any]:
+        config_dir = self.prompts_dir.parent
+        merged: dict[str, Any] = {
+            "ceo": {"allow": [], "ask": [], "deny": []},
+            "lane": {"allow": [], "ask": [], "deny": []},
+            "repos": {},
+        }
+        for filename in ("permissions.json", "permissions.local.json"):
+            data = read_json(config_dir / filename)
+            if not isinstance(data, dict):
+                continue
+            for section in ("ceo", "lane"):
+                sec = data.get(section)
+                if isinstance(sec, dict):
+                    for bucket in ("allow", "ask", "deny"):
+                        items = sec.get(bucket)
+                        if isinstance(items, list):
+                            merged[section][bucket].extend(items)
+            repos = data.get("repos")
+            if isinstance(repos, dict):
+                for rname, rcfg in repos.items():
+                    if not isinstance(rcfg, dict):
+                        continue
+                    dst = merged["repos"].setdefault(str(rname), {"allow": [], "ask": [], "deny": []})
+                    for bucket in ("allow", "ask", "deny"):
+                        items = rcfg.get(bucket)
+                        if isinstance(items, list):
+                            dst[bucket].extend(items)
+        return merged
+
     def _write_ceo_settings(self, hq_dir: Path) -> Path:
         home = Path.home()
         worktrees_dir = home / ".herdr/worktrees"
         config_dir = self.prompts_dir.parent
         wiki_dir = home / "vault/linroot-wiki-code"
+        mapping = {
+            "home": str(home),
+            "hq_dir": str(hq_dir),
+            "worktrees_dir": str(worktrees_dir),
+            "config_dir": str(config_dir),
+            "wiki_dir": str(wiki_dir),
+        }
+        tpl = self._load_permissions_template()["ceo"]
+        allow_rules = tpl["allow"] or [
+            "read_file({worktrees_dir})",
+            "read_file({config_dir})",
+            "read_file({hq_dir})",
+            "read_file({home}/code)",
+            "read_file({home}/dotfiles)",
+            "read_file({wiki_dir})",
+            "command(herdr agent list)",
+            "command(herdr agent get)",
+            "command(herdr agent read)",
+            "command(herdr agent prompt)",
+            "command(herdr workspace list)",
+            "command(herdr workspace get)",
+            "command(herdr worktree list)",
+            "command(herdr notification show)",
+            "command(factory-ctl status)",
+            "command(factory-ctl policy)",
+            "command(factory-ctl preflight)",
+            "command(factory-ctl wiki-lock)",
+            "command(factory-ctl drain)",
+            "command(factory-ctl resume)",
+            "command(bd show)",
+            "command(bd list)",
+            "command(bd ready)",
+            "command(git status)",
+            "command(git diff)",
+            "command(git log)",
+            "command(git rev-parse)",
+            "command(git merge-tree)",
+            "command(git worktree list)",
+            "mcp(honcho_honcho/honcho_profile)",
+            "mcp(honcho_honcho/honcho_context)",
+            "mcp(honcho_honcho/honcho_search)",
+        ]
+        perms: dict[str, list[str]] = {
+            "deny": _expand_rules([*tpl["deny"], *CEO_HARD_DENY], mapping),
+            "allow": _expand_rules(allow_rules, mapping),
+        }
+        ask_rules = _expand_rules(tpl["ask"], mapping)
+        if ask_rules:
+            perms["ask"] = ask_rules
         settings = {
             "trustedWorkspaces": [str(hq_dir), str(worktrees_dir), str(config_dir)],
             "allowNonWorkspaceAccess": True,
-            "permissions": {
-                "deny": [
-                    "write_file(*)",
-                    "command(git commit)",
-                    "command(git push)",
-                    "command(git reset)",
-                    "command(git checkout)",
-                    "command(git rebase)",
-                    "command(git merge)",
-                    "command(rm)",
-                    "command(mv)",
-                    "command(cp)",
-                    "command(chmod)",
-                    "command(kubectl apply)",
-                    "command(kubectl delete)",
-                    "command(kubectl patch)",
-                    "command(herdr server stop)",
-                ],
-                "allow": [
-                    f"read_file({worktrees_dir})",
-                    f"read_file({config_dir})",
-                    f"read_file({hq_dir})",
-                    f"read_file({home / 'code'})",
-                    f"read_file({home / 'dotfiles'})",
-                    f"read_file({wiki_dir})",
-                    "command(herdr agent list)",
-                    "command(herdr agent get)",
-                    "command(herdr agent read)",
-                    "command(herdr agent prompt)",
-                    "command(herdr workspace list)",
-                    "command(herdr workspace get)",
-                    "command(herdr worktree list)",
-                    "command(herdr notification show)",
-                    "command(factory-ctl status)",
-                    "command(factory-ctl policy)",
-                    "command(factory-ctl wiki-lock)",
-                    "command(factory-ctl drain)",
-                    "command(factory-ctl resume)",
-                    "command(bd show)",
-                    "command(bd list)",
-                    "command(bd ready)",
-                    "command(git status)",
-                    "command(git diff)",
-                    "command(git log)",
-                    "command(git rev-parse)",
-                    "command(git worktree list)",
-                    "mcp(honcho_honcho/honcho_profile)",
-                    "mcp(honcho_honcho/honcho_context)",
-                    "mcp(honcho_honcho/honcho_search)",
-                ],
-            },
+            "permissions": perms,
         }
         out = hq_dir / "ceo-settings.json"
         write_json(out, settings)
         return out
 
-    def _write_lane_settings(self, wt_path: Path) -> Path:
+    def _write_lane_settings(self, wt_path: Path, *, repo_name: str | None = None) -> Path:
         home = Path.home()
         config_dir = self.prompts_dir.parent
         wiki_dir = home / "vault/linroot-wiki-code"
+        fdir = factory_dir(wt_path)
+        mapping = {
+            "home": str(home),
+            "worktree": str(wt_path),
+            "factory_dir": str(fdir),
+            "config_dir": str(config_dir),
+            "wiki_dir": str(wiki_dir),
+        }
+        loaded = self._load_permissions_template()
+        tpl = loaded["lane"]
+        repo_cfg = loaded["repos"].get(repo_name or "", {"allow": [], "ask": [], "deny": []})
+        default_allow = [
+            "read_file({worktree})",
+            "read_file({config_dir})",
+            "read_file({wiki_dir})",
+            "write_file({factory_dir})",
+            "write_file({wiki_dir}/RW)",
+            "command(factory-ctl)",
+            "command({home}/.local/bin/factory-ctl)",
+            "command(factory/.local/bin/factory-ctl)",
+            "command(./factory/.local/bin/factory-ctl)",
+            "command(python3 factory/.local/bin/factory-ctl)",
+            "command(herdr agent list)",
+            "command(herdr agent get)",
+            "command(herdr agent read)",
+            "command(herdr agent prompt)",
+            "command(herdr notification show)",
+            "command(bd)",
+            "command(pi-team-run)",
+            "mcp(honcho_honcho/*)",
+        ]
+        allow_src = [*(tpl["allow"] or default_allow), *repo_cfg["allow"]]
+        deny_src = [*tpl["deny"], *repo_cfg["deny"], *LANE_HARD_DENY]
+        ask_src = [*tpl["ask"], *repo_cfg["ask"]]
+        perms: dict[str, list[str]] = {
+            "deny": _expand_rules(deny_src, mapping),
+            "allow": _expand_rules(allow_src, mapping),
+        }
+        ask_rules = _expand_rules(ask_src, mapping)
+        if ask_rules:
+            perms["ask"] = ask_rules
         settings = {
             "trustedWorkspaces": [str(wt_path), str(config_dir)],
             "allowNonWorkspaceAccess": True,
-            "permissions": {
-                "deny": [
-                    "command(herdr server stop)",
-                    "command(git push --force)",
-                    "command(kubectl apply)",
-                    "command(kubectl delete)",
-                    f"write_file({wiki_dir / 'RO'})",
-                ],
-                "allow": [
-                    f"read_file({wt_path})",
-                    f"read_file({config_dir})",
-                    f"read_file({wiki_dir})",
-                    f"write_file({wiki_dir / 'RW'})",
-                    "command(herdr agent list)",
-                    "command(herdr agent get)",
-                    "command(herdr agent read)",
-                    "command(herdr agent prompt)",
-                    "command(herdr notification show)",
-                    "command(factory-ctl)",
-                    "command(bd)",
-                    "command(pi-team-run)",
-                    "mcp(honcho_honcho/*)",
-                ],
-            },
+            "permissions": perms,
         }
-        out = factory_dir(wt_path) / "pane-settings.json"
+        out = fdir / "pane-settings.json"
         write_json(out, settings)
         return out
 
@@ -523,6 +617,7 @@ class FactoryController:
                 lane_count=lane_count,
                 builder_model=builder_model,
                 builder_effort=builder_effort,
+                repo_name=policy.repo_name,
             )
 
         lane = self.ledger.create_lane(
@@ -575,6 +670,7 @@ class FactoryController:
         lane_count: int,
         builder_model: str,
         builder_effort: str,
+        repo_name: str | None = None,
     ) -> tuple[str | None, str | None, str | None, list[str]]:
         orch_pane: str | None = None
         brain_pane: str | None = None
@@ -601,7 +697,7 @@ class FactoryController:
             split_build = self.herdr.pane_split(brain_pane, direction="right", cwd=str(wt_path), focus=False)
             build_pane = _extract_pane_id(split_build)
 
-        lane_settings = self._write_lane_settings(wt_path)
+        lane_settings = self._write_lane_settings(wt_path, repo_name=repo_name)
         specs: list[tuple[str | None, str, list[str]]] = [
             (orch_pane, _agent_name("orch", lane_id), ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings)]),
             (brain_pane, _agent_name("brain", lane_id), ["--model", MODEL_BRAIN, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings)]),
@@ -724,6 +820,7 @@ class FactoryController:
                         lane_count=lane.lane_count,
                         builder_model=lane.builder_model,
                         builder_effort=effort,
+                        repo_name=lane.repo_name,
                     )
                     next_status = "NEEDS_USER" if startup_blocked else ("RUN" if lane.status not in ("DONE", "CLEANED") else lane.status)
                     blocker_msg = (
@@ -824,6 +921,7 @@ class FactoryController:
                         lane_count=lane_count,
                         builder_model=builder_model,
                         builder_effort="medium",
+                        repo_name=policy.repo_name,
                     )
             lane = self.ledger.create_lane(
                 lane_id=lane_id,
@@ -865,6 +963,59 @@ class FactoryController:
             use_herdr_worktree=use_herdr_worktree,
         )
         return {"action": "spawned_for_resume", "reopened": True, "lane": spawned.to_dict()}
+
+    def _rotate_pane(self, lane: LaneRecord, role: str) -> tuple[LaneRecord, bool]:
+        """Rotate a build or brain pane into a fresh Herdr pane + cold AGY session."""
+        if role not in ("build", "brain"):
+            return lane, False
+        if not self.dry_run and not self.herdr.is_inside_herdr():
+            return lane, False
+        old_pane = lane.build_pane if role == "build" else lane.brain_pane
+        anchor = (
+            (lane.orch_pane or lane.brain_pane)
+            if role == "build"
+            else (lane.orch_pane or lane.build_pane)
+        )
+        if not old_pane or not anchor:
+            return lane, False
+        direction = "down" if (lane.lane_count == 3 and role == "build") else "right"
+        wt_path = Path(lane.worktree_path)
+        try:
+            split = self.herdr.pane_split(anchor, direction=direction, cwd=str(wt_path), focus=False)
+            new_pane = _extract_pane_id(split)
+            if not new_pane:
+                return lane, False
+            try:
+                self.herdr.pane_close(old_pane)
+            except Exception:
+                pass
+            lane_settings = self._write_lane_settings(wt_path, repo_name=lane.repo_name)
+            if role == "build":
+                effort = "low" if lane.builder_model.endswith("-low") else "medium"
+                args = [
+                    "--model", lane.builder_model,
+                    "--effort", effort,
+                    "--mode", "auto",
+                    "--settings", str(lane_settings),
+                ]
+            else:
+                args = [
+                    "--model", MODEL_BRAIN,
+                    "--effort", "high",
+                    "--mode", "auto",
+                    "--settings", str(lane_settings),
+                ]
+            self.herdr.agent_start(_agent_name(role, lane.lane_id), kind="agy", pane_id=new_pane, args=args)
+            field = "build_pane" if role == "build" else "brain_pane"
+            lane = self.ledger.update_lane(lane.lane_id, **{field: new_pane})
+            self.ledger.record_event(
+                "pane_rotated",
+                {"role": role, "old_pane": old_pane, "new_pane": new_pane, "repair_rounds": lane.repair_rounds},
+                lane_id=lane.lane_id,
+            )
+            return lane, True
+        except Exception:
+            return lane, False
 
     def _wake_ceo(self, lane: LaneRecord, wake_key: str, packet: dict[str, Any], *, notify_user: bool = False) -> bool:
         if lane.last_ceo_wake_key == wake_key:
@@ -970,6 +1121,7 @@ class FactoryController:
             frozen = freeze_candidate(wt, lane.base_sha, checks=checks)
             sha = str(frozen["candidate_sha256"])
             if sha != lane.last_candidate_sha:
+                preflight_candidate(wt, expected_sha=sha, base_branch=lane.base_branch, write_artifact=True)
                 diff_text = (fdir / "diff.patch").read_text(encoding="utf-8", errors="replace")
                 task = read_json(fdir / "task.json") or {}
                 gate4 = self.jev.gate4_diff_risk(
@@ -984,10 +1136,18 @@ class FactoryController:
                 if gate4.decision.get("needs_adversarial_review"):
                     run_adversarial_review(wt, model=MODEL_BRAIN, effort="high", dry_run=self.dry_run)
                 lane = self.ledger.update_lane(lane.lane_id, stage="review", status="RUN", last_candidate_sha=sha)
+                rotated_brain = False
+                if lane.repair_rounds >= ROTATE_AFTER_ROUND and lane.brain_pane:
+                    lane, rotated_brain = self._rotate_pane(lane, "brain")
                 if lane.brain_pane:
+                    prompt = (
+                        f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'preflight.json'} {fdir / 'diff.patch'} review"
+                        if rotated_brain
+                        else f"{fdir / 'preflight.json'} {fdir / 'diff.patch'} review"
+                    )
                     self.herdr.agent_prompt(
                         _agent_name("brain", lane.lane_id),
-                        f"{fdir / 'diff.patch'} review",
+                        prompt,
                         wait=False,
                     )
             return lane
@@ -1066,11 +1226,18 @@ class FactoryController:
                     repair_rounds=new_rounds,
                     finding_counts=counts,
                 )
-                rotate_note = " (fresh-findings-only)" if new_rounds > ROTATE_AFTER_ROUND else ""
+                rotated_build = False
+                if new_rounds > ROTATE_AFTER_ROUND and lane.build_pane:
+                    lane, rotated_build = self._rotate_pane(lane, "build")
                 if lane.build_pane:
+                    if rotated_build:
+                        repair_prompt = f"Load {self.prompts_dir / 'builder.md'}. Read {fdir / 'plan.md'} {fdir / 'review.md'} repair"
+                    else:
+                        rotate_note = " (fresh-findings-only)" if new_rounds > ROTATE_AFTER_ROUND else ""
+                        repair_prompt = f"{fdir / 'review.md'} repair{rotate_note}"
                     self.herdr.agent_prompt(
                         _agent_name("build", lane.lane_id),
-                        f"{fdir / 'review.md'} repair{rotate_note}",
+                        repair_prompt,
                         wait=False,
                     )
                 return lane

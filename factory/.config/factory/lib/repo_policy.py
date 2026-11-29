@@ -131,7 +131,7 @@ def _detect_validation_commands(repo_root: Path) -> list[str]:
     commands: list[str] = []
     if (repo_root / "validate.py").is_file():
         commands.append("python3 validate.py")
-    if (repo_root / "tests").is_dir():
+    if (repo_root / "tests" / "__init__.py").is_file():
         commands.append("python3 -m unittest")
     return commands
 

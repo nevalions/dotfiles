@@ -27,7 +27,7 @@ def _bootstrap_lib() -> None:
 
 _bootstrap_lib()
 
-from lib.artifacts import freeze_candidate  # noqa: E402
+from lib.artifacts import clear_blocker, freeze_candidate, preflight_candidate  # noqa: E402
 from lib.beads import BeadIssue, create_bead, list_beads, pick_item  # noqa: E402
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
@@ -318,6 +318,24 @@ def cmd_policy(args: argparse.Namespace) -> int:
 def cmd_freeze(args: argparse.Namespace) -> int:
     checks = json.loads(args.checks_json) if args.checks_json else []
     res = freeze_candidate(args.worktree, args.base_sha, checks=checks)
+    preflight_candidate(args.worktree, expected_sha=str(res["candidate_sha256"]), write_artifact=True)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    res = preflight_candidate(
+        args.worktree,
+        expected_sha=args.expected_sha,
+        base_branch=args.base_branch,
+        write_artifact=not args.no_write,
+    )
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ready_for_review") else 1
+
+
+def cmd_clear_blocker(args: argparse.Namespace) -> int:
+    res = clear_blocker(args.worktree)
     print(json.dumps(res, indent=2))
     return 0
 
@@ -411,11 +429,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_po.add_argument("repo", nargs="?", default=".")
     p_po.set_defaults(func=cmd_policy)
 
-    p_fr = sub.add_parser("freeze-candidate", help="Freeze .factory/diff.patch and checks.json")
+    p_fr = sub.add_parser("freeze-candidate", help="Freeze .factory/diff.patch, checks.json, and preflight.json")
     p_fr.add_argument("worktree")
     p_fr.add_argument("--base-sha", required=True)
     p_fr.add_argument("--checks-json")
     p_fr.set_defaults(func=cmd_freeze)
+
+    p_pf = sub.add_parser("preflight", help="Run deterministic pre-review verification and write .factory/preflight.json")
+    p_pf.add_argument("worktree", nargs="?", default=".")
+    p_pf.add_argument("--expected-sha", help="Optional expected candidate SHA-256")
+    p_pf.add_argument("--base-branch", help="Optional target branch for read-only merge-tree check")
+    p_pf.add_argument("--no-write", action="store_true", help="Print JSON only without writing .factory/preflight.json")
+    p_pf.set_defaults(func=cmd_preflight)
+
+    p_cb = sub.add_parser("clear-blocker", help="Safely remove only .factory/blocker.json in a worktree")
+    p_cb.add_argument("worktree", nargs="?", default=".")
+    p_cb.set_defaults(func=cmd_clear_blocker)
 
     p_wl = sub.add_parser("wiki-lock", help="Manage global serialized wiki closeout lock")
     p_wl.add_argument("action", choices=("acquire", "release", "status"))
