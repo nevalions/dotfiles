@@ -115,6 +115,15 @@ class HerdrClient:
                     },
                 },
             }
+        if cmd == ("workspace", "focus"):
+            ws_id = args[2] if len(args) > 2 else "w1"
+            return {
+                "id": "dry:workspace:focus",
+                "result": {
+                    "type": "workspace_focused",
+                    "workspace_id": ws_id,
+                },
+            }
         if cmd == ("workspace", "close"):
             workspace_id = args[2] if len(args) > 2 else "w1"
             return {
@@ -411,9 +420,61 @@ class HerdrClient:
         args.append("--focus" if focus else "--no-focus")
         return self._unwrap_result(self._run(args))
 
+    def workspace_focus(self, workspace_id: str) -> dict[str, Any]:
+        """Focus an existing Herdr workspace by ID."""
+        return self._unwrap_result(self._run(["workspace", "focus", workspace_id]))
+
     def workspace_close(self, workspace_id: str) -> dict[str, Any]:
         """Close a Herdr workspace by ID."""
         return self._unwrap_result(self._run(["workspace", "close", workspace_id]))
+
+    def _socket_request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        timeout: float = 5.0,
+    ) -> dict[str, Any] | None:
+        """Send one newline-delimited JSON request over Herdr's Unix socket."""
+        sock_path = self.find_socket()
+        if sock_path is None:
+            return None
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            sock.connect(str(sock_path))
+        except OSError:
+            return None
+        try:
+            req = json.dumps({"id": f"factory:{method}", "method": method, "params": params}) + "\n"
+            sock.sendall(req.encode("utf-8"))
+            buf = b""
+            while b"\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+            if not line:
+                return None
+            parsed = json.loads(line)
+            return parsed if isinstance(parsed, dict) else None
+        except (OSError, ValueError):
+            return None
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def workspace_move(self, workspace_id: str, insert_index: int = 0) -> bool:
+        """Move a workspace to `insert_index` (0 = top of list) via Herdr socket API."""
+        if self.dry_run:
+            return True
+        resp = self._socket_request(
+            "workspace.move",
+            {"workspace_id": workspace_id, "insert_index": int(insert_index)},
+        )
+        return resp is not None and "error" not in resp
 
     def worktree_create(
         self,

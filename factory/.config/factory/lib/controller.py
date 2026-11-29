@@ -274,14 +274,58 @@ class FactoryController:
         write_json(out, settings)
         return out
 
+    def _find_existing_hq(self) -> tuple[str | None, str | None]:
+        """Return (existing_hq_workspace_id, existing_ceo_workspace_id) from live Herdr state."""
+        hq_ws: str | None = None
+        ceo_ws: str | None = None
+        if not self.dry_run and not self.herdr.is_inside_herdr():
+            return None, None
+        try:
+            for ws in self.herdr.workspace_list():
+                if not isinstance(ws, dict):
+                    continue
+                label = str(ws.get("label") or ws.get("name") or "").strip().lower()
+                if label == "factory-hq" and ws.get("workspace_id"):
+                    hq_ws = str(ws["workspace_id"])
+                    break
+        except Exception:
+            pass
+        try:
+            for ag in self.herdr.agent_list():
+                if not isinstance(ag, dict):
+                    continue
+                if str(ag.get("name") or "").strip().lower() == "ceo":
+                    ceo_ws = str(ag.get("workspace_id") or "")
+                    break
+        except Exception:
+            pass
+        return hq_ws, ceo_ws
+
     def up(self, hq_cwd: str | Path | None = None) -> dict[str, Any]:
-        """Initialize factory-hq workspace with read-only CEO pane and live board pane."""
+        """Initialize singleton factory-hq workspace at top of list with CEO + live board."""
+        existing_hq, existing_ceo_ws = self._find_existing_hq()
+        if existing_hq:
+            moved = self.herdr.workspace_move(existing_hq, insert_index=0)
+            self.herdr.workspace_focus(existing_hq)
+            return {
+                "action": "already_running",
+                "workspace_id": existing_hq,
+                "pinned_top": moved,
+            }
+        if existing_ceo_ws:
+            raise RuntimeError(
+                f"Another CEO agent is already running in workspace {existing_ceo_ws}; close it before running factory-ctl up."
+            )
+
         hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
         hq_dir.mkdir(parents=True, exist_ok=True)
         cwd = str(hq_dir)
         ceo_settings = self._write_ceo_settings(hq_dir)
         ws = self.herdr.workspace_create("factory-hq", cwd=cwd, focus=True)
         ws_id = _extract_workspace_id(ws)
+        pinned_top = False
+        if ws_id:
+            pinned_top = self.herdr.workspace_move(ws_id, insert_index=0)
         ceo_pane = _extract_pane_id(ws)
         board_pane = None
         ceo_blocked = False
@@ -324,9 +368,17 @@ class FactoryController:
                 )
         self.ledger.record_event(
             "factory_up",
-            {"workspace_id": ws_id, "ceo_pane": ceo_pane, "board_pane": board_pane, "ceo_settings": str(ceo_settings), "ceo_blocked": ceo_blocked},
+            {"workspace_id": ws_id, "ceo_pane": ceo_pane, "board_pane": board_pane, "ceo_settings": str(ceo_settings), "ceo_blocked": ceo_blocked, "pinned_top": pinned_top},
         )
-        return {"workspace_id": ws_id, "ceo_pane": ceo_pane, "board_pane": board_pane, "ceo_settings": str(ceo_settings), "ceo_blocked": ceo_blocked}
+        return {
+            "action": "started",
+            "workspace_id": ws_id,
+            "ceo_pane": ceo_pane,
+            "board_pane": board_pane,
+            "ceo_settings": str(ceo_settings),
+            "ceo_blocked": ceo_blocked,
+            "pinned_top": pinned_top,
+        }
 
     def spawn(
         self,

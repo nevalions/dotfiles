@@ -41,18 +41,36 @@ class FakeHerdr(HerdrClient):
         super().__init__(dry_run=True)
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
         self._seq = 0
+        self.workspaces: list[dict[str, Any]] = []
+        self.agents: list[dict[str, Any]] = []
 
     def _next(self, prefix: str) -> str:
         self._seq += 1
         return f"{prefix}{self._seq}"
 
+    def workspace_list(self) -> list[dict[str, Any]]:
+        return list(self.workspaces)
+
+    def agent_list(self) -> list[dict[str, Any]]:
+        return list(self.agents)
+
     def workspace_create(self, name: str, cwd: str | None = None, focus: bool = False) -> dict:
         self.calls.append(("workspace_create", (name,), {"cwd": cwd, "focus": focus}))
         ws = self._next("w")
+        self.workspaces.append({"workspace_id": ws, "label": name})
         return {"result": {"workspace": {"workspace_id": ws}, "root_pane": {"pane_id": f"{ws}:p1"}}}
+
+    def workspace_focus(self, workspace_id: str) -> dict:
+        self.calls.append(("workspace_focus", (workspace_id,), {}))
+        return {"ok": True}
+
+    def workspace_move(self, workspace_id: str, insert_index: int = 0) -> bool:
+        self.calls.append(("workspace_move", (workspace_id, insert_index), {}))
+        return True
 
     def workspace_close(self, workspace_id: str) -> dict:
         self.calls.append(("workspace_close", (workspace_id,), {}))
+        self.workspaces = [w for w in self.workspaces if w.get("workspace_id") != workspace_id]
         return {"ok": True}
 
     def worktree_create(self, cwd: str, branch: str, base: str | None = None, label: str | None = None, path: str | None = None, focus: bool = False) -> dict:
@@ -563,11 +581,19 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
                 dry_run=True,
             )
             up_res = ctl.up(hq_cwd=base / "hq")
+            self.assertEqual(up_res["action"], "started")
+            self.assertTrue(up_res["pinned_top"])
+            self.assertIn(("workspace_move", (up_res["workspace_id"], 0), {}), herdr.calls)
             pane_runs = [c[1] for c in herdr.calls if c[0] == "pane_run"]
             self.assertTrue(
                 any(pid == up_res["board_pane"] and "factory-ctl" in cmd and "watch" in cmd for pid, cmd in pane_runs),
                 f"Expected factory-ctl watch in board pane, got {pane_runs}",
             )
+            second_up = ctl.up(hq_cwd=base / "hq")
+            self.assertEqual(second_up["action"], "already_running")
+            self.assertEqual(second_up["workspace_id"], up_res["workspace_id"])
+            self.assertEqual(sum(1 for c in herdr.calls if c[0] == "workspace_create"), 1)
+            self.assertIn(("workspace_focus", (up_res["workspace_id"],), {}), herdr.calls)
             lane = ctl.spawn(repo, "in-1", title="temp title", lanes_opt="3", worktree_base_dir=wt_dir)
             starts = {c[1][0]: c[2]["args"] for c in herdr.calls if c[0] == "agent_start"}
             self.assertIn("auto", starts["ceo"])
