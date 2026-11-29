@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 import os
+import shutil
 import sys
 import threading
 from pathlib import Path
@@ -28,7 +30,7 @@ def _bootstrap_lib() -> None:
 _bootstrap_lib()
 
 from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate  # noqa: E402
-from lib.beads import BeadIssue, create_bead, list_beads, pick_item  # noqa: E402
+from lib.beads import BeadIssue, collect_local_beads, create_bead, discover_local_bead_repos, list_beads, pick_item, render_beads_board  # noqa: E402
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
@@ -329,6 +331,79 @@ def cmd_watch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_beads_watch_repos(args: argparse.Namespace) -> list[Path]:
+    if args.repo:
+        return [Path(r).expanduser() for r in args.repo]
+    db_path = Path(args.db) if getattr(args, "db", None) else None
+    extra_repos: list[str] = []
+    try:
+        ledger = FactoryLedger(db_path=db_path)
+        extra_repos = [ln.repo_root for ln in ledger.list_lanes(active_only=True) if ln.repo_root]
+    except Exception:
+        extra_repos = []
+    return discover_local_bead_repos(extra_repos=extra_repos)
+
+
+def cmd_beads_watch(args: argparse.Namespace) -> int:
+    def _collect() -> dict:
+        repos = _resolve_beads_watch_repos(args)
+        return collect_local_beads(repos)
+
+    def _fit_rows(snapshot: dict) -> tuple[int | None, int | None]:
+        if args.limit is not None:
+            max_rows = args.limit if args.limit > 0 else None
+            width = shutil.get_terminal_size((120, 24)).columns if sys.stdout.isatty() else None
+            return max_rows, width
+        if sys.stdout.isatty():
+            term_size = shutil.get_terminal_size((120, 24))
+            overhead = 5 if snapshot.get("errors") else 4
+            return max(1, term_size.lines - overhead), term_size.columns
+        return None, None
+
+    if args.json:
+        snapshot = _collect()
+        issues = snapshot["issues"]
+        if args.limit is not None and args.limit > 0:
+            issues = issues[: args.limit]
+        payload = {
+            "repos_scanned": snapshot["repos_scanned"],
+            "repos_with_beads": snapshot["repos_with_beads"],
+            "repo_paths": snapshot["repo_paths"],
+            "status_counts": snapshot["status_counts"],
+            "errors": snapshot["errors"],
+            "issues": [asdict(issue) for issue in issues],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if args.once:
+        snapshot = _collect()
+        max_rows = args.limit if (args.limit is not None and args.limit > 0) else None
+        width = shutil.get_terminal_size((120, 24)).columns if sys.stdout.isatty() else None
+        print(render_beads_board(snapshot, max_rows=max_rows, width=width))
+        return 0
+
+    initial_fp = _source_fingerprint()
+    stop = threading.Event()
+    try:
+        while not stop.is_set():
+            if _source_fingerprint() != initial_fp:
+                stop.set()
+                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+            snapshot = _collect()
+            max_rows, width = _fit_rows(snapshot)
+            rendered = render_beads_board(snapshot, max_rows=max_rows, width=width)
+            if sys.stdout.isatty():
+                sys.stdout.write("\033[2J\033[H" + rendered)
+                sys.stdout.flush()
+            else:
+                print(rendered, flush=True)
+            stop.wait(timeout=max(0.5, args.interval))
+    except KeyboardInterrupt:
+        stop.set()
+    return 0
+
+
 def cmd_policy(args: argparse.Namespace) -> int:
     pol = resolve_repo_policy(args.repo)
     print(json.dumps(pol.to_dict(), indent=2))
@@ -487,6 +562,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_wa.add_argument("--interval", type=float, default=5.0)
     p_wa.add_argument("--quiet", action="store_true")
     p_wa.set_defaults(func=cmd_watch)
+
+    p_bw = sub.add_parser("beads-watch", help="Show live read-only tracker of open beads across local repos")
+    p_bw.add_argument("--once", action="store_true", help="Render once and exit")
+    p_bw.add_argument("--json", action="store_true", help="Output JSON snapshot and exit")
+    p_bw.add_argument("--interval", type=float, default=15.0, help="Refresh interval in seconds (default: 15.0)")
+    p_bw.add_argument("--limit", type=int, default=None, help="Maximum rows to display (0 for unlimited)")
+    p_bw.add_argument("--repo", action="append", help="Explicit repository path to scan (repeatable)")
+    p_bw.set_defaults(func=cmd_beads_watch)
 
     p_po = sub.add_parser("policy", help="Inspect resolved delivery policy for a repo")
     p_po.add_argument("repo", nargs="?", default=".")

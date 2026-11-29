@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -30,7 +31,16 @@ from lib.artifacts import (  # noqa: E402
     run_cleanup_audit,
     write_json,
 )
-from lib.beads import BeadIssue, _extract_json, pick_item  # noqa: E402
+from lib.beads import (  # noqa: E402
+    BeadIssue,
+    _extract_json,
+    collect_local_beads,
+    discover_local_bead_repos,
+    format_updated_date,
+    list_open_beads,
+    pick_item,
+    render_beads_board,
+)
 from lib.controller import FactoryController, _make_lane_id  # noqa: E402
 from lib.herdr_client import HerdrClient, HerdrError  # noqa: E402
 from lib.jev_questions import (  # noqa: E402
@@ -54,6 +64,7 @@ class FakeHerdr(HerdrClient):
         self._seq = 0
         self.workspaces: list[dict[str, Any]] = []
         self.agents: list[dict[str, Any]] = []
+        self.panes: dict[str, list[dict[str, Any]]] = {}
 
     def _next(self, prefix: str) -> str:
         self._seq += 1
@@ -68,8 +79,10 @@ class FakeHerdr(HerdrClient):
     def workspace_create(self, name: str, cwd: str | None = None, focus: bool = False) -> dict:
         self.calls.append(("workspace_create", (name,), {"cwd": cwd, "focus": focus}))
         ws = self._next("w")
+        root_pane = f"{ws}:p1"
         self.workspaces.append({"workspace_id": ws, "label": name})
-        return {"result": {"workspace": {"workspace_id": ws}, "root_pane": {"pane_id": f"{ws}:p1"}}}
+        self.panes[ws] = [{"pane_id": root_pane}]
+        return {"result": {"workspace": {"workspace_id": ws}, "root_pane": {"pane_id": root_pane}}}
 
     def workspace_focus(self, workspace_id: str) -> dict:
         self.calls.append(("workspace_focus", (workspace_id,), {}))
@@ -82,33 +95,53 @@ class FakeHerdr(HerdrClient):
     def workspace_close(self, workspace_id: str) -> dict:
         self.calls.append(("workspace_close", (workspace_id,), {}))
         self.workspaces = [w for w in self.workspaces if w.get("workspace_id") != workspace_id]
+        self.panes.pop(workspace_id, None)
         return {"ok": True}
 
     def worktree_create(self, cwd: str, branch: str, base: str | None = None, label: str | None = None, path: str | None = None, focus: bool = False) -> dict:
         self.calls.append(("worktree_create", (cwd, branch), {"base": base, "label": label, "path": path}))
         ws = self._next("w")
-        return {"result": {"workspace": {"workspace_id": ws}, "root_pane": {"pane_id": f"{ws}:p1"}}}
+        root_pane = f"{ws}:p1"
+        self.panes[ws] = [{"pane_id": root_pane}]
+        return {"result": {"workspace": {"workspace_id": ws}, "root_pane": {"pane_id": root_pane}}}
 
     def worktree_open(self, cwd: str, path: str, branch: str | None = None, label: str | None = None, focus: bool = False) -> dict:
         self.calls.append(("worktree_open", (cwd, path), {"branch": branch, "label": label, "focus": focus}))
         ws = self._next("w")
-        return {"result": {"workspace": {"workspace_id": ws}, "root_pane": {"pane_id": f"{ws}:p1"}}}
+        root_pane = f"{ws}:p1"
+        self.panes[ws] = [{"pane_id": root_pane}]
+        return {"result": {"workspace": {"workspace_id": ws}, "root_pane": {"pane_id": root_pane}}}
 
     def pane_split(self, pane_id: str, direction: str = "right", cwd: str | None = None, focus: bool = False) -> dict:
         self.calls.append(("pane_split", (pane_id,), {"direction": direction, "cwd": cwd}))
         ws = pane_id.split(":")[0]
-        return {"result": {"pane": {"pane_id": f"{ws}:{self._next('p')}"}}}
+        new_pane = f"{ws}:{self._next('p')}"
+        self.panes.setdefault(ws, [{"pane_id": f"{ws}:p1"}]).append({"pane_id": new_pane})
+        return {"result": {"pane": {"pane_id": new_pane}}}
 
     def pane_run(self, pane_id: str, command: str) -> dict:
         self.calls.append(("pane_run", (pane_id, command), {}))
+        ws = pane_id.split(":")[0]
+        for pane in self.panes.get(ws, []):
+            if pane.get("pane_id") == pane_id:
+                pane["terminal_title"] = command
+                pane["terminal_title_stripped"] = command
+                break
         return {"ok": True}
 
     def pane_close(self, pane_id: str) -> dict:
         self.calls.append(("pane_close", (pane_id,), {}))
+        ws = pane_id.split(":")[0]
+        if ws in self.panes:
+            self.panes[ws] = [p for p in self.panes[ws] if p.get("pane_id") != pane_id]
         return {"ok": True}
 
     def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
-        return [{"pane_id": f"{workspace_id}:p1"}] if workspace_id else []
+        if not workspace_id:
+            return []
+        if workspace_id in self.panes:
+            return [dict(p) for p in self.panes[workspace_id]]
+        return [{"pane_id": f"{workspace_id}:p1"}]
 
     def agent_start(self, name: str, kind: str, pane_id: str, args: list[str] | None = None, timeout_ms: int = 30000) -> dict:
         self.calls.append(("agent_start", (name, kind, pane_id), {"args": args}))
@@ -674,13 +707,24 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertIn(("workspace_move", (up_res["workspace_id"], 0), {}), herdr.calls)
             pane_runs = [c[1] for c in herdr.calls if c[0] == "pane_run"]
             self.assertTrue(
-                any(pid == up_res["board_pane"] and "factory-ctl" in cmd and "watch" in cmd for pid, cmd in pane_runs),
+                any(pid == up_res["board_pane"] and "factory-ctl" in cmd and "watch" in cmd and "beads-watch" not in cmd for pid, cmd in pane_runs),
                 f"Expected factory-ctl watch in board pane, got {pane_runs}",
             )
+            self.assertTrue(up_res.get("beads_pane"))
+            self.assertIn(
+                ("pane_split", (up_res["board_pane"],), {"direction": "down", "cwd": str((base / "hq").resolve())}),
+                herdr.calls,
+            )
+            self.assertTrue(
+                any(pid == up_res["beads_pane"] and "factory-ctl" in cmd and "beads-watch" in cmd for pid, cmd in pane_runs),
+                f"Expected factory-ctl beads-watch in beads pane, got {pane_runs}",
+            )
+            split_count_after_start = sum(1 for c in herdr.calls if c[0] == "pane_split")
             second_up = ctl.up(hq_cwd=base / "hq")
             self.assertEqual(second_up["action"], "already_running")
             self.assertEqual(second_up["workspace_id"], up_res["workspace_id"])
             self.assertEqual(sum(1 for c in herdr.calls if c[0] == "workspace_create"), 1)
+            self.assertEqual(sum(1 for c in herdr.calls if c[0] == "pane_split"), split_count_after_start)
             self.assertIn(("workspace_focus", (up_res["workspace_id"],), {}), herdr.calls)
             lane = ctl.spawn(repo, "in-1", title="temp title", lanes_opt="3", worktree_base_dir=wt_dir)
             starts = {c[1][0]: c[2]["args"] for c in herdr.calls if c[0] == "agent_start"}
@@ -1546,6 +1590,231 @@ class TestFactoryStats(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(bad_proc.returncode, 0)
+
+
+class TestLocalBeadsTracker(unittest.TestCase):
+    def test_discover_local_bead_repos_filters_worktrees_and_redirects(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-beads-disc-") as td:
+            home = Path(td)
+            (home / "dotfiles" / ".beads").mkdir(parents=True)
+            (home / "dotfiles" / ".git").mkdir()
+            (home / "ansible" / ".beads").mkdir(parents=True)
+            (home / "ansible" / ".git").mkdir()
+
+            code = home / "code"
+            (code / "alpha" / ".beads").mkdir(parents=True)
+            (code / "alpha" / ".git").mkdir()
+            (code / "beta-no-beads").mkdir(parents=True)
+            (code / ".hidden" / ".beads").mkdir(parents=True)
+
+            wt_repo = code / "linked-wt"
+            (wt_repo / ".beads").mkdir(parents=True)
+            (wt_repo / ".git").write_text("gitdir: /tmp/somewhere\n", encoding="utf-8")
+
+            redir_repo = code / "redirected"
+            (redir_repo / ".beads").mkdir(parents=True)
+            (redir_repo / ".beads" / "redirect").write_text("../alpha/.beads\n", encoding="utf-8")
+
+            extra_repo = home / "other" / "gamma"
+            (extra_repo / ".beads").mkdir(parents=True)
+
+            discovered = discover_local_bead_repos(home, extra_repos=[extra_repo, home / "dotfiles"])
+            self.assertEqual(
+                discovered,
+                [
+                    (home / "dotfiles").resolve(),
+                    (home / "ansible").resolve(),
+                    (code / "alpha").resolve(),
+                    extra_repo.resolve(),
+                ],
+            )
+
+    def test_list_open_beads_envelope_legacy_and_error_handling(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-bd-stub-") as td:
+            base = Path(td)
+            bin_dir = base / "bin"
+            bin_dir.mkdir()
+            repo_env = base / "repo-env"
+            repo_arr = base / "repo-arr"
+            repo_err = base / "repo-err"
+            for r in (repo_env, repo_arr, repo_err):
+                r.mkdir()
+
+            stub = bin_dir / "bd"
+            stub.write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env python3",
+                        "import json, os, sys",
+                        "cwd = os.path.basename(os.getcwd())",
+                        "if cwd == 'repo-env':",
+                        "    print('NOTE: starting dolt')",
+                        "    print(json.dumps({'issues': [",
+                        "        {'id': 'e-1', 'title': 'Open item', 'status': 'open', 'priority': 1, 'updated_at': '2026-11-29T10:00:00Z'},",
+                        "        {'id': 'e-2', 'title': 'In progress', 'status': 'in_progress', 'priority': 2, 'updated_at': '2026-11-29T11:00:00Z'},",
+                        "        {'id': 'e-3', 'title': 'Blocked', 'status': 'blocked', 'priority': 0, 'updated_at': '2026-11-29T09:00:00Z'},",
+                        "        {'id': 'e-4', 'title': 'Deferred', 'status': 'deferred', 'priority': 3, 'updated_at': '2026-11-28T08:00:00Z'},",
+                        "        {'id': 'e-5', 'title': 'Pinned', 'status': 'pinned', 'priority': 2, 'updated_at': '2026-11-27T08:00:00Z'},",
+                        "        {'id': 'e-6', 'title': 'Closed item', 'status': 'closed', 'priority': 1, 'updated_at': '2026-11-29T12:00:00Z'},",
+                        "        {'id': 'e-7', 'title': 'Tombstone item', 'status': 'tombstone', 'priority': 1, 'updated_at': '2026-11-29T12:00:00Z'},",
+                        "    ]}))",
+                        "    print('NOTE: done')",
+                        "elif cwd == 'repo-arr':",
+                        "    print(json.dumps([",
+                        "        {'id': 'a-1', 'title': 'Created only', 'status': 'open', 'priority': 2, 'created_at': '2026-11-29T11:30:00Z'},",
+                        "        {'id': 'a-2', 'title': 'Closed array', 'status': 'CLOSED', 'priority': 1, 'updated_at': '2026-11-29T12:30:00Z'},",
+                        "    ]))",
+                        "else:",
+                        "    sys.stderr.write('dolt offline\\n')",
+                        "    sys.exit(1)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{bin_dir}:{old_path}"
+            try:
+                issues_env, err_env = list_open_beads(repo_env)
+                self.assertIsNone(err_env)
+                self.assertEqual([i.id for i in issues_env], ["e-1", "e-2", "e-3", "e-4", "e-5"])
+                self.assertTrue(all(i.repo == "repo-env" for i in issues_env))
+
+                issues_arr, err_arr = list_open_beads(repo_arr)
+                self.assertIsNone(err_arr)
+                self.assertEqual([i.id for i in issues_arr], ["a-1"])
+
+                issues_err, err_msg = list_open_beads(repo_err)
+                self.assertEqual(issues_err, [])
+                self.assertIn("dolt offline", err_msg or "")
+
+                snapshot = collect_local_beads([repo_env, repo_arr, repo_err])
+                self.assertEqual(snapshot["repos_scanned"], 3)
+                self.assertEqual(snapshot["repos_with_beads"], 2)
+                self.assertEqual([i.id for i in snapshot["issues"]], ["a-1", "e-2", "e-1", "e-3", "e-4", "e-5"])
+                self.assertEqual(
+                    snapshot["status_counts"],
+                    {"open": 2, "in_progress": 1, "blocked": 1, "deferred": 1, "pinned": 1},
+                )
+                self.assertIn("repo-err", snapshot["errors"])
+
+                self.assertEqual(format_updated_date("2026-11-29T11:30:00Z", tz=timezone.utc), "2026-11-29 11:30")
+                rendered = render_beads_board(
+                    snapshot,
+                    max_rows=3,
+                    width=110,
+                    tz=timezone.utc,
+                    refreshed_at=datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc),
+                )
+                self.assertIn("Beads Tracker (localhost)  |  Open: 6 across 2/3 repos", rendered)
+                self.assertIn("Errors (1): repo-err: dolt offline", rendered)
+                self.assertIn("2026-11-29 11:30", rendered)
+                self.assertIn("... +3 more (use --limit 0 to show all)", rendered)
+                self.assertNotIn("Closed item", rendered)
+
+                cli_bin = WORKTREE_ROOT / "factory/.local/bin/factory-ctl"
+                json_proc = subprocess.run(
+                    [sys.executable, str(cli_bin), "beads-watch", "--json", "--repo", str(repo_env), "--repo", str(repo_arr)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(json_proc.returncode, 0, json_proc.stderr)
+                json_out = json.loads(json_proc.stdout)
+                self.assertEqual(json_out["repos_scanned"], 2)
+                self.assertEqual([item["id"] for item in json_out["issues"]], ["a-1", "e-2", "e-1", "e-3", "e-4", "e-5"])
+
+                once_proc = subprocess.run(
+                    [sys.executable, str(cli_bin), "beads-watch", "--once", "--limit", "2", "--repo", str(repo_env)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(once_proc.returncode, 0, once_proc.stderr)
+                self.assertIn("Beads Tracker (localhost)", once_proc.stdout)
+                self.assertIn("... +3 more (use --limit 0 to show all)", once_proc.stdout)
+            finally:
+                os.environ["PATH"] = old_path
+
+    def test_hq_up_backfills_beads_pane_on_existing_two_pane_hq(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-hq-backfill-") as td:
+            base = Path(td)
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            herdr.workspaces = [{"workspace_id": "w1", "label": "factory-hq"}]
+            herdr.agents = [{"name": "ceo", "pane_id": "w1:p1", "workspace_id": "w1", "agent_status": "idle"}]
+            herdr.panes["w1"] = [
+                {"pane_id": "w1:p1", "terminal_title": "agy"},
+                {"pane_id": "w1:p2", "terminal_title_stripped": "factory-ctl watch"},
+            ]
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+
+            res1 = ctl.up(hq_cwd=base / "hq")
+            self.assertEqual(res1["action"], "backfilled_beads")
+            self.assertEqual(res1["board_pane"], "w1:p2")
+            self.assertTrue(res1["beads_pane"])
+            self.assertIn(
+                ("pane_split", ("w1:p2",), {"direction": "down", "cwd": str((base / "hq").resolve())}),
+                herdr.calls,
+            )
+            self.assertTrue(
+                any(
+                    c[0] == "pane_run"
+                    and c[1][0] == res1["beads_pane"]
+                    and "beads-watch" in c[1][1]
+                    for c in herdr.calls
+                )
+            )
+
+            split_count = sum(1 for c in herdr.calls if c[0] == "pane_split")
+            res2 = ctl.up(hq_cwd=base / "hq")
+            self.assertEqual(res2["action"], "already_running")
+            self.assertEqual(sum(1 for c in herdr.calls if c[0] == "pane_split"), split_count)
+
+    def test_render_beads_board_clamps_width_and_viewport_height(self) -> None:
+        issues = [
+            BeadIssue(
+                id=f"dotfiles-{i:03d}",
+                title=f"Very long bead title number {i} " + ("x" * 80),
+                status="open" if i % 2 == 0 else "in_progress",
+                priority=i % 4,
+                updated_at="2026-11-29T11:30:00Z",
+                repo="dotfiles",
+            )
+            for i in range(25)
+        ]
+        snapshot = {
+            "repos_scanned": 28,
+            "repos_with_beads": 22,
+            "repo_paths": [],
+            "issues": issues,
+            "status_counts": {"blocked": 5, "deferred": 5, "in_progress": 7, "open": 8},
+            "errors": {"broken-repo": "dolt connection refused " + ("y" * 80)},
+        }
+        target_lines = 16
+        target_width = 90
+        max_rows = target_lines - 5
+        rendered = render_beads_board(
+            snapshot,
+            max_rows=max_rows,
+            width=target_width,
+            tz=timezone.utc,
+            refreshed_at=datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc),
+        )
+        lines = rendered.splitlines()
+        self.assertLessEqual(len(lines), target_lines)
+        self.assertTrue(all(len(line) <= target_width for line in lines), f"Line exceeded {target_width}: {[len(l) for l in lines]}")
+        self.assertTrue(lines[0].startswith("Beads Tracker (localhost)"))
+        self.assertTrue(lines[-1].startswith("... +14 more"))
 
 
 if __name__ == "__main__":

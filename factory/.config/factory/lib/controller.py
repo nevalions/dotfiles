@@ -481,8 +481,79 @@ class FactoryController:
             self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
         return ceo_blocked, replayed_lanes
 
+    def _hq_command(self, subcmd: str) -> str:
+        default_db = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "factory/state.db"
+        if self.ledger.db_path != default_db:
+            return f"factory-ctl --db {shlex.quote(str(self.ledger.db_path))} {subcmd}"
+        return f"factory-ctl {subcmd}"
+
+    def _known_hq_panes(self, workspace_id: str) -> tuple[set[str], set[str]]:
+        board_panes: set[str] = set()
+        beads_panes: set[str] = set()
+        for ev in self.ledger.list_events(kind="factory_up"):
+            if str(ev.payload.get("workspace_id") or "") != workspace_id:
+                continue
+            bp = ev.payload.get("board_pane")
+            if bp:
+                board_panes.add(str(bp))
+            bep = ev.payload.get("beads_pane")
+            if bep:
+                beads_panes.add(str(bep))
+        return board_panes, beads_panes
+
+    @staticmethod
+    def _pane_title(pane: dict[str, Any]) -> str:
+        return str(pane.get("terminal_title_stripped") or pane.get("terminal_title") or "").lower()
+
+    @classmethod
+    def _pane_is_beads_tracker(cls, pane: dict[str, Any], known_beads_panes: set[str]) -> bool:
+        pane_id = str(pane.get("pane_id") or "")
+        if pane_id and pane_id in known_beads_panes:
+            return True
+        return "beads-watch" in cls._pane_title(pane)
+
+    @classmethod
+    def _pane_is_watch_board(cls, pane: dict[str, Any], known_board_panes: set[str]) -> bool:
+        pane_id = str(pane.get("pane_id") or "")
+        if pane_id and pane_id in known_board_panes:
+            return True
+        title = cls._pane_title(pane)
+        return "factory-ctl" in title and "watch" in title and "beads-watch" not in title
+
+    def _ensure_beads_pane(
+        self,
+        workspace_id: str,
+        panes: list[dict[str, Any]],
+        cwd: str,
+        ceo_pane: str | None = None,
+    ) -> tuple[str | None, str | None]:
+        if len(panes) < 2 or len(panes) >= 3:
+            return (None, None)
+        known_board, known_beads = self._known_hq_panes(workspace_id)
+        if any(self._pane_is_beads_tracker(p, known_beads) for p in panes if isinstance(p, dict)):
+            return (None, None)
+        board_pane: str | None = None
+        for p in panes:
+            if isinstance(p, dict) and p.get("pane_id") and self._pane_is_watch_board(p, known_board):
+                board_pane = str(p["pane_id"])
+                break
+        if not board_pane:
+            for p in panes:
+                if isinstance(p, dict) and p.get("pane_id"):
+                    pid = str(p["pane_id"])
+                    if pid != ceo_pane:
+                        board_pane = pid
+                        break
+        if not board_pane:
+            return (None, None)
+        beads_split = self.herdr.pane_split(board_pane, direction="down", cwd=cwd, focus=False)
+        beads_pane = _extract_pane_id(beads_split)
+        if beads_pane:
+            self.herdr.pane_run(beads_pane, self._hq_command("beads-watch"))
+        return (board_pane, beads_pane)
+
     def up(self, hq_cwd: str | Path | None = None) -> dict[str, Any]:
-        """Initialize singleton factory-hq workspace at top of list with CEO + live board."""
+        """Initialize singleton factory-hq workspace at top of list with CEO + live boards."""
         hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
         hq_dir.mkdir(parents=True, exist_ok=True)
         cwd = str(hq_dir)
@@ -491,28 +562,17 @@ class FactoryController:
         if existing_hq:
             moved = self.herdr.workspace_move(existing_hq, insert_index=0)
             self.herdr.workspace_focus(existing_hq)
+            try:
+                panes = self.herdr.pane_list(existing_hq)
+            except Exception:
+                panes = []
             if not existing_ceo_ws:
-                try:
-                    panes = self.herdr.pane_list(existing_hq)
-                except Exception:
-                    panes = []
                 if panes and isinstance(panes[0], dict) and panes[0].get("pane_id"):
                     ceo_pane = str(panes[0]["pane_id"])
                     ceo_settings = self._write_ceo_settings(hq_dir)
                     ceo_blocked, replayed_lanes = self._launch_ceo_in_pane(ceo_pane, ceo_settings)
-                    self.ledger.record_event(
-                        "factory_up",
-                        {
-                            "action": "recovered_ceo",
-                            "workspace_id": existing_hq,
-                            "ceo_pane": ceo_pane,
-                            "ceo_settings": str(ceo_settings),
-                            "ceo_blocked": ceo_blocked,
-                            "pinned_top": moved,
-                            "replayed_lanes": replayed_lanes,
-                        },
-                    )
-                    return {
+                    board_pane, beads_pane = self._ensure_beads_pane(existing_hq, panes, cwd, ceo_pane=ceo_pane)
+                    payload: dict[str, Any] = {
                         "action": "recovered_ceo",
                         "workspace_id": existing_hq,
                         "ceo_pane": ceo_pane,
@@ -521,6 +581,40 @@ class FactoryController:
                         "pinned_top": moved,
                         "replayed_lanes": replayed_lanes,
                     }
+                    if beads_pane:
+                        payload["board_pane"] = board_pane
+                        payload["beads_pane"] = beads_pane
+                    self.ledger.record_event("factory_up", payload)
+                    return dict(payload)
+            ceo_pane = None
+            try:
+                for agent in self.herdr.agent_list():
+                    if isinstance(agent, dict) and agent.get("name") == "ceo" and agent.get("workspace_id") == existing_hq and agent.get("pane_id"):
+                        ceo_pane = str(agent["pane_id"])
+                        break
+            except Exception:
+                ceo_pane = None
+            if not ceo_pane and panes and isinstance(panes[0], dict) and panes[0].get("pane_id"):
+                ceo_pane = str(panes[0]["pane_id"])
+            board_pane, beads_pane = self._ensure_beads_pane(existing_hq, panes, cwd, ceo_pane=ceo_pane)
+            if beads_pane:
+                self.ledger.record_event(
+                    "factory_up",
+                    {
+                        "action": "backfilled_beads",
+                        "workspace_id": existing_hq,
+                        "board_pane": board_pane,
+                        "beads_pane": beads_pane,
+                        "pinned_top": moved,
+                    },
+                )
+                return {
+                    "action": "backfilled_beads",
+                    "workspace_id": existing_hq,
+                    "board_pane": board_pane,
+                    "beads_pane": beads_pane,
+                    "pinned_top": moved,
+                }
             return {
                 "action": "already_running",
                 "workspace_id": existing_hq,
@@ -539,16 +633,18 @@ class FactoryController:
             pinned_top = self.herdr.workspace_move(ws_id, insert_index=0)
         ceo_pane = _extract_pane_id(ws)
         board_pane = None
+        beads_pane = None
         ceo_blocked = False
         replayed_lanes: list[str] = []
         if ceo_pane:
             split = self.herdr.pane_split(ceo_pane, direction="right", cwd=cwd, focus=False)
             board_pane = _extract_pane_id(split)
             if board_pane:
-                watch_cmd = "factory-ctl watch"
-                if self.ledger.db_path != (Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "factory/state.db"):
-                    watch_cmd = f"factory-ctl --db {shlex.quote(str(self.ledger.db_path))} watch"
-                self.herdr.pane_run(board_pane, watch_cmd)
+                self.herdr.pane_run(board_pane, self._hq_command("watch"))
+                beads_split = self.herdr.pane_split(board_pane, direction="down", cwd=cwd, focus=False)
+                beads_pane = _extract_pane_id(beads_split)
+                if beads_pane:
+                    self.herdr.pane_run(beads_pane, self._hq_command("beads-watch"))
             ceo_blocked, replayed_lanes = self._launch_ceo_in_pane(ceo_pane, ceo_settings)
         self.ledger.record_event(
             "factory_up",
@@ -556,6 +652,7 @@ class FactoryController:
                 "workspace_id": ws_id,
                 "ceo_pane": ceo_pane,
                 "board_pane": board_pane,
+                "beads_pane": beads_pane,
                 "ceo_settings": str(ceo_settings),
                 "ceo_blocked": ceo_blocked,
                 "pinned_top": pinned_top,
@@ -567,6 +664,7 @@ class FactoryController:
             "workspace_id": ws_id,
             "ceo_pane": ceo_pane,
             "board_pane": board_pane,
+            "beads_pane": beads_pane,
             "ceo_settings": str(ceo_settings),
             "ceo_blocked": ceo_blocked,
             "pinned_top": pinned_top,
