@@ -290,3 +290,139 @@ def run_adversarial_review(
     )
     out_path.write_text(f"# Cold Adversarial Review ({model})\n\n{body}\n", encoding="utf-8")
     return out_path
+
+
+def deliver_push(
+    worktree: str | Path,
+    *,
+    squash: bool = False,
+    commit_message: str | None = None,
+    commit_msg_file: str | Path | None = None,
+    branch_only: bool = False,
+    remote: str = "origin",
+) -> dict[str, Any]:
+    """Verify PASS review + green checks + exact SHA, then perform a non-force delivery push."""
+    wt = Path(worktree).resolve()
+    fdir = wt / FACTORY_DIR_NAME
+    task = read_json(fdir / "task.json")
+    if not task:
+        raise RuntimeError(f"Missing or invalid {fdir / 'task.json'}")
+
+    delivery_mode = str(task.get("delivery_mode") or "")
+    if delivery_mode not in ("deliver", "pr"):
+        raise RuntimeError(
+            f"Refusing deliver-push: task delivery_mode is {delivery_mode!r} (expected 'deliver' or 'pr')."
+        )
+
+    pf = preflight_candidate(wt, write_artifact=False)
+    if pf.get("has_blocker"):
+        raise RuntimeError("Refusing deliver-push: .factory/blocker.json is active.")
+    if not pf.get("sha_consistent"):
+        raise RuntimeError("Refusing deliver-push: frozen diff/candidate/checks SHA-256 mismatch.")
+    if not pf.get("all_checks_passed"):
+        raise RuntimeError("Refusing deliver-push: checks.json does not record all_passed=true.")
+
+    verdict = parse_review(wt)
+    cand_sha = str(pf["diff_sha256"])
+    if verdict is None or verdict.verdict != "PASS":
+        got = verdict.verdict if verdict else "missing"
+        raise RuntimeError(f"Refusing deliver-push: .factory/review.md verdict is {got!r} (expected 'PASS').")
+    if not verdict.candidate_sha256 or verdict.candidate_sha256 != cand_sha:
+        raise RuntimeError(
+            f"Refusing deliver-push: review.md SHA {verdict.candidate_sha256!r} != frozen candidate SHA {cand_sha!r}."
+        )
+
+    repo_root = Path(str(task.get("repo_root") or "")).resolve()
+    base_branch = str(task.get("base_branch") or "main")
+    lane_branch = str(task.get("branch") or "")
+    policy = task.get("repo_policy") if isinstance(task.get("repo_policy"), dict) else {}
+    delivery_style = str(policy.get("delivery_style") or "")
+
+    use_branch_push = branch_only or delivery_mode == "pr" or delivery_style in ("server_pr_ship", "pr_ci")
+    if use_branch_push:
+        if not lane_branch or lane_branch == base_branch:
+            raise RuntimeError(f"Refusing branch push: invalid feature branch {lane_branch!r}.")
+        if pf.get("dirty_non_factory"):
+            raise RuntimeError(f"Commit worktree changes before deliver-push: {pf['dirty_non_factory'][:5]}")
+        push_proc = _git(wt, "push", "-u", remote, lane_branch)
+        if push_proc.returncode != 0:
+            raise RuntimeError(f"git push failed: {push_proc.stderr.strip() or push_proc.stdout.strip()}")
+        fetch_proc = _git(wt, "fetch", remote, lane_branch)
+        if fetch_proc.returncode != 0:
+            raise RuntimeError(f"git fetch verification failed: {fetch_proc.stderr.strip()}")
+        local_sha = _git(wt, "rev-parse", "HEAD").stdout.strip()
+        remote_sha = _git(wt, "rev-parse", f"{remote}/{lane_branch}").stdout.strip()
+        if not local_sha or local_sha != remote_sha:
+            raise RuntimeError(f"Remote verification mismatch: local {local_sha} != {remote}/{lane_branch} {remote_sha}")
+        result = {
+            "status": "delivered" if delivery_mode == "pr" else "pushed_branch",
+            "mode": delivery_mode,
+            "delivery_style": delivery_style,
+            "remote": remote,
+            "branch": lane_branch,
+            "commit_sha": local_sha,
+            "remote_sha": remote_sha,
+            "remote_verified": True,
+            "candidate_sha256": cand_sha,
+        }
+        write_json(fdir / "delivery.json", result)
+        return result
+
+    if not repo_root.is_dir():
+        raise RuntimeError(f"Target repository root not found: {repo_root}")
+    cur_branch = _git(repo_root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if cur_branch != base_branch:
+        raise RuntimeError(f"Refusing push: {repo_root} is on {cur_branch!r}, expected {base_branch!r}.")
+    main_status = _git(repo_root, "status", "--porcelain").stdout.strip()
+    if main_status:
+        raise RuntimeError(f"Refusing push: {repo_root} has uncommitted changes.")
+
+    fetch_pre = _git(repo_root, "fetch", remote)
+    if fetch_pre.returncode != 0:
+        raise RuntimeError(f"git fetch {remote} failed: {fetch_pre.stderr.strip()}")
+
+    if squash:
+        if not lane_branch:
+            raise RuntimeError("Missing task branch in .factory/task.json for --squash.")
+        if pf.get("dirty_non_factory"):
+            raise RuntimeError(f"Commit worktree changes before --squash: {pf['dirty_non_factory'][:5]}")
+        if _git(repo_root, "rev-parse", "--verify", "--quiet", f"{remote}/{base_branch}").returncode == 0:
+            ff = _git(repo_root, "merge", "--ff-only", f"{remote}/{base_branch}")
+            if ff.returncode != 0:
+                raise RuntimeError(f"Cannot fast-forward {base_branch} to {remote}/{base_branch}: {ff.stderr.strip()}")
+        sq = _git(repo_root, "merge", "--squash", lane_branch)
+        if sq.returncode != 0:
+            _git(repo_root, "reset", "--merge")
+            raise RuntimeError(f"git merge --squash {lane_branch} failed: {sq.stderr.strip() or sq.stdout.strip()}")
+        if commit_msg_file is not None:
+            cm = _git(repo_root, "commit", "-F", str(Path(commit_msg_file).resolve()))
+        else:
+            msg = (commit_message or "").strip() or f"feat: {task.get('title') or task.get('issue_id') or lane_branch}"
+            cm = _git(repo_root, "commit", "-m", msg)
+        if cm.returncode != 0:
+            raise RuntimeError(f"git commit failed after squash: {cm.stderr.strip() or cm.stdout.strip()}")
+
+    push_proc = _git(repo_root, "push", remote, base_branch)
+    if push_proc.returncode != 0:
+        raise RuntimeError(f"git push {remote} {base_branch} failed: {push_proc.stderr.strip() or push_proc.stdout.strip()}")
+    fetch_post = _git(repo_root, "fetch", remote)
+    if fetch_post.returncode != 0:
+        raise RuntimeError(f"git fetch verification failed: {fetch_post.stderr.strip()}")
+    local_sha = _git(repo_root, "rev-parse", base_branch).stdout.strip()
+    remote_sha = _git(repo_root, "rev-parse", f"{remote}/{base_branch}").stdout.strip()
+    if not local_sha or local_sha != remote_sha:
+        raise RuntimeError(f"Remote verification mismatch: {base_branch} {local_sha} != {remote}/{base_branch} {remote_sha}")
+
+    result = {
+        "status": "delivered",
+        "mode": delivery_mode,
+        "delivery_style": delivery_style,
+        "remote": remote,
+        "branch": base_branch,
+        "commit_sha": local_sha,
+        "remote_sha": remote_sha,
+        "remote_verified": True,
+        "candidate_sha256": cand_sha,
+    }
+    write_json(fdir / "delivery.json", result)
+    return result

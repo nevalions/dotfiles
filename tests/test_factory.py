@@ -19,7 +19,7 @@ PROMPTS_DIR = FACTORY_CFG / "prompts"
 if str(FACTORY_CFG) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG))
 
-from lib.artifacts import clear_blocker, factory_dir, freeze_candidate, parse_review, preflight_candidate, write_json  # noqa: E402
+from lib.artifacts import clear_blocker, deliver_push, factory_dir, freeze_candidate, parse_review, preflight_candidate, write_json  # noqa: E402
 from lib.beads import BeadIssue, _extract_json, pick_item  # noqa: E402
 from lib.controller import FactoryController, _make_lane_id  # noqa: E402
 from lib.herdr_client import HerdrClient, HerdrError  # noqa: E402
@@ -707,6 +707,82 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertTrue(cleared["removed"])
             self.assertFalse((fdir / "blocker.json").exists())
             self.assertFalse(clear_blocker(lane.worktree_path)["removed"])
+
+    def test_deliver_push_gates_and_squash_and_branch_push(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-deliver-") as td:
+            base = Path(td)
+            origin = base / "origin.git"
+            repo = base / "demo"
+            wt_dir = base / "worktrees"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+            self._init_disposable_repo(repo)
+            subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(repo), check=True, capture_output=True)
+
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+
+            lane = ctl.spawn(repo, "dp-1", title="Add greeting", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+
+            (wt / "app.py").write_text("def greet():\n    return 'hands-free'\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(wt), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: hands-free"], cwd=str(wt), check=True, capture_output=True)
+            frozen = freeze_candidate(wt, lane.base_sha, checks=[{"command": "true", "exit_code": 0}])
+            cand_sha = frozen["candidate_sha256"]
+
+            with self.assertRaisesRegex(RuntimeError, "expected 'PASS'"):
+                deliver_push(wt, squash=True)
+
+            (fdir / "review.md").write_text(f"candidate_sha256: {'0' * 64}\nVERDICT: PASS\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "SHA"):
+                deliver_push(wt, squash=True)
+
+            (fdir / "review.md").write_text(f"candidate_sha256: {cand_sha}\nVERDICT: PASS\n", encoding="utf-8")
+            write_json(fdir / "blocker.json", {"failure": "hold"})
+            with self.assertRaisesRegex(RuntimeError, "blocker.json"):
+                deliver_push(wt, squash=True)
+            clear_blocker(wt)
+
+            res = deliver_push(wt, squash=True, commit_message="feat: hands-free delivery")
+            self.assertEqual(res["status"], "delivered")
+            self.assertEqual(res["branch"], "main")
+            self.assertTrue(res["remote_verified"])
+            self.assertEqual(res["candidate_sha256"], cand_sha)
+            remote_main = subprocess.check_output(
+                ["git", "--git-dir", str(origin), "rev-parse", "refs/heads/main"], text=True
+            ).strip()
+            self.assertEqual(remote_main, res["commit_sha"])
+            delivery_doc = json.loads((fdir / "delivery.json").read_text(encoding="utf-8"))
+            self.assertEqual(delivery_doc["status"], "delivered")
+
+            lane2 = ctl.spawn(repo, "dp-2", title="PR branch", requested_mode="pr", worktree_base_dir=wt_dir)
+            wt2 = Path(lane2.worktree_path)
+            fdir2 = factory_dir(wt2)
+            (wt2 / "README.md").write_text("# PR\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=str(wt2), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "docs: pr"], cwd=str(wt2), check=True, capture_output=True)
+            frozen2 = freeze_candidate(wt2, lane2.base_sha, checks=[{"command": "true", "exit_code": 0}])
+            (fdir2 / "review.md").write_text(
+                f"candidate_sha256: {frozen2['candidate_sha256']}\nVERDICT: PASS\n", encoding="utf-8"
+            )
+            res2 = deliver_push(wt2)
+            self.assertEqual(res2["status"], "delivered")
+            self.assertEqual(res2["branch"], lane2.branch)
+            self.assertTrue(res2["remote_verified"])
+
+            lane3 = ctl.spawn(repo, "dp-3", title="Local only", requested_mode="local-only", worktree_base_dir=wt_dir)
+            with self.assertRaisesRegex(RuntimeError, "delivery_mode"):
+                deliver_push(lane3.worktree_path)
 
 
 class TestFactoryStats(unittest.TestCase):

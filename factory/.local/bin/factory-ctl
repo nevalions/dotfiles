@@ -27,7 +27,7 @@ def _bootstrap_lib() -> None:
 
 _bootstrap_lib()
 
-from lib.artifacts import clear_blocker, freeze_candidate, preflight_candidate  # noqa: E402
+from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate  # noqa: E402
 from lib.beads import BeadIssue, create_bead, list_beads, pick_item  # noqa: E402
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
@@ -341,6 +341,19 @@ def cmd_clear_blocker(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_deliver_push(args: argparse.Namespace) -> int:
+    res = deliver_push(
+        args.worktree,
+        squash=bool(args.squash),
+        commit_message=args.message,
+        commit_msg_file=args.message_file,
+        branch_only=bool(args.branch_only),
+        remote=args.remote,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def cmd_wiki_lock(args: argparse.Namespace) -> int:
     ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
     if args.action == "status":
@@ -465,6 +478,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_cb = sub.add_parser("clear-blocker", help="Safely remove only .factory/blocker.json in a worktree")
     p_cb.add_argument("worktree", nargs="?", default=".")
     p_cb.set_defaults(func=cmd_clear_blocker)
+
+    p_dp = sub.add_parser("deliver-push", help="Verify PASS review + green checks + exact SHA, then squash/push and write .factory/delivery.json")
+    p_dp.add_argument("worktree", nargs="?", default=".")
+    p_dp.add_argument("--squash", action="store_true", help="Fetch, squash-merge task branch into base branch, and commit before pushing")
+    p_dp.add_argument("-m", "--message", help="Commit message when using --squash")
+    p_dp.add_argument("-F", "--message-file", help="Commit message file when using --squash")
+    p_dp.add_argument("--branch-only", action="store_true", help="Push task feature branch instead of base branch")
+    p_dp.add_argument("--remote", default="origin", help="Git remote name (default: origin)")
+    p_dp.set_defaults(func=cmd_deliver_push)
 
     p_wl = sub.add_parser("wiki-lock", help="Manage global serialized wiki closeout lock")
     p_wl.add_argument("action", choices=("acquire", "release", "status"))

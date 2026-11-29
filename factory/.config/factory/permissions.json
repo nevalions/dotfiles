@@ -73,6 +73,8 @@
       "command(herdr notification show)",
       "command(bd)",
       "command(pi-team-run)",
+      "command(scripts/ship.sh)",
+      "command(./scripts/ship.sh)",
       "command(git status)",
       "command(git diff)",
       "command(git log)",
@@ -115,6 +117,7 @@
       "allow": [
         "command(stylua)",
         "command(stow -n)",
+        "command(stow -R)",
         "command(claude plugin validate)",
         "command(claude plugin test)",
         "command(herdr config check)"

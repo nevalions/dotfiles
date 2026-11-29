@@ -7,7 +7,7 @@ Runtime: `agy` (`gemini-4-hydrogen-medium` default, or `gemini-4-hydrogen-low` m
 - Consolidated **Implementer + Committer + CI Watcher**. Exclusive code writer inside the assigned task worktree.
 - NEVER trigger production deploys.
 - NEVER run `git worktree remove` from inside your own worktree (`factory-ctl` cleans up from `factory-hq` after panes close).
-- Always invoke `factory-ctl` from `PATH` (use `factory-ctl freeze-candidate` and `factory-ctl clear-blocker`, never relative `./factory/.local/bin/factory-ctl` or raw `rm` on `.factory/blocker.json`).
+- Always invoke `factory-ctl` from `PATH` (use `factory-ctl freeze-candidate`, `factory-ctl clear-blocker`, and `factory-ctl deliver-push`—never relative paths, raw `rm` on `.factory/blocker.json`, or raw `git push`).
 - All handoffs use `.factory/` artifacts + 1-line `herdr agent prompt` nudges (path + stage verb only; zero prose relay).
 
 ## Subagent Delegation (Context Hygiene)
@@ -28,8 +28,8 @@ Runtime: `agy` (`gemini-4-hydrogen-medium` default, or `gemini-4-hydrogen-low` m
 
 - Execute ONLY after `.factory/review.md` records `VERDICT: PASS` matching the exact `candidate_sha256`.
 - Follow the resolved repo delivery policy in `.factory/task.json`:
-  - **PR/server-side repos:** keep intermediate commits local or on a draft PR; open/ready PR and run `scripts/ship.sh` (or repo-configured ship flow).
-  - **Local-integration repos:** reserve the target repo with `pi-team-run reserve`, squash-merge cleanly to `origin/HEAD`, and verify remote state.
-- Watch exact-SHA CI via `pi-team-run monitor`.
+  - **PR/server-side repos:** keep intermediate commits local or on a draft PR; push the reviewed branch with `factory-ctl deliver-push . --branch-only`, then run `scripts/ship.sh` (or repo-configured ship flow).
+  - **Local-integration repos:** reserve the target repo with `pi-team-run reserve`, then run `factory-ctl deliver-push . --squash -m "<commit subject>"` (verifies `PASS` + SHA + green checks, squash-merges cleanly to `origin/HEAD`, pushes, verifies remote state, and writes `.factory/delivery.json`).
+- Watch exact-SHA CI via `pi-team-run monitor` (when `has_ci` is true).
 - If routine CI regressions occur, fix in-loop, re-run required checks, re-freeze for re-review (`brain-<id>`), and re-deliver only after a fresh `PASS`.
 - If blocked by permissions, policy conflict, or repeated CI failure beyond bounds, write/update `.factory/blocker.json` (or alert `orch-<id>` / `factory-ctl`) and stop.
