@@ -1117,7 +1117,7 @@ class FactoryController:
             return self.ledger.get_lane(lane.lane_id) or lane
 
         if lane.stage == "plan" and (fdir / "plan.md").exists():
-            lane = self.ledger.update_lane(lane.lane_id, stage="implement", status="RUN")
+            lane = self.ledger.update_lane(lane.lane_id, stage="implement", status="RUN", blocker_summary=None)
             self.ledger.record_event(
                 "stage_transition",
                 {"from_stage": "plan", "to_stage": "implement", "status": "RUN", "reason": "plan_ready"},
@@ -1132,6 +1132,8 @@ class FactoryController:
             return lane
 
         if lane.stage == "implement" and (fdir / "candidate.json").exists():
+            if lane.build_pane and statuses.get(lane.build_pane) == "working":
+                return lane
             cand_raw = read_json(fdir / "candidate.json") or {}
             checks = cand_raw.get("checks") if isinstance(cand_raw.get("checks"), list) else []
             frozen = freeze_candidate(wt, lane.base_sha, checks=checks)
@@ -1151,7 +1153,13 @@ class FactoryController:
                 write_json(fdir / "gate4.json", gate4.to_dict())
                 if gate4.decision.get("needs_adversarial_review"):
                     run_adversarial_review(wt, model=MODEL_BRAIN, effort="high", dry_run=self.dry_run)
-                lane = self.ledger.update_lane(lane.lane_id, stage="review", status="RUN", last_candidate_sha=sha)
+                lane = self.ledger.update_lane(
+                    lane.lane_id,
+                    stage="review",
+                    status="RUN",
+                    last_candidate_sha=sha,
+                    blocker_summary=None,
+                )
                 self.ledger.record_event(
                     "stage_transition",
                     {
@@ -1181,6 +1189,8 @@ class FactoryController:
             return lane
 
         if lane.stage == "review":
+            if lane.brain_pane and statuses.get(lane.brain_pane) == "working":
+                return lane
             verdict = parse_review(wt)
             if verdict is None:
                 return lane
@@ -1205,6 +1215,7 @@ class FactoryController:
                         stage="done",
                         status="DONE",
                         first_pass_accept=first_pass,
+                        blocker_summary=None,
                         completed_at=time.time(),
                     )
                     self.ledger.record_event(
@@ -1230,6 +1241,7 @@ class FactoryController:
                     stage="deliver",
                     status="RUN",
                     first_pass_accept=first_pass,
+                    blocker_summary=None,
                 )
                 self.ledger.record_event(
                     "stage_transition",
@@ -1286,6 +1298,7 @@ class FactoryController:
                     status="RUN",
                     repair_rounds=new_rounds,
                     finding_counts=counts,
+                    blocker_summary=None,
                 )
                 self.ledger.record_event(
                     "stage_transition",
@@ -1359,6 +1372,7 @@ class FactoryController:
                     lane.lane_id,
                     stage="done",
                     status="DONE",
+                    blocker_summary=None,
                     completed_at=time.time(),
                 )
                 self.ledger.record_event(
@@ -1393,8 +1407,11 @@ class FactoryController:
         if not self.dry_run and self.herdr.is_inside_herdr():
             try:
                 for agent in self.herdr.agent_list():
-                    if isinstance(agent, dict) and agent.get("pane_id") and agent.get("status"):
-                        statuses[str(agent["pane_id"])] = str(agent["status"])
+                    if not isinstance(agent, dict) or not agent.get("pane_id"):
+                        continue
+                    st = agent.get("agent_status") or agent.get("status")
+                    if st:
+                        statuses[str(agent["pane_id"])] = str(st)
             except Exception:
                 pass
         updated: list[LaneRecord] = []

@@ -149,6 +149,10 @@ class TestRolePrompts(unittest.TestCase):
                 self.assertNotIn(forbidden, lower, f"{name} should not mention {forbidden} in v1")
         ceo_text = (PROMPTS_DIR / "ceo.md").read_text(encoding="utf-8").lower()
         self.assertIn("never spawn write-capable subagents", ceo_text)
+        brain_text = (PROMPTS_DIR / "brain.md").read_text(encoding="utf-8").lower()
+        self.assertIn("closeout.json", brain_text)
+        builder_text = (PROMPTS_DIR / "builder.md").read_text(encoding="utf-8").lower()
+        self.assertIn("delivery.json", builder_text)
 
 
 class TestJevFiveGates(unittest.TestCase):
@@ -783,6 +787,54 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             lane3 = ctl.spawn(repo, "dp-3", title="Local only", requested_mode="local-only", worktree_base_dir=wt_dir)
             with self.assertRaisesRegex(RuntimeError, "delivery_mode"):
                 deliver_push(lane3.worktree_path)
+
+    def test_working_guard_prevents_stale_review_blocker_and_clears_summary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-guard-") as td:
+            base = Path(td)
+            repo = base / "guard-repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane = ctl.spawn(repo, "gd-1", title="Race guard", worktree_base_dir=wt_dir)
+            fdir = factory_dir(lane.worktree_path)
+            (fdir / "plan.md").write_text("# Plan\n", encoding="utf-8")
+            ctl.process_all()
+
+            (Path(lane.worktree_path) / "app.py").write_text("def greet():\n    return 'new'\n", encoding="utf-8")
+            write_json(fdir / "candidate.json", {"checks": [{"command": "true", "exit_code": 0}]})
+            cur = ledger.get_lane(lane.lane_id)
+            still_impl = ctl.process_lane(cur, agent_statuses={cur.build_pane: "working"})
+            self.assertEqual(still_impl.stage, "implement")
+
+            ctl.process_all()
+            cur = ledger.get_lane(lane.lane_id)
+            self.assertEqual(cur.stage, "review")
+            ledger.update_lane(lane.lane_id, blocker_summary="brain_review_blocked")
+            cur = ledger.get_lane(lane.lane_id)
+
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {cur.last_candidate_sha}\nVERDICT: BLOCKED\n", encoding="utf-8"
+            )
+            during_recheck = ctl.process_lane(cur, agent_statuses={cur.brain_pane: "working"})
+            self.assertEqual(during_recheck.stage, "review")
+            self.assertFalse((fdir / "blocker.json").exists())
+
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {cur.last_candidate_sha}\nVERDICT: PASS\n", encoding="utf-8"
+            )
+            delivered_stage = ctl.process_lane(cur, agent_statuses={cur.brain_pane: "idle"})
+            self.assertEqual(delivered_stage.stage, "deliver")
+            self.assertEqual(delivered_stage.status, "RUN")
+            self.assertIsNone(delivered_stage.blocker_summary)
 
 
 class TestFactoryStats(unittest.TestCase):

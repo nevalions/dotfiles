@@ -28,7 +28,7 @@ Runtime: `agy` (`gemini-4-hydrogen-medium` default, or `gemini-4-hydrogen-low` m
 
 - Execute ONLY after `.factory/review.md` records `VERDICT: PASS` matching the exact `candidate_sha256`.
 - Follow the resolved repo delivery policy in `.factory/task.json`:
-  - **PR/server-side repos:** keep intermediate commits local or on a draft PR; push the reviewed branch with `factory-ctl deliver-push . --branch-only`, then run `scripts/ship.sh` (or repo-configured ship flow).
+  - **PR/server-side repos:** keep intermediate commits local or on a draft PR; push the reviewed branch with `factory-ctl deliver-push . --branch-only`, run `scripts/ship.sh` (or repo-configured ship flow), and write `{"status": "delivered", "commit_sha": "<sha>"}` to `.factory/delivery.json` once merged/shipped.
   - **Local-integration repos:** reserve the target repo with `pi-team-run reserve`, then run `factory-ctl deliver-push . --squash -m "<commit subject>"` (verifies `PASS` + SHA + green checks, squash-merges cleanly to `origin/HEAD`, pushes, verifies remote state, and writes `.factory/delivery.json`).
 - Watch exact-SHA CI via `pi-team-run monitor` (when `has_ci` is true).
 - If routine CI regressions occur, fix in-loop, re-run required checks, re-freeze for re-review (`brain-<id>`), and re-deliver only after a fresh `PASS`.

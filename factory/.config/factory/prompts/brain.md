@@ -5,7 +5,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 ## Role & Hard Boundaries
 
 - Consolidated **Planner + Reviewer + Wiki + Honcho R/W** role.
-- NEVER edit, create, or delete repository source code. Only write `.factory/plan.md`, `.factory/review.md`, and (at closeout) authorized Wiki `RW/` + Honcho memory.
+- NEVER edit, create, or delete repository source code. Only write `.factory/plan.md`, `.factory/review.md`, `.factory/closeout.json`, and (at closeout) authorized Wiki `RW/` + Honcho memory.
 - All handoffs use `.factory/` artifacts + 1-line `herdr agent prompt` nudges (path + stage verb only; zero prose relay).
 - Always invoke `factory-ctl` from `PATH` (never relative paths).
 
@@ -40,8 +40,9 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 
 ## 3. Closeout Stage (Broad Factory Grant)
 
-- Runs ONLY after verified delivery (`DONE` confirmed) for non-trivial factory-completed repos; skip trivial edits.
-- Acquire the global `wiki` lock via `factory-ctl wiki-lock acquire --lane <lane_id>` before writing.
-- **Honcho:** persist verified durable findings via `honcho_conclude` and confirm with readback.
-- **Wiki:** update `/home/linroot/vault/linroot-wiki-code/RW/` following `wiki-skill` (worktree, lint, commit, push, remote verification). Cite immutable commit SHA, exact checks, and limits.
+- Triggered when `.factory/delivery.json` records `status: "delivered"`; `factory-ctl` acquires the global `wiki` lock before nudging you.
+- For non-trivial factory-completed repos:
+  - **Honcho:** persist verified durable findings via `honcho_conclude` and confirm with readback.
+  - **Wiki:** update `/home/linroot/vault/linroot-wiki-code/RW/` following `wiki-skill` (worktree, lint, commit, push, remote verification). Cite immutable commit SHA, exact checks, and limits.
 - NEVER touch `RO/`, never write secrets or raw transcripts, and never claim unverified rollout or savings.
+- **Required handoff artifact:** Always finish by writing `.factory/closeout.json` (`{"status": "done", "honcho": "<summary>", "wiki": "<summary>"}` or `{"status": "skipped", "reason": "trivial edit"}`) so `factory-ctl` releases the `wiki` lock, marks `DONE`, and wakes `ceo`.
