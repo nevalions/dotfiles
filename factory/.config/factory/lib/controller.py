@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -287,6 +288,11 @@ class FactoryController:
         if ceo_pane:
             split = self.herdr.pane_split(ceo_pane, direction="right", cwd=cwd, focus=False)
             board_pane = _extract_pane_id(split)
+            if board_pane:
+                watch_cmd = "factory-ctl watch"
+                if self.ledger.db_path != (Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "factory/state.db"):
+                    watch_cmd = f"factory-ctl --db {shlex.quote(str(self.ledger.db_path))} watch"
+                self.herdr.pane_run(board_pane, watch_cmd)
             ceo_prompt = self.prompts_dir / "ceo.md"
             worktrees_dir = Path.home() / ".herdr/worktrees"
             try:

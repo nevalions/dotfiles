@@ -204,6 +204,17 @@ class HerdrClient:
                     },
                 },
             }
+        if cmd == ("pane", "run"):
+            pane_id = args[2] if len(args) > 2 else "w1:p2"
+            command = " ".join(args[3:]) if len(args) > 3 else ""
+            return {
+                "id": "dry:pane:run",
+                "result": {
+                    "type": "pane_ran",
+                    "pane_id": pane_id,
+                    "command": command,
+                },
+            }
         if cmd == ("agent", "list"):
             return {
                 "id": "dry:agent:list",
@@ -466,6 +477,10 @@ class HerdrClient:
             args.extend(["--cwd", cwd])
         args.append("--focus" if focus else "--no-focus")
         return self._unwrap_result(self._run(args))
+
+    def pane_run(self, pane_id: str, command: str) -> dict[str, Any]:
+        """Run a shell command inside an existing Herdr pane."""
+        return self._unwrap_result(self._run(["pane", "run", pane_id, command]))
 
     def agent_list(self) -> list[dict[str, Any]]:
         """List recognized Herdr agents."""

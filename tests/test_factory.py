@@ -70,6 +70,10 @@ class FakeHerdr(HerdrClient):
         ws = pane_id.split(":")[0]
         return {"result": {"pane": {"pane_id": f"{ws}:{self._next('p')}"}}}
 
+    def pane_run(self, pane_id: str, command: str) -> dict:
+        self.calls.append(("pane_run", (pane_id, command), {}))
+        return {"ok": True}
+
     def agent_start(self, name: str, kind: str, pane_id: str, args: list[str] | None = None, timeout_ms: int = 30000) -> dict:
         self.calls.append(("agent_start", (name, kind, pane_id), {"args": args}))
         return {"ok": True}
@@ -559,6 +563,11 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
                 dry_run=True,
             )
             up_res = ctl.up(hq_cwd=base / "hq")
+            pane_runs = [c[1] for c in herdr.calls if c[0] == "pane_run"]
+            self.assertTrue(
+                any(pid == up_res["board_pane"] and "factory-ctl" in cmd and "watch" in cmd for pid, cmd in pane_runs),
+                f"Expected factory-ctl watch in board pane, got {pane_runs}",
+            )
             lane = ctl.spawn(repo, "in-1", title="temp title", lanes_opt="3", worktree_base_dir=wt_dir)
             starts = {c[1][0]: c[2]["args"] for c in herdr.calls if c[0] == "agent_start"}
             self.assertIn("auto", starts["ceo"])
