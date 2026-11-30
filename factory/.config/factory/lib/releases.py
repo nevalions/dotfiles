@@ -1,0 +1,1510 @@
+"""Post-merge CI watcher, kube-lvl47 deploy trigger, and live Flux/pod rollout verifier."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from .forgejo_pr import ForgejoAPIError, ForgejoClient, load_forgejo_token, parse_forgejo_remote
+from .herdr_client import HerdrClient
+from .ledger import DEFAULT_DB_PATH, FactoryLedger, ReleaseRecord
+from .repo_policy import resolve_repo_policy
+
+DEFAULT_DEPLOY_TARGETS_PATH = Path(__file__).resolve().parent.parent / "deploy-targets.json"
+DEFAULT_KUBE_REPO = Path.home() / "code/kube-lvl47"
+DEFAULT_RELEASE_POLL_INTERVAL = 30.0
+DEFAULT_AUTODEPLOY_TIMEOUT = 2100.0  # 35m (matches auto-deploy.md 30m alert + grace)
+DEFAULT_ROLLOUT_TIMEOUT = 900.0  # 15m
+DEFAULT_KUBECTL_TIMEOUT = "10s"
+
+_SEMVER_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
+_PR_LINE_RE = re.compile(r"PR\s+#(\d+):\s*(https?://\S+)")
+_MERGED_SHA_RE = re.compile(r"merged as\s+([0-9a-f]{7,40})\s+on\s+\S+", re.IGNORECASE)
+_BAD_POD_WAITING_REASONS = frozenset(
+    {
+        "CrashLoopBackOff",
+        "ImagePullBackOff",
+        "ErrImagePull",
+        "CreateContainerConfigError",
+        "InvalidImageName",
+    }
+)
+_FLUX_FATAL_REASONS = frozenset(
+    {
+        "HealthCheckFailed",
+        "BuildFailed",
+        "ValidationFailed",
+        "ArtifactFailed",
+        "ReconciliationFailed",
+    }
+)
+
+
+@dataclass(frozen=True)
+class RolloutCheckResult:
+    state: str  # "ready" | "pending" | "failed"
+    detail: str
+
+
+@dataclass(frozen=True)
+class ResolvedDeployTarget:
+    repo_name: str
+    kube_repo: Path
+    tag_strategy: str  # "release_tag" | "describe" | "none"
+    stages: list[dict[str, Any]] = field(default_factory=list)
+    deploy_mode: str = "none"  # "auto_watch" | "manual" | "none"
+
+
+def _run_cmd(
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 20.0,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _git(repo_dir: Path, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+    return _run_cmd(["git", "-C", str(repo_dir), *args], timeout=timeout)
+
+
+def _strip_yaml_scalar(value: str) -> str:
+    val = value.split("#", 1)[0].strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    return val
+
+
+def parse_auto_deploy_yaml(path: Path) -> list[dict[str, Any]]:
+    """Parse kube-lvl47 deploy/auto-deploy.yaml apps list using stdlib only."""
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+    entries: list[dict[str, Any]] = []
+    in_apps = False
+    cur: dict[str, Any] | None = None
+
+    for raw in lines:
+        cleaned = raw.split("#", 1)[0].rstrip()
+        if not cleaned.strip():
+            continue
+        stripped = cleaned.strip()
+        if not in_apps:
+            if stripped == "apps:":
+                in_apps = True
+            continue
+        if not raw.startswith(" ") and not raw.startswith("\t"):
+            break
+        if stripped.startswith("- "):
+            if cur:
+                entries.append(cur)
+            cur = {}
+            rest = stripped[2:].strip()
+            if ":" in rest:
+                k, _, v = rest.partition(":")
+                cur[k.strip()] = _parse_auto_val(k.strip(), v)
+        elif cur is not None and ":" in stripped:
+            k, _, v = stripped.partition(":")
+            cur[k.strip()] = _parse_auto_val(k.strip(), v)
+    if cur:
+        entries.append(cur)
+    return entries
+
+
+def _parse_auto_val(key: str, raw_val: str) -> Any:
+    val = _strip_yaml_scalar(raw_val)
+    if key == "hold":
+        return val.lower() in ("true", "yes", "1")
+    return val
+
+
+def _image_short_name(image_ref: str) -> str:
+    return image_ref.strip().rstrip("/").rsplit("/", 1)[-1]
+
+
+def _normalize_stage(raw_stage: Mapping[str, Any], *, auto_deploy: bool = False) -> dict[str, Any]:
+    images = [str(x).strip() for x in (raw_stage.get("images") or []) if str(x).strip()]
+    also_verify = [
+        dict(v)
+        for v in (raw_stage.get("also_verify") or [])
+        if isinstance(v, Mapping) and v.get("cluster") and v.get("kustomization")
+    ]
+    return {
+        "name": str(raw_stage.get("name") or raw_stage.get("overlay") or "prod"),
+        "overlay": str(raw_stage.get("overlay") or ""),
+        "cluster": str(raw_stage.get("cluster") or "bay"),
+        "kustomization": str(raw_stage.get("kustomization") or ""),
+        "namespace": str(raw_stage.get("namespace") or raw_stage.get("kustomization") or ""),
+        "images": images,
+        "also_verify": also_verify,
+        "auto_deploy": bool(raw_stage.get("auto_deploy", auto_deploy)),
+        "hold": bool(raw_stage.get("hold", False)),
+        "track": str(raw_stage.get("track") or ""),
+        "tag_prefix": str(raw_stage.get("tag_prefix") or ""),
+    }
+
+
+def load_deploy_targets_config(
+    config_path: Path | None = None,
+    *,
+    kube_repo_override: Path | None = None,
+) -> tuple[Path, dict[str, Any], list[dict[str, Any]]]:
+    """Return (kube_repo_path, targets_by_repo, auto_deploy_entries)."""
+    cfg_file = config_path or DEFAULT_DEPLOY_TARGETS_PATH
+    cfg: dict[str, Any] = {}
+    if cfg_file.is_file():
+        try:
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg = loaded
+        except (OSError, ValueError):
+            cfg = {}
+
+    kube_repo = (
+        kube_repo_override
+        or Path(str(cfg.get("kube_repo") or DEFAULT_KUBE_REPO)).expanduser()
+    ).resolve()
+    targets: dict[str, Any] = dict(cfg.get("targets") or {})
+
+    # Optional override hosted directly in kube-lvl47 if added later.
+    override_json = kube_repo / "deploy/release-targets.json"
+    if override_json.is_file():
+        try:
+            ov = json.loads(override_json.read_text(encoding="utf-8"))
+            if isinstance(ov, dict) and isinstance(ov.get("targets"), dict):
+                targets.update(ov["targets"])
+        except (OSError, ValueError):
+            pass
+
+    auto_file = kube_repo / str(cfg.get("auto_deploy_file") or "deploy/auto-deploy.yaml")
+    auto_entries = parse_auto_deploy_yaml(auto_file)
+    return kube_repo, targets, auto_entries
+
+
+def resolve_deploy_target(
+    repo_name: str,
+    *,
+    config_path: Path | None = None,
+    kube_repo_override: Path | None = None,
+) -> ResolvedDeployTarget:
+    """Resolve kube-lvl47 deploy stages and mode for a repository name."""
+    kube_repo, targets, auto_entries = load_deploy_targets_config(
+        config_path=config_path,
+        kube_repo_override=kube_repo_override,
+    )
+    key = repo_name.strip().lower()
+    raw_target = None
+    for tname, tcfg in targets.items():
+        if tname.strip().lower() == key and isinstance(tcfg, Mapping):
+            raw_target = tcfg
+            break
+
+    auto_by_overlay_img: dict[tuple[str, str], dict[str, Any]] = {}
+    auto_by_short: dict[str, list[dict[str, Any]]] = {}
+    for entry in auto_entries:
+        img = str(entry.get("image") or "")
+        short = _image_short_name(img).lower()
+        overlay = str(entry.get("overlay") or "")
+        if short and overlay:
+            auto_by_overlay_img[(overlay, short)] = entry
+            auto_by_short.setdefault(short, []).append(entry)
+
+    stages: list[dict[str, Any]] = []
+    tag_strategy = "none"
+
+    if raw_target is not None:
+        tag_strategy = str(raw_target.get("tag_strategy") or "release_tag")
+        for st in raw_target.get("stages") or []:
+            if not isinstance(st, Mapping):
+                continue
+            norm = _normalize_stage(st)
+            imgs_lower = [i.lower() for i in norm["images"]]
+            matched_auto = [
+                auto_by_overlay_img[(norm["overlay"], im)]
+                for im in imgs_lower
+                if (norm["overlay"], im) in auto_by_overlay_img
+            ]
+            if matched_auto and len(matched_auto) == len(imgs_lower):
+                all_active = all(not bool(e.get("hold")) for e in matched_auto)
+                norm["auto_deploy"] = all_active
+                norm["hold"] = any(bool(e.get("hold")) for e in matched_auto)
+                if matched_auto[0].get("track"):
+                    norm["track"] = str(matched_auto[0]["track"])
+                if matched_auto[0].get("tag_prefix"):
+                    norm["tag_prefix"] = str(matched_auto[0]["tag_prefix"])
+            stages.append(norm)
+    else:
+        matched_entries = list(auto_by_short.get(key) or [])
+        if not matched_entries:
+            for short, items in auto_by_short.items():
+                if short == f"{key}-frontend" or short == f"{key}-relay":
+                    matched_entries.extend(items)
+        if matched_entries:
+            track = str(matched_entries[0].get("track") or "release")
+            tag_strategy = "describe" if track == "describe" else "release_tag"
+            for entry in matched_entries:
+                short = _image_short_name(str(entry.get("image") or ""))
+                hold = bool(entry.get("hold"))
+                stages.append(
+                    _normalize_stage(
+                        {
+                            "name": f"{entry.get('kustomization') or entry.get('overlay')}-{entry.get('cluster') or 'bay'}",
+                            "overlay": entry.get("overlay"),
+                            "cluster": entry.get("cluster") or "bay",
+                            "kustomization": entry.get("kustomization"),
+                            "namespace": entry.get("namespace") or entry.get("kustomization"),
+                            "images": [short],
+                            "auto_deploy": not hold,
+                            "hold": hold,
+                            "track": entry.get("track") or "release",
+                            "tag_prefix": entry.get("tag_prefix") or "",
+                        }
+                    )
+                )
+
+    if not stages:
+        return ResolvedDeployTarget(
+            repo_name=repo_name,
+            kube_repo=kube_repo,
+            tag_strategy="none",
+            stages=[],
+            deploy_mode="none",
+        )
+
+    deploy_mode = "auto_watch" if stages[0].get("auto_deploy") else "manual"
+    return ResolvedDeployTarget(
+        repo_name=repo_name,
+        kube_repo=kube_repo,
+        tag_strategy=tag_strategy,
+        stages=stages,
+        deploy_mode=deploy_mode,
+    )
+
+
+def detect_risk_flags(repo_root: Path, commit_sha: str) -> list[str]:
+    """Scan a merged commit's changed paths for deploy-sensitive risk signals."""
+    if not repo_root.is_dir() or not commit_sha:
+        return []
+    proc = _git(repo_root, "diff-tree", "--no-commit-id", "--name-only", "-r", commit_sha)
+    if proc.returncode != 0:
+        return []
+    paths = [ln.strip().lower() for ln in proc.stdout.splitlines() if ln.strip()]
+    flags: list[str] = []
+    if any(
+        "alembic/versions/" in p or "/migrations/" in p or p.startswith("migrations/") or p.endswith(".sql")
+        for p in paths
+    ):
+        flags.append("db-migration")
+    if any("n8n/workflows/" in p for p in paths):
+        flags.append("n8n-workflow")
+    if any(
+        p.endswith(".env.example")
+        or p.endswith("docker-compose.yml")
+        or p.endswith("docker-compose.yaml")
+        or "secrets" in p
+        or p.endswith("/config.py")
+        or p.endswith("/settings.py")
+        for p in paths
+    ):
+        flags.append("env-or-config")
+    if any(
+        Path(p).name in ("dockerfile", "pyproject.toml", "uv.lock", "package.json", "package-lock.json")
+        or Path(p).name.startswith("dockerfile.")
+        for p in paths
+    ):
+        flags.append("image-deps")
+    return flags
+
+
+def read_overlay_pins(kube_repo: Path, overlay: str, images: list[str]) -> dict[str, str]:
+    """Read currently pinned newTag values for images in a kube-lvl47 overlay."""
+    rel = f"{overlay.strip('/')}/kustomization.yaml"
+    text = ""
+    show_proc = _git(kube_repo, "show", f"origin/master:{rel}")
+    if show_proc.returncode == 0 and show_proc.stdout:
+        text = show_proc.stdout
+    else:
+        fpath = kube_repo / rel
+        if fpath.is_file():
+            try:
+                text = fpath.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+    if not text:
+        return {}
+
+    wanted = {im.strip().lower(): im.strip() for im in images if im.strip()}
+    pins: dict[str, str] = {}
+    in_images = False
+    cur_names: set[str] = set()
+    cur_tag: str | None = None
+
+    def _flush() -> None:
+        nonlocal cur_names, cur_tag
+        if cur_tag:
+            for nm in cur_names:
+                if nm in wanted:
+                    pins[wanted[nm]] = cur_tag
+        cur_names = set()
+        cur_tag = None
+
+    for raw in text.splitlines():
+        cleaned = raw.split("#", 1)[0].rstrip()
+        if not cleaned.strip():
+            continue
+        stripped = cleaned.strip()
+        if not in_images:
+            if stripped == "images:":
+                in_images = True
+            continue
+        if not raw.startswith(" ") and not raw.startswith("\t"):
+            _flush()
+            break
+        if stripped.startswith("- "):
+            _flush()
+            rest = stripped[2:].strip()
+            if ":" in rest:
+                k, _, v = rest.partition(":")
+                k = k.strip()
+                val = _strip_yaml_scalar(v)
+                if k in ("name", "newName") and val:
+                    cur_names.add(val.lower())
+                    cur_names.add(_image_short_name(val).lower())
+                elif k == "newTag" and val:
+                    cur_tag = val
+        elif ":" in stripped:
+            k, _, v = stripped.partition(":")
+            k = k.strip()
+            val = _strip_yaml_scalar(v)
+            if k in ("name", "newName") and val:
+                cur_names.add(val.lower())
+                cur_names.add(_image_short_name(val).lower())
+            elif k == "newTag" and val:
+                cur_tag = val
+    _flush()
+    return pins
+
+
+def build_rollback_command(
+    kube_repo: Path,
+    overlay: str,
+    previous_pins: Mapping[str, str],
+    *,
+    repo_name: str,
+    failed_tag: str | None = None,
+) -> str | None:
+    if not overlay or not previous_pins:
+        return None
+    pairs = " ".join(f"{shlex.quote(k)}={shlex.quote(v)}" for k, v in sorted(previous_pins.items()))
+    note = f"rollback {repo_name}" + (f" from {failed_tag}" if failed_tag else "")
+    script = kube_repo / "scripts/bump-image.sh"
+    return (
+        f"bash {shlex.quote(str(script))} --overlay {shlex.quote(overlay)} "
+        f"{pairs} --note {shlex.quote(note)}"
+    )
+
+
+def evaluate_push_ci(combined: Mapping[str, Any]) -> tuple[str, dict[str, str], list[str]]:
+    """Evaluate Forgejo combined commit statuses for post-merge push CI."""
+    all_statuses: dict[str, str] = {}
+    urls: dict[str, str] = {}
+    for entry in combined.get("statuses") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        ctx = str(entry.get("context") or "").strip()
+        if not ctx:
+            continue
+        all_statuses[ctx] = str(entry.get("status") or "").strip().lower()
+        u = str(entry.get("target_url") or "").strip()
+        if u:
+            urls[ctx] = u
+
+    combined_state = str(combined.get("state") or "").strip().lower()
+    if not all_statuses:
+        if combined_state in ("failure", "error"):
+            return "failure", {}, ["combined_status"]
+        return "pending", {}, []
+
+    push_only = {k: v for k, v in all_statuses.items() if "(push)" in k.lower()}
+    relevant = push_only if push_only else all_statuses
+    failed = [k for k, v in relevant.items() if v in ("failure", "error")]
+    pending = [k for k, v in relevant.items() if v not in ("success", "failure", "error")]
+    if failed or combined_state in ("failure", "error"):
+        failed_fmt = [f"{c} ({urls[c]})" if c in urls else c for c in (failed or ["combined_status"])]
+        return "failure", relevant, failed_fmt
+    if pending or combined_state == "pending":
+        return "pending", relevant, []
+    return "success", relevant, []
+
+
+def resolve_release_tag(
+    repo_root: Path,
+    commit_sha: str,
+    *,
+    strategy: str = "release_tag",
+    tag_prefix: str = "",
+    client: ForgejoClient | None = None,
+    repo_slug: str | None = None,
+) -> str | None:
+    """Resolve the release/describe tag pointing at commit_sha."""
+    if strategy == "none":
+        return None
+
+    tags_at_sha: list[str] = []
+    if client is not None and repo_slug:
+        try:
+            data = client.request("GET", f"repos/{repo_slug}/tags?limit=30")
+            if isinstance(data, list):
+                for item in data:
+                    if not isinstance(item, Mapping):
+                        continue
+                    commit = item.get("commit") if isinstance(item.get("commit"), Mapping) else {}
+                    if str(commit.get("sha") or "") == commit_sha:
+                        nm = str(item.get("name") or "").strip()
+                        if nm:
+                            tags_at_sha.append(nm)
+        except Exception:
+            pass
+
+    if not tags_at_sha and repo_root.is_dir():
+        _git(repo_root, "fetch", "--tags", "--quiet", "origin")
+        pt = _git(repo_root, "tag", "--points-at", commit_sha)
+        if pt.returncode == 0:
+            tags_at_sha = [ln.strip() for ln in pt.stdout.splitlines() if ln.strip()]
+
+    semver_tags = [t for t in tags_at_sha if _SEMVER_TAG_RE.match(t)]
+    if semver_tags:
+        return f"{tag_prefix}{semver_tags[0]}"
+    if tags_at_sha and strategy != "release_tag":
+        return f"{tag_prefix}{tags_at_sha[0]}"
+
+    if strategy == "describe" and repo_root.is_dir():
+        desc = _git(repo_root, "describe", "--tags", "--long", commit_sha)
+        if desc.returncode == 0 and desc.stdout.strip():
+            val = desc.stdout.strip()
+            if val.endswith("-0-g" + commit_sha[: len(val.rsplit("-g", 1)[-1])]):
+                base_tag = val.rsplit("-0-g", 1)[0]
+                return f"{tag_prefix}{base_tag}"
+            return f"{tag_prefix}{val}"
+    return None
+
+
+def _is_ancestor_in_repo(repo_dir: Path, ancestor: str, descendant: str) -> bool:
+    if not ancestor or not descendant:
+        return False
+    if ancestor == descendant or descendant.startswith(ancestor) or ancestor.startswith(descendant):
+        return True
+    if not repo_dir.is_dir():
+        return False
+    if _git(repo_dir, "merge-base", "--is-ancestor", ancestor, descendant).returncode == 0:
+        return True
+    _git(repo_dir, "fetch", "--quiet", "origin", "master")
+    return _git(repo_dir, "merge-base", "--is-ancestor", ancestor, descendant).returncode == 0
+
+
+def _extract_revision_sha(revision: str) -> str:
+    rev = (revision or "").strip()
+    m = re.search(r"sha1:([0-9a-f]{7,40})", rev, re.IGNORECASE)
+    if m:
+        return m.group(1).lower()
+    m2 = re.search(r"([0-9a-f]{40})", rev, re.IGNORECASE)
+    if m2:
+        return m2.group(1).lower()
+    return rev
+
+
+def verify_stage_rollout(
+    stage: Mapping[str, Any],
+    *,
+    kube_merge_sha: str,
+    kube_repo: Path,
+    kubectl_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> RolloutCheckResult:
+    """Read-only kubectl check of Flux Kustomization(s) and app namespace workloads."""
+    run = kubectl_runner or (lambda args: _run_cmd(["kubectl", *args], timeout=15.0))
+    targets: list[dict[str, str]] = [
+        {
+            "cluster": str(stage.get("cluster") or "bay"),
+            "kustomization": str(stage.get("kustomization") or ""),
+            "namespace": str(stage.get("namespace") or stage.get("kustomization") or ""),
+        }
+    ]
+    for extra in stage.get("also_verify") or []:
+        if isinstance(extra, Mapping) and extra.get("cluster") and extra.get("kustomization"):
+            targets.append(
+                {
+                    "cluster": str(extra["cluster"]),
+                    "kustomization": str(extra["kustomization"]),
+                    "namespace": str(extra.get("namespace") or extra["kustomization"]),
+                }
+            )
+
+    ready_notes: list[str] = []
+    pending_notes: list[str] = []
+
+    for tgt in targets:
+        ctx = tgt["cluster"]
+        ks = tgt["kustomization"]
+        ns = tgt["namespace"]
+        if not ks:
+            continue
+
+        ks_proc = run(
+            [
+                "--context",
+                ctx,
+                "-n",
+                "flux-system",
+                "get",
+                "kustomization",
+                ks,
+                "-o",
+                "json",
+                f"--request-timeout={DEFAULT_KUBECTL_TIMEOUT}",
+            ]
+        )
+        if ks_proc.returncode != 0:
+            err = (ks_proc.stderr or ks_proc.stdout or "kubectl error").strip().splitlines()[-1][:140]
+            pending_notes.append(f"{ctx}/{ks}: kubectl error ({err})")
+            continue
+        try:
+            ks_obj = json.loads(ks_proc.stdout)
+        except ValueError:
+            pending_notes.append(f"{ctx}/{ks}: invalid JSON from kubectl")
+            continue
+
+        ks_status = ks_obj.get("status") if isinstance(ks_obj.get("status"), Mapping) else {}
+        applied_rev = str(ks_status.get("lastAppliedRevision") or "")
+        applied_sha = _extract_revision_sha(applied_rev)
+        conds = ks_status.get("conditions") if isinstance(ks_status.get("conditions"), list) else []
+        ready_cond = next(
+            (c for c in conds if isinstance(c, Mapping) and c.get("type") == "Ready"),
+            None,
+        )
+        ready_status = str(ready_cond.get("status") or "") if ready_cond else ""
+        ready_reason = str(ready_cond.get("reason") or "") if ready_cond else ""
+        ready_msg = str(ready_cond.get("message") or "") if ready_cond else ""
+
+        rev_ok = _is_ancestor_in_repo(kube_repo, kube_merge_sha, applied_sha) if kube_merge_sha else bool(applied_sha)
+        if ready_status == "False" and ready_reason in _FLUX_FATAL_REASONS:
+            return RolloutCheckResult(
+                state="failed",
+                detail=f"{ctx}/ks/{ks} {ready_reason}: {ready_msg[:180]}",
+            )
+        if not rev_ok or ready_status != "True":
+            pending_notes.append(
+                f"{ctx}/ks/{ks} rev={applied_sha[:10] or 'none'} ready={ready_status or 'Unknown'} ({ready_reason or 'reconciling'})"
+            )
+            continue
+
+        # Check Deployments and StatefulSets in target namespace.
+        if ns:
+            wl_proc = run(
+                [
+                    "--context",
+                    ctx,
+                    "-n",
+                    ns,
+                    "get",
+                    "deploy,statefulset",
+                    "-o",
+                    "json",
+                    f"--request-timeout={DEFAULT_KUBECTL_TIMEOUT}",
+                ]
+            )
+            if wl_proc.returncode != 0:
+                err = (wl_proc.stderr or wl_proc.stdout or "kubectl error").strip().splitlines()[-1][:140]
+                pending_notes.append(f"{ctx}/{ns}: workload query error ({err})")
+                continue
+            try:
+                wl_items = (json.loads(wl_proc.stdout) or {}).get("items") or []
+            except ValueError:
+                pending_notes.append(f"{ctx}/{ns}: invalid workload JSON")
+                continue
+
+            unready_wls: list[str] = []
+            for item in wl_items:
+                if not isinstance(item, Mapping):
+                    continue
+                meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+                spec = item.get("spec") if isinstance(item.get("spec"), Mapping) else {}
+                st = item.get("status") if isinstance(item.get("status"), Mapping) else {}
+                desired = int(spec.get("replicas", 1) if spec.get("replicas") is not None else 1)
+                if desired <= 0:
+                    continue
+                ready_rep = int(st.get("readyReplicas") or 0)
+                updated_rep = int(st.get("updatedReplicas") or 0)
+                gen = int(meta.get("generation") or 0)
+                obs_gen = int(st.get("observedGeneration") or 0)
+                if obs_gen < gen or ready_rep < desired or updated_rep < desired:
+                    unready_wls.append(f"{meta.get('name')}({ready_rep}/{desired})")
+
+            # Check pods for crashloop / image pull failures.
+            pod_proc = run(
+                [
+                    "--context",
+                    ctx,
+                    "-n",
+                    ns,
+                    "get",
+                    "pods",
+                    "-o",
+                    "json",
+                    f"--request-timeout={DEFAULT_KUBECTL_TIMEOUT}",
+                ]
+            )
+            if pod_proc.returncode == 0:
+                try:
+                    pods = (json.loads(pod_proc.stdout) or {}).get("items") or []
+                except ValueError:
+                    pods = []
+                for pod in pods:
+                    if not isinstance(pod, Mapping):
+                        continue
+                    pname = str((pod.get("metadata") or {}).get("name") or "pod")
+                    pst = pod.get("status") if isinstance(pod.get("status"), Mapping) else {}
+                    for bucket in ("initContainerStatuses", "containerStatuses"):
+                        for cs in pst.get(bucket) or []:
+                            if not isinstance(cs, Mapping):
+                                continue
+                            waiting = (cs.get("state") or {}).get("waiting")
+                            if isinstance(waiting, Mapping):
+                                reason = str(waiting.get("reason") or "")
+                                if reason in _BAD_POD_WAITING_REASONS:
+                                    msg = str(waiting.get("message") or "")[:140]
+                                    return RolloutCheckResult(
+                                        state="failed",
+                                        detail=f"{ctx}/{ns} pod {pname}: {reason} {msg}".strip(),
+                                    )
+
+            if unready_wls:
+                pending_notes.append(f"{ctx}/{ns} rolling: {', '.join(unready_wls[:4])}")
+                continue
+
+        ready_notes.append(f"{ctx}/{ks}@{applied_sha[:10]} OK")
+
+    if pending_notes:
+        return RolloutCheckResult(state="pending", detail="; ".join(pending_notes))
+    return RolloutCheckResult(state="ready", detail="; ".join(ready_notes) or "rollout verified")
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _parse_bump_log(log_path: Path, kube_repo: Path) -> tuple[int | None, str | None, str | None]:
+    if not log_path.is_file():
+        return None, None, None
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None, None
+    pr_num: int | None = None
+    pr_url: str | None = None
+    merge_sha: str | None = None
+    for m in _PR_LINE_RE.finditer(text):
+        pr_num = int(m.group(1))
+        pr_url = m.group(2).rstrip(".,)")
+    for m in _MERGED_SHA_RE.finditer(text):
+        merge_sha = m.group(1).lower()
+    if merge_sha and len(merge_sha) < 40 and kube_repo.is_dir():
+        _git(kube_repo, "fetch", "--quiet", "origin", "master")
+        full = _git(kube_repo, "rev-parse", "--verify", merge_sha)
+        if full.returncode == 0 and full.stdout.strip():
+            merge_sha = full.stdout.strip().lower()
+    return pr_num, pr_url, merge_sha
+
+
+def _make_release_id(repo_name: str, commit_sha: str) -> str:
+    slug = re.sub(r"[^a-z0-9_-]+", "-", repo_name.lower()).strip("-")[:24] or "repo"
+    return f"{slug}-{commit_sha[:8]}"
+
+
+class ReleaseWatcher:
+    """Deterministic post-merge CI, kube-lvl47 deploy, and Flux rollout controller."""
+
+    def __init__(
+        self,
+        ledger: FactoryLedger,
+        *,
+        herdr: HerdrClient | None = None,
+        config_path: Path | None = None,
+        kube_repo_override: Path | None = None,
+        client_factory: Callable[[str], ForgejoClient] | None = None,
+        kubectl_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+        deploy_launcher: Callable[[ReleaseRecord, dict[str, Any], Path, Path], int] | None = None,
+        poll_interval: float = DEFAULT_RELEASE_POLL_INTERVAL,
+        autodeploy_timeout: float = DEFAULT_AUTODEPLOY_TIMEOUT,
+        rollout_timeout: float = DEFAULT_ROLLOUT_TIMEOUT,
+        dry_run: bool = False,
+    ) -> None:
+        self.ledger = ledger
+        self.herdr = herdr or HerdrClient(dry_run=dry_run)
+        self.config_path = config_path
+        self.kube_repo_override = kube_repo_override
+        self._client_factory = client_factory
+        self._kubectl_runner = kubectl_runner
+        self._deploy_launcher = deploy_launcher
+        self.poll_interval = poll_interval
+        self.autodeploy_timeout = autodeploy_timeout
+        self.rollout_timeout = rollout_timeout
+        self.dry_run = dry_run
+        self._clients: dict[str, ForgejoClient] = {}
+        self._last_tick_mono: float = 0.0
+
+    def _state_logs_dir(self) -> Path:
+        base = self.ledger.db_path.parent if self.ledger.db_path else DEFAULT_DB_PATH.parent
+        d = base / "release-logs"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _get_client(self, api_base: str) -> ForgejoClient:
+        key = api_base.rstrip("/")
+        if key not in self._clients:
+            if self._client_factory is not None:
+                self._clients[key] = self._client_factory(key)
+            else:
+                self._clients[key] = ForgejoClient(key, load_forgejo_token())
+        return self._clients[key]
+
+    def _resolve_repo_api(self, repo_root: Path, existing_slug: str | None = None) -> tuple[str, str]:
+        url_proc = _git(repo_root, "remote", "get-url", "origin")
+        if url_proc.returncode != 0 or not url_proc.stdout.strip():
+            raise RuntimeError(f"Cannot resolve origin remote for {repo_root}")
+        return parse_forgejo_remote(url_proc.stdout.strip(), repo_override=existing_slug)
+
+    def _notify_once(
+        self,
+        rel: ReleaseRecord,
+        key: str,
+        title: str,
+        body: str,
+        *,
+        sound: str = "request",
+    ) -> ReleaseRecord:
+        if rel.last_notified_key == key:
+            return rel
+        try:
+            self.herdr.notification_show(title, body=body, sound=sound)
+        except Exception:
+            pass
+        return self.ledger.update_release(rel.release_id, last_notified_key=key)
+
+    def track_release(
+        self,
+        repo_path: str | Path,
+        commit_sha: str | None = None,
+        *,
+        lane_id: str | None = None,
+        issue_id: str | None = None,
+        pr_number: int | None = None,
+        pr_url: str | None = None,
+        force: bool = False,
+    ) -> ReleaseRecord | None:
+        """Create (or return existing) release record for a merged default-branch commit."""
+        policy = resolve_repo_policy(repo_path)
+        if not policy.has_ci and not force:
+            return None
+        repo_root = Path(policy.repo_root)
+        sha = (commit_sha or "").strip()
+        if not sha:
+            rev = _git(repo_root, "rev-parse", f"origin/{policy.default_branch}")
+            if rev.returncode != 0 or not rev.stdout.strip():
+                rev = _git(repo_root, "rev-parse", "HEAD")
+            sha = rev.stdout.strip()
+        if not sha:
+            raise RuntimeError(f"Could not resolve commit SHA in {repo_root}")
+
+        existing = self.ledger.find_release_by_commit(policy.repo_name, sha)
+        if existing is not None:
+            return existing
+
+        repo_slug: str | None = None
+        try:
+            _, repo_slug = self._resolve_repo_api(repo_root)
+        except Exception:
+            repo_slug = None
+
+        target = resolve_deploy_target(
+            policy.repo_name,
+            config_path=self.config_path,
+            kube_repo_override=self.kube_repo_override,
+        )
+        risk_flags = detect_risk_flags(repo_root, sha)
+        release_id = _make_release_id(policy.repo_name, sha)
+        if self.ledger.get_release(release_id) is not None:
+            release_id = f"{release_id}-{int(time.time()) % 10000}"
+
+        rel = self.ledger.create_release(
+            release_id=release_id,
+            lane_id=lane_id,
+            issue_id=issue_id,
+            repo_root=str(repo_root),
+            repo_name=policy.repo_name,
+            repo_slug=repo_slug,
+            base_branch=policy.default_branch,
+            commit_sha=sha,
+            pr_number=pr_number,
+            pr_url=pr_url,
+            status="post_merge_ci",
+            ci_state="pending",
+            risk_flags=risk_flags,
+            stages=target.stages,
+            deploy_mode=target.deploy_mode,
+        )
+        self.ledger.record_event(
+            "release_tracked",
+            {
+                "release_id": rel.release_id,
+                "repo_name": rel.repo_name,
+                "commit_sha": rel.commit_sha,
+                "deploy_mode": rel.deploy_mode,
+                "stages": len(rel.stages),
+                "risk_flags": rel.risk_flags,
+            },
+            lane_id=lane_id,
+        )
+        return rel
+
+    def find_release(self, target: str) -> ReleaseRecord | None:
+        direct = self.ledger.get_release(target)
+        if direct is not None:
+            return direct
+        for rel in self.ledger.list_releases(active_only=False):
+            if rel.lane_id == target or rel.issue_id == target or rel.commit_sha.startswith(target):
+                return rel
+        return None
+
+    def approve_deploy(self, target: str) -> ReleaseRecord:
+        """Start background kube-lvl47 bump-image.sh deployment for the release's current stage."""
+        rel = self.find_release(target)
+        if rel is None:
+            raise KeyError(f"Unknown release: {target}")
+        if rel.status not in ("await_deploy_approval", "deploy_failed"):
+            raise RuntimeError(
+                f"Release {rel.release_id} is in status {rel.status!r}; expected 'await_deploy_approval' or 'deploy_failed'."
+            )
+        stage = rel.current_stage
+        if stage is None:
+            raise RuntimeError(f"Release {rel.release_id} has no deploy stage at index {rel.current_stage_idx}.")
+        if not rel.tag:
+            raise RuntimeError(f"Release {rel.release_id} has no resolved tag to deploy.")
+
+        resolved = resolve_deploy_target(
+            rel.repo_name,
+            config_path=self.config_path,
+            kube_repo_override=self.kube_repo_override,
+        )
+        kube_repo = resolved.kube_repo
+        overlay = str(stage.get("overlay") or "")
+        images = [str(i) for i in (stage.get("images") or []) if str(i).strip()]
+        if not overlay or not images:
+            raise RuntimeError(f"Stage {stage.get('name')} is missing overlay or images.")
+
+        prev_pins = read_overlay_pins(kube_repo, overlay, images)
+        rollback_cmd = build_rollback_command(
+            kube_repo,
+            overlay,
+            prev_pins,
+            repo_name=rel.repo_name,
+            failed_tag=rel.tag,
+        )
+
+        logs_dir = self._state_logs_dir()
+        log_path = logs_dir / f"{rel.release_id}-stage{rel.current_stage_idx}.log"
+        exit_path = Path(str(log_path) + ".exit")
+        try:
+            exit_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        if self._deploy_launcher is not None:
+            pid = self._deploy_launcher(rel, stage, kube_repo, log_path)
+        else:
+            pid = self._spawn_bump_script(rel, stage, kube_repo, log_path, exit_path)
+
+        rel = self.ledger.update_release(
+            rel.release_id,
+            status="deploying",
+            deploy_pid=pid,
+            deploy_log_path=str(log_path),
+            previous_pins=prev_pins,
+            rollback_cmd=rollback_cmd,
+            error_summary=None,
+            rollout_detail=f"Running bump-image.sh for {overlay} ({rel.tag})",
+        )
+        self.ledger.record_event(
+            "release_deploy_started",
+            {
+                "release_id": rel.release_id,
+                "stage": stage.get("name"),
+                "overlay": overlay,
+                "tag": rel.tag,
+                "pid": pid,
+                "log_path": str(log_path),
+            },
+            lane_id=rel.lane_id,
+        )
+        return rel
+
+    def _spawn_bump_script(
+        self,
+        rel: ReleaseRecord,
+        stage: Mapping[str, Any],
+        kube_repo: Path,
+        log_path: Path,
+        exit_path: Path,
+    ) -> int:
+        script = kube_repo / "scripts/bump-image.sh"
+        if not script.is_file():
+            raise RuntimeError(f"kube-lvl47 bump script not found: {script}")
+        overlay = str(stage["overlay"])
+        images = [str(i) for i in stage["images"]]
+        note = f"factory release {rel.release_id}: {rel.repo_name}@{rel.commit_sha[:12]} ({rel.tag})"
+        cmd_parts = [
+            "bash",
+            str(script),
+            "--overlay",
+            overlay,
+            *[f"{img}={rel.tag}" for img in images],
+            "--no-flux-wait",
+            "--note",
+            note,
+        ]
+        quoted_cmd = " ".join(shlex.quote(p) for p in cmd_parts)
+        wrapper = f"{quoted_cmd}; rc=$?; printf '%s\\n' \"$rc\" > {shlex.quote(str(exit_path))}; exit \"$rc\""
+        log_file = log_path.open("w", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(
+                ["bash", "-c", wrapper],
+                cwd=str(kube_repo),
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            return int(proc.pid)
+        finally:
+            log_file.close()
+
+    def skip_release(self, target: str, *, reason: str = "skipped_by_user") -> ReleaseRecord:
+        rel = self.find_release(target)
+        if rel is None:
+            raise KeyError(f"Unknown release: {target}")
+        updated = self.ledger.update_release(
+            rel.release_id,
+            status="skipped",
+            rollout_detail=reason,
+            completed_at=time.time(),
+        )
+        self.ledger.record_event(
+            "release_skipped",
+            {"release_id": rel.release_id, "reason": reason},
+            lane_id=rel.lane_id,
+        )
+        return updated
+
+    def recheck_release(self, target: str) -> ReleaseRecord:
+        rel = self.find_release(target)
+        if rel is None:
+            raise KeyError(f"Unknown release: {target}")
+        if rel.status == "ci_failed":
+            next_status = "post_merge_ci"
+            updates: dict[str, Any] = {
+                "status": next_status,
+                "ci_state": "pending",
+                "failed_checks": [],
+                "error_summary": None,
+                "last_notified_key": None,
+            }
+        elif rel.status == "rollout_failed":
+            next_status = "verifying_rollout"
+            updates = {
+                "status": next_status,
+                "error_summary": None,
+                "last_notified_key": None,
+            }
+        elif rel.status == "deploy_failed":
+            next_status = "await_deploy_approval"
+            updates = {
+                "status": next_status,
+                "error_summary": None,
+                "last_notified_key": None,
+            }
+        else:
+            return rel
+        updated = self.ledger.update_release(rel.release_id, **updates)
+        self.ledger.record_event(
+            "release_recheck",
+            {"release_id": rel.release_id, "to_status": next_status},
+            lane_id=rel.lane_id,
+        )
+        return updated
+
+    def _stage_elapsed_seconds(self, rel: ReleaseRecord, event_kinds: tuple[str, ...]) -> float:
+        anchor = rel.created_at
+        try:
+            for kind in event_kinds:
+                for ev in self.ledger.list_events(lane_id=rel.lane_id, kind=kind):
+                    if ev.payload.get("release_id") == rel.release_id and ev.created_at > anchor:
+                        anchor = ev.created_at
+        except Exception:
+            pass
+        return max(0.0, time.time() - anchor)
+
+    def _enter_stage(self, rel: ReleaseRecord, stage_idx: int) -> ReleaseRecord:
+        if stage_idx >= len(rel.stages):
+            rel = self.ledger.update_release(
+                rel.release_id,
+                status="deployed",
+                completed_at=time.time(),
+                error_summary=None,
+            )
+            rel = self._notify_once(
+                rel,
+                f"deployed:{rel.tag or rel.commit_sha[:8]}",
+                f"Deployed: {rel.repo_name} {rel.tag or rel.commit_sha[:8]}",
+                f"All {len(rel.stages)} stage(s) healthy. {rel.rollout_detail or ''}".strip(),
+                sound="done",
+            )
+            return rel
+
+        stage = rel.stages[stage_idx]
+        self.ledger.record_event(
+            "release_stage_entered",
+            {"release_id": rel.release_id, "stage_idx": stage_idx, "stage": stage.get("name")},
+            lane_id=rel.lane_id,
+        )
+        if stage.get("auto_deploy"):
+            return self.ledger.update_release(
+                rel.release_id,
+                current_stage_idx=stage_idx,
+                status="watching_autodeploy",
+                deploy_mode="auto_watch",
+                kube_pr_number=None,
+                kube_pr_url=None,
+                kube_merge_sha=None,
+                rollout_detail=f"Watching auto-deploy PR for {stage.get('overlay')} ({rel.tag})",
+            )
+
+        rel = self.ledger.update_release(
+            rel.release_id,
+            current_stage_idx=stage_idx,
+            status="await_deploy_approval",
+            deploy_mode="manual",
+            kube_pr_number=None,
+            kube_pr_url=None,
+            kube_merge_sha=None,
+            rollout_detail=f"Ready for {stage.get('name')} ({stage.get('overlay')})",
+        )
+        flags_txt = f" | risk: {', '.join(rel.risk_flags)}" if rel.risk_flags else " | no risk flags"
+        hold_txt = " [auto-deploy on hold]" if stage.get("hold") else ""
+        stage_label = f"{stage.get('name')} ({stage_idx + 1}/{len(rel.stages)})"
+        body = (
+            f"{rel.repo_name} {rel.tag or rel.commit_sha[:8]} CI green → {stage.get('overlay')} "
+            f"[{stage_label}]{hold_txt}{flags_txt}. "
+            f"Run: factory-ctl release deploy {rel.release_id} (or press 'd' in Releases tab)"
+        )
+        return self._notify_once(
+            rel,
+            f"approve:{stage_idx}:{rel.tag or rel.commit_sha[:8]}",
+            f"Deploy ready: {rel.repo_name} {rel.tag or rel.commit_sha[:8]}",
+            body,
+            sound="request",
+        )
+
+    def _tick_post_merge_ci(self, rel: ReleaseRecord) -> ReleaseRecord:
+        repo_root = Path(rel.repo_root)
+        try:
+            api_base, slug = self._resolve_repo_api(repo_root, rel.repo_slug)
+            client = self._get_client(api_base)
+            combined = client.get_commit_status(slug, rel.commit_sha)
+        except Exception as exc:
+            return self.ledger.update_release(rel.release_id, rollout_detail=f"CI poll retry: {str(exc)[:120]}")
+
+        ci_state, checks_map, failed = evaluate_push_ci(combined)
+        if ci_state == "failure":
+            summary = f"Post-merge CI failed: {', '.join(failed[:3])}"
+            rel = self.ledger.update_release(
+                rel.release_id,
+                repo_slug=slug,
+                status="ci_failed",
+                ci_state="failure",
+                ci_checks=checks_map,
+                failed_checks=failed,
+                error_summary=summary,
+            )
+            return self._notify_once(
+                rel,
+                f"ci_failed:{rel.commit_sha[:12]}",
+                f"Post-merge CI failed: {rel.repo_name}",
+                f"{summary} | Recheck after rerun: factory-ctl release recheck {rel.release_id}",
+                sound="request",
+            )
+
+        if ci_state != "success":
+            pending_cnt = sum(1 for v in checks_map.values() if v not in ("success", "failure", "error"))
+            detail = (
+                f"Waiting for push CI ({len(checks_map) - pending_cnt}/{len(checks_map)} green)"
+                if checks_map
+                else "Waiting for post-merge CI statuses"
+            )
+            return self.ledger.update_release(
+                rel.release_id,
+                repo_slug=slug,
+                ci_state="pending",
+                ci_checks=checks_map,
+                rollout_detail=detail,
+            )
+
+        # CI is green! Refresh deploy target & resolve tag if needed.
+        target = resolve_deploy_target(
+            rel.repo_name,
+            config_path=self.config_path,
+            kube_repo_override=self.kube_repo_override,
+        )
+        stages = rel.stages or target.stages
+        if not stages:
+            return self.ledger.update_release(
+                rel.release_id,
+                repo_slug=slug,
+                status="ci_green",
+                ci_state="success",
+                ci_checks=checks_map,
+                rollout_detail=f"Post-merge CI green ({len(checks_map)} checks); no kube-lvl47 target",
+                completed_at=time.time(),
+            )
+
+        tag_prefix = str(stages[0].get("tag_prefix") or "")
+        tag = rel.tag or resolve_release_tag(
+            repo_root,
+            rel.commit_sha,
+            strategy=target.tag_strategy,
+            tag_prefix=tag_prefix,
+            client=client,
+            repo_slug=slug,
+        )
+        if not tag:
+            return self.ledger.update_release(
+                rel.release_id,
+                repo_slug=slug,
+                ci_state="success",
+                ci_checks=checks_map,
+                stages=stages,
+                rollout_detail=f"CI green; waiting for {target.tag_strategy} on {rel.commit_sha[:10]}",
+            )
+
+        rel = self.ledger.update_release(
+            rel.release_id,
+            repo_slug=slug,
+            ci_state="success",
+            ci_checks=checks_map,
+            tag=tag,
+            stages=stages,
+            error_summary=None,
+        )
+        return self._enter_stage(rel, rel.current_stage_idx)
+
+    def _tick_watching_autodeploy(self, rel: ReleaseRecord) -> ReleaseRecord:
+        stage = rel.current_stage
+        if stage is None:
+            return self._enter_stage(rel, len(rel.stages))
+
+        target = resolve_deploy_target(
+            rel.repo_name,
+            config_path=self.config_path,
+            kube_repo_override=self.kube_repo_override,
+        )
+        kube_repo = target.kube_repo
+        overlay = str(stage.get("overlay") or "")
+        images = [str(i) for i in (stage.get("images") or [])]
+        tag = rel.tag or ""
+        marker_snippets = [f"auto-deploy: {overlay} {img}={tag}" for img in images]
+
+        try:
+            api_base, kube_slug = self._resolve_repo_api(kube_repo)
+            client = self._get_client(api_base)
+            closed_prs = client.list_pulls(kube_slug, state="closed", limit=30)
+            open_prs = client.list_pulls(kube_slug, state="open", limit=30)
+        except Exception as exc:
+            return self.ledger.update_release(
+                rel.release_id,
+                rollout_detail=f"Auto-deploy poll retry: {str(exc)[:120]}",
+            )
+
+        def _matches(pr: Mapping[str, Any]) -> bool:
+            body = str(pr.get("body") or "")
+            title = str(pr.get("title") or "")
+            hay = f"{title}\n{body}"
+            return any(snip in hay for snip in marker_snippets)
+
+        for pr in closed_prs:
+            if pr.get("merged") and _matches(pr):
+                merge_sha = str(pr.get("merge_commit_sha") or "")
+                pr_num = int(pr["number"])
+                pr_url = str(pr.get("html_url") or "")
+                prev_pins = read_overlay_pins(kube_repo, overlay, images)
+                return self.ledger.update_release(
+                    rel.release_id,
+                    status="verifying_rollout",
+                    kube_pr_number=pr_num,
+                    kube_pr_url=pr_url,
+                    kube_merge_sha=merge_sha,
+                    previous_pins=prev_pins,
+                    rollout_detail=f"Auto-deploy PR #{pr_num} merged ({merge_sha[:10]}); verifying Flux rollout",
+                )
+
+        for pr in open_prs:
+            if _matches(pr):
+                pr_num = int(pr["number"])
+                pr_url = str(pr.get("html_url") or "")
+                return self.ledger.update_release(
+                    rel.release_id,
+                    kube_pr_number=pr_num,
+                    kube_pr_url=pr_url,
+                    rollout_detail=f"Auto-deploy PR #{pr_num} open; waiting for merge",
+                )
+
+        if self._stage_elapsed_seconds(rel, ("release_stage_entered", "release_recheck")) > self.autodeploy_timeout:
+            summary = f"Auto-deploy PR for {overlay} ({tag}) not merged within {int(self.autodeploy_timeout // 60)}m"
+            rel = self.ledger.update_release(
+                rel.release_id,
+                status="deploy_failed",
+                error_summary=summary,
+            )
+            return self._notify_once(
+                rel,
+                f"autodeploy_timeout:{rel.current_stage_idx}:{tag}",
+                f"Auto-deploy stalled: {rel.repo_name} {tag}",
+                summary,
+                sound="request",
+            )
+        return rel
+
+    def _tick_deploying(self, rel: ReleaseRecord) -> ReleaseRecord:
+        log_path = Path(rel.deploy_log_path) if rel.deploy_log_path else None
+        exit_path = Path(str(log_path) + ".exit") if log_path else None
+        exit_code: int | None = None
+        if exit_path and exit_path.is_file():
+            try:
+                raw = exit_path.read_text(encoding="utf-8").strip()
+                if raw:
+                    exit_code = int(raw.splitlines()[-1])
+            except (OSError, ValueError):
+                exit_code = None
+
+        if exit_code is None and _pid_alive(rel.deploy_pid):
+            return rel
+
+        target = resolve_deploy_target(
+            rel.repo_name,
+            config_path=self.config_path,
+            kube_repo_override=self.kube_repo_override,
+        )
+        pr_num, pr_url, merge_sha = (
+            _parse_bump_log(log_path, target.kube_repo) if log_path else (None, None, None)
+        )
+
+        if exit_code is not None and exit_code != 0:
+            tail = ""
+            if log_path and log_path.is_file():
+                lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                tail = lines[-1][:180] if lines else ""
+            summary = f"bump-image.sh exited {exit_code}: {tail}" if tail else f"bump-image.sh exited {exit_code}"
+            rel = self.ledger.update_release(
+                rel.release_id,
+                status="deploy_failed",
+                deploy_pid=None,
+                kube_pr_number=pr_num or rel.kube_pr_number,
+                kube_pr_url=pr_url or rel.kube_pr_url,
+                error_summary=summary,
+            )
+            return self._notify_once(
+                rel,
+                f"deploy_failed:{rel.current_stage_idx}:{exit_code}",
+                f"Deploy failed: {rel.repo_name} {rel.tag or ''}".strip(),
+                f"{summary} (log: {log_path})",
+                sound="request",
+            )
+
+        if not merge_sha:
+            # Check if bump-image exited 0 with "nothing to change" (already pinned).
+            if log_path and log_path.is_file():
+                txt = log_path.read_text(encoding="utf-8", errors="replace").lower()
+                if "nothing to change" in txt or "already at" in txt:
+                    return self._enter_stage(
+                        self.ledger.update_release(
+                            rel.release_id,
+                            deploy_pid=None,
+                            rollout_detail=f"Overlay already pinned at {rel.tag}",
+                        ),
+                        rel.current_stage_idx + 1,
+                    )
+            summary = f"bump-image.sh finished without merge SHA (log: {log_path})"
+            rel = self.ledger.update_release(
+                rel.release_id,
+                status="deploy_failed",
+                deploy_pid=None,
+                kube_pr_number=pr_num or rel.kube_pr_number,
+                kube_pr_url=pr_url or rel.kube_pr_url,
+                error_summary=summary,
+            )
+            return self._notify_once(
+                rel,
+                f"deploy_no_sha:{rel.current_stage_idx}",
+                f"Deploy incomplete: {rel.repo_name}",
+                summary,
+                sound="request",
+            )
+
+        self.ledger.record_event(
+            "release_rollout_started",
+            {
+                "release_id": rel.release_id,
+                "stage_idx": rel.current_stage_idx,
+                "kube_merge_sha": merge_sha,
+            },
+            lane_id=rel.lane_id,
+        )
+        return self.ledger.update_release(
+            rel.release_id,
+            status="verifying_rollout",
+            deploy_pid=None,
+            kube_pr_number=pr_num or rel.kube_pr_number,
+            kube_pr_url=pr_url or rel.kube_pr_url,
+            kube_merge_sha=merge_sha,
+            rollout_detail=f"kube-lvl47 PR #{pr_num or '?'} merged ({merge_sha[:10]}); verifying Flux & workloads",
+        )
+
+    def _tick_verifying_rollout(self, rel: ReleaseRecord) -> ReleaseRecord:
+        stage = rel.current_stage
+        if stage is None:
+            return self._enter_stage(rel, len(rel.stages))
+
+        target = resolve_deploy_target(
+            rel.repo_name,
+            config_path=self.config_path,
+            kube_repo_override=self.kube_repo_override,
+        )
+        res = verify_stage_rollout(
+            stage,
+            kube_merge_sha=rel.kube_merge_sha or "",
+            kube_repo=target.kube_repo,
+            kubectl_runner=self._kubectl_runner,
+        )
+        if res.state == "ready":
+            rel = self.ledger.update_release(rel.release_id, rollout_detail=res.detail, error_summary=None)
+            return self._enter_stage(rel, rel.current_stage_idx + 1)
+
+        if res.state == "failed":
+            rollback_hint = f" | Rollback: {rel.rollback_cmd}" if rel.rollback_cmd else ""
+            rel = self.ledger.update_release(
+                rel.release_id,
+                status="rollout_failed",
+                rollout_detail=res.detail,
+                error_summary=res.detail,
+            )
+            return self._notify_once(
+                rel,
+                f"rollout_failed:{rel.current_stage_idx}:{res.detail[:60]}",
+                f"Rollout FAILED: {rel.repo_name} {rel.tag or ''}".strip(),
+                f"{res.detail}{rollback_hint}",
+                sound="request",
+            )
+
+        # Still pending — check bounded rollout timeout against stage/deploy start (not updated_at).
+        if self._stage_elapsed_seconds(rel, ("release_deploy_started", "release_rollout_started", "release_recheck")) > self.rollout_timeout:
+            summary = f"Rollout timed out after {int(self.rollout_timeout // 60)}m: {res.detail}"
+            rollback_hint = f" | Rollback: {rel.rollback_cmd}" if rel.rollback_cmd else ""
+            rel = self.ledger.update_release(
+                rel.release_id,
+                status="rollout_failed",
+                rollout_detail=res.detail,
+                error_summary=summary,
+            )
+            return self._notify_once(
+                rel,
+                f"rollout_timeout:{rel.current_stage_idx}",
+                f"Rollout timed out: {rel.repo_name} {rel.tag or ''}".strip(),
+                f"{summary}{rollback_hint}",
+                sound="request",
+            )
+
+        if rel.rollout_detail != res.detail:
+            return self.ledger.update_release(rel.release_id, rollout_detail=res.detail)
+        return rel
+
+    def tick_release(self, rel: ReleaseRecord) -> ReleaseRecord:
+        if rel.status == "post_merge_ci":
+            return self._tick_post_merge_ci(rel)
+        if rel.status == "watching_autodeploy":
+            return self._tick_watching_autodeploy(rel)
+        if rel.status == "deploying":
+            return self._tick_deploying(rel)
+        if rel.status == "verifying_rollout":
+            return self._tick_verifying_rollout(rel)
+        return rel
+
+    def tick_all(self, *, force: bool = False) -> list[ReleaseRecord]:
+        if self.dry_run and self._client_factory is None and self._kubectl_runner is None:
+            return []
+        now_mono = time.monotonic()
+        if not force and self._last_tick_mono and (now_mono - self._last_tick_mono) < self.poll_interval:
+            return []
+        self._last_tick_mono = now_mono
+        updated: list[ReleaseRecord] = []
+        for rel in self.ledger.list_releases(active_only=True):
+            if rel.status in ("post_merge_ci", "watching_autodeploy", "deploying", "verifying_rollout"):
+                updated.append(self.tick_release(rel))
+        return updated
+
+
+def render_releases_board(releases: list[ReleaseRecord], *, width: int | None = None) -> str:
+    """Render a compact text table of tracked releases for CLI output."""
+    header = "=== FACTORY RELEASES ==="
+    col_hdr = f"{'RELEASE':<24} {'REPO':<16} {'TAG/SHA':<14} {'STATUS':<22} {'STAGE':<14} DETAIL"
+    div = "-" * (min(width, 118) if width else 118)
+    lines = [header, "", col_hdr, div]
+    if not releases:
+        lines.append("(no tracked releases yet — run: factory-ctl release track <repo> [sha])")
+        return "\n".join(lines)
+    for rel in releases:
+        tag_or_sha = rel.tag or rel.commit_sha[:10]
+        st = rel.current_stage
+        stage_str = (
+            f"{st.get('name', '?')}({rel.current_stage_idx + 1}/{len(rel.stages)})"
+            if st and rel.stages
+            else "-"
+        )
+        detail = (rel.error_summary or rel.rollout_detail or "").replace("\r", " ").replace("\n", " ")
+        if rel.risk_flags and rel.status == "await_deploy_approval":
+            detail = f"[risk: {','.join(rel.risk_flags)}] {detail}"
+        row = (
+            f"{rel.release_id[:24]:<24} {rel.repo_name[:16]:<16} {tag_or_sha[:14]:<14} "
+            f"{rel.status[:22]:<22} {stage_str[:14]:<14} {detail[:48]}"
+        )
+        lines.append(row[:width] if width else row)
+    return "\n".join(lines)

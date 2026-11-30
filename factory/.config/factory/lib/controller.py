@@ -34,6 +34,7 @@ from .jev_questions import (
     FactoryJevRouter,
 )
 from .ledger import FactoryLedger, LaneRecord, PiTeamRunAdapter
+from .releases import ReleaseWatcher
 from .repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy
 from .stats import (
     SIDEBAR_STALE_IDLE_SECONDS,
@@ -261,6 +262,7 @@ class FactoryController:
         cleanup_auditor: Callable[..., dict[str, Any]] | None = None,
         experiments_config_path: Path | None = None,
         agy_brain_dir: Path | None = None,
+        release_watcher: ReleaseWatcher | None = None,
     ) -> None:
         self.ledger = ledger or FactoryLedger()
         self.herdr = herdr or HerdrClient(dry_run=dry_run)
@@ -272,6 +274,11 @@ class FactoryController:
         self.cleanup_auditor = cleanup_auditor or run_cleanup_audit
         self.experiments_config_path = experiments_config_path
         self.agy_brain_dir = agy_brain_dir
+        self.releases = release_watcher or ReleaseWatcher(
+            self.ledger,
+            herdr=self.herdr,
+            dry_run=dry_run,
+        )
         self._sidebar_meta_cache: dict[str, tuple[str, str, float]] = {}
         self._lane_idle_since: dict[str, tuple[float, float]] = {}
 
@@ -1880,6 +1887,20 @@ class FactoryController:
                         failure_category="wiki_lock_timeout",
                     )
                 self.ledger.finish_open_agent_tasks(lane.lane_id, stage="deliver", status="completed", outcome="delivered")
+                if lane.delivery_mode == "deliver":
+                    merged_sha = str(delivery.get("merge_commit_sha") or delivery.get("commit_sha") or "").strip()
+                    if merged_sha:
+                        try:
+                            self.releases.track_release(
+                                lane.repo_root,
+                                merged_sha,
+                                lane_id=lane.lane_id,
+                                issue_id=lane.issue_id,
+                                pr_number=int(delivery["pr_number"]) if delivery.get("pr_number") else None,
+                                pr_url=str(delivery.get("pr_url") or "") or None,
+                            )
+                        except Exception:
+                            pass
                 lane = self.ledger.update_lane(lane.lane_id, stage="closeout", status="RUN", blocker_summary=None)
                 self.ledger.record_event(
                     "stage_transition",
@@ -2343,6 +2364,10 @@ class FactoryController:
         for lane in self.ledger.list_lanes(active_only=False):
             if lane.status == "DONE" and lane.stage == "done":
                 updated.append(self._process_done_cleanup(lane))
+        try:
+            self.releases.tick_all()
+        except Exception:
+            pass
         self._publish_sidebar_stats(agent_statuses=statuses)
         return updated
 

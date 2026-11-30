@@ -1,0 +1,171 @@
+{
+  "version": 1,
+  "kube_repo": "~/code/kube-lvl47",
+  "auto_deploy_file": "deploy/auto-deploy.yaml",
+  "targets": {
+    "news-writer": {
+      "tag_strategy": "release_tag",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "news-writer/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "news-writer",
+          "namespace": "news-writer",
+          "images": [
+            "news-writer-ai",
+            "news-writer-backend",
+            "news-writer-parser",
+            "news-writer-frontend"
+          ]
+        }
+      ]
+    },
+    "scenario-writer": {
+      "tag_strategy": "release_tag",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "scenario-writer/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "scenario-writer",
+          "namespace": "scenario-writer",
+          "images": [
+            "scenario-writer-backend",
+            "scenario-writer-frontend"
+          ]
+        }
+      ]
+    },
+    "stills-bank": {
+      "tag_strategy": "release_tag",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "news-writer/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "news-writer",
+          "namespace": "news-writer",
+          "images": [
+            "stills-api"
+          ]
+        }
+      ]
+    },
+    "news-backend": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "lensignal-bay",
+          "overlay": "news/overlays/lensignal",
+          "cluster": "bay",
+          "kustomization": "lensignal",
+          "namespace": "lensignal-news",
+          "images": [
+            "news-backend"
+          ],
+          "also_verify": [
+            {
+              "cluster": "vas",
+              "kustomization": "lensignal",
+              "namespace": "lensignal-news"
+            }
+          ]
+        },
+        {
+          "name": "nevskiysignal-bay",
+          "overlay": "news/overlays/nevskiysignal",
+          "cluster": "bay",
+          "kustomization": "nevskiysignal",
+          "namespace": "nevskiysignal-news",
+          "images": [
+            "news-backend"
+          ],
+          "also_verify": [
+            {
+              "cluster": "vas",
+              "kustomization": "nevskiysignal",
+              "namespace": "nevskiysignal-news"
+            }
+          ]
+        }
+      ]
+    },
+    "news-frontend": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "lensignal-bay",
+          "overlay": "news/overlays/lensignal",
+          "cluster": "bay",
+          "kustomization": "lensignal",
+          "namespace": "lensignal-news",
+          "images": [
+            "lo-news-frontend"
+          ],
+          "also_verify": [
+            {
+              "cluster": "vas",
+              "kustomization": "lensignal",
+              "namespace": "lensignal-news"
+            }
+          ]
+        },
+        {
+          "name": "nevskiysignal-bay",
+          "overlay": "news/overlays/nevskiysignal",
+          "cluster": "bay",
+          "kustomization": "nevskiysignal",
+          "namespace": "nevskiysignal-news",
+          "images": [
+            "spb-news-frontend"
+          ],
+          "also_verify": [
+            {
+              "cluster": "vas",
+              "kustomization": "nevskiysignal",
+              "namespace": "nevskiysignal-news"
+            }
+          ]
+        }
+      ]
+    },
+    "statsboard": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "stats/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "stats-prod",
+          "namespace": "stats-prod",
+          "images": [
+            "statsboards-backend"
+          ],
+          "also_verify": [
+            {
+              "cluster": "vas",
+              "kustomization": "stats-prod",
+              "namespace": "stats-prod"
+            }
+          ]
+        }
+      ]
+    },
+    "xls-bridge": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "xls-bridge-relay/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "xls-bridge-relay",
+          "namespace": "xls-bridge-relay",
+          "images": [
+            "xls-bridge-relay"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -49,6 +49,7 @@ from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.hq_tui import _live_terminal_size, run_hq_tui  # noqa: E402
 from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
 from lib.ledger import FactoryLedger, LaneRecord  # noqa: E402
+from lib.releases import ReleaseWatcher, render_releases_board, resolve_deploy_target  # noqa: E402
 from lib.repo_policy import resolve_repo_policy  # noqa: E402
 from lib.stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_stats  # noqa: E402
 from lib.telemetry import DEFAULT_AGY_BRAIN_DIR  # noqa: E402
@@ -580,6 +581,76 @@ def cmd_deliver_pr(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_release(args: argparse.Namespace) -> int:
+    ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+    watcher = ReleaseWatcher(
+        ledger,
+        herdr=HerdrClient(dry_run=bool(args.dry_run)),
+        dry_run=bool(args.dry_run),
+    )
+    action = args.release_cmd
+    if action == "list":
+        rels = ledger.list_releases(active_only=bool(args.active_only))
+        if args.json:
+            print(json.dumps([r.to_dict() for r in rels], indent=2))
+        else:
+            print(render_releases_board(rels))
+        return 0
+    if action == "track":
+        rel = watcher.track_release(
+            args.repo,
+            args.sha,
+            force=bool(args.force),
+        )
+        if rel is None:
+            print(json.dumps({"tracked": False, "reason": "repo has no CI (use --force to track anyway)"}, indent=2))
+            return 0
+        if args.tick:
+            rel = watcher.tick_release(rel)
+        print(json.dumps(rel.to_dict(), indent=2))
+        return 0
+    if action == "deploy":
+        rel = watcher.approve_deploy(args.release)
+        print(json.dumps(rel.to_dict(), indent=2))
+        return 0
+    if action == "skip":
+        rel = watcher.skip_release(args.release, reason=args.reason)
+        print(json.dumps(rel.to_dict(), indent=2))
+        return 0
+    if action == "recheck":
+        rel = watcher.recheck_release(args.release)
+        if args.tick:
+            rel = watcher.tick_release(rel)
+        print(json.dumps(rel.to_dict(), indent=2))
+        return 0
+    if action == "tick":
+        updated = watcher.tick_all(force=True)
+        print(json.dumps([r.to_dict() for r in updated], indent=2))
+        return 0
+    if action == "targets":
+        target_name = args.repo
+        if Path(target_name).exists():
+            try:
+                target_name = resolve_repo_policy(target_name).repo_name
+            except Exception:
+                pass
+        res = resolve_deploy_target(target_name)
+        print(
+            json.dumps(
+                {
+                    "repo_name": res.repo_name,
+                    "kube_repo": str(res.kube_repo),
+                    "tag_strategy": res.tag_strategy,
+                    "deploy_mode": res.deploy_mode,
+                    "stages": res.stages,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    raise RuntimeError(f"Unknown release subcommand: {action}")
+
+
 def cmd_wiki_lock(args: argparse.Namespace) -> int:
     ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
     if args.action == "status":
@@ -983,6 +1054,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_dpr.add_argument("--settle-seconds", type=float, default=DEFAULT_SETTLE_SECONDS, help="Stability window after all seen checks turn green")
     p_dpr.add_argument("--keep-remote-branch", action="store_true", help="Do not delete remote feature branch on merge")
     p_dpr.set_defaults(func=cmd_deliver_pr)
+
+    p_rel = sub.add_parser("release", help="Track post-merge CI, approve kube-lvl47 deploys, and verify rollouts")
+    rel_sub = p_rel.add_subparsers(dest="release_cmd", required=True)
+
+    p_rl = rel_sub.add_parser("list", help="List tracked post-merge releases")
+    p_rl.add_argument("--active-only", action="store_true")
+    p_rl.add_argument("--json", action="store_true")
+    p_rl.set_defaults(func=cmd_release)
+
+    p_rt = rel_sub.add_parser("track", help="Track post-merge CI and deploy lifecycle for a repo commit")
+    p_rt.add_argument("repo", nargs="?", default=".")
+    p_rt.add_argument("sha", nargs="?", default=None)
+    p_rt.add_argument("--force", action="store_true", help="Track even if repo policy reports has_ci=false")
+    p_rt.add_argument("--tick", action="store_true", help="Run one immediate CI poll tick after tracking")
+    p_rt.set_defaults(func=cmd_release)
+
+    p_rd = rel_sub.add_parser("deploy", help="Approve and start kube-lvl47 bump-image.sh deploy for a release")
+    p_rd.add_argument("release", help="Release ID, lane ID, issue ID, or commit SHA prefix")
+    p_rd.set_defaults(func=cmd_release)
+
+    p_rs = rel_sub.add_parser("skip", help="Skip deployment for a release")
+    p_rs.add_argument("release", help="Release ID, lane ID, issue ID, or commit SHA prefix")
+    p_rs.add_argument("--reason", default="skipped_by_user")
+    p_rs.set_defaults(func=cmd_release)
+
+    p_rr = rel_sub.add_parser("recheck", help="Reset a failed release to re-poll CI or rollout")
+    p_rr.add_argument("release", help="Release ID, lane ID, issue ID, or commit SHA prefix")
+    p_rr.add_argument("--tick", action="store_true", help="Poll immediately after resetting")
+    p_rr.set_defaults(func=cmd_release)
+
+    p_rk = rel_sub.add_parser("tick", help="Run one immediate poll tick across all active releases")
+    p_rk.set_defaults(func=cmd_release)
+
+    p_rg = rel_sub.add_parser("targets", help="Inspect resolved kube-lvl47 deploy targets for a repo")
+    p_rg.add_argument("repo", nargs="?", default=".")
+    p_rg.set_defaults(func=cmd_release)
 
     p_wl = sub.add_parser("wiki-lock", help="Manage global serialized wiki closeout lock")
     p_wl.add_argument("action", choices=("acquire", "release", "status"))

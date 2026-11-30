@@ -135,12 +135,49 @@ CREATE TABLE IF NOT EXISTS advisor_runs (
     filed_beads_json TEXT NOT NULL DEFAULT '[]'
 );
 
+CREATE TABLE IF NOT EXISTS releases (
+    release_id TEXT PRIMARY KEY,
+    lane_id TEXT,
+    issue_id TEXT,
+    repo_root TEXT NOT NULL,
+    repo_name TEXT NOT NULL,
+    repo_slug TEXT,
+    base_branch TEXT NOT NULL DEFAULT 'main',
+    commit_sha TEXT NOT NULL,
+    pr_number INTEGER,
+    pr_url TEXT,
+    tag TEXT,
+    status TEXT NOT NULL,
+    ci_state TEXT NOT NULL DEFAULT 'pending',
+    ci_checks_json TEXT NOT NULL DEFAULT '{}',
+    failed_checks_json TEXT NOT NULL DEFAULT '[]',
+    risk_flags_json TEXT NOT NULL DEFAULT '[]',
+    stages_json TEXT NOT NULL DEFAULT '[]',
+    current_stage_idx INTEGER NOT NULL DEFAULT 0,
+    deploy_mode TEXT NOT NULL DEFAULT 'none',
+    deploy_pid INTEGER,
+    deploy_log_path TEXT,
+    kube_pr_number INTEGER,
+    kube_pr_url TEXT,
+    kube_merge_sha TEXT,
+    previous_pins_json TEXT NOT NULL DEFAULT '{}',
+    rollback_cmd TEXT,
+    rollout_detail TEXT,
+    last_notified_key TEXT,
+    error_summary TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    completed_at REAL
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_lane_created ON events (lane_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events (kind, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_lane ON agent_tasks (lane_id, started_at, id);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks (status, started_at);
 CREATE INDEX IF NOT EXISTS idx_token_usage_lane ON token_usage (lane_id, scope);
 CREATE INDEX IF NOT EXISTS idx_token_usage_scope ON token_usage (scope, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_releases_status ON releases (status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_releases_repo_commit ON releases (repo_name, commit_sha);
 """
 
 _LANE_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -389,6 +426,88 @@ class EventRecord:
             "kind": self.kind,
             "payload": self.payload,
             "created_at": self.created_at,
+        }
+
+
+RELEASE_TERMINAL_STATUSES: tuple[str, ...] = ("ci_green", "deployed", "skipped")
+
+
+@dataclass
+class ReleaseRecord:
+    release_id: str
+    lane_id: str | None
+    issue_id: str | None
+    repo_root: str
+    repo_name: str
+    repo_slug: str | None
+    base_branch: str
+    commit_sha: str
+    pr_number: int | None
+    pr_url: str | None
+    tag: str | None
+    status: str
+    ci_state: str
+    ci_checks: dict[str, str]
+    failed_checks: list[str]
+    risk_flags: list[str]
+    stages: list[dict[str, Any]]
+    current_stage_idx: int
+    deploy_mode: str
+    deploy_pid: int | None
+    deploy_log_path: str | None
+    kube_pr_number: int | None
+    kube_pr_url: str | None
+    kube_merge_sha: str | None
+    previous_pins: dict[str, str]
+    rollback_cmd: str | None
+    rollout_detail: str | None
+    last_notified_key: str | None
+    error_summary: str | None
+    created_at: float
+    updated_at: float
+    completed_at: float | None
+
+    @property
+    def current_stage(self) -> dict[str, Any] | None:
+        if 0 <= self.current_stage_idx < len(self.stages):
+            stage = self.stages[self.current_stage_idx]
+            return stage if isinstance(stage, dict) else None
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "release_id": self.release_id,
+            "lane_id": self.lane_id,
+            "issue_id": self.issue_id,
+            "repo_root": self.repo_root,
+            "repo_name": self.repo_name,
+            "repo_slug": self.repo_slug,
+            "base_branch": self.base_branch,
+            "commit_sha": self.commit_sha,
+            "pr_number": self.pr_number,
+            "pr_url": self.pr_url,
+            "tag": self.tag,
+            "status": self.status,
+            "ci_state": self.ci_state,
+            "ci_checks": dict(self.ci_checks),
+            "failed_checks": list(self.failed_checks),
+            "risk_flags": list(self.risk_flags),
+            "stages": list(self.stages),
+            "current_stage_idx": self.current_stage_idx,
+            "deploy_mode": self.deploy_mode,
+            "deploy_pid": self.deploy_pid,
+            "deploy_log_path": self.deploy_log_path,
+            "kube_pr_number": self.kube_pr_number,
+            "kube_pr_url": self.kube_pr_url,
+            "kube_merge_sha": self.kube_merge_sha,
+            "previous_pins": dict(self.previous_pins),
+            "rollback_cmd": self.rollback_cmd,
+            "rollout_detail": self.rollout_detail,
+            "last_notified_key": self.last_notified_key,
+            "error_summary": self.error_summary,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "completed_at": self.completed_at,
         }
 
 
@@ -1025,6 +1144,180 @@ class FactoryLedger:
                 (max(1, int(limit)),),
             ).fetchall()
         return [self._row_to_advisor_run(r) for r in rows]
+
+    @classmethod
+    def _row_to_release(cls, row: sqlite3.Row) -> ReleaseRecord:
+        return ReleaseRecord(
+            release_id=row["release_id"],
+            lane_id=row["lane_id"],
+            issue_id=row["issue_id"],
+            repo_root=row["repo_root"],
+            repo_name=row["repo_name"],
+            repo_slug=row["repo_slug"],
+            base_branch=row["base_branch"],
+            commit_sha=row["commit_sha"],
+            pr_number=row["pr_number"],
+            pr_url=row["pr_url"],
+            tag=row["tag"],
+            status=row["status"],
+            ci_state=row["ci_state"],
+            ci_checks=cls._parse_json(row["ci_checks_json"], {}),
+            failed_checks=cls._parse_json(row["failed_checks_json"], []),
+            risk_flags=cls._parse_json(row["risk_flags_json"], []),
+            stages=cls._parse_json(row["stages_json"], []),
+            current_stage_idx=int(row["current_stage_idx"] or 0),
+            deploy_mode=row["deploy_mode"],
+            deploy_pid=row["deploy_pid"],
+            deploy_log_path=row["deploy_log_path"],
+            kube_pr_number=row["kube_pr_number"],
+            kube_pr_url=row["kube_pr_url"],
+            kube_merge_sha=row["kube_merge_sha"],
+            previous_pins=cls._parse_json(row["previous_pins_json"], {}),
+            rollback_cmd=row["rollback_cmd"],
+            rollout_detail=row["rollout_detail"],
+            last_notified_key=row["last_notified_key"],
+            error_summary=row["error_summary"],
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+            completed_at=float(row["completed_at"]) if row["completed_at"] is not None else None,
+        )
+
+    def create_release(
+        self,
+        *,
+        release_id: str,
+        repo_root: str,
+        repo_name: str,
+        commit_sha: str,
+        base_branch: str = "main",
+        lane_id: str | None = None,
+        issue_id: str | None = None,
+        repo_slug: str | None = None,
+        pr_number: int | None = None,
+        pr_url: str | None = None,
+        tag: str | None = None,
+        status: str = "post_merge_ci",
+        ci_state: str = "pending",
+        risk_flags: list[str] | None = None,
+        stages: list[dict[str, Any]] | None = None,
+        deploy_mode: str = "none",
+    ) -> ReleaseRecord:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO releases (
+                    release_id, lane_id, issue_id, repo_root, repo_name, repo_slug,
+                    base_branch, commit_sha, pr_number, pr_url, tag, status, ci_state,
+                    ci_checks_json, failed_checks_json, risk_flags_json, stages_json,
+                    current_stage_idx, deploy_mode, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '[]', ?, ?, 0, ?, ?, ?)
+                """,
+                (
+                    release_id,
+                    lane_id,
+                    issue_id,
+                    repo_root,
+                    repo_name,
+                    repo_slug,
+                    base_branch,
+                    commit_sha,
+                    pr_number,
+                    pr_url,
+                    tag,
+                    status,
+                    ci_state,
+                    json.dumps(risk_flags or [], sort_keys=True),
+                    json.dumps(stages or [], sort_keys=True),
+                    deploy_mode,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM releases WHERE release_id = ?", (release_id,)).fetchone()
+        return self._row_to_release(row)
+
+    def get_release(self, release_id: str) -> ReleaseRecord | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM releases WHERE release_id = ?", (release_id,)).fetchone()
+        return self._row_to_release(row) if row else None
+
+    def find_release_by_commit(self, repo_name: str, commit_sha: str) -> ReleaseRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM releases WHERE repo_name = ? AND commit_sha = ? ORDER BY created_at DESC LIMIT 1",
+                (repo_name, commit_sha),
+            ).fetchone()
+        return self._row_to_release(row) if row else None
+
+    def list_releases(self, *, active_only: bool = False, limit: int | None = None) -> list[ReleaseRecord]:
+        sql = "SELECT * FROM releases"
+        params: list[Any] = []
+        if active_only:
+            placeholders = ", ".join("?" for _ in RELEASE_TERMINAL_STATUSES)
+            sql += f" WHERE status NOT IN ({placeholders})"
+            params.extend(RELEASE_TERMINAL_STATUSES)
+        sql += " ORDER BY created_at DESC"
+        if limit is not None and limit > 0:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_release(r) for r in rows]
+
+    def update_release(self, release_id: str, **fields: Any) -> ReleaseRecord:
+        allowed = {
+            "repo_slug",
+            "pr_number",
+            "pr_url",
+            "tag",
+            "status",
+            "ci_state",
+            "ci_checks",
+            "failed_checks",
+            "risk_flags",
+            "stages",
+            "current_stage_idx",
+            "deploy_mode",
+            "deploy_pid",
+            "deploy_log_path",
+            "kube_pr_number",
+            "kube_pr_url",
+            "kube_merge_sha",
+            "previous_pins",
+            "rollback_cmd",
+            "rollout_detail",
+            "last_notified_key",
+            "error_summary",
+            "completed_at",
+        }
+        json_cols = {
+            "ci_checks": "ci_checks_json",
+            "failed_checks": "failed_checks_json",
+            "risk_flags": "risk_flags_json",
+            "stages": "stages_json",
+            "previous_pins": "previous_pins_json",
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        for k, v in fields.items():
+            if k not in allowed:
+                raise ValueError(f"Unsupported release field: {k}")
+            if k in json_cols:
+                sets.append(f"{json_cols[k]} = ?")
+                vals.append(json.dumps(v, sort_keys=True))
+            else:
+                sets.append(f"{k} = ?")
+                vals.append(v)
+        sets.append("updated_at = ?")
+        vals.append(time.time())
+        vals.append(release_id)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE releases SET {', '.join(sets)} WHERE release_id = ?", vals)
+            row = conn.execute("SELECT * FROM releases WHERE release_id = ?", (release_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown release: {release_id}")
+        return self._row_to_release(row)
 
 
 class PiTeamRunAdapter:

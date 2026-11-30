@@ -67,7 +67,7 @@ from lib.jev_questions import (  # noqa: E402
     load_jevgate,
     load_typesafe_api_key,
 )
-from lib.ledger import EventRecord, FactoryLedger, LaneRecord  # noqa: E402
+from lib.ledger import EventRecord, FactoryLedger, LaneRecord, ReleaseRecord  # noqa: E402
 from lib.repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy  # noqa: E402
 from lib.stats import (  # noqa: E402
     BREAKDOWN_DIMENSIONS,
@@ -2381,16 +2381,18 @@ class TestHqTui(unittest.TestCase):
 
     def test_graphs_tab_navigation_window_and_scroll(self) -> None:
         state = self._sample_state()
-        self.assertEqual(TABS, ("beads", "stats", "lanes", "graphs"))
+        self.assertEqual(TABS, ("beads", "stats", "lanes", "graphs", "releases"))
 
         visited = [state.active_tab]
-        for _ in range(4):
+        for _ in range(5):
             _quit, actions = handle_key(state, "\t")
             visited.append(state.active_tab)
             if state.active_tab in ("stats", "graphs"):
                 self.assertIn("reload_stats", actions)
-        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "beads"])
+        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "beads"])
 
+        _quit, actions = handle_key(state, "h")
+        self.assertEqual(state.active_tab, "releases")
         _quit, actions = handle_key(state, "h")
         self.assertEqual(state.active_tab, "graphs")
         self.assertIn("reload_stats", actions)
@@ -4171,6 +4173,905 @@ class TestForgejoPRDelivery(unittest.TestCase):
             cur = ledger.get_lane(lane.lane_id)
             updated = ctl.process_lane(cur, agent_statuses={cur.build_pane: "idle"})
             self.assertIn("PR #29 ci_failed", updated.blocker_summary or "")
+
+
+class TestReleaseWatcherAndTui(unittest.TestCase):
+    def _git(self, repo: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
+
+    def _init_repo(
+        self,
+        base: Path,
+        *,
+        name: str = "demo",
+        with_ci: bool = True,
+        tag: str | None = None,
+    ) -> tuple[Path, Path, str]:
+        origin = base / f"{name}-origin.git"
+        repo = base / name
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+        repo.mkdir(parents=True, exist_ok=True)
+        self._git(repo, "init", "-b", "main")
+        self._git(repo, "config", "user.email", "test@example.com")
+        self._git(repo, "config", "user.name", "Test")
+        if with_ci:
+            wf_dir = repo / ".forgejo" / "workflows"
+            wf_dir.mkdir(parents=True, exist_ok=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n",
+                encoding="utf-8",
+            )
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-m", "init")
+        sha = self._git(repo, "rev-parse", "HEAD")
+        remote_url = f"https://git.butakov.su/nevalions/{name}.git"
+        self._git(repo, "remote", "add", "origin", remote_url)
+        self._git(repo, "push", str(origin), "main:main")
+        self._git(repo, "update-ref", "refs/remotes/origin/main", sha)
+        self._git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        if tag:
+            self._git(repo, "tag", tag, sha)
+            self._git(repo, "push", str(origin), tag)
+        return origin, repo, sha
+
+    def _make_kube_repo(
+        self,
+        base: Path,
+        *,
+        auto_deploy_yaml: str | None = None,
+        overlays: dict[str, str] | None = None,
+        init_git_origin: bool = False,
+    ) -> Path:
+        kube_repo = base / "kube-lvl47"
+        kube_repo.mkdir(parents=True, exist_ok=True)
+        if auto_deploy_yaml is not None:
+            deploy_dir = kube_repo / "deploy"
+            deploy_dir.mkdir(parents=True, exist_ok=True)
+            (deploy_dir / "auto-deploy.yaml").write_text(auto_deploy_yaml, encoding="utf-8")
+        for overlay, content in (overlays or {}).items():
+            ov_dir = kube_repo / overlay
+            ov_dir.mkdir(parents=True, exist_ok=True)
+            (ov_dir / "kustomization.yaml").write_text(content, encoding="utf-8")
+        if init_git_origin:
+            kube_origin = base / "kube-origin.git"
+            subprocess.run(["git", "init", "--bare", "-b", "master", str(kube_origin)], check=True, capture_output=True)
+            self._git(kube_repo, "init", "-b", "master")
+            self._git(kube_repo, "config", "user.email", "test@example.com")
+            self._git(kube_repo, "config", "user.name", "Test")
+            self._git(kube_repo, "add", ".")
+            self._git(kube_repo, "commit", "-m", "init kube")
+            ksha = self._git(kube_repo, "rev-parse", "HEAD")
+            kube_remote = "https://git.butakov.su/nevalions/kube-lvl47.git"
+            self._git(kube_repo, "remote", "add", "origin", kube_remote)
+            self._git(kube_repo, "push", str(kube_origin), "master:master")
+            self._git(kube_repo, "update-ref", "refs/remotes/origin/master", ksha)
+        return kube_repo
+
+    def _make_release_forgejo_client(
+        self,
+        *,
+        statuses: list[dict[str, Any]] | None = None,
+        closed_pulls: list[dict[str, Any]] | None = None,
+        open_pulls: list[dict[str, Any]] | None = None,
+    ) -> Any:
+        status_queue = list(statuses or [])
+        closed_list = list(closed_pulls or [])
+        open_list = list(open_pulls or [])
+
+        class _FakeReleaseForgejo:
+            def get_commit_status(self, repo: str, sha: str) -> dict[str, Any]:
+                if len(status_queue) > 1:
+                    return status_queue.pop(0)
+                return status_queue[0] if status_queue else {"state": "", "statuses": []}
+
+            def list_pulls(self, repo: str, *, state: str = "open", limit: int = 50) -> list[dict[str, Any]]:
+                if state == "closed":
+                    return [dict(p) for p in closed_list]
+                if state == "open":
+                    return [dict(p) for p in open_list]
+                return []
+
+            def request(self, method: str, path: str) -> Any:
+                return []
+
+        return _FakeReleaseForgejo()
+
+    def _make_kubectl_runner(
+        self,
+        responses: list[dict[str, Any]],
+    ) -> Any:
+        state = {"idx": 0}
+
+        def _current() -> dict[str, Any]:
+            i = min(state["idx"], len(responses) - 1)
+            return responses[i]
+
+        def _runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+            spec = _current()
+            if "kustomization" in args:
+                rev = spec.get("revision", "")
+                ready = spec.get("ks_ready", "True")
+                reason = spec.get("ks_reason", "ReconciliationSucceeded")
+                msg = spec.get("ks_message", "")
+                payload = {
+                    "status": {
+                        "lastAppliedRevision": rev,
+                        "conditions": [
+                            {"type": "Ready", "status": ready, "reason": reason, "message": msg}
+                        ],
+                    }
+                }
+                return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+            if "deploy,statefulset" in args:
+                items = spec.get("workloads", [])
+                return subprocess.CompletedProcess(args, 0, json.dumps({"items": items}), "")
+            if "pods" in args:
+                pods = spec.get("pods", [])
+                if spec.get("advance_after_pods"):
+                    state["idx"] += 1
+                return subprocess.CompletedProcess(args, 0, json.dumps({"items": pods}), "")
+            return subprocess.CompletedProcess(args, 1, "", f"unexpected kubectl args: {args}")
+
+        return _runner
+
+    def test_resolve_deploy_target_merges_auto_deploy_and_manual_targets(self) -> None:
+        from lib.releases import parse_auto_deploy_yaml, resolve_deploy_target
+
+        auto_yaml = """
+apps:
+  - image: harbor.lvl47.ru/apps/agent-school
+    overlay: agent-school/overlays/prod
+    cluster: bay
+    kustomization: agent-school
+    namespace: agent-school
+    track: release
+    hold: false
+  - image: harbor.lvl47.ru/apps/xls-bridge-relay
+    overlay: xls-bridge-relay/overlays/prod
+    cluster: bay
+    kustomization: xls-bridge-relay
+    namespace: xls-bridge-relay
+    track: describe
+    hold: true
+"""
+        with tempfile.TemporaryDirectory(prefix="factory-rel-targets-") as td:
+            kube_repo = self._make_kube_repo(Path(td), auto_deploy_yaml=auto_yaml)
+            parsed = parse_auto_deploy_yaml(kube_repo / "deploy/auto-deploy.yaml")
+            self.assertEqual(len(parsed), 2)
+            self.assertFalse(parsed[0]["hold"])
+            self.assertTrue(parsed[1]["hold"])
+
+            cfg_path = FACTORY_CFG / "deploy-targets.json"
+
+            nw = resolve_deploy_target("news-writer", config_path=cfg_path, kube_repo_override=kube_repo)
+            self.assertEqual(nw.deploy_mode, "manual")
+            self.assertEqual(nw.tag_strategy, "release_tag")
+            self.assertEqual(len(nw.stages), 1)
+            self.assertEqual(len(nw.stages[0]["images"]), 4)
+            self.assertEqual(
+                nw.stages[0]["images"],
+                ["news-writer-ai", "news-writer-backend", "news-writer-parser", "news-writer-frontend"],
+            )
+
+            school = resolve_deploy_target("agent-school", config_path=cfg_path, kube_repo_override=kube_repo)
+            self.assertEqual(school.deploy_mode, "auto_watch")
+            self.assertEqual(school.tag_strategy, "release_tag")
+            self.assertEqual(len(school.stages), 1)
+            self.assertTrue(school.stages[0]["auto_deploy"])
+            self.assertFalse(school.stages[0]["hold"])
+
+            xls = resolve_deploy_target("xls-bridge", config_path=cfg_path, kube_repo_override=kube_repo)
+            self.assertEqual(xls.deploy_mode, "manual")
+            self.assertEqual(len(xls.stages), 1)
+            self.assertTrue(xls.stages[0]["hold"])
+            self.assertFalse(xls.stages[0]["auto_deploy"])
+
+            ans = resolve_deploy_target("ansible", config_path=cfg_path, kube_repo_override=kube_repo)
+            self.assertEqual(ans.deploy_mode, "none")
+            self.assertEqual(ans.tag_strategy, "none")
+            self.assertEqual(ans.stages, [])
+
+    def test_risk_flags_and_rollback_command(self) -> None:
+        from lib.releases import build_rollback_command, detect_risk_flags, read_overlay_pins
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-risk-") as td:
+            base = Path(td)
+            _, repo, _ = self._init_repo(base, name="risk-app", with_ci=False)
+            (repo / "app/db/migrations").mkdir(parents=True)
+            (repo / "app/db/migrations/001.py").write_text("pass\n", encoding="utf-8")
+            (repo / "n8n/workflows").mkdir(parents=True)
+            (repo / "n8n/workflows/a.json").write_text("{}\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "add migration and workflow")
+            sha = self._git(repo, "rev-parse", "HEAD")
+
+            flags = detect_risk_flags(repo, sha)
+            self.assertEqual(flags, ["db-migration", "n8n-workflow"])
+
+            kustomization_yaml = """
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+images:
+  - name: news-writer-backend
+    newName: harbor.lvl47.ru/apps/news-writer-backend
+    newTag: v0.2.120
+  - name: news-writer-frontend
+    newName: harbor.lvl47.ru/apps/news-writer-frontend
+    newTag: v0.2.120
+"""
+            kube_repo = self._make_kube_repo(
+                base,
+                overlays={"news-writer/overlays/prod": kustomization_yaml},
+            )
+            pins = read_overlay_pins(
+                kube_repo,
+                "news-writer/overlays/prod",
+                ["news-writer-backend", "news-writer-frontend"],
+            )
+            self.assertEqual(
+                pins,
+                {"news-writer-backend": "v0.2.120", "news-writer-frontend": "v0.2.120"},
+            )
+            cmd = build_rollback_command(
+                kube_repo,
+                "news-writer/overlays/prod",
+                pins,
+                repo_name="news-writer",
+                failed_tag="v0.2.125",
+            )
+            self.assertIsNotNone(cmd)
+            assert cmd is not None
+            self.assertIn("scripts/bump-image.sh", cmd)
+            self.assertIn("--overlay news-writer/overlays/prod", cmd)
+            self.assertIn("news-writer-backend=v0.2.120", cmd)
+            self.assertIn("news-writer-frontend=v0.2.120", cmd)
+            self.assertIn("rollback news-writer from v0.2.125", cmd)
+
+    def test_release_lifecycle_manual_multistage_and_rollout_verification(self) -> None:
+        from lib.releases import ReleaseWatcher, verify_stage_rollout
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-life-") as td:
+            base = Path(td)
+            _, repo, sha = self._init_repo(base, name="demo", with_ci=True, tag="v0.2.125")
+            kustomization_tpl = """
+images:
+  - name: harbor.lvl47.ru/apps/demo-app
+    newTag: v0.2.124
+"""
+            kube_repo = self._make_kube_repo(
+                base,
+                overlays={
+                    "demo/overlays/bay": kustomization_tpl,
+                    "demo/overlays/vas": kustomization_tpl,
+                },
+            )
+            targets_cfg = base / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "kube_repo": str(kube_repo),
+                        "targets": {
+                            "demo": {
+                                "tag_strategy": "release_tag",
+                                "stages": [
+                                    {
+                                        "name": "bay",
+                                        "overlay": "demo/overlays/bay",
+                                        "cluster": "bay",
+                                        "kustomization": "demo",
+                                        "namespace": "demo",
+                                        "images": ["demo-app"],
+                                    },
+                                    {
+                                        "name": "vas",
+                                        "overlay": "demo/overlays/vas",
+                                        "cluster": "vas",
+                                        "kustomization": "demo",
+                                        "namespace": "demo",
+                                        "images": ["demo-app"],
+                                    },
+                                ],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            merge_sha_0 = "1" * 40
+            merge_sha_1 = "2" * 40
+            merge_shas = [merge_sha_0, merge_sha_1]
+
+            def fake_deploy_launcher(
+                rel: ReleaseRecord, stage: dict[str, Any], _kube: Path, log_path: Path
+            ) -> int:
+                msha = merge_shas[rel.current_stage_idx]
+                log_path.write_text(
+                    f"PR #720: https://git.butakov.su/nevalions/kube-lvl47/pulls/720\n"
+                    f"merged as {msha} on master\n",
+                    encoding="utf-8",
+                )
+                Path(str(log_path) + ".exit").write_text("0\n", encoding="utf-8")
+                return 999999
+
+            fake_client = self._make_release_forgejo_client(
+                statuses=[
+                    {"state": "pending", "statuses": [{"context": "CI / test (push)", "status": "pending"}]},
+                    {"state": "success", "statuses": [{"context": "CI / test (push)", "status": "success"}]},
+                ]
+            )
+            ready_wl = [
+                {
+                    "metadata": {"name": "demo-app", "generation": 2},
+                    "spec": {"replicas": 1},
+                    "status": {"observedGeneration": 2, "readyReplicas": 1, "updatedReplicas": 1},
+                }
+            ]
+            unready_wl = [
+                {
+                    "metadata": {"name": "demo-app", "generation": 2},
+                    "spec": {"replicas": 1},
+                    "status": {"observedGeneration": 1, "readyReplicas": 0, "updatedReplicas": 0},
+                }
+            ]
+            healthy_pods = [
+                {
+                    "metadata": {"name": "demo-app-0"},
+                    "status": {"containerStatuses": [{"state": {"running": {"startedAt": "2026-11-30T10:00:00Z"}}}]},
+                }
+            ]
+            kubectl_runner = self._make_kubectl_runner(
+                [
+                    {
+                        "revision": f"master@sha1:{merge_sha_0}",
+                        "ks_ready": "True",
+                        "workloads": unready_wl,
+                        "pods": healthy_pods,
+                        "advance_after_pods": True,
+                    },
+                    {
+                        "revision": f"master@sha1:{merge_sha_0}",
+                        "ks_ready": "True",
+                        "workloads": ready_wl,
+                        "pods": healthy_pods,
+                        "advance_after_pods": True,
+                    },
+                    {
+                        "revision": f"master@sha1:{merge_sha_1}",
+                        "ks_ready": "True",
+                        "workloads": ready_wl,
+                        "pods": healthy_pods,
+                    },
+                ]
+            )
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = FakeHerdr()
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                config_path=targets_cfg,
+                kube_repo_override=kube_repo,
+                client_factory=lambda _api: fake_client,
+                kubectl_runner=kubectl_runner,
+                deploy_launcher=fake_deploy_launcher,
+                poll_interval=0.0,
+            )
+
+            rel = watcher.track_release(repo, sha)
+            self.assertIsNotNone(rel)
+            assert rel is not None
+            self.assertEqual(rel.status, "post_merge_ci")
+
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "post_merge_ci")
+            self.assertEqual(rel.ci_state, "pending")
+
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "await_deploy_approval")
+            self.assertEqual(rel.tag, "v0.2.125")
+            self.assertEqual(rel.current_stage_idx, 0)
+            notifs = [c for c in herdr.calls if c[0] == "notification_show"]
+            self.assertEqual(len(notifs), 1)
+            self.assertEqual(notifs[0][2]["sound"], "request")
+            self.assertIn("bay", notifs[0][2]["body"])
+
+            rel = watcher.approve_deploy(rel.release_id)
+            self.assertEqual(rel.status, "deploying")
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "verifying_rollout")
+            self.assertEqual(rel.kube_pr_number, 720)
+            self.assertEqual(rel.kube_merge_sha, merge_sha_0)
+
+            direct_pending = verify_stage_rollout(
+                rel.current_stage or {},
+                kube_merge_sha=merge_sha_0,
+                kube_repo=kube_repo,
+                kubectl_runner=lambda args: self._make_kubectl_runner(
+                    [{"revision": f"master@sha1:{merge_sha_0}", "ks_ready": "True", "workloads": unready_wl, "pods": healthy_pods}]
+                )(args),
+            )
+            self.assertEqual(direct_pending.state, "pending")
+
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "verifying_rollout")
+            self.assertIn("rolling", rel.rollout_detail or "")
+
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "await_deploy_approval")
+            self.assertEqual(rel.current_stage_idx, 1)
+            self.assertEqual((rel.current_stage or {}).get("cluster"), "vas")
+
+            rel = watcher.approve_deploy(rel.release_id)
+            self.assertEqual(rel.status, "deploying")
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "verifying_rollout")
+            self.assertEqual(rel.kube_merge_sha, merge_sha_1)
+
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "deployed")
+            self.assertIsNotNone(rel.completed_at)
+            done_notifs = [c for c in herdr.calls if c[0] == "notification_show" and c[2].get("sound") == "done"]
+            self.assertEqual(len(done_notifs), 1)
+            self.assertIn("v0.2.125", done_notifs[0][1][0])
+
+    def test_release_ci_failure_recheck_and_rollout_failure_rollback_hint(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-fail-") as td:
+            base = Path(td)
+            _, repo, sha = self._init_repo(base, name="demo-fail", with_ci=True, tag="v0.3.0")
+            kube_repo = self._make_kube_repo(
+                base,
+                overlays={
+                    "demo-fail/overlays/prod": "images:\n  - name: demo-fail\n    newTag: v0.2.9\n",
+                },
+            )
+            targets_cfg = base / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "kube_repo": str(kube_repo),
+                        "targets": {
+                            "demo-fail": {
+                                "tag_strategy": "release_tag",
+                                "stages": [
+                                    {
+                                        "name": "prod-bay",
+                                        "overlay": "demo-fail/overlays/prod",
+                                        "cluster": "bay",
+                                        "kustomization": "demo-fail",
+                                        "namespace": "demo-fail",
+                                        "images": ["demo-fail"],
+                                    }
+                                ],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            merge_sha = "3" * 40
+
+            def fake_deploy_launcher(
+                rel: ReleaseRecord, stage: dict[str, Any], _kube: Path, log_path: Path
+            ) -> int:
+                log_path.write_text(f"merged as {merge_sha} on master\n", encoding="utf-8")
+                Path(str(log_path) + ".exit").write_text("0\n", encoding="utf-8")
+                return 999999
+
+            fake_client = self._make_release_forgejo_client(
+                statuses=[
+                    {
+                        "state": "failure",
+                        "statuses": [
+                            {
+                                "context": "CI / lint (push)",
+                                "status": "failure",
+                                "target_url": "https://git.butakov.su/nevalions/demo-fail/actions/runs/5",
+                            }
+                        ],
+                    },
+                    {
+                        "state": "success",
+                        "statuses": [{"context": "CI / lint (push)", "status": "success"}],
+                    },
+                ]
+            )
+            kubectl_runner = self._make_kubectl_runner(
+                [
+                    {
+                        "revision": f"master@sha1:{merge_sha}",
+                        "ks_ready": "True",
+                        "workloads": [
+                            {
+                                "metadata": {"name": "demo-fail", "generation": 2},
+                                "spec": {"replicas": 1},
+                                "status": {"observedGeneration": 2, "readyReplicas": 0, "updatedReplicas": 1},
+                            }
+                        ],
+                        "pods": [
+                            {
+                                "metadata": {"name": "demo-fail-pod"},
+                                "status": {
+                                    "containerStatuses": [
+                                        {
+                                            "state": {
+                                                "waiting": {
+                                                    "reason": "CrashLoopBackOff",
+                                                    "message": "back-off 10s restarting failed container",
+                                                }
+                                            }
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                    }
+                ]
+            )
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = FakeHerdr()
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                config_path=targets_cfg,
+                kube_repo_override=kube_repo,
+                client_factory=lambda _api: fake_client,
+                kubectl_runner=kubectl_runner,
+                deploy_launcher=fake_deploy_launcher,
+                poll_interval=0.0,
+            )
+
+            rel = watcher.track_release(repo, sha)
+            assert rel is not None
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "ci_failed")
+            self.assertEqual(rel.ci_state, "failure")
+            self.assertTrue(rel.failed_checks)
+            ci_alerts = [c for c in herdr.calls if c[0] == "notification_show"]
+            self.assertEqual(len(ci_alerts), 1)
+            self.assertIn("CI failed", ci_alerts[0][1][0])
+
+            rel = watcher.recheck_release(rel.release_id)
+            self.assertEqual(rel.status, "post_merge_ci")
+            self.assertEqual(rel.ci_state, "pending")
+            self.assertEqual(rel.failed_checks, [])
+            self.assertIsNone(rel.error_summary)
+
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "await_deploy_approval")
+
+            rel = watcher.approve_deploy(rel.release_id)
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "verifying_rollout")
+
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "rollout_failed")
+            self.assertIn("CrashLoopBackOff", rel.error_summary or "")
+            self.assertIsNotNone(rel.rollback_cmd)
+            assert rel.rollback_cmd is not None
+            self.assertIn("demo-fail=v0.2.9", rel.rollback_cmd)
+
+            fail_notifs = [
+                c for c in herdr.calls if c[0] == "notification_show" and "Rollout FAILED" in c[1][0]
+            ]
+            self.assertEqual(len(fail_notifs), 1)
+            self.assertIn(rel.rollback_cmd, fail_notifs[0][2]["body"])
+
+    def test_autodeploy_watch_skips_approval_and_tracks_pr(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-auto-") as td:
+            base = Path(td)
+            _, repo, sha = self._init_repo(base, name="agent-school", with_ci=True, tag="v1.4.0")
+            auto_yaml = """
+apps:
+  - image: harbor.lvl47.ru/apps/agent-school
+    overlay: agent-school/overlays/prod
+    cluster: bay
+    kustomization: agent-school
+    namespace: agent-school
+    track: release
+    hold: false
+"""
+            kube_repo = self._make_kube_repo(
+                base,
+                auto_deploy_yaml=auto_yaml,
+                overlays={
+                    "agent-school/overlays/prod": "images:\n  - name: agent-school\n    newTag: v1.3.9\n",
+                },
+                init_git_origin=True,
+            )
+            targets_cfg = base / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps({"version": 1, "kube_repo": str(kube_repo), "targets": {}}),
+                encoding="utf-8",
+            )
+
+            kube_merge_sha = "4" * 40
+            fake_client = self._make_release_forgejo_client(
+                statuses=[
+                    {"state": "success", "statuses": [{"context": "CI / build (push)", "status": "success"}]},
+                ],
+                closed_pulls=[
+                    {
+                        "number": 812,
+                        "state": "closed",
+                        "merged": True,
+                        "title": "auto-deploy: agent-school/overlays/prod agent-school=v1.4.0",
+                        "body": "Automated bump",
+                        "html_url": "https://git.butakov.su/nevalions/kube-lvl47/pulls/812",
+                        "merge_commit_sha": kube_merge_sha,
+                    }
+                ],
+            )
+            kubectl_runner = self._make_kubectl_runner(
+                [
+                    {
+                        "revision": f"master@sha1:{kube_merge_sha}",
+                        "ks_ready": "True",
+                        "workloads": [
+                            {
+                                "metadata": {"name": "agent-school", "generation": 3},
+                                "spec": {"replicas": 1},
+                                "status": {"observedGeneration": 3, "readyReplicas": 1, "updatedReplicas": 1},
+                            }
+                        ],
+                        "pods": [
+                            {
+                                "metadata": {"name": "agent-school-0"},
+                                "status": {"containerStatuses": [{"state": {"running": {"startedAt": "2026-11-30T10:00:00Z"}}}]},
+                            }
+                        ],
+                    }
+                ]
+            )
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = FakeHerdr()
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                config_path=targets_cfg,
+                kube_repo_override=kube_repo,
+                client_factory=lambda _api: fake_client,
+                kubectl_runner=kubectl_runner,
+                poll_interval=0.0,
+            )
+
+            rel = watcher.track_release(repo, sha)
+            assert rel is not None
+            self.assertEqual(rel.deploy_mode, "auto_watch")
+
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "watching_autodeploy")
+            self.assertEqual(rel.tag, "v1.4.0")
+            self.assertEqual([c for c in herdr.calls if c[0] == "notification_show"], [])
+
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "verifying_rollout")
+            self.assertEqual(rel.kube_pr_number, 812)
+            self.assertEqual(rel.kube_merge_sha, kube_merge_sha)
+            self.assertEqual(rel.previous_pins, {"agent-school": "v1.3.9"})
+
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "deployed")
+            self.assertIsNotNone(rel.completed_at)
+
+    def test_ledger_release_crud_and_controller_hook(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-ctl-") as td:
+            base = Path(td)
+            _, repo, _ = self._init_repo(base, name="demo", with_ci=True, tag="v0.5.0")
+            wt_dir = base / "worktrees"
+            kube_repo = self._make_kube_repo(base)
+            targets_cfg = base / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps({"version": 1, "kube_repo": str(kube_repo), "targets": {}}),
+                encoding="utf-8",
+            )
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            created = ledger.create_release(
+                release_id="demo-11111111",
+                repo_root=str(repo),
+                repo_name="demo",
+                commit_sha="1111111122222222333333334444444455555555",
+                status="post_merge_ci",
+                risk_flags=["db-migration"],
+                stages=[{"name": "prod", "overlay": "demo/overlays/prod"}],
+                deploy_mode="manual",
+            )
+            self.assertEqual(created.release_id, "demo-11111111")
+            self.assertEqual(ledger.get_release("demo-11111111").risk_flags, ["db-migration"])
+            self.assertEqual(
+                ledger.find_release_by_commit("demo", "1111111122222222333333334444444455555555").release_id,
+                "demo-11111111",
+            )
+            self.assertEqual(len(ledger.list_releases(active_only=True)), 1)
+            ledger.update_release("demo-11111111", status="deployed", tag="v0.5.0")
+            self.assertEqual(ledger.list_releases(active_only=True), [])
+            self.assertEqual(len(ledger.list_releases(active_only=False)), 1)
+
+            fake_client = self._make_release_forgejo_client(
+                statuses=[{"state": "success", "statuses": [{"context": "CI / test (push)", "status": "success"}]}]
+            )
+            herdr = FakeHerdr()
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                config_path=targets_cfg,
+                kube_repo_override=kube_repo,
+                client_factory=lambda _api: fake_client,
+                poll_interval=0.0,
+            )
+            jev, sink = _make_stub_jev({})
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                release_watcher=watcher,
+            )
+            lane = ctl.spawn(repo, "rel-hook", title="Hook release watcher", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            merged_sha = self._git(repo, "rev-parse", "HEAD")
+            write_json(
+                fdir / "delivery.json",
+                {
+                    "status": "delivered",
+                    "mode": "deliver",
+                    "delivery_style": "pr_ci",
+                    "pr_number": 42,
+                    "pr_url": "https://git.butakov.su/nevalions/demo/pulls/42",
+                    "merge_commit_sha": merged_sha,
+                },
+            )
+            ledger.update_lane(lane.lane_id, stage="deliver", status="RUN")
+            updated_lane = ctl.process_lane(ledger.get_lane(lane.lane_id), agent_statuses={})
+            self.assertEqual(updated_lane.stage, "closeout")
+
+            tracked = watcher.find_release(lane.lane_id)
+            self.assertIsNotNone(tracked)
+            assert tracked is not None
+            self.assertEqual(tracked.commit_sha, merged_sha)
+            self.assertEqual(tracked.pr_number, 42)
+            self.assertEqual(tracked.status, "post_merge_ci")
+
+            ctl.process_all()
+            after_tick = ledger.get_release(tracked.release_id)
+            assert after_tick is not None
+            self.assertEqual(after_tick.status, "ci_green")
+
+    def test_hq_tui_releases_tab_render_and_key_actions(self) -> None:
+        rel_await = ReleaseRecord(
+            release_id="news-writer-12345678",
+            lane_id="nw-1",
+            issue_id="nw-1",
+            repo_root="/tmp/news-writer",
+            repo_name="news-writer",
+            repo_slug="nevalions/news-writer",
+            base_branch="main",
+            commit_sha="1234567890abcdef1234567890abcdef12345678",
+            pr_number=701,
+            pr_url="https://git.butakov.su/nevalions/news-writer/pulls/701",
+            tag="v0.2.125",
+            status="await_deploy_approval",
+            ci_state="success",
+            ci_checks={"CI / test (push)": "success"},
+            failed_checks=[],
+            risk_flags=["db-migration"],
+            stages=[
+                {
+                    "name": "prod-bay",
+                    "overlay": "news-writer/overlays/prod",
+                    "cluster": "bay",
+                    "kustomization": "news-writer",
+                    "namespace": "news-writer",
+                    "images": ["news-writer-backend"],
+                }
+            ],
+            current_stage_idx=0,
+            deploy_mode="manual",
+            deploy_pid=None,
+            deploy_log_path=None,
+            kube_pr_number=None,
+            kube_pr_url=None,
+            kube_merge_sha=None,
+            previous_pins={},
+            rollback_cmd=None,
+            rollout_detail="Ready for prod-bay (news-writer/overlays/prod)",
+            last_notified_key="approve:0:v0.2.125",
+            error_summary=None,
+            created_at=1000.0,
+            updated_at=1010.0,
+            completed_at=None,
+        )
+        rel_done = ReleaseRecord(
+            release_id="ansible-abcdef12",
+            lane_id=None,
+            issue_id=None,
+            repo_root="/tmp/ansible",
+            repo_name="ansible",
+            repo_slug="nevalions/ansible",
+            base_branch="main",
+            commit_sha="abcdef1234567890abcdef1234567890abcdef12",
+            pr_number=None,
+            pr_url=None,
+            tag=None,
+            status="ci_green",
+            ci_state="success",
+            ci_checks={},
+            failed_checks=[],
+            risk_flags=[],
+            stages=[],
+            current_stage_idx=0,
+            deploy_mode="none",
+            deploy_pid=None,
+            deploy_log_path=None,
+            kube_pr_number=None,
+            kube_pr_url=None,
+            kube_merge_sha=None,
+            previous_pins={},
+            rollback_cmd=None,
+            rollout_detail="Post-merge CI green",
+            last_notified_key=None,
+            error_summary=None,
+            created_at=900.0,
+            updated_at=910.0,
+            completed_at=910.0,
+        )
+        state = HqTuiState(
+            releases=[rel_await, rel_done],
+            selected_release_id=rel_await.release_id,
+        )
+
+        beads_text = "\n".join(line.text for line in render_hq_tui_frame(state, 100, 20, tz=timezone.utc))
+        self.assertIn("[5] Releases(1)", beads_text)
+
+        _quit, actions = handle_key(state, "5")
+        self.assertEqual(state.active_tab, "releases")
+        self.assertEqual(actions, set())
+
+        rel_text = "\n".join(line.text for line in render_hq_tui_frame(state, 110, 24, tz=timezone.utc))
+        self.assertIn("Releases: 2 total | 1 active | 1 awaiting deploy | 0 failed", rel_text)
+        self.assertIn("news-writer", rel_text)
+        self.assertIn("v0.2.125", rel_text)
+        self.assertIn("[!db-migration]", rel_text)
+
+        handle_key(state, "\n")
+        self.assertIn(rel_await.release_id, state.expanded_releases)
+        expanded_text = "\n".join(line.text for line in render_hq_tui_frame(state, 110, 24, tz=timezone.utc))
+        self.assertIn("Commit: 1234567890ab (main) | Tag: v0.2.125 | CI: success", expanded_text)
+        self.assertIn("Risk flags: db-migration", expanded_text)
+        self.assertIn("Action: press [d] to deploy", expanded_text)
+
+        _quit, actions_d = handle_key(state, "d")
+        self.assertEqual(state.pending_release_action, ("deploy", rel_await.release_id))
+        self.assertIn("release_action", actions_d)
+
+        _quit, actions_s = handle_key(state, "s")
+        self.assertEqual(state.pending_release_action, ("skip", rel_await.release_id))
+        self.assertIn("release_action", actions_s)
+
+        _quit, actions_c = handle_key(state, "c")
+        self.assertEqual(state.pending_release_action, ("recheck", rel_await.release_id))
+        self.assertIn("release_action", actions_c)
 
 
 if __name__ == "__main__":

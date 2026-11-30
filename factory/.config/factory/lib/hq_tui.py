@@ -17,11 +17,12 @@ from .beads import BeadDetail, BeadIssue, format_updated_date, get_bead_detail
 from .experiments import load_experiments_config
 from .graphs import render_graphs_lines
 from .jev_questions import DEFAULT_CALIBRATION_LOG
-from .ledger import EventRecord, FactoryLedger, LaneRecord
+from .ledger import EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
+from .releases import ReleaseWatcher
 from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_compact_kpis, render_stats
 from .telemetry import DEFAULT_AGY_BRAIN_DIR
 
-TABS: tuple[str, ...] = ("beads", "stats", "lanes", "graphs")
+TABS: tuple[str, ...] = ("beads", "stats", "lanes", "graphs", "releases")
 SINCE_OPTIONS: tuple[str, ...] = ("all", "24h", "7d", "30d", "today")
 GROUP_BY_OPTIONS: tuple[str, ...] = BREAKDOWN_DIMENSIONS
 VALID_STYLES: frozenset[str] = frozenset(
@@ -91,6 +92,12 @@ class HqTuiState:
     lane_events_cache: dict[str, list[EventRecord]] = field(default_factory=dict)
     lane_events_loading: set[str] = field(default_factory=set)
     lanes_scroll: int = 0
+
+    releases: list[ReleaseRecord] = field(default_factory=list)
+    selected_release_id: str | None = None
+    expanded_releases: set[str] = field(default_factory=set)
+    releases_scroll: int = 0
+    pending_release_action: tuple[str, str] | None = None
 
     last_refreshed_at: datetime | None = None
     refresh_in_flight: bool = False
@@ -227,12 +234,17 @@ def _format_refreshed_time(dt: datetime | None, tz: tzinfo | None) -> str:
 
 
 def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) -> RenderedLine:
-    if width >= 66:
+    pending_rel = sum(
+        1 for rel in state.releases if rel.status in ("await_deploy_approval", "ci_failed", "deploy_failed", "rollout_failed")
+    )
+    rel_badge = f"({pending_rel})" if pending_rel else ""
+    if width >= 78:
         labels = [
             ("beads", "[1] Beads"),
             ("stats", "[2] Stats"),
             ("lanes", "[3] Lanes"),
             ("graphs", "[4] Graphs"),
+            ("releases", f"[5] Releases{rel_badge}"),
         ]
     else:
         labels = [
@@ -240,6 +252,7 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
             ("stats", "[2]S"),
             ("lanes", "[3]L"),
             ("graphs", "[4]G"),
+            ("releases", f"[5]R{rel_badge}"),
         ]
     parts: list[str] = []
     for tab_id, label in labels:
@@ -267,32 +280,39 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
 
     if state.active_tab == "beads":
         if width >= 96:
-            hint = "j/k:nav  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  1-4/Tab:view  q:quit"
+            hint = "j/k:nav  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  1-5/Tab:view  q:quit"
         elif width >= 58:
-            hint = "j/k:nav Enter:detail /:find f:st R:repo r:ref 1-4:tab q:quit"
+            hint = "j/k:nav Enter:detail /:find f:st R:repo r:ref 1-5:tab q:quit"
         else:
-            hint = "j/k Enter / f R r 1-4 q"
+            hint = "j/k Enter / f R r 1-5 q"
     elif state.active_tab == "stats":
         if width >= 88:
-            hint = "j/k:scroll  PgUp/PgDn:page  w:window  b:group-by  r:refresh  1-4/Tab:view  q:quit"
+            hint = "j/k:scroll  PgUp/PgDn:page  w:window  b:group-by  r:refresh  1-5/Tab:view  q:quit"
         elif width >= 52:
-            hint = "j/k:scroll w:win b:group r:ref 1-4:tab q:quit"
+            hint = "j/k:scroll w:win b:group r:ref 1-5:tab q:quit"
         else:
-            hint = "j/k w b r 1-4 q"
+            hint = "j/k w b r 1-5 q"
     elif state.active_tab == "graphs":
         if width >= 84:
-            hint = "j/k:scroll  PgUp/PgDn:page  w:window  r:refresh  1-4/Tab:view  q:quit"
+            hint = "j/k:scroll  PgUp/PgDn:page  w:window  r:refresh  1-5/Tab:view  q:quit"
         elif width >= 48:
-            hint = "j/k:scroll w:win r:ref 1-4:tab q:quit"
+            hint = "j/k:scroll w:win r:ref 1-5:tab q:quit"
         else:
-            hint = "j/k w r 1-4 q"
+            hint = "j/k w r 1-5 q"
+    elif state.active_tab == "releases":
+        if width >= 94:
+            hint = "j/k:nav  Enter/Space:details  d:deploy  s:skip  c:recheck  r:refresh  1-5/Tab:view  q:quit"
+        elif width >= 56:
+            hint = "j/k Enter d:dep s:skip c:rechk r:ref 1-5:tab q:quit"
+        else:
+            hint = "j/k Enter d s c r 1-5 q"
     else:
         if width >= 88:
-            hint = "j/k:nav  Enter/Space:details+events  r:refresh  1-4/Tab:view  q:quit"
+            hint = "j/k:nav  Enter/Space:details+events  r:refresh  1-5/Tab:view  q:quit"
         elif width >= 52:
-            hint = "j/k:nav Enter:detail r:ref 1-4:tab q:quit"
+            hint = "j/k:nav Enter:detail r:ref 1-5:tab q:quit"
         else:
-            hint = "j/k Enter r 1-4 q"
+            hint = "j/k Enter r 1-5 q"
     return RenderedLine(clamp_text(hint, width), "muted")
 
 
@@ -798,6 +818,166 @@ def render_lanes_view(
     return lines[:h]
 
 
+def sync_releases_selection(state: HqTuiState) -> list[ReleaseRecord]:
+    rels = list(state.releases)
+    if not rels:
+        state.selected_release_id = None
+        state.releases_scroll = 0
+        return []
+    ids = [r.release_id for r in rels]
+    if state.selected_release_id not in ids:
+        state.selected_release_id = ids[0]
+    return rels
+
+
+def _move_releases_cursor(state: HqTuiState, delta: int | None, *, to_end: bool = False) -> None:
+    rels = sync_releases_selection(state)
+    if not rels:
+        return
+    ids = [r.release_id for r in rels]
+    if delta is None:
+        state.selected_release_id = ids[-1] if to_end else ids[0]
+        return
+    cur_idx = ids.index(state.selected_release_id) if state.selected_release_id in ids else 0
+    nxt = max(0, min(len(ids) - 1, cur_idx + delta))
+    state.selected_release_id = ids[nxt]
+
+
+def _build_release_dropdown_lines(rel: ReleaseRecord, width: int) -> list[RenderedLine]:
+    indent = "    "
+    inner_w = max(8, width - len(indent))
+    out: list[RenderedLine] = []
+    out.append(
+        RenderedLine(
+            clamp_text(f"{indent}Commit: {rel.commit_sha[:12]} ({rel.base_branch}) | Tag: {rel.tag or '-'} | CI: {rel.ci_state}", width),
+            "detail",
+        )
+    )
+    if rel.pr_url:
+        out.append(RenderedLine(clamp_text(f"{indent}PR: {rel.pr_url}", width), "detail"))
+    if rel.stages:
+        stage_parts = []
+        for idx, st in enumerate(rel.stages):
+            mark = ">" if idx == rel.current_stage_idx else ("✓" if idx < rel.current_stage_idx else " ")
+            stage_parts.append(f"{mark}{st.get('name', '?')}({st.get('cluster', 'bay')})")
+        out.append(RenderedLine(clamp_text(f"{indent}Stages: {' -> '.join(stage_parts)}", width), "detail"))
+    if rel.risk_flags:
+        out.append(
+            RenderedLine(
+                clamp_text(f"{indent}Risk flags: {', '.join(rel.risk_flags)}", width),
+                "warn",
+            )
+        )
+    if rel.kube_pr_url:
+        out.append(RenderedLine(clamp_text(f"{indent}kube-lvl47 PR: {rel.kube_pr_url}", width), "detail"))
+    if rel.rollout_detail:
+        for wrapped in textwrap.wrap(f"Detail: {rel.rollout_detail}", width=inner_w) or [""]:
+            out.append(RenderedLine(clamp_text(f"{indent}{wrapped}", width), "detail"))
+    if rel.error_summary:
+        for wrapped in textwrap.wrap(f"Error: {rel.error_summary}", width=inner_w) or [""]:
+            out.append(RenderedLine(clamp_text(f"{indent}{wrapped}", width), "error"))
+    if rel.rollback_cmd and rel.status in ("rollout_failed", "deploy_failed"):
+        for wrapped in textwrap.wrap(f"Rollback: {rel.rollback_cmd}", width=inner_w) or [""]:
+            out.append(RenderedLine(clamp_text(f"{indent}{wrapped}", width), "warn"))
+    if rel.status == "await_deploy_approval":
+        out.append(
+            RenderedLine(
+                clamp_text(f"{indent}Action: press [d] to deploy via bump-image.sh or [s] to skip", width),
+                "accent",
+            )
+        )
+    elif rel.status in ("ci_failed", "deploy_failed", "rollout_failed"):
+        out.append(
+            RenderedLine(
+                clamp_text(f"{indent}Action: press [c] to recheck or [d] to retry deploy / [s] to skip", width),
+                "accent",
+            )
+        )
+    return out
+
+
+def render_releases_view(
+    state: HqTuiState,
+    width: int,
+    height: int,
+    *,
+    tz: tzinfo | None = None,
+) -> list[RenderedLine]:
+    """Render the Releases tab (post-merge CI, deploy approvals, rollout verification)."""
+    w = max(1, width)
+    h = max(1, height)
+    rels = sync_releases_selection(state)
+    await_cnt = sum(1 for r in rels if r.status == "await_deploy_approval")
+    fail_cnt = sum(1 for r in rels if r.status in ("ci_failed", "deploy_failed", "rollout_failed"))
+    active_cnt = sum(1 for r in rels if r.status not in ("ci_green", "deployed", "skipped"))
+    hdr = f"Releases: {len(rels)} total | {active_cnt} active | {await_cnt} awaiting deploy | {fail_cnt} failed"
+    lines: list[RenderedLine] = [
+        RenderedLine(clamp_text(hdr, w), "accent" if (await_cnt or fail_cnt) else "header"),
+        RenderedLine("-" * w, "divider"),
+    ]
+    list_height = max(1, h - len(lines))
+    if not rels:
+        lines.append(RenderedLine(clamp_text("(no tracked releases yet — factory-ctl release track <repo>)", w), "muted"))
+        return lines[:h]
+
+    stream: list[RenderedLine] = []
+    selected_span: tuple[int, int] | None = None
+    for rel in rels:
+        is_sel = rel.release_id == state.selected_release_id
+        is_exp = rel.release_id in state.expanded_releases
+        prefix = "v " if is_exp else ("> " if is_sel else "  ")
+        tag_s = rel.tag or rel.commit_sha[:8]
+        st = rel.current_stage
+        stg_s = f"{st.get('name', '?')}({rel.current_stage_idx + 1}/{len(rel.stages)})" if st and rel.stages else "-"
+        risk_s = f" [!{','.join(rel.risk_flags)}]" if rel.risk_flags and rel.status == "await_deploy_approval" else ""
+        detail_s = (rel.error_summary or rel.rollout_detail or "").replace("\n", " ")
+        if w >= 92:
+            row_txt = (
+                f"{prefix}{rel.release_id[:20]:<20} {rel.repo_name[:14]:<14} {tag_s[:12]:<12} "
+                f"{rel.status[:21]:<21} {stg_s[:14]:<14}{risk_s} {detail_s}"
+            )
+        elif w >= 58:
+            row_txt = f"{prefix}{rel.repo_name[:14]:<14} {tag_s[:10]:<10} {rel.status[:21]:<21}{risk_s}"
+        else:
+            row_txt = f"{prefix}{rel.repo_name[:12]} {rel.status[:16]}"
+
+        if is_sel:
+            style = "selected"
+        elif rel.status in ("ci_failed", "deploy_failed", "rollout_failed"):
+            style = "error"
+        elif rel.status == "await_deploy_approval":
+            style = "warn"
+        elif rel.status in ("deployed", "ci_green"):
+            style = "muted"
+        else:
+            style = "normal"
+
+        start_idx = len(stream)
+        stream.append(RenderedLine(clamp_text(row_txt, w), style))
+        if is_exp:
+            stream.extend(_build_release_dropdown_lines(rel, w))
+        end_idx = len(stream) - 1
+        if is_sel:
+            selected_span = (start_idx, end_idx)
+
+    max_scroll = max(0, len(stream) - list_height)
+    scroll = max(0, min(state.releases_scroll, max_scroll))
+    if selected_span is not None:
+        sel_start, sel_end = selected_span
+        if sel_start < scroll:
+            scroll = sel_start
+        elif sel_end >= scroll + list_height:
+            if (sel_end - sel_start + 1) <= list_height:
+                scroll = sel_end - list_height + 1
+            else:
+                scroll = sel_start
+        scroll = max(0, min(scroll, max_scroll))
+    state.releases_scroll = scroll
+
+    lines.extend(stream[scroll : scroll + list_height])
+    return lines[:h]
+
+
 def render_hq_tui_frame(
     state: HqTuiState,
     width: int,
@@ -826,6 +1006,8 @@ def render_hq_tui_frame(
         body = render_lanes_view(state, w, body_height, tz=tz)
     elif state.active_tab == "graphs":
         body = render_graphs_view(state, w, body_height, tz=tz)
+    elif state.active_tab == "releases":
+        body = render_releases_view(state, w, body_height, tz=tz)
     else:
         body = render_beads_view(state, w, body_height, tz=tz)
 
@@ -931,7 +1113,7 @@ def handle_key(
     if k == "q":
         return (True, actions)
 
-    if k in ("1", "2", "3", "4"):
+    if k in ("1", "2", "3", "4", "5"):
         state.active_tab = TABS[int(k) - 1]
         if state.active_tab in ("stats", "graphs") and state.stats_report is None:
             actions.add("reload_stats")
@@ -1096,6 +1278,38 @@ def handle_key(
             state.expanded_lanes.clear()
         return (False, actions)
 
+    if state.active_tab == "releases":
+        if k in ("j", "KEY_DOWN"):
+            _move_releases_cursor(state, 1)
+        elif k in ("k", "KEY_UP"):
+            _move_releases_cursor(state, -1)
+        elif k in ("KEY_NPAGE", "\x04"):
+            _move_releases_cursor(state, step)
+        elif k in ("KEY_PPAGE", "\x15"):
+            _move_releases_cursor(state, -step)
+        elif k in ("g", "KEY_HOME"):
+            _move_releases_cursor(state, None, to_end=False)
+        elif k in ("G", "KEY_END"):
+            _move_releases_cursor(state, None, to_end=True)
+        elif k in ("\n", "\r", "KEY_ENTER", " "):
+            rels = sync_releases_selection(state)
+            if state.selected_release_id is not None and any(r.release_id == state.selected_release_id for r in rels):
+                if state.selected_release_id in state.expanded_releases:
+                    state.expanded_releases.remove(state.selected_release_id)
+                else:
+                    state.expanded_releases.add(state.selected_release_id)
+        elif k == "\x1b":
+            state.expanded_releases.clear()
+        elif k in ("d", "s", "c"):
+            rels = sync_releases_selection(state)
+            sel = next((r for r in rels if r.release_id == state.selected_release_id), None)
+            if sel is not None:
+                verb = {"d": "deploy", "s": "skip", "c": "recheck"}[k]
+                state.pending_release_action = (verb, sel.release_id)
+                state.status_message = f"Queued {verb} for {sel.release_id}..."
+                actions.add("release_action")
+        return (False, actions)
+
     return (False, actions)
 
 
@@ -1225,11 +1439,14 @@ def run_hq_tui(
         force_stats = threading.Event()
         force_refresh.set()
 
-        def _load_ledger_and_stats(since_spec: str) -> tuple[list[LaneRecord], dict[str, Any] | None, dict[str, bool], dict[str, Any] | None]:
+        def _load_ledger_and_stats(
+            since_spec: str,
+        ) -> tuple[list[LaneRecord], dict[str, Any] | None, dict[str, bool], dict[str, Any] | None, list[ReleaseRecord]]:
             if ledger_factory is None:
-                return ([], None, {}, None)
+                return ([], None, {}, None, [])
             ledger = ledger_factory()
             lanes = ledger.list_lanes(active_only=False)
+            releases = ledger.list_releases(active_only=False)
             wiki_lock = ledger.lock_status("wiki")
             gates = active_gates_fn() if active_gates_fn is not None else {}
             since_ts = parse_since(since_spec)
@@ -1247,7 +1464,7 @@ def run_hq_tui(
                 agy_brain_dir=brain_dir,
                 sync_tokens=sync_tokens,
             )
-            return (lanes, wiki_lock, gates, stats_report)
+            return (lanes, wiki_lock, gates, stats_report, releases)
 
         def _worker() -> None:
             last_full_refresh = 0.0
@@ -1264,7 +1481,32 @@ def run_hq_tui(
                     pending_lanes = [
                         lid for lid in state.expanded_lanes if lid not in state.lane_events_cache
                     ]
+                    pending_rel_act = state.pending_release_action
+                    state.pending_release_action = None
                     since_spec = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
+
+                if pending_rel_act is not None and ledger_factory is not None:
+                    verb, rel_id = pending_rel_act
+                    try:
+                        ledger = ledger_factory()
+                        watcher = ReleaseWatcher(ledger)
+                        if verb == "deploy":
+                            updated_rel = watcher.approve_deploy(rel_id)
+                            msg = f"Deploying {updated_rel.release_id} ({updated_rel.tag or ''})"
+                        elif verb == "skip":
+                            updated_rel = watcher.skip_release(rel_id)
+                            msg = f"Skipped {updated_rel.release_id}"
+                        else:
+                            updated_rel = watcher.recheck_release(rel_id)
+                            msg = f"Rechecking {updated_rel.release_id} ({updated_rel.status})"
+                        fresh_releases = ledger.list_releases(active_only=False)
+                        with state_lock:
+                            state.releases = fresh_releases
+                            sync_releases_selection(state)
+                            state.status_message = msg
+                    except Exception as exc:
+                        with state_lock:
+                            state.status_message = f"{verb} failed: {exc}"
 
                 if do_full:
                     force_refresh.clear()
@@ -1287,14 +1529,15 @@ def run_hq_tui(
                         snap = _empty_beads_snapshot()
                     ledger_ok = True
                     try:
-                        lanes, wiki_lock, gates, stats_report = _load_ledger_and_stats(since_spec)
+                        lanes, wiki_lock, gates, stats_report, releases = _load_ledger_and_stats(since_spec)
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, gates, stats_report = ([], None, {}, None)
+                        lanes, wiki_lock, gates, stats_report, releases = ([], None, {}, None, [])
                     with state_lock:
                         state.beads_snapshot = snap
                         if ledger_ok:
                             state.lanes = lanes
+                            state.releases = releases
                             state.wiki_lock = wiki_lock
                             state.active_gates = gates
                             if stats_report is not None:
@@ -1303,22 +1546,25 @@ def run_hq_tui(
                         state.refresh_in_flight = False
                         sync_beads_selection(state)
                         sync_lanes_selection(state)
+                        sync_releases_selection(state)
                     last_full_refresh = time.monotonic()
                 elif do_stats:
                     force_stats.clear()
                     ledger_ok = True
                     try:
-                        lanes, wiki_lock, gates, stats_report = _load_ledger_and_stats(since_spec)
+                        lanes, wiki_lock, gates, stats_report, releases = _load_ledger_and_stats(since_spec)
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, gates, stats_report = ([], None, {}, None)
+                        lanes, wiki_lock, gates, stats_report, releases = ([], None, {}, None, [])
                     if ledger_ok:
                         with state_lock:
                             state.lanes = lanes
+                            state.releases = releases
                             state.wiki_lock = wiki_lock
                             state.active_gates = gates
                             if stats_report is not None:
                                 state.stats_report = stats_report
+                            sync_releases_selection(state)
 
                 for req_key in pending_beads:
                     if stop_event.is_set():
