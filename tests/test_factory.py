@@ -73,7 +73,9 @@ from lib.stats import (  # noqa: E402
     BREAKDOWN_DIMENSIONS,
     build_pipeline_snapshot,
     compute_stats,
+    format_hq_sidebar_badge,
     format_hq_sidebar_stats,
+    format_lane_sidebar_badge,
     format_lane_sidebar_stats,
     parse_since,
     render_compact_kpis,
@@ -3770,6 +3772,66 @@ class TestHerdrSidebarStatsAndManifest(unittest.TestCase):
 
             ctl.process_all()
             self.assertEqual(len([c for c in herdr.calls if c[0] == "workspace_report_metadata"]), len(meta_calls))
+
+            tok_intake, txt_intake = format_lane_sidebar_badge(
+                LaneRecord(**{**lane.to_dict(), "status": "AWAIT_INTAKE"}), now=now
+            )
+            self.assertEqual(tok_intake, "factory_alert")
+            self.assertIn("▲INTAKE", txt_intake)
+
+            tok_user, txt_user = format_lane_sidebar_badge(lane, now=now, has_blocked_pane=True)
+            self.assertEqual(tok_user, "factory_alert")
+            self.assertIn("▲USER:impl", txt_user)
+
+            tok_stale, txt_stale = format_lane_sidebar_badge(lane, now=now, idle_seconds=420.0, stale_after_seconds=300.0)
+            self.assertEqual(tok_stale, "factory_warn")
+            self.assertEqual(txt_stale, "⏱STALE:impl 7m")
+
+            tok_fresh, _ = format_lane_sidebar_badge(lane, now=now, idle_seconds=60.0, stale_after_seconds=300.0)
+            self.assertEqual(tok_fresh, "factory_stats")
+
+            hq_attn_tok, hq_attn_txt = format_hq_sidebar_badge(
+                {"summary": {"active_lanes": 2, "completed_lanes": 5, "completion_rate": 0.7, "repairs": {"avg_rounds": 1.2}}},
+                attention_count=1,
+            )
+            self.assertEqual(hq_attn_tok, "factory_alert")
+            self.assertIn("▲1 ATTN", hq_attn_txt)
+            self.assertLessEqual(len(hq_attn_txt), 24)
+
+            hq_stale_tok, hq_stale_txt = format_hq_sidebar_badge(
+                {"summary": {"active_lanes": 2, "completed_lanes": 5, "completion_rate": 0.7, "repairs": {"avg_rounds": 1.2}}},
+                stale_count=1,
+            )
+            self.assertEqual(hq_stale_tok, "factory_warn")
+            self.assertIn("⏱1 STALE", hq_stale_txt)
+            self.assertLessEqual(len(hq_stale_txt), 24)
+
+            import time
+            cur_sp = ledger.get_lane(sp.lane_id)
+            ctl._lane_idle_since[sp.lane_id] = (cur_sp.updated_at, time.monotonic() - 400.0)
+            herdr.calls.clear()
+            ctl._publish_sidebar_stats(agent_statuses={sp.brain_pane: "idle", sp.build_pane: "idle"})
+            stale_calls = {c[1][0]: c[2] for c in herdr.calls if c[0] == "workspace_report_metadata"}
+            self.assertIn("factory_warn", stale_calls[sp.workspace_id]["tokens"])
+            self.assertIn("⏱STALE:plan", stale_calls[sp.workspace_id]["tokens"]["factory_warn"])
+            self.assertIn("factory_stats", stale_calls[sp.workspace_id]["clear_tokens"])
+            self.assertIn("factory_warn", stale_calls[up_res["workspace_id"]]["tokens"])
+            self.assertIn("⏱1 STALE", stale_calls[up_res["workspace_id"]]["tokens"]["factory_warn"])
+
+            herdr.calls.clear()
+            ctl._publish_sidebar_stats(agent_statuses={sp.brain_pane: "working", sp.build_pane: "idle"})
+            active_calls = {c[1][0]: c[2] for c in herdr.calls if c[0] == "workspace_report_metadata"}
+            self.assertIn("factory_stats", active_calls[sp.workspace_id]["tokens"])
+            self.assertIn("factory_warn", active_calls[sp.workspace_id]["clear_tokens"])
+
+            ledger.update_lane(sp.lane_id, status="NEEDS_USER", blocker_summary="confirm")
+            herdr.calls.clear()
+            ctl._publish_sidebar_stats(agent_statuses={sp.brain_pane: "idle", sp.build_pane: "idle"})
+            attn_calls = {c[1][0]: c[2] for c in herdr.calls if c[0] == "workspace_report_metadata"}
+            self.assertIn("factory_alert", attn_calls[sp.workspace_id]["tokens"])
+            self.assertIn("▲USER:plan", attn_calls[sp.workspace_id]["tokens"]["factory_alert"])
+            self.assertIn("factory_alert", attn_calls[up_res["workspace_id"]]["tokens"])
+            self.assertIn("▲1 ATTN", attn_calls[up_res["workspace_id"]]["tokens"]["factory_alert"])
 
         manifest_path = WORKTREE_ROOT / "herdr/.config/herdr/agent-detection/agy.toml"
         manifest_text = manifest_path.read_text(encoding="utf-8")

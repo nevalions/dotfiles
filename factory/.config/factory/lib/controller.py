@@ -35,7 +35,14 @@ from .jev_questions import (
 )
 from .ledger import FactoryLedger, LaneRecord, PiTeamRunAdapter
 from .repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy
-from .stats import compute_stats, format_hq_sidebar_stats, format_lane_sidebar_stats, render_compact_kpis
+from .stats import (
+    SIDEBAR_STALE_IDLE_SECONDS,
+    SIDEBAR_TOKENS,
+    compute_stats,
+    format_hq_sidebar_badge,
+    format_lane_sidebar_badge,
+    render_compact_kpis,
+)
 from .telemetry import (
     classify_failure_category,
     collect_lane_token_usage,
@@ -265,7 +272,8 @@ class FactoryController:
         self.cleanup_auditor = cleanup_auditor or run_cleanup_audit
         self.experiments_config_path = experiments_config_path
         self.agy_brain_dir = agy_brain_dir
-        self._sidebar_meta_cache: dict[str, tuple[str, float]] = {}
+        self._sidebar_meta_cache: dict[str, tuple[str, str, float]] = {}
+        self._lane_idle_since: dict[str, tuple[float, float]] = {}
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -2210,36 +2218,46 @@ class FactoryController:
         )
         return self.ledger.get_lane(lane.lane_id) or lane
 
-    def _publish_sidebar_stats(self) -> None:
+    @staticmethod
+    def _stale_idle_threshold() -> float:
+        raw = os.environ.get("FACTORY_STALE_IDLE_SECONDS", "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+        return SIDEBAR_STALE_IDLE_SECONDS
+
+    def _publish_sidebar_stats(self, *, agent_statuses: dict[str, str] | None = None) -> None:
         if not self.dry_run and not self.herdr.is_inside_herdr():
             return
         now = time.monotonic()
         refresh_sec = 45.0
         ttl_ms = 120000
+        statuses = agent_statuses or {}
+        stale_after = self._stale_idle_threshold()
 
-        def _send(ws_id: str, value: str) -> None:
+        def _send(ws_id: str, token_name: str, value: str) -> None:
             prev = self._sidebar_meta_cache.get(ws_id)
-            if prev is not None and prev[0] == value and (now - prev[1]) < refresh_sec:
+            if prev is not None and prev[0] == token_name and prev[1] == value and (now - prev[2]) < refresh_sec:
                 return
+            clear_list = [tok for tok in SIDEBAR_TOKENS if tok != token_name]
             try:
                 self.herdr.workspace_report_metadata(
                     ws_id,
                     source="factory-ctl",
-                    tokens={"factory_stats": value},
+                    tokens={token_name: value},
+                    clear_tokens=clear_list,
                     ttl_ms=ttl_ms,
                 )
-                self._sidebar_meta_cache[ws_id] = (value, now)
+                self._sidebar_meta_cache[ws_id] = (token_name, value, now)
             except Exception:
                 pass
 
-        try:
-            hq_ws, _ = self._find_existing_hq()
-            if hq_ws:
-                report = compute_stats(self.ledger, include_jev=False)
-                _send(hq_ws, format_hq_sidebar_stats(report, max_lanes=self.max_lanes))
-        except Exception:
-            pass
-
+        attention_count = 0
+        stale_count = 0
         try:
             wall_now = time.time()
             token_totals: dict[str, int] = {}
@@ -2251,15 +2269,59 @@ class FactoryController:
                         + int(row.cache_read_tokens or 0)
                         + int(row.output_tokens or 0)
                     )
+            active_ids: set[str] = set()
             for lane in self.ledger.list_lanes(active_only=False):
                 if lane.status in ("CLEANED", "CANCELLED") or not lane.workspace_id:
                     continue
-                text = format_lane_sidebar_stats(
+                active_ids.add(lane.lane_id)
+                pane_sts = [
+                    statuses[pid]
+                    for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
+                    if pid and pid in statuses
+                ]
+                has_blocked_pane = any(st == "blocked" for st in pane_sts)
+                all_idle = bool(pane_sts) and all(st == "idle" for st in pane_sts)
+                idle_seconds: float | None = None
+                if lane.status == "RUN" and all_idle and not has_blocked_pane:
+                    prev_idle = self._lane_idle_since.get(lane.lane_id)
+                    if prev_idle is not None and prev_idle[0] == lane.updated_at:
+                        idle_seconds = max(0.0, now - prev_idle[1])
+                    else:
+                        self._lane_idle_since[lane.lane_id] = (lane.updated_at, now)
+                        idle_seconds = 0.0
+                else:
+                    self._lane_idle_since.pop(lane.lane_id, None)
+
+                token_name, text = format_lane_sidebar_badge(
                     lane,
                     token_total=token_totals.get(lane.lane_id),
                     now=wall_now,
+                    idle_seconds=idle_seconds,
+                    stale_after_seconds=stale_after,
+                    has_blocked_pane=has_blocked_pane,
                 )
-                _send(lane.workspace_id, text)
+                if token_name == "factory_alert":
+                    attention_count += 1
+                elif token_name == "factory_warn":
+                    stale_count += 1
+                _send(lane.workspace_id, token_name, text)
+            for stale_id in list(self._lane_idle_since):
+                if stale_id not in active_ids:
+                    self._lane_idle_since.pop(stale_id, None)
+        except Exception:
+            pass
+
+        try:
+            hq_ws, _ = self._find_existing_hq()
+            if hq_ws:
+                report = compute_stats(self.ledger, include_jev=False)
+                hq_tok, hq_text = format_hq_sidebar_badge(
+                    report,
+                    max_lanes=self.max_lanes,
+                    attention_count=attention_count,
+                    stale_count=stale_count,
+                )
+                _send(hq_ws, hq_tok, hq_text)
         except Exception:
             pass
 
@@ -2281,7 +2343,7 @@ class FactoryController:
         for lane in self.ledger.list_lanes(active_only=False):
             if lane.status == "DONE" and lane.stage == "done":
                 updated.append(self._process_done_cleanup(lane))
-        self._publish_sidebar_stats()
+        self._publish_sidebar_stats(agent_statuses=statuses)
         return updated
 
     def cleanup(self, lane_id: str, *, expected_source_sha: str | None = None) -> dict[str, Any]:

@@ -1034,6 +1034,9 @@ def _fmt_dur(seconds: float | None) -> str:
     return f"{mins:02d}m{secs:02d}s"
 
 
+SIDEBAR_STALE_IDLE_SECONDS = 300.0
+SIDEBAR_TOKENS = ("factory_alert", "factory_warn", "factory_stats")
+
 _SIDEBAR_STAGE_SHORT = {
     "plan": "plan",
     "implement": "impl",
@@ -1114,6 +1117,72 @@ def format_lane_sidebar_stats(
         if len(cand) <= max_width:
             return cand
     return " ".join(parts)[:max_width]
+
+
+def format_lane_sidebar_badge(
+    lane: LaneRecord,
+    *,
+    token_total: int | None = None,
+    now: float | None = None,
+    idle_seconds: float | None = None,
+    stale_after_seconds: float = SIDEBAR_STALE_IDLE_SECONDS,
+    has_blocked_pane: bool = False,
+    max_width: int = 24,
+) -> tuple[str, str]:
+    """Return `(token_name, text)` with alert/warn/normal severity for Herdr's sidebar."""
+    stage = _SIDEBAR_STAGE_SHORT.get(lane.stage, lane.stage[:5])
+    ref_now = now if now is not None else time.time()
+    elapsed = _fmt_compact_elapsed((lane.completed_at or ref_now) - lane.created_at)
+
+    if lane.status == "AWAIT_INTAKE":
+        return ("factory_alert", f"▲INTAKE {elapsed}"[:max_width])
+    if lane.status == "NEEDS_USER" or has_blocked_pane:
+        return ("factory_alert", f"▲USER:{stage} {elapsed}"[:max_width])
+    if lane.status == "BLOCKED_LANE":
+        return ("factory_alert", f"▲BLK:{stage} R{lane.repair_rounds} {elapsed}"[:max_width])
+
+    if lane.status == "NEEDS_CEO":
+        return ("factory_warn", f"▲CEO:{stage} R{lane.repair_rounds} {elapsed}"[:max_width])
+    if lane.status == "WAIT_WIKI_LOCK":
+        return ("factory_warn", f"⏱WIKI:{stage} {elapsed}"[:max_width])
+    if (
+        lane.status == "RUN"
+        and idle_seconds is not None
+        and stale_after_seconds > 0
+        and idle_seconds >= stale_after_seconds
+    ):
+        idle_str = _fmt_compact_elapsed(idle_seconds)
+        return ("factory_warn", f"⏱STALE:{stage} {idle_str}"[:max_width])
+
+    return (
+        "factory_stats",
+        format_lane_sidebar_stats(lane, token_total=token_total, now=ref_now, max_width=max_width),
+    )
+
+
+def format_hq_sidebar_badge(
+    report: Mapping[str, Any],
+    *,
+    max_lanes: int = 4,
+    attention_count: int = 0,
+    stale_count: int = 0,
+    max_width: int = 24,
+) -> tuple[str, str]:
+    """Return `(token_name, text)` for `factory-hq` surfacing attention/stale counts."""
+    summary = report["summary"]
+    active = int(summary.get("active_lanes") or 0)
+    done = int(summary.get("completed_lanes") or 0)
+    if attention_count > 0:
+        full = f"▲{attention_count} ATTN {active}/{max_lanes}act {done}✓"
+        if len(full) <= max_width:
+            return ("factory_alert", full)
+        return ("factory_alert", f"▲{attention_count} ATTN {active}/{max_lanes}act"[:max_width])
+    if stale_count > 0:
+        full = f"⏱{stale_count} STALE {active}/{max_lanes}act {done}✓"
+        if len(full) <= max_width:
+            return ("factory_warn", full)
+        return ("factory_warn", f"⏱{stale_count} STALE {active}/{max_lanes}act"[:max_width])
+    return ("factory_stats", format_hq_sidebar_stats(report, max_lanes=max_lanes, max_width=max_width))
 
 
 def render_compact_kpis(report: Mapping[str, Any]) -> str:

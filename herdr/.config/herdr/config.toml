@@ -231,7 +231,11 @@ row_gap = 0
 rows = [
   ["state_icon", "workspace"],
   ["branch", "git_status"],
-  [{ token = "$factory_stats", fg = "#94e2d5" }],
+  [
+    { token = "$factory_alert", fg = "#f38ba8", bold = true },
+    { token = "$factory_warn", fg = "#f9e2af", bold = true },
+    { token = "$factory_stats", fg = "#94e2d5" },
+  ],
 ]
 
 [ui.toast]
