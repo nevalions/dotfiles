@@ -3745,6 +3745,18 @@ class TestHerdrSidebarStatsAndManifest(unittest.TestCase):
             )
             up_res = ctl.up(hq_cwd=base / "hq")
             sp = ctl.spawn(repo, "sb-1", title="Sidebar stats", worktree_base_dir=wt_dir)
+            ledger.upsert_token_usage(
+                lane_id=sp.lane_id,
+                scope="lane_agent",
+                runtime="agy",
+                role="brain",
+                model="gemini-4-neon-high",
+                session_id="sess-sb-1",
+                status="observed",
+                input_tokens=40000,
+                cache_read_tokens=70000,
+                output_tokens=2000,
+            )
             herdr.calls.clear()
 
             ctl.process_all()
@@ -3754,6 +3766,7 @@ class TestHerdrSidebarStatsAndManifest(unittest.TestCase):
             self.assertIn("1/4act", by_ws[up_res["workspace_id"]])
             self.assertIn(sp.workspace_id, by_ws)
             self.assertIn("plan R0", by_ws[sp.workspace_id])
+            self.assertIn("112k", by_ws[sp.workspace_id])
 
             ctl.process_all()
             self.assertEqual(len([c for c in herdr.calls if c[0] == "workspace_report_metadata"]), len(meta_calls))

@@ -2202,10 +2202,11 @@ class FactoryController:
             wall_now = time.time()
             token_totals: dict[str, int] = {}
             for row in self.ledger.list_token_usage():
-                if row.lane_id and row.observed:
+                if row.lane_id and row.status == "observed":
                     token_totals[row.lane_id] = (
                         token_totals.get(row.lane_id, 0)
                         + int(row.input_tokens or 0)
+                        + int(row.cache_read_tokens or 0)
                         + int(row.output_tokens or 0)
                     )
             for lane in self.ledger.list_lanes(active_only=False):
