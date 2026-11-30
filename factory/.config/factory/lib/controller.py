@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -204,6 +205,11 @@ def _extract_workspace_id(payload: dict[str, Any]) -> str | None:
     if res.get("workspace_id"):
         return str(res["workspace_id"])
     return None
+
+
+def _checks_digest(checks: list[Any]) -> str:
+    raw = json.dumps(checks, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _lane_metadata_dirs(repo_root: str | Path | None) -> list[str]:
@@ -1375,7 +1381,33 @@ class FactoryController:
             checks = cand_raw.get("checks") if isinstance(cand_raw.get("checks"), list) else []
             frozen = freeze_candidate(wt, lane.base_sha, checks=checks)
             sha = str(frozen["candidate_sha256"])
-            if sha != lane.last_candidate_sha:
+            checks_sha = _checks_digest(checks)
+            prev_sub = read_json(fdir / "review_submission.json") or {}
+            prev_sub_checks = str(prev_sub.get("checks_sha256") or "")
+            checks_changed = bool(prev_sub_checks) and checks_sha != prev_sub_checks
+            checks_all_passed = bool(checks) and all(
+                isinstance(c, dict) and c.get("exit_code") == 0 for c in checks
+            )
+            legacy_checks_rereview = (
+                not prev_sub_checks
+                and lane.repair_rounds > 0
+                and sha == lane.last_candidate_sha
+                and checks_all_passed
+                and (fdir / "review.md").is_file()
+            )
+            if sha != lane.last_candidate_sha or checks_changed or legacy_checks_rereview:
+                reason = "candidate_checks_refrozen" if sha == lane.last_candidate_sha else "candidate_frozen"
+                review_path = fdir / "review.md"
+                if review_path.is_file():
+                    review_path.replace(fdir / "review.prev.md")
+                write_json(
+                    fdir / "review_submission.json",
+                    {
+                        "candidate_sha256": sha,
+                        "checks_sha256": checks_sha,
+                        "submitted_at": time.time(),
+                    },
+                )
                 preflight_candidate(wt, expected_sha=sha, base_branch=lane.base_branch, write_artifact=True)
                 diff_text = (fdir / "diff.patch").read_text(encoding="utf-8", errors="replace")
                 task = read_json(fdir / "task.json") or {}
@@ -1405,7 +1437,7 @@ class FactoryController:
                         "status": "RUN",
                         "candidate_sha256": sha,
                         "adversarial_review": bool(gate4.decision.get("needs_adversarial_review")),
-                        "reason": "candidate_frozen",
+                        "reason": reason,
                     },
                     lane_id=lane.lane_id,
                 )

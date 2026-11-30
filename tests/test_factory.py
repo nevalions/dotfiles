@@ -1267,6 +1267,90 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertEqual(ledger.get_lane(lane.lane_id).status, "CLEANED")
             self.assertFalse(wt.exists())
 
+    def test_checks_only_refreeze_and_legacy_rereview_archives_stale_fix(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-checks-rereview-") as td:
+            base = Path(td)
+            repo = base / "demo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+
+            lane = ctl.spawn(repo, "chk-1", title="Checks only repair", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (fdir / "plan.md").write_text("# Plan\n", encoding="utf-8")
+            ctl.process_all()
+
+            (wt / "app.py").write_text("def greet():\n    return 'unchanged'\n", encoding="utf-8")
+            write_json(fdir / "candidate.json", {"checks": [{"command": "pytest", "status": "partial"}]})
+            ctl.process_all()
+            cur = ledger.get_lane(lane.lane_id)
+            self.assertEqual(cur.stage, "review")
+            orig_sha = cur.last_candidate_sha
+            self.assertTrue((fdir / "review_submission.json").is_file())
+
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {orig_sha}\nVERDICT: FIX\n- [KEY-1] Fix check exit_code\n",
+                encoding="utf-8",
+            )
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane.lane_id).stage, "implement")
+            self.assertEqual(ledger.get_lane(lane.lane_id).repair_rounds, 1)
+
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane.lane_id).stage, "implement")
+
+            write_json(fdir / "candidate.json", {"checks": [{"command": "pytest", "exit_code": 0}]})
+            ctl.process_all()
+            cur2 = ledger.get_lane(lane.lane_id)
+            self.assertEqual(cur2.stage, "review")
+            self.assertEqual(cur2.last_candidate_sha, orig_sha)
+            self.assertFalse((fdir / "review.md").exists())
+            self.assertTrue((fdir / "review.prev.md").is_file())
+
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane.lane_id).stage, "review")
+            self.assertEqual(ledger.get_lane(lane.lane_id).repair_rounds, 1)
+
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {orig_sha}\nVERDICT: PASS\n",
+                encoding="utf-8",
+            )
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane.lane_id).stage, "deliver")
+
+            lane2 = ctl.spawn(repo, "chk-legacy", title="Legacy checks repair", worktree_base_dir=wt_dir)
+            wt2 = Path(lane2.worktree_path)
+            fdir2 = factory_dir(wt2)
+            (wt2 / "app.py").write_text("def greet():\n    return 'legacy'\n", encoding="utf-8")
+            frozen = freeze_candidate(wt2, lane2.base_sha, checks=[{"command": "pytest", "exit_code": 0}])
+            legacy_sha = frozen["candidate_sha256"]
+            (fdir2 / "review.md").write_text(
+                f"candidate_sha256: {legacy_sha}\nVERDICT: FIX\n- [KEY-1] Re-run pytest\n",
+                encoding="utf-8",
+            )
+            ledger.update_lane(
+                lane2.lane_id,
+                stage="implement",
+                status="RUN",
+                repair_rounds=1,
+                last_candidate_sha=legacy_sha,
+            )
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane2.lane_id).stage, "review")
+            self.assertFalse((fdir2 / "review.md").exists())
+            self.assertTrue((fdir2 / "review.prev.md").is_file())
+            self.assertTrue((fdir2 / "review_submission.json").is_file())
+
 
 class TestFactoryStats(unittest.TestCase):
     def _init_disposable_repo(self, repo_dir: Path) -> None:
