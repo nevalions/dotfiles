@@ -18,6 +18,7 @@
 - `stow -D <directory>` - Remove symlinks
 - `stow */` - Apply all dotfiles to home directory
 - `stow -R openclaude claude-skills git` - link the Claude Code packages into `~/.claude` and the git ignore into `~/.config/git` (plain stow, no wrapper script)
+- `stow -R --no-folding factory` - link the Workday Herdr Agent Factory into `~/.config/factory/` and `~/.local/bin/` without folding directories; `factory-ctl up` creates the 4-pane 2x2 `factory-hq` layout (`ceo`, `factory-ctl watch`, `factory-ctl stats --watch`, `factory-ctl beads-watch`), and `FACTORY_STALE_IDLE_SECONDS` sets the stale-idle threshold (default `300`s)
 - Claude mods in `claude-mods/` are not stowed: `~/.claude/settings.json` names them in `env.CLAUDE_CODE_PLUGIN_DIRS`. Check one with `claude plugin validate claude-mods/<mod>` and `claude plugin test claude-mods/<mod>`
 - `python3 codex/install.py` - merge private Codex settings with tracked MCP defaults, then stow `codex` and `codex-skills` without folding runtime directories
 - `stow codex-skills` - link a fresh Codex skills installation into `~/.agents/skills`; use the installer to migrate old file-level links
@@ -42,6 +43,8 @@ out of the repo while the config beside it is tracked.
 ### Herdr
 - `herdr config check` - Validate `config.toml`
 - `herdr server reload-config` - Apply config changes without restarting the server
+- `herdr server agent-manifests` - Show active agent detection manifests
+- `herdr server reload-agent-manifests` - Reload local agent detection manifest overrides
 - `herdr --default-config` - Print the full option reference
 - `herdr plugin list` - Installed plugins with their pinned commits (four: workspace-manager, reviewr, file-viewer, herdr-plus)
 - `herdr plugin action list` - Action ids, needed to bind a key (`<plugin_id>.<action_id>`)
@@ -52,6 +55,10 @@ Plugin configs are stowed from `herdr/.config/herdr/plugins/config/<plugin_id>/`
 workspace-manager owns worktree layout (it routes by branch name); herdr-plus
 owns on-demand project start. Its `worktrees/` dir is deliberately empty — both
 plugins answer `worktree.created`, and that absence is what keeps them apart.
+`herdr/.config/herdr/agent-detection/agy.toml` is a local manifest override
+(survives `herdr update`) detecting AGY 1.5 subagents and background tasks as
+`working`, and `[ui.sidebar.spaces]` renders `$factory_alert` / `$factory_warn`
+/ `$factory_stats` workspace metadata tokens.
 
 ## Code Style Guidelines
 
