@@ -531,6 +531,7 @@ def _compute_token_stats(
     scopes = ("lane_agent", "jev_gate", "advisor_llm", "cold_audit")
     by_scope: dict[str, dict[str, Any]] = {sc: {"by_model": []} for sc in scopes}
     grouped: dict[str, dict[tuple[str, str], dict[str, Any]]] = {sc: {} for sc in scopes}
+    role_grouped: dict[tuple[str, str], dict[str, Any]] = {}
     unobserved_total = 0
 
     for r in rows:
@@ -549,6 +550,27 @@ def _compute_token_stats(
                 "cache_write_tokens": 0,
                 "output_tokens": 0,
                 "reasoning_tokens": 0,
+                "total_tokens": 0,
+                "api_calls": 0,
+                "cost_usd": 0.0,
+                "has_cost": False,
+                "cost_status": "unknown",
+            },
+        )
+        role_key = (r.scope, r.role or "unknown")
+        role_bucket = role_grouped.setdefault(
+            role_key,
+            {
+                "scope": r.scope,
+                "role": r.role or "unknown",
+                "observed_sessions": 0,
+                "unobserved_sessions": 0,
+                "input_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "reasoning_tokens": 0,
+                "total_tokens": 0,
                 "api_calls": 0,
                 "cost_usd": 0.0,
                 "has_cost": False,
@@ -556,18 +578,22 @@ def _compute_token_stats(
             },
         )
         if r.status == "observed":
-            bucket["observed_sessions"] += 1
-            bucket["input_tokens"] += r.input_tokens
-            bucket["cache_read_tokens"] += r.cache_read_tokens
-            bucket["cache_write_tokens"] += r.cache_write_tokens
-            bucket["output_tokens"] += r.output_tokens
-            bucket["reasoning_tokens"] += r.reasoning_tokens
-            bucket["api_calls"] += r.api_calls
-            if r.cost_usd is not None:
-                bucket["cost_usd"] += float(r.cost_usd)
-                bucket["has_cost"] = True
+            row_total = r.input_tokens + r.cache_read_tokens + r.cache_write_tokens + r.output_tokens
+            for target in (bucket, role_bucket):
+                target["observed_sessions"] += 1
+                target["input_tokens"] += r.input_tokens
+                target["cache_read_tokens"] += r.cache_read_tokens
+                target["cache_write_tokens"] += r.cache_write_tokens
+                target["output_tokens"] += r.output_tokens
+                target["reasoning_tokens"] += r.reasoning_tokens
+                target["total_tokens"] += row_total
+                target["api_calls"] += r.api_calls
+                if r.cost_usd is not None:
+                    target["cost_usd"] += float(r.cost_usd)
+                    target["has_cost"] = True
         else:
             bucket["unobserved_sessions"] += 1
+            role_bucket["unobserved_sessions"] += 1
             unobserved_total += 1
 
     for sc, model_map in grouped.items():
@@ -579,9 +605,17 @@ def _compute_token_stats(
             items.append(b)
         by_scope[sc] = {"by_model": items}
 
+    by_role: list[dict[str, Any]] = []
+    for (_sc, _rl), rb in sorted(role_grouped.items()):
+        has_cost = bool(rb.pop("has_cost"))
+        rb["cost_usd"] = round(rb["cost_usd"], 8) if has_cost else None
+        rb["cost_status"] = "known" if has_cost else "unknown"
+        by_role.append(rb)
+
     return (
         {
             "by_scope": by_scope,
+            "by_role": by_role,
             "unobserved_total": unobserved_total,
             "accounting_note": (
                 "Scopes (lane_agent, jev_gate, advisor_llm, cold_audit) are reported separately; "
@@ -590,6 +624,132 @@ def _compute_token_stats(
         },
         rows,
     )
+
+
+_BUCKET_GRANULARITIES: tuple[tuple[str, int, str], ...] = (
+    ("hour", 3600, "%m-%d %H:00"),
+    ("day", 86400, "%m-%d"),
+    ("week", 604800, "%m-%d"),
+    ("month", 2592000, "%Y-%m"),
+)
+
+
+def _compute_timeseries(
+    lanes: list[LaneRecord],
+    token_rows: list[TokenUsageRecord],
+    *,
+    since: float | None,
+    now: float,
+) -> dict[str, Any]:
+    timestamps: list[float] = [ln.created_at for ln in lanes]
+    timestamps.extend(r.recorded_at for r in token_rows)
+    if not timestamps:
+        return {
+            "granularity": "day",
+            "bucket_seconds": 86400,
+            "start_ts": None,
+            "end_ts": None,
+            "throughput": [],
+            "tokens_over_time": [],
+        }
+
+    min_ts = min(timestamps)
+    max_ts = max(timestamps)
+    span_start = min_ts if since is None else min(since, min_ts)
+    span_end = max_ts if since is None else max(now, max_ts)
+
+    granularity = "month"
+    bucket_seconds = 2592000
+    label_fmt = "%Y-%m"
+    aligned_start = float(math.floor(span_start / bucket_seconds) * bucket_seconds)
+    for cand_gran, cand_sec, cand_fmt in _BUCKET_GRANULARITIES:
+        cand_aligned = float(math.floor(span_start / cand_sec) * cand_sec)
+        cand_count = int(math.floor(max(0.0, span_end - cand_aligned) / cand_sec)) + 1
+        if cand_count <= 60:
+            granularity = cand_gran
+            bucket_seconds = cand_sec
+            label_fmt = cand_fmt
+            aligned_start = cand_aligned
+            break
+    else:
+        raw_count = int(math.floor(max(0.0, span_end - aligned_start) / bucket_seconds)) + 1
+        if raw_count > 60:
+            multiplier = math.ceil(raw_count / 60)
+            bucket_seconds *= multiplier
+            aligned_start = float(math.floor(span_start / bucket_seconds) * bucket_seconds)
+
+    num_buckets = max(1, int(math.floor(max(0.0, span_end - aligned_start) / bucket_seconds)) + 1)
+    local_tz = datetime.now().astimezone().tzinfo
+
+    throughput: list[dict[str, Any]] = []
+    tokens_over_time: list[dict[str, Any]] = []
+    cost_accum: list[float] = [0.0] * num_buckets
+    for idx in range(num_buckets):
+        b_start = aligned_start + (idx * bucket_seconds)
+        b_end = b_start + bucket_seconds
+        label = datetime.fromtimestamp(b_start, tz=local_tz).strftime(label_fmt)
+        throughput.append(
+            {
+                "start_ts": b_start,
+                "end_ts": b_end,
+                "label": label,
+                "completed": 0,
+                "failed_blocked": 0,
+                "active": 0,
+                "total": 0,
+            }
+        )
+        tokens_over_time.append(
+            {
+                "start_ts": b_start,
+                "end_ts": b_end,
+                "label": label,
+                "by_scope": {},
+                "total_tokens": 0,
+                "cost_usd": None,
+                "known_cost_rows": 0,
+                "unobserved_sessions": 0,
+            }
+        )
+
+    for ln in lanes:
+        b_idx = int(math.floor((ln.created_at - aligned_start) / bucket_seconds))
+        b_idx = max(0, min(num_buckets - 1, b_idx))
+        bucket = throughput[b_idx]
+        if _is_completed(ln):
+            bucket["completed"] += 1
+        elif _is_terminal_failed(ln) or _is_blocked(ln):
+            bucket["failed_blocked"] += 1
+        else:
+            bucket["active"] += 1
+        bucket["total"] += 1
+
+    for r in token_rows:
+        b_idx = int(math.floor((r.recorded_at - aligned_start) / bucket_seconds))
+        b_idx = max(0, min(num_buckets - 1, b_idx))
+        tb = tokens_over_time[b_idx]
+        if r.status == "observed":
+            row_total = r.input_tokens + r.cache_read_tokens + r.cache_write_tokens + r.output_tokens
+            tb["by_scope"][r.scope] = tb["by_scope"].get(r.scope, 0) + row_total
+            tb["total_tokens"] += row_total
+            if r.cost_usd is not None:
+                cost_accum[b_idx] += float(r.cost_usd)
+                tb["known_cost_rows"] += 1
+        else:
+            tb["unobserved_sessions"] += 1
+
+    for idx, tb in enumerate(tokens_over_time):
+        if tb["known_cost_rows"] > 0:
+            tb["cost_usd"] = round(cost_accum[idx], 8)
+
+    return {
+        "granularity": granularity,
+        "bucket_seconds": bucket_seconds,
+        "start_ts": aligned_start,
+        "end_ts": aligned_start + (num_buckets * bucket_seconds),
+        "throughput": throughput,
+        "tokens_over_time": tokens_over_time,
+    }
 
 
 def _compute_pipeline_version_stats(
@@ -700,7 +860,7 @@ def compute_stats(
     sync_tokens: bool = False,
 ) -> dict[str, Any]:
     """Compute pipeline KPIs, stage timings, breakdowns, and optional Jev gate telemetry."""
-    _ = now if now is not None else time.time()
+    ref_now = now if now is not None else time.time()
     all_lanes = ledger.list_lanes(active_only=False)
 
     repo_names: set[str] = set()
@@ -819,6 +979,7 @@ def compute_stats(
         "failures": _compute_failure_stats(ledger, lanes, lane_ids),
         "agent_tasks": _compute_agent_task_stats(ledger, lane_ids=lane_ids, repo=repo, since=since),
         "tokens": tokens_report,
+        "timeseries": _compute_timeseries(lanes, token_rows, since=since, now=ref_now),
         "pipeline_versions": _compute_pipeline_version_stats(ledger, lanes),
         "experiments": compute_experiment_stats(lanes, token_rows=token_rows, experiments_config=exp_cfg),
         "advisor": advisor_runs[0].to_dict() if advisor_runs else None,

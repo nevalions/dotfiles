@@ -57,8 +57,9 @@ from lib.experiments import (  # noqa: E402
     load_experiments_config,
     resolve_prompt_path,
 )
+from lib.graphs import VALID_GRAPH_STYLES, render_graphs, render_graphs_lines  # noqa: E402
 from lib.herdr_client import HerdrClient, HerdrError  # noqa: E402
-from lib.hq_tui import GROUP_BY_OPTIONS, HqTuiState, _sync_terminal_size, handle_key, render_hq_tui_frame  # noqa: E402
+from lib.hq_tui import GROUP_BY_OPTIONS, HqTuiState, TABS, VALID_STYLES, _sync_terminal_size, handle_key, render_hq_tui_frame  # noqa: E402
 from lib.jev_questions import (  # noqa: E402
     MODEL_BUILDER_DEFAULT,
     MODEL_BUILDER_FAST,
@@ -2334,8 +2335,8 @@ class TestHqTui(unittest.TestCase):
             state.stats_report = compute_stats(ledger, include_jev=True)
         state.expanded_lanes.add("dotfiles-9i4")
 
-        sizes = [(15, 4), (40, 12), (70, 18), (104, 24), (120, 32)]
-        for tab in ("beads", "stats", "lanes"):
+        sizes = [(15, 4), (20, 5), (40, 12), (70, 18), (104, 24), (120, 32)]
+        for tab in TABS:
             state.active_tab = tab
             for width, height in sizes:
                 frame = render_hq_tui_frame(state, width, height, tz=timezone.utc)
@@ -2344,6 +2345,74 @@ class TestHqTui(unittest.TestCase):
                     all(len(line.text) <= width for line in frame),
                     f"{tab} exceeded width at {width}x{height}: {[len(l.text) for l in frame]}",
                 )
+                self.assertTrue(
+                    all(line.style in VALID_STYLES for line in frame),
+                    f"{tab} emitted invalid style at {width}x{height}",
+                )
+
+    def test_graphs_tab_navigation_window_and_scroll(self) -> None:
+        state = self._sample_state()
+        self.assertEqual(TABS, ("beads", "stats", "lanes", "graphs"))
+
+        visited = [state.active_tab]
+        for _ in range(4):
+            _quit, actions = handle_key(state, "\t")
+            visited.append(state.active_tab)
+            if state.active_tab in ("stats", "graphs"):
+                self.assertIn("reload_stats", actions)
+        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "beads"])
+
+        _quit, actions = handle_key(state, "h")
+        self.assertEqual(state.active_tab, "graphs")
+        self.assertIn("reload_stats", actions)
+
+        loading_text = "\n".join(line.text for line in render_hq_tui_frame(state, 80, 20, tz=timezone.utc))
+        self.assertIn("Loading pipeline graphs...", loading_text)
+
+        state.active_tab = "beads"
+        _quit, actions = handle_key(state, "4")
+        self.assertEqual(state.active_tab, "graphs")
+        self.assertIn("reload_stats", actions)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            ledger.create_lane(
+                lane_id="dotfiles-g1",
+                issue_id="g1",
+                repo_root="/tmp/dotfiles",
+                repo_name="dotfiles",
+                worktree_path="/tmp/wt-g1",
+                branch="factory/g1",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+            )
+            ledger.update_lane("dotfiles-g1", status="DONE", stage="done", completed_at=1060.0)
+            state.stats_report = compute_stats(ledger, repo="dotfiles", include_jev=False)
+
+        state.repo_filter = "other-repo"
+        pop_text = "\n".join(line.text for line in render_hq_tui_frame(state, 90, 28, tz=timezone.utc))
+        self.assertIn("Pipeline Graphs | Window: all [w] | Repo: dotfiles", pop_text)
+        self.assertNotIn("other-repo", pop_text)
+        self.assertIn("1. Throughput & Outcomes Over Time", pop_text)
+        self.assertIn("2. Stage Durations & Lead Time", pop_text)
+        self.assertIn("3. Token Usage & Cost Breakdown", pop_text)
+
+        handle_key(state, "G")
+        render_hq_tui_frame(state, 80, 12, tz=timezone.utc)
+        self.assertGreaterEqual(state.graphs_scroll, 0)
+        handle_key(state, "g")
+        self.assertEqual(state.graphs_scroll, 0)
+
+        handle_key(state, "j")
+        self.assertEqual(state.graphs_scroll, 1)
+        _quit, actions = handle_key(state, "w")
+        self.assertEqual(state.graphs_scroll, 0)
+        self.assertEqual(state.since_index, 1)
+        self.assertIn("reload_stats", actions)
 
     def test_sync_terminal_size_resizeterm_on_change(self) -> None:
         class FakeScr:
@@ -3288,12 +3357,268 @@ class TestFactoryCtlCliSmoke(unittest.TestCase):
                 ["--db", str(db_path), "cancel", "dotfiles-cli1", "--reason", "cli_test"],
                 ["--db", str(db_path), "stats", "--by", "pipeline_version", "--no-sync-tokens", "--experiments-config", str(exp_path), "--json"],
                 ["--db", str(db_path), "stats", "--by", "experiment", "--no-sync-tokens", "--experiments-config", str(exp_path), "--json"],
+                ["--db", str(db_path), "graphs", "--no-sync-tokens", "--experiments-config", str(exp_path), "--json"],
             ):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     rc = cli.main(argv)
                 self.assertEqual(rc, 0, f"CLI failed for {argv}")
                 self.assertTrue(buf.getvalue().strip().startswith("{"))
+
+            buf_txt = io.StringIO()
+            with contextlib.redirect_stdout(buf_txt):
+                rc_txt = cli.main(["--db", str(db_path), "graphs", "--no-sync-tokens", "--width", "72", "--since", "all"])
+            self.assertEqual(rc_txt, 0)
+            txt = buf_txt.getvalue()
+            self.assertIn("Factory Pipeline Graphs | Window: all", txt)
+            self.assertIn("1. Throughput & Outcomes Over Time", txt)
+            self.assertTrue(all(len(line) <= 72 for line in txt.splitlines()))
+
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_bad = cli.main(["--db", str(db_path), "graphs", "--no-sync-tokens", "--since", "bogus"])
+            self.assertNotEqual(rc_bad, 0)
+
+            with (
+                mock.patch.object(cli.sys.stdout, "isatty", return_value=True),
+                mock.patch.object(cli.sys.stdin, "isatty", return_value=True),
+                mock.patch.object(cli, "run_hq_tui", return_value="quit") as mock_tui,
+            ):
+                rc_watch = cli.main(["--db", str(db_path), "graphs", "--no-sync-tokens", "--watch", "--since", "7d"])
+            self.assertEqual(rc_watch, 0)
+            mock_tui.assert_called_once()
+            self.assertEqual(mock_tui.call_args.kwargs["initial_tab"], "graphs")
+            self.assertEqual(mock_tui.call_args.kwargs["initial_since"], "7d")
+
+
+class TestFactoryGraphs(unittest.TestCase):
+    def test_timeseries_bucketing_windows_and_historical_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            with ledger._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO lanes (
+                        lane_id, issue_id, repo_root, repo_name, worktree_path, branch,
+                        base_branch, base_sha, delivery_mode, delivery_style, lane_count,
+                        builder_model, stage, status, created_at, updated_at, completed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "l1", "i1", "/tmp/r", "r", "/tmp/w1", "b1",
+                        "main", "sha", "deliver", "local_squash_no_ci", 2,
+                        "m1", "done", "DONE", 1000.0, 1200.0, 1200.0,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO lanes (
+                        lane_id, issue_id, repo_root, repo_name, worktree_path, branch,
+                        base_branch, base_sha, delivery_mode, delivery_style, lane_count,
+                        builder_model, stage, status, created_at, updated_at, completed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "l2", "i2", "/tmp/r", "r", "/tmp/w2", "b2",
+                        "main", "sha", "deliver", "local_squash_no_ci", 2,
+                        "m1", "review", "NEEDS_CEO", 1500.0, 1600.0, None,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO lanes (
+                        lane_id, issue_id, repo_root, repo_name, worktree_path, branch,
+                        base_branch, base_sha, delivery_mode, delivery_style, lane_count,
+                        builder_model, stage, status, created_at, updated_at, completed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "l3", "i3", "/tmp/r", "r", "/tmp/w3", "b3",
+                        "main", "sha", "deliver", "local_squash_no_ci", 2,
+                        "m1", "implement", "IMPLEMENTING", 2000.0, 2100.0, None,
+                    ),
+                )
+
+            rep_all = compute_stats(ledger, since=None, include_jev=False)
+            ts_all = rep_all["timeseries"]
+            self.assertEqual(ts_all["granularity"], "hour")
+            self.assertLessEqual(len(ts_all["throughput"]), 60)
+            self.assertEqual(sum(b["completed"] for b in ts_all["throughput"]), 1)
+            self.assertEqual(sum(b["failed_blocked"] for b in ts_all["throughput"]), 1)
+            self.assertEqual(sum(b["active"] for b in ts_all["throughput"]), 1)
+            self.assertEqual(sum(b["total"] for b in ts_all["throughput"]), 3)
+
+            now = 1_700_000_000.0
+            with ledger._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO lanes (
+                        lane_id, issue_id, repo_root, repo_name, worktree_path, branch,
+                        base_branch, base_sha, delivery_mode, delivery_style, lane_count,
+                        builder_model, stage, status, created_at, updated_at, completed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "l4", "i4", "/tmp/r", "r", "/tmp/w4", "b4",
+                        "main", "sha", "deliver", "local_squash_no_ci", 2,
+                        "m1", "done", "DONE", now - 3600, now, now,
+                    ),
+                )
+            for window, expected_gran in (("24h", "hour"), ("7d", "day"), ("30d", "day")):
+                since_ts = parse_since(window, now=now)
+                rep_w = compute_stats(ledger, since=since_ts, now=now, include_jev=False)
+                self.assertEqual(rep_w["timeseries"]["granularity"], expected_gran)
+                self.assertLessEqual(len(rep_w["timeseries"]["throughput"]), 60)
+
+    def test_token_accounting_by_role_and_graphs_rendering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            ledger.create_lane(
+                lane_id="dotfiles-t1",
+                issue_id="t1",
+                repo_root=tmp,
+                repo_name="dotfiles",
+                worktree_path=tmp,
+                branch="factory/t1",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+            )
+            with ledger._connect() as conn:
+                conn.execute("UPDATE lanes SET created_at = 1000.0 WHERE lane_id = ?", ("dotfiles-t1",))
+                conn.execute(
+                    "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                    ("dotfiles-t1", "stage_transition", json.dumps({"from_stage": None, "to_stage": "plan"}), 1000.0),
+                )
+                conn.execute(
+                    "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                    ("dotfiles-t1", "stage_transition", json.dumps({"from_stage": "plan", "to_stage": "implement"}), 1015.0),
+                )
+                conn.execute(
+                    "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                    ("dotfiles-t1", "stage_transition", json.dumps({"from_stage": "implement", "to_stage": "done"}), 1050.0),
+                )
+            ledger.update_lane("dotfiles-t1", status="DONE", stage="done", completed_at=1050.0)
+
+            ledger.upsert_token_usage(
+                lane_id="dotfiles-t1",
+                scope="lane_agent",
+                runtime="agy",
+                role="builder",
+                model="gemini-4-hydrogen-medium",
+                session_id="s1",
+                status="observed",
+                input_tokens=1000,
+                cache_read_tokens=200,
+                cache_write_tokens=50,
+                output_tokens=300,
+                reasoning_tokens=120,
+                api_calls=3,
+                cost_usd=None,
+                source="test",
+                recorded_at=1020.0,
+            )
+            ledger.upsert_token_usage(
+                lane_id="dotfiles-t1",
+                scope="jev_gate",
+                runtime="typesafe",
+                role="intake",
+                model="jev-1",
+                session_id="s2",
+                status="observed",
+                input_tokens=400,
+                cache_read_tokens=0,
+                cache_write_tokens=0,
+                output_tokens=50,
+                reasoning_tokens=0,
+                api_calls=1,
+                cost_usd=0.012,
+                source="test",
+                recorded_at=1030.0,
+            )
+            ledger.upsert_token_usage(
+                lane_id="dotfiles-t1",
+                scope="lane_agent",
+                runtime="agy",
+                role="brain",
+                model="gemini-4-hydrogen-medium",
+                session_id="s3",
+                status="unobserved",
+                source="test",
+                recorded_at=1040.0,
+            )
+
+            report = compute_stats(ledger, include_jev=False)
+            by_role = {(r["scope"], r["role"]): r for r in report["tokens"]["by_role"]}
+            self.assertEqual(by_role[("lane_agent", "builder")]["total_tokens"], 1550)
+            self.assertIsNone(by_role[("lane_agent", "builder")]["cost_usd"])
+            self.assertEqual(by_role[("lane_agent", "builder")]["cost_status"], "unknown")
+            self.assertEqual(by_role[("jev_gate", "intake")]["total_tokens"], 450)
+            self.assertAlmostEqual(by_role[("jev_gate", "intake")]["cost_usd"], 0.012)
+            self.assertEqual(by_role[("jev_gate", "intake")]["cost_status"], "known")
+
+            lane_models = report["tokens"]["by_scope"]["lane_agent"]["by_model"]
+            self.assertEqual(lane_models[0]["total_tokens"], 1550)
+            ts_tok = report["timeseries"]["tokens_over_time"]
+            self.assertEqual(sum(b["total_tokens"] for b in ts_tok), 2000)
+            self.assertEqual(sum(b["by_scope"].get("lane_agent", 0) for b in ts_tok), 1550)
+            self.assertEqual(sum(b["by_scope"].get("jev_gate", 0) for b in ts_tok), 450)
+            self.assertAlmostEqual(sum(b["cost_usd"] for b in ts_tok if b["cost_usd"] is not None), 0.012)
+            self.assertEqual(sum(b["unobserved_sessions"] for b in ts_tok), 1)
+
+            for w in (20, 35, 80, 120):
+                styled = render_graphs_lines(report, w)
+                self.assertTrue(all(len(t) <= w for t, _s in styled), f"Exceeded width {w}")
+                self.assertTrue(all(s in VALID_GRAPH_STYLES for _t, s in styled))
+
+            rendered = render_graphs(report, width=90, since_label="all")
+            self.assertIn("med 15s", rendered)
+            self.assertIn("med 35s", rendered)
+            self.assertIn("Lead range", rendered)
+            self.assertIn("lane_agent/builder", rendered)
+            self.assertIn("jev_gate/intake", rendered)
+            self.assertIn("cost:?", rendered)
+            self.assertIn("$0.012", rendered)
+            self.assertIn("Unobserved token sessions: 1", rendered)
+
+            zero_ledger = FactoryLedger(db_path=Path(tmp) / "zero.db")
+            zero_ledger.create_lane(
+                lane_id="dotfiles-z1",
+                issue_id="z1",
+                repo_root=tmp,
+                repo_name="dotfiles",
+                worktree_path=tmp,
+                branch="factory/z1",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+            )
+            with zero_ledger._connect() as conn:
+                conn.execute(
+                    "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                    ("dotfiles-z1", "stage_transition", json.dumps({"from_stage": None, "to_stage": "plan"}), 1000.0),
+                )
+                conn.execute(
+                    "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                    ("dotfiles-z1", "stage_transition", json.dumps({"from_stage": "plan", "to_stage": "done"}), 1000.0),
+                )
+            zero_ledger.update_lane("dotfiles-z1", status="DONE", stage="done", completed_at=1000.0)
+            zero_rep = compute_stats(zero_ledger, include_jev=False)
+            zero_txt = render_graphs(zero_rep, width=80)
+            self.assertIn("med 0.0s", zero_txt)
+            self.assertIn("No token usage recorded in selected window.", zero_txt)
+
+            empty_ledger = FactoryLedger(db_path=Path(tmp) / "empty.db")
+            empty_rep = compute_stats(empty_ledger, include_jev=False)
+            empty_txt = render_graphs(empty_rep, width=60)
+            self.assertIn("No lane activity in selected window.", empty_txt)
+            self.assertIn("No token usage recorded in selected window.", empty_txt)
 
 
 if __name__ == "__main__":

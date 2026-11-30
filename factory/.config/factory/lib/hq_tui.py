@@ -15,12 +15,13 @@ from typing import Any, Callable, Sequence
 
 from .beads import BeadDetail, BeadIssue, format_updated_date, get_bead_detail
 from .experiments import load_experiments_config
+from .graphs import render_graphs_lines
 from .jev_questions import DEFAULT_CALIBRATION_LOG
 from .ledger import EventRecord, FactoryLedger, LaneRecord
 from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_compact_kpis, render_stats
 from .telemetry import DEFAULT_AGY_BRAIN_DIR
 
-TABS: tuple[str, ...] = ("beads", "stats", "lanes")
+TABS: tuple[str, ...] = ("beads", "stats", "lanes", "graphs")
 SINCE_OPTIONS: tuple[str, ...] = ("all", "24h", "7d", "30d", "today")
 GROUP_BY_OPTIONS: tuple[str, ...] = BREAKDOWN_DIMENSIONS
 VALID_STYLES: frozenset[str] = frozenset(
@@ -34,6 +35,7 @@ VALID_STYLES: frozenset[str] = frozenset(
         "detail",
         "accent",
         "error",
+        "warn",
         "divider",
     }
 )
@@ -79,6 +81,7 @@ class HqTuiState:
     since_index: int = 0
     group_by_index: int = 0
     stats_scroll: int = 0
+    graphs_scroll: int = 0
 
     lanes: list[LaneRecord] = field(default_factory=list)
     wiki_lock: dict[str, Any] | None = None
@@ -224,17 +227,19 @@ def _format_refreshed_time(dt: datetime | None, tz: tzinfo | None) -> str:
 
 
 def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) -> RenderedLine:
-    if width >= 54:
+    if width >= 66:
         labels = [
             ("beads", "[1] Beads"),
             ("stats", "[2] Stats"),
             ("lanes", "[3] Lanes"),
+            ("graphs", "[4] Graphs"),
         ]
     else:
         labels = [
             ("beads", "[1]B"),
             ("stats", "[2]S"),
             ("lanes", "[3]L"),
+            ("graphs", "[4]G"),
         ]
     parts: list[str] = []
     for tab_id, label in labels:
@@ -262,25 +267,32 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
 
     if state.active_tab == "beads":
         if width >= 96:
-            hint = "j/k:nav  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  1-3/Tab:view  q:quit"
+            hint = "j/k:nav  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  1-4/Tab:view  q:quit"
         elif width >= 58:
-            hint = "j/k:nav Enter:detail /:find f:st R:repo r:ref 1-3:tab q:quit"
+            hint = "j/k:nav Enter:detail /:find f:st R:repo r:ref 1-4:tab q:quit"
         else:
-            hint = "j/k Enter / f R r 1-3 q"
+            hint = "j/k Enter / f R r 1-4 q"
     elif state.active_tab == "stats":
         if width >= 88:
-            hint = "j/k:scroll  PgUp/PgDn:page  w:window  b:group-by  r:refresh  1-3/Tab:view  q:quit"
+            hint = "j/k:scroll  PgUp/PgDn:page  w:window  b:group-by  r:refresh  1-4/Tab:view  q:quit"
         elif width >= 52:
-            hint = "j/k:scroll w:win b:group r:ref 1-3:tab q:quit"
+            hint = "j/k:scroll w:win b:group r:ref 1-4:tab q:quit"
         else:
-            hint = "j/k w b r 1-3 q"
+            hint = "j/k w b r 1-4 q"
+    elif state.active_tab == "graphs":
+        if width >= 84:
+            hint = "j/k:scroll  PgUp/PgDn:page  w:window  r:refresh  1-4/Tab:view  q:quit"
+        elif width >= 48:
+            hint = "j/k:scroll w:win r:ref 1-4:tab q:quit"
+        else:
+            hint = "j/k w r 1-4 q"
     else:
         if width >= 88:
-            hint = "j/k:nav  Enter/Space:details+events  r:refresh  1-3/Tab:view  q:quit"
+            hint = "j/k:nav  Enter/Space:details+events  r:refresh  1-4/Tab:view  q:quit"
         elif width >= 52:
-            hint = "j/k:nav Enter:detail r:ref 1-3:tab q:quit"
+            hint = "j/k:nav Enter:detail r:ref 1-4:tab q:quit"
         else:
-            hint = "j/k Enter r 1-3 q"
+            hint = "j/k Enter r 1-4 q"
     return RenderedLine(clamp_text(hint, width), "muted")
 
 
@@ -570,6 +582,46 @@ def render_stats_view(state: HqTuiState, width: int, height: int) -> list[Render
     return lines[:h]
 
 
+def render_graphs_view(
+    state: HqTuiState,
+    width: int,
+    height: int,
+    *,
+    tz: tzinfo | None = None,
+) -> list[RenderedLine]:
+    """Render the `Graphs` tab body within `(width, height)`."""
+    w = max(1, width)
+    h = max(1, height)
+    since_label = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
+    repo_label = (state.stats_report.get("filters") or {}).get("repo") if state.stats_report is not None else None
+    hdr = f"Pipeline Graphs | Window: {since_label} [w]"
+    if repo_label:
+        hdr += f" | Repo: {repo_label}"
+    lines: list[RenderedLine] = [
+        RenderedLine(clamp_text(hdr, w), "header"),
+        RenderedLine("-" * w, "divider"),
+    ]
+
+    list_height = max(1, h - len(lines))
+    if state.stats_report is None:
+        lines.append(RenderedLine(clamp_text("Loading pipeline graphs...", w), "muted"))
+        return lines[:h]
+
+    raw_lines = render_graphs_lines(
+        state.stats_report,
+        w,
+        since_label=since_label,
+        repo_label=repo_label,
+        tz=tz,
+    )
+    body = [RenderedLine(clamp_text(text, w), style) for text, style in raw_lines]
+    max_scroll = max(0, len(body) - list_height)
+    scroll = max(0, min(state.graphs_scroll, max_scroll))
+    state.graphs_scroll = scroll
+    lines.extend(body[scroll : scroll + list_height])
+    return lines[:h]
+
+
 def _format_lane_row(
     lane: LaneRecord,
     width: int,
@@ -772,6 +824,8 @@ def render_hq_tui_frame(
         body = render_stats_view(state, w, body_height)
     elif state.active_tab == "lanes":
         body = render_lanes_view(state, w, body_height, tz=tz)
+    elif state.active_tab == "graphs":
+        body = render_graphs_view(state, w, body_height, tz=tz)
     else:
         body = render_beads_view(state, w, body_height, tz=tz)
 
@@ -877,23 +931,23 @@ def handle_key(
     if k == "q":
         return (True, actions)
 
-    if k in ("1", "2", "3"):
+    if k in ("1", "2", "3", "4"):
         state.active_tab = TABS[int(k) - 1]
-        if state.active_tab == "stats" and state.stats_report is None:
+        if state.active_tab in ("stats", "graphs") and state.stats_report is None:
             actions.add("reload_stats")
         return (False, actions)
 
     if k in ("\t", "l", "KEY_RIGHT"):
         idx = (TABS.index(state.active_tab) + 1) % len(TABS)
         state.active_tab = TABS[idx]
-        if state.active_tab == "stats" and state.stats_report is None:
+        if state.active_tab in ("stats", "graphs") and state.stats_report is None:
             actions.add("reload_stats")
         return (False, actions)
 
     if k in ("KEY_BTAB", "h", "KEY_LEFT"):
         idx = (TABS.index(state.active_tab) - 1) % len(TABS)
         state.active_tab = TABS[idx]
-        if state.active_tab == "stats" and state.stats_report is None:
+        if state.active_tab in ("stats", "graphs") and state.stats_report is None:
             actions.add("reload_stats")
         return (False, actions)
 
@@ -988,10 +1042,31 @@ def handle_key(
         elif k == "w":
             state.since_index = (state.since_index + 1) % len(SINCE_OPTIONS)
             state.stats_scroll = 0
+            state.graphs_scroll = 0
             actions.add("reload_stats")
         elif k == "b":
             state.group_by_index = (state.group_by_index + 1) % len(GROUP_BY_OPTIONS)
             state.stats_scroll = 0
+        return (False, actions)
+
+    if state.active_tab == "graphs":
+        if k in ("j", "KEY_DOWN"):
+            state.graphs_scroll += 1
+        elif k in ("k", "KEY_UP"):
+            state.graphs_scroll = max(0, state.graphs_scroll - 1)
+        elif k in ("KEY_NPAGE", "\x04"):
+            state.graphs_scroll += step
+        elif k in ("KEY_PPAGE", "\x15"):
+            state.graphs_scroll = max(0, state.graphs_scroll - step)
+        elif k in ("g", "KEY_HOME"):
+            state.graphs_scroll = 0
+        elif k in ("G", "KEY_END"):
+            state.graphs_scroll = 10**9
+        elif k == "w":
+            state.since_index = (state.since_index + 1) % len(SINCE_OPTIONS)
+            state.graphs_scroll = 0
+            state.stats_scroll = 0
+            actions.add("reload_stats")
         return (False, actions)
 
     if state.active_tab == "lanes":
@@ -1035,6 +1110,7 @@ def _init_color_attrs() -> dict[str, int]:
         "detail": curses.A_NORMAL,
         "accent": curses.A_BOLD,
         "error": curses.A_BOLD,
+        "warn": curses.A_BOLD,
         "divider": curses.A_DIM,
     }
     if not curses.has_colors():
@@ -1051,6 +1127,7 @@ def _init_color_attrs() -> dict[str, int]:
         attrs["tab_active"] = curses.color_pair(2) | curses.A_BOLD
         attrs["accent"] = curses.color_pair(5) | curses.A_BOLD
         attrs["error"] = curses.color_pair(4) | curses.A_BOLD
+        attrs["warn"] = curses.color_pair(3) | curses.A_BOLD
         attrs["selected"] = curses.color_pair(2) | curses.A_BOLD
         attrs["detail"] = curses.A_NORMAL
         attrs["muted"] = curses.A_DIM

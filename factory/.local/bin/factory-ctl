@@ -37,6 +37,7 @@ from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflig
 from lib.beads import BeadIssue, collect_local_beads, create_bead, discover_local_bead_repos, get_bead_detail, list_beads, pick_item, render_beads_board  # noqa: E402
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
 from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
+from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.hq_tui import _live_terminal_size, run_hq_tui  # noqa: E402
 from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
@@ -605,7 +606,14 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_stats(args: argparse.Namespace) -> int:
+def _run_report_view(
+    args: argparse.Namespace,
+    *,
+    initial_tab: str,
+    initial_group_by: str | None,
+    render_text_fn: Any,
+    default_width: int = 80,
+) -> int:
     db_path = Path(args.db) if args.db else None
     since_ts = parse_since(args.since)
     cal_log = Path(args.calibration_log) if args.calibration_log else DEFAULT_CALIBRATION_LOG
@@ -631,12 +639,20 @@ def cmd_stats(args: argparse.Namespace) -> int:
             sync_tokens=sync_tokens,
         )
 
+    def _resolve_width(tty_fallback: int) -> int:
+        explicit = getattr(args, "width", None)
+        if explicit is not None:
+            return max(40, int(explicit))
+        if sys.stdout.isatty():
+            return max(40, _live_terminal_size((tty_fallback, 24)).columns)
+        return default_width
+
     if not getattr(args, "watch", False):
         report = _build_report()
         if args.json:
             print(json.dumps(report, indent=2))
         else:
-            print(render_stats(report, group_by=args.by))
+            print(render_text_fn(report, _resolve_width(default_width)))
         return 0
 
     if sys.stdout.isatty() and sys.stdin.isatty() and not getattr(args, "plain", False) and not args.json:
@@ -648,9 +664,9 @@ def cmd_stats(args: argparse.Namespace) -> int:
                 active_gates_fn=load_gate_modes,
                 interval=args.interval,
                 source_fingerprint_fn=_source_fingerprint,
-                initial_tab="stats",
+                initial_tab=initial_tab,
                 initial_since=args.since,
-                initial_group_by=args.by,
+                initial_group_by=initial_group_by,
                 repo_filter=args.repo,
                 calibration_log=cal_log,
                 experiments_config_path=exp_cfg_path,
@@ -696,7 +712,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
             if args.json:
                 rendered = json.dumps(last_report, indent=2)
             else:
-                rendered = render_stats(last_report, group_by=args.by)
+                rendered = render_text_fn(last_report, _resolve_width(120))
             if sys.stdout.isatty():
                 term = _live_terminal_size((120, 24))
                 clamped = "\n".join(line[: max(1, term.columns)] for line in rendered.splitlines()[: max(1, term.lines)])
@@ -712,6 +728,29 @@ def cmd_stats(args: argparse.Namespace) -> int:
         if install_sigwinch and prev_sigwinch is not None:
             signal.signal(signal.SIGWINCH, prev_sigwinch)
     return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    return _run_report_view(
+        args,
+        initial_tab="stats",
+        initial_group_by=args.by,
+        render_text_fn=lambda report, _width: render_stats(report, group_by=args.by),
+    )
+
+
+def cmd_graphs(args: argparse.Namespace) -> int:
+    return _run_report_view(
+        args,
+        initial_tab="graphs",
+        initial_group_by=None,
+        render_text_fn=lambda report, width: render_graphs(
+            report,
+            width=width,
+            since_label=args.since or "all",
+            repo_label=args.repo,
+        ),
+    )
 
 
 def cmd_experiments(args: argparse.Namespace) -> int:
@@ -934,6 +973,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("--interval", type=float, default=15.0, help="Refresh interval in seconds for --watch (default: 15.0)")
     p_stats.add_argument("--plain", action="store_true", help="Force plain ANSI refresh loop instead of interactive curses TUI with --watch")
     p_stats.set_defaults(func=cmd_stats)
+
+    p_graphs = sub.add_parser("graphs", help="Render terminal charts for throughput, stage durations, and token usage")
+    p_graphs.add_argument("--since", help="Time window (today, 24h, 7d, 30d, 2w, YYYY-MM-DD, ISO-8601, all)")
+    p_graphs.add_argument("--repo", help="Filter by repository name or path")
+    p_graphs.add_argument("--width", type=int, default=None, help="Explicit chart render width (default: terminal width or 80)")
+    p_graphs.add_argument("--json", action="store_true", help="Output full JSON report")
+    p_graphs.add_argument("--calibration-log", help="Override path to jev-calibration.jsonl")
+    p_graphs.add_argument("--agy-brain-dir", help="Override path to AGY brain directory")
+    p_graphs.add_argument("--experiments-config", help="Override path to experiments.json")
+    p_graphs.add_argument("--sync-tokens", dest="sync_tokens", action="store_true", default=None, help="Sync AGY/Jev tokens before reporting")
+    p_graphs.add_argument("--no-sync-tokens", dest="sync_tokens", action="store_false", help="Skip syncing AGY/Jev tokens")
+    p_graphs.add_argument("--watch", action="store_true", help="Run live self-reloading interactive Graphs TUI (or plain refresh loop)")
+    p_graphs.add_argument("--interval", type=float, default=15.0, help="Refresh interval in seconds for --watch (default: 15.0)")
+    p_graphs.add_argument("--plain", action="store_true", help="Force plain ANSI refresh loop instead of interactive curses TUI with --watch")
+    p_graphs.set_defaults(func=cmd_graphs)
 
     p_cancel = sub.add_parser("cancel", help="Cancel a lane and record failure/token telemetry")
     p_cancel.add_argument("lane", help="Lane ID or issue ID")
