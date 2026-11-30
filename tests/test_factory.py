@@ -405,6 +405,29 @@ class TestRepoPolicyAndWorktreeInclude(unittest.TestCase):
             self.assertTrue((dst / ".env.local").exists())
             self.assertFalse((dst / "outside.txt").exists())
 
+    def test_workflow_trigger_distinguishes_push_only_from_pr_ci(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "wfproj"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "master"], cwd=str(repo), check=True, capture_output=True)
+            wf_dir = repo / ".forgejo" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "release.yml").write_text(
+                "name: release\non:\n  push:\n    branches: [master]\n    tags: ['v*']\n  workflow_dispatch:\n# not pull_request\n",
+                encoding="utf-8",
+            )
+            pol_push = resolve_repo_policy(repo)
+            self.assertTrue(pol_push.has_ci)
+            self.assertEqual(pol_push.delivery_style, "local_squash")
+
+            (wf_dir / "ci.yml").write_text(
+                "name: ci\non:\n  pull_request:\n    branches: [master]\n",
+                encoding="utf-8",
+            )
+            pol_pr = resolve_repo_policy(repo)
+            self.assertTrue(pol_pr.has_ci)
+            self.assertEqual(pol_pr.delivery_style, "pr_ci")
+
 
 class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
     def _init_disposable_repo(self, root: Path) -> None:

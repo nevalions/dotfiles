@@ -529,6 +529,13 @@ def deliver_push(
     lane_branch = str(task.get("branch") or "")
     policy = task.get("repo_policy") if isinstance(task.get("repo_policy"), dict) else {}
     delivery_style = str(policy.get("delivery_style") or "")
+    if repo_root.is_dir():
+        try:
+            from .repo_policy import resolve_repo_policy
+
+            delivery_style = resolve_repo_policy(repo_root).delivery_style
+        except Exception:
+            pass
 
     use_branch_push = branch_only or delivery_mode == "pr" or delivery_style in ("server_pr_ship", "pr_ci")
     if use_branch_push:

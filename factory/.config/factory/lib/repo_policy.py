@@ -48,6 +48,11 @@ _NO_CI_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PR_WORKFLOW_TRIGGER_RE = re.compile(
+    r"^\s*(?:on\s*:\s*(?:\[[^\]]*\b)?)?(?:-\s*)?pull_request(?:_target)?(?:\s*[:,\]]|\s*$)",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class RepoPolicy:
@@ -113,7 +118,21 @@ def _read_repo_docs(repo_root: Path) -> str:
     return "\n".join(chunks)
 
 
-def _has_workflow_files(repo_root: Path) -> bool:
+def _workflow_triggers_pr(workflow_path: Path) -> bool:
+    try:
+        text = workflow_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0]
+        if _PR_WORKFLOW_TRIGGER_RE.search(line):
+            return True
+    return False
+
+
+def _inspect_workflows(repo_root: Path) -> tuple[bool, bool]:
+    has_ci = False
+    has_pr_ci = False
     for rel_dir in (".forgejo/workflows", ".github/workflows"):
         wf_dir = repo_root / rel_dir
         if not wf_dir.is_dir():
@@ -121,10 +140,16 @@ def _has_workflow_files(repo_root: Path) -> bool:
         try:
             for entry in wf_dir.iterdir():
                 if entry.is_file() and entry.suffix.lower() in {".yml", ".yaml"}:
-                    return True
+                    has_ci = True
+                    if _workflow_triggers_pr(entry):
+                        has_pr_ci = True
         except OSError:
             continue
-    return False
+    return has_ci, has_pr_ci
+
+
+def _has_workflow_files(repo_root: Path) -> bool:
+    return _inspect_workflows(repo_root)[0]
 
 
 def _detect_validation_commands(repo_root: Path) -> list[str]:
@@ -236,13 +261,13 @@ def resolve_repo_policy(repo_path: str | Path) -> RepoPolicy:
             canonical_name = common_path.parent.name
     docs_text = _read_repo_docs(repo_root_path)
     has_ship_script = (repo_root_path / "scripts" / "ship.sh").is_file()
-    has_ci = _has_workflow_files(repo_root_path)
+    has_ci, has_pr_ci = _inspect_workflows(repo_root_path)
     explicit_no_ci = bool(_NO_CI_RE.search(docs_text))
     explicit_ship_doc = bool(_SHIP_DOC_RE.search(docs_text))
 
     if has_ship_script or explicit_ship_doc:
         delivery_style = "server_pr_ship"
-    elif has_ci and not explicit_no_ci:
+    elif has_pr_ci and not explicit_no_ci:
         delivery_style = "pr_ci"
     elif explicit_no_ci:
         delivery_style = "local_squash_no_ci"
