@@ -1034,6 +1034,88 @@ def _fmt_dur(seconds: float | None) -> str:
     return f"{mins:02d}m{secs:02d}s"
 
 
+_SIDEBAR_STAGE_SHORT = {
+    "plan": "plan",
+    "implement": "impl",
+    "review": "rev",
+    "deliver": "deliv",
+    "closeout": "close",
+    "done": "done",
+}
+
+
+def _fmt_compact_elapsed(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    if total < 60:
+        return f"{total}s"
+    mins = total // 60
+    if mins < 60:
+        return f"{mins}m"
+    hours, rem_m = divmod(mins, 60)
+    return f"{hours}h{rem_m}m" if rem_m else f"{hours}h"
+
+
+def _fmt_compact_tokens(tokens: int | None) -> str:
+    if not tokens or tokens <= 0:
+        return ""
+    if tokens >= 1_000_000:
+        return f"{tokens / 1_000_000:.1f}M"
+    if tokens >= 1_000:
+        return f"{round(tokens / 1_000)}k"
+    return str(tokens)
+
+
+def format_hq_sidebar_stats(report: Mapping[str, Any], *, max_lanes: int = 4, max_width: int = 24) -> str:
+    """Format compact KPI text for the factory-hq workspace row in Herdr's sidebar."""
+    summary = report["summary"]
+    active = int(summary.get("active_lanes") or 0)
+    done = int(summary.get("completed_lanes") or 0)
+    avg_rep = (summary.get("repairs") or {}).get("avg_rounds")
+    comp_rate = summary.get("completion_rate")
+    parts = [f"{active}/{max_lanes}act", f"{done}✓"]
+    if avg_rep is not None:
+        parts.append(f"R{avg_rep:.1f}")
+    if comp_rate is not None:
+        cand = " ".join([*parts, f"{round(comp_rate * 100)}%"])
+        if len(cand) <= max_width:
+            return cand
+    return " ".join(parts)[:max_width]
+
+
+def format_lane_sidebar_stats(
+    lane: LaneRecord,
+    *,
+    token_total: int | None = None,
+    now: float | None = None,
+    max_width: int = 24,
+) -> str:
+    """Format compact per-lane stage/repair/elapsed/token stats for Herdr's sidebar."""
+    stage = _SIDEBAR_STAGE_SHORT.get(lane.stage, lane.stage[:5])
+    if lane.status == "NEEDS_USER":
+        badge = f"USR:{stage}"
+    elif lane.status == "NEEDS_CEO":
+        badge = f"CEO:{stage}"
+    elif lane.status == "BLOCKED_LANE":
+        badge = f"BLK:{stage}"
+    elif lane.status == "AWAIT_INTAKE":
+        badge = "INTAKE"
+    elif lane.status == "WAIT_WIKI_LOCK":
+        badge = "WIKI-WAIT"
+    elif lane.status == "DONE":
+        badge = "DONE"
+    else:
+        badge = stage
+    ref_now = now if now is not None else time.time()
+    elapsed = _fmt_compact_elapsed((lane.completed_at or ref_now) - lane.created_at)
+    parts = [badge, f"R{lane.repair_rounds}", elapsed]
+    tok = _fmt_compact_tokens(token_total)
+    if tok:
+        cand = " ".join([*parts, tok])
+        if len(cand) <= max_width:
+            return cand
+    return " ".join(parts)[:max_width]
+
+
 def render_compact_kpis(report: Mapping[str, Any]) -> str:
     """Render a 1-line KPI rollup suitable for the factory-ctl status/watch header."""
     summary = report["summary"]

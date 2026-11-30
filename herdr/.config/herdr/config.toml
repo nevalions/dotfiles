@@ -228,7 +228,11 @@ claude = [["state_icon", "workspace", "tab"], ["terminal_title_stripped"], ["age
 
 [ui.sidebar.spaces]
 row_gap = 0
-rows = [["state_icon", "workspace"], ["branch", "git_status"]]
+rows = [
+  ["state_icon", "workspace"],
+  ["branch", "git_status"],
+  [{ token = "$factory_stats", fg = "#94e2d5" }],
+]
 
 [ui.toast]
 # off | herdr (in-app toast) | terminal | system (OS notification service)

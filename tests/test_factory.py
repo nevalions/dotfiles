@@ -69,7 +69,16 @@ from lib.jev_questions import (  # noqa: E402
 )
 from lib.ledger import EventRecord, FactoryLedger, LaneRecord  # noqa: E402
 from lib.repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy  # noqa: E402
-from lib.stats import BREAKDOWN_DIMENSIONS, build_pipeline_snapshot, compute_stats, parse_since, render_compact_kpis, render_stats  # noqa: E402
+from lib.stats import (  # noqa: E402
+    BREAKDOWN_DIMENSIONS,
+    build_pipeline_snapshot,
+    compute_stats,
+    format_hq_sidebar_stats,
+    format_lane_sidebar_stats,
+    parse_since,
+    render_compact_kpis,
+    render_stats,
+)
 from lib.telemetry import (  # noqa: E402
     classify_failure_category,
     collect_lane_token_usage,
@@ -183,6 +192,24 @@ class FakeHerdr(HerdrClient):
 
     def notification_show(self, title: str, body: str | None = None, **kwargs: Any) -> dict:
         self.calls.append(("notification_show", (title,), {"body": body, **kwargs}))
+        return {"ok": True}
+
+    def workspace_report_metadata(
+        self,
+        workspace_id: str,
+        *,
+        source: str = "factory-ctl",
+        tokens: dict[str, str] | None = None,
+        clear_tokens: list[str] | None = None,
+        ttl_ms: int | None = None,
+    ) -> dict[str, Any]:
+        self.calls.append(
+            (
+                "workspace_report_metadata",
+                (workspace_id,),
+                {"source": source, "tokens": dict(tokens or {}), "clear_tokens": list(clear_tokens or []), "ttl_ms": ttl_ms},
+            )
+        )
         return {"ok": True}
 
 
@@ -3619,6 +3646,123 @@ class TestFactoryGraphs(unittest.TestCase):
             empty_txt = render_graphs(empty_rep, width=60)
             self.assertIn("No lane activity in selected window.", empty_txt)
             self.assertIn("No token usage recorded in selected window.", empty_txt)
+
+
+class TestHerdrSidebarStatsAndManifest(unittest.TestCase):
+    def test_sidebar_formatters_and_metadata_publishing(self) -> None:
+        now = 2000.0
+        lane = LaneRecord(
+            lane_id="dotfiles-abc",
+            issue_id="dotfiles-abc",
+            repo_root="/tmp/r",
+            repo_name="dotfiles",
+            worktree_path="/tmp/wt",
+            branch="factory/dotfiles-abc",
+            base_branch="main",
+            base_sha="abc",
+            delivery_mode="deliver",
+            delivery_style="local_squash_no_ci",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+            workspace_id="w9",
+            orch_pane=None,
+            brain_pane="w9:p1",
+            build_pane="w9:p2",
+            pi_run_id=None,
+            stage="implement",
+            status="RUN",
+            repair_rounds=1,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha=None,
+            last_ceo_wake_key=None,
+            blocker_summary=None,
+            created_at=now - 720,
+            updated_at=now,
+            completed_at=None,
+        )
+        s_run = format_lane_sidebar_stats(lane, token_total=112000, now=now)
+        self.assertEqual(s_run, "impl R1 12m 112k")
+        self.assertLessEqual(len(s_run), 24)
+
+        lane_blk = LaneRecord(**{**lane.to_dict(), "status": "BLOCKED_LANE", "stage": "review", "repair_rounds": 2})
+        s_blk = format_lane_sidebar_stats(lane_blk, token_total=1_500_000, now=now)
+        self.assertIn("BLK:rev", s_blk)
+        self.assertLessEqual(len(s_blk), 24)
+
+        hq_text = format_hq_sidebar_stats(
+            {
+                "summary": {
+                    "active_lanes": 3,
+                    "completed_lanes": 5,
+                    "completion_rate": 1.0,
+                    "repairs": {"avg_rounds": 1.6},
+                }
+            },
+            max_lanes=4,
+        )
+        self.assertEqual(hq_text, "3/4act 5✓ R1.6 100%")
+        self.assertLessEqual(len(hq_text), 24)
+
+        captured: list[list[str]] = []
+
+        class RecordingHerdr(HerdrClient):
+            def _run(self, args: list[str], timeout: float = 30.0) -> dict[str, Any]:
+                captured.append(list(args))
+                return {"result": {"ok": True}}
+
+        rec = RecordingHerdr(dry_run=False)
+        rec.workspace_report_metadata("w9", source="factory-ctl", tokens={"factory_stats": "impl R1 12m"}, ttl_ms=120000)
+        self.assertEqual(
+            captured[0],
+            ["workspace", "report-metadata", "--source", "factory-ctl", "--token", "factory_stats=impl R1 12m", "--ttl-ms", "120000", "w9"],
+        )
+
+        with tempfile.TemporaryDirectory(prefix="factory-sidebar-") as td:
+            base = Path(td)
+            repo = base / "demo"
+            wt_dir = base / "worktrees"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            up_res = ctl.up(hq_cwd=base / "hq")
+            sp = ctl.spawn(repo, "sb-1", title="Sidebar stats", worktree_base_dir=wt_dir)
+            herdr.calls.clear()
+
+            ctl.process_all()
+            meta_calls = [c for c in herdr.calls if c[0] == "workspace_report_metadata"]
+            by_ws = {c[1][0]: c[2]["tokens"]["factory_stats"] for c in meta_calls}
+            self.assertIn(up_res["workspace_id"], by_ws)
+            self.assertIn("1/4act", by_ws[up_res["workspace_id"]])
+            self.assertIn(sp.workspace_id, by_ws)
+            self.assertIn("plan R0", by_ws[sp.workspace_id])
+
+            ctl.process_all()
+            self.assertEqual(len([c for c in herdr.calls if c[0] == "workspace_report_metadata"]), len(meta_calls))
+
+        manifest_path = WORKTREE_ROOT / "herdr/.config/herdr/agent-detection/agy.toml"
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+        self.assertIn('id = "subagent_working"', manifest_text)
+        self.assertIn('id = "background_task_working"', manifest_text)
+        self.assertIn('state = "working"', manifest_text)
 
 
 if __name__ == "__main__":

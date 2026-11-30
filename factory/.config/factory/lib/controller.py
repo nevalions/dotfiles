@@ -35,7 +35,7 @@ from .jev_questions import (
 )
 from .ledger import FactoryLedger, LaneRecord, PiTeamRunAdapter
 from .repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy
-from .stats import compute_stats, render_compact_kpis
+from .stats import compute_stats, format_hq_sidebar_stats, format_lane_sidebar_stats, render_compact_kpis
 from .telemetry import (
     classify_failure_category,
     collect_lane_token_usage,
@@ -265,6 +265,7 @@ class FactoryController:
         self.cleanup_auditor = cleanup_auditor or run_cleanup_audit
         self.experiments_config_path = experiments_config_path
         self.agy_brain_dir = agy_brain_dir
+        self._sidebar_meta_cache: dict[str, tuple[str, float]] = {}
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -2167,6 +2168,58 @@ class FactoryController:
         )
         return self.ledger.get_lane(lane.lane_id) or lane
 
+    def _publish_sidebar_stats(self) -> None:
+        if not self.dry_run and not self.herdr.is_inside_herdr():
+            return
+        now = time.monotonic()
+        refresh_sec = 45.0
+        ttl_ms = 120000
+
+        def _send(ws_id: str, value: str) -> None:
+            prev = self._sidebar_meta_cache.get(ws_id)
+            if prev is not None and prev[0] == value and (now - prev[1]) < refresh_sec:
+                return
+            try:
+                self.herdr.workspace_report_metadata(
+                    ws_id,
+                    source="factory-ctl",
+                    tokens={"factory_stats": value},
+                    ttl_ms=ttl_ms,
+                )
+                self._sidebar_meta_cache[ws_id] = (value, now)
+            except Exception:
+                pass
+
+        try:
+            hq_ws, _ = self._find_existing_hq()
+            if hq_ws:
+                report = compute_stats(self.ledger, include_jev=False)
+                _send(hq_ws, format_hq_sidebar_stats(report, max_lanes=self.max_lanes))
+        except Exception:
+            pass
+
+        try:
+            wall_now = time.time()
+            token_totals: dict[str, int] = {}
+            for row in self.ledger.list_token_usage():
+                if row.lane_id and row.observed:
+                    token_totals[row.lane_id] = (
+                        token_totals.get(row.lane_id, 0)
+                        + int(row.input_tokens or 0)
+                        + int(row.output_tokens or 0)
+                    )
+            for lane in self.ledger.list_lanes(active_only=False):
+                if lane.status in ("CLEANED", "CANCELLED") or not lane.workspace_id:
+                    continue
+                text = format_lane_sidebar_stats(
+                    lane,
+                    token_total=token_totals.get(lane.lane_id),
+                    now=wall_now,
+                )
+                _send(lane.workspace_id, text)
+        except Exception:
+            pass
+
     def process_all(self) -> list[LaneRecord]:
         statuses: dict[str, str] = {}
         if not self.dry_run and self.herdr.is_inside_herdr():
@@ -2185,6 +2238,7 @@ class FactoryController:
         for lane in self.ledger.list_lanes(active_only=False):
             if lane.status == "DONE" and lane.stage == "done":
                 updated.append(self._process_done_cleanup(lane))
+        self._publish_sidebar_stats()
         return updated
 
     def cleanup(self, lane_id: str, *, expected_source_sha: str | None = None) -> dict[str, Any]:
