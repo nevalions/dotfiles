@@ -30,7 +30,7 @@ def validate(check):
                 env=env,
             ) and run(
                 ["stow", "--simulate", "--no-folding", "--dir", str(ROOT), "--target", target,
-                 "agy", "factory"],
+                 "agy", "factory", "herdr-app"],
                 cwd=target,
                 env=env,
             )
