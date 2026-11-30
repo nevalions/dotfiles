@@ -3778,5 +3778,338 @@ class TestHerdrSidebarStatsAndManifest(unittest.TestCase):
         self.assertIn('state = "working"', manifest_text)
 
 
+class FakeForgejoClient:
+    def __init__(self, *, origin_git_dir: Path, base_repo: Path) -> None:
+        self.origin_git_dir = origin_git_dir
+        self.base_repo = base_repo
+        self.pulls: dict[int, dict[str, Any]] = {}
+        self.next_pr = 29
+        self.status_queue: list[dict[str, Any]] = []
+        self.branch_protection: dict[str, Any] | None = None
+        self.merge_calls: list[dict[str, Any]] = []
+        self.create_calls: list[dict[str, Any]] = []
+
+    def list_pulls(self, repo: str, *, state: str = "open", limit: int = 50) -> list[dict[str, Any]]:
+        return [dict(p) for p in self.pulls.values() if p.get("state") == state]
+
+    def get_pull(self, repo: str, number: int) -> dict[str, Any]:
+        return dict(self.pulls[number])
+
+    def create_pull(self, repo: str, *, head: str, base: str, title: str, body: str) -> dict[str, Any]:
+        self.create_calls.append({"repo": repo, "head": head, "base": base, "title": title, "body": body})
+        head_sha = subprocess.check_output(
+            ["git", "--git-dir", str(self.origin_git_dir), "rev-parse", f"refs/heads/{head}"],
+            text=True,
+        ).strip()
+        num = self.next_pr
+        self.next_pr += 1
+        pr = {
+            "number": num,
+            "state": "open",
+            "draft": False,
+            "merged": False,
+            "mergeable": True,
+            "title": title,
+            "body": body,
+            "html_url": f"https://git.butakov.su/{repo}/pulls/{num}",
+            "head": {"ref": head, "sha": head_sha},
+            "base": {"ref": base},
+            "merge_commit_sha": "",
+        }
+        self.pulls[num] = pr
+        return dict(pr)
+
+    def merge_pull(
+        self,
+        repo: str,
+        number: int,
+        *,
+        title: str,
+        message: str,
+        head_commit_id: str,
+        delete_branch_after_merge: bool = True,
+    ) -> dict[str, Any]:
+        self.merge_calls.append(
+            {
+                "repo": repo,
+                "number": number,
+                "title": title,
+                "head_commit_id": head_commit_id,
+                "delete_branch_after_merge": delete_branch_after_merge,
+            }
+        )
+        pr = self.pulls[number]
+        base_branch = pr["base"]["ref"]
+        head_branch = pr["head"]["ref"]
+        subprocess.run(["git", "fetch", "origin"], cwd=str(self.base_repo), check=True, capture_output=True)
+        subprocess.run(["git", "checkout", base_branch], cwd=str(self.base_repo), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "merge", "--squash", f"origin/{head_branch}"],
+            cwd=str(self.base_repo),
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "commit", "-m", title],
+            cwd=str(self.base_repo),
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "push", "origin", base_branch],
+            cwd=str(self.base_repo),
+            check=True,
+            capture_output=True,
+        )
+        merge_sha = subprocess.check_output(
+            ["git", "--git-dir", str(self.origin_git_dir), "rev-parse", f"refs/heads/{base_branch}"],
+            text=True,
+        ).strip()
+        if delete_branch_after_merge:
+            subprocess.run(
+                ["git", "--git-dir", str(self.origin_git_dir), "update-ref", "-d", f"refs/heads/{head_branch}"],
+                check=True,
+                capture_output=True,
+            )
+        pr["merged"] = True
+        pr["state"] = "closed"
+        pr["merge_commit_sha"] = merge_sha
+        return {"merged": True, "sha": merge_sha}
+
+    def get_branch_protection(self, repo: str, branch: str) -> dict[str, Any] | None:
+        return dict(self.branch_protection) if self.branch_protection else None
+
+    def get_commit_status(self, repo: str, sha: str) -> dict[str, Any]:
+        if len(self.status_queue) > 1:
+            return self.status_queue.pop(0)
+        return self.status_queue[0] if self.status_queue else {"state": "", "statuses": []}
+
+
+class TestForgejoPRDelivery(unittest.TestCase):
+    def _init_pr_ci_repo(self, base: Path) -> tuple[Path, Path, Path]:
+        origin = base / "origin.git"
+        repo = base / "demo"
+        wt_dir = base / "worktrees"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
+        wf_dir = repo / ".forgejo" / "workflows"
+        wf_dir.mkdir(parents=True)
+        (wf_dir / "ci.yml").write_text(
+            "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n",
+            encoding="utf-8",
+        )
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(repo), check=True, capture_output=True)
+        return origin, repo, wt_dir
+
+    def test_parse_forgejo_remote_formats(self) -> None:
+        from lib.forgejo_pr import parse_forgejo_remote
+
+        self.assertEqual(
+            parse_forgejo_remote("ssh://git@git.butakov.su:2222/nevalions/news-writer.git"),
+            ("https://git.butakov.su/api/v1", "nevalions/news-writer"),
+        )
+        self.assertEqual(
+            parse_forgejo_remote("git@git.butakov.su:nevalions/ansible.git"),
+            ("https://git.butakov.su/api/v1", "nevalions/ansible"),
+        )
+        self.assertEqual(
+            parse_forgejo_remote("https://git.butakov.su/nevalions/demo/"),
+            ("https://git.butakov.su/api/v1", "nevalions/demo"),
+        )
+
+    def test_deliver_pr_opens_waits_merges_and_is_idempotent(self) -> None:
+        from lib.forgejo_pr import deliver_pr
+
+        with tempfile.TemporaryDirectory(prefix="factory-dpr-") as td:
+            base = Path(td)
+            origin, repo, wt_dir = self._init_pr_ci_repo(base)
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane = ctl.spawn(repo, "pr-1", title="Add editorial exclusion", worktree_base_dir=wt_dir)
+            self.assertEqual(lane.delivery_style, "pr_ci")
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+
+            (wt / "app.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(wt), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: add editorial exclusion"], cwd=str(wt), check=True, capture_output=True)
+            frozen = freeze_candidate(wt, lane.base_sha, checks=[{"command": "true", "exit_code": 0}])
+            cand_sha = frozen["candidate_sha256"]
+
+            client = FakeForgejoClient(origin_git_dir=origin, base_repo=repo)
+            with self.assertRaisesRegex(RuntimeError, "expected 'PASS'"):
+                deliver_pr(wt, client=client, repo_slug="nevalions/demo")
+
+            (fdir / "review.md").write_text(f"candidate_sha256: {cand_sha}\nVERDICT: PASS\n", encoding="utf-8")
+            now_box = [0.0]
+
+            def fake_clock() -> float:
+                return now_box[0]
+
+            def fake_sleep(sec: float) -> None:
+                now_box[0] += sec
+
+            client.status_queue = [
+                {"state": "", "statuses": []},
+                {
+                    "state": "pending",
+                    "statuses": [
+                        {"context": "CI / lint (pull_request)", "status": "success"},
+                        {"context": "CI / test (pull_request)", "status": "pending"},
+                    ],
+                },
+                {
+                    "state": "success",
+                    "statuses": [
+                        {"context": "CI / lint (pull_request)", "status": "success"},
+                        {"context": "CI / test (pull_request)", "status": "success"},
+                        {"context": "CI / quality-gate (pull_request)", "status": "success"},
+                    ],
+                },
+                {
+                    "state": "success",
+                    "statuses": [
+                        {"context": "CI / lint (pull_request)", "status": "success"},
+                        {"context": "CI / test (pull_request)", "status": "success"},
+                        {"context": "CI / quality-gate (pull_request)", "status": "success"},
+                    ],
+                },
+            ]
+
+            res = deliver_pr(
+                wt,
+                client=client,
+                repo_slug="nevalions/demo",
+                poll_interval=5.0,
+                settle_seconds=10.0,
+                clock=fake_clock,
+                sleep_fn=fake_sleep,
+                log_fn=lambda _m: None,
+            )
+            self.assertEqual(res["status"], "delivered")
+            self.assertEqual(res["branch"], "main")
+            self.assertEqual(res["pr_number"], 29)
+            self.assertTrue(res["remote_verified"])
+            self.assertEqual(res["ci_state"], "success")
+            self.assertEqual(len(client.create_calls), 1)
+            self.assertEqual(len(client.merge_calls), 1)
+            self.assertEqual(res["commit_sha"], client.pulls[29]["merge_commit_sha"])
+
+            # Re-running deliver_pr on the same merged HEAD is idempotent and creates no second PR.
+            res_again = deliver_pr(
+                wt,
+                client=client,
+                repo_slug="nevalions/demo",
+                clock=fake_clock,
+                sleep_fn=fake_sleep,
+                log_fn=lambda _m: None,
+            )
+            self.assertEqual(res_again["status"], "delivered")
+            self.assertTrue(res_again.get("already_merged"))
+            self.assertEqual(len(client.create_calls), 1)
+            self.assertEqual(len(client.merge_calls), 1)
+
+    def test_deliver_pr_ci_failure_and_controller_pushed_branch_nudge(self) -> None:
+        from lib.forgejo_pr import deliver_pr
+
+        with tempfile.TemporaryDirectory(prefix="factory-dpr-fail-") as td:
+            base = Path(td)
+            origin, repo, wt_dir = self._init_pr_ci_repo(base)
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane = ctl.spawn(repo, "pr-2", title="CI failure test", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (wt / "app.py").write_text("x = 3\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(wt), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: fail ci"], cwd=str(wt), check=True, capture_output=True)
+            frozen = freeze_candidate(wt, lane.base_sha, checks=[{"command": "true", "exit_code": 0}])
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {frozen['candidate_sha256']}\nVERDICT: PASS\n",
+                encoding="utf-8",
+            )
+            ledger.update_lane(lane.lane_id, stage="deliver", status="RUN")
+
+            # Simulate stalled pushed_branch delivery.json -> controller nudges build once when idle.
+            write_json(
+                fdir / "delivery.json",
+                {
+                    "status": "pushed_branch",
+                    "mode": "deliver",
+                    "delivery_style": "pr_ci",
+                    "commit_sha": "abc123",
+                    "remote_verified": True,
+                },
+            )
+            herdr.calls.clear()
+            cur = ledger.get_lane(lane.lane_id)
+            ctl.process_lane(cur, agent_statuses={cur.build_pane: "working"})
+            self.assertFalse([c for c in herdr.calls if c[0] == "agent_prompt"])
+
+            ctl.process_lane(cur, agent_statuses={cur.build_pane: "idle"})
+            nudges = [c for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertEqual(len(nudges), 1)
+            self.assertIn("deliver-pr", nudges[0][1][1])
+
+            # Second tick with same commit_sha does not spam another nudge.
+            cur = ledger.get_lane(lane.lane_id)
+            ctl.process_lane(cur, agent_statuses={cur.build_pane: "idle"})
+            self.assertEqual(len([c for c in herdr.calls if c[0] == "agent_prompt"]), 1)
+
+            # CI failure records ci_failed and raises with check context and URL.
+            client = FakeForgejoClient(origin_git_dir=origin, base_repo=repo)
+            client.status_queue = [
+                {
+                    "state": "failure",
+                    "statuses": [
+                        {
+                            "context": "CI / test (pull_request)",
+                            "status": "failure",
+                            "target_url": "https://git.butakov.su/nevalions/demo/actions/runs/99",
+                        }
+                    ],
+                }
+            ]
+            with self.assertRaisesRegex(RuntimeError, "CI / test \\(pull_request\\)"):
+                deliver_pr(
+                    wt,
+                    client=client,
+                    repo_slug="nevalions/demo",
+                    poll_interval=0.0,
+                    settle_seconds=0.0,
+                    log_fn=lambda _m: None,
+                )
+            delivery_doc = json.loads((fdir / "delivery.json").read_text(encoding="utf-8"))
+            self.assertEqual(delivery_doc["status"], "ci_failed")
+            self.assertEqual(delivery_doc["failed_checks"], ["CI / test (pull_request)"])
+
+            cur = ledger.get_lane(lane.lane_id)
+            updated = ctl.process_lane(cur, agent_statuses={cur.build_pane: "idle"})
+            self.assertIn("PR #29 ci_failed", updated.blocker_summary or "")
+
+
 if __name__ == "__main__":
     unittest.main()

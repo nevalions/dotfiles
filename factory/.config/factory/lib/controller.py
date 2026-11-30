@@ -1891,6 +1891,48 @@ class FactoryController:
                     self.herdr.agent_prompt(_agent_name("brain", lane.lane_id), f"{fdir / 'delivery.json'} closeout", wait=False)
                 return lane
 
+            if delivery:
+                d_status = str(delivery.get("status") or "")
+                pr_num = delivery.get("pr_number")
+                ci_state = str(delivery.get("ci_state") or "pending")
+                if d_status == "pr_open" and pr_num:
+                    summary = f"PR #{pr_num} CI {ci_state}"
+                    if lane.blocker_summary != summary:
+                        lane = self.ledger.update_lane(lane.lane_id, blocker_summary=summary)
+                elif d_status in ("ci_failed", "ci_timeout") and pr_num:
+                    failed_list = delivery.get("failed_checks") or []
+                    detail = ", ".join(str(x) for x in failed_list[:2])
+                    summary = f"PR #{pr_num} {d_status}" + (f": {detail}" if detail else "")
+                    if lane.blocker_summary != summary:
+                        lane = self.ledger.update_lane(lane.lane_id, blocker_summary=summary)
+                elif (
+                    d_status == "pushed_branch"
+                    and lane.delivery_style == "pr_ci"
+                    and lane.delivery_mode == "deliver"
+                    and lane.build_pane
+                    and statuses.get(lane.build_pane) != "working"
+                ):
+                    commit_sha = str(delivery.get("commit_sha") or "")
+                    already_nudged = any(
+                        str(ev.payload.get("commit_sha") or "") == commit_sha
+                        for ev in self.ledger.list_events(lane_id=lane.lane_id, kind="deliver_pr_nudge")
+                    )
+                    if not already_nudged:
+                        self.ledger.record_event(
+                            "deliver_pr_nudge",
+                            {"commit_sha": commit_sha, "branch": lane.branch},
+                            lane_id=lane.lane_id,
+                        )
+                        lane = self.ledger.update_lane(
+                            lane.lane_id,
+                            blocker_summary="branch pushed; nudged deliver-pr",
+                        )
+                        self.herdr.agent_prompt(
+                            _agent_name("build", lane.lane_id),
+                            f"{fdir / 'delivery.json'} deliver-pr (run: factory-ctl deliver-pr .)",
+                            wait=False,
+                        )
+
         if lane.stage == "closeout":
             closeout = read_json(fdir / "closeout.json")
             if closeout and closeout.get("status") in ("done", "skipped"):

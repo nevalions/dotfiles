@@ -34,6 +34,13 @@ _bootstrap_lib()
 
 from lib.advisor import render_advisor_report, run_advisor  # noqa: E402
 from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate  # noqa: E402
+from lib.forgejo_pr import (  # noqa: E402
+    DEFAULT_APPEAR_TIMEOUT,
+    DEFAULT_CHECKS_TIMEOUT,
+    DEFAULT_POLL_INTERVAL,
+    DEFAULT_SETTLE_SECONDS,
+    deliver_pr,
+)
 from lib.beads import BeadIssue, collect_local_beads, create_bead, discover_local_bead_repos, get_bead_detail, list_beads, pick_item, render_beads_board  # noqa: E402
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
 from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
@@ -555,6 +562,24 @@ def cmd_deliver_push(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_deliver_pr(args: argparse.Namespace) -> int:
+    res = deliver_pr(
+        args.worktree,
+        title=args.title,
+        body_file=args.body_file,
+        remote=args.remote,
+        no_merge=bool(args.no_merge),
+        required_checks=args.require or None,
+        checks_timeout=float(args.checks_timeout),
+        poll_interval=float(args.poll_interval),
+        appear_timeout=float(args.appear_timeout),
+        settle_seconds=float(args.settle_seconds),
+        delete_branch_after_merge=not bool(args.keep_remote_branch),
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def cmd_wiki_lock(args: argparse.Namespace) -> int:
     ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
     if args.action == "status":
@@ -941,6 +966,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--lane", help="Optional lane ID to verify global wiki lock holder during wiki push")
     p_dp.add_argument("--cleanup", action="store_true", help="Remove linked temp wiki worktree after verified wiki push")
     p_dp.set_defaults(func=cmd_deliver_push)
+
+    p_dpr = sub.add_parser(
+        "deliver-pr",
+        help="Push reviewed branch, open/reuse Forgejo PR, wait for PR CI, and squash-merge on green",
+    )
+    p_dpr.add_argument("worktree", nargs="?", default=".")
+    p_dpr.add_argument("-m", "--title", help="PR title and squash-merge subject (default: HEAD commit subject)")
+    p_dpr.add_argument("-F", "--body-file", help="PR body and squash-merge body file")
+    p_dpr.add_argument("--remote", default="origin", help="Git remote name (default: origin)")
+    p_dpr.add_argument("--no-merge", action="store_true", help="Open PR and wait for PR CI without merging")
+    p_dpr.add_argument("--require", action="append", help="Exact required Forgejo status context (repeatable)")
+    p_dpr.add_argument("--checks-timeout", type=float, default=DEFAULT_CHECKS_TIMEOUT, help="Max seconds to wait for PR CI")
+    p_dpr.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL, help="Seconds between Forgejo CI polls")
+    p_dpr.add_argument("--appear-timeout", type=float, default=DEFAULT_APPEAR_TIMEOUT, help="Max seconds to wait for first CI status")
+    p_dpr.add_argument("--settle-seconds", type=float, default=DEFAULT_SETTLE_SECONDS, help="Stability window after all seen checks turn green")
+    p_dpr.add_argument("--keep-remote-branch", action="store_true", help="Do not delete remote feature branch on merge")
+    p_dpr.set_defaults(func=cmd_deliver_pr)
 
     p_wl = sub.add_parser("wiki-lock", help="Manage global serialized wiki closeout lock")
     p_wl.add_argument("action", choices=("acquire", "release", "status"))
