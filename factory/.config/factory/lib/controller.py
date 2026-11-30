@@ -206,6 +206,27 @@ def _extract_workspace_id(payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _lane_metadata_dirs(repo_root: str | Path | None) -> list[str]:
+    if not repo_root:
+        return []
+    root = Path(repo_root).expanduser().resolve()
+    dirs: list[str] = []
+    for name in (".git", ".beads"):
+        candidate = root / name
+        if candidate.is_dir():
+            text = str(candidate)
+            if text not in dirs:
+                dirs.append(text)
+    return dirs
+
+
+def _lane_add_dir_args(repo_root: str | Path | None) -> list[str]:
+    args: list[str] = []
+    for directory in _lane_metadata_dirs(repo_root):
+        args.extend(["--add-dir", directory])
+    return args
+
+
 class FactoryController:
     def __init__(
         self,
@@ -322,7 +343,13 @@ class FactoryController:
         write_json(out, settings)
         return out
 
-    def _write_lane_settings(self, wt_path: Path, *, repo_name: str | None = None) -> Path:
+    def _write_lane_settings(
+        self,
+        wt_path: Path,
+        *,
+        repo_name: str | None = None,
+        repo_root: str | Path | None = None,
+    ) -> Path:
         home = Path.home()
         config_dir = self.prompts_dir.parent
         wiki_dir = home / "vault/linroot-wiki-code"
@@ -367,8 +394,12 @@ class FactoryController:
         ask_rules = _expand_rules(ask_src, mapping)
         if ask_rules:
             perms["ask"] = ask_rules
+        trusted: list[str] = []
+        for entry in (str(wt_path), str(config_dir), *_lane_metadata_dirs(repo_root)):
+            if entry not in trusted:
+                trusted.append(entry)
         settings = {
-            "trustedWorkspaces": [str(wt_path), str(config_dir)],
+            "trustedWorkspaces": trusted,
             "allowNonWorkspaceAccess": True,
             "permissions": perms,
         }
@@ -815,6 +846,7 @@ class FactoryController:
                 builder_model=builder_model,
                 builder_effort=builder_effort,
                 repo_name=policy.repo_name,
+                repo_root=repo_root,
             )
 
         lane = self.ledger.create_lane(
@@ -873,6 +905,7 @@ class FactoryController:
         builder_model: str,
         builder_effort: str,
         repo_name: str | None = None,
+        repo_root: str | Path | None = None,
     ) -> tuple[str | None, str | None, str | None, list[str]]:
         orch_pane: str | None = None
         brain_pane: str | None = None
@@ -899,11 +932,12 @@ class FactoryController:
             split_build = self.herdr.pane_split(brain_pane, direction="right", cwd=str(wt_path), focus=False)
             build_pane = _extract_pane_id(split_build)
 
-        lane_settings = self._write_lane_settings(wt_path, repo_name=repo_name)
+        lane_settings = self._write_lane_settings(wt_path, repo_name=repo_name, repo_root=repo_root)
+        add_dir_args = _lane_add_dir_args(repo_root)
         specs: list[tuple[str | None, str, list[str]]] = [
-            (orch_pane, _agent_name("orch", lane_id), ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings)]),
-            (brain_pane, _agent_name("brain", lane_id), ["--model", MODEL_BRAIN, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings)]),
-            (build_pane, _agent_name("build", lane_id), ["--model", builder_model, "--effort", builder_effort, "--mode", "auto", "--settings", str(lane_settings)]),
+            (orch_pane, _agent_name("orch", lane_id), ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings), *add_dir_args]),
+            (brain_pane, _agent_name("brain", lane_id), ["--model", MODEL_BRAIN, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings), *add_dir_args]),
+            (build_pane, _agent_name("build", lane_id), ["--model", builder_model, "--effort", builder_effort, "--mode", "auto", "--settings", str(lane_settings), *add_dir_args]),
         ]
         for pane_id, name, args in specs:
             if not pane_id:
@@ -1023,6 +1057,7 @@ class FactoryController:
                         builder_model=lane.builder_model,
                         builder_effort=effort,
                         repo_name=lane.repo_name,
+                        repo_root=lane.repo_root,
                     )
                     next_status = "NEEDS_USER" if startup_blocked else ("RUN" if lane.status not in ("DONE", "CLEANED") else lane.status)
                     blocker_msg = (
@@ -1124,6 +1159,7 @@ class FactoryController:
                         builder_model=builder_model,
                         builder_effort="medium",
                         repo_name=policy.repo_name,
+                        repo_root=repo_root,
                     )
             lane = self.ledger.create_lane(
                 lane_id=lane_id,
@@ -1191,7 +1227,8 @@ class FactoryController:
                 self.herdr.pane_close(old_pane)
             except Exception:
                 pass
-            lane_settings = self._write_lane_settings(wt_path, repo_name=lane.repo_name)
+            lane_settings = self._write_lane_settings(wt_path, repo_name=lane.repo_name, repo_root=lane.repo_root)
+            add_dir_args = _lane_add_dir_args(lane.repo_root)
             if role == "build":
                 effort = "low" if lane.builder_model.endswith("-low") else "medium"
                 args = [
@@ -1199,6 +1236,7 @@ class FactoryController:
                     "--effort", effort,
                     "--mode", "auto",
                     "--settings", str(lane_settings),
+                    *add_dir_args,
                 ]
             else:
                 args = [
@@ -1206,6 +1244,7 @@ class FactoryController:
                     "--effort", "high",
                     "--mode", "auto",
                     "--settings", str(lane_settings),
+                    *add_dir_args,
                 ]
             self.herdr.agent_start(_agent_name(role, lane.lane_id), kind="agy", pane_id=new_pane, args=args)
             field = "build_pane" if role == "build" else "brain_pane"

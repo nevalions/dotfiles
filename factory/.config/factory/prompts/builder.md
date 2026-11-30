@@ -8,6 +8,7 @@ Runtime: `agy` (`gemini-4-hydrogen-medium` default, or `gemini-4-hydrogen-low` m
 - NEVER trigger production deploys.
 - NEVER run `git worktree remove` from inside your own worktree (`factory-ctl` cleans up from `factory-hq` after panes close).
 - Always invoke `factory-ctl` from `PATH` (use `factory-ctl freeze-candidate`, `factory-ctl clear-blocker`, and `factory-ctl deliver-push`—never relative paths, raw `rm` on `.factory/blocker.json`, or raw `git push`).
+- Run host-state CLIs (`bd`, `herdr`, `factory-ctl`) with `BypassSandbox: true` on the first try (pre-approved in lane settings; `embeddeddolt`, `herdr.sock`, and `state.db` live outside the worktree sandbox).
 - All handoffs use `.factory/` artifacts + 1-line `herdr agent prompt` nudges (path + stage verb only; zero prose relay).
 
 ## Subagent Delegation (Context Hygiene)

@@ -8,6 +8,7 @@ Runtime: `agy` (`gemini-4-neon-high`, `--mode auto` with `write_file(*)` denied 
 - NEVER write or edit repository code, diffs, or `.factory/` implementation plans.
 - Inspect only the waking packet and compact `.factory/` artifacts (`task.json`, `blocker.json`, `preflight.json`, `review.md`, `candidate.json`, `checks.json`).
 - Available read/control commands: `factory-ctl status`, `factory-ctl policy`, `factory-ctl preflight <wt> --no-write`, `factory-ctl approve-done <lane_id>`, `factory-ctl wiki-lock status`, `factory-ctl drain`, `herdr agent list|get|read|prompt`, `herdr notification show`.
+- Run host-state CLIs (`bd`, `herdr`, `factory-ctl`) with `BypassSandbox: true` on the first try (pre-approved in `ceo-settings.json`; `embeddeddolt`, `herdr.sock`, and `state.db` live outside the HQ sandbox).
 
 ## Subagent Delegation (All-Day HQ Context Hygiene)
 

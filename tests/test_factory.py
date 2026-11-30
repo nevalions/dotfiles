@@ -758,6 +758,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             repo = base / "dotfiles"
             wt_dir = base / "worktrees"
             self._init_disposable_repo(repo)
+            (repo / ".beads").mkdir()
             jev, sink = _make_stub_jev({})
             herdr = FakeHerdr()
             ledger = FactoryLedger(db_path=base / "state.db")
@@ -777,6 +778,18 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             lane = ctl.spawn(repo, "rot-1", title="Rotation test", worktree_base_dir=wt_dir)
             fdir = factory_dir(lane.worktree_path)
             lane_cfg = json.loads((fdir / "pane-settings.json").read_text(encoding="utf-8"))
+            repo_git = str((repo / ".git").resolve())
+            repo_beads = str((repo / ".beads").resolve())
+            self.assertIn(repo_git, lane_cfg["trustedWorkspaces"])
+            self.assertIn(repo_beads, lane_cfg["trustedWorkspaces"])
+            self.assertNotIn(str(repo.resolve()), lane_cfg["trustedWorkspaces"])
+            spawn_starts = {c[1][0]: c[2]["args"] for c in herdr.calls if c[0] == "agent_start"}
+            for role in ("brain", "build"):
+                rargs = spawn_starts[f"{role}-{lane.lane_id}"]
+                self.assertIn("--add-dir", rargs)
+                self.assertIn(repo_git, rargs)
+                self.assertIn(repo_beads, rargs)
+                self.assertNotIn(str(repo.resolve()), rargs)
             self.assertIn(f"write_file({fdir})", lane_cfg["permissions"]["allow"])
             self.assertIn("command(factory-ctl)", lane_cfg["permissions"]["allow"])
             self.assertIn("command(factory/.local/bin/factory-ctl)", lane_cfg["permissions"]["allow"])
@@ -816,6 +829,11 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertIn(orig_brain, closed_panes)
             rot_split_targets = [c[1][0] for c in herdr.calls if c[0] == "pane_split"][splits_before_rot:]
             self.assertEqual(rot_split_targets, [orig_brain, orig_build])
+            rot_starts = [c for c in herdr.calls if c[0] == "agent_start"][-2:]
+            for _, _, kwargs in rot_starts:
+                self.assertIn(repo_git, kwargs["args"])
+                self.assertIn(repo_beads, kwargs["args"])
+                self.assertNotIn(str(repo.resolve()), kwargs["args"])
 
             write_json(fdir / "blocker.json", {"failure": "temp"})
             pf_blocked = preflight_candidate(lane.worktree_path, write_artifact=False)

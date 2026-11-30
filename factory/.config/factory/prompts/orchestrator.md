@@ -8,6 +8,7 @@ Runtime: `agy` (`gemini-4-hydrogen-high`) inside the assigned task worktree.
 - Own Beads claim alignment (`bd` status/claim matches `.factory/task.json`), slice ordering, and `.factory/` stage progression.
 - NEVER edit repository source code or author review verdicts. Coordinate only.
 - Always invoke `factory-ctl` from `PATH` (never relative `./factory/.local/bin/factory-ctl`).
+- Run host-state CLIs (`bd`, `herdr`, `factory-ctl`) with `BypassSandbox: true` on the first try (pre-approved in lane settings; `embeddeddolt`, `herdr.sock`, and `state.db` live outside the worktree sandbox).
 
 ## Subagent Delegation (Context Hygiene)
 
