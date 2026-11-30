@@ -5348,5 +5348,416 @@ class TestStaleIdleAndDeliverDeadEnds(unittest.TestCase):
             self.assertEqual(cur4.status, "RUN")
 
 
+class TestForgejoLogsAndCiFailureRouter(unittest.TestCase):
+    def _init_repo(self, repo: Path) -> None:
+        repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+    def test_forgejo_logs_path_validation_url_parsing_and_redaction(self) -> None:
+        from lib.forgejo_logs import (
+            build_actions_log_paths,
+            extract_job_name_from_context,
+            parse_action_url,
+            redact_secrets,
+        )
+
+        self.assertEqual(
+            build_actions_log_paths("nevalions/ansible", 75906),
+            (
+                "/data/actions_log/nevalions/ansible/82/75906.log.zst",
+                "/data/actions_log/nevalions/ansible/82/75906.log",
+            ),
+        )
+        self.assertEqual(
+            build_actions_log_paths("Nevalions/Ansible", 15114)[0],
+            "/data/actions_log/nevalions/ansible/0a/15114.log.zst",
+        )
+        for bad_slug in ("../etc/passwd", "nevalions/..", "a/b/c", "nevalions/bad;sh"):
+            with self.assertRaises(ValueError):
+                build_actions_log_paths(bad_slug, 100)
+        for bad_id in (0, -5, True):
+            with self.assertRaises(ValueError):
+                build_actions_log_paths("nevalions/ansible", bad_id)  # type: ignore[arg-type]
+
+        parsed = parse_action_url("https://git.butakov.su/nevalions/ansible/actions/runs/640/jobs/8")
+        self.assertEqual(
+            parsed,
+            {
+                "api_base": "https://git.butakov.su/api/v1",
+                "repo_slug": "nevalions/ansible",
+                "run_number": 640,
+                "job_index": 8,
+            },
+        )
+        self.assertEqual(
+            extract_job_name_from_context("ci / python-tests-harbor (pull_request)"),
+            "python-tests-harbor",
+        )
+        redacted = redact_secrets("Authorization: token supersecret123\nAPI_KEY=xyz987\n")
+        self.assertNotIn("supersecret123", redacted)
+        self.assertNotIn("xyz987", redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+    def test_forgejo_logs_extract_summary_collect_and_runner_fallback(self) -> None:
+        from lib.forgejo_logs import collect_ci_failure_report, extract_ci_failure_summary
+
+        sample_log = "\n".join(
+            [
+                "2026-11-30T13:40:00.0000000Z ⭐ Run Run pytest",
+                "2026-11-30T13:45:59.4208074Z =========================== short test summary info ============================",
+                "2026-11-30T13:45:59.4208147Z FAILED tests/test_guard.py::test_boot - AssertionError: watchdog must be enabled",
+                "2026-11-30T13:45:59.4208320Z FAILED tests/test_play.py::test_converge - subprocess.TimeoutExpired: timed out after 120 seconds",
+                "2026-11-30T13:45:59.4208890Z = 2 failed, 374 passed in 306.91s =",
+                "2026-11-30T13:45:59.4748463Z ⚙️ [runner]: exitcode '1': failure",
+                "2026-11-30T13:45:59.4749940Z ⭐ Run Post actions/checkout@v4",
+                "2026-11-30T13:45:59.7421718Z   ✅  Success - Post actions/checkout@v4",
+            ]
+        )
+        diag = extract_ci_failure_summary(sample_log)
+        self.assertEqual(diag["exit_code"], 1)
+        self.assertEqual(diag["failed_step"], "Run pytest")
+        self.assertTrue(any("FAILED tests/test_guard.py::test_boot" in h for h in diag["highlights"]))
+        self.assertNotIn("Post actions/checkout@v4", diag["tail"])
+
+        seen_pages: list[int] = []
+
+        class StubTaskClient:
+            def list_action_tasks(self, repo: str, *, limit: int = 50, page: int = 1) -> list[dict[str, Any]]:
+                seen_pages.append(page)
+                return [
+                    {
+                        "id": 75906,
+                        "run_number": 640,
+                        "name": "python-tests-harbor",
+                        "status": "failure",
+                        "head_sha": "69b5ae6311111111111111111111111111111111",
+                        "url": "https://git.butakov.su/nevalions/ansible/actions/runs/640",
+                    }
+                ]
+
+        with tempfile.TemporaryDirectory(prefix="factory-cilogs-") as td:
+            out_dir = Path(td)
+
+            def fake_runner_ok(argv: list[str], stdin: bytes | None, timeout: float) -> tuple[int, bytes, bytes]:
+                if argv[-1].endswith(".log.zst"):
+                    return 0, b"COMPRESSED_FAKE", b""
+                if argv[:2] == ["zstd", "-d"]:
+                    self.assertEqual(stdin, b"COMPRESSED_FAKE")
+                    return 0, sample_log.encode("utf-8"), b""
+                return 1, b"", b"unexpected"
+
+            report = collect_ci_failure_report(
+                repo_slug="nevalions/ansible",
+                client=StubTaskClient(),  # type: ignore[arg-type]
+                commit_sha="69b5ae6311111111111111111111111111111111",
+                failed_checks=["ci / python-tests-harbor (pull_request)"],
+                output_dir=out_dir,
+                cmd_runner=fake_runner_ok,
+            )
+            self.assertEqual(seen_pages, [1])
+            self.assertTrue(report["available"])
+            self.assertEqual(report["source"], "forgejo_pvc")
+            self.assertTrue((out_dir / "ci_failure.json").is_file())
+            self.assertEqual(len(report["failed_tasks"]), 1)
+            saved_log = Path(report["failed_tasks"][0]["log_path"])
+            self.assertTrue(saved_log.is_file())
+            self.assertIn("watchdog must be enabled", report["combined_summary"])
+
+            # Fallback to forgejo-runners pod logs when PVC log file is missing.
+            def fake_runner_fallback(argv: list[str], stdin: bytes | None, timeout: float) -> tuple[int, bytes, bytes]:
+                if "exec" in argv:
+                    return 1, b"", b"cat: can't open: No such file or directory"
+                if "logs" in argv:
+                    return (
+                        0,
+                        b'time="2026-11-30T13:45:00Z" level=error msg="task 75906 failed: OOMKilled"\n',
+                        b"",
+                    )
+                return 1, b"", b""
+
+            fb_report = collect_ci_failure_report(
+                repo_slug="nevalions/ansible",
+                client=StubTaskClient(),  # type: ignore[arg-type]
+                commit_sha="69b5ae6311111111111111111111111111111111",
+                cmd_runner=fake_runner_fallback,
+            )
+            self.assertTrue(fb_report["available"])
+            self.assertEqual(fb_report["source"], "runner_logs")
+            self.assertTrue(any("OOMKilled" in line for line in fb_report["runner_logs"]))
+
+    def test_deliver_pr_auto_captures_ci_failure_logs(self) -> None:
+        from lib.forgejo_pr import deliver_pr
+
+        with tempfile.TemporaryDirectory(prefix="factory-dpr-logs-") as td:
+            base = Path(td)
+            origin = base / "origin.git"
+            repo = base / "demo"
+            wt_dir = base / "worktrees"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+            self._init_repo(repo)
+            wf = repo / ".forgejo" / "workflows"
+            wf.mkdir(parents=True, exist_ok=True)
+            (wf / "ci.yml").write_text("name: CI\non:\n  pull_request:\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add ci"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(repo), check=True, capture_output=True)
+
+            jev, sink = _make_stub_jev({})
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=FakeHerdr(),
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane = ctl.spawn(repo, "logs-1", title="Auto log capture", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (wt / "app.py").write_text("x = 9\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(wt), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: break test"], cwd=str(wt), check=True, capture_output=True)
+            frozen = freeze_candidate(wt, lane.base_sha, checks=[{"command": "true", "exit_code": 0}])
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {frozen['candidate_sha256']}\nVERDICT: PASS\n",
+                encoding="utf-8",
+            )
+
+            client = FakeForgejoClient(origin_git_dir=origin, base_repo=repo)
+            client.status_queue = [
+                {
+                    "state": "failure",
+                    "statuses": [
+                        {
+                            "context": "ci / python-tests-harbor (pull_request)",
+                            "status": "failure",
+                            "target_url": "https://git.butakov.su/nevalions/demo/actions/runs/640/jobs/8",
+                        }
+                    ],
+                }
+            ]
+
+            def stub_collector(**kwargs: Any) -> dict[str, Any]:
+                rep = {
+                    "schema_version": 1,
+                    "repo_slug": kwargs["repo_slug"],
+                    "commit_sha": kwargs["commit_sha"],
+                    "source": "forgejo_pvc",
+                    "available": True,
+                    "failed_tasks": [
+                        {
+                            "task_id": 75906,
+                            "run_number": 640,
+                            "job_name": "python-tests-harbor",
+                            "status": "failure",
+                            "exit_code": 1,
+                            "failed_step": "Run pytest",
+                            "log_path": str(fdir / "ci_logs/run-640-task-75906-python-tests-harbor.log"),
+                            "log_available": True,
+                            "highlights": ["FAILED tests/test_guard.py::test_boot - AssertionError"],
+                        }
+                    ],
+                    "combined_summary": "FAILED tests/test_guard.py::test_boot - AssertionError",
+                    "report_path": str(fdir / "ci_failure.json"),
+                }
+                write_json(fdir / "ci_failure.json", rep)
+                return rep
+
+            with self.assertRaisesRegex(RuntimeError, "FAILED tests/test_guard.py::test_boot"):
+                deliver_pr(
+                    wt,
+                    client=client,
+                    repo_slug="nevalions/demo",
+                    poll_interval=0.0,
+                    settle_seconds=0.0,
+                    log_fn=lambda _m: None,
+                    log_collector=stub_collector,
+                )
+
+            delivery_doc = json.loads((fdir / "delivery.json").read_text(encoding="utf-8"))
+            self.assertEqual(delivery_doc["status"], "ci_failed")
+            self.assertEqual(delivery_doc["ci_failure_path"], str(fdir / "ci_failure.json"))
+            self.assertTrue(delivery_doc["ci_failure_available"])
+            self.assertEqual(
+                delivery_doc["failed_check_urls"]["ci / python-tests-harbor (pull_request)"],
+                "https://git.butakov.su/nevalions/demo/actions/runs/640/jobs/8",
+            )
+            self.assertEqual(delivery_doc["failed_tasks"][0]["task_id"], 75906)
+
+    def test_controller_gate5_auto_routes_regression_and_escalates_on_flake_or_cap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-gate5-route-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            self._init_repo(repo)
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+
+            jev_reg, sink = _make_stub_jev(
+                {
+                    "is_transient_flake_or_infra": 0.05,
+                    "is_regression_from_diff": 0.94,
+                    "is_missing_env_or_permission": 0.02,
+                }
+            )
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev_reg, sink=sink, active_gates={"ci_failure": True}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                ci_log_collector=lambda _wt, **_kw: {
+                    "available": True,
+                    "source": "forgejo_pvc",
+                    "commit_sha": "deadbeef1234",
+                    "failed_tasks": [{"task_id": 75906, "job_name": "python-tests-harbor", "exit_code": 1}],
+                    "combined_summary": "FAILED tests/test_guard.py::test_boot - AssertionError",
+                },
+            )
+            lane = ctl.spawn(repo, "g5-1", title="Gate 5 route", worktree_base_dir=base / "wt")
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            lane = ledger.update_lane(lane.lane_id, stage="deliver", status="RUN", last_candidate_sha="deadbeef1234")
+            write_json(
+                fdir / "delivery.json",
+                {
+                    "status": "ci_failed",
+                    "pr_number": 59,
+                    "pr_url": "https://git.butakov.su/nevalions/ansible/pulls/59",
+                    "commit_sha": "deadbeef1234",
+                    "failed_checks": ["ci / python-tests-harbor (pull_request)"],
+                },
+            )
+            herdr.calls.clear()
+            cur = ctl.process_lane(lane, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+            self.assertEqual(cur.status, "RUN")
+            self.assertTrue((fdir / "ci_failure.json").is_file())
+            build_prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == f"build-{lane.lane_id}"]
+            self.assertEqual(len(build_prompts), 1)
+            self.assertIn("ci_failure.json fix_ci", build_prompts[0][1][1])
+            self.assertFalse(any(c[0] == "agent_prompt" and c[1][0] == "ceo" for c in herdr.calls))
+
+            # Second tick on same SHA must not spam another build nudge.
+            ctl.process_lane(cur, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+            self.assertEqual(
+                len([c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == f"build-{lane.lane_id}"]),
+                1,
+            )
+
+            # New SHA with transient flake escalates to CEO with actual CI log excerpt & Gate 5 verdict.
+            jev_flake, sink2 = _make_stub_jev(
+                {
+                    "is_transient_flake_or_infra": 0.95,
+                    "is_regression_from_diff": 0.05,
+                    "is_missing_env_or_permission": 0.05,
+                }
+            )
+            ctl.jev = FactoryJevRouter(jev_client=jev_flake, sink=sink2, active_gates={"ci_failure": True})
+            write_json(
+                fdir / "ci_failure.json",
+                {
+                    "available": True,
+                    "source": "forgejo_pvc",
+                    "commit_sha": "cafebabe5678",
+                    "failed_tasks": [{"task_id": 75999, "job_name": "python-tests-harbor", "exit_code": 1}],
+                    "combined_summary": "failed to fetch task: deadline exceeded on runner",
+                },
+            )
+            write_json(
+                fdir / "delivery.json",
+                {
+                    "status": "ci_failed",
+                    "pr_number": 59,
+                    "pr_url": "https://git.butakov.su/nevalions/ansible/pulls/59",
+                    "commit_sha": "cafebabe5678",
+                    "failed_checks": ["ci / python-tests-harbor (pull_request)"],
+                },
+            )
+            herdr.calls.clear()
+            cur2 = ctl.process_lane(cur, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+            self.assertEqual(cur2.status, "NEEDS_CEO")
+            ceo_prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(len(ceo_prompts), 1)
+            self.assertIn("ci_failure_path", ceo_prompts[0][1][1])
+            self.assertIn("deadline exceeded on runner", ceo_prompts[0][1][1])
+            self.assertIn('"action": "retry_ci"', ceo_prompts[0][1][1])
+
+            replayed = [p for p in ctl._collect_pending_ceo_packets() if p["lane_id"] == lane.lane_id]
+            self.assertEqual(len(replayed), 1)
+            self.assertIn("ci_failure_path", replayed[0])
+            self.assertIn("deadline exceeded on runner", replayed[0]["ci_failure_summary"])
+
+    def test_release_watcher_captures_post_merge_ci_failure_logs(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-cilogs-") as td:
+            base = Path(td)
+            repo = base / "demo-rel"
+            self._init_repo(repo)
+            wf = repo / ".forgejo" / "workflows"
+            wf.mkdir(parents=True, exist_ok=True)
+            (wf / "ci.yml").write_text("name: CI\non:\n  push:\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "ci"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(
+                ["git", "remote", "add", "origin", "ssh://git@git.butakov.su:2222/nevalions/demo-rel.git"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+            sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+            class StubRelClient:
+                def get_commit_status(self, _slug: str, _sha: str) -> dict[str, Any]:
+                    return {
+                        "state": "failure",
+                        "statuses": [
+                            {
+                                "context": "CI / build (push)",
+                                "status": "failure",
+                                "target_url": "https://git.butakov.su/nevalions/demo-rel/actions/runs/12",
+                            }
+                        ],
+                    }
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = FakeHerdr()
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                client_factory=lambda _api: StubRelClient(),  # type: ignore[arg-type]
+                ci_log_collector=lambda **kw: {
+                    "available": True,
+                    "source": "forgejo_pvc",
+                    "report_path": str(Path(kw["output_dir"]) / kw["report_filename"]),
+                    "failed_tasks": [{"highlights": ["ERROR: docker buildx failed on step 4"]}],
+                    "combined_summary": "ERROR: docker buildx failed on step 4",
+                },
+                dry_run=True,
+            )
+            rel = watcher.track_release(repo, sha)
+            assert rel is not None
+            updated = watcher.tick_release(rel)
+            self.assertEqual(updated.status, "ci_failed")
+            self.assertIn("docker buildx failed on step 4", updated.error_summary or "")
+            notifs = [c for c in herdr.calls if c[0] == "notification_show"]
+            self.assertEqual(len(notifs), 1)
+            self.assertIn("docker buildx failed on step 4", notifs[0][2].get("body", ""))
+
+    def test_ceo_permissions_allow_ci_logs(self) -> None:
+        perms = json.loads((PROMPTS_DIR.parent / "permissions.json").read_text(encoding="utf-8"))
+        self.assertIn("command(factory-ctl ci-logs)", perms["ceo"]["allow"])
+
+
 if __name__ == "__main__":
     unittest.main()

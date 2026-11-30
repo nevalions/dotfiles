@@ -34,6 +34,13 @@ _bootstrap_lib()
 
 from lib.advisor import render_advisor_report, run_advisor  # noqa: E402
 from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate  # noqa: E402
+from lib.forgejo_logs import (  # noqa: E402
+    DEFAULT_TAIL_LINES,
+    collect_ci_failure_report,
+    collect_worktree_ci_failure,
+    format_ci_failure_report,
+    parse_action_url,
+)
 from lib.forgejo_pr import (  # noqa: E402
     DEFAULT_APPEAR_TIMEOUT,
     DEFAULT_CHECKS_TIMEOUT,
@@ -581,6 +588,94 @@ def cmd_deliver_pr(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ci_logs(args: argparse.Namespace) -> int:
+    tail_lines = 100000 if args.full else max(1, int(args.tail))
+    target = (args.target or "").strip()
+    url = (args.url or "").strip()
+    repo_slug = (args.repo or "").strip() or None
+    api_base: str | None = None
+    run_number: int | None = int(args.run) if args.run is not None else None
+    task_id: int | None = int(args.task_id) if args.task_id is not None else None
+    commit_sha: str | None = (args.sha or "").strip() or None
+    job_names = [j.strip() for j in (args.job or []) if j and j.strip()] or None
+    write_dir = Path(args.write_dir).expanduser().resolve() if args.write_dir else None
+
+    if target and not url and target.startswith(("http://", "https://")):
+        url = target
+        target = ""
+
+    if url:
+        parsed = parse_action_url(url)
+        if not parsed:
+            raise RuntimeError(f"Unsupported Forgejo Actions URL: {url!r}")
+        api_base = parsed["api_base"]
+        repo_slug = repo_slug or parsed["repo_slug"]
+        if run_number is None:
+            run_number = parsed["run_number"]
+
+    report: dict[str, object]
+    if repo_slug or url or task_id is not None or run_number is not None or commit_sha:
+        if not repo_slug:
+            raise RuntimeError("--repo <owner/repo> or --url <forgejo_run_url> is required.")
+        report = collect_ci_failure_report(
+            repo_slug=repo_slug,
+            api_base=api_base,
+            commit_sha=commit_sha,
+            run_number=run_number,
+            task_id=task_id,
+            failed_checks=job_names,
+            include_all_statuses=bool(args.all),
+            include_runner_logs=bool(args.runner_logs),
+            output_dir=write_dir,
+            tail_lines=tail_lines,
+        )
+    else:
+        worktree_path: Path | None = None
+        if target:
+            cand = Path(target).expanduser()
+            if cand.is_dir():
+                worktree_path = cand.resolve()
+            else:
+                ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+                lane = ledger.get_lane(target)
+                if lane is None:
+                    for item in ledger.list_lanes(active_only=False):
+                        if item.issue_id == target or item.lane_id == target:
+                            lane = item
+                            break
+                if lane is not None and Path(lane.worktree_path).is_dir():
+                    worktree_path = Path(lane.worktree_path).resolve()
+                elif "/" in target:
+                    report = collect_ci_failure_report(
+                        repo_slug=target,
+                        include_all_statuses=bool(args.all),
+                        include_runner_logs=bool(args.runner_logs),
+                        output_dir=write_dir,
+                        tail_lines=tail_lines,
+                    )
+                    if args.json:
+                        print(json.dumps(report, indent=2))
+                    else:
+                        print(format_ci_failure_report(report, full=bool(args.full)), end="")
+                    return 0 if report.get("available") else 1
+                else:
+                    raise RuntimeError(f"Cannot resolve worktree, lane ID, URL, or owner/repo from {target!r}.")
+        else:
+            worktree_path = Path(".").resolve()
+
+        report = collect_worktree_ci_failure(
+            worktree_path,
+            include_runner_logs=bool(args.runner_logs),
+            tail_lines=tail_lines,
+        )
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_ci_failure_report(report, full=bool(args.full)), end="")
+    return 0 if report.get("available") else 1
+
+
 def cmd_release(args: argparse.Namespace) -> int:
     ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
     watcher = ReleaseWatcher(
@@ -1054,6 +1149,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_dpr.add_argument("--settle-seconds", type=float, default=DEFAULT_SETTLE_SECONDS, help="Stability window after all seen checks turn green")
     p_dpr.add_argument("--keep-remote-branch", action="store_true", help="Do not delete remote feature branch on merge")
     p_dpr.set_defaults(func=cmd_deliver_pr)
+
+    p_clogs = sub.add_parser(
+        "ci-logs",
+        help="Fetch Forgejo Actions job logs and runner pod logs without manual UI pasting",
+    )
+    p_clogs.add_argument(
+        "target",
+        nargs="?",
+        default="",
+        help="Worktree path, lane ID, Forgejo Actions run/job URL, or owner/repo (default: current worktree)",
+    )
+    p_clogs.add_argument("--url", help="Forgejo Actions run or job URL (e.g. https://.../actions/runs/640/jobs/8)")
+    p_clogs.add_argument("--repo", help="Forgejo repository slug (owner/repo)")
+    p_clogs.add_argument("--sha", help="Commit SHA (or prefix) to match")
+    p_clogs.add_argument("--run", type=int, help="Forgejo repo-local workflow run number")
+    p_clogs.add_argument("--task-id", type=int, help="Exact Forgejo Actions task ID")
+    p_clogs.add_argument("--job", action="append", help="Filter by job name or status context (repeatable)")
+    p_clogs.add_argument("--all", action="store_true", help="Include non-failed tasks as well")
+    p_clogs.add_argument("--tail", type=int, default=DEFAULT_TAIL_LINES, help="Log tail lines per task (default: 80)")
+    p_clogs.add_argument("--full", action="store_true", help="Print full decompressed log instead of compact summary")
+    p_clogs.add_argument("--runner-logs", action="store_true", help="Also include filtered forgejo-runners pod logs")
+    p_clogs.add_argument("--write-dir", help="Persist ci_failure.json and ci_logs/*.log into this directory")
+    p_clogs.add_argument("--json", action="store_true", help="Output structured JSON report")
+    p_clogs.set_defaults(func=cmd_ci_logs)
 
     p_rel = sub.add_parser("release", help="Track post-merge CI, approve kube-lvl47 deploys, and verify rollouts")
     rel_sub = p_rel.add_subparsers(dest="release_cmd", required=True)

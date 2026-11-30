@@ -229,6 +229,29 @@ class ForgejoClient:
         data = self.request("GET", f"repos/{repo}/commits/{encoded}/status")
         return data if isinstance(data, dict) else {}
 
+    def list_action_tasks(
+        self,
+        repo: str,
+        *,
+        limit: int = 50,
+        page: int = 1,
+    ) -> list[dict[str, Any]]:
+        """List Forgejo Actions tasks for a repo.
+
+        ``page >= 1`` is mandatory on Forgejo 15: omitting ``page`` passes 0 to
+        ``db.FindAndCount``, which skips SQL ``LIMIT`` and scans the entire repo
+        task history.
+        """
+        safe_page = max(1, int(page))
+        safe_limit = max(1, min(100, int(limit)))
+        query = urllib.parse.urlencode({"limit": safe_limit, "page": safe_page})
+        data = self.request("GET", f"repos/{repo}/actions/tasks?{query}")
+        if isinstance(data, dict):
+            runs = data.get("workflow_runs")
+            if isinstance(runs, list):
+                return [r for r in runs if isinstance(r, dict)]
+        return []
+
 
 def _find_open_pr(
     client: ForgejoClient,
@@ -422,6 +445,42 @@ def _verify_merge_on_remote(
     return remote_sha
 
 
+def _compact_failed_tasks(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in report.get("failed_tasks") or []:
+        if not isinstance(item, Mapping):
+            continue
+        out.append(
+            {
+                "task_id": item.get("task_id"),
+                "run_number": item.get("run_number"),
+                "job_name": item.get("job_name"),
+                "status": item.get("status"),
+                "exit_code": item.get("exit_code"),
+                "failed_step": item.get("failed_step"),
+                "log_path": item.get("log_path"),
+                "log_available": bool(item.get("log_available")),
+                "highlights": list(item.get("highlights") or [])[:8],
+            }
+        )
+    return out
+
+
+def _first_failure_hint(report: Mapping[str, Any]) -> str:
+    for item in report.get("failed_tasks") or []:
+        if not isinstance(item, Mapping):
+            continue
+        highlights = item.get("highlights") or []
+        if highlights:
+            return str(highlights[0]).strip()[:180]
+        if item.get("failed_step"):
+            return f"{item.get('job_name')}: failed step {item.get('failed_step')}"[:180]
+    summary = str(report.get("combined_summary") or "").strip()
+    if summary:
+        return summary.splitlines()[0][:180]
+    return ""
+
+
 def deliver_pr(
     worktree: str | Path,
     *,
@@ -440,6 +499,8 @@ def deliver_pr(
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
     log_fn: Callable[[str], None] | None = None,
+    fetch_logs: bool = True,
+    log_collector: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Push reviewed branch, open/reuse Forgejo PR, wait for PR CI, and squash-merge on green."""
     log = log_fn or (lambda msg: print(f"[deliver-pr] {msg}", file=sys.stderr, flush=True))
@@ -739,18 +800,54 @@ def deliver_pr(
             failed_details = [
                 f"{ctx} ({urls[ctx]})" if ctx in urls else ctx for ctx in failed
             ]
-            write_json(
-                fdir / "delivery.json",
-                {
-                    **pr_state_doc,
-                    "status": "ci_failed",
-                    "ci_state": "failure",
-                    "ci_checks": evaluated_checks,
-                    "failed_checks": failed,
-                },
-            )
+            failed_urls = {ctx: urls[ctx] for ctx in failed if ctx in urls}
+            failure_doc: dict[str, Any] = {
+                **pr_state_doc,
+                "status": "ci_failed",
+                "ci_state": "failure",
+                "ci_checks": evaluated_checks,
+                "failed_checks": failed,
+                "failed_check_urls": failed_urls,
+            }
+            hint = ""
+            ci_report: dict[str, Any] | None = None
+            if log_collector is not None or (fetch_logs and isinstance(client, ForgejoClient)):
+                try:
+                    collector = log_collector
+                    if collector is None:
+                        from .forgejo_logs import collect_ci_failure_report
+
+                        collector = collect_ci_failure_report
+                    ci_report = collector(
+                        repo_slug=repo_slug,
+                        client=client,
+                        commit_sha=head_sha,
+                        failed_checks=failed,
+                        check_urls=failed_urls,
+                        pr_number=pr_number,
+                        pr_url=pr_url,
+                        output_dir=fdir,
+                    )
+                except Exception as exc:
+                    log(f"PR #{pr_number}: warning: CI log capture failed: {exc}")
+            if isinstance(ci_report, Mapping):
+                if ci_report.get("report_path"):
+                    failure_doc["ci_failure_path"] = str(ci_report["report_path"])
+                elif (fdir / "ci_failure.json").is_file():
+                    failure_doc["ci_failure_path"] = str(fdir / "ci_failure.json")
+                failure_doc["ci_failure_source"] = str(ci_report.get("source") or "unavailable")
+                failure_doc["ci_failure_available"] = bool(ci_report.get("available"))
+                failure_doc["failed_tasks"] = _compact_failed_tasks(ci_report)
+                if ci_report.get("combined_summary"):
+                    failure_doc["ci_failure_summary"] = str(ci_report["combined_summary"])[:1500]
+                hint = _first_failure_hint(ci_report)
+                if failure_doc.get("ci_failure_path"):
+                    log(f"PR #{pr_number}: saved CI failure diagnostics to {failure_doc['ci_failure_path']}")
+            write_json(fdir / "delivery.json", failure_doc)
+            extra = f" | {hint}" if hint else ""
+            report_ref = f" | logs: {failure_doc['ci_failure_path']}" if failure_doc.get("ci_failure_path") else ""
             raise RuntimeError(
-                f"PR #{pr_number} CI failed on {head_sha[:12]}: {', '.join(failed_details)} — PR: {pr_url}"
+                f"PR #{pr_number} CI failed on {head_sha[:12]}: {', '.join(failed_details)}{extra}{report_ref} — PR: {pr_url}"
             )
 
         if verdict_ci == "success":

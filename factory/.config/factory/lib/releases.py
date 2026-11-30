@@ -757,6 +757,7 @@ class ReleaseWatcher:
         client_factory: Callable[[str], ForgejoClient] | None = None,
         kubectl_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
         deploy_launcher: Callable[[ReleaseRecord, dict[str, Any], Path, Path], int] | None = None,
+        ci_log_collector: Callable[..., dict[str, Any]] | None = None,
         poll_interval: float = DEFAULT_RELEASE_POLL_INTERVAL,
         autodeploy_timeout: float = DEFAULT_AUTODEPLOY_TIMEOUT,
         rollout_timeout: float = DEFAULT_ROLLOUT_TIMEOUT,
@@ -769,6 +770,7 @@ class ReleaseWatcher:
         self._client_factory = client_factory
         self._kubectl_runner = kubectl_runner
         self._deploy_launcher = deploy_launcher
+        self._ci_log_collector = ci_log_collector
         self.poll_interval = poll_interval
         self.autodeploy_timeout = autodeploy_timeout
         self.rollout_timeout = rollout_timeout
@@ -1147,6 +1149,44 @@ class ReleaseWatcher:
         ci_state, checks_map, failed = evaluate_push_ci(combined)
         if ci_state == "failure":
             summary = f"Post-merge CI failed: {', '.join(failed[:3])}"
+            ci_hint = ""
+            ci_report_path = ""
+            if self._ci_log_collector is not None or (not self.dry_run and isinstance(client, ForgejoClient)):
+                try:
+                    collector = self._ci_log_collector
+                    if collector is None:
+                        from .forgejo_logs import collect_ci_failure_report
+
+                        collector = collect_ci_failure_report
+                    failed_urls = {
+                        str(entry.get("context") or ""): str(entry.get("target_url") or "")
+                        for entry in (combined.get("statuses") or [])
+                        if isinstance(entry, Mapping)
+                        and str(entry.get("context") or "") in failed
+                        and str(entry.get("target_url") or "")
+                    }
+                    report = collector(
+                        repo_slug=slug,
+                        client=client,
+                        commit_sha=rel.commit_sha,
+                        failed_checks=failed,
+                        check_urls=failed_urls,
+                        output_dir=self._state_logs_dir(),
+                        report_filename=f"{rel.release_id}-ci-failure.json",
+                        logs_subdir=f"{rel.release_id}-ci-logs",
+                    )
+                    if isinstance(report, Mapping):
+                        ci_report_path = str(report.get("report_path") or "")
+                        for item in report.get("failed_tasks") or []:
+                            if isinstance(item, Mapping) and (item.get("highlights") or []):
+                                ci_hint = str(item["highlights"][0]).strip()[:160]
+                                break
+                        if not ci_hint and report.get("combined_summary"):
+                            ci_hint = str(report["combined_summary"]).splitlines()[0][:160]
+                except Exception:
+                    pass
+            if ci_hint:
+                summary = f"{summary} — {ci_hint}"
             rel = self.ledger.update_release(
                 rel.release_id,
                 repo_slug=slug,
@@ -1155,12 +1195,14 @@ class ReleaseWatcher:
                 ci_checks=checks_map,
                 failed_checks=failed,
                 error_summary=summary,
+                rollout_detail=f"CI logs: {ci_report_path}" if ci_report_path else rel.rollout_detail,
             )
+            log_note = f" | Logs: {ci_report_path}" if ci_report_path else ""
             return self._notify_once(
                 rel,
                 f"ci_failed:{rel.commit_sha[:12]}",
                 f"Post-merge CI failed: {rel.repo_name}",
-                f"{summary} | Recheck after rerun: factory-ctl release recheck {rel.release_id}",
+                f"{summary}{log_note} | Recheck after rerun: factory-ctl release recheck {rel.release_id}",
                 sound="request",
             )
 

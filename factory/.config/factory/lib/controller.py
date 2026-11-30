@@ -264,6 +264,7 @@ class FactoryController:
         experiments_config_path: Path | None = None,
         agy_brain_dir: Path | None = None,
         release_watcher: ReleaseWatcher | None = None,
+        ci_log_collector: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.ledger = ledger or FactoryLedger()
         self.herdr = herdr or HerdrClient(dry_run=dry_run)
@@ -275,6 +276,7 @@ class FactoryController:
         self.cleanup_auditor = cleanup_auditor or run_cleanup_audit
         self.experiments_config_path = experiments_config_path
         self.agy_brain_dir = agy_brain_dir
+        self.ci_log_collector = ci_log_collector
         self.releases = release_watcher or ReleaseWatcher(
             self.ledger,
             herdr=self.herdr,
@@ -521,6 +523,12 @@ class FactoryController:
                     }
                     if wake_key.startswith("deliver_ci:"):
                         pkt["delivery_path"] = str(fdir / "delivery.json")
+                        ci_fail_path = fdir / "ci_failure.json"
+                        if ci_fail_path.is_file():
+                            pkt["ci_failure_path"] = str(ci_fail_path)
+                            ci_doc = read_json(ci_fail_path) or {}
+                            if ci_doc.get("combined_summary"):
+                                pkt["ci_failure_summary"] = str(ci_doc["combined_summary"])[:1200]
                     packets.append(pkt)
             elif lane.status == "WAIT_WIKI_LOCK":
                 info = self._inspect_wiki_lock()
@@ -1192,6 +1200,9 @@ class FactoryController:
         if lane.stage == "review":
             return _agent_name("brain", lane.lane_id), f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'diff.patch'} review"
         if lane.stage == "deliver":
+            delivery_doc = read_json(fdir / "delivery.json") or {}
+            if (fdir / "ci_failure.json").exists() and delivery_doc.get("status") in ("ci_failed", "ci_timeout"):
+                return _agent_name("build", lane.lane_id), f"Load {self.prompts_dir / 'builder.md'}. Read {fdir / 'ci_failure.json'} fix_ci"
             return _agent_name("build", lane.lane_id), f"Load {self.prompts_dir / 'builder.md'}. Read {fdir / 'review.md'} deliver"
         if lane.stage == "closeout":
             return _agent_name("brain", lane.lane_id), f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'delivery.json'} closeout"
@@ -1954,10 +1965,139 @@ class FactoryController:
                             return lane
                         if lane.status == "RUN":
                             return self._maybe_handle_stale_idle(lane, fdir=fdir, statuses=statuses)
-                    if lane.blocker_summary != summary:
+                    if lane.blocker_summary != summary and not (lane.blocker_summary or "").startswith(
+                        f"PR #{pr_num} CI failed (auto-routed"
+                    ):
                         lane = self.ledger.update_lane(lane.lane_id, blocker_summary=summary)
                     if lane.build_pane and statuses.get(lane.build_pane) == "working":
                         return lane
+
+                    routed_events = self.ledger.list_events(lane_id=lane.lane_id, kind="ci_failure_routed")
+                    already_routed_sha = any(
+                        str(ev.payload.get("commit_sha") or "") == commit_sha
+                        and str(ev.payload.get("status") or "") == d_status
+                        for ev in routed_events
+                    )
+                    if already_routed_sha and lane.status == "RUN":
+                        return self._maybe_handle_stale_idle(lane, fdir=fdir, statuses=statuses)
+
+                    ci_fail_path = fdir / "ci_failure.json"
+                    ci_report = read_json(ci_fail_path) if ci_fail_path.is_file() else None
+                    if isinstance(ci_report, dict) and commit_sha:
+                        rep_sha = str(ci_report.get("commit_sha") or "").strip().lower()
+                        want_sha = commit_sha.strip().lower()
+                        if rep_sha and not (rep_sha == want_sha or rep_sha.startswith(want_sha) or want_sha.startswith(rep_sha)):
+                            ci_report = None
+                    if ci_report is None and (self.ci_log_collector is not None or not self.dry_run):
+                        try:
+                            if self.ci_log_collector is not None:
+                                ci_report = self.ci_log_collector(wt, include_runner_logs=(d_status == "ci_timeout"))
+                            else:
+                                from .forgejo_logs import collect_worktree_ci_failure
+
+                                ci_report = collect_worktree_ci_failure(
+                                    wt,
+                                    include_runner_logs=(d_status == "ci_timeout"),
+                                )
+                        except Exception as exc:
+                            ci_report = {"available": False, "source": "unavailable", "errors": [str(exc)]}
+                        if isinstance(ci_report, dict) and ci_report.get("available") and not ci_fail_path.is_file():
+                            write_json(ci_fail_path, ci_report)
+                        if isinstance(ci_report, dict) and ci_fail_path.is_file():
+                            enriched_delivery = dict(delivery)
+                            enriched_delivery["ci_failure_path"] = str(ci_fail_path)
+                            enriched_delivery["ci_failure_source"] = str(ci_report.get("source") or "unavailable")
+                            enriched_delivery["ci_failure_available"] = bool(ci_report.get("available"))
+                            if ci_report.get("combined_summary"):
+                                enriched_delivery["ci_failure_summary"] = str(ci_report["combined_summary"])[:1500]
+                            write_json(fdir / "delivery.json", enriched_delivery)
+
+                    ci_available = isinstance(ci_report, dict) and bool(ci_report.get("available"))
+                    ci_summary = str(ci_report.get("combined_summary") or "").strip() if isinstance(ci_report, dict) else ""
+                    gate5_decision: dict[str, Any] | None = None
+                    if ci_available and ci_summary:
+                        failed_tasks = list(ci_report.get("failed_tasks") or [])
+                        first_task = failed_tasks[0] if failed_tasks and isinstance(failed_tasks[0], dict) else {}
+                        job_name = str(
+                            first_task.get("job_name")
+                            or (failed_list[0] if failed_list else "ci")
+                        )
+                        try:
+                            exit_code = int(first_task.get("exit_code") or 1)
+                        except (TypeError, ValueError):
+                            exit_code = 1
+                        cand_doc = read_json(fdir / "candidate.json") or {}
+                        changed_paths = [str(p) for p in (cand_doc.get("files_changed") or []) if str(p).strip()]
+                        auto_fixes_used = sum(
+                            1
+                            for ev in routed_events
+                            if str(ev.payload.get("action") or "") == "fix_in_builder"
+                        )
+                        retries_used = sum(
+                            1
+                            for ev in routed_events
+                            if str(ev.payload.get("action") or "") == "retry_ci"
+                        )
+                        gate5 = self.jev.gate5_ci_failure(
+                            lane_id=lane.lane_id,
+                            job_name=job_name,
+                            exit_code=exit_code,
+                            failure_summary=ci_summary,
+                            changed_paths=changed_paths,
+                            retries_used=retries_used,
+                            active_override=self._jev_gate_override(lane, "ci_failure"),
+                        )
+                        gate5_decision = dict(gate5.decision)
+                        self.ledger.record_event(
+                            "ci_failure_decision",
+                            {
+                                "pr_number": pr_num,
+                                "commit_sha": commit_sha,
+                                "job_name": job_name,
+                                "exit_code": exit_code,
+                                "source": ci_report.get("source"),
+                                "decision": gate5_decision,
+                                "active": gate5.active,
+                                "probabilities": gate5.probabilities,
+                                "auto_fixes_used": auto_fixes_used,
+                            },
+                            lane_id=lane.lane_id,
+                        )
+                        max_auto_fixes = 2
+                        if (
+                            gate5.active
+                            and gate5_decision.get("action") == "fix_in_builder"
+                            and auto_fixes_used < max_auto_fixes
+                            and lane.build_pane
+                        ):
+                            self.ledger.record_event(
+                                "ci_failure_routed",
+                                {
+                                    "action": "fix_in_builder",
+                                    "status": d_status,
+                                    "pr_number": pr_num,
+                                    "commit_sha": commit_sha,
+                                    "job_name": job_name,
+                                    "reason": gate5_decision.get("reason"),
+                                    "attempt": auto_fixes_used + 1,
+                                },
+                                lane_id=lane.lane_id,
+                            )
+                            route_summary = f"PR #{pr_num} CI failed (auto-routed to builder #{auto_fixes_used + 1}/{max_auto_fixes}): {job_name}"
+                            lane = self.ledger.update_lane(
+                                lane.lane_id,
+                                status="RUN",
+                                blocker_summary=route_summary,
+                            )
+                            self._lane_idle_since.pop(lane.lane_id, None)
+                            self._lane_watchdog_extensions.pop(lane.lane_id, None)
+                            self.herdr.agent_prompt(
+                                _agent_name("build", lane.lane_id),
+                                f"{ci_fail_path} fix_ci",
+                                wait=False,
+                            )
+                            return lane
+
                     self.ledger.finish_open_agent_tasks(lane.lane_id, stage="deliver", status="blocked", outcome=d_status)
                     failure_cat = classify_failure_category(summary, stage="deliver", status="NEEDS_CEO")
                     lane = self.ledger.update_lane(
@@ -1969,7 +2109,7 @@ class FactoryController:
                     self._collect_lane_tokens_best_effort(lane)
                     self._lane_idle_since.pop(lane.lane_id, None)
                     self._lane_watchdog_extensions.pop(lane.lane_id, None)
-                    packet = {
+                    packet: dict[str, Any] = {
                         "event": "BLOCKED",
                         "reason": d_status,
                         "lane_id": lane.lane_id,
@@ -1982,6 +2122,16 @@ class FactoryController:
                         "failure": summary,
                         "needs_human": False,
                     }
+                    if ci_fail_path.is_file():
+                        packet["ci_failure_path"] = str(ci_fail_path)
+                    if isinstance(ci_report, dict):
+                        packet["ci_failure_source"] = str(ci_report.get("source") or "unavailable")
+                        if ci_summary:
+                            packet["ci_failure_summary"] = ci_summary[:1200]
+                        if ci_report.get("errors") and not ci_available:
+                            packet["ci_log_errors"] = list(ci_report["errors"])[:3]
+                    if gate5_decision is not None:
+                        packet["gate5_decision"] = gate5_decision
                     self._wake_ceo(lane, wake_key, packet, notify_user=False)
                     return self.ledger.get_lane(lane.lane_id) or lane
                 elif (
@@ -2327,6 +2477,9 @@ class FactoryController:
             prev_delivery = read_json(delivery_path) or {}
             if prev_delivery.get("status") != "delivered":
                 delivery_path.replace(fdir / "delivery.prev.json")
+        ci_failure_path = fdir / "ci_failure.json"
+        if ci_failure_path.is_file():
+            ci_failure_path.replace(fdir / "ci_failure.prev.json")
         write_json(
             fdir / "review_submission.json",
             {

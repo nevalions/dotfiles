@@ -28,7 +28,7 @@ DEFAULT_ACTIVE_GATES: dict[str, bool] = {
     "watchdog": True,
     "escalation": False,
     "diff_risk": False,
-    "ci_failure": False,
+    "ci_failure": True,
     "cleanup_ready": True,
     "pipeline_advisor": True,
 }
@@ -595,6 +595,7 @@ class FactoryJevRouter:
         failure_summary: str,
         changed_paths: list[str],
         retries_used: int,
+        active_override: bool | None = None,
     ) -> GateResult:
         incumbent = lambda: {"action": "fix_in_builder", "reason": "incumbent_builder_fix"}
 
@@ -624,7 +625,13 @@ class FactoryJevRouter:
                 cand = {"action": "escalate", "reason": "unsure_ci_failure"}
             return cand, unsure, probs
 
-        return self._apply_mode("ci_failure", incumbent, evaluate, {"lane_id": lane_id, "job": job_name})
+        return self._apply_mode(
+            "ci_failure",
+            incumbent,
+            evaluate,
+            {"lane_id": lane_id, "job": job_name},
+            active_override=active_override,
+        )
 
     def gate6_cleanup_ready(
         self,
