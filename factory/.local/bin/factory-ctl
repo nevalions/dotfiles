@@ -32,15 +32,18 @@ def _bootstrap_lib() -> None:
 
 _bootstrap_lib()
 
+from lib.advisor import render_advisor_report, run_advisor  # noqa: E402
 from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate  # noqa: E402
 from lib.beads import BeadIssue, collect_local_beads, create_bead, discover_local_bead_repos, get_bead_detail, list_beads, pick_item, render_beads_board  # noqa: E402
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
+from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.hq_tui import _live_terminal_size, run_hq_tui  # noqa: E402
 from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
 from lib.ledger import FactoryLedger, LaneRecord  # noqa: E402
 from lib.repo_policy import resolve_repo_policy  # noqa: E402
-from lib.stats import compute_stats, parse_since, render_stats  # noqa: E402
+from lib.stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_stats  # noqa: E402
+from lib.telemetry import DEFAULT_AGY_BRAIN_DIR  # noqa: E402
 
 STATUS_ICON = {"in_progress": "◐", "open": "○", "blocked": "●"}
 NEW_BEAD_KEY = "__new__"
@@ -50,13 +53,31 @@ def _make_controller(args: argparse.Namespace) -> FactoryController:
     db_path = Path(args.db) if getattr(args, "db", None) else None
     dry_run = bool(getattr(args, "dry_run", False))
     max_lanes = int(getattr(args, "max_lanes", DEFAULT_MAX_LANES))
+    exp_cfg = Path(args.experiments_config) if getattr(args, "experiments_config", None) else None
+    agy_dir = Path(args.agy_brain_dir) if getattr(args, "agy_brain_dir", None) else None
     return FactoryController(
         ledger=FactoryLedger(db_path=db_path),
         herdr=HerdrClient(dry_run=dry_run),
         jev=FactoryJevRouter(),
         max_lanes=max_lanes,
         dry_run=dry_run,
+        experiments_config_path=exp_cfg,
+        agy_brain_dir=agy_dir,
     )
+
+
+def _parse_experiment_overrides(items: list[str] | None) -> dict[str, str]:
+    overrides: dict[str, str] = {}
+    for raw in items or []:
+        if "=" not in raw:
+            raise ValueError(f"Invalid --experiment {raw!r}: expected EXP=VARIANT")
+        k, v = raw.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not k or not v:
+            raise ValueError(f"Invalid --experiment {raw!r}: expected EXP=VARIANT")
+        overrides[k] = v
+    return overrides
 
 
 def _short_ts(ts: str) -> str:
@@ -186,6 +207,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         return 0
 
     wt_base = Path(args.worktree_dir) if args.worktree_dir else None
+    exp_overrides = _parse_experiment_overrides(getattr(args, "experiment", None))
     lane = ctl.spawn(
         repo_root,
         issue,
@@ -196,6 +218,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         worktree_base_dir=wt_base,
         use_herdr_worktree=not args.git_worktree_only,
         focus=not args.no_focus,
+        experiment_overrides=exp_overrides or None,
     )
     print(json.dumps(lane.to_dict(), indent=2))
     return 0
@@ -575,10 +598,24 @@ def cmd_approve_done(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cancel(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    lane = ctl.cancel_lane(args.lane, reason=args.reason, category=args.category)
+    print(json.dumps(lane.to_dict(), indent=2))
+    return 0
+
+
 def cmd_stats(args: argparse.Namespace) -> int:
     ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
     since_ts = parse_since(args.since)
     cal_log = Path(args.calibration_log) if args.calibration_log else DEFAULT_CALIBRATION_LOG
+    agy_dir = Path(args.agy_brain_dir) if getattr(args, "agy_brain_dir", None) else DEFAULT_AGY_BRAIN_DIR
+    exp_cfg_path = Path(args.experiments_config) if getattr(args, "experiments_config", None) else None
+    exp_cfg = load_experiments_config(exp_cfg_path)
+    if args.sync_tokens is None:
+        sync_tokens = agy_dir.is_dir() or cal_log.is_file()
+    else:
+        sync_tokens = bool(args.sync_tokens)
     report = compute_stats(
         ledger,
         since=since_ts,
@@ -586,11 +623,112 @@ def cmd_stats(args: argparse.Namespace) -> int:
         calibration_log=cal_log,
         active_gates=load_gate_modes(),
         include_jev=True,
+        experiments_config=exp_cfg,
+        agy_brain_dir=agy_dir,
+        sync_tokens=sync_tokens,
     )
     if args.json:
         print(json.dumps(report, indent=2))
     else:
         print(render_stats(report, group_by=args.by))
+    return 0
+
+
+def cmd_experiments(args: argparse.Namespace) -> int:
+    exp_cfg_path = Path(args.experiments_config) if getattr(args, "experiments_config", None) else None
+    cfg = load_experiments_config(exp_cfg_path)
+    if args.exp_cmd == "list":
+        if args.json:
+            print(json.dumps(cfg, indent=2))
+        else:
+            exps = cfg.get("experiments") or []
+            if not exps:
+                print("(no experiments configured)")
+            for exp in exps:
+                vars_str = ", ".join(f"{v['name']}({v['weight']})" for v in exp.get("variants") or [])
+                print(f"{exp['id']} | dim={exp['dimension']} | enabled={exp['enabled']} | variants=[{vars_str}]")
+        return 0
+
+    if args.exp_cmd == "assign":
+        res = assign_experiments(issue_id=args.issue_id, repo_name=args.repo_name, config=cfg)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Assignments ({args.repo_name}/{args.issue_id}): {json.dumps(res['assignments'], sort_keys=True)}")
+        return 0
+
+    if args.exp_cmd == "report":
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        since_ts = parse_since(args.since)
+        lanes = ledger.list_lanes(active_only=False)
+        if args.repo:
+            lanes = [ln for ln in lanes if ln.repo_name == args.repo or ln.repo_root == args.repo]
+        if since_ts is not None:
+            lanes = [ln for ln in lanes if ln.created_at >= since_ts]
+        rows = compute_experiment_stats(
+            lanes,
+            token_rows=ledger.list_token_usage(since=since_ts),
+            experiments_config=cfg,
+            min_samples=args.min_samples,
+        )
+        if args.exp_id:
+            rows = [r for r in rows if r["experiment_id"] == args.exp_id]
+        if args.json:
+            print(json.dumps({"experiments": rows}, indent=2))
+        else:
+            if not rows:
+                print("(no matching experiments)")
+            for exp in rows:
+                print(f"Experiment {exp['experiment_id']} (dim={exp.get('dimension')}):")
+                for v in exp.get("variants") or []:
+                    print(
+                        f"  {v['variant']}: lanes={v['lanes']} comp={v['completion_rate']} "
+                        f"fail={v['failure_rate']} 1st_pass={v['first_pass_rate']} avg_rep={v['avg_repair_rounds']}"
+                    )
+                for c in exp.get("comparisons") or []:
+                    print(
+                        f"  compare {c['control']} -> {c['treatment']} [{c['readiness']}]: "
+                        f"fp_delta={c['first_pass_delta']} fail_delta={c['failure_rate_delta']} rep_delta={c['repair_rounds_delta']}"
+                    )
+        return 0
+    return 1
+
+
+def cmd_advise(args: argparse.Namespace) -> int:
+    ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+    if args.history is not None:
+        runs = [r.to_dict() for r in ledger.list_advisor_runs(limit=args.history)]
+        if args.json:
+            print(json.dumps({"runs": runs}, indent=2))
+        else:
+            if not runs:
+                print("(no advisor runs recorded)")
+            for r in runs:
+                print(f"#{r['id']} [{r['status']}] window={r['since_spec']} repo={r['repo_filter'] or 'all'} | {r['digest']}")
+        return 0
+
+    cal_log = Path(args.calibration_log) if args.calibration_log else DEFAULT_CALIBRATION_LOG
+    exp_cfg_path = Path(args.experiments_config) if args.experiments_config else None
+    exp_cfg = load_experiments_config(exp_cfg_path)
+    agy_dir = Path(args.agy_brain_dir) if args.agy_brain_dir else DEFAULT_AGY_BRAIN_DIR
+    result = run_advisor(
+        ledger,
+        since_spec=args.since or "all",
+        repo=args.repo,
+        calibration_log=cal_log,
+        experiments_config=exp_cfg,
+        agy_brain_dir=agy_dir,
+        sync_tokens=not args.no_sync_tokens,
+        use_jev=not args.no_jev,
+        use_llm=not args.no_llm,
+        file_beads=bool(args.file_beads),
+        max_beads=args.max_beads,
+        target_repo=Path(args.target_repo) if args.target_repo else None,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(render_advisor_report(result))
     return 0
 
 
@@ -617,6 +755,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--git-worktree-only", action="store_true", help="Use git worktree add directly")
     p_sp.add_argument("--no-focus", action="store_true", help="Do not focus the new task workspace on spawn")
     p_sp.add_argument("--no-fzf", action="store_true", help="Use numbered prompt instead of fzf")
+    p_sp.add_argument("--experiment", action="append", help="Override experiment assignment (EXP=VARIANT)")
+    p_sp.add_argument("--experiments-config", help="Override path to experiments.json")
     p_sp.set_defaults(func=cmd_spawn)
 
     p_re = sub.add_parser("resume", help="Pick an existing lane or bead and resume work in Herdr")
@@ -703,10 +843,59 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats = sub.add_parser("stats", help="Show pipeline KPIs, stage timings, and Jev gate telemetry")
     p_stats.add_argument("--since", help="Time window (today, 24h, 7d, 30d, 2w, YYYY-MM-DD, ISO-8601, all)")
     p_stats.add_argument("--repo", help="Filter by repository name or path")
-    p_stats.add_argument("--by", choices=("repo", "model", "delivery_mode", "lanes"), help="Group breakdown by dimension")
+    p_stats.add_argument("--by", choices=BREAKDOWN_DIMENSIONS, help="Group breakdown by dimension")
     p_stats.add_argument("--json", action="store_true", help="Output full JSON report")
     p_stats.add_argument("--calibration-log", help="Override path to jev-calibration.jsonl")
+    p_stats.add_argument("--agy-brain-dir", help="Override path to AGY brain directory")
+    p_stats.add_argument("--experiments-config", help="Override path to experiments.json")
+    p_stats.add_argument("--sync-tokens", dest="sync_tokens", action="store_true", default=None, help="Sync AGY/Jev tokens before reporting")
+    p_stats.add_argument("--no-sync-tokens", dest="sync_tokens", action="store_false", help="Skip syncing AGY/Jev tokens")
     p_stats.set_defaults(func=cmd_stats)
+
+    p_cancel = sub.add_parser("cancel", help="Cancel a lane and record failure/token telemetry")
+    p_cancel.add_argument("lane", help="Lane ID or issue ID")
+    p_cancel.add_argument("--reason", default="cancelled_by_user", help="Cancellation reason")
+    p_cancel.add_argument("--category", default="cancelled", help="Failure category")
+    p_cancel.set_defaults(func=cmd_cancel)
+
+    p_exp = sub.add_parser("experiments", help="Inspect and report on A/B experiments")
+    exp_sub = p_exp.add_subparsers(dest="exp_cmd", required=True)
+    p_exp_list = exp_sub.add_parser("list", help="List configured experiments")
+    p_exp_list.add_argument("--experiments-config", help="Override path to experiments.json")
+    p_exp_list.add_argument("--json", action="store_true")
+    p_exp_list.set_defaults(func=cmd_experiments)
+
+    p_exp_rep = exp_sub.add_parser("report", help="Report A/B cohort metrics and readiness")
+    p_exp_rep.add_argument("exp_id", nargs="?", help="Optional experiment ID filter")
+    p_exp_rep.add_argument("--since", help="Time window")
+    p_exp_rep.add_argument("--repo", help="Filter by repository")
+    p_exp_rep.add_argument("--experiments-config", help="Override path to experiments.json")
+    p_exp_rep.add_argument("--min-samples", type=int, default=5, help="Minimum samples per arm for readiness")
+    p_exp_rep.add_argument("--json", action="store_true")
+    p_exp_rep.set_defaults(func=cmd_experiments)
+
+    p_exp_asn = exp_sub.add_parser("assign", help="Preview deterministic experiment assignment")
+    p_exp_asn.add_argument("repo_name", help="Repository name")
+    p_exp_asn.add_argument("issue_id", help="Beads issue ID")
+    p_exp_asn.add_argument("--experiments-config", help="Override path to experiments.json")
+    p_exp_asn.add_argument("--json", action="store_true")
+    p_exp_asn.set_defaults(func=cmd_experiments)
+
+    p_adv = sub.add_parser("advise", help="Run propose-only pipeline advisor (Jev Gate 7 + OpenCode Go Flash)")
+    p_adv.add_argument("--since", help="Time window (default: all)")
+    p_adv.add_argument("--repo", help="Filter by repository name or path")
+    p_adv.add_argument("--calibration-log", help="Override path to jev-calibration.jsonl")
+    p_adv.add_argument("--experiments-config", help="Override path to experiments.json")
+    p_adv.add_argument("--agy-brain-dir", help="Override path to AGY brain directory")
+    p_adv.add_argument("--no-sync-tokens", action="store_true", help="Skip syncing AGY/Jev tokens")
+    p_adv.add_argument("--no-jev", action="store_true", help="Skip Jev Gate 7 evaluation")
+    p_adv.add_argument("--no-llm", action="store_true", help="Skip OpenCode Go Flash summarization")
+    p_adv.add_argument("--file-beads", action="store_true", help="Opt-in: create deduplicated reviewable Beads tasks")
+    p_adv.add_argument("--target-repo", help="Target repository path for --file-beads")
+    p_adv.add_argument("--max-beads", type=int, default=3, help="Maximum Beads tasks to file (default: 3)")
+    p_adv.add_argument("--history", nargs="?", const=10, type=int, help="List recent advisor runs")
+    p_adv.add_argument("--json", action="store_true", help="Output JSON")
+    p_adv.set_defaults(func=cmd_advise)
 
     return p
 

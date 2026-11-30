@@ -30,6 +30,7 @@ DEFAULT_ACTIVE_GATES: dict[str, bool] = {
     "diff_risk": False,
     "ci_failure": False,
     "cleanup_ready": True,
+    "pipeline_advisor": True,
 }
 
 MODEL_CEO = "gemini-4-neon-high"
@@ -187,6 +188,23 @@ def _questions_cleanup_ready(jg: Any) -> dict[str, Any]:
     }
 
 
+def _questions_pipeline_advisor(jg: Any) -> dict[str, Any]:
+    return {
+        "is_pipeline_regressed": jg.noul(
+            "Do the recent failure rate, repair rounds, or pipeline version deltas show a material regression?"
+        ),
+        "is_experiment_ready_to_promote": jg.noul(
+            "Does any A/B experiment have sufficient samples and a clear positive quality/latency delta ready to promote?"
+        ),
+        "needs_prompt_or_workflow_fix": jg.noul(
+            "Do recurring failure categories or repeated review findings indicate a prompt, gate, or workflow defect?"
+        ),
+        "needs_model_tier_adjustment": jg.noul(
+            "Do model-level completion, repair, or escalation metrics suggest adjusting the default model or lane tier?"
+        ),
+    }
+
+
 @dataclass(frozen=True)
 class GateResult:
     gate: str
@@ -207,9 +225,9 @@ class GateResult:
         }
 
 
-def load_typesafe_api_key(env_path: Path | None = None) -> str:
-    """Read TYPESAFE_API_KEY from env or a private 0600 ~/.config/factory/.env file without mutating os.environ."""
-    from_env = os.environ.get("TYPESAFE_API_KEY", "").strip()
+def read_secure_env_key(key_name: str, *, env_path: Path | None = None) -> str:
+    """Read a secret key from os.environ or a private 0600 regular .env file without mutating os.environ."""
+    from_env = os.environ.get(key_name, "").strip()
     if from_env:
         return from_env
     path = env_path or DEFAULT_ENV_PATH
@@ -223,18 +241,24 @@ def load_typesafe_api_key(env_path: Path | None = None) -> str:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
         return ""
+    prefix = f"{key_name}="
     for raw in lines:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
             line = line[7:].strip()
-        if line.startswith("TYPESAFE_API_KEY="):
+        if line.startswith(prefix):
             val = line.split("=", 1)[1].strip()
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
                 val = val[1:-1]
             return val.strip()
     return ""
+
+
+def load_typesafe_api_key(env_path: Path | None = None) -> str:
+    """Read TYPESAFE_API_KEY from env or a private 0600 ~/.config/factory/.env file without mutating os.environ."""
+    return read_secure_env_key("TYPESAFE_API_KEY", env_path=env_path)
 
 
 class FactoryJevRouter:
@@ -289,8 +313,10 @@ class FactoryJevRouter:
         incumbent_fn: Callable[[], dict[str, Any]],
         candidate_fn: Callable[[], tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]],
         context: Mapping[str, Any],
+        *,
+        active_override: bool | None = None,
     ) -> GateResult:
-        is_active = bool(self.active_gates.get(gate_name, False))
+        is_active = bool(active_override) if active_override is not None else bool(self.active_gates.get(gate_name, False))
         if is_active:
             candidate, unsure, probs = candidate_fn()
             return GateResult(
@@ -334,6 +360,7 @@ class FactoryJevRouter:
         body: str,
         repo_name: str,
         computed: Mapping[str, Any],
+        active_override: bool | None = None,
     ) -> GateResult:
         incumbent = lambda: {
             "lanes": 2,
@@ -386,7 +413,13 @@ class FactoryJevRouter:
                 }
             return cand, unsure, probs
 
-        return self._apply_mode("intake", incumbent, evaluate, {"issue_id": issue_id, "repo": repo_name})
+        return self._apply_mode(
+            "intake",
+            incumbent,
+            evaluate,
+            {"issue_id": issue_id, "repo": repo_name},
+            active_override=active_override,
+        )
 
     def gate2_watchdog(
         self,
@@ -449,6 +482,7 @@ class FactoryJevRouter:
         lanes: int,
         blocker: Mapping[str, Any],
         recent_output: str,
+        active_override: bool | None = None,
     ) -> GateResult:
         incumbent = lambda: {"target": "ceo", "notify_user": False, "reason": "incumbent_ceo"}
 
@@ -473,7 +507,13 @@ class FactoryJevRouter:
                 cand = {"target": "ceo", "notify_user": False, "reason": "unsure_wake_ceo"}
             return cand, unsure, probs
 
-        return self._apply_mode("escalation", incumbent, evaluate, {"lane_id": lane_id})
+        return self._apply_mode(
+            "escalation",
+            incumbent,
+            evaluate,
+            {"lane_id": lane_id},
+            active_override=active_override,
+        )
 
     def gate4_diff_risk(
         self,
@@ -484,6 +524,7 @@ class FactoryJevRouter:
         diff_text: str,
         changed_paths: list[str],
         computed: Mapping[str, Any],
+        active_override: bool | None = None,
     ) -> GateResult:
         incumbent = lambda: {
             "needs_adversarial_review": False,
@@ -535,6 +576,7 @@ class FactoryJevRouter:
             incumbent,
             evaluate,
             {"lane_id": lane_id, "candidate_sha": candidate_sha},
+            active_override=active_override,
         )
 
     def gate5_ci_failure(
@@ -588,6 +630,7 @@ class FactoryJevRouter:
         closeout: Mapping[str, Any],
         dirty_files: list[str],
         wiki_lock_held_by_lane: bool,
+        active_override: bool | None = None,
     ) -> GateResult:
         incumbent = lambda: {"action": "hold", "reason": "incumbent_manual_cleanup"}
 
@@ -618,4 +661,75 @@ class FactoryJevRouter:
                 cand = {"action": "hold", "reason": "jev_hold_or_unsure"}
             return cand, unsure, probs
 
-        return self._apply_mode("cleanup_ready", incumbent, evaluate, {"lane_id": lane_id})
+        return self._apply_mode(
+            "cleanup_ready",
+            incumbent,
+            evaluate,
+            {"lane_id": lane_id},
+            active_override=active_override,
+        )
+
+    def gate7_pipeline_advisor(
+        self,
+        *,
+        summary: Mapping[str, Any],
+        failures: Mapping[str, Any],
+        pipeline_versions: list[Mapping[str, Any]],
+        experiments: list[Mapping[str, Any]],
+        repo_name: str | None = None,
+        active_override: bool | None = None,
+    ) -> GateResult:
+        incumbent = lambda: {
+            "action": "hold",
+            "reason": "incumbent_manual_advisor",
+            "signals": {
+                "is_pipeline_regressed": False,
+                "is_experiment_ready_to_promote": False,
+                "needs_prompt_or_workflow_fix": False,
+                "needs_model_tier_adjustment": False,
+            },
+        }
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            qs = _questions_pipeline_advisor(self.jg)
+            state = {
+                "repo": repo_name,
+                "summary": dict(summary),
+                "failures": dict(failures),
+                "pipeline_versions": list(pipeline_versions),
+                "experiments": list(experiments),
+            }
+            v = self._ask(state, qs, context={"gate": "pipeline_advisor", "repo": repo_name or "all"})
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, 0.75)
+            regressed = v["is_pipeline_regressed"].at(0.75)
+            promote = v["is_experiment_ready_to_promote"].at(0.75)
+            workflow_fix = v["needs_prompt_or_workflow_fix"].at(0.75)
+            model_tier = v["needs_model_tier_adjustment"].at(0.75)
+            signals = {
+                "is_pipeline_regressed": regressed,
+                "is_experiment_ready_to_promote": promote,
+                "needs_prompt_or_workflow_fix": workflow_fix,
+                "needs_model_tier_adjustment": model_tier,
+            }
+            if regressed is True:
+                cand = {"action": "investigate_regression", "reason": "jev_pipeline_regressed", "signals": signals}
+            elif promote is True:
+                cand = {"action": "promote_experiment", "reason": "jev_experiment_ready", "signals": signals}
+            elif workflow_fix is True:
+                cand = {"action": "fix_prompt_or_workflow", "reason": "jev_workflow_fix_needed", "signals": signals}
+            elif model_tier is True:
+                cand = {"action": "adjust_model_tier", "reason": "jev_model_tier_adjustment", "signals": signals}
+            elif regressed is False and promote is False and workflow_fix is False and model_tier is False:
+                cand = {"action": "healthy", "reason": "jev_pipeline_healthy", "signals": signals}
+            else:
+                cand = {"action": "hold", "reason": "jev_unsure_hold", "signals": signals}
+            return cand, unsure, probs
+
+        return self._apply_mode(
+            "pipeline_advisor",
+            incumbent,
+            evaluate,
+            {"repo": repo_name or "all"},
+            active_override=active_override,
+        )

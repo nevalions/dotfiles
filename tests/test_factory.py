@@ -21,6 +21,12 @@ PROMPTS_DIR = FACTORY_CFG / "prompts"
 if str(FACTORY_CFG) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG))
 
+from lib.advisor import (  # noqa: E402
+    OpenCodeGoClient,
+    load_opencode_go_api_key,
+    render_advisor_report,
+    run_advisor,
+)
 from lib.artifacts import (  # noqa: E402
     clear_blocker,
     deliver_push,
@@ -45,8 +51,14 @@ from lib.beads import (  # noqa: E402
     render_beads_board,
 )
 from lib.controller import FactoryController, _make_lane_id  # noqa: E402
+from lib.experiments import (  # noqa: E402
+    assign_experiments,
+    compute_experiment_stats,
+    load_experiments_config,
+    resolve_prompt_path,
+)
 from lib.herdr_client import HerdrClient, HerdrError  # noqa: E402
-from lib.hq_tui import HqTuiState, _sync_terminal_size, handle_key, render_hq_tui_frame  # noqa: E402
+from lib.hq_tui import GROUP_BY_OPTIONS, HqTuiState, _sync_terminal_size, handle_key, render_hq_tui_frame  # noqa: E402
 from lib.jev_questions import (  # noqa: E402
     MODEL_BUILDER_DEFAULT,
     MODEL_BUILDER_FAST,
@@ -56,7 +68,17 @@ from lib.jev_questions import (  # noqa: E402
 )
 from lib.ledger import EventRecord, FactoryLedger, LaneRecord  # noqa: E402
 from lib.repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy  # noqa: E402
-from lib.stats import build_pipeline_snapshot, compute_stats, parse_since, render_compact_kpis, render_stats  # noqa: E402
+from lib.stats import BREAKDOWN_DIMENSIONS, build_pipeline_snapshot, compute_stats, parse_since, render_compact_kpis, render_stats  # noqa: E402
+from lib.telemetry import (  # noqa: E402
+    classify_failure_category,
+    collect_lane_token_usage,
+    compute_pipeline_version,
+    discover_agy_sessions_for_lane,
+    parse_agy_transcript,
+    record_opencode_usage,
+    record_pipeline_version,
+    sync_jev_token_usage,
+)
 
 
 class FakeHerdr(HerdrClient):
@@ -2305,6 +2327,73 @@ class TestHqTui(unittest.TestCase):
             mock_resize.assert_called_once_with(40, 132)
             self.assertEqual(scr.cleared, 1)
 
+    def test_stats_tab_renders_new_sections_and_cycles_group_by(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            lane = ledger.create_lane(
+                lane_id="dotfiles-stat1",
+                issue_id="stat1",
+                repo_root="/tmp/dotfiles",
+                repo_name="dotfiles",
+                worktree_path="/tmp/wt/stat1",
+                branch="factory/stat1",
+                base_branch="main",
+                base_sha="abc123",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+                pipeline_version="pv1234567890",
+                experiments={"exp_model": "control"},
+            )
+            ledger.update_lane(lane.lane_id, status="NEEDS_CEO", failure_category="review_blocked", blocker_summary="brain_review_blocked")
+            t = ledger.start_agent_task(lane_id=lane.lane_id, role="brain", stage="review", action="review", model="gemini-4-neon-high")
+            ledger.finish_agent_task(t.id, status="failed", outcome="BLOCKED")
+            ledger.upsert_token_usage(
+                lane_id=lane.lane_id,
+                scope="lane_agent",
+                runtime="agy",
+                role="brain",
+                model="gemini-4-neon-high",
+                session_id="sess-1",
+                status="observed",
+                input_tokens=100,
+                output_tokens=20,
+                api_calls=1,
+                source="agy_transcript",
+            )
+            ledger.record_advisor_run(
+                since_spec="all",
+                repo_filter=None,
+                pipeline_version="pv1234567890",
+                jev_decision={"decision": {"action": "healthy"}},
+                llm_model="deepseek-v4.1-flash",
+                llm_session_id="factory-advisor-test",
+                status="ok",
+                digest="All good.",
+                recommendations=[],
+            )
+            state = HqTuiState(active_tab="stats")
+            state.stats_report = compute_stats(ledger, include_jev=True)
+            self.assertEqual(GROUP_BY_OPTIONS, BREAKDOWN_DIMENSIONS)
+            for width, height in [(15, 4), (40, 12), (70, 18), (104, 24), (120, 32)]:
+                frame = render_hq_tui_frame(state, width, height, tz=timezone.utc)
+                self.assertLessEqual(len(frame), height)
+                self.assertTrue(all(len(line.text) <= width for line in frame))
+            for _ in range(len(GROUP_BY_OPTIONS)):
+                frame = render_hq_tui_frame(state, 100, 45, tz=timezone.utc)
+                self.assertLessEqual(len(frame), 45)
+                self.assertTrue(all(len(line.text) <= 100 for line in frame))
+                handle_key(state, ord("b"))
+            self.assertEqual(state.group_by_index, 0)
+            rendered_full = render_stats(state.stats_report, group_by="pipeline_version")
+            self.assertIn("Failed & Blocked Runs:", rendered_full)
+            self.assertIn("Agent Tasks", rendered_full)
+            self.assertIn("Token Usage by Model", rendered_full)
+            self.assertIn("Pipeline Versions & Changes:", rendered_full)
+            self.assertIn("A/B Experiments:", rendered_full)
+            self.assertIn("Latest Advisor Digest", rendered_full)
+
 
 class TestResponsiveBoard(unittest.TestCase):
     def test_render_board_responsive_widths_and_max_rows(self) -> None:
@@ -2344,6 +2433,802 @@ class TestResponsiveBoard(unittest.TestCase):
                 clamped = board.splitlines()[: max(1, term_lines)]
                 self.assertLessEqual(len(clamped), term_lines)
                 self.assertTrue(clamped[0].startswith("=== WORKDAY AGENT FACTORY"))
+
+
+class TestLedgerMigrationsAndTelemetry(unittest.TestCase):
+    def test_legacy_v1_db_migrates_idempotently(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE lanes (
+                    lane_id TEXT PRIMARY KEY, issue_id TEXT NOT NULL, repo_root TEXT NOT NULL,
+                    repo_name TEXT NOT NULL, worktree_path TEXT NOT NULL, branch TEXT NOT NULL,
+                    base_branch TEXT NOT NULL, base_sha TEXT NOT NULL, delivery_mode TEXT NOT NULL,
+                    delivery_style TEXT NOT NULL, lane_count INTEGER NOT NULL, builder_model TEXT NOT NULL,
+                    workspace_id TEXT, orch_pane TEXT, brain_pane TEXT, build_pane TEXT, pi_run_id TEXT,
+                    stage TEXT NOT NULL, status TEXT NOT NULL, repair_rounds INTEGER NOT NULL DEFAULT 0,
+                    finding_counts_json TEXT NOT NULL DEFAULT '{}', ceo_wakes INTEGER NOT NULL DEFAULT 0,
+                    human_escalations INTEGER NOT NULL DEFAULT 0, jev_overrides INTEGER NOT NULL DEFAULT 0,
+                    first_pass_accept INTEGER, last_candidate_sha TEXT, last_ceo_wake_key TEXT,
+                    blocker_summary TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, completed_at REAL
+                );
+                INSERT INTO lanes (
+                    lane_id, issue_id, repo_root, repo_name, worktree_path, branch, base_branch, base_sha,
+                    delivery_mode, delivery_style, lane_count, builder_model, stage, status, created_at, updated_at
+                ) VALUES (
+                    'dotfiles-old', 'old', '/tmp/r', 'dotfiles', '/tmp/w', 'factory/old', 'main', 'abc',
+                    'deliver', 'local_squash_no_ci', 2, 'gemini-4-hydrogen-medium', 'done', 'DONE', 100.0, 200.0
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            ledger = FactoryLedger(db_path=db_path)
+            FactoryLedger(db_path=db_path)
+            lane = ledger.get_lane("dotfiles-old")
+            self.assertIsNotNone(lane)
+            assert lane is not None
+            self.assertEqual(lane.experiments, {})
+            self.assertIsNone(lane.pipeline_version)
+
+    def test_agy_transcript_parsing_discovery_and_unobserved_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = FactoryLedger(db_path=root / "state.db")
+            brain_dir = root / "agy-brain"
+            sess1 = brain_dir / "sess-build" / ".system_generated/logs"
+            sess1.mkdir(parents=True)
+            (sess1 / "transcript.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_MESSAGE", "text": "Load builder.md in /tmp/wt-1"}),
+                        "{bad json line",
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "model": "gemini-4-hydrogen-medium",
+                                "usage": {
+                                    "prompt_tokens": 1000,
+                                    "prompt_tokens_details": {"cached_tokens": 400},
+                                    "completion_tokens": 250,
+                                    "completion_tokens_details": {"reasoning_tokens": 50},
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "model": "gemini-4-hydrogen-medium",
+                                "usage": {
+                                    "input_tokens": 200,
+                                    "cache_read_tokens": 100,
+                                    "output_tokens": 80,
+                                    "reasoning_tokens": 10,
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            parsed = parse_agy_transcript(sess1 / "transcript.jsonl")
+            self.assertEqual(len(parsed), 1)
+            self.assertEqual(parsed[0]["input_tokens"], 800)
+            self.assertEqual(parsed[0]["cache_read_tokens"], 500)
+            self.assertEqual(parsed[0]["output_tokens"], 330)
+            self.assertEqual(parsed[0]["reasoning_tokens"], 60)
+            self.assertEqual(parsed[0]["api_calls"], 2)
+            self.assertIsNone(parsed[0]["cost_usd"])
+
+            lane = ledger.create_lane(
+                lane_id="dotfiles-tok1",
+                issue_id="tok1",
+                repo_root="/tmp/r",
+                repo_name="dotfiles",
+                worktree_path="/tmp/wt-1",
+                branch="factory/tok1",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+                brain_pane="pane-brain",
+                build_pane="pane-build",
+            )
+            herdr_agents = [
+                {"pane_id": "pane-build", "name": "build-dotfiles-tok1", "agent_session": {"kind": "id", "value": "sess-build"}},
+                {"pane_id": "pane-brain", "name": "brain-dotfiles-tok1", "agent_session": None},
+            ]
+            collect_lane_token_usage(ledger, lane, herdr_agents=herdr_agents, agy_brain_dir=brain_dir)
+            collect_lane_token_usage(ledger, lane, herdr_agents=herdr_agents, agy_brain_dir=brain_dir)
+            rows = ledger.list_token_usage(lane_id=lane.lane_id)
+            self.assertEqual(len(rows), 2)
+            by_role = {r.role: r for r in rows}
+            self.assertEqual(by_role["build"].status, "observed")
+            self.assertEqual(by_role["build"].input_tokens, 800)
+            self.assertEqual(by_role["brain"].status, "unobserved")
+            self.assertEqual(by_role["brain"].source, "none")
+
+            # Secondary bounded fallback without herdr_agents, plus prefix boundary check
+            sess_other = brain_dir / "sess-other" / ".system_generated/logs"
+            sess_other.mkdir(parents=True)
+            (sess_other / "transcript.jsonl").write_text(
+                json.dumps({"type": "USER_MESSAGE", "text": "Load builder.md in /tmp/wt-10"}) + "\n",
+                encoding="utf-8",
+            )
+            discovered = discover_agy_sessions_for_lane(lane, herdr_agents=None, agy_brain_dir=brain_dir)
+            self.assertEqual([sid for sid, _ in discovered["build"]], ["sess-build"])
+
+            # Unobserved -> observed lifecycle transition via compute_stats(sync_tokens=True)
+            sess_brain = brain_dir / "sess-brain" / ".system_generated/logs"
+            sess_brain.mkdir(parents=True)
+            (sess_brain / "transcript.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_MESSAGE", "text": "Load brain.md in /tmp/wt-1"}),
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "model": "gemini-4-neon-high",
+                                "usage": {"input_tokens": 50, "output_tokens": 10},
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            refreshed = compute_stats(ledger, include_jev=False, agy_brain_dir=brain_dir, sync_tokens=True)
+            self.assertEqual(refreshed["tokens"]["unobserved_total"], 0)
+            brain_rows = [r for r in ledger.list_token_usage(lane_id=lane.lane_id) if r.role == "brain"]
+            self.assertEqual(len(brain_rows), 1)
+            self.assertEqual(brain_rows[0].status, "observed")
+
+    def test_opencode_and_jev_token_accounting_and_pipeline_versioning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = FactoryLedger(db_path=root / "state.db")
+            row = record_opencode_usage(
+                ledger,
+                model="deepseek-v4.1-flash",
+                session_id="factory-advisor-1",
+                usage={
+                    "prompt_tokens": 500,
+                    "prompt_tokens_details": {"cached_tokens": 200},
+                    "completion_tokens": 120,
+                    "completion_tokens_details": {"reasoning_tokens": 40},
+                },
+            )
+            self.assertEqual(row["input_tokens"], 300)
+            self.assertEqual(row["cache_read_tokens"], 200)
+            self.assertEqual(row["output_tokens"], 120)
+            self.assertEqual(row["reasoning_tokens"], 40)
+            self.assertIsNone(row["cost_usd"])
+
+            cal_log = root / "jev.jsonl"
+            cal_log.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"gate": "intake", "model": "jev-1", "input_tokens": 50, "cost_usd": 0.001}),
+                        json.dumps({"gate": "intake", "model": "jev-1", "input_tokens": 25, "cost_usd": 0.0005}),
+                        json.dumps({"kind": "shadow", "key": "factory.intake", "agree": True}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(sync_jev_token_usage(ledger, cal_log), 1)
+            self.assertEqual(sync_jev_token_usage(ledger, cal_log), 1)
+            jev_rows = ledger.list_token_usage(scope="jev_gate")
+            self.assertEqual(len(jev_rows), 1)
+            self.assertEqual(jev_rows[0].input_tokens, 75)
+            self.assertAlmostEqual(jev_rows[0].cost_usd or 0.0, 0.0015)
+
+            prompts_dir = root / "prompts"
+            prompts_dir.mkdir()
+            (prompts_dir / "builder.md").write_text("v1\n", encoding="utf-8")
+            m1 = compute_pipeline_version(prompts_dir, active_gates={"intake": False})
+            c1 = record_pipeline_version(ledger, m1)
+            self.assertEqual(c1.summary, "initial")
+            (prompts_dir / "builder.md").write_text("v2\n", encoding="utf-8")
+            m2 = compute_pipeline_version(prompts_dir, active_gates={"intake": False})
+            c2 = record_pipeline_version(ledger, m2)
+            self.assertEqual(c2.parent_version, c1.version)
+            self.assertIn("prompts", c2.summary)
+
+
+class TestFailedRunsAndCancel(unittest.TestCase):
+    def test_cancel_and_failure_categories_in_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = FactoryLedger(db_path=root / "state.db")
+            ctl = FactoryController(ledger=ledger, herdr=FakeHerdr(), prompts_dir=PROMPTS_DIR, dry_run=True)
+
+            ln1 = ledger.create_lane(
+                lane_id="dotfiles-c1",
+                issue_id="c1",
+                repo_root="/tmp/r",
+                repo_name="dotfiles",
+                worktree_path="/tmp/wt-c1",
+                branch="factory/c1",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+            )
+            t1 = ledger.start_agent_task(lane_id=ln1.lane_id, role="build", stage="implement", action="implement", model=ln1.builder_model)
+            cancelled = ctl.cancel_lane(ln1.lane_id, reason="user_aborted")
+            self.assertEqual(cancelled.status, "CANCELLED")
+            self.assertEqual(cancelled.failure_category, "cancelled")
+            tasks = ledger.list_agent_tasks(lane_id=ln1.lane_id)
+            self.assertEqual(tasks[0].id, t1.id)
+            self.assertEqual(tasks[0].status, "cancelled")
+
+            ln2 = ledger.create_lane(
+                lane_id="dotfiles-c2",
+                issue_id="c2",
+                repo_root="/tmp/r",
+                repo_name="dotfiles",
+                worktree_path="/tmp/wt-c2",
+                branch="factory/c2",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+            )
+            ledger.update_lane(ln2.lane_id, status="CLEANED", stage="review", completed_at=None)
+            self.assertEqual(classify_failure_category("repair_cap_exceeded: rounds=7"), "repair_cap_exceeded")
+
+            report = compute_stats(ledger, include_jev=False)
+            self.assertEqual(report["failures"]["terminal_failed_lanes"], 2)
+            self.assertEqual(report["failures"]["by_category"]["cancelled"], 1)
+            self.assertEqual(report["failures"]["by_category"]["aborted_cleanup"], 1)
+
+
+class TestExperimentsAB(unittest.TestCase):
+    def test_deterministic_assignment_overrides_and_cohorts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "experiments.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "experiments": [
+                            {
+                                "id": "exp_model",
+                                "dimension": "builder_model",
+                                "enabled": True,
+                                "repos": ["dotfiles"],
+                                "variants": [
+                                    {"name": "control", "weight": 1, "value": "gemini-4-hydrogen-medium"},
+                                    {"name": "fast", "weight": 1, "value": "gemini-4-hydrogen-low"},
+                                ],
+                            },
+                            {
+                                "id": "exp_prompt",
+                                "dimension": "prompt_variant",
+                                "enabled": True,
+                                "variants": [
+                                    {"name": "control", "weight": 1, "value": None},
+                                    {"name": "tight", "weight": 1, "value": "tight_v1"},
+                                ],
+                            },
+                            {
+                                "id": "exp_gate",
+                                "dimension": "jev_gate",
+                                "gate": "diff_risk",
+                                "enabled": True,
+                                "variants": [
+                                    {"name": "control", "weight": 1, "value": False},
+                                    {"name": "on", "weight": 1, "value": True},
+                                ],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_experiments_config(cfg_path)
+            a1 = assign_experiments(issue_id="dotfiles-1", repo_name="dotfiles", config=cfg)
+            a2 = assign_experiments(issue_id="dotfiles-1", repo_name="dotfiles", config=cfg)
+            self.assertEqual(a1["assignments"], a2["assignments"])
+
+            other_repo = assign_experiments(issue_id="dotfiles-1", repo_name="other", config=cfg)
+            self.assertNotIn("exp_model", other_repo["assignments"])
+
+            empty_repos_cfg = {
+                "schema_version": 1,
+                "experiments": [
+                    {
+                        "id": "exp_all",
+                        "dimension": "lanes",
+                        "enabled": True,
+                        "repos": [],
+                        "variants": [{"name": "control", "weight": 1, "value": 2}],
+                    }
+                ],
+            }
+            tmp_empty_cfg = root / "empty_repos.json"
+            tmp_empty_cfg.write_text(json.dumps(empty_repos_cfg), encoding="utf-8")
+            loaded_empty = load_experiments_config(tmp_empty_cfg)
+            self.assertIn("exp_all", assign_experiments(issue_id="x", repo_name="any_repo", config=loaded_empty)["assignments"])
+
+            overridden = assign_experiments(
+                issue_id="dotfiles-1",
+                repo_name="dotfiles",
+                config=cfg,
+                overrides={"exp_model": "fast", "exp_gate": "on"},
+            )
+            self.assertEqual(overridden["effects"]["builder_model"], "gemini-4-hydrogen-low")
+            self.assertTrue(overridden["effects"]["jev_gates"]["diff_risk"])
+
+            pdir = root / "prompts"
+            pdir.mkdir()
+            (pdir / "builder.md").write_text("base\n", encoding="utf-8")
+            vdir = root / "prompt-variants/tight_v1"
+            vdir.mkdir(parents=True)
+            (vdir / "builder.md").write_text("variant\n", encoding="utf-8")
+            self.assertEqual(resolve_prompt_path(pdir, "builder.md", prompt_variant="tight_v1"), (vdir / "builder.md").resolve())
+            self.assertEqual(resolve_prompt_path(pdir, "builder.md", prompt_variant="../escape"), pdir / "builder.md")
+
+            lanes = []
+            for idx in range(10):
+                variant = "control" if idx < 5 else "fast"
+                lanes.append(
+                    LaneRecord(
+                        lane_id=f"l-{idx}",
+                        issue_id=f"i-{idx}",
+                        repo_root="/tmp/r",
+                        repo_name="dotfiles",
+                        worktree_path=f"/tmp/w-{idx}",
+                        branch=f"factory/i-{idx}",
+                        base_branch="main",
+                        base_sha="abc",
+                        delivery_mode="deliver",
+                        delivery_style="local_squash_no_ci",
+                        lane_count=2,
+                        builder_model="gemini-4-hydrogen-medium",
+                        workspace_id=None,
+                        orch_pane=None,
+                        brain_pane=None,
+                        build_pane=None,
+                        pi_run_id=None,
+                        stage="done",
+                        status="DONE",
+                        repair_rounds=0 if variant == "fast" else 1,
+                        finding_counts={},
+                        ceo_wakes=0,
+                        human_escalations=0,
+                        jev_overrides=0,
+                        first_pass_accept=1 if variant == "fast" else 0,
+                        last_candidate_sha=None,
+                        last_ceo_wake_key=None,
+                        blocker_summary=None,
+                        created_at=100.0,
+                        updated_at=200.0,
+                        completed_at=200.0 if variant == "fast" else 300.0,
+                        experiments={"exp_model": variant},
+                    )
+                )
+            exp_stats = compute_experiment_stats(lanes, experiments_config=cfg, min_samples=5)
+            model_stat = next(e for e in exp_stats if e["experiment_id"] == "exp_model")
+            self.assertEqual(model_stat["comparisons"][0]["readiness"], "ready")
+            self.assertEqual(model_stat["comparisons"][0]["first_pass_delta"], 1.0)
+
+    def test_controller_spawn_and_process_lane_experiments_tasks_rotation_and_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "demo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+            cfg_dir = root / "cfg"
+            pdir = cfg_dir / "prompts"
+            pdir.mkdir(parents=True)
+            for fname in ("ceo.md", "orchestrator.md", "brain.md", "builder.md"):
+                (pdir / fname).write_text(f"# {fname}\n", encoding="utf-8")
+            vdir = cfg_dir / "prompt-variants/tight_v1"
+            vdir.mkdir(parents=True)
+            (vdir / "builder.md").write_text("# variant builder\n", encoding="utf-8")
+
+            gates_file = cfg_dir / "gates.json"
+            gates_file.write_text(json.dumps({"diff_risk": False}), encoding="utf-8")
+            exp_file = cfg_dir / "experiments.json"
+            exp_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "experiments": [
+                            {
+                                "id": "exp_lanes",
+                                "dimension": "lanes",
+                                "enabled": True,
+                                "variants": [{"name": "three", "weight": 1, "value": 3}],
+                            },
+                            {
+                                "id": "exp_prompt",
+                                "dimension": "prompt_variant",
+                                "enabled": True,
+                                "variants": [{"name": "tight", "weight": 1, "value": "tight_v1"}],
+                            },
+                            {
+                                "id": "exp_gate",
+                                "dimension": "jev_gate",
+                                "gate": "diff_risk",
+                                "enabled": True,
+                                "variants": [{"name": "on", "weight": 1, "value": True}],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            jg = load_jevgate()
+
+            class FakeJev:
+                def ask(self, state: Any, questions: Any, **kwargs: Any) -> dict[str, Any]:
+                    return {k: jg.Noul(0.2) for k in questions}
+
+            router = FactoryJevRouter(
+                jev_client=FakeJev(),
+                sink=jg.NullSink(),
+                active_gates={"intake": False, "escalation": False, "diff_risk": False, "cleanup_ready": False},
+            )
+            ledger = FactoryLedger(db_path=root / "state.db")
+            herdr = FakeHerdr()
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=router,
+                prompts_dir=pdir,
+                dry_run=True,
+                experiments_config_path=exp_file,
+            )
+
+            lane = ctl.spawn(
+                repo,
+                "demo-1",
+                title="Test",
+                lanes_opt="2",
+                worktree_base_dir=root / "wts",
+                use_herdr_worktree=False,
+                focus=False,
+            )
+            self.assertEqual(lane.lane_count, 2)
+            self.assertEqual(lane.prompt_variant, "tight_v1")
+            self.assertTrue(lane.pipeline_meta["experiment_jev_gates"]["diff_risk"])
+            task_json = json.loads((Path(lane.worktree_path) / ".factory/task.json").read_text(encoding="utf-8"))
+            self.assertEqual(task_json["prompts"]["builder"], str((vdir / "builder.md").resolve()))
+            self.assertEqual(json.loads(gates_file.read_text(encoding="utf-8")), {"diff_risk": False})
+
+            # plan -> implement -> review -> FIX -> repair -> review -> BLOCKED
+            fdir = Path(lane.worktree_path) / ".factory"
+            (fdir / "plan.md").write_text("# Plan\n", encoding="utf-8")
+            lane = ctl.process_lane(lane)
+            self.assertEqual(lane.stage, "implement")
+            self.assertTrue(any("prompt-variants/tight_v1/builder.md" in str(c) for c in herdr.calls))
+
+            (Path(lane.worktree_path) / "README.md").write_text("changed\n", encoding="utf-8")
+            write_json(fdir / "candidate.json", {"checks": [{"cmd": "true", "exit_code": 0}]})
+            with mock.patch("lib.controller.run_adversarial_review") as mock_adv:
+                lane = ctl.process_lane(lane)
+                mock_adv.assert_called_once()
+            self.assertEqual(lane.stage, "review")
+            gate4_json = json.loads((fdir / "gate4.json").read_text(encoding="utf-8"))
+            self.assertTrue(gate4_json["active"])
+
+            # Rotate pane explicitly and verify agent_tasks status='rotated'
+            lane, rotated = ctl._rotate_pane(lane, "build")
+            self.assertTrue(rotated)
+
+            # Force review FIX -> repair_cap_exceeded
+            ledger.update_lane(lane.lane_id, repair_rounds=6)
+            lane = ledger.get_lane(lane.lane_id) or lane
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: `{lane.last_candidate_sha}`\nVERDICT: FIX\n- [KEY-TEST] fix\n",
+                encoding="utf-8",
+            )
+            lane = ctl.process_lane(lane)
+            self.assertEqual(lane.status, "NEEDS_CEO")
+            self.assertEqual(lane.failure_category, "repair_cap_exceeded")
+            tasks = ledger.list_agent_tasks(lane_id=lane.lane_id)
+            self.assertTrue(any(t.role == "adversarial" and t.status == "completed" for t in tasks))
+            self.assertTrue(any(t.status == "failed" for t in tasks))
+
+
+class TestAdvisorAndGate7(unittest.TestCase):
+    def test_gate7_opencode_client_offline_degrade_and_beads_dedup(self) -> None:
+        jg = load_jevgate()
+
+        class FakeJev:
+            def __init__(self, probs: dict[str, float]) -> None:
+                self.probs = probs
+
+            def ask(self, state: Any, questions: Any, **kwargs: Any) -> dict[str, Any]:
+                return {k: jg.Noul(self.probs.get(k, 0.5)) for k in questions}
+
+        router_unsure = FactoryJevRouter(
+            jev_client=FakeJev({"is_pipeline_regressed": 0.55}),
+            sink=jg.NullSink(),
+            active_gates={"pipeline_advisor": True},
+        )
+        res_hold = router_unsure.gate7_pipeline_advisor(
+            summary={},
+            failures={},
+            pipeline_versions=[],
+            experiments=[],
+        )
+        self.assertEqual(res_hold.decision["action"], "hold")
+
+        router_reg = FactoryJevRouter(
+            jev_client=FakeJev(
+                {
+                    "is_pipeline_regressed": 0.9,
+                    "is_experiment_ready_to_promote": 0.1,
+                    "needs_prompt_or_workflow_fix": 0.1,
+                    "needs_model_tier_adjustment": 0.1,
+                }
+            ),
+            sink=jg.NullSink(),
+            active_gates={"pipeline_advisor": True},
+        )
+        res_reg = router_reg.gate7_pipeline_advisor(
+            summary={},
+            failures={},
+            pipeline_versions=[],
+            experiments=[],
+        )
+        self.assertEqual(res_reg.decision["action"], "investigate_regression")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            insecure_env = root / "bad.env"
+            insecure_env.write_text("OPENCODE_GO_API_KEY=secret123\n", encoding="utf-8")
+            os.chmod(insecure_env, 0o644)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("OPENCODE_GO_API_KEY", None)
+                self.assertEqual(load_opencode_go_api_key(env_paths=[insecure_env]), "")
+                os.chmod(insecure_env, 0o600)
+                self.assertEqual(load_opencode_go_api_key(env_paths=[insecure_env]), "secret123")
+
+            captured_headers: list[dict[str, str]] = []
+
+            def fake_transport(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+                captured_headers.append(headers)
+                return {
+                    "model": "deepseek-v4.1-flash",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "```json\n"
+                                + json.dumps(
+                                    {
+                                        "digest": "Pipeline has 2 review_blocked failures.",
+                                        "recommendations": [
+                                            {
+                                                "priority": 1,
+                                                "category": "prompt",
+                                                "title": "Tighten preflight checklist",
+                                                "rationale": "Reduces review blocks.",
+                                                "proposed_action": "Add preflight reminder.",
+                                            }
+                                        ],
+                                    }
+                                )
+                                + "\n```"
+                            }
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 400,
+                        "prompt_tokens_details": {"cached_tokens": 100},
+                        "completion_tokens": 90,
+                        "completion_tokens_details": {"reasoning_tokens": 20},
+                    },
+                }
+
+            ledger = FactoryLedger(db_path=root / "state.db")
+            for idx in range(2):
+                ln = ledger.create_lane(
+                    lane_id=f"dotfiles-f{idx}",
+                    issue_id=f"f{idx}",
+                    repo_root=str(root),
+                    repo_name="dotfiles",
+                    worktree_path=str(root / f"wt-{idx}"),
+                    branch=f"factory/f{idx}",
+                    base_branch="main",
+                    base_sha="abc",
+                    delivery_mode="deliver",
+                    delivery_style="local_squash_no_ci",
+                    lane_count=2,
+                    builder_model="gemini-4-hydrogen-medium",
+                )
+                ledger.update_lane(ln.lane_id, status="NEEDS_CEO", failure_category="review_blocked", blocker_summary="brain_review_blocked")
+
+            client = OpenCodeGoClient(api_key="test-key", transport=fake_transport)
+            latest_path = root / "advisor-latest.json"
+            existing_bead = BeadIssue(id="dotfiles-existing", title="Tighten preflight checklist", status="open", priority=1)
+            created_calls: list[tuple[str, str]] = []
+
+            def fake_list_open(repo_root: Any, **kwargs: Any) -> tuple[list[BeadIssue], None]:
+                return [existing_bead], None
+
+            def fake_create(repo_root: Any, title: str, **kwargs: Any) -> BeadIssue:
+                created_calls.append((str(Path(repo_root).resolve()), title))
+                return BeadIssue(id=f"dotfiles-new-{len(created_calls)}", title=title, status="open", priority=1)
+
+            target_dir = root / "target-repo"
+            target_dir.mkdir()
+            gates_snap = (FACTORY_CFG / "gates.json").read_text(encoding="utf-8") if (FACTORY_CFG / "gates.json").exists() else None
+            prompt_snaps = {p.name: p.read_text(encoding="utf-8") for p in PROMPTS_DIR.glob("*.md")}
+
+            with (
+                mock.patch("lib.advisor.list_open_beads", side_effect=fake_list_open) as mock_list_open,
+                mock.patch("lib.advisor.create_bead", side_effect=fake_create),
+            ):
+                out = run_advisor(
+                    ledger,
+                    sync_tokens=False,
+                    jev_router=router_reg,
+                    llm_client=client,
+                    file_beads=True,
+                    max_beads=1,
+                    target_repo=target_dir,
+                )
+
+            mock_list_open.assert_called_once_with(target_dir.resolve())
+            self.assertEqual(out["status"], "ok")
+            self.assertEqual(len(captured_headers), 1)
+            self.assertTrue(captured_headers[0]["x-opencode-session"].startswith("factory-advisor-"))
+            self.assertEqual(captured_headers[0]["Authorization"], "Bearer test-key")
+            self.assertEqual(len(created_calls), 1)
+            self.assertEqual(created_calls[0][0], str(target_dir.resolve()))
+            self.assertNotIn("Tighten preflight checklist", [t for _, t in created_calls])
+            default_isolated_latest = root / "advisor-latest.json"
+            self.assertTrue(default_isolated_latest.is_file())
+            self.assertIn("FACTORY PIPELINE ADVISOR", render_advisor_report(out))
+            if gates_snap is not None:
+                self.assertEqual((FACTORY_CFG / "gates.json").read_text(encoding="utf-8"), gates_snap)
+            for pname, content in prompt_snaps.items():
+                self.assertEqual((PROMPTS_DIR / pname).read_text(encoding="utf-8"), content)
+
+            def null_prio_transport(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+                return {
+                    "model": "deepseek-v4.1-flash",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "digest": "Digest with null priority.",
+                                        "recommendations": [
+                                            {"priority": None, "category": "workflow", "title": "Null prio rec", "rationale": "r", "proposed_action": "a"}
+                                        ],
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                }
+
+            null_out = run_advisor(
+                ledger,
+                sync_tokens=False,
+                jev_router=router_reg,
+                llm_client=OpenCodeGoClient(api_key="test-key", transport=null_prio_transport),
+                file_beads=False,
+            )
+            self.assertEqual(null_out["status"], "ok")
+            self.assertTrue(any(r["title"] == "Null prio rec" and r["priority"] == 2 for r in null_out["recommendations"]))
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("OPENCODE_GO_API_KEY", None)
+                degraded = run_advisor(
+                    ledger,
+                    sync_tokens=False,
+                    jev_router=router_reg,
+                    llm_client=OpenCodeGoClient(api_key="", env_paths=[]),
+                    file_beads=False,
+                    latest_path=latest_path,
+                )
+            self.assertEqual(degraded["status"], "degraded_no_llm")
+            self.assertEqual(degraded["filed_beads"], [])
+
+
+class TestFactoryCtlCliSmoke(unittest.TestCase):
+    @staticmethod
+    def _load_cli_module() -> Any:
+        from importlib.machinery import SourceFileLoader
+        import importlib.util
+
+        cli_path = WORKTREE_ROOT / "factory/.local/bin/factory-ctl"
+        loader = SourceFileLoader("factory_ctl_cli_test", str(cli_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_cli_experiments_advise_cancel_and_stats(self) -> None:
+        cli = self._load_cli_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "state.db"
+            exp_path = root / "experiments.json"
+            exp_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "experiments": [
+                            {
+                                "id": "exp_demo",
+                                "dimension": "lanes",
+                                "enabled": True,
+                                "repos": [],
+                                "variants": [
+                                    {"name": "control", "weight": 1, "value": 2},
+                                    {"name": "three", "weight": 1, "value": 3},
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ledger = FactoryLedger(db_path=db_path)
+            ledger.create_lane(
+                lane_id="dotfiles-cli1",
+                issue_id="cli1",
+                repo_root=str(root),
+                repo_name="dotfiles",
+                worktree_path=str(root / "wt"),
+                branch="factory/cli1",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+                pipeline_version="pv_cli_1",
+                experiments={"exp_demo": "control"},
+            )
+
+            import contextlib
+            import io
+
+            for argv in (
+                ["--db", str(db_path), "experiments", "list", "--experiments-config", str(exp_path), "--json"],
+                ["--db", str(db_path), "experiments", "assign", "dotfiles", "cli1", "--experiments-config", str(exp_path), "--json"],
+                ["--db", str(db_path), "experiments", "report", "--experiments-config", str(exp_path), "--json"],
+                ["--db", str(db_path), "advise", "--no-sync-tokens", "--no-jev", "--no-llm", "--experiments-config", str(exp_path), "--json"],
+                ["--db", str(db_path), "advise", "--history", "5", "--json"],
+                ["--db", str(db_path), "cancel", "dotfiles-cli1", "--reason", "cli_test"],
+                ["--db", str(db_path), "stats", "--by", "pipeline_version", "--no-sync-tokens", "--experiments-config", str(exp_path), "--json"],
+                ["--db", str(db_path), "stats", "--by", "experiment", "--no-sync-tokens", "--experiments-config", str(exp_path), "--json"],
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli.main(argv)
+                self.assertEqual(rc, 0, f"CLI failed for {argv}")
+                self.assertTrue(buf.getvalue().strip().startswith("{"))
 
 
 if __name__ == "__main__":

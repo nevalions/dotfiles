@@ -24,6 +24,7 @@ from .artifacts import (
     run_cleanup_audit,
     write_json,
 )
+from .experiments import assign_experiments, load_experiments_config, resolve_prompt_path
 from .herdr_client import HerdrClient, HerdrError
 from .jev_questions import (
     MODEL_BRAIN,
@@ -35,6 +36,12 @@ from .jev_questions import (
 from .ledger import FactoryLedger, LaneRecord, PiTeamRunAdapter
 from .repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy
 from .stats import compute_stats, render_compact_kpis
+from .telemetry import (
+    classify_failure_category,
+    collect_lane_token_usage,
+    compute_pipeline_version,
+    record_pipeline_version,
+)
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 DEFAULT_MAX_LANES = 4
@@ -245,6 +252,8 @@ class FactoryController:
         max_lanes: int = DEFAULT_MAX_LANES,
         dry_run: bool = False,
         cleanup_auditor: Callable[..., dict[str, Any]] | None = None,
+        experiments_config_path: Path | None = None,
+        agy_brain_dir: Path | None = None,
     ) -> None:
         self.ledger = ledger or FactoryLedger()
         self.herdr = herdr or HerdrClient(dry_run=dry_run)
@@ -254,6 +263,8 @@ class FactoryController:
         self.max_lanes = max_lanes
         self.dry_run = dry_run
         self.cleanup_auditor = cleanup_auditor or run_cleanup_audit
+        self.experiments_config_path = experiments_config_path
+        self.agy_brain_dir = agy_brain_dir
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -320,6 +331,9 @@ class FactoryController:
             "command(factory-ctl wiki-lock)",
             "command(factory-ctl drain)",
             "command(factory-ctl resume)",
+            "command(factory-ctl stats)",
+            "command(factory-ctl experiments list)",
+            "command(factory-ctl experiments report)",
             "command(bd show)",
             "command(bd list)",
             "command(bd ready)",
@@ -708,6 +722,30 @@ class FactoryController:
             "replayed_lanes": replayed_lanes,
         }
 
+    @staticmethod
+    def _jev_gate_override(lane: LaneRecord, gate_name: str) -> bool | None:
+        gates = (lane.pipeline_meta or {}).get("experiment_jev_gates")
+        if isinstance(gates, dict) and gate_name in gates:
+            return bool(gates[gate_name])
+        return None
+
+    def _collect_lane_tokens_best_effort(self, lane: LaneRecord) -> None:
+        try:
+            agents = None
+            if not self.dry_run and self.herdr.is_inside_herdr():
+                try:
+                    agents = self.herdr.agent_list()
+                except Exception:
+                    agents = None
+            collect_lane_token_usage(
+                self.ledger,
+                lane,
+                herdr_agents=agents,
+                agy_brain_dir=self.agy_brain_dir,
+            )
+        except Exception:
+            pass
+
     def spawn(
         self,
         repo_path: str | Path,
@@ -720,6 +758,7 @@ class FactoryController:
         worktree_base_dir: Path | None = None,
         use_herdr_worktree: bool = True,
         focus: bool = True,
+        experiment_overrides: dict[str, str] | None = None,
     ) -> LaneRecord:
         if self.ledger.active_lane_count() >= self.max_lanes:
             raise RuntimeError(
@@ -737,6 +776,17 @@ class FactoryController:
             if not body:
                 body = str(beads.get("description") or "")
 
+        experiments_config = load_experiments_config(self.experiments_config_path)
+        exp_res = assign_experiments(
+            issue_id=issue_id,
+            repo_name=policy.repo_name,
+            config=experiments_config,
+            overrides=experiment_overrides,
+        )
+        exp_effects = exp_res["effects"]
+        jev_gate_overrides = dict(exp_effects.get("jev_gates") or {})
+        prompt_variant = exp_effects.get("prompt_variant")
+
         gate1 = self.jev.gate1_intake(
             issue_id=issue_id,
             title=title,
@@ -747,12 +797,33 @@ class FactoryController:
                 "has_ci": policy.has_ci,
                 "validation_commands": policy.validation_commands,
             },
+            active_override=jev_gate_overrides.get("intake") if "intake" in jev_gate_overrides else None,
         )
         lane_count = int(gate1.decision["lanes"])
         builder_model = str(gate1.decision["builder_model"])
         builder_effort = str(gate1.decision.get("builder_effort", "medium"))
+        if exp_effects.get("builder_model"):
+            builder_model = str(exp_effects["builder_model"])
+            builder_effort = "low" if builder_model.endswith("-low") else "medium"
         if lanes_opt in ("2", "3"):
             lane_count = int(lanes_opt)
+        elif exp_effects.get("lanes") in (2, 3):
+            lane_count = int(exp_effects["lanes"])
+
+        factory_repo_root = self.prompts_dir.parents[3] if len(self.prompts_dir.parents) >= 4 and (self.prompts_dir.parents[3] / ".git").exists() else None
+        pv_info = compute_pipeline_version(
+            self.prompts_dir,
+            active_gates=self.jev.active_gates,
+            experiments_config=experiments_config,
+            repo_root=factory_repo_root,
+        )
+        record_pipeline_version(self.ledger, pv_info)
+        pipeline_version = str(pv_info["version"])
+        pipeline_meta = {
+            **pv_info,
+            "experiment_jev_gates": jev_gate_overrides,
+            "experiment_details": exp_res["details"],
+        }
 
         lane_id = _make_lane_id(policy.repo_name, issue_id)
         if self.ledger.get_lane(lane_id) is not None:
@@ -805,6 +876,12 @@ class FactoryController:
             pi_run_id = self.pi_team.start_run(str(wt_path), issue_id, delivery_mode)
 
         fdir = factory_dir(wt_path)
+        prompts_map = {
+            "ceo": str(resolve_prompt_path(self.prompts_dir, "ceo.md", prompt_variant=prompt_variant)),
+            "orchestrator": str(resolve_prompt_path(self.prompts_dir, "orchestrator.md", prompt_variant=prompt_variant)),
+            "brain": str(resolve_prompt_path(self.prompts_dir, "brain.md", prompt_variant=prompt_variant)),
+            "builder": str(resolve_prompt_path(self.prompts_dir, "builder.md", prompt_variant=prompt_variant)),
+        }
         task_payload = {
             "lane_id": lane_id,
             "issue_id": issue_id,
@@ -822,6 +899,9 @@ class FactoryController:
             "builder_model": builder_model,
             "builder_effort": builder_effort,
             "jev_gate1": gate1.to_dict(),
+            "pipeline_version": pipeline_version,
+            "experiments": exp_res["assignments"],
+            "prompt_variant": prompt_variant,
             "copied_includes": copied_includes,
             "pi_run_id": pi_run_id,
             "budgets": {
@@ -829,12 +909,7 @@ class FactoryController:
                 "max_total_rounds": MAX_TOTAL_ROUNDS,
                 "rotate_after_round": ROTATE_AFTER_ROUND,
             },
-            "prompts": {
-                "ceo": str(self.prompts_dir / "ceo.md"),
-                "orchestrator": str(self.prompts_dir / "orchestrator.md"),
-                "brain": str(self.prompts_dir / "brain.md"),
-                "builder": str(self.prompts_dir / "builder.md"),
-            },
+            "prompts": prompts_map,
         }
         write_json(fdir / "task.json", task_payload)
 
@@ -873,26 +948,57 @@ class FactoryController:
             brain_pane=brain_pane,
             build_pane=build_pane,
             pi_run_id=pi_run_id,
+            pipeline_version=pipeline_version,
+            pipeline_meta=pipeline_meta,
+            experiments=exp_res["assignments"],
+            prompt_variant=prompt_variant,
         )
         if startup_blocked:
             msg = (
                 f"Startup prompt (e.g. workspace trust) blocked {', '.join(startup_blocked)} in workspace {ws_id or lane_id}. "
                 f"Approve in Herdr, then run: factory-ctl resume {lane_id}"
             )
-            lane = self.ledger.update_lane(lane_id, status="NEEDS_USER", blocker_summary=msg)
+            lane = self.ledger.update_lane(
+                lane_id,
+                status="NEEDS_USER",
+                blocker_summary=msg,
+                failure_category="startup_blocked",
+            )
+            self.ledger.record_event(
+                "lane_failed",
+                {
+                    "stage": "plan",
+                    "status": "NEEDS_USER",
+                    "failure_category": "startup_blocked",
+                    "failure": msg,
+                },
+                lane_id=lane_id,
+            )
         elif root_pane:
             if orch_pane:
                 self.herdr.agent_prompt(
                     _agent_name("orch", lane_id),
-                    f"Load {self.prompts_dir / 'orchestrator.md'}. Read {fdir / 'task.json'} intake",
+                    f"Load {prompts_map['orchestrator']}. Read {fdir / 'task.json'} intake",
                     wait=False,
                 )
             elif brain_pane:
                 self.herdr.agent_prompt(
                     _agent_name("brain", lane_id),
-                    f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'task.json'} intake",
+                    f"Load {prompts_map['brain']}. Read {fdir / 'task.json'} intake",
                     wait=False,
                 )
+        if not startup_blocked:
+            lead_role = "orch" if (orch_pane or lane_count == 3) else "brain"
+            lead_model = MODEL_ORCHESTRATOR if lead_role == "orch" else MODEL_BRAIN
+            lead_pane = orch_pane if lead_role == "orch" else brain_pane
+            self.ledger.start_agent_task(
+                lane_id=lane_id,
+                role=lead_role,
+                stage="plan",
+                action="intake",
+                model=lead_model,
+                pane_id=lead_pane,
+            )
         self.ledger.record_event("lane_spawned", {**task_payload, "startup_blocked": startup_blocked}, lane_id=lane_id)
         self.ledger.record_event(
             "stage_transition",
@@ -1253,6 +1359,7 @@ class FactoryController:
                     *add_dir_args,
                 ]
             self.herdr.agent_start(_agent_name(role, lane.lane_id), kind="agy", pane_id=new_pane, args=args)
+            self.ledger.finish_open_agent_tasks(lane.lane_id, role=role, status="rotated", outcome="pane_rotated")
             field = "build_pane" if role == "build" else "brain_pane"
             lane = self.ledger.update_lane(lane.lane_id, **{field: new_pane})
             self.ledger.record_event(
@@ -1324,25 +1431,33 @@ class FactoryController:
                 lanes=lane.lane_count,
                 blocker=pkt,
                 recent_output=recent,
+                active_override=self._jev_gate_override(lane, "escalation"),
             )
+            failure_text = str(pkt.get("failure", "blocked"))
+            failure_cat = classify_failure_category(failure_text, stage=lane.stage, status=lane.status)
             target = str(gate3.decision["target"])
             notify = bool(gate3.decision.get("notify_user")) or bool(pkt.get("needs_human"))
             if notify:
                 target = "user"
             if target == "orchestrator" and lane.orch_pane:
+                self.ledger.finish_open_agent_tasks(lane.lane_id, status="blocked", outcome=failure_cat)
                 self.herdr.agent_prompt(_agent_name("orch", lane.lane_id), f"{fdir / 'blocker.json'} resolve", wait=False)
                 return self.ledger.update_lane(
                     lane.lane_id,
                     status="BLOCKED_LANE",
-                    blocker_summary=str(pkt.get("failure", "")),
+                    blocker_summary=failure_text,
+                    failure_category=failure_cat,
                     last_ceo_wake_key=wake_key,
                 )
             new_status = "NEEDS_USER" if notify else "NEEDS_CEO"
+            self.ledger.finish_open_agent_tasks(lane.lane_id, status="blocked", outcome=failure_cat)
             lane = self.ledger.update_lane(
                 lane.lane_id,
                 status=new_status,
-                blocker_summary=str(pkt.get("failure", "blocked")),
+                blocker_summary=failure_text,
+                failure_category=failure_cat,
             )
+            self._collect_lane_tokens_best_effort(lane)
             self._wake_ceo(
                 lane,
                 wake_key,
@@ -1360,16 +1475,27 @@ class FactoryController:
             return self.ledger.get_lane(lane.lane_id) or lane
 
         if lane.stage == "plan" and (fdir / "plan.md").exists():
+            self.ledger.finish_open_agent_tasks(lane.lane_id, stage="plan", status="completed", outcome="plan_ready")
             lane = self.ledger.update_lane(lane.lane_id, stage="implement", status="RUN", blocker_summary=None)
             self.ledger.record_event(
                 "stage_transition",
                 {"from_stage": "plan", "to_stage": "implement", "status": "RUN", "reason": "plan_ready"},
                 lane_id=lane.lane_id,
             )
+            self.ledger.start_agent_task(
+                lane_id=lane.lane_id,
+                role="build",
+                stage="implement",
+                action="implement",
+                attempt=lane.repair_rounds + 1,
+                model=lane.builder_model,
+                pane_id=lane.build_pane,
+            )
             if lane.build_pane:
+                builder_prompt = resolve_prompt_path(self.prompts_dir, "builder.md", prompt_variant=lane.prompt_variant)
                 self.herdr.agent_prompt(
                     _agent_name("build", lane.lane_id),
-                    f"Load {self.prompts_dir / 'builder.md'}. Read {fdir / 'plan.md'} implement",
+                    f"Load {builder_prompt}. Read {fdir / 'plan.md'} implement",
                     wait=False,
                 )
             return lane
@@ -1418,10 +1544,21 @@ class FactoryController:
                     diff_text=diff_text,
                     changed_paths=list(frozen.get("files_changed", [])),
                     computed=dict(frozen.get("computed", {})),
+                    active_override=self._jev_gate_override(lane, "diff_risk"),
                 )
                 write_json(fdir / "gate4.json", gate4.to_dict())
+                self.ledger.finish_open_agent_tasks(lane.lane_id, stage="implement", status="completed", outcome=reason)
                 if gate4.decision.get("needs_adversarial_review"):
+                    audit_task = self.ledger.start_agent_task(
+                        lane_id=lane.lane_id,
+                        role="adversarial",
+                        stage="review",
+                        action="cold_audit",
+                        attempt=lane.repair_rounds + 1,
+                        model=MODEL_BRAIN,
+                    )
                     run_adversarial_review(wt, model=MODEL_BRAIN, effort="high", dry_run=self.dry_run)
+                    self.ledger.finish_agent_task(audit_task.id, status="completed", outcome="audit_written")
                 lane = self.ledger.update_lane(
                     lane.lane_id,
                     stage="review",
@@ -1444,9 +1581,19 @@ class FactoryController:
                 rotated_brain = False
                 if lane.repair_rounds >= ROTATE_AFTER_ROUND and lane.brain_pane:
                     lane, rotated_brain = self._rotate_pane(lane, "brain")
+                self.ledger.start_agent_task(
+                    lane_id=lane.lane_id,
+                    role="brain",
+                    stage="review",
+                    action="review",
+                    attempt=lane.repair_rounds + 1,
+                    model=MODEL_BRAIN,
+                    pane_id=lane.brain_pane,
+                )
                 if lane.brain_pane:
+                    brain_prompt = resolve_prompt_path(self.prompts_dir, "brain.md", prompt_variant=lane.prompt_variant)
                     prompt = (
-                        f"Load {self.prompts_dir / 'brain.md'}. Read {fdir / 'preflight.json'} {fdir / 'diff.patch'} review"
+                        f"Load {brain_prompt}. Read {fdir / 'preflight.json'} {fdir / 'diff.patch'} review"
                         if rotated_brain
                         else f"{fdir / 'preflight.json'} {fdir / 'diff.patch'} review"
                     )
@@ -1467,6 +1614,7 @@ class FactoryController:
                 return lane
             if verdict.verdict == "PASS":
                 first_pass = 1 if lane.repair_rounds == 0 else 0
+                self.ledger.finish_open_agent_tasks(lane.lane_id, stage="review", status="completed", outcome="PASS")
                 self.ledger.record_event(
                     "review_verdict",
                     {
@@ -1478,6 +1626,7 @@ class FactoryController:
                     },
                     lane_id=lane.lane_id,
                 )
+                self._collect_lane_tokens_best_effort(lane)
                 if lane.delivery_mode == "local-only":
                     lane = self.ledger.update_lane(
                         lane.lane_id,
@@ -1517,6 +1666,15 @@ class FactoryController:
                     {"from_stage": "review", "to_stage": "deliver", "status": "RUN", "reason": "review_pass"},
                     lane_id=lane.lane_id,
                 )
+                self.ledger.start_agent_task(
+                    lane_id=lane.lane_id,
+                    role="build",
+                    stage="deliver",
+                    action="deliver",
+                    attempt=1,
+                    model=lane.builder_model,
+                    pane_id=lane.build_pane,
+                )
                 if lane.build_pane:
                     self.herdr.agent_prompt(_agent_name("build", lane.lane_id), f"{fdir / 'review.md'} deliver", wait=False)
                 return lane
@@ -1529,6 +1687,12 @@ class FactoryController:
                     counts[key] = counts.get(key, 0) + 1
                 over_finding = [k for k, v in counts.items() if v > MAX_REPAIRS_PER_FINDING]
                 cap_exceeded = bool(over_finding or new_rounds > MAX_TOTAL_ROUNDS)
+                self.ledger.finish_open_agent_tasks(
+                    lane.lane_id,
+                    stage="review",
+                    status="failed" if cap_exceeded else "completed",
+                    outcome="FIX_CAP_EXCEEDED" if cap_exceeded else "FIX",
+                )
                 self.ledger.record_event(
                     "review_verdict",
                     {
@@ -1540,6 +1704,7 @@ class FactoryController:
                     },
                     lane_id=lane.lane_id,
                 )
+                self._collect_lane_tokens_best_effort(lane)
                 if cap_exceeded:
                     pkt = {
                         "goal": lane.issue_id,
@@ -1557,6 +1722,17 @@ class FactoryController:
                         finding_counts=counts,
                         status="NEEDS_CEO",
                         blocker_summary=pkt["failure"],
+                        failure_category="repair_cap_exceeded",
+                    )
+                    self.ledger.record_event(
+                        "lane_failed",
+                        {
+                            "stage": "review",
+                            "status": "NEEDS_CEO",
+                            "failure_category": "repair_cap_exceeded",
+                            "failure": pkt["failure"],
+                        },
+                        lane_id=lane.lane_id,
                     )
                     self._wake_ceo(lane, f"cap:{new_rounds}:{lane.last_candidate_sha}", {"event": "BLOCKED", "lane_id": lane.lane_id, **pkt})
                     return self.ledger.get_lane(lane.lane_id) or lane
@@ -1584,9 +1760,19 @@ class FactoryController:
                 rotated_build = False
                 if new_rounds > ROTATE_AFTER_ROUND and lane.build_pane:
                     lane, rotated_build = self._rotate_pane(lane, "build")
+                self.ledger.start_agent_task(
+                    lane_id=lane.lane_id,
+                    role="build",
+                    stage="implement",
+                    action="repair",
+                    attempt=new_rounds + 1,
+                    model=lane.builder_model,
+                    pane_id=lane.build_pane,
+                )
                 if lane.build_pane:
                     if rotated_build:
-                        repair_prompt = f"Load {self.prompts_dir / 'builder.md'}. Read {fdir / 'plan.md'} {fdir / 'review.md'} repair"
+                        builder_prompt = resolve_prompt_path(self.prompts_dir, "builder.md", prompt_variant=lane.prompt_variant)
+                        repair_prompt = f"Load {builder_prompt}. Read {fdir / 'plan.md'} {fdir / 'review.md'} repair"
                     else:
                         rotate_note = " (fresh-findings-only)" if new_rounds > ROTATE_AFTER_ROUND else ""
                         repair_prompt = f"{fdir / 'review.md'} repair{rotate_note}"
@@ -1598,6 +1784,7 @@ class FactoryController:
                 return lane
 
             if verdict.verdict == "BLOCKED":
+                self.ledger.finish_open_agent_tasks(lane.lane_id, stage="review", status="failed", outcome="BLOCKED")
                 self.ledger.record_event(
                     "review_verdict",
                     {
@@ -1608,6 +1795,17 @@ class FactoryController:
                     },
                     lane_id=lane.lane_id,
                 )
+                self.ledger.record_event(
+                    "lane_failed",
+                    {
+                        "stage": "review",
+                        "status": "NEEDS_CEO",
+                        "failure_category": "review_blocked",
+                        "failure": "brain_review_blocked",
+                    },
+                    lane_id=lane.lane_id,
+                )
+                self._collect_lane_tokens_best_effort(lane)
                 pkt = {
                     "goal": lane.issue_id,
                     "stage": "review",
@@ -1622,12 +1820,27 @@ class FactoryController:
             if delivery and delivery.get("status") == "delivered":
                 acquired, holder = self.ledger.acquire_lock("wiki", lane.lane_id)
                 if not acquired:
-                    return self.ledger.update_lane(lane.lane_id, status="WAIT_WIKI_LOCK", blocker_summary=f"wiki lock held by {holder}")
+                    return self.ledger.update_lane(
+                        lane.lane_id,
+                        status="WAIT_WIKI_LOCK",
+                        blocker_summary=f"wiki lock held by {holder}",
+                        failure_category="wiki_lock_timeout",
+                    )
+                self.ledger.finish_open_agent_tasks(lane.lane_id, stage="deliver", status="completed", outcome="delivered")
                 lane = self.ledger.update_lane(lane.lane_id, stage="closeout", status="RUN", blocker_summary=None)
                 self.ledger.record_event(
                     "stage_transition",
                     {"from_stage": "deliver", "to_stage": "closeout", "status": "RUN", "reason": "delivered"},
                     lane_id=lane.lane_id,
+                )
+                self.ledger.start_agent_task(
+                    lane_id=lane.lane_id,
+                    role="brain",
+                    stage="closeout",
+                    action="closeout",
+                    attempt=1,
+                    model=MODEL_BRAIN,
+                    pane_id=lane.brain_pane,
                 )
                 if lane.brain_pane:
                     self.herdr.agent_prompt(_agent_name("brain", lane.lane_id), f"{fdir / 'delivery.json'} closeout", wait=False)
@@ -1637,6 +1850,12 @@ class FactoryController:
             closeout = read_json(fdir / "closeout.json")
             if closeout and closeout.get("status") in ("done", "skipped"):
                 self.ledger.release_lock("wiki", lane.lane_id)
+                self.ledger.finish_open_agent_tasks(
+                    lane.lane_id,
+                    stage="closeout",
+                    status="completed",
+                    outcome=str(closeout.get("status")),
+                )
                 lane = self.ledger.update_lane(
                     lane.lane_id,
                     stage="done",
@@ -1644,6 +1863,7 @@ class FactoryController:
                     blocker_summary=None,
                     completed_at=time.time(),
                 )
+                self._collect_lane_tokens_best_effort(lane)
                 self.ledger.record_event(
                     "stage_transition",
                     {
@@ -1803,6 +2023,7 @@ class FactoryController:
             closeout=closeout,
             dirty_files=dirty_files,
             wiki_lock_held_by_lane=wiki_held_by_lane,
+            active_override=self._jev_gate_override(lane, "cleanup_ready"),
         )
         if gate6.decision.get("action") != "approve":
             reason = str(gate6.decision.get("reason") or "jev_cleanup_hold")
@@ -1932,6 +2153,8 @@ class FactoryController:
         if cwd == wt or wt in cwd.parents:
             raise RuntimeError("Refusing cleanup from inside the task worktree; run from factory-hq.")
 
+        self._collect_lane_tokens_best_effort(lane)
+
         if lane.workspace_id:
             try:
                 self.herdr.workspace_close(lane.workspace_id)
@@ -1996,10 +2219,42 @@ class FactoryController:
                 raise RuntimeError(f"git update-ref -d failed: {del_proc.stderr.strip()}")
             branch_deleted = True
 
+        self.ledger.finish_open_agent_tasks(lane.lane_id, status="completed", outcome="cleaned")
         self.ledger.update_lane(lane.lane_id, status="CLEANED", blocker_summary=None)
         result = {"lane_id": lane.lane_id, "worktree_removed": True, "branch_deleted": branch_deleted}
         self.ledger.record_event("lane_cleaned", result, lane_id=lane.lane_id)
         return result
+
+    def cancel_lane(
+        self,
+        target: str,
+        *,
+        reason: str = "cancelled_by_user",
+        category: str = "cancelled",
+    ) -> LaneRecord:
+        """Cancel an active or blocked lane, closing open agent tasks and collecting final tokens."""
+        lane = self.find_lane(target) or self.ledger.get_lane(target)
+        if lane is None:
+            raise KeyError(f"Unknown lane: {target}")
+        if lane.status in ("DONE", "CLEANED"):
+            raise RuntimeError(f"Cannot cancel terminal lane {lane.lane_id} (status={lane.status})")
+        self.ledger.release_lock("wiki", lane.lane_id)
+        self.ledger.finish_open_agent_tasks(lane.lane_id, status="cancelled", outcome=reason)
+        self._collect_lane_tokens_best_effort(lane)
+        eff_cat = category or classify_failure_category(reason, stage=lane.stage, status="CANCELLED")
+        updated = self.ledger.update_lane(
+            lane.lane_id,
+            status="CANCELLED",
+            failure_category=eff_cat,
+            blocker_summary=reason,
+            completed_at=time.time(),
+        )
+        self.ledger.record_event(
+            "lane_cancelled",
+            {"lane_id": lane.lane_id, "reason": reason, "failure_category": eff_cat, "stage": lane.stage},
+            lane_id=lane.lane_id,
+        )
+        return updated
 
     @staticmethod
     def _clamp_board_line(line: str, width: int | None) -> str:

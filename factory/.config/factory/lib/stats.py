@@ -11,12 +11,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
+from .experiments import compute_experiment_stats, load_experiments_config
 from .jev_questions import DEFAULT_CALIBRATION_LOG, load_gate_modes
-from .ledger import FactoryLedger, LaneRecord
+from .ledger import AgentTaskRecord, FactoryLedger, LaneRecord, TokenUsageRecord
+from .telemetry import classify_failure_category, collect_lane_token_usage, sync_jev_token_usage
 
 CANONICAL_STAGES = ("plan", "implement", "review", "deliver", "closeout")
-JEV_GATES = ("intake", "watchdog", "escalation", "diff_risk", "ci_failure", "cleanup_ready")
-BREAKDOWN_DIMENSIONS = ("repo", "model", "delivery_mode", "lanes")
+JEV_GATES = ("intake", "watchdog", "escalation", "diff_risk", "ci_failure", "cleanup_ready", "pipeline_advisor")
+BREAKDOWN_DIMENSIONS = ("repo", "model", "delivery_mode", "lanes", "pipeline_version", "experiment")
 
 _RELATIVE_RE = re.compile(r"^(\d+)([mhdw])$", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -343,7 +345,18 @@ def _compute_jev_stats(
                                 continue
                             margin = ans.get("margin")
                             if isinstance(margin, (int, float)) and not isinstance(margin, bool):
-                                thresh = 0.75 if q_name == "is_transient_flake_or_infra" else 0.7
+                                thresh = (
+                                    0.75
+                                    if q_name
+                                    in (
+                                        "is_transient_flake_or_infra",
+                                        "is_pipeline_regressed",
+                                        "is_experiment_ready_to_promote",
+                                        "needs_prompt_or_workflow_fix",
+                                        "needs_model_tier_adjustment",
+                                    )
+                                    else 0.7
+                                )
                                 if float(margin) < thresh:
                                     bucket["low_margin_calls"] += 1
                                     break
@@ -380,6 +393,299 @@ def _compute_jev_stats(
     }
 
 
+def _is_terminal_failed(lane: LaneRecord) -> bool:
+    if lane.status == "CANCELLED":
+        return True
+    if lane.status == "CLEANED" and lane.stage != "done" and lane.completed_at is None:
+        return True
+    return False
+
+
+def _is_blocked(lane: LaneRecord) -> bool:
+    return lane.status in ("NEEDS_CEO", "NEEDS_USER", "BLOCKED_LANE", "WAIT_WIKI_LOCK", "AWAIT_INTAKE")
+
+
+def _compute_failure_stats(
+    ledger: FactoryLedger,
+    lanes: list[LaneRecord],
+    lane_ids: set[str],
+) -> dict[str, Any]:
+    terminal_failed = [ln for ln in lanes if _is_terminal_failed(ln)]
+    currently_blocked = [ln for ln in lanes if _is_blocked(ln)]
+    failed_lanes = terminal_failed + currently_blocked
+    by_category: dict[str, int] = {}
+    by_stage: dict[str, int] = {}
+    for ln in failed_lanes:
+        cat = ln.failure_category or classify_failure_category(ln.blocker_summary, stage=ln.stage, status=ln.status)
+        by_category[cat] = by_category.get(cat, 0) + 1
+        by_stage[ln.stage] = by_stage.get(ln.stage, 0) + 1
+
+    blocker_events = 0
+    for kind in ("lane_failed", "lane_cancelled"):
+        for ev in ledger.list_events(kind=kind):
+            if ev.lane_id in lane_ids:
+                blocker_events += 1
+    for ev in ledger.list_events(kind="ceo_wake"):
+        if ev.lane_id in lane_ids and (ev.payload.get("packet") or {}).get("event") == "BLOCKED":
+            blocker_events += 1
+
+    recent = sorted(failed_lanes, key=lambda ln: ln.updated_at, reverse=True)[:10]
+    recent_failures = [
+        {
+            "lane_id": ln.lane_id,
+            "issue_id": ln.issue_id,
+            "repo_name": ln.repo_name,
+            "stage": ln.stage,
+            "status": ln.status,
+            "failure_category": ln.failure_category
+            or classify_failure_category(ln.blocker_summary, stage=ln.stage, status=ln.status),
+            "repair_rounds": ln.repair_rounds,
+            "blocker_summary": ln.blocker_summary,
+            "updated_at": ln.updated_at,
+        }
+        for ln in recent
+    ]
+    total = len(lanes)
+    return {
+        "terminal_failed_lanes": len(terminal_failed),
+        "currently_blocked_lanes": len(currently_blocked),
+        "failure_rate": round(len(failed_lanes) / total, 4) if total > 0 else None,
+        "by_category": by_category,
+        "by_stage": by_stage,
+        "blocker_events_total": blocker_events,
+        "recent_failures": recent_failures,
+    }
+
+
+def _aggregate_task_group(tasks: list[AgentTaskRecord]) -> dict[str, Any]:
+    total = len(tasks)
+    completed = sum(1 for t in tasks if t.status == "completed")
+    failed = sum(1 for t in tasks if t.status in ("failed", "cancelled"))
+    blocked = sum(1 for t in tasks if t.status == "blocked")
+    rotated = sum(1 for t in tasks if t.status == "rotated")
+    durations = [
+        max(0.0, t.ended_at - t.started_at)
+        for t in tasks
+        if t.ended_at is not None
+    ]
+    return {
+        "total": total,
+        "completed": completed,
+        "failed": failed,
+        "blocked": blocked,
+        "rotated": rotated,
+        "completion_rate": round(completed / total, 4) if total > 0 else None,
+        "median_duration_seconds": round(statistics.median(durations), 3) if durations else None,
+    }
+
+
+def _compute_agent_task_stats(
+    ledger: FactoryLedger,
+    *,
+    lane_ids: set[str],
+    repo: str | None,
+    since: float | None,
+) -> dict[str, Any]:
+    all_tasks = ledger.list_agent_tasks(since=since)
+    tasks = [t for t in all_tasks if t.lane_id in lane_ids] if repo is not None else all_tasks
+    by_status: dict[str, int] = {}
+    by_role_items: dict[str, list[AgentTaskRecord]] = {}
+    by_model_items: dict[str, list[AgentTaskRecord]] = {}
+    by_rm_items: dict[str, list[AgentTaskRecord]] = {}
+    for t in tasks:
+        by_status[t.status] = by_status.get(t.status, 0) + 1
+        by_role_items.setdefault(t.role, []).append(t)
+        by_model_items.setdefault(t.model, []).append(t)
+        by_rm_items.setdefault(f"{t.role}:{t.model}", []).append(t)
+    return {
+        "total": len(tasks),
+        "by_status": by_status,
+        "by_role": {k: _aggregate_task_group(v) for k, v in sorted(by_role_items.items())},
+        "by_model": {k: _aggregate_task_group(v) for k, v in sorted(by_model_items.items())},
+        "by_role_model": {k: _aggregate_task_group(v) for k, v in sorted(by_rm_items.items())},
+    }
+
+
+def _compute_token_stats(
+    ledger: FactoryLedger,
+    lanes: list[LaneRecord],
+    lane_ids: set[str],
+    *,
+    repo: str | None,
+    since: float | None,
+    calibration_log: Path | None,
+    agy_brain_dir: Path | None,
+    sync_tokens: bool,
+) -> tuple[dict[str, Any], list[TokenUsageRecord]]:
+    if sync_tokens:
+        sync_jev_token_usage(ledger, calibration_log)
+        for ln in lanes:
+            collect_lane_token_usage(ledger, ln, agy_brain_dir=agy_brain_dir)
+
+    all_rows = ledger.list_token_usage(since=since)
+    rows = [
+        r for r in all_rows
+        if (r.lane_id in lane_ids) or (r.lane_id == "" and repo is None)
+    ]
+
+    scopes = ("lane_agent", "jev_gate", "advisor_llm", "cold_audit")
+    by_scope: dict[str, dict[str, Any]] = {sc: {"by_model": []} for sc in scopes}
+    grouped: dict[str, dict[tuple[str, str], dict[str, Any]]] = {sc: {} for sc in scopes}
+    unobserved_total = 0
+
+    for r in rows:
+        grouped.setdefault(r.scope, {})
+        by_scope.setdefault(r.scope, {"by_model": []})
+        key = (r.model, r.runtime)
+        bucket = grouped[r.scope].setdefault(
+            key,
+            {
+                "model": r.model,
+                "runtime": r.runtime,
+                "observed_sessions": 0,
+                "unobserved_sessions": 0,
+                "input_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "reasoning_tokens": 0,
+                "api_calls": 0,
+                "cost_usd": 0.0,
+                "has_cost": False,
+                "cost_status": "unknown",
+            },
+        )
+        if r.status == "observed":
+            bucket["observed_sessions"] += 1
+            bucket["input_tokens"] += r.input_tokens
+            bucket["cache_read_tokens"] += r.cache_read_tokens
+            bucket["cache_write_tokens"] += r.cache_write_tokens
+            bucket["output_tokens"] += r.output_tokens
+            bucket["reasoning_tokens"] += r.reasoning_tokens
+            bucket["api_calls"] += r.api_calls
+            if r.cost_usd is not None:
+                bucket["cost_usd"] += float(r.cost_usd)
+                bucket["has_cost"] = True
+        else:
+            bucket["unobserved_sessions"] += 1
+            unobserved_total += 1
+
+    for sc, model_map in grouped.items():
+        items: list[dict[str, Any]] = []
+        for (_m, _rt), b in sorted(model_map.items()):
+            has_cost = bool(b.pop("has_cost"))
+            b["cost_usd"] = round(b["cost_usd"], 8) if has_cost else None
+            b["cost_status"] = "known" if has_cost else "unknown"
+            items.append(b)
+        by_scope[sc] = {"by_model": items}
+
+    return (
+        {
+            "by_scope": by_scope,
+            "unobserved_total": unobserved_total,
+            "accounting_note": (
+                "Scopes (lane_agent, jev_gate, advisor_llm, cold_audit) are reported separately; "
+                "output_tokens includes reported reasoning_tokens; unpriced runtimes report cost_status=unknown."
+            ),
+        },
+        rows,
+    )
+
+
+def _compute_pipeline_version_stats(
+    ledger: FactoryLedger,
+    lanes: list[LaneRecord],
+) -> list[dict[str, Any]]:
+    changes = ledger.list_pipeline_changes()
+    by_ver: dict[str, list[LaneRecord]] = {}
+    for ln in lanes:
+        ver = ln.pipeline_version or "unversioned"
+        by_ver.setdefault(ver, []).append(ln)
+
+    ordered_versions: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for ch in changes:
+        seen.add(ch.version)
+        ordered_versions.append(
+            {
+                "version": ch.version,
+                "parent_version": ch.parent_version,
+                "factory_git_sha": ch.factory_git_sha,
+                "summary": ch.summary,
+                "first_seen_at": ch.first_seen_at,
+            }
+        )
+    for ver in sorted(by_ver.keys()):
+        if ver not in seen:
+            ordered_versions.append(
+                {
+                    "version": ver,
+                    "parent_version": None,
+                    "factory_git_sha": None,
+                    "summary": "untracked",
+                    "first_seen_at": min(ln.created_at for ln in by_ver[ver]),
+                }
+            )
+
+    rows: list[dict[str, Any]] = []
+    prev_row: dict[str, Any] | None = None
+    for meta in ordered_versions:
+        ver = meta["version"]
+        vlanes = by_ver.get(ver, [])
+        total = len(vlanes)
+        completed = sum(1 for ln in vlanes if _is_completed(ln))
+        failed = sum(1 for ln in vlanes if _is_terminal_failed(ln) or _is_blocked(ln))
+        fp_eligible = [ln for ln in vlanes if ln.first_pass_accept is not None]
+        fp_rate = (
+            round(sum(1 for ln in fp_eligible if ln.first_pass_accept == 1) / len(fp_eligible), 4)
+            if fp_eligible
+            else None
+        )
+        avg_rep = round(sum(ln.repair_rounds for ln in vlanes) / total, 4) if total > 0 else None
+        lead_times = [
+            max(0.0, ln.completed_at - ln.created_at)
+            for ln in vlanes
+            if _is_completed(ln) and ln.completed_at is not None
+        ]
+        med_lead = round(statistics.median(lead_times), 3) if lead_times else None
+        comp_rate = round(completed / total, 4) if total > 0 else None
+        fail_rate = round(failed / total, 4) if total > 0 else None
+
+        delta_vs_prev: dict[str, Any] | None = None
+        if prev_row is not None and total > 0 and prev_row["lanes"] > 0:
+            delta_vs_prev = {
+                "completion_rate_delta": round(comp_rate - prev_row["completion_rate"], 4)
+                if comp_rate is not None and prev_row["completion_rate"] is not None
+                else None,
+                "failure_rate_delta": round(fail_rate - prev_row["failure_rate"], 4)
+                if fail_rate is not None and prev_row["failure_rate"] is not None
+                else None,
+                "first_pass_delta": round(fp_rate - prev_row["first_pass_rate"], 4)
+                if fp_rate is not None and prev_row["first_pass_rate"] is not None
+                else None,
+                "repair_rounds_delta": round(avg_rep - prev_row["avg_repair_rounds"], 4)
+                if avg_rep is not None and prev_row["avg_repair_rounds"] is not None
+                else None,
+            }
+
+        row = {
+            **meta,
+            "lanes": total,
+            "completed_lanes": completed,
+            "failed_lanes": failed,
+            "completion_rate": comp_rate,
+            "failure_rate": fail_rate,
+            "first_pass_rate": fp_rate,
+            "avg_repair_rounds": avg_rep,
+            "median_lead_time_seconds": med_lead,
+            "delta_vs_prev": delta_vs_prev,
+        }
+        rows.append(row)
+        if total > 0:
+            prev_row = row
+    return rows
+
+
 def compute_stats(
     ledger: FactoryLedger,
     *,
@@ -389,6 +695,9 @@ def compute_stats(
     active_gates: Mapping[str, bool] | None = None,
     include_jev: bool = True,
     now: float | None = None,
+    experiments_config: Mapping[str, Any] | None = None,
+    agy_brain_dir: Path | None = None,
+    sync_tokens: bool = False,
 ) -> dict[str, Any]:
     """Compute pipeline KPIs, stage timings, breakdowns, and optional Jev gate telemetry."""
     _ = now if now is not None else time.time()
@@ -457,6 +766,19 @@ def compute_stats(
         if ev.payload.get("cap_exceeded"):
             cap_exceeded_count += 1
 
+    tokens_report, token_rows = _compute_token_stats(
+        ledger,
+        lanes,
+        lane_ids,
+        repo=repo,
+        since=since,
+        calibration_log=calibration_log,
+        agy_brain_dir=agy_brain_dir,
+        sync_tokens=sync_tokens,
+    )
+    exp_cfg = dict(experiments_config) if experiments_config is not None else load_experiments_config()
+    advisor_runs = ledger.list_advisor_runs(limit=1)
+
     report: dict[str, Any] = {
         "filters": {
             "since": since,
@@ -494,11 +816,22 @@ def compute_stats(
             "by_verdict": by_verdict,
             "cap_exceeded_count": cap_exceeded_count,
         },
+        "failures": _compute_failure_stats(ledger, lanes, lane_ids),
+        "agent_tasks": _compute_agent_task_stats(ledger, lane_ids=lane_ids, repo=repo, since=since),
+        "tokens": tokens_report,
+        "pipeline_versions": _compute_pipeline_version_stats(ledger, lanes),
+        "experiments": compute_experiment_stats(lanes, token_rows=token_rows, experiments_config=exp_cfg),
+        "advisor": advisor_runs[0].to_dict() if advisor_runs else None,
         "breakdowns": {
             "repo": _compute_breakdown_rows(lanes, lambda ln: ln.repo_name),
             "model": _compute_breakdown_rows(lanes, lambda ln: ln.builder_model),
             "delivery_mode": _compute_breakdown_rows(lanes, lambda ln: ln.delivery_mode),
             "lanes": _compute_breakdown_rows(lanes, lambda ln: ln.lane_count),
+            "pipeline_version": _compute_breakdown_rows(lanes, lambda ln: ln.pipeline_version or "unversioned"),
+            "experiment": _compute_breakdown_rows(
+                lanes,
+                lambda ln: ",".join(f"{k}={v}" for k, v in sorted((ln.experiments or {}).items())) or "none",
+            ),
         },
     }
 
@@ -650,6 +983,97 @@ def render_stats(report: Mapping[str, Any], *, group_by: str | None = None) -> s
         lines.append("")
         lines.extend(_render_breakdown_table(dim, report["breakdowns"].get(dim, [])))
 
+    failures = report.get("failures") or {}
+    lines.append("")
+    lines.append(
+        f"Failed & Blocked Runs: terminal={failures.get('terminal_failed_lanes', 0)} "
+        f"blocked={failures.get('currently_blocked_lanes', 0)} "
+        f"rate={_fmt_pct(failures.get('failure_rate'))} "
+        f"events={failures.get('blocker_events_total', 0)}"
+    )
+    by_cat = failures.get("by_category") or {}
+    if by_cat:
+        lines.append(f"  Categories: {json.dumps(by_cat, sort_keys=True)}")
+    for rf in (failures.get("recent_failures") or [])[:5]:
+        lines.append(
+            f"  - {rf['lane_id']} [{rf['status']}/{rf['stage']}] {rf['failure_category']}: "
+            f"{(rf.get('blocker_summary') or '')[:60]}"
+        )
+
+    at = report.get("agent_tasks") or {}
+    lines.append("")
+    lines.append(f"Agent Tasks (total={at.get('total', 0)}):")
+    by_rm = at.get("by_role_model") or {}
+    if not by_rm:
+        lines.append("  (none)")
+    else:
+        lines.append(f"  {'ROLE:MODEL':<34} {'TOT':<5} {'DONE':<5} {'FAIL':<5} {'BLK':<4} {'ROT':<4} {'MED-DUR':<10}")
+        lines.append("  " + "-" * 72)
+        for key, item in by_rm.items():
+            lines.append(
+                f"  {key[:34]:<34} {item['total']:<5} {item['completed']:<5} {item['failed']:<5} "
+                f"{item['blocked']:<4} {item['rotated']:<4} {_fmt_dur(item['median_duration_seconds']):<10}"
+            )
+
+    tokens = report.get("tokens") or {}
+    lines.append("")
+    lines.append(f"Token Usage by Model (unobserved={tokens.get('unobserved_total', 0)}):")
+    by_scope = tokens.get("by_scope") or {}
+    any_tok = False
+    for sc in ("lane_agent", "jev_gate", "advisor_llm", "cold_audit"):
+        models = (by_scope.get(sc) or {}).get("by_model") or []
+        if not models:
+            continue
+        any_tok = True
+        lines.append(f"  [{sc}]")
+        for m in models:
+            cost_str = f"${m['cost_usd']:.6f}" if m.get("cost_status") == "known" and m.get("cost_usd") is not None else "unknown"
+            lines.append(
+                f"    {m['model']} ({m['runtime']}): obs={m['observed_sessions']} unobs={m['unobserved_sessions']} "
+                f"in={m['input_tokens']} cache_r={m['cache_read_tokens']} out={m['output_tokens']} "
+                f"reas={m['reasoning_tokens']} calls={m['api_calls']} cost={cost_str}"
+            )
+    if not any_tok:
+        lines.append("  (none)")
+
+    pvs = report.get("pipeline_versions") or []
+    lines.append("")
+    lines.append("Pipeline Versions & Changes:")
+    if not pvs:
+        lines.append("  (none)")
+    else:
+        for pv in pvs[-5:]:
+            delta = pv.get("delta_vs_prev") or {}
+            delta_str = ""
+            if delta:
+                delta_str = f" delta_fp={delta.get('first_pass_delta')} delta_fail={delta.get('failure_rate_delta')}"
+            lines.append(
+                f"  {pv['version']} ({pv.get('summary')}) lanes={pv['lanes']} "
+                f"comp={_fmt_pct(pv.get('completion_rate'))} fail={_fmt_pct(pv.get('failure_rate'))}{delta_str}"
+            )
+
+    exps = report.get("experiments") or []
+    if exps:
+        lines.append("")
+        lines.append("A/B Experiments:")
+        for exp in exps:
+            lines.append(f"  {exp['experiment_id']} (dim={exp.get('dimension')}):")
+            for v in exp.get("variants") or []:
+                lines.append(
+                    f"    {v['variant']}: lanes={v['lanes']} 1st-pass={_fmt_pct(v.get('first_pass_rate'))} "
+                    f"fail={_fmt_pct(v.get('failure_rate'))} avg-rep={v.get('avg_repair_rounds')}"
+                )
+            for c in exp.get("comparisons") or []:
+                lines.append(
+                    f"    vs {c['control']} -> {c['treatment']} [{c['readiness']}]: "
+                    f"fp_delta={c.get('first_pass_delta')} fail_delta={c.get('failure_rate_delta')}"
+                )
+
+    adv = report.get("advisor")
+    if adv is not None:
+        lines.append("")
+        lines.append(f"Latest Advisor Digest (#{adv.get('id')} {adv.get('status')}): {adv.get('digest')}")
+
     jev = report.get("jev")
     if jev is not None:
         lines.append("")
@@ -660,10 +1084,10 @@ def render_stats(report: Mapping[str, Any], *, group_by: str | None = None) -> s
             f"malformed={jev['malformed_lines']}):"
         )
         lines.append(
-            f"{'GATE':<12} {'MODE':<8} {'ASKS':<6} {'UNSURE':<7} {'LOW-M':<6} "
+            f"{'GATE':<17} {'MODE':<8} {'ASKS':<6} {'UNSURE':<7} {'LOW-M':<6} "
             f"{'AVG-MS':<8} {'P90-MS':<8} {'TOKENS':<9} {'COST($)':<10} {'SHADOW':<7} {'AGREE':<8}"
         )
-        lines.append("-" * 98)
+        lines.append("-" * 103)
         for gate in JEV_GATES:
             g = jev["gates"][gate]
             mode = "active" if g["active"] else "shadow"
@@ -671,7 +1095,7 @@ def render_stats(report: Mapping[str, Any], *, group_by: str | None = None) -> s
             p90_ms = f"{g['p90_latency_ms']:.1f}" if g["p90_latency_ms"] is not None else "n/a"
             agree_str = _fmt_pct(g["shadow_agree_rate"])
             lines.append(
-                f"{gate:<12} {mode:<8} {g['ask_calls']:<6} {g['transport_unsure']:<7} {g['low_margin_calls']:<6} "
+                f"{gate:<17} {mode:<8} {g['ask_calls']:<6} {g['transport_unsure']:<7} {g['low_margin_calls']:<6} "
                 f"{avg_ms:<8} {p90_ms:<8} {g['input_tokens_total']:<9} {g['cost_usd_total']:<10.6f} "
                 f"{g['shadow_comparisons']:<7} {agree_str:<8}"
             )
