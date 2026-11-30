@@ -991,7 +991,6 @@ class ReleaseWatcher:
             "--overlay",
             overlay,
             *[f"{img}={rel.tag}" for img in images],
-            "--no-flux-wait",
             "--note",
             note,
         ]
