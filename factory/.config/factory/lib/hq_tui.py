@@ -6,6 +6,7 @@ import curses
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
 import os
+from pathlib import Path
 import shutil
 import textwrap
 import threading
@@ -13,8 +14,11 @@ import time
 from typing import Any, Callable, Sequence
 
 from .beads import BeadDetail, BeadIssue, format_updated_date, get_bead_detail
+from .experiments import load_experiments_config
+from .jev_questions import DEFAULT_CALIBRATION_LOG
 from .ledger import EventRecord, FactoryLedger, LaneRecord
 from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_compact_kpis, render_stats
+from .telemetry import DEFAULT_AGY_BRAIN_DIR
 
 TABS: tuple[str, ...] = ("beads", "stats", "lanes")
 SINCE_OPTIONS: tuple[str, ...] = ("all", "24h", "7d", "30d", "today")
@@ -1098,7 +1102,7 @@ def _sync_terminal_size(
 
 
 def run_hq_tui(
-    collect_beads_fn: Callable[[], dict[str, Any]],
+    collect_beads_fn: Callable[[], dict[str, Any]] | None,
     *,
     fetch_bead_detail_fn: Callable[[str, str], tuple[BeadDetail | None, str | None]] = get_bead_detail,
     ledger_factory: Callable[[], FactoryLedger] | None = None,
@@ -1106,10 +1110,21 @@ def run_hq_tui(
     interval: float = 15.0,
     limit: int | None = None,
     source_fingerprint_fn: Callable[[], Any] | None = None,
+    initial_tab: str = "beads",
+    initial_since: str | None = None,
+    initial_group_by: str | None = None,
+    repo_filter: str | None = None,
+    calibration_log: Path | None = None,
+    experiments_config_path: Path | None = None,
+    agy_brain_dir: Path | None = None,
+    sync_tokens: bool = False,
 ) -> str:
     """Run the interactive curses HQ TUI and return `'quit'` or `'reload'`."""
     initial_fp = source_fingerprint_fn() if source_fingerprint_fn is not None else None
     result_holder = ["quit"]
+    start_tab = initial_tab if initial_tab in TABS else "beads"
+    start_since_idx = SINCE_OPTIONS.index(initial_since) if initial_since in SINCE_OPTIONS else 0
+    start_group_idx = GROUP_BY_OPTIONS.index(initial_group_by) if initial_group_by in GROUP_BY_OPTIONS else 0
 
     def _tui_main(stdscr: Any) -> None:
         try:
@@ -1120,7 +1135,12 @@ def run_hq_tui(
         stdscr.timeout(200)
         attrs = _init_color_attrs()
 
-        state = HqTuiState(limit=limit)
+        state = HqTuiState(
+            active_tab=start_tab,
+            since_index=start_since_idx,
+            group_by_index=start_group_idx,
+            limit=limit,
+        )
         state_lock = threading.Lock()
         stop_event = threading.Event()
         worker_wake = threading.Event()
@@ -1136,11 +1156,19 @@ def run_hq_tui(
             wiki_lock = ledger.lock_status("wiki")
             gates = active_gates_fn() if active_gates_fn is not None else {}
             since_ts = parse_since(since_spec)
+            exp_cfg = load_experiments_config(experiments_config_path)
+            cal_log = calibration_log if calibration_log is not None else DEFAULT_CALIBRATION_LOG
+            brain_dir = agy_brain_dir if agy_brain_dir is not None else DEFAULT_AGY_BRAIN_DIR
             stats_report = compute_stats(
                 ledger,
                 since=since_ts,
+                repo=repo_filter,
+                calibration_log=cal_log,
                 active_gates=gates,
                 include_jev=True,
+                experiments_config=exp_cfg,
+                agy_brain_dir=brain_dir,
+                sync_tokens=sync_tokens,
             )
             return (lanes, wiki_lock, gates, stats_report)
 
@@ -1166,17 +1194,20 @@ def run_hq_tui(
                     force_stats.clear()
                     with state_lock:
                         state.refresh_in_flight = True
-                    try:
-                        snap = collect_beads_fn()
-                    except Exception as exc:
-                        snap = {
-                            "repos_scanned": 0,
-                            "repos_with_beads": 0,
-                            "repo_paths": [],
-                            "issues": [],
-                            "status_counts": {},
-                            "errors": {"beads": str(exc)},
-                        }
+                    if collect_beads_fn is not None:
+                        try:
+                            snap = collect_beads_fn()
+                        except Exception as exc:
+                            snap = {
+                                "repos_scanned": 0,
+                                "repos_with_beads": 0,
+                                "repo_paths": [],
+                                "issues": [],
+                                "status_counts": {},
+                                "errors": {"beads": str(exc)},
+                            }
+                    else:
+                        snap = _empty_beads_snapshot()
                     ledger_ok = True
                     try:
                         lanes, wiki_lock, gates, stats_report = _load_ledger_and_stats(since_spec)

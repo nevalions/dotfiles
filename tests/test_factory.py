@@ -768,6 +768,15 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
                 any(pid == up_res["beads_pane"] and "factory-ctl" in cmd and "beads-watch" in cmd for pid, cmd in pane_runs),
                 f"Expected factory-ctl beads-watch in beads pane, got {pane_runs}",
             )
+            self.assertTrue(up_res.get("stats_pane"))
+            self.assertIn(
+                ("pane_split", (up_res["ceo_pane"],), {"direction": "down", "cwd": str((base / "hq").resolve())}),
+                herdr.calls,
+            )
+            self.assertTrue(
+                any(pid == up_res["stats_pane"] and "factory-ctl" in cmd and "stats --watch" in cmd for pid, cmd in pane_runs),
+                f"Expected factory-ctl stats --watch in left-bottom stats pane, got {pane_runs}",
+            )
             split_count_after_start = sum(1 for c in herdr.calls if c[0] == "pane_split")
             second_up = ctl.up(hq_cwd=base / "hq")
             self.assertEqual(second_up["action"], "already_running")
@@ -1916,8 +1925,13 @@ class TestLocalBeadsTracker(unittest.TestCase):
             self.assertEqual(res1["action"], "backfilled_beads")
             self.assertEqual(res1["board_pane"], "w1:p2")
             self.assertTrue(res1["beads_pane"])
+            self.assertTrue(res1.get("stats_pane"))
             self.assertIn(
                 ("pane_split", ("w1:p2",), {"direction": "down", "cwd": str((base / "hq").resolve())}),
+                herdr.calls,
+            )
+            self.assertIn(
+                ("pane_split", ("w1:p1",), {"direction": "down", "cwd": str((base / "hq").resolve())}),
                 herdr.calls,
             )
             self.assertTrue(
@@ -1925,6 +1939,57 @@ class TestLocalBeadsTracker(unittest.TestCase):
                     c[0] == "pane_run"
                     and c[1][0] == res1["beads_pane"]
                     and "beads-watch" in c[1][1]
+                    for c in herdr.calls
+                )
+            )
+            self.assertTrue(
+                any(
+                    c[0] == "pane_run"
+                    and c[1][0] == res1["stats_pane"]
+                    and "stats --watch" in c[1][1]
+                    for c in herdr.calls
+                )
+            )
+
+            split_count = sum(1 for c in herdr.calls if c[0] == "pane_split")
+            res2 = ctl.up(hq_cwd=base / "hq")
+            self.assertEqual(res2["action"], "already_running")
+            self.assertEqual(sum(1 for c in herdr.calls if c[0] == "pane_split"), split_count)
+
+    def test_hq_up_backfills_stats_pane_on_existing_three_pane_hq(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-hq-stats-backfill-") as td:
+            base = Path(td)
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            herdr.workspaces = [{"workspace_id": "w1", "label": "factory-hq"}]
+            herdr.agents = [{"name": "ceo", "pane_id": "w1:p1", "workspace_id": "w1", "agent_status": "idle"}]
+            herdr.panes["w1"] = [
+                {"pane_id": "w1:p1", "terminal_title": "agy"},
+                {"pane_id": "w1:p2", "terminal_title_stripped": "factory-ctl watch"},
+                {"pane_id": "w1:p3", "terminal_title_stripped": "factory-ctl beads-watch"},
+            ]
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+
+            res1 = ctl.up(hq_cwd=base / "hq")
+            self.assertEqual(res1["action"], "backfilled_stats")
+            self.assertEqual(res1["ceo_pane"], "w1:p1")
+            self.assertTrue(res1["stats_pane"])
+            self.assertIn(
+                ("pane_split", ("w1:p1",), {"direction": "down", "cwd": str((base / "hq").resolve())}),
+                herdr.calls,
+            )
+            self.assertTrue(
+                any(
+                    c[0] == "pane_run"
+                    and c[1][0] == res1["stats_pane"]
+                    and "stats --watch" in c[1][1]
                     for c in herdr.calls
                 )
             )

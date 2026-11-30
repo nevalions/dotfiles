@@ -606,31 +606,111 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
-    ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+    db_path = Path(args.db) if args.db else None
     since_ts = parse_since(args.since)
     cal_log = Path(args.calibration_log) if args.calibration_log else DEFAULT_CALIBRATION_LOG
     agy_dir = Path(args.agy_brain_dir) if getattr(args, "agy_brain_dir", None) else DEFAULT_AGY_BRAIN_DIR
     exp_cfg_path = Path(args.experiments_config) if getattr(args, "experiments_config", None) else None
-    exp_cfg = load_experiments_config(exp_cfg_path)
     if args.sync_tokens is None:
         sync_tokens = agy_dir.is_dir() or cal_log.is_file()
     else:
         sync_tokens = bool(args.sync_tokens)
-    report = compute_stats(
-        ledger,
-        since=since_ts,
-        repo=args.repo,
-        calibration_log=cal_log,
-        active_gates=load_gate_modes(),
-        include_jev=True,
-        experiments_config=exp_cfg,
-        agy_brain_dir=agy_dir,
-        sync_tokens=sync_tokens,
-    )
-    if args.json:
-        print(json.dumps(report, indent=2))
-    else:
-        print(render_stats(report, group_by=args.by))
+
+    def _build_report() -> dict:
+        ledger = FactoryLedger(db_path=db_path)
+        exp_cfg = load_experiments_config(exp_cfg_path)
+        return compute_stats(
+            ledger,
+            since=since_ts,
+            repo=args.repo,
+            calibration_log=cal_log,
+            active_gates=load_gate_modes(),
+            include_jev=True,
+            experiments_config=exp_cfg,
+            agy_brain_dir=agy_dir,
+            sync_tokens=sync_tokens,
+        )
+
+    if not getattr(args, "watch", False):
+        report = _build_report()
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(render_stats(report, group_by=args.by))
+        return 0
+
+    if sys.stdout.isatty() and sys.stdin.isatty() and not getattr(args, "plain", False) and not args.json:
+        try:
+            outcome = run_hq_tui(
+                None,
+                fetch_bead_detail_fn=get_bead_detail,
+                ledger_factory=lambda: FactoryLedger(db_path=db_path),
+                active_gates_fn=load_gate_modes,
+                interval=args.interval,
+                source_fingerprint_fn=_source_fingerprint,
+                initial_tab="stats",
+                initial_since=args.since,
+                initial_group_by=args.by,
+                repo_filter=args.repo,
+                calibration_log=cal_log,
+                experiments_config_path=exp_cfg_path,
+                agy_brain_dir=agy_dir,
+                sync_tokens=sync_tokens,
+            )
+            if outcome == "reload":
+                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+            return 0
+        except curses.error:
+            pass
+
+    initial_fp = _source_fingerprint()
+    stop = threading.Event()
+    wake = threading.Event()
+    resized = threading.Event()
+    prev_sigwinch = None
+    install_sigwinch = hasattr(signal, "SIGWINCH") and threading.current_thread() is threading.main_thread()
+    if install_sigwinch:
+        prev_sigwinch = signal.getsignal(signal.SIGWINCH)
+
+        def _on_sigwinch(_signum: int, _frame: object) -> None:
+            resized.set()
+            wake.set()
+
+        signal.signal(signal.SIGWINCH, _on_sigwinch)
+
+    last_report: dict | None = None
+    last_ts: float | None = None
+    refresh_period = max(0.5, float(args.interval))
+    try:
+        while not stop.is_set():
+            wake.clear()
+            if _source_fingerprint() != initial_fp:
+                stop.set()
+                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+            now = time.monotonic()
+            resize_only = resized.is_set()
+            resized.clear()
+            if last_report is None or not resize_only or (last_ts is not None and now - last_ts >= refresh_period):
+                last_report = _build_report()
+                last_ts = time.monotonic()
+            if args.json:
+                rendered = json.dumps(last_report, indent=2)
+            else:
+                rendered = render_stats(last_report, group_by=args.by)
+            if sys.stdout.isatty():
+                term = _live_terminal_size((120, 24))
+                clamped = "\n".join(line[: max(1, term.columns)] for line in rendered.splitlines()[: max(1, term.lines)])
+                sys.stdout.write("\033[2J\033[H" + clamped)
+                sys.stdout.flush()
+            else:
+                print(rendered, flush=True)
+            wake.wait(timeout=refresh_period)
+    except KeyboardInterrupt:
+        stop.set()
+    finally:
+        stop.set()
+        if install_sigwinch and prev_sigwinch is not None:
+            signal.signal(signal.SIGWINCH, prev_sigwinch)
     return 0
 
 
@@ -850,6 +930,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("--experiments-config", help="Override path to experiments.json")
     p_stats.add_argument("--sync-tokens", dest="sync_tokens", action="store_true", default=None, help="Sync AGY/Jev tokens before reporting")
     p_stats.add_argument("--no-sync-tokens", dest="sync_tokens", action="store_false", help="Skip syncing AGY/Jev tokens")
+    p_stats.add_argument("--watch", action="store_true", help="Run live self-reloading interactive Stats TUI (or plain refresh loop)")
+    p_stats.add_argument("--interval", type=float, default=15.0, help="Refresh interval in seconds for --watch (default: 15.0)")
+    p_stats.add_argument("--plain", action="store_true", help="Force plain ANSI refresh loop instead of interactive curses TUI with --watch")
     p_stats.set_defaults(func=cmd_stats)
 
     p_cancel = sub.add_parser("cancel", help="Cancel a lane and record failure/token telemetry")

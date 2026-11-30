@@ -538,9 +538,10 @@ class FactoryController:
             return f"factory-ctl --db {shlex.quote(str(self.ledger.db_path))} {subcmd}"
         return f"factory-ctl {subcmd}"
 
-    def _known_hq_panes(self, workspace_id: str) -> tuple[set[str], set[str]]:
+    def _known_hq_panes(self, workspace_id: str) -> tuple[set[str], set[str], set[str]]:
         board_panes: set[str] = set()
         beads_panes: set[str] = set()
+        stats_panes: set[str] = set()
         for ev in self.ledger.list_events(kind="factory_up"):
             if str(ev.payload.get("workspace_id") or "") != workspace_id:
                 continue
@@ -550,7 +551,10 @@ class FactoryController:
             bep = ev.payload.get("beads_pane")
             if bep:
                 beads_panes.add(str(bep))
-        return board_panes, beads_panes
+            sp = ev.payload.get("stats_pane")
+            if sp:
+                stats_panes.add(str(sp))
+        return board_panes, beads_panes, stats_panes
 
     @staticmethod
     def _pane_title(pane: dict[str, Any]) -> str:
@@ -564,12 +568,20 @@ class FactoryController:
         return "beads-watch" in cls._pane_title(pane)
 
     @classmethod
+    def _pane_is_stats_watch(cls, pane: dict[str, Any], known_stats_panes: set[str]) -> bool:
+        pane_id = str(pane.get("pane_id") or "")
+        if pane_id and pane_id in known_stats_panes:
+            return True
+        title = cls._pane_title(pane)
+        return "factory-ctl" in title and "stats" in title
+
+    @classmethod
     def _pane_is_watch_board(cls, pane: dict[str, Any], known_board_panes: set[str]) -> bool:
         pane_id = str(pane.get("pane_id") or "")
         if pane_id and pane_id in known_board_panes:
             return True
         title = cls._pane_title(pane)
-        return "factory-ctl" in title and "watch" in title and "beads-watch" not in title
+        return "factory-ctl" in title and "watch" in title and "beads-watch" not in title and "stats" not in title
 
     def _ensure_beads_pane(
         self,
@@ -578,10 +590,12 @@ class FactoryController:
         cwd: str,
         ceo_pane: str | None = None,
     ) -> tuple[str | None, str | None]:
-        if len(panes) < 2 or len(panes) >= 3:
+        if len(panes) < 2 or len(panes) >= 4:
             return (None, None)
-        known_board, known_beads = self._known_hq_panes(workspace_id)
+        known_board, known_beads, known_stats = self._known_hq_panes(workspace_id)
         if any(self._pane_is_beads_tracker(p, known_beads) for p in panes if isinstance(p, dict)):
+            return (None, None)
+        if len(panes) >= 3 and not any(self._pane_is_stats_watch(p, known_stats) for p in panes if isinstance(p, dict)):
             return (None, None)
         board_pane: str | None = None
         for p in panes:
@@ -592,7 +606,7 @@ class FactoryController:
             for p in panes:
                 if isinstance(p, dict) and p.get("pane_id"):
                     pid = str(p["pane_id"])
-                    if pid != ceo_pane:
+                    if pid != ceo_pane and not self._pane_is_stats_watch(p, known_stats):
                         board_pane = pid
                         break
         if not board_pane:
@@ -602,6 +616,24 @@ class FactoryController:
         if beads_pane:
             self.herdr.pane_run(beads_pane, self._hq_command("beads-watch"))
         return (board_pane, beads_pane)
+
+    def _ensure_stats_pane(
+        self,
+        workspace_id: str,
+        panes: list[dict[str, Any]],
+        cwd: str,
+        ceo_pane: str | None = None,
+    ) -> str | None:
+        if not ceo_pane or len(panes) < 2 or len(panes) >= 4:
+            return None
+        _, _, known_stats = self._known_hq_panes(workspace_id)
+        if any(self._pane_is_stats_watch(p, known_stats) for p in panes if isinstance(p, dict)):
+            return None
+        stats_split = self.herdr.pane_split(ceo_pane, direction="down", cwd=cwd, focus=False)
+        stats_pane = _extract_pane_id(stats_split)
+        if stats_pane:
+            self.herdr.pane_run(stats_pane, self._hq_command("stats --watch"))
+        return stats_pane
 
     def up(self, hq_cwd: str | Path | None = None) -> dict[str, Any]:
         """Initialize singleton factory-hq workspace at top of list with CEO + live boards."""
@@ -623,6 +655,9 @@ class FactoryController:
                     ceo_settings = self._write_ceo_settings(hq_dir)
                     ceo_blocked, replayed_lanes = self._launch_ceo_in_pane(ceo_pane, ceo_settings)
                     board_pane, beads_pane = self._ensure_beads_pane(existing_hq, panes, cwd, ceo_pane=ceo_pane)
+                    if beads_pane:
+                        panes = [*panes, {"pane_id": beads_pane, "terminal_title_stripped": self._hq_command("beads-watch")}]
+                    stats_pane = self._ensure_stats_pane(existing_hq, panes, cwd, ceo_pane=ceo_pane)
                     payload: dict[str, Any] = {
                         "action": "recovered_ceo",
                         "workspace_id": existing_hq,
@@ -635,6 +670,8 @@ class FactoryController:
                     if beads_pane:
                         payload["board_pane"] = board_pane
                         payload["beads_pane"] = beads_pane
+                    if stats_pane:
+                        payload["stats_pane"] = stats_pane
                     self.ledger.record_event("factory_up", payload)
                     return dict(payload)
             ceo_pane = None
@@ -649,23 +686,23 @@ class FactoryController:
                 ceo_pane = str(panes[0]["pane_id"])
             board_pane, beads_pane = self._ensure_beads_pane(existing_hq, panes, cwd, ceo_pane=ceo_pane)
             if beads_pane:
-                self.ledger.record_event(
-                    "factory_up",
-                    {
-                        "action": "backfilled_beads",
-                        "workspace_id": existing_hq,
-                        "board_pane": board_pane,
-                        "beads_pane": beads_pane,
-                        "pinned_top": moved,
-                    },
-                )
-                return {
-                    "action": "backfilled_beads",
+                panes = [*panes, {"pane_id": beads_pane, "terminal_title_stripped": self._hq_command("beads-watch")}]
+            stats_pane = self._ensure_stats_pane(existing_hq, panes, cwd, ceo_pane=ceo_pane)
+            if beads_pane or stats_pane:
+                action = "backfilled_beads" if beads_pane else "backfilled_stats"
+                bf_payload: dict[str, Any] = {
+                    "action": action,
                     "workspace_id": existing_hq,
-                    "board_pane": board_pane,
-                    "beads_pane": beads_pane,
                     "pinned_top": moved,
                 }
+                if beads_pane:
+                    bf_payload["board_pane"] = board_pane
+                    bf_payload["beads_pane"] = beads_pane
+                if stats_pane:
+                    bf_payload["ceo_pane"] = ceo_pane
+                    bf_payload["stats_pane"] = stats_pane
+                self.ledger.record_event("factory_up", bf_payload)
+                return dict(bf_payload)
             return {
                 "action": "already_running",
                 "workspace_id": existing_hq,
@@ -685,6 +722,7 @@ class FactoryController:
         ceo_pane = _extract_pane_id(ws)
         board_pane = None
         beads_pane = None
+        stats_pane = None
         ceo_blocked = False
         replayed_lanes: list[str] = []
         if ceo_pane:
@@ -696,6 +734,10 @@ class FactoryController:
                 beads_pane = _extract_pane_id(beads_split)
                 if beads_pane:
                     self.herdr.pane_run(beads_pane, self._hq_command("beads-watch"))
+            stats_split = self.herdr.pane_split(ceo_pane, direction="down", cwd=cwd, focus=False)
+            stats_pane = _extract_pane_id(stats_split)
+            if stats_pane:
+                self.herdr.pane_run(stats_pane, self._hq_command("stats --watch"))
             ceo_blocked, replayed_lanes = self._launch_ceo_in_pane(ceo_pane, ceo_settings)
         self.ledger.record_event(
             "factory_up",
@@ -704,6 +746,7 @@ class FactoryController:
                 "ceo_pane": ceo_pane,
                 "board_pane": board_pane,
                 "beads_pane": beads_pane,
+                "stats_pane": stats_pane,
                 "ceo_settings": str(ceo_settings),
                 "ceo_blocked": ceo_blocked,
                 "pinned_top": pinned_top,
@@ -716,6 +759,7 @@ class FactoryController:
             "ceo_pane": ceo_pane,
             "board_pane": board_pane,
             "beads_pane": beads_pane,
+            "stats_pane": stats_pane,
             "ceo_settings": str(ceo_settings),
             "ceo_blocked": ceo_blocked,
             "pinned_top": pinned_top,
