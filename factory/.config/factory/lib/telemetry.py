@@ -178,6 +178,8 @@ def classify_failure_category(
         return "wiki_lock_timeout"
     if "herdr_pane_blocked" in text or "pane_blocked" in text or "pane blocked" in text:
         return "pane_blocked"
+    if "stale" in text or "watchdog" in text:
+        return "stale_idle"
     if "deliver" in text or "push" in text or "merge" in text or stg == "deliver":
         return "delivery_blocked"
     if st == "CLEANED" and stg != "done":

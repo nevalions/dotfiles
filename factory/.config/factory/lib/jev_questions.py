@@ -431,6 +431,7 @@ class FactoryJevRouter:
         repeat_error_count: int,
         last_progress_ms_ago: int | None,
         extensions_used: int,
+        active_override: bool | None = None,
     ) -> GateResult:
         recent = last_progress_ms_ago is not None and last_progress_ms_ago <= min(window_ms, 90_000)
 
@@ -473,7 +474,13 @@ class FactoryJevRouter:
                     cand = {"action": "escalate", "reason": "unsure_after_extension"}
             return cand, unsure, probs
 
-        return self._apply_mode("watchdog", incumbent, evaluate, {"lane_id": lane_id})
+        return self._apply_mode(
+            "watchdog",
+            incumbent,
+            evaluate,
+            {"lane_id": lane_id},
+            active_override=active_override,
+        )
 
     def gate3_escalation(
         self,

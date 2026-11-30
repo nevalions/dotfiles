@@ -59,6 +59,7 @@ ROTATE_AFTER_ROUND = 2
 CLEANUP_AUDIT_VERSION = 2
 CLEANUP_TRANSIENT_RETRY_S = 60.0
 CLEANUP_TRANSIENT_MAX_RETRIES = 2
+DEFAULT_WIKI_LOCK_STALE_SECONDS = 600.0
 
 CEO_HARD_DENY: tuple[str, ...] = (
     "write_file(*)",
@@ -281,6 +282,7 @@ class FactoryController:
         )
         self._sidebar_meta_cache: dict[str, tuple[str, str, float]] = {}
         self._lane_idle_since: dict[str, tuple[float, float]] = {}
+        self._lane_watchdog_extensions: dict[str, tuple[float, int]] = {}
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -492,14 +494,50 @@ class FactoryController:
                         "repair_rounds": lane.repair_rounds,
                     })
             elif lane.status == "NEEDS_CEO":
-                packets.append({
-                    "event": "BLOCKED",
-                    "lane_id": lane.lane_id,
-                    "stage": lane.stage,
-                    "blocker_path": str(fdir / "blocker.json"),
-                    "failure": lane.blocker_summary or "blocked",
-                    "needs_human": False,
-                })
+                wake_key = lane.last_ceo_wake_key or ""
+                if wake_key.startswith("stale:"):
+                    active_pane = (
+                        _agent_name("build", lane.lane_id)
+                        if lane.stage in ("implement", "deliver")
+                        else _agent_name("brain", lane.lane_id)
+                    )
+                    packets.append({
+                        "event": "STALE",
+                        "lane_id": lane.lane_id,
+                        "stage": lane.stage,
+                        "active_pane": active_pane,
+                        "failure": lane.blocker_summary or "stale_idle",
+                        "worktree_path": lane.worktree_path,
+                        "needs_human": False,
+                    })
+                else:
+                    pkt: dict[str, Any] = {
+                        "event": "BLOCKED",
+                        "lane_id": lane.lane_id,
+                        "stage": lane.stage,
+                        "blocker_path": str(fdir / "blocker.json"),
+                        "failure": lane.blocker_summary or "blocked",
+                        "needs_human": False,
+                    }
+                    if wake_key.startswith("deliver_ci:"):
+                        pkt["delivery_path"] = str(fdir / "delivery.json")
+                    packets.append(pkt)
+            elif lane.status == "WAIT_WIKI_LOCK":
+                info = self._inspect_wiki_lock()
+                if info and info["state"] in ("orphaned", "stale", "stale_external"):
+                    holder = str(info["holder"])
+                    packets.append({
+                        "event": "CONFLICT",
+                        "reason": f"wiki_lock_{info['state']}",
+                        "lane_id": lane.lane_id,
+                        "stage": lane.stage,
+                        "holder": holder,
+                        "lock_state": info["state"],
+                        "lock_age_seconds": int(info["age_seconds"]),
+                        "failure": info["reason"],
+                        "recommended": f"Run factory-ctl wiki-lock status; if {holder} is no longer active, run factory-ctl wiki-lock release --lane {holder}",
+                        "needs_human": False,
+                    })
         return packets
 
     def _launch_ceo_in_pane(self, ceo_pane: str, ceo_settings: Path) -> tuple[bool, list[str]]:
@@ -543,7 +581,7 @@ class FactoryController:
             else:
                 startup_prompt = (
                     f"Load role instructions from {ceo_prompt}. "
-                    "Stay idle until factory-ctl sends a BLOCKED, CONFLICT, or DONE packet."
+                    "Stay idle until factory-ctl sends a BLOCKED, STALE, CONFLICT, or DONE packet."
                 )
             self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
         return ceo_blocked, replayed_lanes
@@ -1250,8 +1288,10 @@ class FactoryController:
 
             nudge_target, nudge_text = self._resume_nudge(lane)
             if not startup_blocked and nudge_target and lane.status not in ("DONE", "CLEANED"):
-                if lane.status == "NEEDS_USER":
+                if lane.status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "WAIT_WIKI_LOCK"):
                     lane = self.ledger.update_lane(lane.lane_id, status="RUN", blocker_summary=None)
+                    self._lane_idle_since.pop(lane.lane_id, None)
+                    self._lane_watchdog_extensions.pop(lane.lane_id, None)
                 target_handle = nudge_target
                 if target_handle not in live_names and lane.brain_pane and target_handle.startswith("brain-"):
                     target_handle = lane.brain_pane
@@ -1565,103 +1605,14 @@ class FactoryController:
                 return lane
             cand_raw = read_json(fdir / "candidate.json") or {}
             checks = cand_raw.get("checks") if isinstance(cand_raw.get("checks"), list) else []
-            frozen = freeze_candidate(wt, lane.base_sha, checks=checks)
-            sha = str(frozen["candidate_sha256"])
-            checks_sha = _checks_digest(checks)
-            prev_sub = read_json(fdir / "review_submission.json") or {}
-            prev_sub_checks = str(prev_sub.get("checks_sha256") or "")
-            checks_changed = bool(prev_sub_checks) and checks_sha != prev_sub_checks
-            checks_all_passed = bool(checks) and all(
-                isinstance(c, dict) and c.get("exit_code") == 0 for c in checks
+            lane, _ = self._submit_candidate_for_review(
+                lane,
+                fdir=fdir,
+                wt=wt,
+                checks=checks,
+                from_stage="implement",
+                allow_checks_only=True,
             )
-            legacy_checks_rereview = (
-                not prev_sub_checks
-                and lane.repair_rounds > 0
-                and sha == lane.last_candidate_sha
-                and checks_all_passed
-                and (fdir / "review.md").is_file()
-            )
-            if sha != lane.last_candidate_sha or checks_changed or legacy_checks_rereview:
-                reason = "candidate_checks_refrozen" if sha == lane.last_candidate_sha else "candidate_frozen"
-                review_path = fdir / "review.md"
-                if review_path.is_file():
-                    review_path.replace(fdir / "review.prev.md")
-                write_json(
-                    fdir / "review_submission.json",
-                    {
-                        "candidate_sha256": sha,
-                        "checks_sha256": checks_sha,
-                        "submitted_at": time.time(),
-                    },
-                )
-                preflight_candidate(wt, expected_sha=sha, base_branch=lane.base_branch, write_artifact=True)
-                diff_text = (fdir / "diff.patch").read_text(encoding="utf-8", errors="replace")
-                task = read_json(fdir / "task.json") or {}
-                gate4 = self.jev.gate4_diff_risk(
-                    lane_id=lane.lane_id,
-                    candidate_sha=sha,
-                    issue={"id": lane.issue_id, "title": task.get("title", ""), "body": task.get("body", "")},
-                    diff_text=diff_text,
-                    changed_paths=list(frozen.get("files_changed", [])),
-                    computed=dict(frozen.get("computed", {})),
-                    active_override=self._jev_gate_override(lane, "diff_risk"),
-                )
-                write_json(fdir / "gate4.json", gate4.to_dict())
-                self.ledger.finish_open_agent_tasks(lane.lane_id, stage="implement", status="completed", outcome=reason)
-                if gate4.decision.get("needs_adversarial_review"):
-                    audit_task = self.ledger.start_agent_task(
-                        lane_id=lane.lane_id,
-                        role="adversarial",
-                        stage="review",
-                        action="cold_audit",
-                        attempt=lane.repair_rounds + 1,
-                        model=MODEL_BRAIN,
-                    )
-                    run_adversarial_review(wt, model=MODEL_BRAIN, effort="high", dry_run=self.dry_run)
-                    self.ledger.finish_agent_task(audit_task.id, status="completed", outcome="audit_written")
-                lane = self.ledger.update_lane(
-                    lane.lane_id,
-                    stage="review",
-                    status="RUN",
-                    last_candidate_sha=sha,
-                    blocker_summary=None,
-                )
-                self.ledger.record_event(
-                    "stage_transition",
-                    {
-                        "from_stage": "implement",
-                        "to_stage": "review",
-                        "status": "RUN",
-                        "candidate_sha256": sha,
-                        "adversarial_review": bool(gate4.decision.get("needs_adversarial_review")),
-                        "reason": reason,
-                    },
-                    lane_id=lane.lane_id,
-                )
-                rotated_brain = False
-                if lane.repair_rounds >= ROTATE_AFTER_ROUND and lane.brain_pane:
-                    lane, rotated_brain = self._rotate_pane(lane, "brain")
-                self.ledger.start_agent_task(
-                    lane_id=lane.lane_id,
-                    role="brain",
-                    stage="review",
-                    action="review",
-                    attempt=lane.repair_rounds + 1,
-                    model=MODEL_BRAIN,
-                    pane_id=lane.brain_pane,
-                )
-                if lane.brain_pane:
-                    brain_prompt = resolve_prompt_path(self.prompts_dir, "brain.md", prompt_variant=lane.prompt_variant)
-                    prompt = (
-                        f"Load {brain_prompt}. Read {fdir / 'preflight.json'} {fdir / 'diff.patch'} review"
-                        if rotated_brain
-                        else f"{fdir / 'preflight.json'} {fdir / 'diff.patch'} review"
-                    )
-                    self.herdr.agent_prompt(
-                        _agent_name("brain", lane.lane_id),
-                        prompt,
-                        wait=False,
-                    )
             return lane
 
         if lane.stage == "review":
@@ -1877,15 +1828,49 @@ class FactoryController:
 
         if lane.stage == "deliver":
             delivery = read_json(fdir / "delivery.json")
-            if delivery and delivery.get("status") == "delivered":
+            delivery_matches_candidate = bool(delivery) and (
+                not delivery.get("candidate_sha256")
+                or not lane.last_candidate_sha
+                or str(delivery.get("candidate_sha256")) == str(lane.last_candidate_sha)
+            )
+            if delivery_matches_candidate and delivery.get("status") == "delivered":
                 acquired, holder = self.ledger.acquire_lock("wiki", lane.lane_id)
                 if not acquired:
-                    return self.ledger.update_lane(
-                        lane.lane_id,
-                        status="WAIT_WIKI_LOCK",
-                        blocker_summary=f"wiki lock held by {holder}",
-                        failure_category="wiki_lock_timeout",
-                    )
+                    info = self._inspect_wiki_lock()
+                    if info and info["state"] in ("orphaned", "stale", "stale_external"):
+                        summary = f"wiki lock {info['state']}: held by {holder}"
+                    else:
+                        summary = f"wiki lock held by {holder}"
+                    if (
+                        lane.status != "WAIT_WIKI_LOCK"
+                        or lane.blocker_summary != summary
+                        or lane.failure_category != "wiki_lock_timeout"
+                    ):
+                        lane = self.ledger.update_lane(
+                            lane.lane_id,
+                            status="WAIT_WIKI_LOCK",
+                            blocker_summary=summary,
+                            failure_category="wiki_lock_timeout",
+                        )
+                    if info and info["state"] in ("orphaned", "stale", "stale_external"):
+                        wake_key = f"wiki_lock:{holder}:{int(info['acquired_at'])}:{info['state']}"
+                        packet = {
+                            "event": "CONFLICT",
+                            "reason": f"wiki_lock_{info['state']}",
+                            "lane_id": lane.lane_id,
+                            "stage": "deliver",
+                            "holder": holder,
+                            "lock_state": info["state"],
+                            "lock_age_seconds": int(info["age_seconds"]),
+                            "failure": info["reason"],
+                            "recommended": (
+                                f"Run factory-ctl wiki-lock status; if {holder} is no longer active, "
+                                f"run factory-ctl wiki-lock release --lane {holder}"
+                            ),
+                            "needs_human": False,
+                        }
+                        self._wake_ceo(lane, wake_key, packet, notify_user=False)
+                    return self.ledger.get_lane(lane.lane_id) or lane
                 self.ledger.finish_open_agent_tasks(lane.lane_id, stage="deliver", status="completed", outcome="delivered")
                 if lane.delivery_mode == "deliver":
                     merged_sha = str(delivery.get("merge_commit_sha") or delivery.get("commit_sha") or "").strip()
@@ -1920,7 +1905,32 @@ class FactoryController:
                     self.herdr.agent_prompt(_agent_name("brain", lane.lane_id), f"{fdir / 'delivery.json'} closeout", wait=False)
                 return lane
 
-            if delivery:
+            if (fdir / "candidate.json").exists() and not (
+                lane.build_pane and statuses.get(lane.build_pane) == "working"
+            ):
+                cand_raw = read_json(fdir / "candidate.json") or {}
+                cand_sha = str(cand_raw.get("candidate_sha256") or "").lower()
+                if cand_sha and cand_sha != str(lane.last_candidate_sha or "").lower():
+                    verdict = parse_review(wt)
+                    already_passed = bool(
+                        verdict is not None
+                        and verdict.verdict == "PASS"
+                        and verdict.candidate_sha256 == cand_sha
+                    )
+                    if not already_passed:
+                        checks = cand_raw.get("checks") if isinstance(cand_raw.get("checks"), list) else []
+                        lane, transitioned = self._submit_candidate_for_review(
+                            lane,
+                            fdir=fdir,
+                            wt=wt,
+                            checks=checks,
+                            from_stage="deliver",
+                            allow_checks_only=False,
+                        )
+                        if transitioned:
+                            return lane
+
+            if delivery_matches_candidate:
                 d_status = str(delivery.get("status") or "")
                 pr_num = delivery.get("pr_number")
                 ci_state = str(delivery.get("ci_state") or "pending")
@@ -1932,8 +1942,48 @@ class FactoryController:
                     failed_list = delivery.get("failed_checks") or []
                     detail = ", ".join(str(x) for x in failed_list[:2])
                     summary = f"PR #{pr_num} {d_status}" + (f": {detail}" if detail else "")
+                    commit_sha = str(
+                        delivery.get("commit_sha")
+                        or delivery.get("source_sha")
+                        or lane.last_candidate_sha
+                        or ""
+                    )
+                    wake_key = f"deliver_ci:{pr_num}:{d_status}:{commit_sha[:12]}"
+                    if lane.last_ceo_wake_key == wake_key:
+                        if lane.status in ("NEEDS_CEO", "NEEDS_USER"):
+                            return lane
+                        if lane.status == "RUN":
+                            return self._maybe_handle_stale_idle(lane, fdir=fdir, statuses=statuses)
                     if lane.blocker_summary != summary:
                         lane = self.ledger.update_lane(lane.lane_id, blocker_summary=summary)
+                    if lane.build_pane and statuses.get(lane.build_pane) == "working":
+                        return lane
+                    self.ledger.finish_open_agent_tasks(lane.lane_id, stage="deliver", status="blocked", outcome=d_status)
+                    failure_cat = classify_failure_category(summary, stage="deliver", status="NEEDS_CEO")
+                    lane = self.ledger.update_lane(
+                        lane.lane_id,
+                        status="NEEDS_CEO",
+                        blocker_summary=summary,
+                        failure_category=failure_cat,
+                    )
+                    self._collect_lane_tokens_best_effort(lane)
+                    self._lane_idle_since.pop(lane.lane_id, None)
+                    self._lane_watchdog_extensions.pop(lane.lane_id, None)
+                    packet = {
+                        "event": "BLOCKED",
+                        "reason": d_status,
+                        "lane_id": lane.lane_id,
+                        "stage": "deliver",
+                        "delivery_path": str(fdir / "delivery.json"),
+                        "pr_number": pr_num,
+                        "pr_url": str(delivery.get("pr_url") or "") or None,
+                        "commit_sha": commit_sha or None,
+                        "failed_checks": list(failed_list),
+                        "failure": summary,
+                        "needs_human": False,
+                    }
+                    self._wake_ceo(lane, wake_key, packet, notify_user=False)
+                    return self.ledger.get_lane(lane.lane_id) or lane
                 elif (
                     d_status == "pushed_branch"
                     and lane.delivery_style == "pr_ci"
@@ -2005,7 +2055,7 @@ class FactoryController:
                 )
                 return self.ledger.get_lane(lane.lane_id) or lane
 
-        return lane
+        return self._maybe_handle_stale_idle(lane, fdir=fdir, statuses=statuses)
 
     def approve_done(self, target: str) -> dict[str, Any]:
         """Record HQ approval for a DONE lane and nudge Orchestrator (or Brain in 2-pane) to close the Bead."""
@@ -2239,6 +2289,275 @@ class FactoryController:
         )
         return self.ledger.get_lane(lane.lane_id) or lane
 
+    def _submit_candidate_for_review(
+        self,
+        lane: LaneRecord,
+        *,
+        fdir: Path,
+        wt: Path,
+        checks: list[Any],
+        from_stage: str,
+        allow_checks_only: bool,
+    ) -> tuple[LaneRecord, bool]:
+        frozen = freeze_candidate(wt, lane.base_sha, checks=checks)
+        sha = str(frozen["candidate_sha256"])
+        checks_sha = _checks_digest(checks)
+        prev_sub = read_json(fdir / "review_submission.json") or {}
+        prev_sub_checks = str(prev_sub.get("checks_sha256") or "")
+        checks_changed = allow_checks_only and bool(prev_sub_checks) and checks_sha != prev_sub_checks
+        checks_all_passed = bool(checks) and all(
+            isinstance(c, dict) and c.get("exit_code") == 0 for c in checks
+        )
+        legacy_checks_rereview = (
+            allow_checks_only
+            and not prev_sub_checks
+            and lane.repair_rounds > 0
+            and sha == lane.last_candidate_sha
+            and checks_all_passed
+            and (fdir / "review.md").is_file()
+        )
+        if not (sha != lane.last_candidate_sha or checks_changed or legacy_checks_rereview):
+            return lane, False
+        reason = "candidate_checks_refrozen" if sha == lane.last_candidate_sha else "candidate_frozen"
+        review_path = fdir / "review.md"
+        if review_path.is_file():
+            review_path.replace(fdir / "review.prev.md")
+        delivery_path = fdir / "delivery.json"
+        if delivery_path.is_file():
+            prev_delivery = read_json(delivery_path) or {}
+            if prev_delivery.get("status") != "delivered":
+                delivery_path.replace(fdir / "delivery.prev.json")
+        write_json(
+            fdir / "review_submission.json",
+            {
+                "candidate_sha256": sha,
+                "checks_sha256": checks_sha,
+                "submitted_at": time.time(),
+            },
+        )
+        preflight_candidate(wt, expected_sha=sha, base_branch=lane.base_branch, write_artifact=True)
+        diff_text = (fdir / "diff.patch").read_text(encoding="utf-8", errors="replace")
+        task = read_json(fdir / "task.json") or {}
+        gate4 = self.jev.gate4_diff_risk(
+            lane_id=lane.lane_id,
+            candidate_sha=sha,
+            issue={"id": lane.issue_id, "title": task.get("title", ""), "body": task.get("body", "")},
+            diff_text=diff_text,
+            changed_paths=list(frozen.get("files_changed", [])),
+            computed=dict(frozen.get("computed", {})),
+            active_override=self._jev_gate_override(lane, "diff_risk"),
+        )
+        write_json(fdir / "gate4.json", gate4.to_dict())
+        self.ledger.finish_open_agent_tasks(lane.lane_id, stage=from_stage, status="completed", outcome=reason)
+        if gate4.decision.get("needs_adversarial_review"):
+            audit_task = self.ledger.start_agent_task(
+                lane_id=lane.lane_id,
+                role="adversarial",
+                stage="review",
+                action="cold_audit",
+                attempt=lane.repair_rounds + 1,
+                model=MODEL_BRAIN,
+            )
+            run_adversarial_review(wt, model=MODEL_BRAIN, effort="high", dry_run=self.dry_run)
+            self.ledger.finish_agent_task(audit_task.id, status="completed", outcome="audit_written")
+        lane = self.ledger.update_lane(
+            lane.lane_id,
+            stage="review",
+            status="RUN",
+            last_candidate_sha=sha,
+            blocker_summary=None,
+        )
+        self.ledger.record_event(
+            "stage_transition",
+            {
+                "from_stage": from_stage,
+                "to_stage": "review",
+                "status": "RUN",
+                "candidate_sha256": sha,
+                "adversarial_review": bool(gate4.decision.get("needs_adversarial_review")),
+                "reason": reason,
+            },
+            lane_id=lane.lane_id,
+        )
+        rotated_brain = False
+        if lane.repair_rounds >= ROTATE_AFTER_ROUND and lane.brain_pane:
+            lane, rotated_brain = self._rotate_pane(lane, "brain")
+        self.ledger.start_agent_task(
+            lane_id=lane.lane_id,
+            role="brain",
+            stage="review",
+            action="review",
+            attempt=lane.repair_rounds + 1,
+            model=MODEL_BRAIN,
+            pane_id=lane.brain_pane,
+        )
+        if lane.brain_pane:
+            brain_prompt = resolve_prompt_path(self.prompts_dir, "brain.md", prompt_variant=lane.prompt_variant)
+            prompt = (
+                f"Load {brain_prompt}. Read {fdir / 'preflight.json'} {fdir / 'diff.patch'} review"
+                if rotated_brain
+                else f"{fdir / 'preflight.json'} {fdir / 'diff.patch'} review"
+            )
+            self.herdr.agent_prompt(
+                _agent_name("brain", lane.lane_id),
+                prompt,
+                wait=False,
+            )
+        self._lane_idle_since.pop(lane.lane_id, None)
+        self._lane_watchdog_extensions.pop(lane.lane_id, None)
+        return lane, True
+
+    def _inspect_wiki_lock(
+        self,
+        *,
+        wall_now: float | None = None,
+        stale_after: float | None = None,
+    ) -> dict[str, Any] | None:
+        lock = self.ledger.lock_status("wiki")
+        if not lock:
+            return None
+        now = time.time() if wall_now is None else wall_now
+        threshold = self._wiki_lock_stale_threshold() if stale_after is None else stale_after
+        holder = str(lock.get("holder") or "")
+        acquired_at = float(lock.get("acquired_at") or now)
+        age_seconds = max(0.0, now - acquired_at)
+        holder_lane = self.ledger.get_lane(holder) if holder else None
+        if holder_lane is not None:
+            if (
+                holder_lane.status in ("DONE", "CLEANED", "CANCELLED")
+                or holder_lane.stage != "closeout"
+                or not Path(holder_lane.worktree_path).exists()
+            ):
+                state = "orphaned"
+                reason = (
+                    f"wiki lock held by {holder} (lane {holder_lane.stage}/{holder_lane.status}, "
+                    f"age {int(age_seconds)}s)"
+                )
+            elif age_seconds >= threshold:
+                state = "stale"
+                reason = f"wiki lock held by {holder} in closeout for {int(age_seconds)}s (>= {int(threshold)}s)"
+            else:
+                state = "active"
+                reason = f"wiki lock held by {holder} in closeout ({int(age_seconds)}s)"
+        else:
+            if age_seconds >= threshold:
+                state = "stale_external"
+                reason = f"wiki lock held by external holder {holder} for {int(age_seconds)}s (>= {int(threshold)}s)"
+            else:
+                state = "active_external"
+                reason = f"wiki lock held by external holder {holder} ({int(age_seconds)}s)"
+        return {
+            "holder": holder,
+            "acquired_at": acquired_at,
+            "age_seconds": age_seconds,
+            "state": state,
+            "reason": reason,
+        }
+
+    def _track_lane_idle_seconds(
+        self,
+        lane: LaneRecord,
+        *,
+        statuses: dict[str, str],
+        mono_now: float | None = None,
+    ) -> tuple[float | None, bool, bool]:
+        now = time.monotonic() if mono_now is None else mono_now
+        pane_sts = [
+            statuses[pid]
+            for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
+            if pid and pid in statuses
+        ]
+        has_blocked_pane = any(st == "blocked" for st in pane_sts)
+        all_idle = bool(pane_sts) and all(st == "idle" for st in pane_sts)
+        if lane.status != "RUN" or not all_idle or has_blocked_pane:
+            self._lane_idle_since.pop(lane.lane_id, None)
+            return None, all_idle, has_blocked_pane
+        prev_idle = self._lane_idle_since.get(lane.lane_id)
+        if prev_idle is not None and prev_idle[0] == lane.updated_at:
+            return max(0.0, now - prev_idle[1]), True, False
+        self._lane_idle_since[lane.lane_id] = (lane.updated_at, now)
+        return 0.0, True, False
+
+    def _maybe_handle_stale_idle(
+        self,
+        lane: LaneRecord,
+        *,
+        fdir: Path,
+        statuses: dict[str, str],
+    ) -> LaneRecord:
+        if lane.status != "RUN" or lane.stage not in ("plan", "implement", "review", "deliver", "closeout"):
+            return lane
+        stale_after = self._stale_idle_threshold()
+        idle_seconds, _all_idle, _has_blocked = self._track_lane_idle_seconds(lane, statuses=statuses)
+        if idle_seconds is None or idle_seconds < stale_after:
+            return lane
+        ext_entry = self._lane_watchdog_extensions.get(lane.lane_id)
+        extensions_used = ext_entry[1] if ext_entry is not None and ext_entry[0] == lane.updated_at else 0
+        repeat_error_count = max(lane.repair_rounds, max(lane.finding_counts.values(), default=0))
+        gate2 = self.jev.gate2_watchdog(
+            lane_id=lane.lane_id,
+            window_ms=int(stale_after * 1000),
+            output_events=0,
+            file_changes=0,
+            repeat_error_count=repeat_error_count,
+            last_progress_ms_ago=int(idle_seconds * 1000),
+            extensions_used=extensions_used,
+            active_override=self._jev_gate_override(lane, "watchdog"),
+        )
+        action = str(gate2.decision.get("action") or "escalate")
+        reason = str(gate2.decision.get("reason") or "watchdog")
+        self.ledger.record_event(
+            "watchdog_decision",
+            {
+                "stage": lane.stage,
+                "idle_seconds": idle_seconds,
+                "extensions_used": extensions_used,
+                "decision": gate2.decision,
+                "active": gate2.active,
+                "lane_updated_at": lane.updated_at,
+            },
+            lane_id=lane.lane_id,
+        )
+        if action == "extend":
+            self._lane_watchdog_extensions[lane.lane_id] = (lane.updated_at, extensions_used + 1)
+            self._lane_idle_since[lane.lane_id] = (lane.updated_at, time.monotonic())
+            return lane
+        notify_user = action == "escalate" and reason == "extension_limit"
+        new_status = "NEEDS_USER" if notify_user else "NEEDS_CEO"
+        wake_key = f"stale:{lane.stage}:{int(lane.updated_at * 1000)}"
+        active_pane = (
+            _agent_name("build", lane.lane_id)
+            if lane.stage in ("implement", "deliver")
+            else _agent_name("brain", lane.lane_id)
+        )
+        summary = f"Stale in {lane.stage} ({int(idle_seconds)}s idle; watchdog={action}:{reason})"
+        if lane.blocker_summary and not lane.blocker_summary.startswith("Stale in "):
+            summary = f"{summary} | {lane.blocker_summary}"
+        self.ledger.finish_open_agent_tasks(lane.lane_id, status="blocked", outcome="stale_idle")
+        lane = self.ledger.update_lane(
+            lane.lane_id,
+            status=new_status,
+            blocker_summary=summary,
+            failure_category="stale_idle",
+        )
+        self._collect_lane_tokens_best_effort(lane)
+        self._lane_idle_since.pop(lane.lane_id, None)
+        self._lane_watchdog_extensions.pop(lane.lane_id, None)
+        packet = {
+            "event": "STALE",
+            "lane_id": lane.lane_id,
+            "stage": lane.stage,
+            "idle_seconds": int(idle_seconds),
+            "active_pane": active_pane,
+            "watchdog_action": action,
+            "watchdog_reason": reason,
+            "failure": summary,
+            "worktree_path": lane.worktree_path,
+            "needs_human": notify_user,
+        }
+        self._wake_ceo(lane, wake_key, packet, notify_user=notify_user)
+        return self.ledger.get_lane(lane.lane_id) or lane
+
     @staticmethod
     def _stale_idle_threshold() -> float:
         raw = os.environ.get("FACTORY_STALE_IDLE_SECONDS", "").strip()
@@ -2250,6 +2569,18 @@ class FactoryController:
             except ValueError:
                 pass
         return SIDEBAR_STALE_IDLE_SECONDS
+
+    @staticmethod
+    def _wiki_lock_stale_threshold() -> float:
+        raw = os.environ.get("FACTORY_WIKI_LOCK_STALE_SECONDS", "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+        return DEFAULT_WIKI_LOCK_STALE_SECONDS
 
     def _publish_sidebar_stats(self, *, agent_statuses: dict[str, str] | None = None) -> None:
         if not self.dry_run and not self.herdr.is_inside_herdr():
@@ -2295,23 +2626,11 @@ class FactoryController:
                 if lane.status in ("CLEANED", "CANCELLED") or not lane.workspace_id:
                     continue
                 active_ids.add(lane.lane_id)
-                pane_sts = [
-                    statuses[pid]
-                    for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
-                    if pid and pid in statuses
-                ]
-                has_blocked_pane = any(st == "blocked" for st in pane_sts)
-                all_idle = bool(pane_sts) and all(st == "idle" for st in pane_sts)
-                idle_seconds: float | None = None
-                if lane.status == "RUN" and all_idle and not has_blocked_pane:
-                    prev_idle = self._lane_idle_since.get(lane.lane_id)
-                    if prev_idle is not None and prev_idle[0] == lane.updated_at:
-                        idle_seconds = max(0.0, now - prev_idle[1])
-                    else:
-                        self._lane_idle_since[lane.lane_id] = (lane.updated_at, now)
-                        idle_seconds = 0.0
-                else:
-                    self._lane_idle_since.pop(lane.lane_id, None)
+                idle_seconds, _all_idle, has_blocked_pane = self._track_lane_idle_seconds(
+                    lane,
+                    statuses=statuses,
+                    mono_now=now,
+                )
 
                 token_name, text = format_lane_sidebar_badge(
                     lane,

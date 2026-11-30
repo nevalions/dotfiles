@@ -5074,5 +5074,279 @@ apps:
         self.assertIn("release_action", actions_c)
 
 
+class TestStaleIdleAndDeliverDeadEnds(unittest.TestCase):
+    def _init_repo(self, root: Path) -> None:
+        def git(*args: str) -> None:
+            subprocess.run(["git", *args], cwd=str(root), check=True, capture_output=True, text=True)
+
+        root.mkdir(parents=True, exist_ok=True)
+        git("init", "-b", "main")
+        git("config", "user.name", "linroot")
+        git("config", "user.email", "nevalions@gmail.com")
+        (root / "AGENTS.md").write_text("This repo has no CI, intentionally.\n", encoding="utf-8")
+        (root / ".gitignore").write_text(".factory/\n", encoding="utf-8")
+        (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+        git("add", "AGENTS.md", ".gitignore", "app.py")
+        git("commit", "-m", "chore: initial commit")
+
+    def _spawn_lane(self, base: Path, issue_id: str, *, probs: dict[str, float | None] | None = None):
+        repo = base / "repo"
+        wt_dir = base / "worktrees"
+        self._init_repo(repo)
+        jev, sink = _make_stub_jev(probs or {})
+        herdr = FakeHerdr()
+        ledger = FactoryLedger(db_path=base / "state.db")
+        router = FactoryJevRouter(
+            jev_client=jev,
+            sink=sink,
+            active_gates={"watchdog": True},
+        )
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            jev=router,
+            prompts_dir=PROMPTS_DIR,
+            dry_run=True,
+        )
+        lane = ctl.spawn(repo, issue_id, title=f"Task {issue_id}", worktree_base_dir=wt_dir)
+        return ctl, ledger, herdr, lane
+
+    def test_gate2_watchdog_active_override_and_classify_stale_idle(self) -> None:
+        jev, sink = _make_stub_jev({"is_making_progress": 0.9, "is_repeating_same_failure": 0.1})
+        router = FactoryJevRouter(jev_client=jev, sink=sink, active_gates={"watchdog": False})
+        res = router.gate2_watchdog(
+            lane_id="l-1",
+            window_ms=300000,
+            output_events=0,
+            file_changes=0,
+            repeat_error_count=0,
+            last_progress_ms_ago=60000,
+            extensions_used=0,
+            active_override=True,
+        )
+        self.assertTrue(res.active)
+        self.assertEqual(res.decision["action"], "extend")
+
+        self.assertEqual(classify_failure_category("Stale in deliver (320s idle)", stage="deliver", status="NEEDS_CEO"), "stale_idle")
+        self.assertEqual(classify_failure_category("watchdog timeout", stage="implement", status="NEEDS_CEO"), "stale_idle")
+        self.assertEqual(classify_failure_category("PR #29 ci_failed: lint", stage="deliver", status="NEEDS_CEO"), "delivery_blocked")
+        self.assertEqual(classify_failure_category("herdr_pane_blocked", stage="deliver", status="NEEDS_CEO"), "pane_blocked")
+
+    def test_stale_idle_extend_wake_ceo_and_extension_limit_user_escalation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-stale-") as td:
+            base = Path(td)
+            ctl, ledger, herdr, lane = self._spawn_lane(
+                base,
+                "stale-1",
+                probs={"is_making_progress": 0.1, "is_repeating_same_failure": 0.1},
+            )
+            statuses = {lane.brain_pane: "idle", lane.build_pane: "working"}
+            with mock.patch.dict(os.environ, {"FACTORY_STALE_IDLE_SECONDS": "10"}):
+                with mock.patch("lib.controller.time.monotonic", return_value=100.0):
+                    ctl.process_lane(lane, agent_statuses=statuses)
+                self.assertNotIn(lane.lane_id, ctl._lane_idle_since)
+
+                idle_statuses = {lane.brain_pane: "idle", lane.build_pane: "idle"}
+                with mock.patch("lib.controller.time.monotonic", return_value=100.0):
+                    cur = ctl.process_lane(lane, agent_statuses=idle_statuses)
+                self.assertEqual(cur.status, "RUN")
+
+                with mock.patch("lib.controller.time.monotonic", return_value=115.0):
+                    cur = ctl.process_lane(cur, agent_statuses=idle_statuses)
+
+            self.assertEqual(cur.status, "NEEDS_CEO")
+            self.assertEqual(cur.failure_category, "stale_idle")
+            self.assertIn("Stale in plan", cur.blocker_summary or "")
+            ceo_prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(len(ceo_prompts), 1)
+            self.assertIn('"event": "STALE"', ceo_prompts[0][1][1])
+            self.assertIn(f'"active_pane": "brain-{lane.lane_id}"', ceo_prompts[0][1][1])
+            self.assertFalse(any(c[0] == "notification_show" for c in herdr.calls))
+
+            replayed = ctl._collect_pending_ceo_packets()
+            stale_pkts = [p for p in replayed if p["lane_id"] == lane.lane_id]
+            self.assertEqual(len(stale_pkts), 1)
+            self.assertEqual(stale_pkts[0]["event"], "STALE")
+            self.assertEqual(stale_pkts[0]["active_pane"], f"brain-{lane.lane_id}")
+
+            resumed = ctl.resume(lane.lane_id)
+            self.assertEqual(resumed["lane"]["status"], "RUN")
+            self.assertIsNone(resumed["lane"]["blocker_summary"])
+
+            cur = ledger.get_lane(lane.lane_id)
+            cur_idle_statuses = {p: "idle" for p in (cur.orch_pane, cur.brain_pane, cur.build_pane) if p}
+            ctl._lane_watchdog_extensions[lane.lane_id] = (cur.updated_at, 2)
+            ctl._lane_idle_since[lane.lane_id] = (cur.updated_at, 100.0)
+            herdr.calls.clear()
+            with mock.patch.dict(os.environ, {"FACTORY_STALE_IDLE_SECONDS": "10"}):
+                with mock.patch("lib.controller.time.monotonic", return_value=120.0):
+                    cur = ctl.process_lane(cur, agent_statuses=cur_idle_statuses)
+            self.assertEqual(cur.status, "NEEDS_USER")
+            self.assertEqual(cur.failure_category, "stale_idle")
+            self.assertTrue(any(c[0] == "notification_show" for c in herdr.calls))
+
+    def test_stale_idle_extend_resets_timer_without_waking_ceo(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-extend-") as td:
+            base = Path(td)
+            ctl, ledger, herdr, lane = self._spawn_lane(base, "ext-1")
+            idle_statuses = {lane.brain_pane: "idle", lane.build_pane: "idle"}
+            with mock.patch.object(
+                ctl.jev,
+                "gate2_watchdog",
+                return_value=mock.Mock(decision={"action": "extend", "reason": "test_extend"}, active=True),
+            ):
+                with mock.patch.dict(os.environ, {"FACTORY_STALE_IDLE_SECONDS": "10"}):
+                    with mock.patch("lib.controller.time.monotonic", return_value=200.0):
+                        cur = ctl.process_lane(lane, agent_statuses=idle_statuses)
+                    with mock.patch("lib.controller.time.monotonic", return_value=215.0):
+                        cur = ctl.process_lane(cur, agent_statuses=idle_statuses)
+            self.assertEqual(cur.status, "RUN")
+            self.assertEqual(ctl._lane_watchdog_extensions[lane.lane_id][1], 1)
+            self.assertEqual(ctl._lane_idle_since[lane.lane_id][1], 215.0)
+            self.assertFalse(any(c[0] == "agent_prompt" and c[1][0] == "ceo" for c in herdr.calls))
+
+    def test_deliver_ci_failed_escalates_when_build_idle_and_replays(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-deliver-ci-") as td:
+            base = Path(td)
+            ctl, ledger, herdr, lane = self._spawn_lane(base, "ci-1")
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            lane = ledger.update_lane(lane.lane_id, stage="deliver", status="RUN", last_candidate_sha="abc123def456")
+            write_json(
+                fdir / "delivery.json",
+                {
+                    "status": "ci_failed",
+                    "pr_number": 42,
+                    "pr_url": "https://git.example/pulls/42",
+                    "commit_sha": "abc123def456",
+                    "failed_checks": ["CI / lint", "CI / test"],
+                },
+            )
+            herdr.calls.clear()
+            cur = ctl.process_lane(lane, agent_statuses={lane.build_pane: "working", lane.brain_pane: "idle"})
+            self.assertEqual(cur.status, "RUN")
+            self.assertFalse(any(c[0] == "agent_prompt" and c[1][0] == "ceo" for c in herdr.calls))
+
+            cur = ctl.process_lane(cur, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+            self.assertEqual(cur.status, "NEEDS_CEO")
+            self.assertEqual(cur.failure_category, "delivery_blocked")
+            self.assertIn("PR #42 ci_failed", cur.blocker_summary or "")
+            ceo_prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(len(ceo_prompts), 1)
+            self.assertIn('"event": "BLOCKED"', ceo_prompts[0][1][1])
+            self.assertIn('"delivery_path":', ceo_prompts[0][1][1])
+
+            cur = ctl.process_lane(cur, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+            self.assertEqual(len([c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]), 1)
+
+            replayed = [p for p in ctl._collect_pending_ceo_packets() if p["lane_id"] == lane.lane_id]
+            self.assertEqual(len(replayed), 1)
+            self.assertEqual(replayed[0]["event"], "BLOCKED")
+            self.assertIn("delivery_path", replayed[0])
+
+            resumed = ctl.resume(lane.lane_id)
+            self.assertEqual(resumed["lane"]["status"], "RUN")
+            self.assertIsNone(resumed["lane"]["blocker_summary"])
+            after_resume = ledger.get_lane(lane.lane_id)
+            after_resume_statuses = {
+                p: "idle" for p in (after_resume.orch_pane, after_resume.brain_pane, after_resume.build_pane) if p
+            }
+            with mock.patch.dict(os.environ, {"FACTORY_STALE_IDLE_SECONDS": "300"}):
+                with mock.patch("lib.controller.time.monotonic", return_value=100.0):
+                    after_tick = ctl.process_lane(after_resume, agent_statuses=after_resume_statuses)
+            self.assertEqual(after_tick.status, "RUN")
+            self.assertIsNone(after_tick.blocker_summary)
+
+    def test_deliver_refrozen_candidate_transitions_to_review(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-deliver-refreeze-") as td:
+            base = Path(td)
+            ctl, ledger, herdr, lane = self._spawn_lane(base, "refreeze-1")
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (wt / "app.py").write_text("x = 2\n", encoding="utf-8")
+            first = freeze_candidate(wt, lane.base_sha, checks=[{"command": "true", "exit_code": 0}])
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {first['candidate_sha256']}\nVERDICT: PASS\n",
+                encoding="utf-8",
+            )
+            write_json(fdir / "delivery.json", {"status": "ci_failed", "pr_number": 7, "candidate_sha256": first["candidate_sha256"]})
+            lane = ledger.update_lane(
+                lane.lane_id,
+                stage="deliver",
+                status="RUN",
+                last_candidate_sha=first["candidate_sha256"],
+            )
+
+            (wt / "app.py").write_text("x = 3\n", encoding="utf-8")
+            second = freeze_candidate(wt, lane.base_sha, checks=[{"command": "true", "exit_code": 0}])
+            self.assertNotEqual(second["candidate_sha256"], first["candidate_sha256"])
+
+            herdr.calls.clear()
+            cur = ctl.process_lane(lane, agent_statuses={lane.build_pane: "working", lane.brain_pane: "idle"})
+            self.assertEqual(cur.stage, "deliver")
+
+            cur = ctl.process_lane(cur, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+            self.assertEqual(cur.stage, "review")
+            self.assertEqual(cur.status, "RUN")
+            self.assertEqual(cur.last_candidate_sha, second["candidate_sha256"])
+            self.assertTrue((fdir / "review.prev.md").is_file())
+            self.assertFalse((fdir / "review.md").is_file())
+            self.assertTrue((fdir / "delivery.prev.json").is_file())
+            self.assertFalse((fdir / "delivery.json").is_file())
+            brain_prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == f"brain-{lane.lane_id}"]
+            self.assertEqual(len(brain_prompts), 1)
+
+    def test_wiki_lock_orphaned_and_stale_external_conflict_alerts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-wikilock-") as td:
+            base = Path(td)
+            ctl, ledger, herdr, lane = self._spawn_lane(base, "wl-1")
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            lane = ledger.update_lane(lane.lane_id, stage="deliver", status="RUN", last_candidate_sha="sha-wl")
+            write_json(fdir / "delivery.json", {"status": "delivered", "candidate_sha256": "sha-wl"})
+
+            ledger.acquire_lock("wiki", "external-job")
+            with mock.patch.dict(os.environ, {"FACTORY_WIKI_LOCK_STALE_SECONDS": "600"}):
+                cur = ctl.process_lane(lane, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+                self.assertEqual(cur.status, "WAIT_WIKI_LOCK")
+                self.assertFalse(any(c[0] == "agent_prompt" and c[1][0] == "ceo" for c in herdr.calls))
+                prev_updated = cur.updated_at
+                cur2 = ctl.process_lane(cur, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+                self.assertEqual(cur2.updated_at, prev_updated)
+
+            lock_acquired = float(ledger.lock_status("wiki")["acquired_at"])
+            with mock.patch.dict(os.environ, {"FACTORY_WIKI_LOCK_STALE_SECONDS": "0.001"}):
+                with mock.patch("lib.controller.time.time", return_value=lock_acquired + 10.0):
+                    cur3 = ctl.process_lane(cur2, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+                    replayed = [p for p in ctl._collect_pending_ceo_packets() if p["lane_id"] == lane.lane_id]
+                stale_updated = cur3.updated_at
+                with mock.patch("lib.controller.time.time", return_value=lock_acquired + 25.0):
+                    cur3_repeat = ctl.process_lane(cur3, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+            self.assertEqual(cur3.status, "WAIT_WIKI_LOCK")
+            self.assertEqual(cur3.blocker_summary, "wiki lock stale_external: held by external-job")
+            self.assertEqual(cur3_repeat.updated_at, stale_updated)
+            ceo_prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(len(ceo_prompts), 1)
+            self.assertIn('"event": "CONFLICT"', ceo_prompts[0][1][1])
+
+            self.assertEqual(len(replayed), 1)
+            self.assertEqual(replayed[0]["event"], "CONFLICT")
+
+            ledger.release_lock("wiki", "external-job")
+            orphan_repo = base / "orphan-repo"
+            self._init_repo(orphan_repo)
+            orphan_lane = ctl.spawn(orphan_repo, "orphan-holder", title="Orphan", worktree_base_dir=base / "wt-orphan")
+            ledger.update_lane(orphan_lane.lane_id, stage="done", status="DONE")
+            ledger.acquire_lock("wiki", orphan_lane.lane_id)
+            orphan_info = ctl._inspect_wiki_lock(wall_now=lock_acquired + 30.0)
+            self.assertIsNotNone(orphan_info)
+            self.assertEqual(orphan_info["state"], "orphaned")
+            ledger.release_lock("wiki", orphan_lane.lane_id)
+
+            cur4 = ctl.process_lane(cur3_repeat, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+            self.assertEqual(cur4.stage, "closeout")
+            self.assertEqual(cur4.status, "RUN")
+
+
 if __name__ == "__main__":
     unittest.main()
