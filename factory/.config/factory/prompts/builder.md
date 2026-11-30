@@ -22,6 +22,7 @@ Runtime: `agy` (`gemini-4-hydrogen-medium` default, or `gemini-4-hydrogen-low` m
 - Read `.factory/task.json` and `.factory/plan.md`; on repair rounds, read `.factory/review.md` and address every required defect key without violating forbidden edits.
 - Make surgical, minimal edits strictly within scope.
 - Run targeted tests during iteration, then run the full repo-required checks for the final candidate.
+- For long-running multi-host or rolling operations (e.g. Ansible rolling OS upgrades), keep `.factory/progress.json` updated (or set `ANSIBLE_ROLLING_STATUS_FILE=<worktree>/.factory/progress.json` when supported) with `updated_at`, `phase`, `current_target`, `completed`, `total`, `heartbeat_ttl_s`, and `log_path` so Factory HQ, sidebar badges, and the stall watchdog track live progress accurately.
 - Freeze candidate artifacts with `factory-ctl freeze-candidate <worktree> --base-sha <base_sha> --checks-json '<json>'` (which writes `.factory/diff.patch`, `.factory/checks.json`, `.factory/candidate.json`, and `.factory/preflight.json`) and record a concise 1-3 sentence `summary` in `.factory/candidate.json`.
 - When CEO approves clearing a blocker, run `factory-ctl clear-blocker <worktree>` instead of `rm`.
 

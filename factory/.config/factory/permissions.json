@@ -17,6 +17,7 @@
       "command(herdr worktree list)",
       "command(herdr notification show)",
       "command(factory-ctl status)",
+      "command(factory-ctl progress)",
       "command(factory-ctl policy)",
       "command(factory-ctl preflight)",
       "command(factory-ctl ci-logs)",

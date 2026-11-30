@@ -34,6 +34,7 @@ from .jev_questions import (
     FactoryJevRouter,
 )
 from .ledger import FactoryLedger, LaneRecord, PiTeamRunAdapter
+from .progress import ProgressSnapshot, resolve_lane_progress
 from .releases import ReleaseWatcher
 from .repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy
 from .stats import (
@@ -285,6 +286,7 @@ class FactoryController:
         self._sidebar_meta_cache: dict[str, tuple[str, str, float]] = {}
         self._lane_idle_since: dict[str, tuple[float, float]] = {}
         self._lane_watchdog_extensions: dict[str, tuple[float, int]] = {}
+        self._lane_progress_extensions: dict[str, tuple[float, int, float]] = {}
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -1585,6 +1587,36 @@ class FactoryController:
             )
             return self.ledger.get_lane(lane.lane_id) or lane
 
+        any_working_pane = any(
+            statuses.get(pid) == "working"
+            for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
+            if pid
+        )
+        if lane.status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "AWAIT_INTAKE") and any_working_pane:
+            prev_wake = lane.last_ceo_wake_key or ""
+            still_progress_stalled = False
+            if prev_wake.startswith("progress_stall:"):
+                prog = resolve_lane_progress(wt, lane_id=lane.lane_id)
+                still_progress_stalled = prog is not None and prog.is_stalled()
+            if not still_progress_stalled:
+                prev_status = lane.status
+                updates: dict[str, Any] = {"status": "RUN", "blocker_summary": None}
+                if prev_wake.startswith(("block:", "stale:", "progress_stall:")):
+                    updates["last_ceo_wake_key"] = None
+                lane = self.ledger.update_lane(lane.lane_id, **updates)
+                self._lane_idle_since.pop(lane.lane_id, None)
+                self._lane_watchdog_extensions.pop(lane.lane_id, None)
+                self._lane_progress_extensions.pop(lane.lane_id, None)
+                self.ledger.record_event(
+                    "blocker_cleared",
+                    {
+                        "previous_status": prev_status,
+                        "stage": lane.stage,
+                        "reason": "pane_working_without_blocker",
+                    },
+                    lane_id=lane.lane_id,
+                )
+
         if lane.stage == "plan" and (fdir / "plan.md").exists():
             self.ledger.finish_open_agent_tasks(lane.lane_id, stage="plan", status="completed", outcome="plan_ready")
             lane = self.ledger.update_lane(lane.lane_id, stage="implement", status="RUN", blocker_summary=None)
@@ -2631,6 +2663,102 @@ class FactoryController:
         self._lane_idle_since[lane.lane_id] = (lane.updated_at, now)
         return 0.0, True, False
 
+    def _maybe_handle_progress_stall(
+        self,
+        lane: LaneRecord,
+        *,
+        fdir: Path,
+        statuses: dict[str, str],
+        wall_now: float | None = None,
+    ) -> LaneRecord:
+        if lane.status != "RUN" or lane.stage not in ("plan", "implement", "review", "deliver", "closeout"):
+            return lane
+        now = time.time() if wall_now is None else wall_now
+        progress = resolve_lane_progress(fdir.parent, lane_id=lane.lane_id)
+        if progress is None or not progress.is_stalled(now=now):
+            self._lane_progress_extensions.pop(lane.lane_id, None)
+            return lane
+        ext_entry = self._lane_progress_extensions.get(lane.lane_id)
+        if ext_entry is not None and ext_entry[0] == progress.updated_at:
+            if now < ext_entry[2]:
+                return lane
+            extensions_used = ext_entry[1]
+        else:
+            extensions_used = 0
+        age_seconds = progress.age_seconds(now=now)
+        repeat_error_count = max(lane.repair_rounds, max(lane.finding_counts.values(), default=0), progress.failed)
+        gate2 = self.jev.gate2_watchdog(
+            lane_id=lane.lane_id,
+            window_ms=int(progress.heartbeat_ttl_s * 1000),
+            output_events=0,
+            file_changes=0,
+            repeat_error_count=repeat_error_count,
+            last_progress_ms_ago=int(age_seconds * 1000),
+            extensions_used=extensions_used,
+            active_override=self._jev_gate_override(lane, "watchdog"),
+        )
+        action = str(gate2.decision.get("action") or "escalate")
+        reason = str(gate2.decision.get("reason") or "watchdog")
+        self.ledger.record_event(
+            "watchdog_decision",
+            {
+                "kind": "progress_stall",
+                "stage": lane.stage,
+                "heartbeat_age_seconds": round(age_seconds, 1),
+                "heartbeat_ttl_s": progress.heartbeat_ttl_s,
+                "extensions_used": extensions_used,
+                "decision": gate2.decision,
+                "active": gate2.active,
+                "progress": progress.to_dict(now=now),
+            },
+            lane_id=lane.lane_id,
+        )
+        if action == "extend":
+            self._lane_progress_extensions[lane.lane_id] = (
+                progress.updated_at,
+                extensions_used + 1,
+                now + max(30.0, progress.heartbeat_ttl_s),
+            )
+            return lane
+        notify_user = action == "escalate" and reason == "extension_limit"
+        new_status = "NEEDS_USER" if notify_user else "NEEDS_CEO"
+        wake_key = f"progress_stall:{lane.stage}:{int(progress.updated_at)}"
+        active_pane = (
+            _agent_name("build", lane.lane_id)
+            if lane.stage in ("implement", "deliver")
+            else _agent_name("brain", lane.lane_id)
+        )
+        prog_brief = progress.compact_summary(48, now=now)
+        summary = f"Progress stalled in {lane.stage} ({int(age_seconds)}s quiet; {prog_brief})"
+        self.ledger.finish_open_agent_tasks(lane.lane_id, status="blocked", outcome="stale_idle")
+        lane = self.ledger.update_lane(
+            lane.lane_id,
+            status=new_status,
+            blocker_summary=summary,
+            failure_category="stale_idle",
+        )
+        self._collect_lane_tokens_best_effort(lane)
+        self._lane_idle_since.pop(lane.lane_id, None)
+        self._lane_watchdog_extensions.pop(lane.lane_id, None)
+        self._lane_progress_extensions.pop(lane.lane_id, None)
+        packet = {
+            "event": "STALE",
+            "reason": "progress_stall",
+            "lane_id": lane.lane_id,
+            "stage": lane.stage,
+            "heartbeat_age_seconds": int(age_seconds),
+            "heartbeat_ttl_s": int(progress.heartbeat_ttl_s),
+            "active_pane": active_pane,
+            "watchdog_action": action,
+            "watchdog_reason": reason,
+            "failure": summary,
+            "progress": progress.to_dict(now=now),
+            "worktree_path": lane.worktree_path,
+            "needs_human": notify_user,
+        }
+        self._wake_ceo(lane, wake_key, packet, notify_user=notify_user)
+        return self.ledger.get_lane(lane.lane_id) or lane
+
     def _maybe_handle_stale_idle(
         self,
         lane: LaneRecord,
@@ -2643,7 +2771,7 @@ class FactoryController:
         stale_after = self._stale_idle_threshold()
         idle_seconds, _all_idle, _has_blocked = self._track_lane_idle_seconds(lane, statuses=statuses)
         if idle_seconds is None or idle_seconds < stale_after:
-            return lane
+            return self._maybe_handle_progress_stall(lane, fdir=fdir, statuses=statuses)
         ext_entry = self._lane_watchdog_extensions.get(lane.lane_id)
         extensions_used = ext_entry[1] if ext_entry is not None and ext_entry[0] == lane.updated_at else 0
         repeat_error_count = max(lane.repair_rounds, max(lane.finding_counts.values(), default=0))
@@ -2785,6 +2913,11 @@ class FactoryController:
                     mono_now=now,
                 )
 
+                progress = (
+                    resolve_lane_progress(lane.worktree_path, lane_id=lane.lane_id)
+                    if lane.status == "RUN"
+                    else None
+                )
                 token_name, text = format_lane_sidebar_badge(
                     lane,
                     token_total=token_totals.get(lane.lane_id),
@@ -2792,6 +2925,7 @@ class FactoryController:
                     idle_seconds=idle_seconds,
                     stale_after_seconds=stale_after,
                     has_blocked_pane=has_blocked_pane,
+                    progress=progress,
                 )
                 if token_name == "factory_alert":
                     attention_count += 1
@@ -2801,6 +2935,9 @@ class FactoryController:
             for stale_id in list(self._lane_idle_since):
                 if stale_id not in active_ids:
                     self._lane_idle_since.pop(stale_id, None)
+            for stale_id in list(self._lane_progress_extensions):
+                if stale_id not in active_ids:
+                    self._lane_progress_extensions.pop(stale_id, None)
         except Exception:
             pass
 
@@ -3006,6 +3143,10 @@ class FactoryController:
             mins, secs = divmod(max(0, elapsed_s), 60)
             elapsed_str = f"{mins:02d}m{secs:02d}s"
             blocker = (ln.blocker_summary or "").replace("\r", " ").replace("\n", " ")
+            if not blocker and ln.status == "RUN":
+                prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
+                if prog is not None:
+                    blocker = prog.compact_summary(32, now=now)
             if width is None or width >= 105:
                 row = (
                     f"{ln.lane_id[:24]:<24} {ln.stage:<10} {ln.status:<14} {ln.lane_count:<5} "

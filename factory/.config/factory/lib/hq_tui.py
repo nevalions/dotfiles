@@ -18,6 +18,7 @@ from .experiments import load_experiments_config
 from .graphs import render_graphs_lines
 from .jev_questions import DEFAULT_CALIBRATION_LOG
 from .ledger import EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
+from .progress import ProgressSnapshot, _fmt_age, resolve_lane_progress
 from .releases import ReleaseWatcher
 from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_compact_kpis, render_stats
 from .telemetry import DEFAULT_AGY_BRAIN_DIR
@@ -91,6 +92,7 @@ class HqTuiState:
     expanded_lanes: set[str] = field(default_factory=set)
     lane_events_cache: dict[str, list[EventRecord]] = field(default_factory=dict)
     lane_events_loading: set[str] = field(default_factory=set)
+    lane_progress: dict[str, ProgressSnapshot] = field(default_factory=dict)
     lanes_scroll: int = 0
 
     releases: list[ReleaseRecord] = field(default_factory=list)
@@ -649,12 +651,20 @@ def _format_lane_row(
     is_selected: bool,
     is_expanded: bool,
     now_ts: float,
+    progress: ProgressSnapshot | None = None,
 ) -> RenderedLine:
     marker = f"{'>' if is_selected else ' '}{'v' if is_expanded else ' '}"
     elapsed_s = int((lane.completed_at or now_ts) - lane.created_at)
     mins, secs = divmod(max(0, elapsed_s), 60)
     elapsed_col = f"{mins:02d}m{secs:02d}s"
-    style = "selected" if is_selected else "normal"
+    if is_selected:
+        style = "selected"
+    elif progress is not None and progress.is_failed:
+        style = "error"
+    elif progress is not None and progress.is_stalled(now=now_ts):
+        style = "warn"
+    else:
+        style = "normal"
 
     if width >= 105:
         blocker = (lane.blocker_summary or "").replace("\r", " ").replace("\n", " ")
@@ -663,6 +673,8 @@ def _format_lane_row(
             f"{lane.lane_count:<5} {lane.builder_model[:20]:<20} {lane.repair_rounds:<3} {elapsed_col:<8} "
         )
         rem = max(4, width - len(prefix))
+        if not blocker and progress is not None:
+            blocker = progress.compact_summary(rem, now=now_ts)
         line = prefix + blocker[:rem]
     elif width >= 72:
         prefix = (
@@ -670,7 +682,8 @@ def _format_lane_row(
             f"{lane.repair_rounds:<3} {elapsed_col:<7} "
         )
         rem = max(4, width - len(prefix))
-        line = prefix + lane.builder_model[:rem]
+        tail = progress.compact_summary(rem, now=now_ts) if (progress is not None and not lane.blocker_summary) else lane.builder_model[:rem]
+        line = prefix + tail[:rem]
     else:
         line = f"{marker} {lane.lane_id[:16]:<16} {lane.stage[:9]:<9} {lane.status[:12]:<12} R{lane.repair_rounds}"
 
@@ -683,7 +696,9 @@ def _build_lane_dropdown_lines(
     width: int,
     *,
     tz: tzinfo | None = None,
+    now_ts: float | None = None,
 ) -> list[RenderedLine]:
+    ref_now = time.time() if now_ts is None else now_ts
     content_width = max(12, width - 4)
     findings_str = (
         ", ".join(f"{k}:{v}" for k, v in sorted(lane.finding_counts.items()))
@@ -706,6 +721,44 @@ def _build_lane_dropdown_lines(
     ]
     if lane.blocker_summary:
         entries.append((f"Blocker: {lane.blocker_summary}", "error"))
+
+    progress = state.lane_progress.get(lane.lane_id)
+    if progress is None and _is_lane_active(lane):
+        progress = resolve_lane_progress(lane.worktree_path, lane_id=lane.lane_id)
+    if progress is not None:
+        age_lbl = _fmt_age(progress.age_seconds(now=ref_now))
+        ttl_lbl = _fmt_age(progress.heartbeat_ttl_s)
+        if progress.is_stalled(now=ref_now):
+            p_style = "warn"
+            p_state = f"STALLED ({age_lbl} > {ttl_lbl})"
+        elif progress.is_failed:
+            p_style = "error"
+            p_state = f"FAILED ({progress.failed})"
+        elif progress.is_done:
+            p_style = "detail"
+            p_state = "DONE"
+        else:
+            p_style = "accent"
+            p_state = f"RUNNING (hb {age_lbl} ago / TTL {ttl_lbl})"
+        cur_part = f" | Current: {progress.current_target} [{progress.phase}]" if progress.current_target else (f" | Phase: {progress.phase}" if progress.phase else "")
+        entries.append((f"Progress: {progress.count_label()} | {p_state}{cur_part}", p_style))
+        if progress.current_wave:
+            entries.append((f"  Wave: {progress.current_wave}", "detail"))
+        if progress.log_path:
+            entries.append((f"  Log: {progress.log_path}", "muted"))
+        if progress.items:
+            important = [it for it in progress.items if it.get("state") in ("running", "failed")]
+            done_items = [it for it in progress.items if it.get("state") not in ("running", "failed")]
+            shown = (done_items[-4:] + important)[-6:]
+            icon_map = {"done": "✓", "running": "▶", "failed": "✗", "pending": "·"}
+            for it in shown:
+                st = str(it.get("state") or "running")
+                ic = icon_map.get(st, "·")
+                tag = "rebooted" if it.get("rebooted") else ("protected" if it.get("protected") else "")
+                extra = " | ".join(x for x in (tag, str(it.get("soak") or ""), str(it.get("io_settle") or ""), str(it.get("detail") or "")) if x)
+                row_txt = f"  {ic} {it.get('target', '-')} [{it.get('phase', '-')}]" + (f" — {extra}" if extra else "")
+                row_style = "error" if st == "failed" else ("accent" if st == "running" else "detail")
+                entries.append((row_txt, row_style))
 
     events = state.lane_events_cache.get(lane.lane_id)
     if lane.lane_id in state.lane_events_loading and events is None:
@@ -785,6 +838,9 @@ def render_lanes_view(
         is_selected = ln.lane_id == state.selected_lane_id
         is_expanded = ln.lane_id in state.expanded_lanes
         start_idx = len(stream)
+        ln_prog = state.lane_progress.get(ln.lane_id)
+        if ln_prog is None and _is_lane_active(ln):
+            ln_prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
         stream.append(
             _format_lane_row(
                 ln,
@@ -792,10 +848,11 @@ def render_lanes_view(
                 is_selected=is_selected,
                 is_expanded=is_expanded,
                 now_ts=now_ts,
+                progress=ln_prog,
             )
         )
         if is_expanded:
-            stream.extend(_build_lane_dropdown_lines(state, ln, w, tz=tz))
+            stream.extend(_build_lane_dropdown_lines(state, ln, w, tz=tz, now_ts=now_ts))
         end_idx = len(stream) - 1
         if is_selected:
             selected_span = (start_idx, end_idx)
@@ -1441,9 +1498,16 @@ def run_hq_tui(
 
         def _load_ledger_and_stats(
             since_spec: str,
-        ) -> tuple[list[LaneRecord], dict[str, Any] | None, dict[str, bool], dict[str, Any] | None, list[ReleaseRecord]]:
+        ) -> tuple[
+            list[LaneRecord],
+            dict[str, Any] | None,
+            dict[str, bool],
+            dict[str, Any] | None,
+            list[ReleaseRecord],
+            dict[str, ProgressSnapshot],
+        ]:
             if ledger_factory is None:
-                return ([], None, {}, None, [])
+                return ([], None, {}, None, [], {})
             ledger = ledger_factory()
             lanes = ledger.list_lanes(active_only=False)
             releases = ledger.list_releases(active_only=False)
@@ -1464,7 +1528,16 @@ def run_hq_tui(
                 agy_brain_dir=brain_dir,
                 sync_tokens=sync_tokens,
             )
-            return (lanes, wiki_lock, gates, stats_report, releases)
+            progress_map: dict[str, ProgressSnapshot] = {}
+            for ln in lanes:
+                if _is_lane_active(ln):
+                    try:
+                        prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
+                        if prog is not None:
+                            progress_map[ln.lane_id] = prog
+                    except Exception:
+                        pass
+            return (lanes, wiki_lock, gates, stats_report, releases, progress_map)
 
         def _worker() -> None:
             last_full_refresh = 0.0
@@ -1529,10 +1602,10 @@ def run_hq_tui(
                         snap = _empty_beads_snapshot()
                     ledger_ok = True
                     try:
-                        lanes, wiki_lock, gates, stats_report, releases = _load_ledger_and_stats(since_spec)
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map = _load_ledger_and_stats(since_spec)
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, gates, stats_report, releases = ([], None, {}, None, [])
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map = ([], None, {}, None, [], {})
                     with state_lock:
                         state.beads_snapshot = snap
                         if ledger_ok:
@@ -1540,6 +1613,7 @@ def run_hq_tui(
                             state.releases = releases
                             state.wiki_lock = wiki_lock
                             state.active_gates = gates
+                            state.lane_progress = progress_map
                             if stats_report is not None:
                                 state.stats_report = stats_report
                         state.last_refreshed_at = datetime.now()
@@ -1552,16 +1626,17 @@ def run_hq_tui(
                     force_stats.clear()
                     ledger_ok = True
                     try:
-                        lanes, wiki_lock, gates, stats_report, releases = _load_ledger_and_stats(since_spec)
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map = _load_ledger_and_stats(since_spec)
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, gates, stats_report, releases = ([], None, {}, None, [])
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map = ([], None, {}, None, [], {})
                     if ledger_ok:
                         with state_lock:
                             state.lanes = lanes
                             state.releases = releases
                             state.wiki_lock = wiki_lock
                             state.active_gates = gates
+                            state.lane_progress = progress_map
                             if stats_report is not None:
                                 state.stats_report = stats_report
                             sync_releases_selection(state)

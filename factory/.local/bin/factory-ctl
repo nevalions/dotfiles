@@ -56,6 +56,13 @@ from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.hq_tui import _live_terminal_size, run_hq_tui  # noqa: E402
 from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
 from lib.ledger import FactoryLedger, LaneRecord  # noqa: E402
+from lib.progress import (  # noqa: E402
+    DEFAULT_HEARTBEAT_TTL_SECONDS,
+    parse_ansible_rolling_log,
+    render_progress_report,
+    resolve_lane_progress,
+    write_progress,
+)
 from lib.releases import ReleaseWatcher, render_releases_board, resolve_deploy_target  # noqa: E402
 from lib.repo_policy import resolve_repo_policy  # noqa: E402
 from lib.stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_stats  # noqa: E402
@@ -1042,6 +1049,103 @@ def cmd_advise(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_progress(args: argparse.Namespace) -> int:
+    def _collect() -> list[tuple[str | None, Path | None, object]]:
+        if args.ansible_log:
+            wt: Path | None = None
+            lane_id: str | None = args.target or None
+            if args.target:
+                cand_path = Path(args.target)
+                if cand_path.is_dir():
+                    wt = cand_path.resolve()
+                else:
+                    try:
+                        ctl = _make_controller(args)
+                        ln = ctl.find_lane(args.target)
+                        if ln is not None:
+                            lane_id = ln.lane_id
+                            wt = Path(ln.worktree_path)
+                    except Exception:
+                        pass
+            snap = parse_ansible_rolling_log(
+                args.ansible_log,
+                total_hosts=args.total,
+                heartbeat_ttl_s=args.ttl,
+            )
+            return [(lane_id, wt, snap)] if snap is not None else []
+
+        if args.target:
+            cand_path = Path(args.target)
+            if cand_path.is_dir():
+                snap = resolve_lane_progress(
+                    cand_path.resolve(),
+                    total_hosts=args.total,
+                    heartbeat_ttl_s=args.ttl,
+                )
+                return [(cand_path.resolve().name, cand_path.resolve(), snap)] if snap is not None else []
+            ctl = _make_controller(args)
+            ln = ctl.find_lane(args.target)
+            if ln is None:
+                raise KeyError(f"Unknown lane: {args.target}")
+            snap = resolve_lane_progress(
+                ln.worktree_path,
+                lane_id=ln.lane_id,
+                total_hosts=args.total,
+                heartbeat_ttl_s=args.ttl,
+            )
+            return [(ln.lane_id, Path(ln.worktree_path), snap)] if snap is not None else []
+
+        ctl = _make_controller(args)
+        out: list[tuple[str | None, Path | None, object]] = []
+        for ln in ctl.ledger.list_lanes(active_only=True):
+            snap = resolve_lane_progress(
+                ln.worktree_path,
+                lane_id=ln.lane_id,
+                total_hosts=args.total,
+                heartbeat_ttl_s=args.ttl,
+            )
+            if snap is not None:
+                out.append((ln.lane_id, Path(ln.worktree_path), snap))
+        return out
+
+    def _render_once() -> int:
+        rows = _collect()
+        if args.write:
+            for _lid, wt, snap in rows:
+                if wt is not None and snap is not None:
+                    write_progress(wt, snap.to_dict())
+        if args.json:
+            payload = [
+                {"lane_id": lid, "worktree": str(wt) if wt else None, **snap.to_dict()}
+                for lid, wt, snap in rows
+            ]
+            if args.target or args.ansible_log:
+                print(json.dumps(payload[0] if payload else {"available": False}, indent=2))
+            else:
+                print(json.dumps({"lanes": payload}, indent=2))
+            return 0 if rows else 1
+        if not rows:
+            print("No live progress found.")
+            return 1
+        blocks = [render_progress_report(snap, lane_id=lid) for lid, _wt, snap in rows]
+        print("\n\n".join(blocks))
+        return 0
+
+    if not args.watch or args.json:
+        return _render_once()
+
+    interval = max(1.0, float(args.interval))
+    try:
+        while True:
+            sys.stdout.write("\033[2J\033[H")
+            sys.stdout.flush()
+            _render_once()
+            sys.stdout.flush()
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="factory-ctl", description="Workday Herdr Agent Factory control plane.")
     p.add_argument("--db", help="Override SQLite ledger path")
@@ -1085,6 +1189,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true")
     p_st.add_argument("--active-only", action="store_true")
     p_st.set_defaults(func=cmd_status)
+
+    p_prog = sub.add_parser(
+        "progress",
+        help="Show live progress from .factory/progress.json or an Ansible rolling-upgrade log",
+    )
+    p_prog.add_argument("target", nargs="?", help="Lane ID, issue ID, or worktree path (default: all active lanes)")
+    p_prog.add_argument("--ansible-log", help="Parse a specific Ansible rolling-upgrade stdout log")
+    p_prog.add_argument("--total", type=int, default=None, help="Optional total host/item count hint")
+    p_prog.add_argument(
+        "--ttl",
+        type=float,
+        default=DEFAULT_HEARTBEAT_TTL_SECONDS,
+        help="Heartbeat stall threshold in seconds (default: 360)",
+    )
+    p_prog.add_argument("--write", action="store_true", help="Write parsed progress snapshot into <worktree>/.factory/progress.json")
+    p_prog.add_argument("--watch", action="store_true", help="Continuously refresh live progress table")
+    p_prog.add_argument("--interval", type=float, default=5.0, help="Refresh interval in seconds for --watch (default: 5.0)")
+    p_prog.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_prog.set_defaults(func=cmd_progress)
 
     p_wa = sub.add_parser("watch", help="Run event-driven control loop and live TUI board")
     p_wa.add_argument("--once", action="store_true", help="Process one tick and exit")

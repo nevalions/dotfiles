@@ -14,6 +14,7 @@ from typing import Any, Mapping
 from .experiments import compute_experiment_stats, load_experiments_config
 from .jev_questions import DEFAULT_CALIBRATION_LOG, load_gate_modes
 from .ledger import AgentTaskRecord, FactoryLedger, LaneRecord, TokenUsageRecord
+from .progress import ProgressSnapshot
 from .telemetry import classify_failure_category, collect_lane_token_usage, sync_jev_token_usage
 
 CANONICAL_STAGES = ("plan", "implement", "review", "deliver", "closeout")
@@ -1127,6 +1128,7 @@ def format_lane_sidebar_badge(
     idle_seconds: float | None = None,
     stale_after_seconds: float = SIDEBAR_STALE_IDLE_SECONDS,
     has_blocked_pane: bool = False,
+    progress: ProgressSnapshot | None = None,
     max_width: int = 24,
 ) -> tuple[str, str]:
     """Return `(token_name, text)` with alert/warn/normal severity for Herdr's sidebar."""
@@ -1145,6 +1147,12 @@ def format_lane_sidebar_badge(
         return ("factory_warn", f"▲CEO:{stage} R{lane.repair_rounds} {elapsed}"[:max_width])
     if lane.status == "WAIT_WIKI_LOCK":
         return ("factory_warn", f"⏱WIKI:{stage} {elapsed}"[:max_width])
+    if lane.status == "RUN" and progress is not None:
+        if progress.is_stalled(now=ref_now):
+            age_str = _fmt_compact_elapsed(progress.age_seconds(now=ref_now))
+            return ("factory_warn", f"⏱STALL {progress.count_label()} {age_str}"[:max_width])
+        if progress.is_failed:
+            return ("factory_alert", f"▲FAIL {progress.count_label()} {stage}"[:max_width])
     if (
         lane.status == "RUN"
         and idle_seconds is not None
@@ -1153,6 +1161,10 @@ def format_lane_sidebar_badge(
     ):
         idle_str = _fmt_compact_elapsed(idle_seconds)
         return ("factory_warn", f"⏱STALE:{stage} {idle_str}"[:max_width])
+    if lane.status == "RUN" and progress is not None and not progress.is_done:
+        focus = progress.current_target or progress.phase or elapsed
+        cand = f"{stage} {progress.count_label()} {focus}".strip()
+        return ("factory_stats", cand[:max_width])
 
     return (
         "factory_stats",

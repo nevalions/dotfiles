@@ -5757,6 +5757,327 @@ class TestForgejoLogsAndCiFailureRouter(unittest.TestCase):
     def test_ceo_permissions_allow_ci_logs(self) -> None:
         perms = json.loads((PROMPTS_DIR.parent / "permissions.json").read_text(encoding="utf-8"))
         self.assertIn("command(factory-ctl ci-logs)", perms["ceo"]["allow"])
+        self.assertIn("command(factory-ctl progress)", perms["ceo"]["allow"])
+
+    def test_ansible_rolling_log_parser_tracks_waves_reboots_redaction_and_recap(self) -> None:
+        from lib.progress import parse_ansible_rolling_log, render_progress_report
+
+        with tempfile.TemporaryDirectory(prefix="factory-prog-log-") as td:
+            log_path = Path(td) / "ansible-obf7-roll.log"
+            log_path.write_text(
+                "\n".join(
+                    [
+                        "PLAY [Rolling OS upgrade — HAProxy edge node 2 (derp2 relay)] **************",
+                        "TASK [Gathering Facts] *****************************************************",
+                        "ok: [haproxy-main]",
+                        "TASK [upgrade_deb : Run apt upgrade] ***************************************",
+                        "changed: [haproxy-main]",
+                        "TASK [Reboot node] *********************************************************",
+                        "changed: [haproxy-main]",
+                        "TASK [Display infra node status] *******************************************",
+                        "ok: [haproxy-main]",
+                        "PLAY [Rolling OS upgrade — standalone mesh peers (offsite VPSes)] $REDACTED$",
+                        "TASK [Gathering Facts] $REDACTED$",
+                        "ok: [ex-swiss]",
+                        "TASK [Verify host is reachable post-upgrade] $REDACTED$",
+                        "ok: [ex-swiss]",
+                        "TASK [Display infra node status] $REDACTED$",
+                        "ok: [ex-swiss]",
+                        "PLAY [Rolling OS upgrade — control planes (all except primary bay plane)] $REDACTED$",
+                        "TASK [Gathering Facts] $REDACTED$",
+                        "ok: [$REDACTED$]",
+                        "TASK [Reboot node] $REDACTED$",
+                        "changed: [$REDACTED$]",
+                        "TASK [Soak — bay-plane2 must stay Ready for 120s] $REDACTED$",
+                        "ok: [$REDACTED$ -> bay-plane1(100.64.0.4)]",
+                        "TASK [Report soak result] $REDACTED$",
+                        "ok: [$REDACTED$] =>",
+                        "    msg: 'SOAK_OK: bay-plane2 stayed Ready for 120s'",
+                        "TASK [Report the settle measurement] $REDACTED$",
+                        "ok: [$REDACTED$] =>",
+                        "    msg: 'IO_SETTLE_OK: device=sda settled in 120s ceiling=5ms peak_w_await=1.6ms'",
+                        "PLAY [Rolling OS upgrade — control planes (all except primary bay plane)] $REDACTED$",
+                        "TASK [Gathering Facts] $REDACTED$",
+                        "ok: [$REDACTED$]",
+                        "TASK [Reboot node] $REDACTED$",
+                        "changed: [$REDACTED$]",
+                        "TASK [Soak — bay-plane3 must stay Ready for 120s] $REDACTED$",
+                        "ok: [$REDACTED$ -> bay-plane1(100.64.0.4)]",
+                        "TASK [Report soak result] $REDACTED$",
+                        "ok: [$REDACTED$] =>",
+                        "    msg: 'SOAK_OK: bay-plane3 stayed Ready for 120s'",
+                        "TASK [Install the settle probe on the node] $REDACTED$",
+                        "ok: [$REDACTED$]",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            snap = parse_ansible_rolling_log(log_path, total_hosts=21, heartbeat_ttl_s=360.0)
+            assert snap is not None
+            self.assertEqual(snap.completed, 3)
+            self.assertEqual(snap.total, 21)
+            self.assertEqual(snap.failed, 0)
+            self.assertEqual(snap.current_target, "bay-plane3")
+            self.assertEqual(snap.phase, "io_settle")
+            self.assertEqual(snap.status, "running")
+            self.assertEqual(len(snap.items), 4)
+            self.assertTrue(snap.items[0]["rebooted"])
+            self.assertTrue(snap.items[1]["protected"])
+            self.assertEqual(snap.items[2]["target"], "bay-plane2")
+            self.assertIn("IO_SETTLE_OK", snap.items[2]["io_settle"])
+            self.assertEqual(snap.items[3]["state"], "running")
+
+            rendered = render_progress_report(snap, lane_id="ansible-obf7")
+            self.assertIn("3/21 completed", rendered)
+            self.assertIn("bay-plane3 [io_settle]", rendered)
+            self.assertIn("protected", rendered)
+
+            # Append PLAY RECAP and verify done state.
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write("\nPLAY RECAP *********************************************************\n")
+                fh.write("haproxy-main : ok=10 changed=2 unreachable=0 failed=0\n")
+                fh.write("ex-swiss : ok=8 changed=1 unreachable=0 failed=0\n")
+            done_snap = parse_ansible_rolling_log(log_path, total_hosts=21)
+            assert done_snap is not None
+            self.assertTrue(done_snap.is_done)
+            self.assertEqual(done_snap.completed, 4)
+
+    def test_auto_unblock_when_blocker_removed_and_pane_working(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-auto-unblock-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            self._init_repo(repo)
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            jev, sink = _make_stub_jev({})
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane = ctl.spawn(repo, "unblk-1", title="Auto unblock", worktree_base_dir=base / "wt")
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            lane = ledger.update_lane(
+                lane.lane_id,
+                stage="implement",
+                status="NEEDS_USER",
+                blocker_summary="blocked",
+                last_ceo_wake_key="block:implement:blocked",
+            )
+
+            # Idle panes without blocker.json stay NEEDS_USER (do not falsely unblock).
+            still_blocked = ctl.process_lane(
+                lane,
+                agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"},
+            )
+            self.assertEqual(still_blocked.status, "NEEDS_USER")
+
+            # Working pane with blocker.json still present stays NEEDS_USER.
+            write_json(fdir / "blocker.json", {"failure": "blocked", "needs_human": True})
+            still_blocked2 = ctl.process_lane(
+                still_blocked,
+                agent_statuses={lane.brain_pane: "idle", lane.build_pane: "working"},
+            )
+            self.assertEqual(still_blocked2.status, "NEEDS_USER")
+
+            # Removing blocker.json while build pane is working auto-recovers to RUN.
+            (fdir / "blocker.json").unlink()
+            resumed = ctl.process_lane(
+                still_blocked2,
+                agent_statuses={lane.brain_pane: "idle", lane.build_pane: "working"},
+            )
+            self.assertEqual(resumed.status, "RUN")
+            self.assertIsNone(resumed.blocker_summary)
+            self.assertIsNone(resumed.last_ceo_wake_key)
+            cleared_events = ledger.list_events(lane_id=lane.lane_id, kind="blocker_cleared")
+            self.assertEqual(len(cleared_events), 1)
+            self.assertEqual(cleared_events[0].payload["previous_status"], "NEEDS_USER")
+
+    def test_progress_stall_watchdog_escalates_and_recovers_on_fresh_heartbeat(self) -> None:
+        import time
+        from lib.progress import write_progress
+
+        with tempfile.TemporaryDirectory(prefix="factory-prog-stall-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            self._init_repo(repo)
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            jev_stall, sink = _make_stub_jev(
+                {
+                    "is_making_progress": 0.05,
+                    "is_stuck_in_loop": 0.90,
+                    "should_escalate_now": 0.92,
+                }
+            )
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev_stall, sink=sink, active_gates={"watchdog": True}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane = ctl.spawn(repo, "stall-1", title="Rolling stall", worktree_base_dir=base / "wt")
+            wt = Path(lane.worktree_path)
+            lane = ledger.update_lane(lane.lane_id, stage="implement", status="RUN")
+            stale_ts = time.time() - 600.0
+            write_progress(
+                wt,
+                {
+                    "kind": "ansible_rolling",
+                    "status": "running",
+                    "phase": "drain",
+                    "current_target": "bay-worker1",
+                    "completed": 14,
+                    "total": 21,
+                    "heartbeat_ttl_s": 300.0,
+                    "updated_at": stale_ts,
+                },
+            )
+            herdr.calls.clear()
+
+            # Build pane is still "working" (long background cmd), yet progress heartbeat is stalled.
+            stalled = ctl.process_lane(
+                lane,
+                agent_statuses={lane.brain_pane: "idle", lane.build_pane: "working"},
+            )
+            self.assertEqual(stalled.status, "NEEDS_CEO")
+            self.assertEqual(stalled.failure_category, "stale_idle")
+            self.assertIn("Progress stalled", stalled.blocker_summary or "")
+            ceo_wakes = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(len(ceo_wakes), 1)
+            self.assertIn('"reason": "progress_stall"', ceo_wakes[0][1][1])
+
+            # Next tick while still stalled must NOT flip-flop back to RUN or spam CEO.
+            stalled_again = ctl.process_lane(
+                stalled,
+                agent_statuses={lane.brain_pane: "idle", lane.build_pane: "working"},
+            )
+            self.assertEqual(stalled_again.status, "NEEDS_CEO")
+            self.assertEqual(len([c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]), 1)
+
+            # Once fresh progress arrives, auto-unblock recovers the lane back to RUN.
+            write_progress(
+                wt,
+                {
+                    "kind": "ansible_rolling",
+                    "status": "running",
+                    "phase": "reboot",
+                    "current_target": "bay-worker1",
+                    "completed": 14,
+                    "total": 21,
+                    "heartbeat_ttl_s": 300.0,
+                    "updated_at": time.time(),
+                },
+            )
+            recovered = ctl.process_lane(
+                stalled_again,
+                agent_statuses={lane.brain_pane: "idle", lane.build_pane: "working"},
+            )
+            self.assertEqual(recovered.status, "RUN")
+            self.assertIsNone(recovered.blocker_summary)
+
+    def test_progress_sidebar_board_hq_tui_and_cli(self) -> None:
+        import time
+        from lib.hq_tui import HqTuiState, render_lanes_view
+        from lib.progress import ProgressSnapshot, write_progress
+
+        with tempfile.TemporaryDirectory(prefix="factory-prog-ui-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            self._init_repo(repo)
+            ledger = FactoryLedger(db_path=base / "state.db")
+            jev, sink = _make_stub_jev({})
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=FakeHerdr(),
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane = ctl.spawn(repo, "ui-1", title="Rolling UI", worktree_base_dir=base / "wt")
+            wt = Path(lane.worktree_path)
+            lane = ledger.update_lane(lane.lane_id, stage="implement", status="RUN")
+            now = time.time()
+            write_progress(
+                wt,
+                {
+                    "kind": "ansible_rolling",
+                    "status": "running",
+                    "phase": "io_settle",
+                    "current_wave": "control planes",
+                    "current_target": "bay-plane3",
+                    "completed": 10,
+                    "total": 21,
+                    "heartbeat_ttl_s": 360.0,
+                    "updated_at": now - 25.0,
+                    "items": [
+                        {"target": "bay-plane2", "state": "done", "phase": "done", "rebooted": True, "io_settle": "IO_SETTLE_OK"},
+                        {"target": "bay-plane3", "state": "running", "phase": "io_settle", "rebooted": True, "soak": "SOAK_OK"},
+                    ],
+                },
+            )
+
+            live_prog = ProgressSnapshot(
+                source="progress_json",
+                kind="ansible_rolling",
+                updated_at=now - 25.0,
+                heartbeat_ttl_s=360.0,
+                phase="io_settle",
+                current_target="bay-plane3",
+                completed=10,
+                total=21,
+            )
+            tok_ok, txt_ok = format_lane_sidebar_badge(lane, now=now, progress=live_prog)
+            self.assertEqual(tok_ok, "factory_stats")
+            self.assertIn("10/21", txt_ok)
+            self.assertIn("bay-plane3", txt_ok)
+
+            stalled_prog = ProgressSnapshot(
+                source="progress_json",
+                kind="ansible_rolling",
+                updated_at=now - 500.0,
+                heartbeat_ttl_s=360.0,
+                phase="drain",
+                current_target="bay-worker1",
+                completed=14,
+                total=21,
+            )
+            tok_st, txt_st = format_lane_sidebar_badge(lane, now=now, progress=stalled_prog)
+            self.assertEqual(tok_st, "factory_warn")
+            self.assertIn("STALL", txt_st)
+
+            board = ctl.render_board()
+            self.assertIn("10/21 bay-plane3:io_settle", board)
+
+            tui_state = HqTuiState(
+                active_tab="lanes",
+                lanes=[lane],
+                selected_lane_id=lane.lane_id,
+                expanded_lanes={lane.lane_id},
+            )
+            rendered_lines = "\n".join(ln.text for ln in render_lanes_view(tui_state, width=120, height=30))
+            self.assertIn("10/21 bay-plane3:io_settle", rendered_lines)
+            self.assertIn("Progress: 10/21", rendered_lines)
+            self.assertIn("bay-plane2", rendered_lines)
+
+            cli = Path(__file__).resolve().parents[1] / "factory/.local/bin/factory-ctl"
+            proc = subprocess.run(
+                [sys.executable, str(cli), "--db", str(base / "state.db"), "progress", lane.lane_id, "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            doc = json.loads(proc.stdout)
+            self.assertEqual(doc["lane_id"], lane.lane_id)
+            self.assertEqual(doc["completed"], 10)
+            self.assertEqual(doc["total"], 21)
+            self.assertEqual(doc["current_target"], "bay-plane3")
 
 
 if __name__ == "__main__":
