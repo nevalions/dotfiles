@@ -192,7 +192,7 @@ class HerdrClient:
                 },
             }
         if cmd == ("workspace", "report-metadata"):
-            ws_id = args[-1] if args else "w1"
+            ws_id = args[2] if len(args) > 2 else "w1"
             return {
                 "id": "dry:workspace:report-metadata",
                 "result": {"type": "workspace_metadata_reported", "workspace_id": ws_id},
@@ -510,14 +510,13 @@ class HerdrClient:
         ttl_ms: int | None = None,
     ) -> dict[str, Any]:
         """Report display-only sidebar metadata tokens for a Herdr workspace."""
-        args = ["workspace", "report-metadata", "--source", source]
+        args = ["workspace", "report-metadata", workspace_id, "--source", source]
         for key, value in (tokens or {}).items():
             args.extend(["--token", f"{key}={value}"])
         for key in clear_tokens or []:
             args.extend(["--clear-token", key])
         if ttl_ms is not None:
             args.extend(["--ttl-ms", str(int(ttl_ms))])
-        args.append(workspace_id)
         return self._unwrap_result(self._run(args, timeout=5.0))
 
     def worktree_create(

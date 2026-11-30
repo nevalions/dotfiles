@@ -3718,7 +3718,7 @@ class TestHerdrSidebarStatsAndManifest(unittest.TestCase):
         rec.workspace_report_metadata("w9", source="factory-ctl", tokens={"factory_stats": "impl R1 12m"}, ttl_ms=120000)
         self.assertEqual(
             captured[0],
-            ["workspace", "report-metadata", "--source", "factory-ctl", "--token", "factory_stats=impl R1 12m", "--ttl-ms", "120000", "w9"],
+            ["workspace", "report-metadata", "w9", "--source", "factory-ctl", "--token", "factory_stats=impl R1 12m", "--ttl-ms", "120000"],
         )
 
         with tempfile.TemporaryDirectory(prefix="factory-sidebar-") as td:
