@@ -53,7 +53,7 @@ from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
 from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
-from lib.hq_tui import _live_terminal_size, run_hq_tui  # noqa: E402
+from lib.hq_tui import TABS as HQ_TABS, _live_terminal_size, run_hq_tui  # noqa: E402
 from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
 from lib.ledger import FactoryLedger, LaneRecord  # noqa: E402
 from lib.progress import (  # noqa: E402
@@ -425,6 +425,20 @@ def _resolve_beads_watch_repos(args: argparse.Namespace) -> list[Path]:
     return discover_local_bead_repos(extra_repos=extra_repos)
 
 
+def _herdr_agent_statuses() -> dict[str, str]:
+    herdr = HerdrClient()
+    if not herdr.is_inside_herdr():
+        return {}
+    statuses: dict[str, str] = {}
+    for agent in herdr.agent_list():
+        if not isinstance(agent, dict) or not agent.get("pane_id"):
+            continue
+        st = agent.get("agent_status") or agent.get("status")
+        if st:
+            statuses[str(agent["pane_id"])] = str(st)
+    return statuses
+
+
 def cmd_beads_watch(args: argparse.Namespace) -> int:
     def _collect() -> dict:
         repos = _resolve_beads_watch_repos(args)
@@ -475,6 +489,9 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 interval=args.interval,
                 limit=args.limit,
                 source_fingerprint_fn=_source_fingerprint,
+                initial_tab=getattr(args, "tab", "dash"),
+                agent_statuses_fn=_herdr_agent_statuses,
+                max_lanes=DEFAULT_MAX_LANES,
             )
             if outcome == "reload":
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
@@ -1215,13 +1232,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_wa.add_argument("--quiet", action="store_true")
     p_wa.set_defaults(func=cmd_watch)
 
-    p_bw = sub.add_parser("beads-watch", help="Interactive HQ TUI (Beads / Stats / Lanes) and read-only beads tracker")
+    p_bw = sub.add_parser("beads-watch", help="Interactive HQ TUI (Dash / Beads / Stats / Lanes / Graphs / Releases) and read-only beads tracker")
     p_bw.add_argument("--once", action="store_true", help="Render once and exit")
     p_bw.add_argument("--json", action="store_true", help="Output JSON snapshot and exit")
     p_bw.add_argument("--plain", action="store_true", help="Force legacy plain ANSI loop instead of interactive curses TUI")
     p_bw.add_argument("--interval", type=float, default=15.0, help="Refresh interval in seconds (default: 15.0)")
     p_bw.add_argument("--limit", type=int, default=None, help="Maximum rows to display (0 for unlimited)")
     p_bw.add_argument("--repo", action="append", help="Explicit repository path to scan (repeatable)")
+    p_bw.add_argument("--tab", choices=HQ_TABS, default="dash", help="Initial interactive tab (default: dash)")
     p_bw.set_defaults(func=cmd_beads_watch)
 
     p_po = sub.add_parser("policy", help="Inspect resolved delivery policy for a repo")

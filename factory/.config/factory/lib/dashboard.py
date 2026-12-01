@@ -1,0 +1,664 @@
+"""Pure renderer for the factory-hq Dashboard tab: attention queue, KPI tiles, pipeline, backlog, releases, activity."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import tzinfo
+import time
+from typing import Any, Mapping, Sequence
+
+from .beads import BeadIssue, _invert_timestamp
+from .graphs import _fmt_cost, _fmt_dur, _fmt_tokens, _sparkline
+from .ledger import EventRecord, LaneRecord, ReleaseRecord
+from .progress import ProgressSnapshot
+from .stats import format_lane_sidebar_badge
+from .tui_kit import DashLine, Segment, clamp_segments, kpi_tiles, line_text, merge_columns, pad_segments, section_title
+
+__all__ = ["AttentionItem", "DashboardFrame", "clamp_segments", "collect_attention", "line_text", "pad_segments", "render_dashboard", "summarize_event"]
+
+PIPELINE_STAGES: tuple[str, ...] = ("plan", "implement", "review", "deliver", "closeout")
+STAGE_SHORT: dict[str, str] = {
+    "plan": "plan",
+    "implement": "impl",
+    "review": "rev",
+    "deliver": "deliv",
+    "closeout": "close",
+    "done": "done",
+}
+TERMINAL_LANE_STATUSES: frozenset[str] = frozenset({"DONE", "CLEANED", "CANCELLED"})
+RELEASE_FAILED: frozenset[str] = frozenset({"ci_failed", "deploy_failed", "rollout_failed"})
+RELEASE_SETTLED: frozenset[str] = frozenset({"ci_green", "deployed", "skipped"})
+TWO_COLUMN_MIN_WIDTH = 120
+MAX_ATTENTION_ROWS = 6
+_PANE_GLYPHS: dict[str, str] = {"working": "●", "idle": "○", "blocked": "!", "done": "✓"}
+
+
+@dataclass(frozen=True)
+class AttentionItem:
+    """Single actionable item surfaced at the top of the dashboard."""
+
+    severity: str
+    kind: str
+    target_id: str
+    tab: str
+    label: str
+    detail: str = ""
+    sort_ts: float = 0.0
+
+
+def _clean(text: Any) -> str:
+    return str(text or "").replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()
+
+
+def _ago(seconds: float) -> str:
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        return f"{total // 60}m"
+    if total < 86400:
+        return f"{total // 3600}h"
+    return f"{total // 86400}d"
+
+
+def _pct(rate: float | None) -> str:
+    return "n/a" if rate is None else f"{rate * 100:.0f}%"
+
+
+def is_lane_active(lane: LaneRecord) -> bool:
+    """Return True when `lane` is not in a terminal status."""
+    return lane.status not in TERMINAL_LANE_STATUSES
+
+
+def lane_pane_statuses(lane: LaneRecord, agent_statuses: Mapping[str, str]) -> list[tuple[str, str]]:
+    """Return `(role, status)` for the lane's orch/brain/build panes known to Herdr."""
+    out: list[tuple[str, str]] = []
+    for role, pane in (("orch", lane.orch_pane), ("brain", lane.brain_pane), ("build", lane.build_pane)):
+        if pane and pane in agent_statuses:
+            out.append((role, str(agent_statuses[pane])))
+    return out
+
+
+def collect_attention(
+    *,
+    lanes: Sequence[LaneRecord],
+    releases: Sequence[ReleaseRecord],
+    progress: Mapping[str, ProgressSnapshot],
+    agent_statuses: Mapping[str, str] | None = None,
+    beads_errors: Mapping[str, str] | None = None,
+    now: float | None = None,
+) -> list[AttentionItem]:
+    """Collect lanes, releases, and scans that need a human, alerts first then oldest first."""
+    ref_now = time.time() if now is None else now
+    statuses = agent_statuses or {}
+    items: list[AttentionItem] = []
+
+    for lane in lanes:
+        if not is_lane_active(lane):
+            continue
+        has_blocked = any(st == "blocked" for _role, st in lane_pane_statuses(lane, statuses))
+        token, text = format_lane_sidebar_badge(
+            lane,
+            now=ref_now,
+            has_blocked_pane=has_blocked,
+            progress=progress.get(lane.lane_id),
+            max_width=40,
+        )
+        if token == "factory_alert":
+            severity = "alert"
+        elif token == "factory_warn":
+            severity = "warn"
+        else:
+            continue
+        prog = progress.get(lane.lane_id)
+        detail = _clean(lane.blocker_summary)
+        if not detail and prog is not None and prog.detail:
+            detail = _clean(prog.detail)
+        items.append(
+            AttentionItem(
+                severity=severity,
+                kind="lane",
+                target_id=lane.lane_id,
+                tab="lanes",
+                label=text.lstrip("▲⏱ "),
+                detail=detail,
+                sort_ts=lane.updated_at,
+            )
+        )
+
+    for rel in releases:
+        if rel.status == "await_deploy_approval":
+            risk = f"risk: {', '.join(rel.risk_flags)} — " if rel.risk_flags else ""
+            items.append(
+                AttentionItem(
+                    severity="warn",
+                    kind="release",
+                    target_id=rel.release_id,
+                    tab="releases",
+                    label=f"DEPLOY? {rel.tag or rel.commit_sha[:8]}",
+                    detail=f"{risk}d=deploy s=skip",
+                    sort_ts=rel.updated_at,
+                )
+            )
+        elif rel.status in RELEASE_FAILED:
+            items.append(
+                AttentionItem(
+                    severity="alert",
+                    kind="release",
+                    target_id=rel.release_id,
+                    tab="releases",
+                    label=rel.status.replace("_", " ").upper(),
+                    detail=_clean(rel.error_summary or rel.rollout_detail),
+                    sort_ts=rel.updated_at,
+                )
+            )
+
+    if beads_errors:
+        repos = ", ".join(sorted(beads_errors))
+        items.append(
+            AttentionItem(
+                severity="warn",
+                kind="beads",
+                target_id="",
+                tab="beads",
+                label=f"BEADS SCAN {len(beads_errors)} repo error(s)",
+                detail=repos,
+                sort_ts=ref_now,
+            )
+        )
+
+    items.sort(key=lambda it: (0 if it.severity == "alert" else 1, it.sort_ts, it.target_id))
+    return items
+
+
+def _attention_section(
+    items: Sequence[AttentionItem],
+    width: int,
+    *,
+    selected: int,
+    active_lanes: int,
+    pending_releases: int,
+    open_beads: int,
+) -> tuple[list[DashLine], int | None]:
+    lines: list[DashLine] = []
+    alerts = sum(1 for it in items if it.severity == "alert")
+    warns = len(items) - alerts
+    right = f"▲{alerts} alert  ⏱{warns} warn" if items else "all clear"
+    lines.append(section_title("NEEDS YOU", width, right))
+    if not items:
+        msg = f"✓ Nothing needs you — {active_lanes} lane(s) running, {pending_releases} release(s) in flight, {open_beads} open bead(s)"
+        lines.append(clamp_segments(((msg, "accent"),), width))
+        return lines, None
+
+    sel_idx = max(0, min(selected, len(items) - 1))
+    start = 0
+    if sel_idx >= MAX_ATTENTION_ROWS:
+        start = sel_idx - MAX_ATTENTION_ROWS + 1
+    shown = items[start : start + MAX_ATTENTION_ROWS]
+    selected_line: int | None = None
+    label_w = max(len(it.label) for it in shown)
+    label_w = min(label_w, 30)
+    id_w = min(max((len(it.target_id) for it in shown), default=0), 20)
+    for offset, it in enumerate(shown):
+        idx = start + offset
+        is_sel = idx == sel_idx
+        icon = "▲" if it.severity == "alert" else "⏱"
+        sev_style = "error" if it.severity == "alert" else "warn"
+        cursor = "›" if is_sel else " "
+        jump = f"[{'3' if it.tab == 'lanes' else '5' if it.tab == 'releases' else '1'}]"
+        segs: list[Segment] = [
+            (f"{cursor}{icon} ", sev_style),
+            (f"{it.label[:label_w]:<{label_w}} ", sev_style),
+        ]
+        if id_w:
+            segs.append((f"{it.target_id[:id_w]:<{id_w}} ", "normal"))
+        segs.append((f"{jump} ", "muted"))
+        if it.detail:
+            segs.append((it.detail, "detail"))
+        line = clamp_segments(tuple(segs), width)
+        if is_sel:
+            line = tuple((text, "selected") for text, _ in line)
+            selected_line = len(lines)
+        lines.append(line)
+    hidden = len(items) - len(shown)
+    if hidden > 0:
+        lines.append(clamp_segments(((f"  +{hidden} more (j/k to scroll)", "muted"),), width))
+    return lines, selected_line
+
+
+def _kpi_section(
+    *,
+    width: int,
+    stats_report: Mapping[str, Any] | None,
+    active_lanes: int,
+    max_lanes: int,
+    open_beads: int,
+    in_progress_beads: int,
+    since_label: str,
+) -> list[DashLine]:
+    lines: list[DashLine] = [section_title("KPIs", width, f"window {since_label} [w]")]
+    tiles: list[tuple[str, str, str]] = [
+        ("ACTIVE", f"{active_lanes}/{max_lanes}", "accent" if active_lanes else "normal"),
+        ("BEADS", f"{open_beads} ({in_progress_beads} wip)", "normal"),
+    ]
+    if stats_report is None:
+        tiles.append(("STATS", "loading…", "muted"))
+        lines.extend(kpi_tiles(tiles, width))
+        return lines
+
+    summary = stats_report.get("summary") or {}
+    fp = summary.get("first_pass") or {}
+    repairs = summary.get("repairs") or {}
+    esc = summary.get("escalations") or {}
+    lead = summary.get("lead_time_seconds") or {}
+    avg_rep = repairs.get("avg_rounds")
+    ts = stats_report.get("timeseries") or {}
+    tok_buckets = ts.get("tokens_over_time") or []
+    tok_total = sum(int(b.get("total_tokens") or 0) for b in tok_buckets)
+    known_costs = [float(b["cost_usd"]) for b in tok_buckets if b.get("cost_usd") is not None]
+    cost_str = _fmt_cost(sum(known_costs), "known") if known_costs else ""
+    fp_rate = fp.get("rate")
+    fp_style = "normal" if fp_rate is None else ("accent" if fp_rate >= 0.7 else "warn" if fp_rate >= 0.4 else "error")
+    human = int(esc.get("human_escalations") or 0)
+    tiles.extend(
+        [
+            ("DONE", f"{int(summary.get('completed_lanes') or 0)}/{int(summary.get('total_lanes') or 0)} {_pct(summary.get('completion_rate'))}", "normal"),
+            ("1ST-PASS", _pct(fp_rate), fp_style),
+            ("AVG REP", f"{avg_rep:.1f}" if avg_rep is not None else "n/a", "normal"),
+            ("LEAD p50", _fmt_dur(lead.get("median")), "normal"),
+            ("ESC c/h", f"{int(esc.get('ceo_wakes') or 0)}/{human}", "warn" if human else "normal"),
+            ("TOKENS", f"{_fmt_tokens(tok_total)}{' ' + cost_str if cost_str else ''}", "normal"),
+        ]
+    )
+    lines.extend(kpi_tiles(tiles, width))
+
+    thr = ts.get("throughput") or []
+    if len(thr) >= 2:
+        gran = str(ts.get("granularity") or "")
+        spark_w = max(6, min(30, (width - 30) // 2))
+        lane_vals = [float(b.get("total") or 0) for b in thr]
+        tok_vals = [float(b.get("total_tokens") or 0) for b in tok_buckets]
+        segs: list[Segment] = [(f" trend/{gran} ", "muted"), ("lanes ", "muted"), (_sparkline(lane_vals, spark_w), "accent")]
+        if any(tok_vals):
+            segs.extend([("  tokens ", "muted"), (_sparkline(tok_vals, spark_w), "header")])
+        lines.append(clamp_segments(tuple(segs), width))
+    return lines
+
+
+def _stage_track(stage: str) -> list[Segment]:
+    try:
+        cur = PIPELINE_STAGES.index(stage)
+    except ValueError:
+        cur = len(PIPELINE_STAGES) if stage == "done" else -1
+    segs: list[Segment] = []
+    for idx in range(len(PIPELINE_STAGES)):
+        if idx < cur:
+            segs.append(("■", "accent"))
+        elif idx == cur:
+            segs.append(("◆", "header"))
+        else:
+            segs.append(("·", "muted"))
+    return segs
+
+
+def _pipeline_section(
+    *,
+    width: int,
+    lanes: Sequence[LaneRecord],
+    progress: Mapping[str, ProgressSnapshot],
+    agent_statuses: Mapping[str, str],
+    attention_ids: Mapping[str, str],
+    now: float,
+) -> list[DashLine]:
+    active = [ln for ln in lanes if is_lane_active(ln)]
+    occupancy = {st: 0 for st in PIPELINE_STAGES}
+    for ln in active:
+        if ln.stage in occupancy:
+            occupancy[ln.stage] += 1
+    occ_text = " · ".join(f"{STAGE_SHORT[st]} {n}" for st, n in occupancy.items())
+    lines: list[DashLine] = [section_title("PIPELINE", width, f"{len(active)} active")]
+    lines.append(clamp_segments(((f" {occ_text}", "muted"),), width))
+    if not active:
+        lines.append(clamp_segments((("  (idle — no lanes running; ceo pane spawns new work)", "muted"),), width))
+        return lines
+
+    active.sort(key=lambda ln: (PIPELINE_STAGES.index(ln.stage) if ln.stage in PIPELINE_STAGES else 99, ln.created_at))
+    id_w = min(18, max(len(ln.lane_id) for ln in active))
+    for ln in active:
+        sev = attention_ids.get(ln.lane_id)
+        row_style = "error" if sev == "alert" else "warn" if sev == "warn" else "normal"
+        elapsed = _ago((ln.completed_at or now) - ln.created_at)
+        segs: list[Segment] = [(f" {ln.lane_id[:id_w]:<{id_w}} ", row_style)]
+        segs.extend(_stage_track(ln.stage))
+        segs.append((f" {STAGE_SHORT.get(ln.stage, ln.stage[:5]):<5} ", "header"))
+        status_style = "normal" if ln.status == "RUN" else row_style if row_style != "normal" else "warn"
+        segs.append((f"{ln.status[:12]:<12} ", status_style))
+        segs.append((f"R{ln.repair_rounds} {elapsed:>4} ", "muted"))
+        panes = lane_pane_statuses(ln, agent_statuses)
+        if panes:
+            glyphs = "".join(_PANE_GLYPHS.get(st, "?") for _role, st in panes)
+            pane_style = "error" if "!" in glyphs else "accent" if "●" in glyphs else "muted"
+            segs.append((f"{glyphs:<3} ", pane_style))
+        prog = progress.get(ln.lane_id)
+        if prog is not None and not prog.is_done:
+            focus = prog.current_target or prog.phase
+            segs.append((f"{prog.count_label()} {_clean(focus)}".strip(), "detail"))
+        elif ln.blocker_summary:
+            segs.append((_clean(ln.blocker_summary), row_style if row_style != "normal" else "warn"))
+        else:
+            segs.append((ln.repo_name, "muted"))
+        lines.append(clamp_segments(tuple(segs), width))
+    return lines
+
+
+def _next_up_beads(issues: Sequence[BeadIssue], lanes: Sequence[LaneRecord], limit: int) -> list[BeadIssue]:
+    busy = {(ln.repo_name, ln.issue_id) for ln in lanes if is_lane_active(ln)}
+    ready = [i for i in issues if i.status == "open" and (i.repo, i.id) not in busy]
+    ready.sort(key=lambda i: (i.priority, _invert_timestamp(i.updated_at or i.created_at), i.repo, i.id))
+    return ready[:limit]
+
+
+def _backlog_section(
+    *,
+    width: int,
+    beads_snapshot: Mapping[str, Any],
+    lanes: Sequence[LaneRecord],
+    next_limit: int,
+) -> list[DashLine]:
+    issues: list[BeadIssue] = list(beads_snapshot.get("issues") or [])
+    counts: dict[str, int] = dict(beads_snapshot.get("status_counts") or {})
+    repos = len({i.repo for i in issues if i.repo})
+    lines: list[DashLine] = [section_title("BACKLOG", width, f"{len(issues)} open · {repos} repos")]
+    if not issues:
+        lines.append(clamp_segments((("  (no open beads found)", "muted"),), width))
+        return lines
+
+    order = [("in_progress", "█", "accent"), ("open", "▓", "normal"), ("blocked", "░", "warn")]
+    extra = sorted(k for k in counts if k not in {o[0] for o in order})
+    total = max(1, sum(counts.values()))
+    legend: list[Segment] = [(" ", "normal")]
+    for name, glyph, style in order:
+        legend.append((f"{glyph} {name} {counts.get(name, 0)}  ", style))
+    for name in extra:
+        legend.append((f"{name} {counts[name]}  ", "muted"))
+    lines.append(clamp_segments(tuple(legend), width))
+
+    bar_w = max(8, width - 2)
+    bar: list[Segment] = [(" ", "normal")]
+    used = 0
+    for name, glyph, style in order:
+        n = counts.get(name, 0)
+        cells = int(round(bar_w * n / total)) if n else 0
+        cells = min(cells, bar_w - used)
+        if cells:
+            bar.append((glyph * cells, style))
+            used += cells
+    if used < bar_w:
+        bar.append(("·" * (bar_w - used), "muted"))
+    lines.append(clamp_segments(tuple(bar), width))
+
+    prio: dict[int, int] = {}
+    for i in issues:
+        prio[i.priority] = prio.get(i.priority, 0) + 1
+    prio_segs: list[Segment] = [(" priority ", "muted")]
+    for p in sorted(prio):
+        prio_segs.append((f"P{p} {prio[p]}  ", "error" if p == 0 else "warn" if p == 1 else "normal"))
+    lines.append(clamp_segments(tuple(prio_segs), width))
+
+    nxt = _next_up_beads(issues, lanes, next_limit)
+    if nxt:
+        lines.append(clamp_segments(((" next up · open, no lane, by priority:", "muted"),), width))
+        id_w = min(18, max(len(i.id) for i in nxt))
+        for i in nxt:
+            p_style = "error" if i.priority == 0 else "warn" if i.priority == 1 else "normal"
+            lines.append(
+                clamp_segments(
+                    (
+                        (f"  P{i.priority} ", p_style),
+                        (f"{i.id[:id_w]:<{id_w}} ", "normal"),
+                        (_clean(i.title), "detail"),
+                    ),
+                    width,
+                )
+            )
+    return lines
+
+
+def _release_icon(status: str) -> tuple[str, str]:
+    if status in RELEASE_FAILED:
+        return ("✗", "error")
+    if status == "await_deploy_approval":
+        return ("?", "warn")
+    if status in ("deployed", "ci_green"):
+        return ("✓", "accent")
+    if status == "skipped":
+        return ("-", "muted")
+    return ("◌", "normal")
+
+
+def _releases_section(
+    *,
+    width: int,
+    releases: Sequence[ReleaseRecord],
+    active_gates: Mapping[str, bool],
+    wiki_lock: Mapping[str, Any] | None,
+    stats_report: Mapping[str, Any] | None,
+    limit: int,
+) -> list[DashLine]:
+    in_flight = sum(1 for r in releases if r.status not in RELEASE_SETTLED)
+    lines: list[DashLine] = [section_title("RELEASES & GATES", width, f"{in_flight} in flight")]
+    if not releases:
+        lines.append(clamp_segments((("  (no tracked releases)", "muted"),), width))
+    for rel in list(releases)[:limit]:
+        icon, style = _release_icon(rel.status)
+        stage = rel.current_stage
+        stg = f"{stage.get('name', '?')} {rel.current_stage_idx + 1}/{len(rel.stages)}" if stage and rel.stages else ""
+        lines.append(
+            clamp_segments(
+                (
+                    (f" {icon} ", style),
+                    (f"{rel.repo_name[:12]:<12} ", "normal"),
+                    (f"{(rel.tag or rel.commit_sha[:8])[:12]:<12} ", "muted"),
+                    (f"{rel.status[:21]:<21} ", style),
+                    (stg, "detail"),
+                ),
+                width,
+            )
+        )
+
+    gate_segs: list[Segment] = [(" jev ", "muted")]
+    if active_gates:
+        for name, on in sorted(active_gates.items()):
+            gate_segs.append((f"{'●' if on else '○'}{name} ", "accent" if on else "muted"))
+    else:
+        gate_segs.append(("(no gate config)", "muted"))
+    jev = (stats_report or {}).get("jev") or {}
+    if jev.get("available"):
+        gate_segs.append((f" asks {int(jev.get('total_ask_calls') or 0)}", "muted"))
+    lines.append(clamp_segments(tuple(gate_segs), width))
+    holder = (wiki_lock or {}).get("holder")
+    lines.append(
+        clamp_segments(
+            ((" wiki lock ", "muted"), (str(holder) if holder else "free", "warn" if holder else "muted")),
+            width,
+        )
+    )
+    return lines
+
+
+def summarize_event(ev: EventRecord) -> tuple[str, str]:
+    """Return a short `(text, style)` summary for an activity-feed event."""
+    p = ev.payload or {}
+    kind = ev.kind
+    if kind == "stage_transition":
+        src = STAGE_SHORT.get(str(p.get("from_stage") or ""), str(p.get("from_stage") or "∅"))
+        dst = STAGE_SHORT.get(str(p.get("to_stage") or ""), str(p.get("to_stage") or "?"))
+        reason = str(p.get("reason") or "")
+        style = "warn" if reason in ("review_fix", "blocked") else "accent" if dst == "done" else "normal"
+        return (f"{src}→{dst} {reason}".strip(), style)
+    if kind == "review_verdict":
+        verdict = str(p.get("verdict") or ("PASS" if p.get("first_pass_accept") else "verdict"))
+        fp = " 1st-pass" if p.get("first_pass_accept") else ""
+        return (f"review {verdict}{fp}", "accent" if p.get("first_pass_accept") else "normal")
+    if kind == "ceo_wake":
+        packet = p.get("packet") if isinstance(p.get("packet"), Mapping) else {}
+        evt = str(packet.get("event") or "") if packet else ""
+        return (f"ceo wake {evt}".strip(), "warn" if p.get("notify_user") else "muted")
+    if kind == "blocker_cleared":
+        return (f"unblocked (was {p.get('previous_status') or '?'})", "accent")
+    if kind == "lane_spawned":
+        return (f"spawned on {p.get('branch') or '-'}", "header")
+    if kind == "lane_cleaned":
+        return ("cleaned", "muted")
+    if kind == "hq_approved":
+        return ("hq approved", "accent")
+    if kind.startswith("release_"):
+        rid = str(p.get("release_id") or "")
+        style = "error" if "fail" in kind else "normal"
+        return (f"{kind.replace('release_', 'release ').replace('_', ' ')} {rid}".strip(), style)
+    return (kind.replace("_", " "), "muted")
+
+
+def _activity_section(
+    *,
+    width: int,
+    events: Sequence[EventRecord],
+    limit: int,
+    now: float,
+) -> list[DashLine]:
+    lines: list[DashLine] = [section_title("ACTIVITY", width, "newest first")]
+    recent = sorted(events, key=lambda ev: (ev.created_at, ev.id), reverse=True)[: max(1, limit)]
+    if not recent:
+        lines.append(clamp_segments((("  (no recent ledger events)", "muted"),), width))
+        return lines
+    id_w = min(16, max(len(ev.lane_id or "hq") for ev in recent))
+    for ev in recent:
+        text, style = summarize_event(ev)
+        lines.append(
+            clamp_segments(
+                (
+                    (f" {_ago(now - ev.created_at):>4} ", "muted"),
+                    (f"{(ev.lane_id or 'hq')[:id_w]:<{id_w}} ", "normal"),
+                    (text, style),
+                ),
+                width,
+            )
+        )
+    return lines
+
+
+@dataclass
+class DashboardFrame:
+    """Rendered dashboard body plus the attention items that keys navigate."""
+
+    lines: list[DashLine]
+    attention: list[AttentionItem]
+    selected_line: int | None
+
+
+def render_dashboard(
+    *,
+    width: int,
+    height: int,
+    lanes: Sequence[LaneRecord],
+    releases: Sequence[ReleaseRecord],
+    progress: Mapping[str, ProgressSnapshot],
+    beads_snapshot: Mapping[str, Any],
+    stats_report: Mapping[str, Any] | None,
+    events: Sequence[EventRecord],
+    active_gates: Mapping[str, bool] | None = None,
+    wiki_lock: Mapping[str, Any] | None = None,
+    agent_statuses: Mapping[str, str] | None = None,
+    since_label: str = "all",
+    selected_attention: int = 0,
+    max_lanes: int = 4,
+    now: float | None = None,
+    tz: tzinfo | None = None,
+) -> DashboardFrame:
+    """Render the full dashboard stream (unscrolled) for a body of `width` x `height`."""
+    w = max(20, width)
+    ref_now = time.time() if now is None else now
+    statuses = dict(agent_statuses or {})
+    issues: list[BeadIssue] = list(beads_snapshot.get("issues") or [])
+    counts: dict[str, int] = dict(beads_snapshot.get("status_counts") or {})
+    active_lanes = sum(1 for ln in lanes if is_lane_active(ln))
+    pending_releases = sum(1 for r in releases if r.status not in RELEASE_SETTLED)
+
+    attention = collect_attention(
+        lanes=lanes,
+        releases=releases,
+        progress=progress,
+        agent_statuses=statuses,
+        beads_errors=beads_snapshot.get("errors") or None,
+        now=ref_now,
+    )
+    attention_ids = {it.target_id: it.severity for it in attention if it.kind == "lane"}
+
+    lines: list[DashLine] = []
+    att_lines, att_sel = _attention_section(
+        attention,
+        w,
+        selected=selected_attention,
+        active_lanes=active_lanes,
+        pending_releases=pending_releases,
+        open_beads=len(issues),
+    )
+    lines.extend(att_lines)
+    selected_line = att_sel
+    lines.append(())
+    lines.extend(
+        _kpi_section(
+            width=w,
+            stats_report=stats_report,
+            active_lanes=active_lanes,
+            max_lanes=max_lanes,
+            open_beads=len(issues),
+            in_progress_beads=int(counts.get("in_progress") or 0),
+            since_label=since_label,
+        )
+    )
+    lines.append(())
+
+    remaining = max(6, height - len(lines))
+    if w >= TWO_COLUMN_MIN_WIDTH:
+        left_w = (w - 3) // 2
+        right_w = w - 3 - left_w
+        left = _pipeline_section(
+            width=left_w, lanes=lanes, progress=progress, agent_statuses=statuses, attention_ids=attention_ids, now=ref_now
+        )
+        left.append(())
+        left.extend(_backlog_section(width=left_w, beads_snapshot=beads_snapshot, lanes=lanes, next_limit=max(3, min(8, remaining - len(left) - 6))))
+        right = _releases_section(
+            width=right_w,
+            releases=releases,
+            active_gates=active_gates or {},
+            wiki_lock=wiki_lock,
+            stats_report=stats_report,
+            limit=4,
+        )
+        right.append(())
+        act_limit = max(5, remaining - len(right) - 1)
+        right.extend(_activity_section(width=right_w, events=events, limit=act_limit, now=ref_now))
+        lines.extend(merge_columns(left, right, left_w, right_w))
+    else:
+        lines.extend(
+            _pipeline_section(width=w, lanes=lanes, progress=progress, agent_statuses=statuses, attention_ids=attention_ids, now=ref_now)
+        )
+        lines.append(())
+        lines.extend(_backlog_section(width=w, beads_snapshot=beads_snapshot, lanes=lanes, next_limit=3))
+        lines.append(())
+        lines.extend(
+            _releases_section(
+                width=w,
+                releases=releases,
+                active_gates=active_gates or {},
+                wiki_lock=wiki_lock,
+                stats_report=stats_report,
+                limit=3,
+            )
+        )
+        lines.append(())
+        lines.extend(_activity_section(width=w, events=events, limit=8, now=ref_now))
+
+    return DashboardFrame(lines=[clamp_segments(ln, w) if ln else ln for ln in lines], attention=attention, selected_line=selected_line)
+

@@ -1,4 +1,4 @@
-"""Interactive stdlib curses TUI for factory-ctl beads-watch (Beads / Stats / Lanes)."""
+"""Interactive stdlib curses TUI for factory-ctl beads-watch (Dash / Beads / Stats / Lanes / Graphs / Releases)."""
 
 from __future__ import annotations
 
@@ -14,16 +14,21 @@ import time
 from typing import Any, Callable, Sequence
 
 from .beads import BeadDetail, BeadIssue, format_updated_date, get_bead_detail
+from .dashboard import AttentionItem, clamp_segments, collect_attention, render_dashboard
 from .experiments import load_experiments_config
-from .graphs import render_graphs_lines
+from .graphs import render_graphs_segments
 from .jev_questions import DEFAULT_CALIBRATION_LOG
 from .ledger import EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot, _fmt_age, resolve_lane_progress
 from .releases import ReleaseWatcher
-from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_compact_kpis, render_stats
+from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_compact_kpis
+from .stats_view import render_stats_segments
 from .telemetry import DEFAULT_AGY_BRAIN_DIR
 
-TABS: tuple[str, ...] = ("beads", "stats", "lanes", "graphs", "releases")
+TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases")
+TAB_KEYS: dict[str, str] = {"0": "dash", "1": "beads", "2": "stats", "3": "lanes", "4": "graphs", "5": "releases"}
+EVENT_FEED_WINDOW_SECONDS = 7 * 86400
+EVENT_FEED_LIMIT = 40
 SINCE_OPTIONS: tuple[str, ...] = ("all", "24h", "7d", "30d", "today")
 GROUP_BY_OPTIONS: tuple[str, ...] = BREAKDOWN_DIMENSIONS
 VALID_STYLES: frozenset[str] = frozenset(
@@ -49,6 +54,7 @@ class RenderedLine:
 
     text: str
     style: str = "normal"
+    segments: tuple[tuple[str, str], ...] = ()
 
 
 def _empty_beads_snapshot() -> dict[str, Any]:
@@ -100,6 +106,12 @@ class HqTuiState:
     expanded_releases: set[str] = field(default_factory=set)
     releases_scroll: int = 0
     pending_release_action: tuple[str, str] | None = None
+
+    dash_selected: int = 0
+    dash_scroll: int = 0
+    recent_events: list[EventRecord] = field(default_factory=list)
+    agent_statuses: dict[str, str] = field(default_factory=dict)
+    max_lanes: int = 4
 
     last_refreshed_at: datetime | None = None
     refresh_in_flight: bool = False
@@ -223,6 +235,17 @@ def sync_lanes_selection(state: HqTuiState) -> list[LaneRecord]:
     return lanes
 
 
+def dashboard_attention(state: HqTuiState) -> list[AttentionItem]:
+    """Return the dashboard attention queue derived from the current state."""
+    return collect_attention(
+        lanes=state.lanes,
+        releases=state.releases,
+        progress=state.lane_progress,
+        agent_statuses=state.agent_statuses,
+        beads_errors=state.beads_snapshot.get("errors") or None,
+    )
+
+
 def _format_refreshed_time(dt: datetime | None, tz: tzinfo | None) -> str:
     if dt is None:
         return "--:--:--"
@@ -240,8 +263,12 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
         1 for rel in state.releases if rel.status in ("await_deploy_approval", "ci_failed", "deploy_failed", "rollout_failed")
     )
     rel_badge = f"({pending_rel})" if pending_rel else ""
-    if width >= 78:
+    attention = dashboard_attention(state)
+    alerts = sum(1 for it in attention if it.severity == "alert")
+    dash_badge = f"▲{alerts}" if alerts else (f"⏱{len(attention)}" if attention else "")
+    if width >= 92:
         labels = [
+            ("dash", f"[0] Dash{dash_badge}"),
             ("beads", "[1] Beads"),
             ("stats", "[2] Stats"),
             ("lanes", "[3] Lanes"),
@@ -250,6 +277,7 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
         ]
     else:
         labels = [
+            ("dash", f"[0]D{dash_badge}"),
             ("beads", "[1]B"),
             ("stats", "[2]S"),
             ("lanes", "[3]L"),
@@ -280,41 +308,48 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
     if state.status_message:
         return RenderedLine(clamp_text(state.status_message, width), "accent")
 
-    if state.active_tab == "beads":
+    if state.active_tab == "dash":
         if width >= 96:
-            hint = "j/k:nav  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  1-5/Tab:view  q:quit"
+            hint = "j/k:attention  Enter:jump  PgUp/PgDn:scroll  w:window  r:refresh  0-5/Tab:view  q:quit"
         elif width >= 58:
-            hint = "j/k:nav Enter:detail /:find f:st R:repo r:ref 1-5:tab q:quit"
+            hint = "j/k:attn Enter:jump PgDn:scroll w:win r:ref 0-5:tab q:quit"
         else:
-            hint = "j/k Enter / f R r 1-5 q"
+            hint = "j/k Enter PgDn w r 0-5 q"
+    elif state.active_tab == "beads":
+        if width >= 96:
+            hint = "j/k:nav  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  0-5/Tab:view  q:quit"
+        elif width >= 58:
+            hint = "j/k:nav Enter:detail /:find f:st R:repo r:ref 0-5:tab q:quit"
+        else:
+            hint = "j/k Enter / f R r 0-5 q"
     elif state.active_tab == "stats":
         if width >= 88:
-            hint = "j/k:scroll  PgUp/PgDn:page  w:window  b:group-by  r:refresh  1-5/Tab:view  q:quit"
+            hint = "j/k:scroll  PgUp/PgDn:page  w:window  b:group-by  r:refresh  0-5/Tab:view  q:quit"
         elif width >= 52:
-            hint = "j/k:scroll w:win b:group r:ref 1-5:tab q:quit"
+            hint = "j/k:scroll w:win b:group r:ref 0-5:tab q:quit"
         else:
-            hint = "j/k w b r 1-5 q"
+            hint = "j/k w b r 0-5 q"
     elif state.active_tab == "graphs":
         if width >= 84:
-            hint = "j/k:scroll  PgUp/PgDn:page  w:window  r:refresh  1-5/Tab:view  q:quit"
+            hint = "j/k:scroll  PgUp/PgDn:page  w:window  r:refresh  0-5/Tab:view  q:quit"
         elif width >= 48:
-            hint = "j/k:scroll w:win r:ref 1-5:tab q:quit"
+            hint = "j/k:scroll w:win r:ref 0-5:tab q:quit"
         else:
-            hint = "j/k w r 1-5 q"
+            hint = "j/k w r 0-5 q"
     elif state.active_tab == "releases":
         if width >= 94:
-            hint = "j/k:nav  Enter/Space:details  d:deploy  s:skip  c:recheck  r:refresh  1-5/Tab:view  q:quit"
+            hint = "j/k:nav  Enter/Space:details  d:deploy  s:skip  c:recheck  r:refresh  0-5/Tab:view  q:quit"
         elif width >= 56:
-            hint = "j/k Enter d:dep s:skip c:rechk r:ref 1-5:tab q:quit"
+            hint = "j/k Enter d:dep s:skip c:rechk r:ref 0-5:tab q:quit"
         else:
-            hint = "j/k Enter d s c r 1-5 q"
+            hint = "j/k Enter d s c r 0-5 q"
     else:
         if width >= 88:
-            hint = "j/k:nav  Enter/Space:details+events  r:refresh  1-5/Tab:view  q:quit"
+            hint = "j/k:nav  Enter/Space:details+events  r:refresh  0-5/Tab:view  q:quit"
         elif width >= 52:
-            hint = "j/k:nav Enter:detail r:ref 1-5:tab q:quit"
+            hint = "j/k:nav Enter:detail r:ref 0-5:tab q:quit"
         else:
-            hint = "j/k Enter r 1-5 q"
+            hint = "j/k Enter r 0-5 q"
     return RenderedLine(clamp_text(hint, width), "muted")
 
 
@@ -568,40 +603,21 @@ def render_stats_view(state: HqTuiState, width: int, height: int) -> list[Render
     since_label = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
     group_by = GROUP_BY_OPTIONS[state.group_by_index % len(GROUP_BY_OPTIONS)]
 
-    header = RenderedLine(
-        clamp_text(f"Pipeline Stats | Window: {since_label} [w] | Group: {group_by} [b]", w),
-        "header",
-    )
-    divider = RenderedLine("-" * w, "divider")
-    lines: list[RenderedLine] = [header, divider]
-
-    list_height = max(1, h - len(lines))
     if state.stats_report is None:
-        lines.append(RenderedLine(clamp_text("Loading pipeline stats...", w), "muted"))
-        return lines[:h]
+        return [
+            RenderedLine(clamp_text(f"Pipeline Stats | Window: {since_label} [w] | Group: {group_by} [b]", w), "header"),
+            RenderedLine("-" * w, "divider"),
+            RenderedLine(clamp_text("Loading pipeline stats...", w), "muted"),
+        ][:h]
 
-    raw_text = render_stats(state.stats_report, group_by=group_by)
-    body: list[RenderedLine] = []
-    for raw_line in raw_text.splitlines():
-        if raw_line.startswith("==="):
-            continue
-        if raw_line.startswith("---"):
-            body.append(RenderedLine("-" * min(w, len(raw_line)), "divider"))
-            continue
-        style = "header" if raw_line.endswith(":") and not raw_line.startswith(" ") else "normal"
-        if len(raw_line) <= w:
-            body.append(RenderedLine(raw_line, style))
-        elif raw_line.startswith("  ") or ": " in raw_line:
-            for part in wrap_lines(raw_line, w):
-                body.append(RenderedLine(clamp_text(part, w), style))
-        else:
-            body.append(RenderedLine(clamp_text(raw_line, w), style))
-
-    max_scroll = max(0, len(body) - list_height)
+    body = [
+        RenderedLine("".join(t for t, _ in ln), "normal", tuple(ln)) if ln else RenderedLine("", "normal")
+        for ln in render_stats_segments(state.stats_report, w, group_by=group_by, since_label=since_label)
+    ]
+    max_scroll = max(0, len(body) - h)
     scroll = max(0, min(state.stats_scroll, max_scroll))
     state.stats_scroll = scroll
-    lines.extend(body[scroll : scroll + list_height])
-    return lines[:h]
+    return body[scroll : scroll + h]
 
 
 def render_graphs_view(
@@ -616,32 +632,21 @@ def render_graphs_view(
     h = max(1, height)
     since_label = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
     repo_label = (state.stats_report.get("filters") or {}).get("repo") if state.stats_report is not None else None
-    hdr = f"Pipeline Graphs | Window: {since_label} [w]"
-    if repo_label:
-        hdr += f" | Repo: {repo_label}"
-    lines: list[RenderedLine] = [
-        RenderedLine(clamp_text(hdr, w), "header"),
-        RenderedLine("-" * w, "divider"),
-    ]
-
-    list_height = max(1, h - len(lines))
     if state.stats_report is None:
-        lines.append(RenderedLine(clamp_text("Loading pipeline graphs...", w), "muted"))
-        return lines[:h]
+        return [
+            RenderedLine(clamp_text(f"Pipeline Graphs | Window: {since_label} [w]", w), "header"),
+            RenderedLine("-" * w, "divider"),
+            RenderedLine(clamp_text("Loading pipeline graphs...", w), "muted"),
+        ][:h]
 
-    raw_lines = render_graphs_lines(
-        state.stats_report,
-        w,
-        since_label=since_label,
-        repo_label=repo_label,
-        tz=tz,
-    )
-    body = [RenderedLine(clamp_text(text, w), style) for text, style in raw_lines]
-    max_scroll = max(0, len(body) - list_height)
+    body = [
+        RenderedLine("".join(t for t, _ in ln), "normal", tuple(ln)) if ln else RenderedLine("", "normal")
+        for ln in render_graphs_segments(state.stats_report, w, since_label=since_label, repo_label=repo_label, tz=tz)
+    ]
+    max_scroll = max(0, len(body) - h)
     scroll = max(0, min(state.graphs_scroll, max_scroll))
     state.graphs_scroll = scroll
-    lines.extend(body[scroll : scroll + list_height])
-    return lines[:h]
+    return body[scroll : scroll + h]
 
 
 def _format_lane_row(
@@ -1035,6 +1040,52 @@ def render_releases_view(
     return lines[:h]
 
 
+def render_dash_view(
+    state: HqTuiState,
+    width: int,
+    height: int,
+    *,
+    tz: tzinfo | None = None,
+) -> list[RenderedLine]:
+    """Render the `Dash` tab body: attention queue, KPIs, pipeline, backlog, releases, activity."""
+    w = max(1, width)
+    h = max(1, height)
+    since_label = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
+    frame = render_dashboard(
+        width=w,
+        height=h,
+        lanes=state.lanes,
+        releases=state.releases,
+        progress=state.lane_progress,
+        beads_snapshot=state.beads_snapshot,
+        stats_report=state.stats_report,
+        events=state.recent_events,
+        active_gates=state.active_gates,
+        wiki_lock=state.wiki_lock,
+        agent_statuses=state.agent_statuses,
+        since_label=since_label,
+        selected_attention=state.dash_selected,
+        max_lanes=state.max_lanes,
+        tz=tz,
+    )
+    if frame.attention:
+        state.dash_selected = max(0, min(state.dash_selected, len(frame.attention) - 1))
+    else:
+        state.dash_selected = 0
+    body = [
+        RenderedLine("".join(t for t, _ in ln), "normal", tuple(ln)) if ln else RenderedLine("", "normal")
+        for ln in frame.lines
+    ]
+    max_scroll = max(0, len(body) - h)
+    scroll = max(0, min(state.dash_scroll, max_scroll))
+    if frame.selected_line is not None and frame.selected_line < scroll:
+        scroll = frame.selected_line
+    elif frame.selected_line is not None and frame.selected_line >= scroll + h:
+        scroll = min(max_scroll, frame.selected_line - h + 1)
+    state.dash_scroll = scroll
+    return body[scroll : scroll + h]
+
+
 def render_hq_tui_frame(
     state: HqTuiState,
     width: int,
@@ -1057,7 +1108,9 @@ def render_hq_tui_frame(
     footer_line = _render_footer(state, w)
     body_height = max(1, h - 2)
 
-    if state.active_tab == "stats":
+    if state.active_tab == "dash":
+        body = render_dash_view(state, w, body_height, tz=tz)
+    elif state.active_tab == "stats":
         body = render_stats_view(state, w, body_height)
     elif state.active_tab == "lanes":
         body = render_lanes_view(state, w, body_height, tz=tz)
@@ -1072,7 +1125,15 @@ def render_hq_tui_frame(
         body.append(RenderedLine("", "normal"))
 
     frame = [tab_line, *body[:body_height], footer_line]
-    return [RenderedLine(clamp_text(line.text, w), line.style if line.style in VALID_STYLES else "normal") for line in frame[:h]]
+    out: list[RenderedLine] = []
+    for line in frame[:h]:
+        style = line.style if line.style in VALID_STYLES else "normal"
+        if line.segments:
+            segs = tuple((t, s if s in VALID_STYLES else "normal") for t, s in clamp_segments(line.segments, w))
+            out.append(RenderedLine("".join(t for t, _ in segs), style, segs))
+        else:
+            out.append(RenderedLine(clamp_text(line.text, w), style))
+    return out
 
 
 def _normalize_key(key: int | str) -> str:
@@ -1133,6 +1194,25 @@ def _move_lanes_cursor(state: HqTuiState, delta: int | None, *, to_end: bool = F
     state.selected_lane_id = ids[nxt]
 
 
+def _jump_to_attention(state: HqTuiState, item: AttentionItem) -> set[str]:
+    """Switch to the tab owning `item`, select and expand it, and return follow-up actions."""
+    actions: set[str] = set()
+    if item.kind == "lane" and any(ln.lane_id == item.target_id for ln in state.lanes):
+        state.active_tab = "lanes"
+        state.selected_lane_id = item.target_id
+        state.expanded_lanes.add(item.target_id)
+        if item.target_id not in state.lane_events_cache:
+            state.lane_events_loading.add(item.target_id)
+            actions.add("fetch_lane_events")
+    elif item.kind == "release" and any(r.release_id == item.target_id for r in state.releases):
+        state.active_tab = "releases"
+        state.selected_release_id = item.target_id
+        state.expanded_releases.add(item.target_id)
+    else:
+        state.active_tab = item.tab if item.tab in TABS else "beads"
+    return actions
+
+
 def handle_key(
     state: HqTuiState,
     key: int | str,
@@ -1170,23 +1250,23 @@ def handle_key(
     if k == "q":
         return (True, actions)
 
-    if k in ("1", "2", "3", "4", "5"):
-        state.active_tab = TABS[int(k) - 1]
-        if state.active_tab in ("stats", "graphs") and state.stats_report is None:
+    if k in TAB_KEYS:
+        state.active_tab = TAB_KEYS[k]
+        if state.active_tab in ("stats", "graphs", "dash") and state.stats_report is None:
             actions.add("reload_stats")
         return (False, actions)
 
     if k in ("\t", "l", "KEY_RIGHT"):
         idx = (TABS.index(state.active_tab) + 1) % len(TABS)
         state.active_tab = TABS[idx]
-        if state.active_tab in ("stats", "graphs") and state.stats_report is None:
+        if state.active_tab in ("stats", "graphs", "dash") and state.stats_report is None:
             actions.add("reload_stats")
         return (False, actions)
 
     if k in ("KEY_BTAB", "h", "KEY_LEFT"):
         idx = (TABS.index(state.active_tab) - 1) % len(TABS)
         state.active_tab = TABS[idx]
-        if state.active_tab in ("stats", "graphs") and state.stats_report is None:
+        if state.active_tab in ("stats", "graphs", "dash") and state.stats_report is None:
             actions.add("reload_stats")
         return (False, actions)
 
@@ -1263,6 +1343,37 @@ def handle_key(
                 state.repo_filter = None
                 state.beads_scroll = 0
                 sync_beads_selection(state)
+        return (False, actions)
+
+    if state.active_tab == "dash":
+        attention = dashboard_attention(state)
+        if k in ("j", "KEY_DOWN"):
+            if attention:
+                state.dash_selected = min(len(attention) - 1, state.dash_selected + 1)
+            else:
+                state.dash_scroll += 1
+        elif k in ("k", "KEY_UP"):
+            if attention:
+                state.dash_selected = max(0, state.dash_selected - 1)
+            else:
+                state.dash_scroll = max(0, state.dash_scroll - 1)
+        elif k in ("KEY_NPAGE", "\x04"):
+            state.dash_scroll += step
+        elif k in ("KEY_PPAGE", "\x15"):
+            state.dash_scroll = max(0, state.dash_scroll - step)
+        elif k in ("g", "KEY_HOME"):
+            state.dash_scroll = 0
+            state.dash_selected = 0
+        elif k in ("G", "KEY_END"):
+            state.dash_scroll = 10**9
+        elif k == "w":
+            state.since_index = (state.since_index + 1) % len(SINCE_OPTIONS)
+            state.stats_scroll = 0
+            state.graphs_scroll = 0
+            actions.add("reload_stats")
+        elif k in ("\n", "\r", "KEY_ENTER", " ") and attention:
+            item = attention[max(0, min(state.dash_selected, len(attention) - 1))]
+            actions |= _jump_to_attention(state, item)
         return (False, actions)
 
     if state.active_tab == "stats":
@@ -1466,6 +1577,8 @@ def run_hq_tui(
     experiments_config_path: Path | None = None,
     agy_brain_dir: Path | None = None,
     sync_tokens: bool = False,
+    agent_statuses_fn: Callable[[], dict[str, str]] | None = None,
+    max_lanes: int = 4,
 ) -> str:
     """Run the interactive curses HQ TUI and return `'quit'` or `'reload'`."""
     initial_fp = source_fingerprint_fn() if source_fingerprint_fn is not None else None
@@ -1488,6 +1601,7 @@ def run_hq_tui(
             since_index=start_since_idx,
             group_by_index=start_group_idx,
             limit=limit,
+            max_lanes=max(1, int(max_lanes)),
         )
         state_lock = threading.Lock()
         stop_event = threading.Event()
@@ -1505,9 +1619,10 @@ def run_hq_tui(
             dict[str, Any] | None,
             list[ReleaseRecord],
             dict[str, ProgressSnapshot],
+            list[EventRecord],
         ]:
             if ledger_factory is None:
-                return ([], None, {}, None, [], {})
+                return ([], None, {}, None, [], {}, [])
             ledger = ledger_factory()
             lanes = ledger.list_lanes(active_only=False)
             releases = ledger.list_releases(active_only=False)
@@ -1537,7 +1652,19 @@ def run_hq_tui(
                             progress_map[ln.lane_id] = prog
                     except Exception:
                         pass
-            return (lanes, wiki_lock, gates, stats_report, releases, progress_map)
+            try:
+                events = ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS)[-EVENT_FEED_LIMIT:]
+            except Exception:
+                events = []
+            return (lanes, wiki_lock, gates, stats_report, releases, progress_map, events)
+
+        def _load_agent_statuses() -> dict[str, str] | None:
+            if agent_statuses_fn is None:
+                return None
+            try:
+                return dict(agent_statuses_fn())
+            except Exception:
+                return None
 
         def _worker() -> None:
             last_full_refresh = 0.0
@@ -1601,11 +1728,12 @@ def run_hq_tui(
                     else:
                         snap = _empty_beads_snapshot()
                     ledger_ok = True
+                    statuses = _load_agent_statuses()
                     try:
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map = _load_ledger_and_stats(since_spec)
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events = _load_ledger_and_stats(since_spec)
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map = ([], None, {}, None, [], {})
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events = ([], None, {}, None, [], {}, [])
                     with state_lock:
                         state.beads_snapshot = snap
                         if ledger_ok:
@@ -1614,8 +1742,11 @@ def run_hq_tui(
                             state.wiki_lock = wiki_lock
                             state.active_gates = gates
                             state.lane_progress = progress_map
+                            state.recent_events = events
                             if stats_report is not None:
                                 state.stats_report = stats_report
+                        if statuses is not None:
+                            state.agent_statuses = statuses
                         state.last_refreshed_at = datetime.now()
                         state.refresh_in_flight = False
                         sync_beads_selection(state)
@@ -1625,11 +1756,12 @@ def run_hq_tui(
                 elif do_stats:
                     force_stats.clear()
                     ledger_ok = True
+                    statuses = _load_agent_statuses()
                     try:
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map = _load_ledger_and_stats(since_spec)
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events = _load_ledger_and_stats(since_spec)
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map = ([], None, {}, None, [], {})
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events = ([], None, {}, None, [], {}, [])
                     if ledger_ok:
                         with state_lock:
                             state.lanes = lanes
@@ -1637,8 +1769,11 @@ def run_hq_tui(
                             state.wiki_lock = wiki_lock
                             state.active_gates = gates
                             state.lane_progress = progress_map
+                            state.recent_events = events
                             if stats_report is not None:
                                 state.stats_report = stats_report
+                            if statuses is not None:
+                                state.agent_statuses = statuses
                             sync_releases_selection(state)
 
                 for req_key in pending_beads:
@@ -1689,7 +1824,15 @@ def run_hq_tui(
                 for row_idx, line in enumerate(frame[:height]):
                     attr = attrs.get(line.style, curses.A_NORMAL)
                     try:
-                        stdscr.addnstr(row_idx, 0, line.text, max(1, width), attr)
+                        if line.segments:
+                            col = 0
+                            for seg_text, seg_style in line.segments:
+                                if col >= width or not seg_text:
+                                    continue
+                                stdscr.addnstr(row_idx, col, seg_text, max(1, width - col), attrs.get(seg_style, attr))
+                                col += len(seg_text)
+                        else:
+                            stdscr.addnstr(row_idx, 0, line.text, max(1, width), attr)
                     except curses.error:
                         pass
                 stdscr.refresh()

@@ -51,13 +51,23 @@ from lib.beads import (  # noqa: E402
     render_beads_board,
 )
 from lib.controller import FactoryController, _make_lane_id  # noqa: E402
+from lib.dashboard import (  # noqa: E402
+    AttentionItem,
+    DashboardFrame,
+    clamp_segments,
+    collect_attention,
+    line_text,
+    pad_segments,
+    render_dashboard,
+    summarize_event,
+)
 from lib.experiments import (  # noqa: E402
     assign_experiments,
     compute_experiment_stats,
     load_experiments_config,
     resolve_prompt_path,
 )
-from lib.graphs import VALID_GRAPH_STYLES, render_graphs, render_graphs_lines  # noqa: E402
+from lib.graphs import VALID_GRAPH_STYLES, render_graphs, render_graphs_lines, render_graphs_segments  # noqa: E402
 from lib.herdr_client import HerdrClient, HerdrError  # noqa: E402
 from lib.hq_tui import GROUP_BY_OPTIONS, HqTuiState, TABS, VALID_STYLES, _sync_terminal_size, handle_key, render_hq_tui_frame  # noqa: E402
 from lib.jev_questions import (  # noqa: E402
@@ -2326,8 +2336,9 @@ class TestHqTui(unittest.TestCase):
         self.assertIn("reload_stats", actions)
         handle_key(state, "b")
         stats_text = "\n".join(line.text for line in render_hq_tui_frame(state, 100, 24, tz=timezone.utc))
-        self.assertIn("Pipeline Stats | Window: 24h", stats_text)
-        self.assertIn("Group: model", stats_text)
+        self.assertIn("PIPELINE STATS", stats_text)
+        self.assertIn("window 24h [w] · group model [b]", stats_text)
+        self.assertIn("BREAKDOWN · MODEL", stats_text)
 
         handle_key(state, "\t")
         self.assertEqual(state.active_tab, "lanes")
@@ -2381,16 +2392,18 @@ class TestHqTui(unittest.TestCase):
 
     def test_graphs_tab_navigation_window_and_scroll(self) -> None:
         state = self._sample_state()
-        self.assertEqual(TABS, ("beads", "stats", "lanes", "graphs", "releases"))
+        self.assertEqual(TABS, ("dash", "beads", "stats", "lanes", "graphs", "releases"))
 
         visited = [state.active_tab]
-        for _ in range(5):
+        for _ in range(6):
             _quit, actions = handle_key(state, "\t")
             visited.append(state.active_tab)
             if state.active_tab in ("stats", "graphs"):
                 self.assertIn("reload_stats", actions)
-        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "beads"])
+        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "dash", "beads"])
 
+        _quit, actions = handle_key(state, "h")
+        self.assertEqual(state.active_tab, "dash")
         _quit, actions = handle_key(state, "h")
         self.assertEqual(state.active_tab, "releases")
         _quit, actions = handle_key(state, "h")
@@ -2426,11 +2439,12 @@ class TestHqTui(unittest.TestCase):
 
         state.repo_filter = "other-repo"
         pop_text = "\n".join(line.text for line in render_hq_tui_frame(state, 90, 28, tz=timezone.utc))
-        self.assertIn("Pipeline Graphs | Window: all [w] | Repo: dotfiles", pop_text)
+        self.assertIn("PIPELINE GRAPHS", pop_text)
+        self.assertIn("window all [w] · repo dotfiles", pop_text)
         self.assertNotIn("other-repo", pop_text)
-        self.assertIn("1. Throughput & Outcomes Over Time", pop_text)
-        self.assertIn("2. Stage Durations & Lead Time", pop_text)
-        self.assertIn("3. Token Usage & Cost Breakdown", pop_text)
+        self.assertIn("THROUGHPUT", pop_text)
+        self.assertIn("TOKENS OVER TIME", pop_text)
+        self.assertIn("STAGE TIME", pop_text)
 
         handle_key(state, "G")
         render_hq_tui_frame(state, 80, 12, tz=timezone.utc)
@@ -2558,6 +2572,358 @@ class TestHqTui(unittest.TestCase):
             self.assertIn("Pipeline Versions & Changes:", rendered_full)
             self.assertIn("A/B Experiments:", rendered_full)
             self.assertIn("Latest Advisor Digest", rendered_full)
+
+            from lib.stats_view import render_stats_segments
+
+            for width in (44, 80, 140):
+                seg_lines = render_stats_segments(state.stats_report, width, group_by="pipeline_version")
+                for line in seg_lines:
+                    self.assertLessEqual(sum(len(t) for t, _ in line), width)
+                    self.assertTrue(all(st in VALID_STYLES for _t, st in line))
+            seg_text = "\n".join("".join(t for t, _ in ln) for ln in render_stats_segments(state.stats_report, 140, group_by="pipeline_version"))
+            for title in ("PIPELINE STATS", "STAGE TIMINGS", "BREAKDOWN · PIPELINE_VERSION", "FAILED & BLOCKED", "AGENT TASKS", "TOKEN USAGE BY MODEL", "PIPELINE VERSIONS", "A/B EXPERIMENTS", "ADVISOR"):
+                self.assertIn(title, seg_text)
+
+
+class TestHqDashboard(unittest.TestCase):
+    def _make_lane(
+        self,
+        lane_id: str,
+        *,
+        status: str = "RUN",
+        stage: str = "implement",
+        updated_at: float = 1100.0,
+        created_at: float = 1000.0,
+        blocker_summary: str | None = None,
+        build_pane: str | None = "p3",
+        repo_name: str = "dotfiles",
+    ) -> LaneRecord:
+        return LaneRecord(
+            lane_id=lane_id,
+            issue_id=lane_id,
+            repo_root=f"/tmp/{repo_name}",
+            repo_name=repo_name,
+            worktree_path=f"/tmp/wt/{lane_id}",
+            branch=f"factory/{lane_id}",
+            base_branch="main",
+            base_sha="abc123",
+            delivery_mode="deliver",
+            delivery_style="local_squash_no_ci",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+            workspace_id="w1",
+            orch_pane="p1",
+            brain_pane="p2",
+            build_pane=build_pane,
+            pi_run_id=None,
+            stage=stage,
+            status=status,
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha="deadbeef",
+            last_ceo_wake_key=None,
+            blocker_summary=blocker_summary,
+            created_at=created_at,
+            updated_at=updated_at,
+            completed_at=None,
+        )
+
+    def _make_release(
+        self,
+        release_id: str,
+        *,
+        status: str = "await_deploy_approval",
+        updated_at: float = 1010.0,
+        repo_name: str = "news-writer",
+        tag: str | None = "v0.2.125",
+        error_summary: str | None = None,
+    ) -> ReleaseRecord:
+        return ReleaseRecord(
+            release_id=release_id,
+            lane_id="nw-1",
+            issue_id="nw-1",
+            repo_root=f"/tmp/{repo_name}",
+            repo_name=repo_name,
+            repo_slug=f"nevalions/{repo_name}",
+            base_branch="main",
+            commit_sha="1234567890abcdef1234567890abcdef12345678",
+            pr_number=701,
+            pr_url=f"https://git.butakov.su/nevalions/{repo_name}/pulls/701",
+            tag=tag,
+            status=status,
+            ci_state="failure" if "failed" in status else "success",
+            ci_checks={},
+            failed_checks=[],
+            risk_flags=[],
+            stages=[{"name": "prod-bay", "cluster": "bay"}],
+            current_stage_idx=0,
+            deploy_mode="manual",
+            deploy_pid=None,
+            deploy_log_path=None,
+            kube_pr_number=None,
+            kube_pr_url=None,
+            kube_merge_sha=None,
+            previous_pins={},
+            rollback_cmd=None,
+            rollout_detail="Ready for prod-bay",
+            last_notified_key=None,
+            error_summary=error_summary,
+            created_at=1000.0,
+            updated_at=updated_at,
+            completed_at=None,
+        )
+
+    def _populated_state(self, ledger_dir: str) -> HqTuiState:
+        ledger = FactoryLedger(db_path=Path(ledger_dir) / "state.db")
+        ln_done = ledger.create_lane(
+            lane_id="dotfiles-done1",
+            issue_id="done1",
+            repo_root="/tmp/dotfiles",
+            repo_name="dotfiles",
+            worktree_path="/tmp/wt/done1",
+            branch="factory/done1",
+            base_branch="main",
+            base_sha="abc123",
+            delivery_mode="deliver",
+            delivery_style="local_squash_no_ci",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+        )
+        ledger.update_lane(ln_done.lane_id, status="DONE", stage="done", completed_at=1080.0)
+        stats_report = compute_stats(ledger, include_jev=False)
+
+        lanes = [
+            self._make_lane("dotfiles-user1", status="NEEDS_USER", stage="review", updated_at=1150.0, blocker_summary="needs approval"),
+            self._make_lane("dotfiles-run1", status="RUN", stage="implement", updated_at=1120.0),
+        ]
+        releases = [self._make_release("nw-rel1", status="await_deploy_approval", updated_at=1140.0)]
+        issues = [
+            BeadIssue(
+                id="dotfiles-10",
+                title="Active bead",
+                status="in_progress",
+                priority=1,
+                updated_at="2026-11-29T12:00:00Z",
+                description="In flight",
+                repo="dotfiles",
+                repo_path="/tmp/dotfiles",
+            ),
+            BeadIssue(
+                id="ansible-20",
+                title="Queued bead",
+                status="open",
+                priority=0,
+                updated_at="2026-11-29T11:00:00Z",
+                description="Ready next",
+                repo="ansible",
+                repo_path="/tmp/ansible",
+            ),
+        ]
+        events = [
+            EventRecord(
+                id=1,
+                lane_id="dotfiles-user1",
+                kind="stage_transition",
+                payload={"from_stage": "implement", "to_stage": "review", "reason": "build_done"},
+                created_at=1145.0,
+            ),
+        ]
+        return HqTuiState(
+            active_tab="dash",
+            beads_snapshot={
+                "repos_scanned": 2,
+                "repos_with_beads": 2,
+                "repo_paths": ["/tmp/dotfiles", "/tmp/ansible"],
+                "issues": issues,
+                "status_counts": {"in_progress": 1, "open": 1},
+                "errors": {},
+            },
+            stats_report=stats_report,
+            lanes=lanes,
+            releases=releases,
+            recent_events=events,
+            wiki_lock={"holder": "dotfiles-user1"},
+            active_gates={"intake": True},
+            agent_statuses={"p3": "working"},
+        )
+
+    def test_collect_attention_lanes_releases_errors_and_ordering(self) -> None:
+        lanes = [
+            self._make_lane("lane-user", status="NEEDS_USER", updated_at=1500.0, blocker_summary="Approve merge"),
+            self._make_lane("lane-ceo", status="NEEDS_CEO", updated_at=1200.0),
+            self._make_lane("lane-run", status="RUN", updated_at=1100.0),
+            self._make_lane("lane-clean", status="CLEANED", updated_at=1000.0),
+        ]
+        releases = [
+            self._make_release("rel-await", status="await_deploy_approval", updated_at=1300.0),
+            self._make_release("rel-fail", status="ci_failed", updated_at=1400.0, error_summary="pytest failed"),
+        ]
+        items = collect_attention(
+            lanes=lanes,
+            releases=releases,
+            progress={},
+            beads_errors={"repo": "boom"},
+            now=2000.0,
+        )
+        by_key = {(it.kind, it.target_id): it for it in items}
+        self.assertNotIn(("lane", "lane-run"), by_key)
+        self.assertNotIn(("lane", "lane-clean"), by_key)
+
+        self.assertEqual(by_key[("lane", "lane-user")].severity, "alert")
+        self.assertEqual(by_key[("lane", "lane-user")].tab, "lanes")
+        self.assertEqual(by_key[("lane", "lane-ceo")].severity, "warn")
+        self.assertEqual(by_key[("release", "rel-await")].severity, "warn")
+        self.assertEqual(by_key[("release", "rel-fail")].severity, "alert")
+        self.assertEqual(by_key[("beads", "")].severity, "warn")
+        self.assertEqual(len(items), 5)
+
+        severities = [it.severity for it in items]
+        first_warn = severities.index("warn")
+        self.assertTrue(all(s == "alert" for s in severities[:first_warn]))
+        self.assertTrue(all(s == "warn" for s in severities[first_warn:]))
+
+    def test_collect_attention_blocked_agent_pane(self) -> None:
+        lane = self._make_lane("lane-blk-pane", status="RUN", build_pane="pane-build-9", updated_at=1500.0)
+        items = collect_attention(
+            lanes=[lane],
+            releases=[],
+            progress={},
+            agent_statuses={"pane-build-9": "blocked"},
+            now=2000.0,
+        )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].severity, "alert")
+        self.assertEqual(items[0].kind, "lane")
+        self.assertEqual(items[0].target_id, "lane-blk-pane")
+
+    def test_render_dash_responsive_bounds_and_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._populated_state(tmp)
+            for width, height in [(140, 40), (90, 30), (60, 20), (20, 5)]:
+                frame = render_hq_tui_frame(state, width, height, tz=timezone.utc)
+                self.assertLessEqual(len(frame), height, f"height overflow at {width}x{height}")
+                for line in frame:
+                    self.assertLessEqual(len(line.text), width, f"width overflow at {width}x{height}: {line.text!r}")
+                    self.assertIn(line.style, VALID_STYLES)
+                    if line.segments:
+                        self.assertEqual("".join(t for t, _ in line.segments), line.text)
+                        for _t, seg_style in line.segments:
+                            self.assertIn(seg_style, VALID_STYLES)
+
+            frame_140 = render_hq_tui_frame(state, 140, 40, tz=timezone.utc)
+            text_140 = "\n".join(line.text for line in frame_140)
+            for heading in ("NEEDS YOU", "KPIs", "PIPELINE", "BACKLOG", "RELEASES", "ACTIVITY", " │ "):
+                self.assertIn(heading, text_140)
+
+            frame_90 = render_hq_tui_frame(state, 90, 30, tz=timezone.utc)
+            lines_90 = [line.text for line in frame_90]
+            pipe_start = next(i for i, t in enumerate(lines_90) if "PIPELINE" in t)
+            backlog_start = next(i for i, t in enumerate(lines_90) if "BACKLOG" in t)
+            pipeline_rows = lines_90[pipe_start:backlog_start]
+            self.assertTrue(any("dotfiles-run1" in row for row in pipeline_rows))
+            self.assertTrue(all(" │ " not in row for row in pipeline_rows))
+
+    def test_render_dash_empty_state(self) -> None:
+        state = HqTuiState(active_tab="dash", stats_report=None)
+        frame = render_hq_tui_frame(state, 100, 30, tz=timezone.utc)
+        text = "\n".join(line.text for line in frame)
+        self.assertIn("Nothing needs you", text)
+        self.assertIn("loading", text)
+
+    def test_dash_key_handling_and_attention_jump(self) -> None:
+        lane_alert = self._make_lane("dotfiles-user1", status="NEEDS_USER", updated_at=1200.0)
+        rel_warn = self._make_release("nw-rel1", status="await_deploy_approval", updated_at=1300.0)
+        state = HqTuiState(
+            active_tab="beads",
+            lanes=[lane_alert],
+            releases=[rel_warn],
+            stats_report={"summary": {}},
+        )
+
+        handle_key(state, "0")
+        self.assertEqual(state.active_tab, "dash")
+        handle_key(state, "1")
+        self.assertEqual(state.active_tab, "beads")
+        handle_key(state, "0")
+        self.assertEqual(state.active_tab, "dash")
+
+        self.assertEqual(state.dash_selected, 0)
+        handle_key(state, "j")
+        self.assertEqual(state.dash_selected, 1)
+        handle_key(state, "j")
+        self.assertEqual(state.dash_selected, 1)
+        handle_key(state, "k")
+        self.assertEqual(state.dash_selected, 0)
+        handle_key(state, "k")
+        self.assertEqual(state.dash_selected, 0)
+
+        handle_key(state, "KEY_NPAGE", page_size=5)
+        self.assertEqual(state.dash_scroll, 5)
+        handle_key(state, "KEY_PPAGE", page_size=5)
+        self.assertEqual(state.dash_scroll, 0)
+
+        _quit, actions_lane = handle_key(state, "\n")
+        self.assertEqual(state.active_tab, "lanes")
+        self.assertEqual(state.selected_lane_id, "dotfiles-user1")
+        self.assertIn("dotfiles-user1", state.expanded_lanes)
+        self.assertIn("fetch_lane_events", actions_lane)
+
+        handle_key(state, "0")
+        handle_key(state, "j")
+        self.assertEqual(state.dash_selected, 1)
+        handle_key(state, "\n")
+        self.assertEqual(state.active_tab, "releases")
+        self.assertEqual(state.selected_release_id, "nw-rel1")
+        self.assertIn("nw-rel1", state.expanded_releases)
+
+        handle_key(state, "0")
+        prev_since = state.since_index
+        _quit, actions_w = handle_key(state, "w")
+        self.assertIn("reload_stats", actions_w)
+        self.assertNotEqual(state.since_index, prev_since)
+
+    def test_summarize_event(self) -> None:
+        ev_stage = EventRecord(
+            id=1,
+            lane_id="l1",
+            kind="stage_transition",
+            payload={"from_stage": "review", "to_stage": "deliver", "reason": "review_pass"},
+            created_at=1000.0,
+        )
+        text_stage, _style_stage = summarize_event(ev_stage)
+        self.assertIn("rev→deliv", text_stage)
+
+        ev_unknown = EventRecord(
+            id=2,
+            lane_id="l1",
+            kind="foo_bar",
+            payload={},
+            created_at=1001.0,
+        )
+        text_unknown, _style_unknown = summarize_event(ev_unknown)
+        self.assertEqual(text_unknown, "foo bar")
+
+    def test_clamp_and_pad_segments(self) -> None:
+        seg_line = (("hello ", "normal"), ("world!", "accent"))
+        clamped = clamp_segments(seg_line, 8)
+        clamped_text = line_text(clamped)
+        self.assertEqual(len(clamped_text), 8)
+        self.assertTrue(clamped_text.endswith("…"))
+
+        padded = pad_segments((("abc", "normal"),), 8)
+        padded_text = line_text(padded)
+        self.assertEqual(len(padded_text), 8)
+        self.assertEqual(padded_text, "abc     ")
+
+    def test_tab_bar_dash_alert_badge(self) -> None:
+        lane_alert = self._make_lane("dotfiles-user1", status="NEEDS_USER", updated_at=1200.0)
+        state = HqTuiState(active_tab="dash", lanes=[lane_alert])
+        frame = render_hq_tui_frame(state, 100, 20, tz=timezone.utc)
+        self.assertIn("[0] Dash▲1", frame[0].text)
 
 
 class TestResponsiveBoard(unittest.TestCase):
@@ -3402,7 +3768,7 @@ class TestFactoryCtlCliSmoke(unittest.TestCase):
             self.assertEqual(rc_txt, 0)
             txt = buf_txt.getvalue()
             self.assertIn("Factory Pipeline Graphs | Window: all", txt)
-            self.assertIn("1. Throughput & Outcomes Over Time", txt)
+            self.assertIn("THROUGHPUT", txt)
             self.assertTrue(all(len(line) <= 72 for line in txt.splitlines()))
 
             err_buf = io.StringIO()
@@ -3420,6 +3786,89 @@ class TestFactoryCtlCliSmoke(unittest.TestCase):
             mock_tui.assert_called_once()
             self.assertEqual(mock_tui.call_args.kwargs["initial_tab"], "graphs")
             self.assertEqual(mock_tui.call_args.kwargs["initial_since"], "7d")
+
+
+class TestTuiKitTable(unittest.TestCase):
+    def test_table_drops_low_priority_columns_before_truncating_flex(self) -> None:
+        from lib.tui_kit import table
+
+        cols = [("NAME", 20, "<", 0), ("A", 6, ">", 1), ("B", 6, ">", 3), ("C", 6, ">", 2)]
+        rows = [[("implement", "header"), ("1", "normal"), ("2", "normal"), ("3", "normal")]]
+        wide = ["".join(t for t, _ in ln) for ln in table(cols, rows, 80)]
+        self.assertIn("implement", wide[1])
+        self.assertEqual(wide[0].split(), ["NAME", "A", "B", "C"])
+        narrow = ["".join(t for t, _ in ln) for ln in table(cols, rows, 20)]
+        self.assertEqual(narrow[0].split(), ["NAME", "A"])
+        self.assertIn("implement", narrow[1])
+        tiny = ["".join(t for t, _ in ln) for ln in table(cols, rows, 9)]
+        self.assertTrue(all(len(t) <= 9 for t in tiny))
+
+
+class TestFactoryGraphsSegments(unittest.TestCase):
+    def _report(self) -> dict:
+        return {
+            "filters": {"since": None, "repo": None},
+            "summary": {
+                "total_lanes": 4,
+                "completed_lanes": 3,
+                "active_lanes": 1,
+                "completion_rate": 0.75,
+                "first_pass": {"eligible": 3, "accepted": 1, "rate": 0.3333},
+                "repairs": {"total_rounds": 4, "lanes_with_repairs": 2, "avg_rounds": 1.0, "top_findings": [{"key": "KEY-1", "count": 3}]},
+                "escalations": {"ceo_wakes": 2, "human_escalations": 1, "jev_overrides": 0},
+                "lead_time_seconds": {"sample_count": 3, "min": 600.0, "median": 1200.0, "p90": 3000.0, "max": 3600.0},
+            },
+            "stages": {
+                "plan": {"visits": 3, "median_seconds": 300.0, "p90_seconds": 400.0, "total_seconds": 900.0},
+                "implement": {"visits": 4, "median_seconds": 600.0, "p90_seconds": 2400.0, "total_seconds": 4000.0},
+            },
+            "verdicts": {"total": 5, "by_verdict": {"PASS": 3, "FIX": 2}, "cap_exceeded_count": 0},
+            "failures": {"terminal_failed_lanes": 0, "currently_blocked_lanes": 0, "by_category": {}, "blocker_events_total": 1},
+            "tokens": {
+                "by_role": [{"scope": "lane_agent", "role": "build", "total_tokens": 9000, "cost_usd": None, "cost_status": "unknown"}],
+                "by_scope": {"lane_agent": {"by_model": [{"model": "m1", "total_tokens": 9000, "cost_usd": None, "cost_status": "unknown"}]}},
+                "unobserved_total": 0,
+            },
+            "timeseries": {
+                "granularity": "hour",
+                "throughput": [
+                    {"label": f"h{i}", "completed": i % 2, "failed_blocked": 0, "active": 1 if i == 5 else 0, "total": (i % 2) + (1 if i == 5 else 0)}
+                    for i in range(6)
+                ],
+                "tokens_over_time": [
+                    {"label": f"h{i}", "by_scope": {"lane_agent": 1500 * i}, "total_tokens": 1500 * i, "cost_usd": None}
+                    for i in range(6)
+                ],
+            },
+        }
+
+    def test_segments_are_consistent_styled_and_responsive(self) -> None:
+        report = self._report()
+        for width in (30, 50, 90, 140):
+            lines = render_graphs_segments(report, width)
+            for line in lines:
+                self.assertLessEqual(sum(len(t) for t, _ in line), width)
+                for _text, style in line:
+                    self.assertIn(style, VALID_GRAPH_STYLES)
+        wide = "\n".join("".join(t for t, _ in ln) for ln in render_graphs_segments(report, 140))
+        for title in ("PIPELINE GRAPHS", "THROUGHPUT", "TOKENS OVER TIME", "STAGE TIME", "QUALITY", "TOKENS BY ROLE", "TOKENS BY MODEL"):
+            self.assertIn(title, wide)
+        self.assertIn(" │ ", wide)
+        self.assertIn("60% pass", wide)
+        self.assertIn("▓ impl", wide)
+        narrow = "\n".join("".join(t for t, _ in ln) for ln in render_graphs_segments(report, 90))
+        self.assertNotIn(" │ ", narrow.split("── STAGE TIME")[1])
+
+    def test_time_charts_share_x_axis_and_colors_series(self) -> None:
+        lines = render_graphs_segments(self._report(), 90)
+        texts = ["".join(t for t, _ in ln) for ln in lines]
+        axes = [t for t in texts if "└" in t]
+        self.assertEqual(len(axes), 2)
+        self.assertEqual(axes[0].index("└"), axes[1].index("└"))
+        self.assertEqual(len(axes[0]), len(axes[1]))
+        styles = {s for ln in lines for t, s in ln if "█" in t}
+        self.assertIn("accent", styles)
+        self.assertIn("header", styles)
 
 
 class TestFactoryGraphs(unittest.TestCase):
@@ -3606,11 +4055,13 @@ class TestFactoryGraphs(unittest.TestCase):
                 self.assertTrue(all(s in VALID_GRAPH_STYLES for _t, s in styled))
 
             rendered = render_graphs(report, width=90, since_label="all")
-            self.assertIn("med 15s", rendered)
-            self.assertIn("med 35s", rendered)
+            self.assertRegex(rendered, r"plan +█+▊? +15s +15s +1 +30%")
+            self.assertRegex(rendered, r"implement +█+ +35s +35s +1 +70%")
             self.assertIn("Lead range", rendered)
-            self.assertIn("lane_agent/builder", rendered)
-            self.assertIn("jev_gate/intake", rendered)
+            self.assertIn("lane/builder", rendered)
+            self.assertIn("jev/intake", rendered)
+            self.assertIn("QUALITY", rendered)
+            self.assertIn("where wall-clock time goes", rendered)
             self.assertIn("cost:?", rendered)
             self.assertIn("$0.012", rendered)
             self.assertIn("Unobserved token sessions: 1", rendered)
@@ -3642,7 +4093,7 @@ class TestFactoryGraphs(unittest.TestCase):
             zero_ledger.update_lane("dotfiles-z1", status="DONE", stage="done", completed_at=1000.0)
             zero_rep = compute_stats(zero_ledger, include_jev=False)
             zero_txt = render_graphs(zero_rep, width=80)
-            self.assertIn("med 0.0s", zero_txt)
+            self.assertRegex(zero_txt, r"plan +0\.0s +0\.0s +1 ")
             self.assertIn("No token usage recorded in selected window.", zero_txt)
 
             empty_ledger = FactoryLedger(db_path=Path(tmp) / "empty.db")
