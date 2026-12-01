@@ -184,7 +184,14 @@ class TestDetectHerdrBackend(unittest.TestCase):
 
 class TestHerdrAppBackend(unittest.TestCase):
     def setUp(self) -> None:
-        self.backend = HerdrAppBackend(app_binary="herdr-app", hc_binary="hc")
+        self._meta_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._meta_tmp.cleanup)
+        self.metadata_path = Path(self._meta_tmp.name) / "workspace-metadata" / "spaces.json"
+        self.backend = HerdrAppBackend(
+            app_binary="herdr-app",
+            hc_binary="hc",
+            metadata_path=self.metadata_path,
+        )
 
     def test_is_inside_herdr_checks_hc_terminal_id(self) -> None:
         with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t7"}, clear=False):
@@ -314,11 +321,109 @@ class TestHerdrAppBackend(unittest.TestCase):
         self.assertEqual(json.loads(seen[2][3]), {"id": "sp1", "index": 1})
         self.assertEqual(json.loads(seen[3][3]), {"id": "sp-bad", "index": 3})
 
-    def test_workspace_report_metadata_returns_unsupported(self) -> None:
+    def test_workspace_report_metadata_writes_schema_v1_without_subprocesses(self) -> None:
         with mock.patch.object(herdr_backends, "run_cli") as run_mock:
-            res = self.backend.workspace_report_metadata("sp1", tokens={"factory_stats": "1/2"})
-        self.assertEqual(res, {"supported": False})
+            res = self.backend.workspace_report_metadata(
+                "sp1",
+                source="factory-ctl",
+                tokens={"factory_stats": "1/2"},
+                ttl_ms=120000,
+            )
         run_mock.assert_not_called()
+        self.assertTrue(res["supported"])
+        self.assertEqual(res["workspace_id"], "sp1")
+        self.assertEqual(res["source"], "factory-ctl")
+        self.assertEqual(res["tokens"], {"factory_stats": "1/2"})
+        self.assertEqual(res["path"], str(self.metadata_path))
+
+        data = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["version"], 1)
+        entry = data["workspaces"]["sp1"]["sources"]["factory-ctl"]
+        self.assertEqual(entry["tokens"], {"factory_stats": "1/2"})
+        self.assertIsInstance(entry["updated_at_ms"], int)
+        self.assertGreater(entry["expires_at_ms"], entry["updated_at_ms"])
+
+    def test_workspace_report_metadata_clear_tokens_and_source_isolation(self) -> None:
+        self.backend.workspace_report_metadata("sp1", source="factory-ctl", tokens={"factory_warn": "idle 6m"})
+        self.backend.workspace_report_metadata("sp1", source="other-tool", tokens={"custom": "ok"})
+        self.backend.workspace_report_metadata("sp2", source="factory-ctl", tokens={"factory_stats": "2/2"})
+
+        res = self.backend.workspace_report_metadata(
+            "sp1",
+            source="factory-ctl",
+            tokens={"factory_alert": "blocked"},
+            clear_tokens=["factory_warn", "factory_stats"],
+            ttl_ms=60000,
+        )
+        self.assertEqual(res["tokens"], {"factory_alert": "blocked"})
+
+        data = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["workspaces"]["sp1"]["sources"]["factory-ctl"]["tokens"], {"factory_alert": "blocked"})
+        self.assertEqual(data["workspaces"]["sp1"]["sources"]["other-tool"]["tokens"], {"custom": "ok"})
+        self.assertEqual(data["workspaces"]["sp2"]["sources"]["factory-ctl"]["tokens"], {"factory_stats": "2/2"})
+
+        cleared = self.backend.workspace_report_metadata(
+            "sp1",
+            source="factory-ctl",
+            clear_tokens=["factory_alert"],
+        )
+        self.assertEqual(cleared["tokens"], {})
+        data = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        self.assertNotIn("factory-ctl", data["workspaces"]["sp1"]["sources"])
+        self.assertEqual(data["workspaces"]["sp1"]["sources"]["other-tool"]["tokens"], {"custom": "ok"})
+
+    def test_workspace_report_metadata_ttl_expiration_and_immediate_clear(self) -> None:
+        with mock.patch.object(herdr_backends.time, "time", return_value=1000.0):
+            self.backend.workspace_report_metadata("sp-old", source="factory-ctl", tokens={"factory_warn": "stale"}, ttl_ms=5000)
+
+        with mock.patch.object(herdr_backends.time, "time", return_value=1010.0):
+            self.backend.workspace_report_metadata("sp-new", source="factory-ctl", tokens={"factory_stats": "fresh"}, ttl_ms=5000)
+
+        data = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        self.assertNotIn("sp-old", data["workspaces"])
+        self.assertIn("sp-new", data["workspaces"])
+
+        cleared = self.backend.workspace_report_metadata("sp-new", source="factory-ctl", tokens={"factory_stats": "x"}, ttl_ms=0)
+        self.assertEqual(cleared["tokens"], {})
+        data = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        self.assertNotIn("sp-new", data["workspaces"])
+
+    def test_workspace_report_metadata_recovers_from_corrupt_file(self) -> None:
+        self.metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        self.metadata_path.write_text("{not valid json", encoding="utf-8")
+
+        res = self.backend.workspace_report_metadata("sp1", tokens={"factory_stats": "ok"}, ttl_ms=10000)
+        self.assertTrue(res["supported"])
+        data = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["workspaces"]["sp1"]["sources"]["factory-ctl"]["tokens"], {"factory_stats": "ok"})
+
+    def test_workspace_report_metadata_resolves_herdr_app_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = HerdrAppBackend(app_binary="herdr-app", hc_binary="hc")
+            with mock.patch.dict(os.environ, {"HERDR_APP_HOME": tmp}, clear=False):
+                res = backend.workspace_report_metadata("sp-env", tokens={"factory_stats": "1/1"})
+            expected_path = Path(tmp) / "workspace-metadata" / "spaces.json"
+            self.assertEqual(res["path"], str(expected_path))
+            self.assertTrue(expected_path.is_file())
+
+    def test_workspace_close_cleans_up_metadata_best_effort(self) -> None:
+        self.backend.workspace_report_metadata("sp1", tokens={"factory_stats": "1/1"})
+        self.backend.workspace_report_metadata("sp2", tokens={"factory_stats": "2/2"})
+
+        with mock.patch.object(herdr_backends, "run_cli", return_value={"result": {"ok": True}}):
+            close_res = self.backend.workspace_close("sp1")
+        self.assertEqual(close_res, {"ok": True})
+        data = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        self.assertNotIn("sp1", data["workspaces"])
+        self.assertIn("sp2", data["workspaces"])
+
+        with (
+            mock.patch.object(herdr_backends, "run_cli", return_value={"result": {"ok": True}}),
+            mock.patch.object(self.backend, "_update_metadata_store", side_effect=OSError("disk full")),
+        ):
+            close_res_err = self.backend.workspace_close("sp2")
+        self.assertEqual(close_res_err, {"ok": True})
 
     def test_pane_list_split_run_and_close(self) -> None:
         with mock.patch.object(herdr_backends, "run_cli", return_value={"spaces": _sample_spaces()}):

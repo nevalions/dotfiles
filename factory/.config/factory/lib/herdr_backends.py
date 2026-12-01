@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -744,10 +746,87 @@ class HerdrAppBackend(HerdrBackend):
         app_binary: str = "herdr-app",
         hc_binary: str = "hc",
         git_binary: str = "git",
+        metadata_path: str | Path | None = None,
     ) -> None:
         self.app_binary = app_binary
         self.hc_binary = hc_binary
         self.git_binary = git_binary
+        self._metadata_path = Path(metadata_path).expanduser() if metadata_path is not None else None
+
+    def _metadata_file(self) -> Path:
+        if self._metadata_path is not None:
+            return self._metadata_path
+        app_home = os.environ.get("HERDR_APP_HOME", "").strip()
+        base = Path(app_home).expanduser() if app_home else (Path.home() / ".config" / "herdr-app")
+        return base / "workspace-metadata" / "spaces.json"
+
+    def _update_metadata_store(
+        self,
+        mutator: Callable[[dict[str, Any], int], Any],
+    ) -> tuple[Path, Any]:
+        meta_path = self._metadata_file()
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = meta_path.with_name("spaces.lock")
+        now_ms = int(time.time() * 1000)
+
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                data: dict[str, Any] = {"version": 1, "workspaces": {}}
+                if meta_path.is_file():
+                    try:
+                        loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict) and isinstance(loaded.get("workspaces"), dict):
+                            data = {
+                                "version": 1,
+                                "workspaces": dict(loaded["workspaces"]),
+                            }
+                    except (OSError, ValueError):
+                        data = {"version": 1, "workspaces": {}}
+
+                workspaces = data["workspaces"]
+                for ws_id in list(workspaces.keys()):
+                    ws_entry = workspaces.get(ws_id)
+                    if not isinstance(ws_entry, dict) or not isinstance(ws_entry.get("sources"), dict):
+                        del workspaces[ws_id]
+                        continue
+                    sources = ws_entry["sources"]
+                    for src_name in list(sources.keys()):
+                        src_entry = sources.get(src_name)
+                        if not isinstance(src_entry, dict):
+                            del sources[src_name]
+                            continue
+                        exp = src_entry.get("expires_at_ms")
+                        if isinstance(exp, (int, float)) and exp <= now_ms:
+                            del sources[src_name]
+                            continue
+                        toks = src_entry.get("tokens")
+                        if not isinstance(toks, dict) or not toks:
+                            del sources[src_name]
+                    if not sources:
+                        del workspaces[ws_id]
+
+                outcome = mutator(workspaces, now_ms)
+
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(meta_path.parent),
+                    prefix=f".{meta_path.name}.",
+                    suffix=".tmp",
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                        json.dump(data, tmp_file, indent=2, sort_keys=True)
+                        tmp_file.write("\n")
+                    os.replace(tmp_name, meta_path)
+                except BaseException:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+                return meta_path, outcome
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def _app(self, args: list[str], *, timeout: float | None = 30.0) -> dict[str, Any]:
         parsed = run_cli([self.app_binary, *args], timeout=timeout, parse_json=True)
@@ -949,7 +1028,15 @@ class HerdrAppBackend(HerdrBackend):
         return unwrap_result(self._app_do("space.select", {"id": workspace_id}))
 
     def workspace_close(self, workspace_id: str) -> dict[str, Any]:
-        return unwrap_result(self._app_do("space.close", {"id": workspace_id, "confirmed": True}))
+        result = unwrap_result(self._app_do("space.close", {"id": workspace_id, "confirmed": True}))
+        try:
+            def _remove_ws(workspaces: dict[str, Any], _now_ms: int) -> None:
+                workspaces.pop(workspace_id, None)
+
+            self._update_metadata_store(_remove_ws)
+        except Exception:
+            pass
+        return result
 
     def workspace_move(self, workspace_id: str, insert_index: int = 0) -> bool:
         try:
@@ -967,7 +1054,64 @@ class HerdrAppBackend(HerdrBackend):
         clear_tokens: list[str] | None = None,
         ttl_ms: int | None = None,
     ) -> dict[str, Any]:
-        return {"supported": False}
+        def _apply(workspaces: dict[str, Any], now_ms: int) -> dict[str, str]:
+            ws_entry = workspaces.get(workspace_id)
+            if not isinstance(ws_entry, dict) or not isinstance(ws_entry.get("sources"), dict):
+                ws_entry = {"sources": {}}
+                workspaces[workspace_id] = ws_entry
+            sources: dict[str, Any] = ws_entry["sources"]
+
+            if ttl_ms is not None and ttl_ms <= 0:
+                sources.pop(source, None)
+                if not sources:
+                    workspaces.pop(workspace_id, None)
+                return {}
+
+            existing = sources.get(source)
+            existing_tokens = (
+                dict(existing.get("tokens"))
+                if isinstance(existing, dict) and isinstance(existing.get("tokens"), dict)
+                else {}
+            )
+            active_tokens: dict[str, str] = {
+                str(k): str(v)
+                for k, v in existing_tokens.items()
+                if isinstance(k, str) and v is not None and str(v) != ""
+            }
+
+            for key in clear_tokens or []:
+                active_tokens.pop(str(key), None)
+
+            for key, value in (tokens or {}).items():
+                key_str = str(key)
+                val_str = "" if value is None else str(value)
+                if val_str:
+                    active_tokens[key_str] = val_str
+                else:
+                    active_tokens.pop(key_str, None)
+
+            if not active_tokens:
+                sources.pop(source, None)
+                if not sources:
+                    workspaces.pop(workspace_id, None)
+                return {}
+
+            expires_at_ms = now_ms + int(ttl_ms) if ttl_ms is not None else None
+            sources[source] = {
+                "tokens": dict(active_tokens),
+                "updated_at_ms": now_ms,
+                "expires_at_ms": expires_at_ms,
+            }
+            return dict(active_tokens)
+
+        meta_path, active_tokens = self._update_metadata_store(_apply)
+        return {
+            "supported": True,
+            "workspace_id": workspace_id,
+            "source": source,
+            "tokens": active_tokens,
+            "path": str(meta_path),
+        }
 
     def _default_worktree_path(self, cwd: str, branch: str) -> Path:
         repo_name = Path(cwd).expanduser().resolve().name

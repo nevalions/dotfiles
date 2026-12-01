@@ -78,7 +78,7 @@ setup; choose the package matching the desktop instead of applying both.
 | **Atuin** | Shell history management | `atuin/` |
 | **Tmuxinator** | Project templating system | `tmuxinator/` |
 | **Herdr** | Terminal workspace manager for AI coding agents, with declarative project layouts, `agent-detection/agy.toml` override, and `$factory_*` sidebar tokens | `herdr/` |
-| **Herdr App** | Native `herdr-app` desktop config (`settings.json`, `Ctrl+A` prefix `keys.json`, Catppuccin Mocha theme), stowed with `--no-folding` | `herdr-app/` |
+| **Herdr App** | Native `herdr-app` desktop config (`settings.json`, `Ctrl+A` prefix `keys.json`, Catppuccin Mocha theme, `spaces-plus` mod, `main-plus` layout), stowed with `--no-folding` | `herdr-app/` |
 | **Factory** | Workday Herdr Agent Factory (`factory-ctl` 2x2 HQ, `deliver-pr` Forgejo PR CI/merge workflow, post-merge `release` watcher + `kube-lvl47` deploy trigger & rollout verifier, `[5] Releases` HQ TUI tab, stats/graphs/experiments/advisor, role prompts, and `jevgate` router); apply with `stow --no-folding factory` | `factory/` |
 | **Claude skills** | Agent skills stowed into `~/.claude/skills/` | `claude-skills/` |
 | **Claude mods** | Claude Code mods (status line under the prompt: dir, model, context, 5h/7d usage, peak hours), loaded in place — not stowed | `claude-mods/` |
