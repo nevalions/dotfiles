@@ -386,19 +386,66 @@ class TestHerdrAppBackend(unittest.TestCase):
         self.assertEqual(ran["result"], {"delivered": True})
 
     def test_agent_list_get_start_prompt_and_read(self) -> None:
-        # agent_list
-        with mock.patch.object(herdr_backends, "run_cli", return_value={"spaces": _sample_spaces()}):
-            agents = self.backend.agent_list()
-        self.assertEqual([a["terminal_id"] for a in agents], ["t1", "t2", "t3", "t4"])
+        # agent_list skips bare shells (app=None, status=None, name=None) and enriches unnamed live agents from hc get
+        agent_list_spaces = [
+            {
+                "id": "sp1",
+                "name": "factory-hq",
+                "active": True,
+                "folder": "/tmp/hq",
+                "tabs": [
+                    {
+                        "id": "tab1",
+                        "active": True,
+                        "terminals": [
+                            {"pane": "p1", "terminal": "t1", "name": "ceo", "app": "antigravity", "status": "idle"},
+                            {"pane": "p2", "terminal": "t2", "name": None, "app": None, "status": None},
+                        ],
+                    }
+                ],
+            },
+            {
+                "id": "sp2",
+                "name": "lane-1",
+                "active": False,
+                "folder": "/tmp/wt",
+                "tabs": [
+                    {
+                        "id": "tab2",
+                        "active": True,
+                        "terminals": [
+                            {"pane": "p3", "terminal": "t3", "name": None, "app": None, "status": None},
+                            {"pane": "p4", "terminal": "t4", "name": None, "app": "antigravity", "status": "working"},
+                        ],
+                    }
+                ],
+            },
+        ]
 
-        # agent_get
+        def fake_agent_list(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": agent_list_spaces}
+            if argv == ["hc", "get", "--json", "t4"]:
+                return {
+                    "address": "t4",
+                    "status": {"app": "antigravity", "state": "working"},
+                    "labels": {"factory.agent": "build-1", "factory.kind": "agy"},
+                }
+            raise AssertionError(f"Unexpected argv: {argv}")
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_agent_list):
+            agents = self.backend.agent_list()
+        self.assertEqual([a["terminal_id"] for a in agents], ["t1", "t4"])
+        self.assertEqual([a["name"] for a in agents], ["ceo", "build-1"])
+
+        # agent_get extracts dict status.state cleanly
         def fake_agent_get(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
             if argv == ["herdr-app", "ls"]:
                 return {"spaces": _sample_spaces()}
             if argv == ["hc", "get", "--json", "t4"]:
                 return {
                     "address": "t4",
-                    "status": "working",
+                    "status": {"app": "antigravity", "state": "working"},
                     "labels": {"factory.agent": "build-1", "factory.kind": "claude"},
                 }
             raise AssertionError(f"Unexpected argv: {argv}")
@@ -410,13 +457,15 @@ class TestHerdrAppBackend(unittest.TestCase):
         self.assertEqual(info["agent"], "claude")
         self.assertEqual(info["agent_status"], "working")
 
-        # agent_start
+        # agent_start waits for status readiness and surfaces blocked startup
         start_calls: list[list[str]] = []
 
         def fake_agent_start(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
             start_calls.append(argv)
             if argv == ["herdr-app", "ls"]:
                 return {"spaces": _sample_spaces()}
+            if argv == ["hc", "get", "--json", "t4"]:
+                return {"address": "t4", "status": {"app": "antigravity", "state": "idle"}, "state": "live"}
             return {"ok": True}
 
         with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_agent_start):
@@ -438,17 +487,33 @@ class TestHerdrAppBackend(unittest.TestCase):
         send_calls = [c for c in start_calls if c[:2] == ["hc", "send"]]
         self.assertEqual(send_calls, [["hc", "send", "--json", "t4", "agy --settings '/tmp/my settings.json'"]])
 
-        # agent_prompt resolves name, pane_id, and terminal_id
+        def fake_blocked_start(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": _sample_spaces()}
+            if argv == ["hc", "get", "--json", "t4"]:
+                return {"address": "t4", "status": {"app": "antigravity", "state": "blocked"}, "state": "live"}
+            return {"ok": True}
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_blocked_start):
+            with self.assertRaisesRegex(HerdrError, "agent_not_ready.*blocked during startup"):
+                self.backend.agent_start(name="build-1", kind="agy", pane_id="p4", busy_delay_s=0.0)
+
+        # agent_prompt resolves name, label fallback, pane_id, and terminal_id
         prompt_calls: list[list[str]] = []
 
         def fake_prompt(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
             if argv == ["herdr-app", "ls"]:
                 return {"spaces": _sample_spaces()}
+            if argv == ["hc", "ls", "--json", "--label", "factory.agent=orch-1"]:
+                return {"terminals": [{"address": "t7"}]}
+            if argv[:4] == ["hc", "ls", "--json", "--label"]:
+                return {"terminals": []}
             prompt_calls.append(argv)
             return {"result": {"status": "idle"}}
 
         with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_prompt):
             self.backend.agent_prompt("ceo", "status?", wait=False)
+            self.backend.agent_prompt("orch-1", "plan now", wait=False)
             self.backend.agent_prompt("p4", "build now", wait=True, timeout_ms=2500)
             self.backend.agent_prompt("t99", "direct", wait=False)
 
@@ -456,6 +521,7 @@ class TestHerdrAppBackend(unittest.TestCase):
             prompt_calls,
             [
                 ["hc", "send", "--json", "t1", "status?"],
+                ["hc", "send", "--json", "t7", "plan now"],
                 ["hc", "send", "--wait", "--timeout", "3", "--json", "t4", "build now"],
                 ["hc", "send", "--json", "t99", "direct"],
             ],

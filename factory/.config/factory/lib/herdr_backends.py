@@ -159,6 +159,15 @@ def _is_tui_pane_busy(exc: HerdrError) -> bool:
     return "agent_pane_busy" in err_text or "not an available shell" in err_text
 
 
+def _extract_hc_status(raw_status: Any) -> str | None:
+    if isinstance(raw_status, dict):
+        state = raw_status.get("state")
+        return str(state) if isinstance(state, str) and state else None
+    if isinstance(raw_status, str) and raw_status:
+        return raw_status
+    return None
+
+
 def _is_app_transient_error(exc: HerdrError) -> bool:
     err_text = f"{exc} {exc.stderr}".lower()
     return any(
@@ -823,6 +832,17 @@ class HerdrAppBackend(HerdrBackend):
                 term_id = pane.get("terminal_id")
                 if isinstance(term_id, str) and term_id:
                     return term_id
+        try:
+            res = self._hc(["ls", "--json", "--label", f"factory.agent={target}"], timeout=5.0)
+            terminals = res.get("terminals") if isinstance(res, dict) else None
+            if isinstance(terminals, list):
+                for item in terminals:
+                    if isinstance(item, dict):
+                        addr = item.get("address")
+                        if isinstance(addr, str) and addr:
+                            return addr
+        except HerdrError:
+            pass
         return target
 
     def is_inside_herdr(self) -> bool:
@@ -1130,8 +1150,38 @@ class HerdrAppBackend(HerdrBackend):
     def pane_close(self, pane_id: str) -> dict[str, Any]:
         return unwrap_result(self._app_do("pane.close", {"pane": pane_id}))
 
+    def _enrich_agent_pane(self, pane: dict[str, Any]) -> dict[str, Any]:
+        enriched = dict(pane)
+        term_id = enriched.get("terminal_id")
+        if not enriched.get("name") and isinstance(term_id, str) and term_id:
+            try:
+                raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
+                labels = raw.get("labels") if isinstance(raw.get("labels"), dict) else {}
+                label_name = labels.get("factory.agent") or raw.get("name")
+                if isinstance(label_name, str) and label_name:
+                    enriched["name"] = label_name
+                if not enriched.get("agent"):
+                    kind = labels.get("factory.kind") or raw.get("agent")
+                    if isinstance(kind, str) and kind:
+                        enriched["agent"] = kind
+                if not enriched.get("agent_status"):
+                    st = _extract_hc_status(raw.get("status"))
+                    if st:
+                        enriched["agent_status"] = st
+                        enriched["status"] = st
+            except HerdrError:
+                pass
+        return enriched
+
     def agent_list(self) -> list[dict[str, Any]]:
-        return [pane for pane in self._flatten_panes() if pane.get("terminal_id")]
+        agents: list[dict[str, Any]] = []
+        for pane in self._flatten_panes():
+            if not pane.get("terminal_id"):
+                continue
+            if not (pane.get("agent") or pane.get("agent_status") or pane.get("name")):
+                continue
+            agents.append(self._enrich_agent_pane(pane))
+        return agents
 
     def agent_get(self, target: str) -> dict[str, Any]:
         term_id = self._resolve_terminal(target)
@@ -1139,7 +1189,7 @@ class HerdrAppBackend(HerdrBackend):
         labels = raw.get("labels") if isinstance(raw.get("labels"), dict) else {}
         name = raw.get("name") or labels.get("factory.agent") or target
         agent_kind = labels.get("factory.kind") or raw.get("agent")
-        status = raw.get("status")
+        status = _extract_hc_status(raw.get("status"))
         normalized = dict(raw)
         normalized.update(
             {
@@ -1151,6 +1201,24 @@ class HerdrAppBackend(HerdrBackend):
             }
         )
         return normalized
+
+    def _wait_for_agent_ready(self, name: str, term_id: str, timeout_ms: int) -> None:
+        if timeout_ms <= 0:
+            return
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while time.monotonic() < deadline:
+            try:
+                raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
+            except HerdrError:
+                return
+            status = _extract_hc_status(raw.get("status"))
+            if status == "blocked":
+                raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+            if status is not None:
+                return
+            if raw.get("state") == "finished":
+                return
+            time.sleep(0.3)
 
     def agent_start(
         self,
@@ -1182,6 +1250,7 @@ class HerdrAppBackend(HerdrBackend):
             is_transient=_is_app_transient_error,
             exhaustion_msg=f"hc agent start {name} exhausted retries",
         )
+        self._wait_for_agent_ready(name, term_id, timeout_ms)
         return {
             "type": "agent_started",
             "agent": {
