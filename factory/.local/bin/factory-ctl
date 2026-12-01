@@ -50,6 +50,7 @@ from lib.forgejo_pr import (  # noqa: E402
 )
 from lib.beads import BeadIssue, collect_local_beads, create_bead, discover_local_bead_repos, get_bead_detail, list_beads, pick_item, render_beads_board  # noqa: E402
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
+from lib.dashboard import summarize_blocked_pane_output  # noqa: E402
 from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
@@ -365,6 +366,24 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 for pid in (ln.orch_pane, ln.brain_pane, ln.build_pane):
                     if pid:
                         panes.append(pid)
+            ceo_pane: str | None = None
+            if not ctl.dry_run and ctl.herdr.is_inside_herdr():
+                try:
+                    for agent in ctl.herdr.agent_list():
+                        if isinstance(agent, dict) and str(agent.get("name") or "").strip().lower() == "ceo":
+                            if agent.get("pane_id"):
+                                ceo_pane = str(agent["pane_id"])
+                            break
+                except Exception:
+                    ceo_pane = None
+            if not ceo_pane:
+                for ev in reversed(ctl.ledger.list_events(kind="factory_up")):
+                    pid = ev.payload.get("ceo_pane") if isinstance(ev.payload, dict) else None
+                    if pid:
+                        ceo_pane = str(pid)
+                        break
+            if ceo_pane and ceo_pane not in panes:
+                panes.append(ceo_pane)
             if panes and not ctl.dry_run:
                 ok = ctl.herdr.subscribe_events(panes, _on_event, stop)
                 if not ok:
@@ -432,17 +451,34 @@ def _resolve_beads_watch_repos(args: argparse.Namespace) -> list[Path]:
     return discover_local_bead_repos(extra_repos=extra_repos)
 
 
-def _herdr_agent_statuses(backend: str | None = None) -> dict[str, str]:
+def _herdr_agent_snapshot(backend: str | None = None) -> tuple[dict[str, str], bool, str]:
     herdr = _make_herdr_client(backend=backend)
     if not herdr.is_inside_herdr():
-        return {}
+        return ({}, False, "")
     statuses: dict[str, str] = {}
+    ceo_blocked = False
     for agent in herdr.agent_list():
-        if not isinstance(agent, dict) or not agent.get("pane_id"):
+        if not isinstance(agent, dict):
             continue
         st = agent.get("agent_status") or agent.get("status")
-        if st:
-            statuses[str(agent["pane_id"])] = str(st)
+        st_str = str(st) if st else ""
+        if agent.get("pane_id") and st_str:
+            statuses[str(agent["pane_id"])] = st_str
+        if str(agent.get("name") or "").strip().lower() == "ceo":
+            ceo_blocked = st_str.strip().lower() == "blocked"
+    ceo_detail = ""
+    if ceo_blocked:
+        raw_output = ""
+        try:
+            raw_output = herdr.agent_read("ceo", lines=15)
+        except Exception:
+            raw_output = ""
+        ceo_detail = summarize_blocked_pane_output(raw_output)
+    return (statuses, ceo_blocked, ceo_detail)
+
+
+def _herdr_agent_statuses(backend: str | None = None) -> dict[str, str]:
+    statuses, _ceo_blocked, _ceo_detail = _herdr_agent_snapshot(backend=backend)
     return statuses
 
 
@@ -488,7 +524,13 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
     if sys.stdout.isatty() and sys.stdin.isatty() and not getattr(args, "plain", False):
         db_path = Path(args.db) if getattr(args, "db", None) else None
         backend = getattr(args, "backend", None)
-        agent_statuses_fn = (lambda: _herdr_agent_statuses(backend=backend)) if backend is not None else _herdr_agent_statuses
+        last_ceo_status: dict[str, tuple[bool, str]] = {"val": (False, "")}
+
+        def _poll_agent_statuses() -> dict[str, str]:
+            statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend)
+            last_ceo_status["val"] = (ceo_blocked, ceo_detail)
+            return statuses
+
         try:
             outcome = run_hq_tui(
                 _collect,
@@ -499,7 +541,8 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 limit=args.limit,
                 source_fingerprint_fn=_source_fingerprint,
                 initial_tab=getattr(args, "tab", "dash"),
-                agent_statuses_fn=agent_statuses_fn,
+                agent_statuses_fn=_poll_agent_statuses,
+                ceo_status_fn=lambda: last_ceo_status["val"],
                 max_lanes=DEFAULT_MAX_LANES,
             )
             if outcome == "reload":

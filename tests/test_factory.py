@@ -59,6 +59,7 @@ from lib.dashboard import (  # noqa: E402
     line_text,
     pad_segments,
     render_dashboard,
+    summarize_blocked_pane_output,
     summarize_event,
 )
 from lib.experiments import (  # noqa: E402
@@ -6529,6 +6530,140 @@ class TestForgejoLogsAndCiFailureRouter(unittest.TestCase):
             self.assertEqual(doc["completed"], 10)
             self.assertEqual(doc["total"], 21)
             self.assertEqual(doc["current_target"], "bay-plane3")
+
+
+class TestCeoBlockedMonitoring(unittest.TestCase):
+    def test_summarize_blocked_pane_output_and_attention_and_sidebar(self) -> None:
+        raw = "\n".join([
+            "\x1b[36mRequesting permission for:\x1b[0m",
+            "command: factory-ctl agent prompt build-lane-1",
+            "────────────────────────────────────",
+            ">",
+            "factory | Gemini 4 Neon (High) | [auto]",
+            "[░░░░░░░░░░] 50k/1048k | Σ 57k",
+            "[hc] incomplete: older output may be missing",
+        ])
+        summary = summarize_blocked_pane_output(raw)
+        self.assertIn("Requesting permission for:", summary)
+        self.assertIn("factory-ctl agent prompt build-lane-1", summary)
+        self.assertNotIn("Gemini 4 Neon", summary)
+        self.assertNotIn("[hc]", summary)
+        self.assertEqual(summarize_blocked_pane_output("──\n>\n[hc] foo", fallback="fallback"), "fallback")
+
+        items = collect_attention(
+            lanes=[],
+            releases=[],
+            progress={},
+            ceo_blocked=True,
+            ceo_detail=summary,
+            now=2000.0,
+        )
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].kind, "ceo")
+        self.assertEqual(items[0].severity, "alert")
+        self.assertEqual(items[0].label, "CEO BLOCKED")
+        self.assertEqual(items[0].detail, summary)
+
+        state = HqTuiState(active_tab="dash", ceo_blocked=True, ceo_detail=summary)
+        rendered = "\n".join(ln.text for ln in render_hq_tui_frame(state, 120, 30))
+        self.assertIn("CEO BLOCKED", rendered)
+        quit_flag, _actions = handle_key(state, "\n")
+        self.assertFalse(quit_flag)
+        self.assertEqual(state.active_tab, "dash")
+        self.assertEqual(state.status_message, summary)
+
+        tok1, txt1 = format_hq_sidebar_badge(
+            {"summary": {"active_lanes": 1, "completed_lanes": 13, "completion_rate": 0.9, "repairs": {"avg_rounds": 1.0}}},
+            ceo_blocked=True,
+        )
+        self.assertEqual(tok1, "factory_alert")
+        self.assertIn("▲CEO BLOCKED", txt1)
+        self.assertLessEqual(len(txt1), 24)
+
+        tok2, txt2 = format_hq_sidebar_badge(
+            {"summary": {"active_lanes": 1, "completed_lanes": 13, "completion_rate": 0.9, "repairs": {"avg_rounds": 1.0}}},
+            attention_count=2,
+            ceo_blocked=True,
+        )
+        self.assertEqual(tok2, "factory_alert")
+        self.assertIn("▲CEO+2", txt2)
+        self.assertLessEqual(len(txt2), 24)
+
+        ev_blk = EventRecord(id=1, lane_id=None, kind="ceo_blocked", payload={"detail": "Choose 1/2/3"}, created_at=1000.0)
+        ev_clr = EventRecord(id=2, lane_id=None, kind="ceo_unblocked", payload={}, created_at=1010.0)
+        self.assertEqual(summarize_event(ev_blk), ("ceo blocked: Choose 1/2/3", "error"))
+        self.assertEqual(summarize_event(ev_clr), ("ceo unblocked", "accent"))
+
+    def test_controller_detects_ceo_blocked_transitions_and_refreshes_ceo_settings(self) -> None:
+        class LiveFakeHerdr(FakeHerdr):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ceo_screen = "Choose Option 1, 2, or 3\nNavigate  Esc skip"
+
+            def is_inside_herdr(self) -> bool:
+                return True
+
+            def agent_read(self, target: str, lines: int = 80) -> str:
+                self.calls.append(("agent_read", (target, lines), {}))
+                return self.ceo_screen
+
+        with tempfile.TemporaryDirectory(prefix="factory-ceo-blk-") as td:
+            base = Path(td)
+            hq_dir = base / "hq"
+            jev, sink = _make_stub_jev({})
+            herdr = LiveFakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=False,
+            )
+
+            up_res = ctl.up(hq_cwd=hq_dir)
+            ceo_settings_path = Path(up_res["ceo_settings"])
+            ceo_settings_path.write_text('{"stale": true}', encoding="utf-8")
+            second_up = ctl.up(hq_cwd=hq_dir)
+            self.assertEqual(second_up["action"], "already_running")
+            refreshed_cfg = json.loads(ceo_settings_path.read_text(encoding="utf-8"))
+            self.assertIn("command(factory-ctl agent prompt)", refreshed_cfg["permissions"]["allow"])
+
+            herdr.calls.clear()
+            for ag in herdr.agents:
+                if ag.get("name") == "ceo":
+                    ag["agent_status"] = "blocked"
+
+            ctl.process_all()
+            notifs = [c for c in herdr.calls if c[0] == "notification_show"]
+            self.assertEqual(len(notifs), 1)
+            self.assertEqual(notifs[0][1][0], "Factory HQ chat needs input")
+            self.assertIn("Choose Option 1, 2, or 3", notifs[0][2]["body"])
+            meta_calls = [c for c in herdr.calls if c[0] == "workspace_report_metadata" and c[1][0] == up_res["workspace_id"]]
+            self.assertTrue(meta_calls)
+            self.assertIn("▲CEO BLOCKED", meta_calls[-1][2]["tokens"]["factory_alert"])
+            blk_events = ledger.list_events(kind="ceo_blocked")
+            self.assertEqual(len(blk_events), 1)
+
+            ctl.process_all()
+            self.assertEqual(len([c for c in herdr.calls if c[0] == "notification_show"]), 1)
+            self.assertEqual(len(ledger.list_events(kind="ceo_blocked")), 1)
+
+            for ag in herdr.agents:
+                if ag.get("name") == "ceo":
+                    ag["agent_status"] = "idle"
+            ctl.process_all()
+            self.assertEqual(len(ledger.list_events(kind="ceo_unblocked")), 1)
+            meta_after = [c for c in herdr.calls if c[0] == "workspace_report_metadata" and c[1][0] == up_res["workspace_id"]]
+            self.assertIn("factory_stats", meta_after[-1][2]["tokens"])
+            self.assertIn("factory_alert", meta_after[-1][2]["clear_tokens"])
+
+            for ag in herdr.agents:
+                if ag.get("name") == "ceo":
+                    ag["agent_status"] = "blocked"
+            ctl.process_all()
+            self.assertEqual(len([c for c in herdr.calls if c[0] == "notification_show"]), 2)
+            self.assertEqual(len(ledger.list_events(kind="ceo_blocked")), 2)
 
 
 if __name__ == "__main__":

@@ -1178,12 +1178,19 @@ def format_hq_sidebar_badge(
     max_lanes: int = 4,
     attention_count: int = 0,
     stale_count: int = 0,
+    ceo_blocked: bool = False,
     max_width: int = 24,
 ) -> tuple[str, str]:
     """Return `(token_name, text)` for `factory-hq` surfacing attention/stale counts."""
     summary = report["summary"]
     active = int(summary.get("active_lanes") or 0)
     done = int(summary.get("completed_lanes") or 0)
+    if ceo_blocked:
+        head = f"▲CEO+{attention_count}" if attention_count > 0 else "▲CEO BLOCKED"
+        full = f"{head} {active}/{max_lanes}act {done}✓"
+        if len(full) <= max_width:
+            return ("factory_alert", full)
+        return ("factory_alert", f"{head} {active}/{max_lanes}act"[:max_width])
     if attention_count > 0:
         full = f"▲{attention_count} ATTN {active}/{max_lanes}act {done}✓"
         if len(full) <= max_width:

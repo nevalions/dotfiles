@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import tzinfo
+import re
 import time
 from typing import Any, Mapping, Sequence
 
@@ -14,7 +15,17 @@ from .progress import ProgressSnapshot
 from .stats import format_lane_sidebar_badge
 from .tui_kit import DashLine, Segment, clamp_segments, kpi_tiles, line_text, merge_columns, pad_segments, section_title
 
-__all__ = ["AttentionItem", "DashboardFrame", "clamp_segments", "collect_attention", "line_text", "pad_segments", "render_dashboard", "summarize_event"]
+__all__ = [
+    "AttentionItem",
+    "DashboardFrame",
+    "clamp_segments",
+    "collect_attention",
+    "line_text",
+    "pad_segments",
+    "render_dashboard",
+    "summarize_blocked_pane_output",
+    "summarize_event",
+]
 
 PIPELINE_STAGES: tuple[str, ...] = ("plan", "implement", "review", "deliver", "closeout")
 STAGE_SHORT: dict[str, str] = {
@@ -46,8 +57,39 @@ class AttentionItem:
     sort_ts: float = 0.0
 
 
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_DIVIDER_CHARS = frozenset("─═-_=·")
+
+
 def _clean(text: Any) -> str:
     return str(text or "").replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()
+
+
+def summarize_blocked_pane_output(
+    raw_output: str,
+    *,
+    fallback: str = "CEO pane in factory-hq is blocked waiting for input",
+    max_len: int = 160,
+) -> str:
+    """Extract a compact 1-line summary of the active prompt from recent pane output."""
+    cleaned = _ANSI_CSI_RE.sub("", raw_output or "")
+    candidates: list[str] = []
+    for raw_line in cleaned.splitlines():
+        line = _clean(raw_line)
+        if not line or set(line) <= _DIVIDER_CHARS:
+            continue
+        lower = line.lower()
+        if line == ">" or line.startswith("[hc] ") or line.startswith("[░") or " | gemini " in lower:
+            continue
+        if "ctrl+o to expand" in lower or lower.startswith("factory | "):
+            continue
+        candidates.append(line)
+    if not candidates:
+        return fallback
+    summary = " | ".join(candidates[-2:])
+    if len(summary) <= max_len:
+        return summary
+    return summary[: max_len - 3] + "..."
 
 
 def _ago(seconds: float) -> str:
@@ -86,12 +128,28 @@ def collect_attention(
     progress: Mapping[str, ProgressSnapshot],
     agent_statuses: Mapping[str, str] | None = None,
     beads_errors: Mapping[str, str] | None = None,
+    ceo_blocked: bool = False,
+    ceo_detail: str = "",
+    ceo_ts: float | None = None,
     now: float | None = None,
 ) -> list[AttentionItem]:
-    """Collect lanes, releases, and scans that need a human, alerts first then oldest first."""
+    """Collect CEO, lane, release, and scan items needing a human, alerts first then oldest first."""
     ref_now = time.time() if now is None else now
     statuses = agent_statuses or {}
     items: list[AttentionItem] = []
+
+    if ceo_blocked:
+        items.append(
+            AttentionItem(
+                severity="alert",
+                kind="ceo",
+                target_id="ceo",
+                tab="dash",
+                label="CEO BLOCKED",
+                detail=_clean(ceo_detail) or "factory-hq chat needs input",
+                sort_ts=ref_now if ceo_ts is None else ceo_ts,
+            )
+        )
 
     for lane in lanes:
         if not is_lane_active(lane):
@@ -504,6 +562,11 @@ def summarize_event(ev: EventRecord) -> tuple[str, str]:
         packet = p.get("packet") if isinstance(p.get("packet"), Mapping) else {}
         evt = str(packet.get("event") or "") if packet else ""
         return (f"ceo wake {evt}".strip(), "warn" if p.get("notify_user") else "muted")
+    if kind == "ceo_blocked":
+        detail = _clean(p.get("detail") or "factory-hq needs input")
+        return (f"ceo blocked: {detail}"[:48], "error")
+    if kind == "ceo_unblocked":
+        return ("ceo unblocked", "accent")
     if kind == "blocker_cleared":
         return (f"unblocked (was {p.get('previous_status') or '?'})", "accent")
     if kind == "lane_spawned":
@@ -569,6 +632,8 @@ def render_dashboard(
     active_gates: Mapping[str, bool] | None = None,
     wiki_lock: Mapping[str, Any] | None = None,
     agent_statuses: Mapping[str, str] | None = None,
+    ceo_blocked: bool = False,
+    ceo_detail: str = "",
     since_label: str = "all",
     selected_attention: int = 0,
     max_lanes: int = 4,
@@ -590,6 +655,8 @@ def render_dashboard(
         progress=progress,
         agent_statuses=statuses,
         beads_errors=beads_snapshot.get("errors") or None,
+        ceo_blocked=ceo_blocked,
+        ceo_detail=ceo_detail,
         now=ref_now,
     )
     attention_ids = {it.target_id: it.severity for it in attention if it.kind == "lane"}

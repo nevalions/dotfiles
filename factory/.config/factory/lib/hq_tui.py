@@ -111,6 +111,8 @@ class HqTuiState:
     dash_scroll: int = 0
     recent_events: list[EventRecord] = field(default_factory=list)
     agent_statuses: dict[str, str] = field(default_factory=dict)
+    ceo_blocked: bool = False
+    ceo_detail: str = ""
     max_lanes: int = 4
 
     last_refreshed_at: datetime | None = None
@@ -243,6 +245,8 @@ def dashboard_attention(state: HqTuiState) -> list[AttentionItem]:
         progress=state.lane_progress,
         agent_statuses=state.agent_statuses,
         beads_errors=state.beads_snapshot.get("errors") or None,
+        ceo_blocked=state.ceo_blocked,
+        ceo_detail=state.ceo_detail,
     )
 
 
@@ -1063,6 +1067,8 @@ def render_dash_view(
         active_gates=state.active_gates,
         wiki_lock=state.wiki_lock,
         agent_statuses=state.agent_statuses,
+        ceo_blocked=state.ceo_blocked,
+        ceo_detail=state.ceo_detail,
         since_label=since_label,
         selected_attention=state.dash_selected,
         max_lanes=state.max_lanes,
@@ -1208,6 +1214,9 @@ def _jump_to_attention(state: HqTuiState, item: AttentionItem) -> set[str]:
         state.active_tab = "releases"
         state.selected_release_id = item.target_id
         state.expanded_releases.add(item.target_id)
+    elif item.kind == "ceo":
+        state.active_tab = "dash"
+        state.status_message = item.detail or "Switch to the ceo pane in factory-hq to respond"
     else:
         state.active_tab = item.tab if item.tab in TABS else "beads"
     return actions
@@ -1578,6 +1587,7 @@ def run_hq_tui(
     agy_brain_dir: Path | None = None,
     sync_tokens: bool = False,
     agent_statuses_fn: Callable[[], dict[str, str]] | None = None,
+    ceo_status_fn: Callable[[], tuple[bool, str]] | None = None,
     max_lanes: int = 4,
 ) -> str:
     """Run the interactive curses HQ TUI and return `'quit'` or `'reload'`."""
@@ -1666,6 +1676,15 @@ def run_hq_tui(
             except Exception:
                 return None
 
+        def _load_ceo_status() -> tuple[bool, str] | None:
+            if ceo_status_fn is None:
+                return None
+            try:
+                blocked, detail = ceo_status_fn()
+                return (bool(blocked), str(detail or ""))
+            except Exception:
+                return None
+
         def _worker() -> None:
             last_full_refresh = 0.0
             refresh_period = max(0.5, float(interval))
@@ -1729,6 +1748,7 @@ def run_hq_tui(
                         snap = _empty_beads_snapshot()
                     ledger_ok = True
                     statuses = _load_agent_statuses()
+                    ceo_status = _load_ceo_status()
                     try:
                         lanes, wiki_lock, gates, stats_report, releases, progress_map, events = _load_ledger_and_stats(since_spec)
                     except Exception:
@@ -1747,6 +1767,8 @@ def run_hq_tui(
                                 state.stats_report = stats_report
                         if statuses is not None:
                             state.agent_statuses = statuses
+                        if ceo_status is not None:
+                            state.ceo_blocked, state.ceo_detail = ceo_status
                         state.last_refreshed_at = datetime.now()
                         state.refresh_in_flight = False
                         sync_beads_selection(state)
@@ -1757,6 +1779,7 @@ def run_hq_tui(
                     force_stats.clear()
                     ledger_ok = True
                     statuses = _load_agent_statuses()
+                    ceo_status = _load_ceo_status()
                     try:
                         lanes, wiki_lock, gates, stats_report, releases, progress_map, events = _load_ledger_and_stats(since_spec)
                     except Exception:
@@ -1774,6 +1797,8 @@ def run_hq_tui(
                                 state.stats_report = stats_report
                             if statuses is not None:
                                 state.agent_statuses = statuses
+                            if ceo_status is not None:
+                                state.ceo_blocked, state.ceo_detail = ceo_status
                             sync_releases_selection(state)
 
                 for req_key in pending_beads:

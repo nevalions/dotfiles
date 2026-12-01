@@ -24,6 +24,7 @@ from .artifacts import (
     run_cleanup_audit,
     write_json,
 )
+from .dashboard import summarize_blocked_pane_output
 from .experiments import assign_experiments, load_experiments_config, resolve_prompt_path
 from .herdr_client import HerdrClient, HerdrError
 from .jev_questions import (
@@ -306,6 +307,7 @@ class FactoryController:
         self._lane_idle_since: dict[str, tuple[float, float]] = {}
         self._lane_watchdog_extensions: dict[str, tuple[float, int]] = {}
         self._lane_progress_extensions: dict[str, tuple[float, int, float]] = {}
+        self._ceo_blocked_notified: bool = False
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -367,8 +369,10 @@ class FactoryController:
             "command(herdr notification show)",
             *HERDR_APP_ALLOW_RULES,
             "command(factory-ctl status)",
+            "command(factory-ctl progress)",
             "command(factory-ctl policy)",
             "command(factory-ctl preflight)",
+            "command(factory-ctl ci-logs)",
             "command(factory-ctl approve-done)",
             "command(factory-ctl wiki-lock)",
             "command(factory-ctl drain)",
@@ -774,6 +778,7 @@ class FactoryController:
                 ceo_pane = None
             if not ceo_pane and panes and isinstance(panes[0], dict) and panes[0].get("pane_id"):
                 ceo_pane = str(panes[0]["pane_id"])
+            self._write_ceo_settings(hq_dir)
             board_pane, beads_pane = self._ensure_beads_pane(existing_hq, panes, cwd, ceo_pane=ceo_pane)
             if beads_pane:
                 panes = [*panes, {"pane_id": beads_pane, "terminal_title_stripped": self._hq_command("beads-watch")}]
@@ -2889,7 +2894,12 @@ class FactoryController:
                 pass
         return DEFAULT_WIKI_LOCK_STALE_SECONDS
 
-    def _publish_sidebar_stats(self, *, agent_statuses: dict[str, str] | None = None) -> None:
+    def _publish_sidebar_stats(
+        self,
+        *,
+        agent_statuses: dict[str, str] | None = None,
+        ceo_blocked: bool = False,
+    ) -> None:
         if not self.dry_run and not self.herdr.is_inside_herdr():
             return
         now = time.monotonic()
@@ -2976,23 +2986,60 @@ class FactoryController:
                     max_lanes=self.max_lanes,
                     attention_count=attention_count,
                     stale_count=stale_count,
+                    ceo_blocked=ceo_blocked,
                 )
                 _send(hq_ws, hq_tok, hq_text)
         except Exception:
             pass
 
-    def process_all(self) -> list[LaneRecord]:
+    def _collect_herdr_agent_state(self) -> tuple[dict[str, str], str | None, bool]:
         statuses: dict[str, str] = {}
-        if not self.dry_run and self.herdr.is_inside_herdr():
+        ceo_pane: str | None = None
+        ceo_blocked = False
+        if self.dry_run or not self.herdr.is_inside_herdr():
+            return statuses, ceo_pane, ceo_blocked
+        try:
+            agents = self.herdr.agent_list()
+        except Exception:
+            return statuses, ceo_pane, ceo_blocked
+        for agent in agents or ():
+            if not isinstance(agent, dict):
+                continue
+            pid = str(agent.get("pane_id") or "")
+            st = agent.get("agent_status") or agent.get("status")
+            st_str = str(st) if st else ""
+            if pid and st_str:
+                statuses[pid] = st_str
+            if str(agent.get("name") or "").strip().lower() == "ceo":
+                ceo_pane = pid or ceo_pane
+                ceo_blocked = st_str.strip().lower() == "blocked"
+        return statuses, ceo_pane, ceo_blocked
+
+    def _handle_ceo_blocked_transition(self, ceo_pane: str | None, ceo_blocked: bool) -> None:
+        if ceo_blocked and not self._ceo_blocked_notified:
+            raw_output = ""
             try:
-                for agent in self.herdr.agent_list():
-                    if not isinstance(agent, dict) or not agent.get("pane_id"):
-                        continue
-                    st = agent.get("agent_status") or agent.get("status")
-                    if st:
-                        statuses[str(agent["pane_id"])] = str(st)
+                raw_output = self.herdr.agent_read("ceo", lines=15)
+            except Exception:
+                raw_output = ""
+            detail = summarize_blocked_pane_output(raw_output)
+            self._ceo_blocked_notified = True
+            try:
+                self.herdr.notification_show(
+                    "Factory HQ chat needs input",
+                    body=detail,
+                    sound="request",
+                )
             except Exception:
                 pass
+            self.ledger.record_event("ceo_blocked", {"pane_id": ceo_pane, "detail": detail})
+        elif not ceo_blocked and self._ceo_blocked_notified:
+            self._ceo_blocked_notified = False
+            self.ledger.record_event("ceo_unblocked", {"pane_id": ceo_pane})
+
+    def process_all(self) -> list[LaneRecord]:
+        statuses, ceo_pane, ceo_blocked = self._collect_herdr_agent_state()
+        self._handle_ceo_blocked_transition(ceo_pane, ceo_blocked)
         updated: list[LaneRecord] = []
         for lane in self.ledger.list_lanes(active_only=True):
             updated.append(self.process_lane(lane, agent_statuses=statuses))
@@ -3003,7 +3050,7 @@ class FactoryController:
             self.releases.tick_all()
         except Exception:
             pass
-        self._publish_sidebar_stats(agent_statuses=statuses)
+        self._publish_sidebar_stats(agent_statuses=statuses, ceo_blocked=ceo_blocked)
         return updated
 
     def cleanup(self, lane_id: str, *, expected_source_sha: str | None = None) -> dict[str, Any]:
