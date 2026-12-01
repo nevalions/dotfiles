@@ -72,15 +72,22 @@ STATUS_ICON = {"in_progress": "◐", "open": "○", "blocked": "●"}
 NEW_BEAD_KEY = "__new__"
 
 
+def _make_herdr_client(*, dry_run: bool = False, backend: str | None = None) -> HerdrClient:
+    if backend is not None:
+        return HerdrClient(dry_run=dry_run, backend=backend)
+    return HerdrClient(dry_run=dry_run)
+
+
 def _make_controller(args: argparse.Namespace) -> FactoryController:
     db_path = Path(args.db) if getattr(args, "db", None) else None
     dry_run = bool(getattr(args, "dry_run", False))
     max_lanes = int(getattr(args, "max_lanes", DEFAULT_MAX_LANES))
     exp_cfg = Path(args.experiments_config) if getattr(args, "experiments_config", None) else None
     agy_dir = Path(args.agy_brain_dir) if getattr(args, "agy_brain_dir", None) else None
+    backend = getattr(args, "backend", None)
     return FactoryController(
         ledger=FactoryLedger(db_path=db_path),
-        herdr=HerdrClient(dry_run=dry_run),
+        herdr=_make_herdr_client(dry_run=dry_run, backend=backend),
         jev=FactoryJevRouter(),
         max_lanes=max_lanes,
         dry_run=dry_run,
@@ -425,8 +432,8 @@ def _resolve_beads_watch_repos(args: argparse.Namespace) -> list[Path]:
     return discover_local_bead_repos(extra_repos=extra_repos)
 
 
-def _herdr_agent_statuses() -> dict[str, str]:
-    herdr = HerdrClient()
+def _herdr_agent_statuses(backend: str | None = None) -> dict[str, str]:
+    herdr = _make_herdr_client(backend=backend)
     if not herdr.is_inside_herdr():
         return {}
     statuses: dict[str, str] = {}
@@ -480,6 +487,8 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
 
     if sys.stdout.isatty() and sys.stdin.isatty() and not getattr(args, "plain", False):
         db_path = Path(args.db) if getattr(args, "db", None) else None
+        backend = getattr(args, "backend", None)
+        agent_statuses_fn = (lambda: _herdr_agent_statuses(backend=backend)) if backend is not None else _herdr_agent_statuses
         try:
             outcome = run_hq_tui(
                 _collect,
@@ -490,7 +499,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 limit=args.limit,
                 source_fingerprint_fn=_source_fingerprint,
                 initial_tab=getattr(args, "tab", "dash"),
-                agent_statuses_fn=_herdr_agent_statuses,
+                agent_statuses_fn=agent_statuses_fn,
                 max_lanes=DEFAULT_MAX_LANES,
             )
             if outcome == "reload":
@@ -704,7 +713,7 @@ def cmd_release(args: argparse.Namespace) -> int:
     ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
     watcher = ReleaseWatcher(
         ledger,
-        herdr=HerdrClient(dry_run=bool(args.dry_run)),
+        herdr=_make_herdr_client(dry_run=bool(args.dry_run), backend=getattr(args, "backend", None)),
         dry_run=bool(args.dry_run),
     )
     action = args.release_cmd
@@ -1168,6 +1177,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", help="Override SQLite ledger path")
     p.add_argument("--dry-run", action="store_true", help="Do not call live herdr/pi-team-run binaries")
     p.add_argument("--max-lanes", type=int, default=DEFAULT_MAX_LANES)
+    p.add_argument(
+        "--backend",
+        choices=("auto", "tui", "app"),
+        default=None,
+        help="Herdr runtime backend (default: FACTORY_HERDR_BACKEND or auto)",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_up = sub.add_parser("up", help="Start factory-hq workspace with CEO + live board")

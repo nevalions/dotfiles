@@ -1,0 +1,771 @@
+"""Deterministic unit tests for dual-backend Herdr support (TUI + herdr-app/hc)."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+WORKTREE_ROOT = Path(__file__).resolve().parents[1]
+FACTORY_CFG = WORKTREE_ROOT / "factory/.config/factory"
+FACTORY_CTL_PATH = WORKTREE_ROOT / "factory/.local/bin/factory-ctl"
+PERMISSIONS_JSON = FACTORY_CFG / "permissions.json"
+
+if str(FACTORY_CFG) not in sys.path:
+    sys.path.insert(0, str(FACTORY_CFG))
+
+from lib import herdr_backends  # noqa: E402
+from lib.controller import FactoryController  # noqa: E402
+from lib.herdr_backends import (  # noqa: E402
+    HerdrAppBackend,
+    HerdrError,
+    HerdrTuiBackend,
+    detect_herdr_backend,
+)
+from lib.herdr_client import HerdrClient  # noqa: E402
+from lib.jev_questions import FactoryJevRouter  # noqa: E402
+from lib.ledger import FactoryLedger  # noqa: E402
+
+
+def _load_factory_ctl_module() -> Any:
+    loader = importlib.machinery.SourceFileLoader("factory_ctl_under_test", str(FACTORY_CTL_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def _sample_spaces() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "sp1",
+            "name": "factory-hq",
+            "active": True,
+            "folder": "/tmp/hq",
+            "tabs": [
+                {
+                    "id": "tab1",
+                    "active": True,
+                    "terminals": [
+                        {
+                            "pane": "p1",
+                            "terminal": "t1",
+                            "name": "ceo",
+                            "app": "pi",
+                            "status": "idle",
+                        },
+                        {
+                            "pane": "p2",
+                            "terminal": "t2",
+                            "name": "watch",
+                            "app": "bash",
+                            "status": "running",
+                        },
+                    ],
+                },
+                {
+                    "id": "tab2",
+                    "active": False,
+                    "terminals": [
+                        {
+                            "pane": "p3",
+                            "terminal": "t3",
+                            "name": "",
+                            "app": "codex",
+                            "status": "working",
+                        }
+                    ],
+                },
+            ],
+        },
+        {
+            "id": "sp2",
+            "name": "lane-1",
+            "active": False,
+            "folder": "/tmp/wt-lane-1",
+            "tabs": [
+                {
+                    "id": "tab3",
+                    "active": False,
+                    "terminals": [
+                        {
+                            "pane": "p4",
+                            "terminal": "t4",
+                            "name": "build-1",
+                            "app": "claude",
+                            "status": "idle",
+                        }
+                    ],
+                }
+            ],
+        },
+    ]
+
+
+class TestDetectHerdrBackend(unittest.TestCase):
+    def test_explicit_backend_overrides_everything(self) -> None:
+        env = {"FACTORY_HERDR_BACKEND": "tui", "HERDR_ENV": "1", "HC_TERMINAL_ID": "t9"}
+        self.assertEqual(detect_herdr_backend(backend="app", env=env, app_probe=lambda _: False), "app")
+        self.assertEqual(detect_herdr_backend(backend="  APP ", env=env, app_probe=lambda _: False), "app")
+        self.assertEqual(detect_herdr_backend(backend="tui", env={"HC_TERMINAL_ID": "t9"}, app_probe=lambda _: True), "tui")
+
+    def test_invalid_explicit_backend_raises_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            detect_herdr_backend(backend="tmux", env={})
+
+    def test_auto_and_blank_backend_delegate_to_env(self) -> None:
+        self.assertEqual(detect_herdr_backend(backend="auto", env={"HC_TERMINAL_ID": "t1"}), "app")
+        self.assertEqual(detect_herdr_backend(backend="", env={"HC_TERMINAL_ID": "t1"}), "app")
+
+    def test_factory_herdr_backend_env_overrides_session_vars(self) -> None:
+        self.assertEqual(
+            detect_herdr_backend(env={"FACTORY_HERDR_BACKEND": "app", "HERDR_ENV": "1"}),
+            "app",
+        )
+        self.assertEqual(
+            detect_herdr_backend(env={"FACTORY_HERDR_BACKEND": "tui", "HC_TERMINAL_ID": "t2"}),
+            "tui",
+        )
+
+    def test_herdr_env_wins_over_hc_terminal_id(self) -> None:
+        self.assertEqual(
+            detect_herdr_backend(env={"HERDR_ENV": "1", "HC_TERMINAL_ID": "t2"}),
+            "tui",
+        )
+
+    def test_hc_terminal_id_selects_app(self) -> None:
+        self.assertEqual(detect_herdr_backend(env={"HC_TERMINAL_ID": "t2"}), "app")
+
+    def test_existing_tui_socket_selects_tui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_file = Path(tmp) / "herdr.sock"
+            sock_file.touch()
+            self.assertEqual(
+                detect_herdr_backend(
+                    socket_path=str(sock_file),
+                    env={},
+                    app_probe=lambda _: True,
+                ),
+                "tui",
+            )
+
+    def test_live_app_probe_selects_app_when_no_tui_socket(self) -> None:
+        with mock.patch.object(herdr_backends, "find_tui_socket", return_value=None):
+            probed: list[str] = []
+
+            def _probe(binary: str) -> bool:
+                probed.append(binary)
+                return True
+
+            self.assertEqual(
+                detect_herdr_backend(app_binary="custom-herdr-app", env={}, app_probe=_probe),
+                "app",
+            )
+            self.assertEqual(probed, ["custom-herdr-app"])
+
+    def test_fallback_selects_tui(self) -> None:
+        with mock.patch.object(herdr_backends, "find_tui_socket", return_value=None):
+            self.assertEqual(
+                detect_herdr_backend(env={}, app_probe=lambda _: False),
+                "tui",
+            )
+
+
+class TestHerdrAppBackend(unittest.TestCase):
+    def setUp(self) -> None:
+        self.backend = HerdrAppBackend(app_binary="herdr-app", hc_binary="hc")
+
+    def test_is_inside_herdr_checks_hc_terminal_id(self) -> None:
+        with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t7"}, clear=False):
+            self.assertTrue(self.backend.is_inside_herdr())
+        with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "   "}, clear=False):
+            self.assertFalse(self.backend.is_inside_herdr())
+        env_without = {k: v for k, v in os.environ.items() if k != "HC_TERMINAL_ID"}
+        with mock.patch.dict(os.environ, env_without, clear=True):
+            self.assertFalse(self.backend.is_inside_herdr())
+
+    def test_workspace_list_flattens_spaces(self) -> None:
+        with mock.patch.object(herdr_backends, "run_cli", return_value={"spaces": _sample_spaces()}) as run_mock:
+            workspaces = self.backend.workspace_list()
+
+        run_mock.assert_called_once_with(["herdr-app", "ls"], timeout=30.0, parse_json=True)
+        self.assertEqual(
+            workspaces,
+            [
+                {
+                    "workspace_id": "sp1",
+                    "number": 1,
+                    "label": "factory-hq",
+                    "name": "factory-hq",
+                    "focused": True,
+                    "pane_count": 3,
+                    "tab_count": 2,
+                    "active_tab_id": "tab1",
+                    "folder": "/tmp/hq",
+                },
+                {
+                    "workspace_id": "sp2",
+                    "number": 2,
+                    "label": "lane-1",
+                    "name": "lane-1",
+                    "focused": False,
+                    "pane_count": 1,
+                    "tab_count": 1,
+                    "active_tab_id": "tab3",
+                    "folder": "/tmp/wt-lane-1",
+                },
+            ],
+        )
+
+    def test_workspace_create_direct_result(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run_cli(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            calls.append(argv)
+            return {"space": "sp9", "tab": "tab9", "pane": "p9", "terminal": "t9"}
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_run_cli):
+            res = self.backend.workspace_create("demo", cwd="/tmp/demo", focus=True)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:3], ["herdr-app", "do", "space.new"])
+        self.assertEqual(json.loads(calls[0][3]), {"name": "demo", "focus": True, "folder": "/tmp/demo"})
+        self.assertEqual(res["type"], "workspace_created")
+        self.assertEqual(res["workspace_id"], "sp9")
+        self.assertEqual(res["pane_id"], "p9")
+        self.assertEqual(res["terminal_id"], "t9")
+        self.assertEqual(res["workspace"], {"workspace_id": "sp9", "label": "demo", "focused": True})
+        self.assertEqual(
+            res["root_pane"],
+            {
+                "pane_id": "p9",
+                "terminal_id": "t9",
+                "workspace_id": "sp9",
+                "tab_id": "tab9",
+                "cwd": "/tmp/demo",
+            },
+        )
+
+    def test_workspace_create_falls_back_to_ls_when_ids_omitted(self) -> None:
+        responses = [
+            {"ok": True},
+            {
+                "spaces": [
+                    {
+                        "id": "sp42",
+                        "name": "demo-fallback",
+                        "active": False,
+                        "folder": "/tmp/demo",
+                        "tabs": [
+                            {
+                                "id": "tab42",
+                                "active": True,
+                                "terminals": [{"pane": "p42", "terminal": "t42", "name": "shell"}],
+                            }
+                        ],
+                    }
+                ]
+            },
+        ]
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=responses) as run_mock:
+            res = self.backend.workspace_create("demo-fallback", cwd="/tmp/demo", focus=False)
+
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(res["workspace_id"], "sp42")
+        self.assertEqual(res["pane_id"], "p42")
+        self.assertEqual(res["terminal_id"], "t42")
+        self.assertEqual(res["root_pane"]["tab_id"], "tab42")
+
+    def test_workspace_focus_close_and_move(self) -> None:
+        seen: list[list[str]] = []
+
+        def fake_run_cli(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            seen.append(argv)
+            if argv[2] == "space.move" and json.loads(argv[3])["id"] == "sp-bad":
+                raise HerdrError("move failed")
+            return {"result": {"ok": True}}
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_run_cli):
+            focus_res = self.backend.workspace_focus("sp1")
+            close_res = self.backend.workspace_close("sp1")
+            move_ok = self.backend.workspace_move("sp1", insert_index=0)
+            move_fail = self.backend.workspace_move("sp-bad", insert_index=2)
+
+        self.assertEqual(focus_res, {"ok": True})
+        self.assertEqual(close_res, {"ok": True})
+        self.assertTrue(move_ok)
+        self.assertFalse(move_fail)
+        self.assertEqual(seen[0][:3], ["herdr-app", "do", "space.select"])
+        self.assertEqual(json.loads(seen[0][3]), {"id": "sp1"})
+        self.assertEqual(seen[1][:3], ["herdr-app", "do", "space.close"])
+        self.assertEqual(json.loads(seen[1][3]), {"id": "sp1", "confirmed": True})
+        self.assertEqual(seen[2][:3], ["herdr-app", "do", "space.move"])
+        self.assertEqual(json.loads(seen[2][3]), {"id": "sp1", "index": 1})
+        self.assertEqual(json.loads(seen[3][3]), {"id": "sp-bad", "index": 3})
+
+    def test_workspace_report_metadata_returns_unsupported(self) -> None:
+        with mock.patch.object(herdr_backends, "run_cli") as run_mock:
+            res = self.backend.workspace_report_metadata("sp1", tokens={"factory_stats": "1/2"})
+        self.assertEqual(res, {"supported": False})
+        run_mock.assert_not_called()
+
+    def test_pane_list_split_run_and_close(self) -> None:
+        with mock.patch.object(herdr_backends, "run_cli", return_value={"spaces": _sample_spaces()}):
+            all_panes = self.backend.pane_list()
+            sp2_panes = self.backend.pane_list(workspace_id="sp2")
+
+        self.assertEqual([p["pane_id"] for p in all_panes], ["p1", "p2", "p3", "p4"])
+        self.assertEqual(len(sp2_panes), 1)
+        self.assertEqual(sp2_panes[0]["terminal_id"], "t4")
+        self.assertEqual(sp2_panes[0]["workspace_id"], "sp2")
+
+        with self.assertRaises(ValueError):
+            self.backend.pane_split("p1", direction="left")
+
+        split_calls: list[list[str]] = []
+
+        def fake_split(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            split_calls.append(argv)
+            if argv[2] == "pane.split":
+                return {"pane": "p99", "terminal": "t99"}
+            return {"ok": True}
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_split):
+            res_no_focus = self.backend.pane_split("p1", direction="right", focus=False)
+            res_focus = self.backend.pane_split("p1", direction="down", focus=True)
+            close_res = self.backend.pane_close("p99")
+
+        self.assertEqual(res_no_focus["pane_id"], "p99")
+        self.assertEqual(res_no_focus["terminal_id"], "t99")
+        self.assertEqual(res_focus["pane"], {"pane_id": "p99", "terminal_id": "t99"})
+        self.assertEqual(close_res, {"ok": True})
+        self.assertEqual(len(split_calls), 4)
+        self.assertEqual(json.loads(split_calls[0][3]), {"direction": "right", "pane": "p1"})
+        self.assertEqual(json.loads(split_calls[1][3]), {"direction": "down", "pane": "p1"})
+        self.assertEqual(split_calls[2][:3], ["herdr-app", "do", "pane.focus"])
+        self.assertEqual(json.loads(split_calls[2][3]), {"pane": "p99"})
+        self.assertEqual(split_calls[3][:3], ["herdr-app", "do", "pane.close"])
+        self.assertEqual(json.loads(split_calls[3][3]), {"pane": "p99"})
+
+        # pane_run resolves pane_id -> terminal_id and retries transient errors.
+        send_attempts = 0
+
+        def fake_pane_run(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            nonlocal send_attempts
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": _sample_spaces()}
+            if argv[:2] == ["hc", "send"]:
+                send_attempts += 1
+                if send_attempts == 1:
+                    raise HerdrError("terminal not ready", returncode=1, stderr="not ready")
+                return {"result": {"delivered": True}}
+            raise AssertionError(f"Unexpected argv: {argv}")
+
+        with (
+            mock.patch.object(herdr_backends, "run_cli", side_effect=fake_pane_run),
+            mock.patch.object(herdr_backends.time, "sleep") as sleep_mock,
+        ):
+            ran = self.backend.pane_run("p2", "echo hello")
+
+        self.assertEqual(send_attempts, 2)
+        sleep_mock.assert_called_once()
+        self.assertEqual(ran["pane_id"], "p2")
+        self.assertEqual(ran["terminal_id"], "t2")
+        self.assertEqual(ran["command"], "echo hello")
+        self.assertEqual(ran["result"], {"delivered": True})
+
+    def test_agent_list_get_start_prompt_and_read(self) -> None:
+        # agent_list
+        with mock.patch.object(herdr_backends, "run_cli", return_value={"spaces": _sample_spaces()}):
+            agents = self.backend.agent_list()
+        self.assertEqual([a["terminal_id"] for a in agents], ["t1", "t2", "t3", "t4"])
+
+        # agent_get
+        def fake_agent_get(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": _sample_spaces()}
+            if argv == ["hc", "get", "--json", "t4"]:
+                return {
+                    "address": "t4",
+                    "status": "working",
+                    "labels": {"factory.agent": "build-1", "factory.kind": "claude"},
+                }
+            raise AssertionError(f"Unexpected argv: {argv}")
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_agent_get):
+            info = self.backend.agent_get("build-1")
+        self.assertEqual(info["name"], "build-1")
+        self.assertEqual(info["terminal_id"], "t4")
+        self.assertEqual(info["agent"], "claude")
+        self.assertEqual(info["agent_status"], "working")
+
+        # agent_start
+        start_calls: list[list[str]] = []
+
+        def fake_agent_start(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            start_calls.append(argv)
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": _sample_spaces()}
+            return {"ok": True}
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_agent_start):
+            started = self.backend.agent_start(
+                name="build-1",
+                kind="agy",
+                pane_id="p4",
+                args=["--settings", "/tmp/my settings.json"],
+                busy_delay_s=0.0,
+            )
+
+        self.assertEqual(started["type"], "agent_started")
+        self.assertEqual(started["agent"]["terminal_id"], "t4")
+        self.assertEqual(started["argv"], ["agy", "--settings", "/tmp/my settings.json"])
+        self.assertIn(["hc", "label", "t4", "factory.agent=build-1", "factory.kind=agy"], start_calls)
+        rename_calls = [c for c in start_calls if c[:3] == ["herdr-app", "do", "pane.rename"]]
+        self.assertEqual(len(rename_calls), 1)
+        self.assertEqual(json.loads(rename_calls[0][3]), {"pane": "p4", "name": "build-1"})
+        send_calls = [c for c in start_calls if c[:2] == ["hc", "send"]]
+        self.assertEqual(send_calls, [["hc", "send", "--json", "t4", "agy --settings '/tmp/my settings.json'"]])
+
+        # agent_prompt resolves name, pane_id, and terminal_id
+        prompt_calls: list[list[str]] = []
+
+        def fake_prompt(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": _sample_spaces()}
+            prompt_calls.append(argv)
+            return {"result": {"status": "idle"}}
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_prompt):
+            self.backend.agent_prompt("ceo", "status?", wait=False)
+            self.backend.agent_prompt("p4", "build now", wait=True, timeout_ms=2500)
+            self.backend.agent_prompt("t99", "direct", wait=False)
+
+        self.assertEqual(
+            prompt_calls,
+            [
+                ["hc", "send", "--json", "t1", "status?"],
+                ["hc", "send", "--wait", "--timeout", "3", "--json", "t4", "build now"],
+                ["hc", "send", "--json", "t99", "direct"],
+            ],
+        )
+
+        # agent_read
+        def fake_read(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": _sample_spaces()}
+            if argv == ["hc", "read", "--lines", "25", "t4"]:
+                self.assertFalse(parse_json)
+                return "line1\nline2\n"
+            raise AssertionError(f"Unexpected argv: {argv}")
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_read):
+            text = self.backend.agent_read("build-1", lines=25)
+        self.assertEqual(text, "line1\nline2\n")
+
+    def test_worktree_create_and_open_with_real_temp_git_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test User",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test User",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, env=git_env, check=True, capture_output=True)
+
+            wt_path = tmp_path / "worktrees" / "feat-alpha"
+            app_calls: list[list[str]] = []
+            real_run_cli = herdr_backends.run_cli
+
+            def fake_run_cli(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+                if argv and argv[0] == "git":
+                    return real_run_cli(argv, timeout=timeout, parse_json=parse_json)
+                app_calls.append(argv)
+                if argv[:3] == ["herdr-app", "do", "space.new"]:
+                    return {"space": "sp-wt", "tab": "tab-wt", "pane": "p-wt", "terminal": "t-wt"}
+                if argv == ["herdr-app", "ls"]:
+                    return {
+                        "spaces": [
+                            {
+                                "id": "sp-wt",
+                                "name": "feat-alpha",
+                                "active": False,
+                                "folder": str(wt_path),
+                                "tabs": [
+                                    {
+                                        "id": "tab-wt",
+                                        "active": True,
+                                        "terminals": [{"pane": "p-wt", "terminal": "t-wt", "name": "shell"}],
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                if argv[:3] == ["herdr-app", "do", "space.select"]:
+                    return {"ok": True}
+                raise AssertionError(f"Unexpected argv: {argv}")
+
+            with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_run_cli):
+                created = self.backend.worktree_create(
+                    cwd=str(repo),
+                    branch="feat/alpha",
+                    label="feat-alpha",
+                    path=str(wt_path),
+                    focus=False,
+                )
+
+                self.assertTrue(wt_path.is_dir())
+                self.assertTrue((wt_path / "README.md").is_file())
+                branch_check = subprocess.run(
+                    ["git", "-C", str(wt_path), "rev-parse", "--abbrev-ref", "HEAD"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(branch_check.stdout.strip(), "feat/alpha")
+                self.assertEqual(created["type"], "worktree_created")
+                self.assertEqual(created["path"], str(wt_path))
+                self.assertEqual(created["workspace_id"], "sp-wt")
+                self.assertEqual(json.loads(app_calls[0][3])["folder"], str(wt_path))
+
+                # worktree_open by branch reuses the existing matching space without space.new.
+                app_calls.clear()
+                opened = self.backend.worktree_open(cwd=str(repo), branch="feat/alpha", focus=True)
+
+            self.assertEqual(opened["type"], "worktree_opened")
+            self.assertEqual(opened["workspace_id"], "sp-wt")
+            self.assertEqual(opened["pane_id"], "p-wt")
+            self.assertEqual(opened["terminal_id"], "t-wt")
+            self.assertEqual(Path(opened["path"]).resolve(), wt_path.resolve())
+            self.assertFalse(any(c[:3] == ["herdr-app", "do", "space.new"] for c in app_calls))
+            self.assertTrue(any(c[:3] == ["herdr-app", "do", "space.select"] for c in app_calls))
+
+    def test_notification_show_with_and_without_notify_send(self) -> None:
+        with (
+            mock.patch.object(herdr_backends.shutil, "which", return_value="/usr/bin/notify-send"),
+            mock.patch.object(herdr_backends.subprocess, "run") as sub_mock,
+        ):
+            res = self.backend.notification_show("Factory", body="Lane done")
+        self.assertEqual(res, {"shown": True})
+        sub_mock.assert_called_once_with(
+            ["notify-send", "Factory", "Lane done"],
+            timeout=5.0,
+            check=False,
+            capture_output=True,
+        )
+
+        with mock.patch.object(herdr_backends.shutil, "which", return_value=None):
+            res_missing = self.backend.notification_show("Factory", body="Lane done")
+        self.assertEqual(res_missing, {"shown": False, "reason": "unsupported"})
+
+    def test_subscribe_events_streams_filters_and_stops_cleanly(self) -> None:
+        r_fd, w_fd = os.pipe()
+        reader = os.fdopen(r_fd, "r", encoding="utf-8")
+        writer = os.fdopen(w_fd, "w", encoding="utf-8")
+
+        class FakeProc:
+            def __init__(self, stdout: io.TextIOBase) -> None:
+                self.stdout = stdout
+                self.terminated = False
+                self.waited = False
+
+            def poll(self) -> int | None:
+                return 0 if self.terminated else None
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.waited = True
+                return 0
+
+            def kill(self) -> None:
+                self.terminated = True
+
+        fake_proc = FakeProc(reader)
+        received: list[dict[str, Any]] = []
+        stop_event = threading.Event()
+        popen_cmd: list[str] = []
+
+        def on_event(ev: dict[str, Any]) -> None:
+            received.append(ev)
+            if len(received) == 2:
+                stop_event.set()
+
+        def fake_popen(cmd: list[str], **kwargs: Any) -> FakeProc:
+            popen_cmd.extend(cmd)
+            return fake_proc
+
+        # Write 3 events: t1 (keep), t3 (filter out), t4 (keep + trigger stop).
+        writer.write(json.dumps({"terminal": "t1", "type": "status", "status": "working"}) + "\n")
+        writer.write(json.dumps({"terminal": "t3", "type": "status", "status": "idle"}) + "\n")
+        writer.write(json.dumps({"address": "t4", "type": "status", "status": "idle"}) + "\n")
+        writer.flush()
+        writer.close()
+
+        with (
+            mock.patch.object(herdr_backends, "run_cli", return_value={"spaces": _sample_spaces()}),
+            mock.patch.object(herdr_backends.subprocess, "Popen", side_effect=fake_popen),
+        ):
+            ok = self.backend.subscribe_events(["p1", "build-1"], on_event, stop_event)
+
+        self.assertTrue(ok)
+        self.assertEqual(popen_cmd, ["hc", "events", "--json"])
+        self.assertEqual(
+            received,
+            [
+                {"terminal": "t1", "type": "status", "status": "working"},
+                {"address": "t4", "type": "status", "status": "idle"},
+            ],
+        )
+        self.assertTrue(fake_proc.terminated)
+        self.assertTrue(fake_proc.waited)
+
+
+class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
+    def test_dry_run_parity_between_app_and_tui_backends(self) -> None:
+        app_client = HerdrClient(dry_run=True, backend="app")
+        tui_client = HerdrClient(dry_run=True, backend="tui")
+
+        self.assertEqual(app_client.backend_name, "app")
+        self.assertEqual(tui_client.backend_name, "tui")
+        self.assertIsInstance(app_client.backend, HerdrAppBackend)
+        self.assertIsInstance(tui_client.backend, HerdrTuiBackend)
+
+        stop = threading.Event()
+        calls = [
+            lambda c: c.workspace_list(),
+            lambda c: c.workspace_create("demo", cwd="/tmp/demo", focus=True),
+            lambda c: c.workspace_focus("w1"),
+            lambda c: c.workspace_close("w1"),
+            lambda c: c.workspace_move("w1", insert_index=0),
+            lambda c: c.workspace_report_metadata("w1", tokens={"k": "v"}),
+            lambda c: c.worktree_create(cwd="/tmp/repo", branch="feat/a", label="feat-a"),
+            lambda c: c.worktree_open(cwd="/tmp/repo", branch="feat/a"),
+            lambda c: c.pane_list("w1"),
+            lambda c: c.pane_split("w1:p1", direction="right", focus=True),
+            lambda c: c.pane_run("w1:p2", "echo ok"),
+            lambda c: c.pane_close("w1:p2"),
+            lambda c: c.agent_list(),
+            lambda c: c.agent_get("ceo"),
+            lambda c: c.agent_start("ceo", "pi", "w1:p1", args=["--model", "test"]),
+            lambda c: c.agent_prompt("ceo", "hi", wait=True),
+            lambda c: c.agent_read("ceo", lines=10),
+            lambda c: c.notification_show("title", body="body"),
+            lambda c: c.subscribe_events(["w1:p1"], lambda _: None, stop),
+        ]
+        for fn in calls:
+            self.assertEqual(fn(app_client), fn(tui_client))
+
+    def test_subclass_overriding_run_keeps_tui_delegation(self) -> None:
+        seen_args: list[list[str]] = []
+
+        class RecordingClient(HerdrClient):
+            def _run(self, args: list[str], timeout: float | None = 30.0) -> dict[str, Any]:
+                seen_args.append(args)
+                return {
+                    "result": {
+                        "workspaces": [{"workspace_id": "w9", "label": "from-subclass"}],
+                    }
+                }
+
+        with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t5"}, clear=False):
+            client = RecordingClient(dry_run=False)
+
+        self.assertEqual(client.backend_name, "tui")
+        workspaces = client.workspace_list()
+        self.assertEqual(workspaces, [{"workspace_id": "w9", "label": "from-subclass"}])
+        self.assertEqual(seen_args, [["workspace", "list"]])
+
+    def test_factory_ctl_backend_flag_and_status(self) -> None:
+        ctl_mod = _load_factory_ctl_module()
+        parser = ctl_mod.build_parser()
+
+        for choice in ("auto", "tui", "app"):
+            parsed = parser.parse_args(["--backend", choice, "status"])
+            self.assertEqual(parsed.backend, choice)
+
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["--backend", "invalid", "status"])
+
+        app_client = ctl_mod._make_herdr_client(dry_run=True, backend="app")
+        self.assertEqual(app_client.backend_name, "app")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "factory.db"
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", new=buf):
+                rc = ctl_mod.main(["--backend", "app", "--dry-run", "--db", str(db_path), "status", "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertIn("lanes", payload)
+
+    def test_permissions_json_and_controller_settings_include_herdr_app_and_hc_rules(self) -> None:
+        perms_doc = json.loads(PERMISSIONS_JSON.read_text(encoding="utf-8"))
+        expected_allow = {
+            "command(hc ls)",
+            "command(hc get)",
+            "command(hc read)",
+            "command(hc send)",
+            "command(herdr-app ls)",
+            "command(herdr-app status)",
+        }
+        expected_deny = {
+            "command(hc server stop)",
+            "command(hc server restart)",
+            "command(hc kill)",
+            "command(herdr-app do app.quit)",
+            "command(herdr-app do window.close)",
+        }
+
+        for section in ("ceo", "lane"):
+            self.assertTrue(expected_allow.issubset(set(perms_doc[section]["allow"])))
+            self.assertTrue(expected_deny.issubset(set(perms_doc[section]["deny"])))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ctl = FactoryController(
+                ledger=FactoryLedger(db_path=tmp_path / "factory.db"),
+                herdr=HerdrClient(dry_run=True, backend="app"),
+                jev=FactoryJevRouter(),
+                dry_run=True,
+            )
+            hq_dir = tmp_path / "hq"
+            hq_dir.mkdir()
+            wt_dir = tmp_path / "wt"
+            wt_dir.mkdir()
+
+            ceo_path = ctl._write_ceo_settings(hq_dir)
+            lane_path = ctl._write_lane_settings(wt_dir, repo_name="dotfiles")
+
+            ceo_settings = json.loads(ceo_path.read_text(encoding="utf-8"))
+            lane_settings = json.loads(lane_path.read_text(encoding="utf-8"))
+
+            for settings in (ceo_settings, lane_settings):
+                allow_set = set(settings["permissions"]["allow"])
+                deny_set = set(settings["permissions"]["deny"])
+                self.assertTrue(expected_allow.issubset(allow_set))
+                self.assertTrue(expected_deny.issubset(deny_set))
+
+
+if __name__ == "__main__":
+    unittest.main()

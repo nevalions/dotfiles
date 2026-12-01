@@ -62,6 +62,23 @@ CLEANUP_TRANSIENT_RETRY_S = 60.0
 CLEANUP_TRANSIENT_MAX_RETRIES = 2
 DEFAULT_WIKI_LOCK_STALE_SECONDS = 600.0
 
+HERDR_APP_ALLOW_RULES: tuple[str, ...] = (
+    "command(hc ls)",
+    "command(hc get)",
+    "command(hc read)",
+    "command(hc send)",
+    "command(herdr-app ls)",
+    "command(herdr-app status)",
+)
+
+HERDR_APP_DENY_RULES: tuple[str, ...] = (
+    "command(hc server stop)",
+    "command(hc server restart)",
+    "command(hc kill)",
+    "command(herdr-app do app.quit)",
+    "command(herdr-app do window.close)",
+)
+
 CEO_HARD_DENY: tuple[str, ...] = (
     "write_file(*)",
     "command(git commit)",
@@ -78,10 +95,12 @@ CEO_HARD_DENY: tuple[str, ...] = (
     "command(kubectl delete)",
     "command(kubectl patch)",
     "command(herdr server stop)",
+    *HERDR_APP_DENY_RULES,
 )
 
 LANE_HARD_DENY: tuple[str, ...] = (
     "command(herdr server stop)",
+    *HERDR_APP_DENY_RULES,
     "command(git push --force)",
     "command(git push -f)",
     "command(git reset --hard)",
@@ -346,6 +365,7 @@ class FactoryController:
             "command(herdr workspace get)",
             "command(herdr worktree list)",
             "command(herdr notification show)",
+            *HERDR_APP_ALLOW_RULES,
             "command(factory-ctl status)",
             "command(factory-ctl policy)",
             "command(factory-ctl preflight)",
@@ -422,6 +442,7 @@ class FactoryController:
             "command(herdr agent read)",
             "command(herdr agent prompt)",
             "command(herdr notification show)",
+            *HERDR_APP_ALLOW_RULES,
             "command(bd)",
             "command(pi-team-run)",
             "mcp(honcho_honcho/*)",

@@ -1,0 +1,1323 @@
+"""Dual-backend Herdr adapters supporting both `herdr` (TUI) and `herdr-app` + `hc`."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import select
+import shlex
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any, Callable, Mapping, TypeVar
+
+T = TypeVar("T")
+
+
+class HerdrError(RuntimeError):
+    """Raised when a Herdr CLI invocation fails or cannot be executed."""
+
+    def __init__(self, message: str, returncode: int = 1, stderr: str = "") -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr = stderr
+
+
+def run_cli(
+    argv: list[str],
+    *,
+    timeout: float | None = 30.0,
+    parse_json: bool = True,
+) -> Any:
+    """Execute a CLI command and optionally parse JSON stdout."""
+    binary = argv[0] if argv else ""
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise HerdrError(
+            f"{binary} binary not found: {binary}",
+            returncode=127,
+            stderr=str(exc),
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raw_stderr = exc.stderr
+        if isinstance(raw_stderr, bytes):
+            stderr_text = raw_stderr.decode("utf-8", errors="replace")
+        else:
+            stderr_text = raw_stderr or ""
+        raise HerdrError(
+            f"{' '.join(argv)} timed out after {timeout}s",
+            returncode=124,
+            stderr=stderr_text,
+        ) from exc
+
+    if proc.returncode != 0:
+        stderr = proc.stderr or ""
+        detail = stderr.strip() or (proc.stdout or "").strip() or f"exit status {proc.returncode}"
+        raise HerdrError(
+            f"{' '.join(argv)} failed ({proc.returncode}): {detail}",
+            returncode=proc.returncode,
+            stderr=stderr,
+        )
+
+    stdout = proc.stdout or ""
+    if not parse_json:
+        return stdout
+
+    stripped = stdout.strip()
+    if not stripped:
+        return {"raw": stdout}
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return {"raw": stdout}
+    if isinstance(parsed, (dict, list)):
+        return parsed
+    return {"raw": stdout}
+
+
+def retry_on_transient(
+    fn: Callable[[], T],
+    *,
+    retries: int,
+    delay_s: float,
+    is_transient: Callable[[HerdrError], bool],
+    exhaustion_msg: str,
+) -> T:
+    """Retry `fn` on transient `HerdrError` failures."""
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except HerdrError as exc:
+            if is_transient(exc) and attempt + 1 < attempts:
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                continue
+            raise
+    raise HerdrError(exhaustion_msg)
+
+
+def unwrap_result(payload: Any) -> dict[str, Any]:
+    """Return `payload['result']` when present and a dict, else `payload` if dict, else `{}`."""
+    if isinstance(payload, dict):
+        result = payload.get("result")
+        if isinstance(result, dict):
+            return result
+        return payload
+    return {}
+
+
+def find_tui_socket(
+    *,
+    socket_path: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Locate an active Herdr TUI Unix domain socket if present."""
+    active_env = os.environ if env is None else env
+    if socket_path is not None:
+        candidate = Path(socket_path).expanduser()
+        return candidate if candidate.exists() else None
+
+    env_socket = active_env.get("HERDR_SOCKET", "").strip()
+    if env_socket:
+        candidate = Path(env_socket).expanduser()
+        return candidate if candidate.exists() else None
+
+    config_dirs: list[Path] = [Path.home() / ".config" / "herdr"]
+    xdg_config = active_env.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_config:
+        xdg_herdr = Path(xdg_config).expanduser() / "herdr"
+        if xdg_herdr not in config_dirs:
+            config_dirs.insert(0, xdg_herdr)
+
+    for cfg_dir in config_dirs:
+        if not cfg_dir.is_dir():
+            continue
+        default_sock = cfg_dir / "herdr.sock"
+        if default_sock.exists():
+            return default_sock
+        matches = sorted(p for p in cfg_dir.glob("*.sock") if p.exists())
+        if matches:
+            return matches[0]
+    return None
+
+
+def _is_tui_pane_busy(exc: HerdrError) -> bool:
+    err_text = f"{exc} {exc.stderr}".lower()
+    return "agent_pane_busy" in err_text or "not an available shell" in err_text
+
+
+def _is_app_transient_error(exc: HerdrError) -> bool:
+    err_text = f"{exc} {exc.stderr}".lower()
+    return any(
+        token in err_text
+        for token in (
+            "agent_pane_busy",
+            "not an available shell",
+            "not ready",
+            "temporarily unavailable",
+            "starting",
+            "busy",
+        )
+    )
+
+
+def _probe_herdr_app(app_binary: str) -> bool:
+    if not shutil.which(app_binary):
+        return False
+    try:
+        proc = subprocess.run(
+            [app_binary, "status"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def detect_herdr_backend(
+    *,
+    backend: str | None = None,
+    socket_path: str | None = None,
+    app_binary: str = "herdr-app",
+    env: Mapping[str, str] | None = None,
+    app_probe: Callable[[str], bool] | None = None,
+) -> str:
+    """Resolve which Herdr backend (`tui` or `app`) should be used."""
+    if backend is not None:
+        normalized = backend.strip().lower()
+        if normalized in ("tui", "app"):
+            return normalized
+        if normalized not in ("", "auto"):
+            raise ValueError(f"Unsupported herdr backend: {backend!r}")
+
+    active_env = os.environ if env is None else env
+    env_backend = active_env.get("FACTORY_HERDR_BACKEND", "").strip().lower()
+    if env_backend in ("tui", "app"):
+        return env_backend
+
+    if active_env.get("HERDR_ENV") == "1":
+        return "tui"
+
+    if active_env.get("HC_TERMINAL_ID", "").strip():
+        return "app"
+
+    if find_tui_socket(socket_path=socket_path, env=active_env) is not None:
+        return "tui"
+
+    probe = app_probe if app_probe is not None else _probe_herdr_app
+    if probe(app_binary):
+        return "app"
+
+    return "tui"
+
+
+class HerdrBackend(ABC):
+    """Abstract contract implemented by Herdr TUI and Herdr App backends."""
+
+    name: str
+
+    @abstractmethod
+    def is_inside_herdr(self) -> bool:
+        ...
+
+    @abstractmethod
+    def workspace_list(self) -> list[dict[str, Any]]:
+        ...
+
+    @abstractmethod
+    def workspace_create(
+        self,
+        name: str,
+        cwd: str | None = None,
+        focus: bool = False,
+    ) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def workspace_focus(self, workspace_id: str) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def workspace_close(self, workspace_id: str) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def workspace_move(self, workspace_id: str, insert_index: int = 0) -> bool:
+        ...
+
+    @abstractmethod
+    def workspace_report_metadata(
+        self,
+        workspace_id: str,
+        *,
+        source: str = "factory-ctl",
+        tokens: dict[str, str] | None = None,
+        clear_tokens: list[str] | None = None,
+        ttl_ms: int | None = None,
+    ) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def worktree_create(
+        self,
+        cwd: str,
+        branch: str,
+        base: str | None = None,
+        label: str | None = None,
+        path: str | None = None,
+        focus: bool = False,
+        trust_repository: bool = True,
+    ) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def worktree_open(
+        self,
+        cwd: str,
+        path: str | None = None,
+        branch: str | None = None,
+        label: str | None = None,
+        focus: bool = False,
+        trust_repository: bool = True,
+    ) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
+        ...
+
+    @abstractmethod
+    def pane_split(
+        self,
+        pane_id: str,
+        direction: str = "right",
+        cwd: str | None = None,
+        focus: bool = False,
+    ) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def pane_run(self, pane_id: str, command: str) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def pane_close(self, pane_id: str) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def agent_list(self) -> list[dict[str, Any]]:
+        ...
+
+    @abstractmethod
+    def agent_get(self, target: str) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def agent_start(
+        self,
+        name: str,
+        kind: str,
+        pane_id: str,
+        args: list[str] | None = None,
+        timeout_ms: int = 30000,
+        busy_retries: int = 10,
+        busy_delay_s: float = 0.4,
+    ) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def agent_prompt(
+        self,
+        target: str,
+        text: str,
+        wait: bool = False,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def agent_read(
+        self,
+        target: str,
+        source: str = "recent-unwrapped",
+        lines: int = 40,
+    ) -> str:
+        ...
+
+    @abstractmethod
+    def notification_show(
+        self,
+        title: str,
+        body: str | None = None,
+        sound: str | None = None,
+    ) -> dict[str, Any]:
+        ...
+
+    @abstractmethod
+    def subscribe_events(
+        self,
+        pane_ids: list[str],
+        on_event: Callable[[dict[str, Any]], None],
+        stop_event: threading.Event,
+    ) -> bool:
+        ...
+
+
+class HerdrTuiBackend(HerdrBackend):
+    """Backend driving the classic `herdr` TUI CLI and Unix domain socket."""
+
+    name = "tui"
+
+    def __init__(
+        self,
+        binary: str = "herdr",
+        socket_path: str | None = None,
+        run_fn: Callable[[list[str], float | None], dict[str, Any]] | None = None,
+    ) -> None:
+        self.binary = binary
+        self.socket_path = socket_path
+        self._run_fn = run_fn
+
+    def _run(self, args: list[str], timeout: float | None = 30.0) -> dict[str, Any]:
+        if self._run_fn is not None:
+            return self._run_fn(args, timeout)
+        parsed = run_cli([self.binary, *args], timeout=timeout, parse_json=True)
+        if isinstance(parsed, dict):
+            return parsed
+        return {"raw": json.dumps(parsed)}
+
+    def is_inside_herdr(self) -> bool:
+        return os.environ.get("HERDR_ENV") == "1"
+
+    def workspace_list(self) -> list[dict[str, Any]]:
+        result = unwrap_result(self._run(["workspace", "list"]))
+        workspaces = result.get("workspaces", [])
+        return list(workspaces) if isinstance(workspaces, list) else []
+
+    def workspace_create(
+        self,
+        name: str,
+        cwd: str | None = None,
+        focus: bool = False,
+    ) -> dict[str, Any]:
+        args = ["workspace", "create", "--label", name]
+        if cwd is not None:
+            args.extend(["--cwd", cwd])
+        args.append("--focus" if focus else "--no-focus")
+        return unwrap_result(self._run(args))
+
+    def workspace_focus(self, workspace_id: str) -> dict[str, Any]:
+        return unwrap_result(self._run(["workspace", "focus", workspace_id]))
+
+    def workspace_close(self, workspace_id: str) -> dict[str, Any]:
+        return unwrap_result(self._run(["workspace", "close", workspace_id]))
+
+    def find_socket(self) -> Path | None:
+        return find_tui_socket(socket_path=self.socket_path)
+
+    def _socket_request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        timeout: float = 5.0,
+    ) -> dict[str, Any] | None:
+        sock_path = self.find_socket()
+        if sock_path is None:
+            return None
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            sock.connect(str(sock_path))
+        except OSError:
+            return None
+        try:
+            req = json.dumps({"id": f"factory:{method}", "method": method, "params": params}) + "\n"
+            sock.sendall(req.encode("utf-8"))
+            buf = b""
+            while b"\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+            if not line:
+                return None
+            parsed = json.loads(line)
+            return parsed if isinstance(parsed, dict) else None
+        except (OSError, ValueError):
+            return None
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def workspace_move(self, workspace_id: str, insert_index: int = 0) -> bool:
+        resp = self._socket_request(
+            "workspace.move",
+            {"workspace_id": workspace_id, "insert_index": int(insert_index)},
+        )
+        return resp is not None and "error" not in resp
+
+    def workspace_report_metadata(
+        self,
+        workspace_id: str,
+        *,
+        source: str = "factory-ctl",
+        tokens: dict[str, str] | None = None,
+        clear_tokens: list[str] | None = None,
+        ttl_ms: int | None = None,
+    ) -> dict[str, Any]:
+        args = ["workspace", "report-metadata", workspace_id, "--source", source]
+        for key, value in (tokens or {}).items():
+            args.extend(["--token", f"{key}={value}"])
+        for key in clear_tokens or []:
+            args.extend(["--clear-token", key])
+        if ttl_ms is not None:
+            args.extend(["--ttl-ms", str(int(ttl_ms))])
+        return unwrap_result(self._run(args, timeout=5.0))
+
+    def worktree_create(
+        self,
+        cwd: str,
+        branch: str,
+        base: str | None = None,
+        label: str | None = None,
+        path: str | None = None,
+        focus: bool = False,
+        trust_repository: bool = True,
+    ) -> dict[str, Any]:
+        args = ["worktree", "create", "--cwd", cwd, "--branch", branch]
+        if base is not None:
+            args.extend(["--base", base])
+        if label is not None:
+            args.extend(["--label", label])
+        if path is not None:
+            args.extend(["--path", path])
+        args.append("--focus" if focus else "--no-focus")
+        if trust_repository:
+            args.append("--trust-repository")
+        return unwrap_result(self._run(args))
+
+    def worktree_open(
+        self,
+        cwd: str,
+        path: str | None = None,
+        branch: str | None = None,
+        label: str | None = None,
+        focus: bool = False,
+        trust_repository: bool = True,
+    ) -> dict[str, Any]:
+        args = ["worktree", "open", "--cwd", cwd]
+        if path is not None:
+            args.extend(["--path", path])
+        elif branch is not None:
+            args.extend(["--branch", branch])
+        else:
+            raise ValueError("worktree_open requires either path or branch")
+        if label is not None:
+            args.extend(["--label", label])
+        args.append("--focus" if focus else "--no-focus")
+        if trust_repository:
+            args.append("--trust-repository")
+        return unwrap_result(self._run(args))
+
+    def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
+        args = ["pane", "list"]
+        if workspace_id:
+            args.extend(["--workspace", workspace_id])
+        result = unwrap_result(self._run(args))
+        panes = result.get("panes", [])
+        return list(panes) if isinstance(panes, list) else []
+
+    def pane_split(
+        self,
+        pane_id: str,
+        direction: str = "right",
+        cwd: str | None = None,
+        focus: bool = False,
+    ) -> dict[str, Any]:
+        if direction not in ("right", "down"):
+            raise ValueError(f"Unsupported split direction: {direction!r}")
+        args = ["pane", "split", pane_id, "--direction", direction]
+        if cwd is not None:
+            args.extend(["--cwd", cwd])
+        args.append("--focus" if focus else "--no-focus")
+        return unwrap_result(self._run(args))
+
+    def pane_run(self, pane_id: str, command: str) -> dict[str, Any]:
+        return unwrap_result(self._run(["pane", "run", pane_id, command]))
+
+    def pane_close(self, pane_id: str) -> dict[str, Any]:
+        return unwrap_result(self._run(["pane", "close", pane_id]))
+
+    def agent_list(self) -> list[dict[str, Any]]:
+        result = unwrap_result(self._run(["agent", "list"]))
+        agents = result.get("agents", [])
+        return list(agents) if isinstance(agents, list) else []
+
+    def agent_get(self, target: str) -> dict[str, Any]:
+        result = unwrap_result(self._run(["agent", "get", target]))
+        agent = result.get("agent")
+        if isinstance(agent, dict):
+            return agent
+        return result
+
+    def agent_start(
+        self,
+        name: str,
+        kind: str,
+        pane_id: str,
+        args: list[str] | None = None,
+        timeout_ms: int = 30000,
+        busy_retries: int = 10,
+        busy_delay_s: float = 0.4,
+    ) -> dict[str, Any]:
+        cmd = [
+            "agent",
+            "start",
+            name,
+            "--kind",
+            kind,
+            "--pane",
+            pane_id,
+            "--timeout",
+            str(timeout_ms),
+        ]
+        if args:
+            cmd.extend(["--", *args])
+        subprocess_timeout = max(30.0, timeout_ms / 1000.0 + 5.0)
+        return retry_on_transient(
+            lambda: unwrap_result(self._run(cmd, timeout=subprocess_timeout)),
+            retries=busy_retries,
+            delay_s=busy_delay_s,
+            is_transient=_is_tui_pane_busy,
+            exhaustion_msg=f"herdr agent start {name} exhausted retries",
+        )
+
+    def agent_prompt(
+        self,
+        target: str,
+        text: str,
+        wait: bool = False,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        cmd = ["agent", "prompt", target, text]
+        if wait:
+            cmd.append("--wait")
+        if timeout_ms is not None:
+            cmd.extend(["--timeout", str(timeout_ms)])
+        if wait:
+            subprocess_timeout = max(30.0, timeout_ms / 1000.0 + 5.0) if timeout_ms is not None else None
+        else:
+            subprocess_timeout = 30.0
+        return unwrap_result(self._run(cmd, timeout=subprocess_timeout))
+
+    def agent_read(
+        self,
+        target: str,
+        source: str = "recent-unwrapped",
+        lines: int = 40,
+    ) -> str:
+        data = self._run(["agent", "read", target, "--source", source, "--lines", str(lines)])
+        if "raw" in data and len(data) == 1:
+            return str(data["raw"])
+        result = unwrap_result(data)
+        read_obj = result.get("read")
+        if isinstance(read_obj, dict) and isinstance(read_obj.get("text"), str):
+            return read_obj["text"]
+        if isinstance(result.get("text"), str):
+            return result["text"]
+        return ""
+
+    def notification_show(
+        self,
+        title: str,
+        body: str | None = None,
+        sound: str | None = None,
+    ) -> dict[str, Any]:
+        cmd = ["notification", "show", title]
+        if body is not None:
+            cmd.extend(["--body", body])
+        if sound is not None:
+            cmd.extend(["--sound", sound])
+        return unwrap_result(self._run(cmd))
+
+    def subscribe_events(
+        self,
+        pane_ids: list[str],
+        on_event: Callable[[dict[str, Any]], None],
+        stop_event: threading.Event,
+    ) -> bool:
+        sock_path = self.find_socket()
+        if sock_path is None:
+            return False
+
+        request = {
+            "id": 1,
+            "method": "events.subscribe",
+            "params": {
+                "subscriptions": [
+                    {"type": "pane.agent_status_changed", "pane_id": pid}
+                    for pid in pane_ids
+                ]
+                + [{"type": "pane.exited"}]
+            },
+        }
+        payload = (json.dumps(request) + "\n").encode("utf-8")
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(0.5)
+            sock.connect(str(sock_path))
+            sock.sendall(payload)
+
+            buffer = bytearray()
+            while not stop_event.is_set():
+                try:
+                    chunk = sock.recv(4096)
+                except (socket.timeout, TimeoutError):
+                    continue
+                if not chunk:
+                    return stop_event.is_set()
+
+                buffer.extend(chunk)
+                while b"\n" in buffer:
+                    raw_line, _, rest = buffer.partition(b"\n")
+                    buffer = bytearray(rest)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        message = json.loads(line)
+                    except ValueError:
+                        return False
+                    if not isinstance(message, dict):
+                        return False
+                    if "error" in message:
+                        return False
+                    if message.get("id") == 1 and "result" in message:
+                        continue
+                    on_event(message)
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+class HerdrAppBackend(HerdrBackend):
+    """Backend driving `herdr-app` (window/space/pane) and `hc` (terminal/agent)."""
+
+    name = "app"
+
+    def __init__(
+        self,
+        app_binary: str = "herdr-app",
+        hc_binary: str = "hc",
+        git_binary: str = "git",
+    ) -> None:
+        self.app_binary = app_binary
+        self.hc_binary = hc_binary
+        self.git_binary = git_binary
+
+    def _app(self, args: list[str], *, timeout: float | None = 30.0) -> dict[str, Any]:
+        parsed = run_cli([self.app_binary, *args], timeout=timeout, parse_json=True)
+        return parsed if isinstance(parsed, dict) else {"raw": parsed}
+
+    def _app_do(
+        self,
+        cmd: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = 30.0,
+    ) -> dict[str, Any]:
+        args = ["do", cmd]
+        if payload is not None:
+            args.append(json.dumps(payload))
+        return self._app(args, timeout=timeout)
+
+    def _hc(
+        self,
+        args: list[str],
+        *,
+        timeout: float | None = 30.0,
+        parse_json: bool = True,
+    ) -> Any:
+        return run_cli([self.hc_binary, *args], timeout=timeout, parse_json=parse_json)
+
+    def _ls_spaces(self) -> list[dict[str, Any]]:
+        data = self._app(["ls"])
+        spaces = data.get("spaces", [])
+        return [sp for sp in spaces if isinstance(sp, dict)] if isinstance(spaces, list) else []
+
+    def _flatten_panes(
+        self,
+        spaces: list[dict[str, Any]] | None = None,
+        workspace_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        source_spaces = self._ls_spaces() if spaces is None else spaces
+        panes: list[dict[str, Any]] = []
+        for sp in source_spaces:
+            sp_id = sp.get("id")
+            if workspace_id and sp_id != workspace_id:
+                continue
+            tabs = sp.get("tabs") or []
+            if not isinstance(tabs, list):
+                continue
+            for tab in tabs:
+                if not isinstance(tab, dict):
+                    continue
+                tab_id = tab.get("id")
+                terminals = tab.get("terminals") or []
+                if not isinstance(terminals, list):
+                    continue
+                for term in terminals:
+                    if not isinstance(term, dict):
+                        continue
+                    pane_id = term.get("pane")
+                    term_id = term.get("terminal")
+                    name = term.get("name")
+                    app = term.get("app")
+                    status = term.get("status")
+                    title = name if isinstance(name, str) and name else (app if isinstance(app, str) else "")
+                    panes.append(
+                        {
+                            "pane_id": pane_id,
+                            "terminal_id": term_id,
+                            "workspace_id": sp_id,
+                            "tab_id": tab_id,
+                            "name": name,
+                            "agent": app,
+                            "agent_status": status,
+                            "status": status,
+                            "terminal_title": title,
+                            "terminal_title_stripped": title.strip(),
+                        }
+                    )
+        return panes
+
+    def _resolve_terminal(self, target: str) -> str:
+        panes = self._flatten_panes()
+        for pane in panes:
+            if target in (pane.get("name"), pane.get("pane_id"), pane.get("terminal_id")):
+                term_id = pane.get("terminal_id")
+                if isinstance(term_id, str) and term_id:
+                    return term_id
+        return target
+
+    def is_inside_herdr(self) -> bool:
+        return bool(os.environ.get("HC_TERMINAL_ID", "").strip())
+
+    def workspace_list(self) -> list[dict[str, Any]]:
+        workspaces: list[dict[str, Any]] = []
+        for idx, sp in enumerate(self._ls_spaces(), start=1):
+            tabs = sp.get("tabs") if isinstance(sp.get("tabs"), list) else []
+            pane_count = sum(
+                len(tb.get("terminals") or [])
+                for tb in tabs
+                if isinstance(tb, dict) and isinstance(tb.get("terminals"), list)
+            )
+            active_tab_id: str | None = None
+            for tb in tabs:
+                if isinstance(tb, dict) and tb.get("active"):
+                    active_tab_id = tb.get("id")
+                    break
+            if active_tab_id is None and tabs and isinstance(tabs[0], dict):
+                active_tab_id = tabs[0].get("id")
+            name = sp.get("name")
+            workspaces.append(
+                {
+                    "workspace_id": sp.get("id"),
+                    "number": idx,
+                    "label": name,
+                    "name": name,
+                    "focused": bool(sp.get("active")),
+                    "pane_count": pane_count,
+                    "tab_count": len(tabs),
+                    "active_tab_id": active_tab_id,
+                    "folder": sp.get("folder"),
+                }
+            )
+        return workspaces
+
+    def workspace_create(
+        self,
+        name: str,
+        cwd: str | None = None,
+        focus: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"name": name, "focus": focus}
+        if cwd is not None:
+            payload["folder"] = cwd
+        raw = unwrap_result(self._app_do("space.new", payload))
+        sp_id = raw.get("space") or raw.get("space_id") or raw.get("workspace_id")
+        tab_id = raw.get("tab") or raw.get("tab_id")
+        pane_id = raw.get("pane") or raw.get("pane_id")
+        term_id = raw.get("terminal") or raw.get("terminal_id")
+
+        if not sp_id or not pane_id:
+            for sp in self._ls_spaces():
+                matched = (sp_id is not None and sp.get("id") == sp_id) or (
+                    sp_id is None and sp.get("name") == name
+                )
+                if not matched and term_id is not None:
+                    for tb in sp.get("tabs") or []:
+                        if isinstance(tb, dict) and any(
+                            isinstance(t, dict) and t.get("terminal") == term_id
+                            for t in (tb.get("terminals") or [])
+                        ):
+                            matched = True
+                            break
+                if matched:
+                    sp_id = sp_id or sp.get("id")
+                    for tb in sp.get("tabs") or []:
+                        if not isinstance(tb, dict):
+                            continue
+                        tab_id = tab_id or tb.get("id")
+                        for term in tb.get("terminals") or []:
+                            if not isinstance(term, dict):
+                                continue
+                            if term_id is not None and term.get("terminal") != term_id:
+                                continue
+                            pane_id = pane_id or term.get("pane")
+                            term_id = term_id or term.get("terminal")
+                            break
+                        if pane_id:
+                            break
+                    break
+
+        return {
+            "type": "workspace_created",
+            "workspace": {
+                "workspace_id": sp_id,
+                "label": name,
+                "focused": focus,
+            },
+            "workspace_id": sp_id,
+            "root_pane": {
+                "pane_id": pane_id,
+                "terminal_id": term_id,
+                "workspace_id": sp_id,
+                "tab_id": tab_id,
+                "cwd": cwd,
+            },
+            "pane_id": pane_id,
+            "terminal_id": term_id,
+        }
+
+    def workspace_focus(self, workspace_id: str) -> dict[str, Any]:
+        return unwrap_result(self._app_do("space.select", {"id": workspace_id}))
+
+    def workspace_close(self, workspace_id: str) -> dict[str, Any]:
+        return unwrap_result(self._app_do("space.close", {"id": workspace_id, "confirmed": True}))
+
+    def workspace_move(self, workspace_id: str, insert_index: int = 0) -> bool:
+        try:
+            self._app_do("space.move", {"id": workspace_id, "index": int(insert_index) + 1})
+            return True
+        except HerdrError:
+            return False
+
+    def workspace_report_metadata(
+        self,
+        workspace_id: str,
+        *,
+        source: str = "factory-ctl",
+        tokens: dict[str, str] | None = None,
+        clear_tokens: list[str] | None = None,
+        ttl_ms: int | None = None,
+    ) -> dict[str, Any]:
+        return {"supported": False}
+
+    def _default_worktree_path(self, cwd: str, branch: str) -> Path:
+        repo_name = Path(cwd).expanduser().resolve().name
+        sanitized_branch = branch.replace("/", "-")
+        return Path.home() / ".herdr" / "worktrees" / repo_name / sanitized_branch
+
+    def _find_git_worktree_for_branch(self, cwd: str, branch: str) -> Path | None:
+        try:
+            output = run_cli(
+                [self.git_binary, "-C", cwd, "worktree", "list", "--porcelain"],
+                parse_json=False,
+            )
+        except HerdrError:
+            return None
+        current_path: str | None = None
+        target_ref = f"refs/heads/{branch}"
+        for line in str(output).splitlines():
+            if line.startswith("worktree "):
+                current_path = line.split(" ", 1)[1].strip()
+            elif line.startswith("branch ") and current_path is not None:
+                ref = line.split(" ", 1)[1].strip()
+                if ref == target_ref or ref == branch:
+                    return Path(current_path)
+            elif not line.strip():
+                current_path = None
+        return None
+
+    def worktree_create(
+        self,
+        cwd: str,
+        branch: str,
+        base: str | None = None,
+        label: str | None = None,
+        path: str | None = None,
+        focus: bool = False,
+        trust_repository: bool = True,
+    ) -> dict[str, Any]:
+        wt_path = Path(path).expanduser() if path is not None else self._default_worktree_path(cwd, branch)
+        if not wt_path.exists():
+            wt_path.parent.mkdir(parents=True, exist_ok=True)
+            ref_check = subprocess.run(
+                [self.git_binary, "-C", cwd, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if ref_check.returncode == 0:
+                git_args = [self.git_binary, "-C", cwd, "worktree", "add", str(wt_path), branch]
+            else:
+                git_args = [self.git_binary, "-C", cwd, "worktree", "add", "-b", branch, str(wt_path)]
+                if base is not None:
+                    git_args.append(base)
+            run_cli(git_args, parse_json=False)
+
+        result = self.workspace_create(name=label or branch, cwd=str(wt_path), focus=focus)
+        result["type"] = "worktree_created"
+        result["path"] = str(wt_path)
+        return result
+
+    def worktree_open(
+        self,
+        cwd: str,
+        path: str | None = None,
+        branch: str | None = None,
+        label: str | None = None,
+        focus: bool = False,
+        trust_repository: bool = True,
+    ) -> dict[str, Any]:
+        if path is not None:
+            wt_path = Path(path).expanduser()
+        elif branch is not None:
+            wt_path = self._find_git_worktree_for_branch(cwd, branch) or self._default_worktree_path(cwd, branch)
+        else:
+            raise ValueError("worktree_open requires either path or branch")
+
+        try:
+            target_resolved = wt_path.resolve()
+        except OSError:
+            target_resolved = wt_path
+
+        for sp in self._ls_spaces():
+            folder = sp.get("folder")
+            folder_matches = False
+            if isinstance(folder, str) and folder:
+                try:
+                    folder_matches = Path(folder).expanduser().resolve() == target_resolved
+                except OSError:
+                    folder_matches = folder == str(wt_path)
+            label_matches = bool(label and sp.get("name") == label)
+            if not (folder_matches or label_matches):
+                continue
+
+            sp_id = sp.get("id")
+            if focus and isinstance(sp_id, str) and sp_id:
+                self.workspace_focus(sp_id)
+
+            tab_id: str | None = None
+            pane_id: str | None = None
+            term_id: str | None = None
+            for tb in sp.get("tabs") or []:
+                if not isinstance(tb, dict):
+                    continue
+                tab_id = tab_id or tb.get("id")
+                for term in tb.get("terminals") or []:
+                    if isinstance(term, dict):
+                        pane_id = term.get("pane")
+                        term_id = term.get("terminal")
+                        break
+                if pane_id:
+                    break
+
+            return {
+                "type": "worktree_opened",
+                "workspace": {
+                    "workspace_id": sp_id,
+                    "label": sp.get("name") or label or branch or wt_path.name,
+                    "focused": focus or bool(sp.get("active")),
+                },
+                "workspace_id": sp_id,
+                "root_pane": {
+                    "pane_id": pane_id,
+                    "terminal_id": term_id,
+                    "workspace_id": sp_id,
+                    "tab_id": tab_id,
+                    "cwd": str(wt_path),
+                },
+                "pane_id": pane_id,
+                "terminal_id": term_id,
+                "path": str(wt_path),
+            }
+
+        result = self.workspace_create(name=label or branch or wt_path.name, cwd=str(wt_path), focus=focus)
+        result["type"] = "worktree_opened"
+        result["path"] = str(wt_path)
+        return result
+
+    def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
+        return self._flatten_panes(workspace_id=workspace_id)
+
+    def pane_split(
+        self,
+        pane_id: str,
+        direction: str = "right",
+        cwd: str | None = None,
+        focus: bool = False,
+    ) -> dict[str, Any]:
+        if direction not in ("right", "down"):
+            raise ValueError(f"Unsupported split direction: {direction!r}")
+        raw = unwrap_result(self._app_do("pane.split", {"direction": direction, "pane": pane_id}))
+        new_pane = raw.get("pane") or raw.get("pane_id")
+        new_term = raw.get("terminal") or raw.get("terminal_id")
+        if focus and isinstance(new_pane, str) and new_pane:
+            self._app_do("pane.focus", {"pane": new_pane})
+        return {
+            "pane": {
+                "pane_id": new_pane,
+                "terminal_id": new_term,
+            },
+            "pane_id": new_pane,
+            "terminal_id": new_term,
+        }
+
+    def pane_run(self, pane_id: str, command: str) -> dict[str, Any]:
+        term_id = self._resolve_terminal(pane_id)
+        res = retry_on_transient(
+            lambda: self._hc(["send", "--json", term_id, command]),
+            retries=5,
+            delay_s=0.3,
+            is_transient=_is_app_transient_error,
+            exhaustion_msg=f"hc send to {term_id} exhausted retries",
+        )
+        return {
+            "type": "pane_ran",
+            "pane_id": pane_id,
+            "terminal_id": term_id,
+            "command": command,
+            "result": unwrap_result(res),
+        }
+
+    def pane_close(self, pane_id: str) -> dict[str, Any]:
+        return unwrap_result(self._app_do("pane.close", {"pane": pane_id}))
+
+    def agent_list(self) -> list[dict[str, Any]]:
+        return [pane for pane in self._flatten_panes() if pane.get("terminal_id")]
+
+    def agent_get(self, target: str) -> dict[str, Any]:
+        term_id = self._resolve_terminal(target)
+        raw = unwrap_result(self._hc(["get", "--json", term_id]))
+        labels = raw.get("labels") if isinstance(raw.get("labels"), dict) else {}
+        name = raw.get("name") or labels.get("factory.agent") or target
+        agent_kind = labels.get("factory.kind") or raw.get("agent")
+        status = raw.get("status")
+        normalized = dict(raw)
+        normalized.update(
+            {
+                "name": name,
+                "terminal_id": raw.get("address") or term_id,
+                "agent": agent_kind,
+                "agent_status": status,
+                "status": status,
+            }
+        )
+        return normalized
+
+    def agent_start(
+        self,
+        name: str,
+        kind: str,
+        pane_id: str,
+        args: list[str] | None = None,
+        timeout_ms: int = 30000,
+        busy_retries: int = 10,
+        busy_delay_s: float = 0.4,
+    ) -> dict[str, Any]:
+        term_id = self._resolve_terminal(pane_id)
+        try:
+            self._hc(["label", term_id, f"factory.agent={name}", f"factory.kind={kind}"], parse_json=False)
+        except HerdrError:
+            pass
+        try:
+            self._app_do("pane.rename", {"pane": pane_id, "name": name})
+        except HerdrError:
+            pass
+
+        argv = [kind, *(args or [])]
+        cmd_str = shlex.join(argv)
+        subprocess_timeout = max(30.0, timeout_ms / 1000.0 + 5.0)
+        retry_on_transient(
+            lambda: self._hc(["send", "--json", term_id, cmd_str], timeout=subprocess_timeout),
+            retries=busy_retries,
+            delay_s=busy_delay_s,
+            is_transient=_is_app_transient_error,
+            exhaustion_msg=f"hc agent start {name} exhausted retries",
+        )
+        return {
+            "type": "agent_started",
+            "agent": {
+                "name": name,
+                "pane_id": pane_id,
+                "terminal_id": term_id,
+                "agent": kind,
+            },
+            "argv": argv,
+        }
+
+    def agent_prompt(
+        self,
+        target: str,
+        text: str,
+        wait: bool = False,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        term_id = self._resolve_terminal(target)
+        cmd = ["send"]
+        if wait:
+            cmd.append("--wait")
+        if timeout_ms is not None:
+            cmd.extend(["--timeout", str(max(1, math.ceil(timeout_ms / 1000.0)))])
+        cmd.extend(["--json", term_id, text])
+        if wait:
+            subprocess_timeout = max(30.0, timeout_ms / 1000.0 + 5.0) if timeout_ms is not None else None
+        else:
+            subprocess_timeout = 30.0
+        return unwrap_result(self._hc(cmd, timeout=subprocess_timeout))
+
+    def agent_read(
+        self,
+        target: str,
+        source: str = "recent-unwrapped",
+        lines: int = 40,
+    ) -> str:
+        term_id = self._resolve_terminal(target)
+        output = self._hc(["read", "--lines", str(lines), term_id], parse_json=False)
+        return output if isinstance(output, str) else str(output)
+
+    def notification_show(
+        self,
+        title: str,
+        body: str | None = None,
+        sound: str | None = None,
+    ) -> dict[str, Any]:
+        if shutil.which("notify-send"):
+            try:
+                subprocess.run(
+                    ["notify-send", title, body or ""],
+                    timeout=5.0,
+                    check=False,
+                    capture_output=True,
+                )
+                return {"shown": True}
+            except (OSError, subprocess.SubprocessError):
+                return {"shown": False, "reason": "notify-send failed"}
+        return {"shown": False, "reason": "unsupported"}
+
+    def subscribe_events(
+        self,
+        pane_ids: list[str],
+        on_event: Callable[[dict[str, Any]], None],
+        stop_event: threading.Event,
+    ) -> bool:
+        panes = self._flatten_panes()
+        pane_to_term: dict[str, str] = {}
+        for pane in panes:
+            term_id = pane.get("terminal_id")
+            if not isinstance(term_id, str) or not term_id:
+                continue
+            for key in (pane.get("pane_id"), pane.get("name"), term_id):
+                if isinstance(key, str) and key:
+                    pane_to_term[key] = term_id
+
+        target_terminals = {pane_to_term.get(pid, pid) for pid in pane_ids if pid}
+        cmd = [self.hc_binary, "events", "--json"]
+        if len(target_terminals) == 1:
+            cmd.extend(["--terminal", next(iter(target_terminals))])
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        except OSError:
+            return False
+
+        try:
+            stdout = proc.stdout
+            if stdout is None:
+                return False
+            while not stop_event.is_set():
+                ready, _, _ = select.select([stdout], [], [], 0.5)
+                if not ready:
+                    if proc.poll() is not None:
+                        return stop_event.is_set()
+                    continue
+                line = stdout.readline()
+                if not line:
+                    return stop_event.is_set()
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    event = json.loads(stripped)
+                except ValueError:
+                    return False
+                if not isinstance(event, dict):
+                    return False
+                if len(target_terminals) > 1:
+                    ev_term = event.get("terminal") or event.get("address") or event.get("terminal_id")
+                    if isinstance(ev_term, str) and ev_term and ev_term not in target_terminals:
+                        continue
+                on_event(event)
+            return True
+        except (OSError, ValueError):
+            return False
+        finally:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.SubprocessError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass

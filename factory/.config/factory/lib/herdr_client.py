@@ -1,24 +1,31 @@
-"""Python 3.10+ stdlib wrapper for the Herdr CLI and Unix event socket."""
+"""Python 3.10+ stdlib facade over Herdr TUI and Herdr App backends."""
 
 from __future__ import annotations
 
 import json
-import os
-import socket
-import subprocess
 import threading
-import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .herdr_backends import (
+    HerdrAppBackend,
+    HerdrBackend,
+    HerdrError,
+    HerdrTuiBackend,
+    detect_herdr_backend,
+    find_tui_socket,
+    run_cli,
+    unwrap_result,
+)
 
-class HerdrError(RuntimeError):
-    """Raised when a herdr CLI invocation fails or cannot be executed."""
-
-    def __init__(self, message: str, returncode: int = 1, stderr: str = "") -> None:
-        super().__init__(message)
-        self.returncode = returncode
-        self.stderr = stderr
+__all__ = [
+    "HerdrAppBackend",
+    "HerdrBackend",
+    "HerdrClient",
+    "HerdrError",
+    "HerdrTuiBackend",
+    "detect_herdr_backend",
+]
 
 
 def _flag_value(args: list[str], flag: str) -> str | None:
@@ -29,28 +36,57 @@ def _flag_value(args: list[str], flag: str) -> str | None:
 
 
 class HerdrClient:
-    """Client wrapping the herdr CLI (JSON output) and Unix socket events."""
+    """Facade wrapping a Herdr backend (`tui` or `app`) with unified dry-run support."""
 
     def __init__(
         self,
         binary: str = "herdr",
         socket_path: str | None = None,
         dry_run: bool = False,
+        *,
+        backend: str | None = None,
+        app_binary: str = "herdr-app",
+        hc_binary: str = "hc",
     ) -> None:
         self.binary = binary
         self.socket_path = socket_path
         self.dry_run = dry_run
+        self.app_binary = app_binary
+        self.hc_binary = hc_binary
         self._dry_seq = 0
+
+        if backend is None and type(self)._run is not HerdrClient._run:
+            resolved_backend = "tui"
+        else:
+            resolved_backend = detect_herdr_backend(
+                backend=backend,
+                socket_path=socket_path,
+                app_binary=app_binary,
+            )
+
+        if resolved_backend == "app":
+            self._backend: HerdrBackend = HerdrAppBackend(
+                app_binary=app_binary,
+                hc_binary=hc_binary,
+            )
+        else:
+            self._backend = HerdrTuiBackend(
+                binary=binary,
+                socket_path=socket_path,
+                run_fn=self._run,
+            )
+        self.backend_name: str = self._backend.name
+
+    @property
+    def backend(self) -> HerdrBackend:
+        return self._backend
 
     def _next_dry_seq(self) -> int:
         self._dry_seq += 1
         return self._dry_seq
 
     def _unwrap_result(self, payload: dict[str, Any]) -> dict[str, Any]:
-        result = payload.get("result")
-        if isinstance(result, dict):
-            return result
-        return payload
+        return unwrap_result(payload)
 
     def _dry_run_response(self, args: list[str]) -> dict[str, Any]:
         cmd = tuple(args[:2])
@@ -370,66 +406,25 @@ class HerdrClient:
         }
 
     def _run(self, args: list[str], timeout: float | None = 30.0) -> dict[str, Any]:
-        """Run a herdr CLI command and return parsed JSON output or raw stdout."""
+        """Run a herdr TUI CLI command and return parsed JSON output or raw stdout."""
         if self.dry_run:
             return self._dry_run_response(args)
-
-        try:
-            proc = subprocess.run(
-                [self.binary, *args],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-        except FileNotFoundError as exc:
-            raise HerdrError(
-                f"herdr binary not found: {self.binary}",
-                returncode=127,
-                stderr=str(exc),
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raw_stderr = exc.stderr
-            if isinstance(raw_stderr, bytes):
-                stderr_text = raw_stderr.decode("utf-8", errors="replace")
-            else:
-                stderr_text = raw_stderr or ""
-            raise HerdrError(
-                f"herdr {' '.join(args)} timed out after {timeout}s",
-                returncode=124,
-                stderr=stderr_text,
-            ) from exc
-
-        if proc.returncode != 0:
-            stderr = proc.stderr or ""
-            detail = stderr.strip() or (proc.stdout or "").strip() or f"exit status {proc.returncode}"
-            raise HerdrError(
-                f"herdr {' '.join(args)} failed ({proc.returncode}): {detail}",
-                returncode=proc.returncode,
-                stderr=stderr,
-            )
-
-        stdout = proc.stdout or ""
-        stripped = stdout.strip()
-        if not stripped:
-            return {"raw": stdout}
-        try:
-            parsed = json.loads(stripped)
-        except ValueError:
-            return {"raw": stdout}
+        parsed = run_cli([self.binary, *args], timeout=timeout, parse_json=True)
         if isinstance(parsed, dict):
             return parsed
-        return {"raw": stdout}
+        return {"raw": json.dumps(parsed)}
 
     def is_inside_herdr(self) -> bool:
-        """Return True when running inside a Herdr-managed pane."""
-        return os.environ.get("HERDR_ENV") == "1"
+        """Return True when running inside a Herdr-managed pane or terminal."""
+        return self._backend.is_inside_herdr()
 
     def workspace_list(self) -> list[dict[str, Any]]:
         """List active Herdr workspaces."""
-        result = self._unwrap_result(self._run(["workspace", "list"]))
-        workspaces = result.get("workspaces", [])
-        return list(workspaces) if isinstance(workspaces, list) else []
+        if self.dry_run:
+            result = unwrap_result(self._dry_run_response(["workspace", "list"]))
+            workspaces = result.get("workspaces", [])
+            return list(workspaces) if isinstance(workspaces, list) else []
+        return self._backend.workspace_list()
 
     def workspace_create(
         self,
@@ -438,19 +433,25 @@ class HerdrClient:
         focus: bool = False,
     ) -> dict[str, Any]:
         """Create a Herdr workspace with label `name`."""
-        args = ["workspace", "create", "--label", name]
-        if cwd is not None:
-            args.extend(["--cwd", cwd])
-        args.append("--focus" if focus else "--no-focus")
-        return self._unwrap_result(self._run(args))
+        if self.dry_run:
+            args = ["workspace", "create", "--label", name]
+            if cwd is not None:
+                args.extend(["--cwd", cwd])
+            args.append("--focus" if focus else "--no-focus")
+            return unwrap_result(self._dry_run_response(args))
+        return self._backend.workspace_create(name, cwd=cwd, focus=focus)
 
     def workspace_focus(self, workspace_id: str) -> dict[str, Any]:
         """Focus an existing Herdr workspace by ID."""
-        return self._unwrap_result(self._run(["workspace", "focus", workspace_id]))
+        if self.dry_run:
+            return unwrap_result(self._dry_run_response(["workspace", "focus", workspace_id]))
+        return self._backend.workspace_focus(workspace_id)
 
     def workspace_close(self, workspace_id: str) -> dict[str, Any]:
         """Close a Herdr workspace by ID."""
-        return self._unwrap_result(self._run(["workspace", "close", workspace_id]))
+        if self.dry_run:
+            return unwrap_result(self._dry_run_response(["workspace", "close", workspace_id]))
+        return self._backend.workspace_close(workspace_id)
 
     def _socket_request(
         self,
@@ -458,47 +459,16 @@ class HerdrClient:
         params: dict[str, Any],
         timeout: float = 5.0,
     ) -> dict[str, Any] | None:
-        """Send one newline-delimited JSON request over Herdr's Unix socket."""
-        sock_path = self.find_socket()
-        if sock_path is None:
-            return None
-        try:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(timeout)
-            sock.connect(str(sock_path))
-        except OSError:
-            return None
-        try:
-            req = json.dumps({"id": f"factory:{method}", "method": method, "params": params}) + "\n"
-            sock.sendall(req.encode("utf-8"))
-            buf = b""
-            while b"\n" not in buf:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk
-            line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-            if not line:
-                return None
-            parsed = json.loads(line)
-            return parsed if isinstance(parsed, dict) else None
-        except (OSError, ValueError):
-            return None
-        finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
+        """Send one newline-delimited JSON request over Herdr's Unix socket (TUI backend)."""
+        if isinstance(self._backend, HerdrTuiBackend):
+            return self._backend._socket_request(method, params, timeout=timeout)
+        return None
 
     def workspace_move(self, workspace_id: str, insert_index: int = 0) -> bool:
-        """Move a workspace to `insert_index` (0 = top of list) via Herdr socket API."""
+        """Move a workspace to `insert_index` (0 = top of list)."""
         if self.dry_run:
             return True
-        resp = self._socket_request(
-            "workspace.move",
-            {"workspace_id": workspace_id, "insert_index": int(insert_index)},
-        )
-        return resp is not None and "error" not in resp
+        return self._backend.workspace_move(workspace_id, insert_index=insert_index)
 
     def workspace_report_metadata(
         self,
@@ -510,14 +480,15 @@ class HerdrClient:
         ttl_ms: int | None = None,
     ) -> dict[str, Any]:
         """Report display-only sidebar metadata tokens for a Herdr workspace."""
-        args = ["workspace", "report-metadata", workspace_id, "--source", source]
-        for key, value in (tokens or {}).items():
-            args.extend(["--token", f"{key}={value}"])
-        for key in clear_tokens or []:
-            args.extend(["--clear-token", key])
-        if ttl_ms is not None:
-            args.extend(["--ttl-ms", str(int(ttl_ms))])
-        return self._unwrap_result(self._run(args, timeout=5.0))
+        if self.dry_run:
+            return unwrap_result(self._dry_run_response(["workspace", "report-metadata", workspace_id]))
+        return self._backend.workspace_report_metadata(
+            workspace_id,
+            source=source,
+            tokens=tokens,
+            clear_tokens=clear_tokens,
+            ttl_ms=ttl_ms,
+        )
 
     def worktree_create(
         self,
@@ -530,17 +501,25 @@ class HerdrClient:
         trust_repository: bool = True,
     ) -> dict[str, Any]:
         """Create and open a Git worktree workspace in Herdr."""
-        args = ["worktree", "create", "--cwd", cwd, "--branch", branch]
-        if base is not None:
-            args.extend(["--base", base])
-        if label is not None:
-            args.extend(["--label", label])
-        if path is not None:
-            args.extend(["--path", path])
-        args.append("--focus" if focus else "--no-focus")
-        if trust_repository:
-            args.append("--trust-repository")
-        return self._unwrap_result(self._run(args))
+        if self.dry_run:
+            args = ["worktree", "create", "--cwd", cwd, "--branch", branch]
+            if base is not None:
+                args.extend(["--base", base])
+            if label is not None:
+                args.extend(["--label", label])
+            if path is not None:
+                args.extend(["--path", path])
+            args.append("--focus" if focus else "--no-focus")
+            return unwrap_result(self._dry_run_response(args))
+        return self._backend.worktree_create(
+            cwd=cwd,
+            branch=branch,
+            base=base,
+            label=label,
+            path=path,
+            focus=focus,
+            trust_repository=trust_repository,
+        )
 
     def worktree_open(
         self,
@@ -551,20 +530,27 @@ class HerdrClient:
         focus: bool = False,
         trust_repository: bool = True,
     ) -> dict[str, Any]:
-        """Open an existing Git worktree workspace in Herdr (--path and --branch are mutually exclusive)."""
-        args = ["worktree", "open", "--cwd", cwd]
-        if path is not None:
-            args.extend(["--path", path])
-        elif branch is not None:
-            args.extend(["--branch", branch])
-        else:
+        """Open an existing Git worktree workspace in Herdr."""
+        if path is None and branch is None:
             raise ValueError("worktree_open requires either path or branch")
-        if label is not None:
-            args.extend(["--label", label])
-        args.append("--focus" if focus else "--no-focus")
-        if trust_repository:
-            args.append("--trust-repository")
-        return self._unwrap_result(self._run(args))
+        if self.dry_run:
+            args = ["worktree", "open", "--cwd", cwd]
+            if path is not None:
+                args.extend(["--path", path])
+            elif branch is not None:
+                args.extend(["--branch", branch])
+            if label is not None:
+                args.extend(["--label", label])
+            args.append("--focus" if focus else "--no-focus")
+            return unwrap_result(self._dry_run_response(args))
+        return self._backend.worktree_open(
+            cwd=cwd,
+            path=path,
+            branch=branch,
+            label=label,
+            focus=focus,
+            trust_repository=trust_repository,
+        )
 
     def pane_split(
         self,
@@ -576,42 +562,49 @@ class HerdrClient:
         """Split an existing Herdr pane (`right` or `down`)."""
         if direction not in ("right", "down"):
             raise ValueError(f"Unsupported split direction: {direction!r}")
-        args = ["pane", "split", pane_id, "--direction", direction]
-        if cwd is not None:
-            args.extend(["--cwd", cwd])
-        args.append("--focus" if focus else "--no-focus")
-        return self._unwrap_result(self._run(args))
+        if self.dry_run:
+            args = ["pane", "split", pane_id, "--direction", direction]
+            if cwd is not None:
+                args.extend(["--cwd", cwd])
+            args.append("--focus" if focus else "--no-focus")
+            return unwrap_result(self._dry_run_response(args))
+        return self._backend.pane_split(pane_id, direction=direction, cwd=cwd, focus=focus)
 
     def pane_run(self, pane_id: str, command: str) -> dict[str, Any]:
         """Run a shell command inside an existing Herdr pane."""
-        return self._unwrap_result(self._run(["pane", "run", pane_id, command]))
+        if self.dry_run:
+            return unwrap_result(self._dry_run_response(["pane", "run", pane_id, command]))
+        return self._backend.pane_run(pane_id, command)
 
     def pane_close(self, pane_id: str) -> dict[str, Any]:
         """Close an existing Herdr pane."""
-        return self._unwrap_result(self._run(["pane", "close", pane_id]))
+        if self.dry_run:
+            return unwrap_result(self._dry_run_response(["pane", "close", pane_id]))
+        return self._backend.pane_close(pane_id)
 
     def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
         """List Herdr panes, optionally filtered by workspace ID."""
-        args = ["pane", "list"]
-        if workspace_id:
-            args.extend(["--workspace", workspace_id])
-        result = self._unwrap_result(self._run(args))
-        panes = result.get("panes", [])
-        return list(panes) if isinstance(panes, list) else []
+        if self.dry_run:
+            result = unwrap_result(self._dry_run_response(["pane", "list"]))
+            panes = result.get("panes", [])
+            return list(panes) if isinstance(panes, list) else []
+        return self._backend.pane_list(workspace_id=workspace_id)
 
     def agent_list(self) -> list[dict[str, Any]]:
         """List recognized Herdr agents."""
-        result = self._unwrap_result(self._run(["agent", "list"]))
-        agents = result.get("agents", [])
-        return list(agents) if isinstance(agents, list) else []
+        if self.dry_run:
+            result = unwrap_result(self._dry_run_response(["agent", "list"]))
+            agents = result.get("agents", [])
+            return list(agents) if isinstance(agents, list) else []
+        return self._backend.agent_list()
 
     def agent_get(self, target: str) -> dict[str, Any]:
         """Get metadata and status for a target agent or pane ID."""
-        result = self._unwrap_result(self._run(["agent", "get", target]))
-        agent = result.get("agent")
-        if isinstance(agent, dict):
-            return agent
-        return result
+        if self.dry_run:
+            result = unwrap_result(self._dry_run_response(["agent", "get", target]))
+            agent = result.get("agent")
+            return agent if isinstance(agent, dict) else result
+        return self._backend.agent_get(target)
 
     def agent_start(
         self,
@@ -623,34 +616,21 @@ class HerdrClient:
         busy_retries: int = 10,
         busy_delay_s: float = 0.4,
     ) -> dict[str, Any]:
-        """Start an interactive agent inside an existing shell pane, retrying transient shell init races."""
-        cmd = [
-            "agent",
-            "start",
-            name,
-            "--kind",
-            kind,
-            "--pane",
-            pane_id,
-            "--timeout",
-            str(timeout_ms),
-        ]
-        if args:
-            cmd.extend(["--", *args])
-        subprocess_timeout = max(30.0, timeout_ms / 1000.0 + 5.0)
-        attempts = max(1, int(busy_retries) + 1)
-        for attempt in range(attempts):
-            try:
-                return self._unwrap_result(self._run(cmd, timeout=subprocess_timeout))
-            except HerdrError as exc:
-                err_text = f"{exc} {exc.stderr}".lower()
-                is_busy = "agent_pane_busy" in err_text or "not an available shell" in err_text
-                if is_busy and attempt + 1 < attempts:
-                    if busy_delay_s > 0:
-                        time.sleep(busy_delay_s)
-                    continue
-                raise
-        raise HerdrError(f"herdr agent start {name} exhausted retries")
+        """Start an interactive agent inside an existing shell pane."""
+        if self.dry_run:
+            cmd = ["agent", "start", name, "--kind", kind, "--pane", pane_id]
+            if args:
+                cmd.extend(["--", *args])
+            return unwrap_result(self._dry_run_response(cmd))
+        return self._backend.agent_start(
+            name=name,
+            kind=kind,
+            pane_id=pane_id,
+            args=args,
+            timeout_ms=timeout_ms,
+            busy_retries=busy_retries,
+            busy_delay_s=busy_delay_s,
+        )
 
     def agent_prompt(
         self,
@@ -660,16 +640,12 @@ class HerdrClient:
         timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         """Submit a prompt to a running agent."""
-        cmd = ["agent", "prompt", target, text]
-        if wait:
-            cmd.append("--wait")
-        if timeout_ms is not None:
-            cmd.extend(["--timeout", str(timeout_ms)])
-        if wait:
-            subprocess_timeout = max(30.0, timeout_ms / 1000.0 + 5.0) if timeout_ms is not None else None
-        else:
-            subprocess_timeout = 30.0
-        return self._unwrap_result(self._run(cmd, timeout=subprocess_timeout))
+        if self.dry_run:
+            cmd = ["agent", "prompt", target, text]
+            if wait:
+                cmd.append("--wait")
+            return unwrap_result(self._dry_run_response(cmd))
+        return self._backend.agent_prompt(target, text, wait=wait, timeout_ms=timeout_ms)
 
     def agent_read(
         self,
@@ -678,18 +654,15 @@ class HerdrClient:
         lines: int = 40,
     ) -> str:
         """Read terminal output text from an agent pane."""
-        data = self._run(
-            ["agent", "read", target, "--source", source, "--lines", str(lines)]
-        )
-        if "raw" in data and len(data) == 1:
-            return str(data["raw"])
-        result = self._unwrap_result(data)
-        read_obj = result.get("read")
-        if isinstance(read_obj, dict) and isinstance(read_obj.get("text"), str):
-            return read_obj["text"]
-        if isinstance(result.get("text"), str):
-            return result["text"]
-        return ""
+        if self.dry_run:
+            result = unwrap_result(
+                self._dry_run_response(["agent", "read", target, "--source", source, "--lines", str(lines)])
+            )
+            read_obj = result.get("read")
+            if isinstance(read_obj, dict) and isinstance(read_obj.get("text"), str):
+                return read_obj["text"]
+            return ""
+        return self._backend.agent_read(target, source=source, lines=lines)
 
     def notification_show(
         self,
@@ -697,42 +670,16 @@ class HerdrClient:
         body: str | None = None,
         sound: str | None = None,
     ) -> dict[str, Any]:
-        """Show a Herdr notification toast."""
-        cmd = ["notification", "show", title]
-        if body is not None:
-            cmd.extend(["--body", body])
-        if sound is not None:
-            cmd.extend(["--sound", sound])
-        return self._unwrap_result(self._run(cmd))
+        """Show a notification toast."""
+        if self.dry_run:
+            return unwrap_result(self._dry_run_response(["notification", "show", title]))
+        return self._backend.notification_show(title, body=body, sound=sound)
 
     def find_socket(self) -> Path | None:
-        """Locate an active Herdr Unix domain socket if present."""
-        if self.socket_path is not None:
-            candidate = Path(self.socket_path).expanduser()
-            return candidate if candidate.exists() else None
-
-        env_socket = os.environ.get("HERDR_SOCKET", "").strip()
-        if env_socket:
-            candidate = Path(env_socket).expanduser()
-            return candidate if candidate.exists() else None
-
-        config_dirs: list[Path] = [Path.home() / ".config" / "herdr"]
-        xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
-        if xdg_config:
-            xdg_herdr = Path(xdg_config).expanduser() / "herdr"
-            if xdg_herdr not in config_dirs:
-                config_dirs.insert(0, xdg_herdr)
-
-        for cfg_dir in config_dirs:
-            if not cfg_dir.is_dir():
-                continue
-            default_sock = cfg_dir / "herdr.sock"
-            if default_sock.exists():
-                return default_sock
-            matches = sorted(p for p in cfg_dir.glob("*.sock") if p.exists())
-            if matches:
-                return matches[0]
-        return None
+        """Locate an active Herdr TUI Unix domain socket if present."""
+        if isinstance(self._backend, HerdrTuiBackend):
+            return self._backend.find_socket()
+        return find_tui_socket(socket_path=self.socket_path)
 
     def subscribe_events(
         self,
@@ -740,70 +687,7 @@ class HerdrClient:
         on_event: Callable[[dict[str, Any]], None],
         stop_event: threading.Event,
     ) -> bool:
-        """Subscribe to pane agent status and exit events over the Unix socket.
-
-        Returns True when stopped cleanly via `stop_event`, or False on any
-        unavailable socket, connection failure, or protocol error so callers can
-        fall back to polling.
-        """
+        """Subscribe to pane/terminal events using the active backend."""
         if self.dry_run:
             return False
-
-        sock_path = self.find_socket()
-        if sock_path is None:
-            return False
-
-        request = {
-            "id": 1,
-            "method": "events.subscribe",
-            "params": {
-                "subscriptions": [
-                    {"type": "pane.agent_status_changed", "pane_id": pid}
-                    for pid in pane_ids
-                ]
-                + [{"type": "pane.exited"}]
-            },
-        }
-        payload = (json.dumps(request) + "\n").encode("utf-8")
-
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            sock.settimeout(0.5)
-            sock.connect(str(sock_path))
-            sock.sendall(payload)
-
-            buffer = bytearray()
-            while not stop_event.is_set():
-                try:
-                    chunk = sock.recv(4096)
-                except (socket.timeout, TimeoutError):
-                    continue
-                if not chunk:
-                    return stop_event.is_set()
-
-                buffer.extend(chunk)
-                while b"\n" in buffer:
-                    raw_line, _, rest = buffer.partition(b"\n")
-                    buffer = bytearray(rest)
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    try:
-                        message = json.loads(line)
-                    except ValueError:
-                        return False
-                    if not isinstance(message, dict):
-                        return False
-                    if "error" in message:
-                        return False
-                    if message.get("id") == 1 and "result" in message:
-                        continue
-                    on_event(message)
-            return True
-        except OSError:
-            return False
-        finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
+        return self._backend.subscribe_events(pane_ids, on_event, stop_event)
