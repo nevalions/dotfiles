@@ -1172,6 +1172,51 @@ def cmd_progress(args: argparse.Namespace) -> int:
         return 0
 
 
+def cmd_agent(args: argparse.Namespace) -> int:
+    herdr = _make_herdr_client(dry_run=bool(args.dry_run), backend=getattr(args, "backend", None))
+    action = args.agent_cmd
+    if action == "list":
+        agents = herdr.agent_list()
+        if args.json:
+            print(json.dumps(agents, indent=2))
+        else:
+            if not agents:
+                print("(no agents)")
+            else:
+                print(f"{'NAME':<24} {'PANE':<14} {'KIND':<10} {'STATUS':<12} {'WORKSPACE'}")
+                for ag in agents:
+                    if not isinstance(ag, dict):
+                        continue
+                    name = str(ag.get("name") or "-")
+                    pane_id = str(ag.get("pane_id") or "-")
+                    kind = str(ag.get("agent") or ag.get("kind") or "-")
+                    status = str(ag.get("agent_status") or ag.get("status") or "-")
+                    ws = str(ag.get("workspace_id") or "-")
+                    print(f"{name:<24} {pane_id:<14} {kind:<10} {status:<12} {ws}")
+        return 0
+    if action == "get":
+        res = herdr.agent_get(args.target)
+        print(json.dumps(res, indent=2))
+        return 0
+    if action == "read":
+        text = herdr.agent_read(args.target, lines=args.lines)
+        if text:
+            sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        return 0
+    if action == "prompt":
+        res = herdr.agent_prompt(args.target, args.text, wait=bool(args.wait), timeout_ms=args.timeout_ms)
+        print(json.dumps(res, indent=2))
+        return 0
+    raise RuntimeError(f"Unknown agent subcommand: {action}")
+
+
+def cmd_notify(args: argparse.Namespace) -> int:
+    herdr = _make_herdr_client(dry_run=bool(args.dry_run), backend=getattr(args, "backend", None))
+    res = herdr.notification_show(args.title, body=args.body, sound=args.sound)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="factory-ctl", description="Workday Herdr Agent Factory control plane.")
     p.add_argument("--db", help="Override SQLite ledger path")
@@ -1457,6 +1502,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_adv.add_argument("--history", nargs="?", const=10, type=int, help="List recent advisor runs")
     p_adv.add_argument("--json", action="store_true", help="Output JSON")
     p_adv.set_defaults(func=cmd_advise)
+
+    p_ag = sub.add_parser("agent", help="Backend-agnostic Herdr agent inspection and prompting")
+    ag_sub = p_ag.add_subparsers(dest="agent_cmd", required=True)
+
+    p_ag_list = ag_sub.add_parser("list", help="List active Herdr agents")
+    p_ag_list.add_argument("--json", action="store_true", help="Output JSON")
+    p_ag_list.set_defaults(func=cmd_agent)
+
+    p_ag_get = ag_sub.add_parser("get", help="Get metadata and status for a target agent or pane")
+    p_ag_get.add_argument("target", help="Agent name or pane ID")
+    p_ag_get.add_argument("--json", action="store_true", help="Output JSON")
+    p_ag_get.set_defaults(func=cmd_agent)
+
+    p_ag_read = ag_sub.add_parser("read", help="Read recent output text from an agent pane")
+    p_ag_read.add_argument("target", help="Agent name or pane ID")
+    p_ag_read.add_argument("--lines", type=int, default=40, help="Number of lines to read (default: 40)")
+    p_ag_read.set_defaults(func=cmd_agent)
+
+    p_ag_prompt = ag_sub.add_parser("prompt", help="Send a prompt to a running agent")
+    p_ag_prompt.add_argument("target", help="Agent name or pane ID")
+    p_ag_prompt.add_argument("text", help="Prompt text to submit")
+    p_ag_prompt.add_argument("--wait", action="store_true", help="Wait for agent completion")
+    p_ag_prompt.add_argument("--timeout-ms", type=int, default=None, help="Optional timeout in milliseconds")
+    p_ag_prompt.set_defaults(func=cmd_agent)
+
+    p_nt = sub.add_parser("notify", help="Show a backend-agnostic Herdr notification")
+    p_nt.add_argument("title", help="Notification title")
+    p_nt.add_argument("--body", default=None, help="Optional notification body")
+    p_nt.add_argument("--sound", default=None, help="Optional notification sound")
+    p_nt.set_defaults(func=cmd_notify)
 
     return p
 

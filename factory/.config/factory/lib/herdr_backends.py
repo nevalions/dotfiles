@@ -1105,7 +1105,23 @@ class HerdrAppBackend(HerdrBackend):
         return result
 
     def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
-        return self._flatten_panes(workspace_id=workspace_id)
+        panes = self._flatten_panes(workspace_id=workspace_id)
+        if workspace_id:
+            for pane in panes:
+                if pane.get("terminal_title"):
+                    continue
+                term_id = pane.get("terminal_id")
+                if not isinstance(term_id, str) or not term_id:
+                    continue
+                try:
+                    raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
+                except HerdrError:
+                    continue
+                title = raw.get("title")
+                if isinstance(title, str) and title:
+                    pane["terminal_title"] = title
+                    pane["terminal_title_stripped"] = title.strip()
+        return panes
 
     def pane_split(
         self,
@@ -1337,8 +1353,7 @@ class HerdrAppBackend(HerdrBackend):
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,
+                bufsize=0,
             )
         except OSError:
             return False
@@ -1347,29 +1362,41 @@ class HerdrAppBackend(HerdrBackend):
             stdout = proc.stdout
             if stdout is None:
                 return False
+            fd = stdout.fileno()
+            buffer = bytearray()
             while not stop_event.is_set():
-                ready, _, _ = select.select([stdout], [], [], 0.5)
+                ready, _, _ = select.select([fd], [], [], 0.5)
                 if not ready:
                     if proc.poll() is not None:
                         return stop_event.is_set()
                     continue
-                line = stdout.readline()
-                if not line:
+                chunk = os.read(fd, 4096)
+                if not chunk:
                     return stop_event.is_set()
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    event = json.loads(stripped)
-                except ValueError:
-                    return False
-                if not isinstance(event, dict):
-                    return False
-                if len(target_terminals) > 1:
-                    ev_term = event.get("terminal") or event.get("address") or event.get("terminal_id")
-                    if isinstance(ev_term, str) and ev_term and ev_term not in target_terminals:
+                buffer.extend(chunk)
+                while b"\n" in buffer and not stop_event.is_set():
+                    raw_line, _, rest = buffer.partition(b"\n")
+                    buffer = bytearray(rest)
+                    stripped = raw_line.decode("utf-8", errors="replace").strip()
+                    if not stripped:
                         continue
-                on_event(event)
+                    try:
+                        event = json.loads(stripped)
+                    except ValueError:
+                        return False
+                    if not isinstance(event, dict):
+                        return False
+                    if isinstance(event.get("terminals"), list) and "type" not in event and "kind" not in event:
+                        continue
+                    if len(target_terminals) > 1:
+                        raw_term = event.get("terminal")
+                        if isinstance(raw_term, dict):
+                            ev_term = raw_term.get("address") or event.get("address") or event.get("terminal_id")
+                        else:
+                            ev_term = raw_term or event.get("address") or event.get("terminal_id")
+                        if isinstance(ev_term, str) and ev_term and ev_term not in target_terminals:
+                            continue
+                    on_event(event)
             return True
         except (OSError, ValueError):
             return False

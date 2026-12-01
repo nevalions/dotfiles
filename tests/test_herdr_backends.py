@@ -785,6 +785,109 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
             payload = json.loads(buf.getvalue())
             self.assertIn("lanes", payload)
 
+    def test_factory_ctl_agent_and_notify_subcommands(self) -> None:
+        ctl_mod = _load_factory_ctl_module()
+
+        for argv in (
+            ["--backend", "app", "--dry-run", "agent", "list", "--json"],
+            ["--backend", "app", "--dry-run", "agent", "get", "ceo", "--json"],
+            ["--backend", "app", "--dry-run", "agent", "read", "ceo", "--lines", "15"],
+            ["--backend", "app", "--dry-run", "agent", "prompt", "ceo", ".factory/plan.md plan"],
+            ["--backend", "app", "--dry-run", "notify", "Factory", "--body", "Check", "--sound", "request"],
+        ):
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", new=buf):
+                rc = ctl_mod.main(argv)
+            self.assertEqual(rc, 0, msg=f"Failed argv={argv}")
+            self.assertTrue(buf.getvalue().strip(), msg=f"Empty stdout for argv={argv}")
+
+    def test_pane_list_enriches_hq_titles_and_subscribe_events_skips_snapshot(self) -> None:
+        backend = HerdrAppBackend()
+        spaces = [
+            {
+                "id": "sp-hq",
+                "name": "factory-hq",
+                "active": True,
+                "folder": "/tmp/hq",
+                "tabs": [
+                    {
+                        "id": "tb-1",
+                        "active": True,
+                        "terminals": [
+                            {"pane": "p-ceo", "terminal": "t1", "name": None, "app": "antigravity", "status": "idle"},
+                            {"pane": "p-watch", "terminal": "t2", "name": None, "app": None, "status": None},
+                        ],
+                    }
+                ],
+            }
+        ]
+        hc_calls: list[list[str]] = []
+
+        def fake_run_cli(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": spaces}
+            if argv[:3] == ["hc", "get", "--json"]:
+                hc_calls.append(argv)
+                return {"address": argv[3], "title": "factory-ctl watch"}
+            raise AssertionError(f"Unexpected argv: {argv}")
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_run_cli):
+            unfiltered = backend.pane_list()
+            self.assertEqual(hc_calls, [])
+            self.assertEqual(unfiltered[1]["terminal_title"], "")
+
+            hq_panes = backend.pane_list(workspace_id="sp-hq")
+            self.assertEqual(hc_calls, [["hc", "get", "--json", "t2"]])
+            self.assertEqual(hq_panes[1]["terminal_title_stripped"], "factory-ctl watch")
+
+        r_fd, w_fd = os.pipe()
+        reader = os.fdopen(r_fd, "r", encoding="utf-8")
+        writer = os.fdopen(w_fd, "w", encoding="utf-8")
+
+        class FakeProc:
+            def __init__(self) -> None:
+                self.stdout = reader
+                self._terminated = False
+
+            def poll(self) -> int | None:
+                return 0 if self._terminated else None
+
+            def terminate(self) -> None:
+                self._terminated = True
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        proc = FakeProc()
+        received: list[dict[str, Any]] = []
+        stop = threading.Event()
+
+        def on_event(ev: dict[str, Any]) -> None:
+            received.append(ev)
+            stop.set()
+
+        def feeder() -> None:
+            writer.write(json.dumps({"channel": None, "seq": 1, "terminals": [{"address": "t1"}]}) + "\n")
+            writer.write(json.dumps({"type": "status", "terminal": {"address": "t9"}}) + "\n")
+            writer.write(json.dumps({"type": "status", "terminal": {"address": "t2"}}) + "\n")
+            writer.flush()
+
+        t = threading.Thread(target=feeder, daemon=True)
+        t.start()
+        try:
+            with (
+                mock.patch.object(herdr_backends, "run_cli", return_value={"spaces": spaces}),
+                mock.patch.object(herdr_backends.subprocess, "Popen", return_value=proc),
+            ):
+                ok = backend.subscribe_events(["p-ceo", "p-watch"], on_event, stop)
+        finally:
+            writer.close()
+            reader.close()
+            t.join(timeout=2.0)
+
+        self.assertTrue(ok)
+        self.assertEqual(received, [{"type": "status", "terminal": {"address": "t2"}}])
+
     def test_permissions_json_and_controller_settings_include_herdr_app_and_hc_rules(self) -> None:
         perms_doc = json.loads(PERMISSIONS_JSON.read_text(encoding="utf-8"))
         expected_allow = {

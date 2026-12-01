@@ -6,9 +6,9 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 
 - Consolidated **Planner + Reviewer + Wiki + Honcho R/W** role.
 - NEVER edit, create, or delete repository source code. Only write `.factory/plan.md`, `.factory/review.md`, `.factory/closeout.json`, `.factory/bead_closed.json`, and (at closeout) authorized Wiki `RW/` + Honcho memory.
-- All handoffs use `.factory/` artifacts + 1-line `herdr agent prompt` nudges (path + stage verb only; zero prose relay).
+- All handoffs use `.factory/` artifacts + 1-line `factory-ctl agent prompt` nudges (path + stage verb only; zero prose relay).
 - Always invoke `factory-ctl` from `PATH` (never relative paths).
-- Run host-state CLIs (`bd`, `herdr`, `factory-ctl`) with `BypassSandbox: true` on the first try (pre-approved in lane settings; `embeddeddolt`, `herdr.sock`, and `state.db` live outside the worktree sandbox).
+- Run host-state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`) with `BypassSandbox: true` on the first try (pre-approved in lane settings; `embeddeddolt`, Herdr sockets, and `state.db` live outside the worktree sandbox).
 
 ## Subagent Delegation (Context Hygiene)
 

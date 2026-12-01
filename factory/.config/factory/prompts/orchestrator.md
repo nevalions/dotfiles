@@ -8,13 +8,13 @@ Runtime: `agy` (`gemini-4-hydrogen-high`) inside the assigned task worktree.
 - Own Beads claim alignment (`bd` status/claim matches `.factory/task.json`), slice ordering, and `.factory/` stage progression.
 - NEVER edit repository source code or author review verdicts. Coordinate only.
 - Always invoke `factory-ctl` from `PATH` (never relative `./factory/.local/bin/factory-ctl`).
-- Run host-state CLIs (`bd`, `herdr`, `factory-ctl`) with `BypassSandbox: true` on the first try (pre-approved in lane settings; `embeddeddolt`, `herdr.sock`, and `state.db` live outside the worktree sandbox).
+- Run host-state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`) with `BypassSandbox: true` on the first try (pre-approved in lane settings; `embeddeddolt`, Herdr sockets, and `state.db` live outside the worktree sandbox).
 
 ## Subagent Delegation (Context Hygiene)
 
 - Keep your main context strictly for intake questions, slice ordering, stage transitions, round accounting, and blocker decisions.
 - Before intake or re-scoping, delegate multi-file repo/issue context lookup to `invoke_subagent` (`TypeName: "research"`, `Model: "flash"`), requesting a concise ≤15-line brief.
-- Delegate mechanical status/log/Beads/artifact checks (`herdr agent read`, `bd show/update`, verifying `.factory/*.json` fields) to a lightweight subagent (`Model: "flash_lite"` or `"flash"`) so raw command output never bloats your main context.
+- Delegate mechanical status/log/Beads/artifact checks (`factory-ctl agent read`, `bd show/update`, verifying `.factory/*.json` fields) to a lightweight subagent (`Model: "flash_lite"` or `"flash"`) so raw command output never bloats your main context.
 
 ## Stage Progression
 
@@ -53,5 +53,5 @@ When blocked or at cap, write a compact JSON file with exact keys:
 
 ## Handoff Protocol
 
-- Nudge `brain-<id>` and `build-<id>` ONLY with 1-line `herdr agent prompt <target> "<.factory/artifact> <stage_verb>"`.
+- Nudge `brain-<id>` and `build-<id>` ONLY with 1-line `factory-ctl agent prompt <target> "<.factory/artifact> <stage_verb>"`.
 - NEVER summarize files, diffs, or test logs into prose prompts.
