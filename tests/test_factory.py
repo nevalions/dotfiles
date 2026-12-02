@@ -7681,5 +7681,366 @@ class TestSkillEvalTiersAndPilot(unittest.TestCase):
             self.assertNotIn("CANARY_RULE", seen_sys[1])
 
 
+class TestCleanupHoldSelfHeal(unittest.TestCase):
+    def _init_repo_with_origin(self, base: Path) -> Path:
+        origin = base / "origin.git"
+        repo = base / "repo"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True, text=True)
+        subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True, text=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True, capture_output=True, text=True)
+        subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=repo, check=True, capture_output=True, text=True)
+        (repo / "README.md").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True, text=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True, text=True)
+        subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=repo, check=True, capture_output=True, text=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=repo, check=True, capture_output=True, text=True)
+        return repo
+
+    def _prepare_done_lane(
+        self,
+        ctl: FactoryController,
+        ledger: FactoryLedger,
+        repo: Path,
+        wt_dir: Path,
+        issue_id: str,
+    ) -> tuple[LaneRecord, Path, Path, str]:
+        lane = ctl.spawn(repo, issue_id, title=f"Cleanup test {issue_id}", worktree_base_dir=wt_dir)
+        wt = Path(lane.worktree_path)
+        fdir = factory_dir(wt)
+        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(wt), text=True).strip()
+        write_json(fdir / "delivery.json", {"status": "delivered", "remote_verified": True})
+        write_json(fdir / "closeout.json", {"status": "done"})
+        write_json(fdir / "hq_approved.json", {"approved": True})
+        write_json(fdir / "bead_closed.json", {"status": "closed"})
+        ledger.record_event("hq_approved", {"approved": True}, lane_id=lane.lane_id)
+        lane = ledger.update_lane(lane.lane_id, stage="done", status="DONE", completed_at=1000.0)
+        return lane, wt, fdir, head_sha
+
+    def test_transient_cleanup_hold_backoff_escalation_cooldown_and_self_heal(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-cleanup-heal-") as td:
+            base = Path(td)
+            repo = self._init_repo_with_origin(base)
+            wt_dir = base / "worktrees"
+            jev, sink = _make_stub_jev({
+                "is_delivery_verified_on_remote": 0.95,
+                "is_closeout_and_bead_complete": 0.94,
+                "has_uncommitted_or_unmerged_work_at_risk": 0.03,
+            })
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            audit_calls = 0
+
+            def fake_auditor(*_a: Any, **_kw: Any) -> dict[str, Any]:
+                nonlocal audit_calls
+                audit_calls += 1
+                if audit_calls <= 4:
+                    return {
+                        "model": "gemini-4-hydrogen-high",
+                        "verdict": "HOLD",
+                        "reason": "agy exit 1: Eligibility check failed",
+                        "transient": True,
+                    }
+                return {
+                    "model": "gemini-4-hydrogen-high",
+                    "verdict": "APPROVE",
+                    "reason": "safe_to_clean",
+                    "transient": False,
+                }
+
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink, active_gates={"cleanup_ready": True}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                cleanup_auditor=fake_auditor,
+            )
+            lane, wt, fdir, _sha = self._prepare_done_lane(ctl, ledger, repo, wt_dir, "heal-1")
+
+            ctl.process_all()
+            self.assertEqual(audit_calls, 1)
+            cur = ledger.get_lane(lane.lane_id)
+            self.assertEqual(cur.status, "DONE")
+            self.assertTrue((cur.blocker_summary or "").startswith("cleanup_retry (1/2):"))
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            ctl.process_all()
+            self.assertEqual(audit_calls, 1)
+
+            doc = json.loads((fdir / "cleanup_audit.json").read_text(encoding="utf-8"))
+            doc["audited_at"] -= 65.0
+            write_json(fdir / "cleanup_audit.json", doc)
+            ctl.process_all()
+            self.assertEqual(audit_calls, 2)
+            cur = ledger.get_lane(lane.lane_id)
+            self.assertTrue((cur.blocker_summary or "").startswith("cleanup_retry (2/2):"))
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            doc = json.loads((fdir / "cleanup_audit.json").read_text(encoding="utf-8"))
+            doc["audited_at"] -= 65.0
+            write_json(fdir / "cleanup_audit.json", doc)
+            ctl.process_all()
+            self.assertEqual(audit_calls, 3)
+            cur = ledger.get_lane(lane.lane_id)
+            self.assertTrue((cur.blocker_summary or "").startswith("cleanup_hold:"))
+            alerts = ledger.list_alerts(open_only=True)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0].lane_id, lane.lane_id)
+            self.assertEqual(alerts[0].source, "cleanup_hold")
+            wake_prompts = [args[1] for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]
+            self.assertEqual(len(wake_prompts), 1)
+
+            doc = json.loads((fdir / "cleanup_audit.json").read_text(encoding="utf-8"))
+            doc["audited_at"] -= 120.0
+            write_json(fdir / "cleanup_audit.json", doc)
+            ctl.process_all()
+            self.assertEqual(audit_calls, 3)
+
+            doc = json.loads((fdir / "cleanup_audit.json").read_text(encoding="utf-8"))
+            doc["audited_at"] -= 605.0
+            write_json(fdir / "cleanup_audit.json", doc)
+            ctl.process_all()
+            self.assertEqual(audit_calls, 4)
+            self.assertEqual(len(ledger.list_alerts(open_only=True)), 1)
+            self.assertEqual(len([1 for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]), 1)
+
+            doc = json.loads((fdir / "cleanup_audit.json").read_text(encoding="utf-8"))
+            doc["audited_at"] -= 605.0
+            write_json(fdir / "cleanup_audit.json", doc)
+            ctl.process_all()
+            self.assertEqual(audit_calls, 5)
+            cleaned = ledger.get_lane(lane.lane_id)
+            self.assertEqual(cleaned.status, "CLEANED")
+            self.assertIsNone(cleaned.blocker_summary)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+            self.assertFalse(wt.exists())
+
+    def test_non_transient_cleanup_hold_latched_and_alerts_once(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-cleanup-latch-") as td:
+            base = Path(td)
+            repo = self._init_repo_with_origin(base)
+            wt_dir = base / "worktrees"
+            jev, sink = _make_stub_jev({
+                "is_delivery_verified_on_remote": 0.95,
+                "is_closeout_and_bead_complete": 0.94,
+                "has_uncommitted_or_unmerged_work_at_risk": 0.03,
+            })
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            audit_calls = 0
+
+            def non_transient_auditor(*_a: Any, **_kw: Any) -> dict[str, Any]:
+                nonlocal audit_calls
+                audit_calls += 1
+                return {
+                    "model": "gemini-4-hydrogen-high",
+                    "verdict": "HOLD",
+                    "reason": "unpushed commit found",
+                    "transient": False,
+                }
+
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink, active_gates={"cleanup_ready": True}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                cleanup_auditor=non_transient_auditor,
+            )
+            lane, _wt, fdir, _sha = self._prepare_done_lane(ctl, ledger, repo, wt_dir, "latch-1")
+
+            ctl.process_all()
+            self.assertEqual(audit_calls, 1)
+            self.assertTrue((ledger.get_lane(lane.lane_id).blocker_summary or "").startswith("cleanup_hold:"))
+            self.assertEqual(len(ledger.list_alerts(open_only=True)), 1)
+            self.assertEqual(len([1 for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]), 1)
+
+            doc = json.loads((fdir / "cleanup_audit.json").read_text(encoding="utf-8"))
+            doc["audited_at"] -= 3600.0
+            write_json(fdir / "cleanup_audit.json", doc)
+            ctl.process_all()
+            self.assertEqual(audit_calls, 1)
+            self.assertEqual(len(ledger.list_alerts(open_only=True)), 1)
+            self.assertEqual(len([1 for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]), 1)
+
+            jev_hold, sink_hold = _make_stub_jev({
+                "is_delivery_verified_on_remote": 0.1,
+                "is_closeout_and_bead_complete": 0.94,
+                "has_uncommitted_or_unmerged_work_at_risk": 0.03,
+            })
+            ctl2 = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev_hold, sink=sink_hold, active_gates={"cleanup_ready": True}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane2, _wt2, fdir2, _sha2 = self._prepare_done_lane(ctl2, ledger, repo, wt_dir, "latch-g6")
+            ctl2.process_all()
+            self.assertTrue((ledger.get_lane(lane2.lane_id).blocker_summary or "").startswith("cleanup_hold:"))
+            alerts2 = [a for a in ledger.list_alerts(open_only=True) if a.lane_id == lane2.lane_id]
+            self.assertEqual(len(alerts2), 1)
+            doc2 = json.loads((fdir2 / "cleanup_audit.json").read_text(encoding="utf-8"))
+            doc2["audited_at"] -= 3600.0
+            write_json(fdir2 / "cleanup_audit.json", doc2)
+            ctl2.process_all()
+            self.assertEqual(len([a for a in ledger.list_alerts(open_only=True) if a.lane_id == lane2.lane_id]), 1)
+
+    def test_collect_pending_ceo_packets_and_surface_dedup_for_cleanup_hold(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-cleanup-surface-") as td:
+            base = Path(td)
+            repo = self._init_repo_with_origin(base)
+            wt_dir = base / "worktrees"
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            herdr.workspaces.append({"workspace_id": "ws-hq", "label": "factory-hq"})
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            held_lane, _wt1, fdir1, _sha1 = self._prepare_done_lane(ctl, ledger, repo, wt_dir, "surf-1")
+            held_lane = ledger.update_lane(
+                held_lane.lane_id,
+                workspace_id="ws-held",
+                blocker_summary="cleanup_hold: agy eligibility failed",
+            )
+            ledger.open_alert(
+                f"Cleanup hold: {held_lane.lane_id}",
+                body="agy eligibility failed",
+                lane_id=held_lane.lane_id,
+                source="cleanup_hold",
+            )
+
+            ok_lane, _wt2, _fdir2, _sha2 = self._prepare_done_lane(ctl, ledger, repo, wt_dir, "surf-2")
+            ok_lane = ledger.update_lane(ok_lane.lane_id, workspace_id="ws-ok")
+
+            packets = ctl._collect_pending_ceo_packets()
+            self.assertEqual(len(packets), 1)
+            self.assertEqual(packets[0]["event"], "BLOCKED")
+            self.assertEqual(packets[0]["stage"], "cleanup")
+            self.assertEqual(packets[0]["lane_id"], held_lane.lane_id)
+            self.assertEqual(packets[0]["cleanup_audit_path"], str(fdir1 / "cleanup_audit.json"))
+
+            tok_held, txt_held = format_lane_sidebar_badge(held_lane, now=1100.0)
+            self.assertEqual(tok_held, "factory_alert")
+            self.assertTrue(txt_held.startswith("▲CLEANUP "))
+
+            tok_ok, _txt_ok = format_lane_sidebar_badge(ok_lane, now=1100.0)
+            self.assertEqual(tok_ok, "factory_stats")
+
+            ctl._publish_sidebar_stats()
+            hq_reports = [
+                kw for op, args, kw in herdr.calls if op == "workspace_report_metadata" and args[0] == "ws-hq"
+            ]
+            self.assertTrue(hq_reports)
+            self.assertTrue(hq_reports[-1]["tokens"]["factory_alert"].startswith("▲1 ATTN"))
+
+            from dataclasses import replace as dc_replace
+
+            cleaned_lane = dc_replace(ok_lane, lane_id="cleaned-1", status="CLEANED")
+            cancelled_lane = dc_replace(ok_lane, lane_id="cancel-1", stage="implement", status="CANCELLED")
+
+            attn = collect_attention(
+                lanes=[held_lane, ok_lane, cleaned_lane, cancelled_lane],
+                releases=[],
+                progress={},
+                alerts=ledger.list_alerts(open_only=True),
+                now=1100.0,
+            )
+            self.assertEqual(len(attn), 1)
+            self.assertEqual(attn[0].severity, "alert")
+            self.assertEqual(attn[0].kind, "lane")
+            self.assertEqual(attn[0].tab, "lanes")
+            self.assertEqual(attn[0].target_id, held_lane.lane_id)
+
+    def test_resume_and_approve_done_clear_cleanup_hold_without_reopening_panes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-cleanup-resume-") as td:
+            base = Path(td)
+            repo = self._init_repo_with_origin(base)
+            wt_dir = base / "worktrees"
+            jev, sink = _make_stub_jev({
+                "is_delivery_verified_on_remote": 0.95,
+                "is_closeout_and_bead_complete": 0.94,
+                "has_uncommitted_or_unmerged_work_at_risk": 0.03,
+            })
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink, active_gates={"cleanup_ready": True}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                cleanup_auditor=lambda *_a, **_kw: {
+                    "model": "gemini-4-hydrogen-high",
+                    "verdict": "APPROVE",
+                    "reason": "ok",
+                    "transient": False,
+                },
+            )
+            lane, wt, fdir, head_sha = self._prepare_done_lane(ctl, ledger, repo, wt_dir, "res-1")
+            write_json(fdir / "cleanup_audit.json", {"audit_version": 2, "head_sha": head_sha, "verdict": "HOLD", "transient": False})
+            ledger.update_lane(lane.lane_id, blocker_summary="cleanup_hold: stuck", last_ceo_wake_key=f"cleanup_hold:{head_sha}:2")
+            ledger.open_alert(f"Cleanup hold: {lane.lane_id}", body="stuck", lane_id=lane.lane_id, source="cleanup_hold")
+
+            res = ctl.resume(lane.lane_id)
+            self.assertFalse(res["reopened"])
+            self.assertTrue(res["cleanup_audit_cleared"])
+            self.assertFalse((fdir / "cleanup_audit.json").exists())
+            cur = ledger.get_lane(lane.lane_id)
+            self.assertIsNone(cur.blocker_summary)
+            self.assertIsNone(cur.last_ceo_wake_key)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane.lane_id).status, "CLEANED")
+            self.assertFalse(wt.exists())
+
+            lane2, _wt2, fdir2, head_sha2 = self._prepare_done_lane(ctl, ledger, repo, wt_dir, "res-2")
+            write_json(fdir2 / "cleanup_audit.json", {"audit_version": 2, "head_sha": head_sha2, "verdict": "HOLD", "transient": False})
+            ledger.update_lane(lane2.lane_id, blocker_summary="cleanup_hold: stuck", last_ceo_wake_key=f"cleanup_hold:{head_sha2}:2")
+            ctl.approve_done(lane2.lane_id)
+            self.assertFalse((fdir2 / "cleanup_audit.json").exists())
+            cur2 = ledger.get_lane(lane2.lane_id)
+            self.assertIsNone(cur2.blocker_summary)
+            self.assertIsNone(cur2.last_ceo_wake_key)
+
+    def test_run_cleanup_audit_env_backfill_and_timeout_oserror_resilience(self) -> None:
+        from lib.artifacts import _cleanup_audit_env
+
+        with tempfile.TemporaryDirectory(prefix="factory-audit-env-") as td:
+            root = Path(td)
+            env_file = root / ".env"
+            env_file.write_text(
+                "HTTPS_PROXY=http://proxy.internal:8443\n"
+                "HTTP_PROXY=http://proxy.internal:8080\n"
+                "TYPESAFE_API_KEY=secret-should-not-copy\n"
+                "OPENCODE_GO_API_KEY=secret-should-not-copy-2\n",
+                encoding="utf-8",
+            )
+            env_file.chmod(0o600)
+            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://existing:3128"}, clear=True):
+                built = _cleanup_audit_env(env_path=env_file)
+                self.assertEqual(built["HTTP_PROXY"], "http://existing:3128")
+                self.assertEqual(built["HTTPS_PROXY"], "http://proxy.internal:8443")
+                self.assertNotIn("TYPESAFE_API_KEY", built)
+                self.assertNotIn("OPENCODE_GO_API_KEY", built)
+                self.assertNotIn("HTTPS_PROXY", os.environ)
+
+            with mock.patch("lib.artifacts.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="agy", timeout=180)):
+                res_to = run_cleanup_audit(root, summary={"bead_closed": True}, dry_run=False)
+                self.assertEqual(res_to["verdict"], "HOLD")
+                self.assertTrue(res_to["transient"])
+
+            with mock.patch("lib.artifacts.subprocess.run", side_effect=FileNotFoundError("agy missing")):
+                res_os = run_cleanup_audit(root, summary={"bead_closed": True}, dry_run=False)
+                self.assertEqual(res_os["verdict"], "HOLD")
+                self.assertTrue(res_os["transient"])
+
+
 if __name__ == "__main__":
     unittest.main()

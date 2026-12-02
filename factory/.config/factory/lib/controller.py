@@ -44,6 +44,7 @@ from .stats import (
     compute_stats,
     format_hq_sidebar_badge,
     format_lane_sidebar_badge,
+    is_cleanup_hold,
     render_compact_kpis,
 )
 from .skills_inventory import is_skill_telemetry_enabled
@@ -63,6 +64,7 @@ ROTATE_AFTER_ROUND = 2
 CLEANUP_AUDIT_VERSION = 2
 CLEANUP_TRANSIENT_RETRY_S = 60.0
 CLEANUP_TRANSIENT_MAX_RETRIES = 2
+CLEANUP_TRANSIENT_COOLDOWN_RETRY_S = 600.0
 DEFAULT_WIKI_LOCK_STALE_SECONDS = 600.0
 
 HERDR_APP_ALLOW_RULES: tuple[str, ...] = (
@@ -532,6 +534,15 @@ class FactoryController:
                         "delivery_path": str(fdir / "delivery.json"),
                         "closeout_path": str(fdir / "closeout.json"),
                         "repair_rounds": lane.repair_rounds,
+                    })
+                elif is_cleanup_hold(lane):
+                    packets.append({
+                        "event": "BLOCKED",
+                        "lane_id": lane.lane_id,
+                        "stage": "cleanup",
+                        "failure": lane.blocker_summary or "cleanup_hold",
+                        "cleanup_audit_path": str(fdir / "cleanup_audit.json"),
+                        "needs_human": True,
                     })
             elif lane.status == "NEEDS_CEO":
                 wake_key = lane.last_ceo_wake_key or ""
@@ -1285,6 +1296,32 @@ class FactoryController:
                 raise RuntimeError(
                     f"Worktree for lane {lane.lane_id} is missing at {wt_path}; inspect git worktree list before recreating."
                 )
+            cleanup_audit_path = wt_path / FACTORY_DIR_NAME / "cleanup_audit.json"
+            cleanup_held = lane.status == "DONE" and (
+                is_cleanup_hold(lane)
+                or (lane.blocker_summary or "").strip().startswith("cleanup_retry")
+                or cleanup_audit_path.is_file()
+            )
+            if cleanup_held:
+                cleanup_audit_path.unlink(missing_ok=True)
+                lane = self.ledger.update_lane(lane.lane_id, blocker_summary=None, last_ceo_wake_key=None)
+                self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_resumed")
+                try:
+                    self._publish_sidebar_stats()
+                except Exception:
+                    pass
+                self.ledger.record_event(
+                    "lane_resumed",
+                    {"reopened": False, "nudge_target": None, "startup_blocked": [], "cleanup_audit_cleared": True},
+                    lane_id=lane.lane_id,
+                )
+                return {
+                    "action": "resumed_lane",
+                    "reopened": False,
+                    "startup_blocked": [],
+                    "cleanup_audit_cleared": True,
+                    "lane": lane.to_dict(),
+                }
             live_names: set[str] = set()
             live_panes: set[str] = set()
             if not self.dry_run and self.herdr.is_inside_herdr():
@@ -2315,6 +2352,13 @@ class FactoryController:
             raise RuntimeError(f"Lane {lane.lane_id} is in {lane.stage}/{lane.status}; expected done/DONE.")
         wt = Path(lane.worktree_path)
         fdir = factory_dir(wt)
+        if (
+            is_cleanup_hold(lane)
+            or (lane.blocker_summary or "").strip().startswith("cleanup_retry")
+            or (fdir / "cleanup_audit.json").is_file()
+        ):
+            (fdir / "cleanup_audit.json").unlink(missing_ok=True)
+            lane = self.ledger.update_lane(lane.lane_id, blocker_summary=None, last_ceo_wake_key=None)
         approval = {
             "approved": True,
             "lane_id": lane.lane_id,
@@ -2428,9 +2472,14 @@ class FactoryController:
             is_transient = bool(prev_audit.get("transient"))
             prev_retries = int(prev_audit.get("retries") or 0)
             audited_at = float(prev_audit.get("audited_at") or 0.0)
-            if not is_transient or prev_retries >= CLEANUP_TRANSIENT_MAX_RETRIES:
+            if not is_transient:
                 return lane
-            if (time.time() - audited_at) < CLEANUP_TRANSIENT_RETRY_S:
+            retry_wait_s = (
+                CLEANUP_TRANSIENT_RETRY_S
+                if prev_retries < CLEANUP_TRANSIENT_MAX_RETRIES
+                else CLEANUP_TRANSIENT_COOLDOWN_RETRY_S
+            )
+            if (time.time() - audited_at) < retry_wait_s:
                 return lane
             prev_retries += 1
 
@@ -2462,12 +2511,26 @@ class FactoryController:
             )
             self.ledger.record_event("cleanup_held", {"source": "jev_gate6", "reason": reason}, lane_id=lane.lane_id)
             lane = self.ledger.update_lane(lane.lane_id, blocker_summary=f"cleanup_hold: {reason}")
-            self._wake_ceo(
+            woke = self._wake_ceo(
                 lane,
                 f"cleanup_hold:{head_sha}",
-                {"event": "BLOCKED", "lane_id": lane.lane_id, "stage": "cleanup", "failure": reason},
+                {
+                    "event": "BLOCKED",
+                    "lane_id": lane.lane_id,
+                    "stage": "cleanup",
+                    "failure": reason,
+                    "cleanup_audit_path": str(fdir / "cleanup_audit.json"),
+                },
                 notify_user=True,
             )
+            if woke:
+                self.ledger.open_alert(
+                    f"Cleanup hold: {lane.lane_id}",
+                    body=reason,
+                    lane_id=lane.lane_id,
+                    source="cleanup_hold",
+                    sound="request",
+                )
             return self.ledger.get_lane(lane.lane_id) or lane
 
         delivered_sha = str(delivery.get("commit_sha") or "")
@@ -2525,13 +2588,33 @@ class FactoryController:
                 {"source": "hydrogen_high", "reason": reason, "transient": transient, "retries": prev_retries},
                 lane_id=lane.lane_id,
             )
-            lane = self.ledger.update_lane(lane.lane_id, blocker_summary=f"cleanup_hold: {reason}")
-            if not transient or prev_retries >= CLEANUP_TRANSIENT_MAX_RETRIES:
-                self._wake_ceo(
+            escalate = (not transient) or (prev_retries >= CLEANUP_TRANSIENT_MAX_RETRIES)
+            if escalate:
+                lane = self.ledger.update_lane(lane.lane_id, blocker_summary=f"cleanup_hold: {reason}")
+                woke = self._wake_ceo(
                     lane,
                     f"cleanup_hold:{head_sha}:{CLEANUP_AUDIT_VERSION}",
-                    {"event": "BLOCKED", "lane_id": lane.lane_id, "stage": "cleanup", "failure": reason},
+                    {
+                        "event": "BLOCKED",
+                        "lane_id": lane.lane_id,
+                        "stage": "cleanup",
+                        "failure": reason,
+                        "cleanup_audit_path": str(fdir / "cleanup_audit.json"),
+                    },
                     notify_user=True,
+                )
+                if woke:
+                    self.ledger.open_alert(
+                        f"Cleanup hold: {lane.lane_id}",
+                        body=reason,
+                        lane_id=lane.lane_id,
+                        source="cleanup_hold",
+                        sound="request",
+                    )
+            else:
+                lane = self.ledger.update_lane(
+                    lane.lane_id,
+                    blocker_summary=f"cleanup_retry ({prev_retries + 1}/{CLEANUP_TRANSIENT_MAX_RETRIES}): {reason}",
                 )
             return self.ledger.get_lane(lane.lane_id) or lane
 

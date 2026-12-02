@@ -1120,6 +1120,11 @@ def format_lane_sidebar_stats(
     return " ".join(parts)[:max_width]
 
 
+def is_cleanup_hold(lane: LaneRecord) -> bool:
+    """Return True when a DONE lane is held on a cleanup_hold blocker."""
+    return lane.status == "DONE" and (lane.blocker_summary or "").strip().startswith("cleanup_hold:")
+
+
 def format_lane_sidebar_badge(
     lane: LaneRecord,
     *,
@@ -1142,6 +1147,8 @@ def format_lane_sidebar_badge(
         return ("factory_alert", f"▲USER:{stage} {elapsed}"[:max_width])
     if lane.status == "BLOCKED_LANE":
         return ("factory_alert", f"▲BLK:{stage} R{lane.repair_rounds} {elapsed}"[:max_width])
+    if is_cleanup_hold(lane):
+        return ("factory_alert", f"▲CLEANUP {elapsed}"[:max_width])
 
     if lane.status == "NEEDS_CEO":
         return ("factory_warn", f"▲CEO:{stage} R{lane.repair_rounds} {elapsed}"[:max_width])

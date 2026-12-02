@@ -12,7 +12,7 @@ from .beads import BeadIssue, _invert_timestamp
 from .graphs import _fmt_cost, _fmt_dur, _fmt_tokens, _sparkline
 from .ledger import AlertRecord, EventRecord, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot
-from .stats import format_lane_sidebar_badge
+from .stats import format_lane_sidebar_badge, is_cleanup_hold
 from .tui_kit import DashLine, Segment, clamp_segments, kpi_tiles, line_text, merge_columns, pad_segments, section_title
 
 __all__ = [
@@ -154,7 +154,7 @@ def collect_attention(
         )
 
     for lane in lanes:
-        if not is_lane_active(lane):
+        if not is_lane_active(lane) and not is_cleanup_hold(lane):
             continue
         has_blocked = any(st == "blocked" for _role, st in lane_pane_statuses(lane, statuses))
         token, text = format_lane_sidebar_badge(

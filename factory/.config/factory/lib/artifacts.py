@@ -4,15 +4,31 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from .jev_questions import read_secure_env_key
+
 FACTORY_DIR_NAME = ".factory"
 VERDICT_RE = re.compile(r"^\s*(?:[-*]\s*)?VERDICT\s*:\s*(PASS|FIX|BLOCKED)\b", re.IGNORECASE | re.MULTILINE)
 CLEANUP_VERDICT_RE = re.compile(r"^\s*(?:[-*]\s*)?CLEANUP_VERDICT\s*:\s*(APPROVE|HOLD)\b", re.IGNORECASE | re.MULTILINE)
+CLEANUP_AUDIT_NETWORK_ENV_KEYS: tuple[str, ...] = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+)
 SHA_RE = re.compile(r"\b([0-9a-f]{64})\b", re.IGNORECASE)
 FINDING_KEY_RE = re.compile(r"\[(KEY-[A-Za-z0-9_-]+)\]")
 
@@ -312,6 +328,18 @@ def parse_cleanup_verdict(text: str) -> str:
     return m.group(1).upper() if m else "HOLD"
 
 
+def _cleanup_audit_env(*, env_path: Path | None = None) -> dict[str, str]:
+    """Build subprocess env for cleanup audit, backfilling proxy/CA vars from 0600 .env."""
+    env = dict(os.environ)
+    for key in CLEANUP_AUDIT_NETWORK_ENV_KEYS:
+        if str(env.get(key) or "").strip():
+            continue
+        val = read_secure_env_key(key, env_path=env_path)
+        if val:
+            env[key] = val
+    return env
+
+
 def run_cleanup_audit(
     worktree: str | Path,
     *,
@@ -342,25 +370,43 @@ def run_cleanup_audit(
         "CLEANUP_VERDICT: APPROVE | HOLD\n"
         "REASON: <concise 1-line reason>"
     )
-    proc = subprocess.run(
-        [
-            "agy",
-            "--model",
-            model,
-            "--effort",
-            effort,
-            "--settings",
-            _readonly_print_settings(wt),
-            "--disable-slash-commands",
-            "--print",
-            prompt,
-        ],
-        cwd=str(wt),
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [
+                "agy",
+                "--model",
+                model,
+                "--effort",
+                effort,
+                "--settings",
+                _readonly_print_settings(wt),
+                "--disable-slash-commands",
+                "--print",
+                prompt,
+            ],
+            cwd=str(wt),
+            env=_cleanup_audit_env(),
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "model": model,
+            "verdict": "HOLD",
+            "reason": "agy cleanup audit timed out after 180s",
+            "raw": "",
+            "transient": True,
+        }
+    except OSError as exc:
+        return {
+            "model": model,
+            "verdict": "HOLD",
+            "reason": f"agy cleanup audit spawn failed: {exc}",
+            "raw": "",
+            "transient": True,
+        }
     stdout = (proc.stdout or "").strip()
     stderr = (proc.stderr or "").strip()
     raw = stdout if proc.returncode == 0 and stdout else (stderr[:400] if stderr else "")
