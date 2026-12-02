@@ -247,6 +247,7 @@ def _extract_agy_usage(row: Mapping[str, Any]) -> dict[str, int]:
     )
     reasoning_tokens = int(
         usage.get("reasoning_tokens")
+        or usage.get("thinking_tokens")
         or usage.get("thoughtsTokenCount")
         or completion_details.get("reasoning_tokens")
         or row.get("reasoning_tokens")
@@ -923,8 +924,12 @@ def parse_agy_stream_json(
         "reasoning_tokens": 0,
     }
     elapsed_ms: int | None = None
+    elapsed_accum_ms = 0
+    has_step_duration = False
     model = "unknown"
     text_parts: list[str] = []
+    delta_parts: list[str] = []
+    final_result_text: str | None = None
 
     def _record_ev(entry: Mapping[str, Any], evidence_kind: str) -> None:
         sid = str(entry.get("skill_id") or "")
@@ -950,6 +955,62 @@ def parse_agy_stream_json(
         except ValueError:
             continue
         if not isinstance(row, Mapping):
+            continue
+
+        ev_name = str(row.get("event") or "").strip().lower()
+        if ev_name == "init":
+            init_obj = row.get("init") if isinstance(row.get("init"), Mapping) else {}
+            if init_obj.get("model"):
+                model = str(init_obj["model"]).strip()
+            continue
+        if ev_name == "step_update":
+            su = row.get("step_update") if isinstance(row.get("step_update"), Mapping) else {}
+            st_type = str(su.get("step_type") or "").strip().lower()
+            st_state = str(su.get("state") or "").strip().upper()
+            if st_type == "agent_response":
+                td = su.get("text_delta")
+                if isinstance(td, str) and td:
+                    delta_parts.append(td)
+                if st_state == "DONE":
+                    dur_s = su.get("duration_seconds")
+                    if isinstance(dur_s, (int, float)) and not isinstance(dur_s, bool):
+                        elapsed_accum_ms += int(round(float(dur_s) * 1000.0))
+                        has_step_duration = True
+                    if _has_usage_dict(su):
+                        has_usage = True
+                        u = _extract_agy_usage(su)
+                        for k in usage_totals:
+                            usage_totals[k] += u[k]
+            elif st_type == "tool" and st_state in {"DONE", "OK", "SUCCESS", "ERROR", "DENIED", "FAILED", "CANCELLED"}:
+                tinfo = su.get("tool_info") if isinstance(su.get("tool_info"), Mapping) else {}
+                tname = str(su.get("tool_name") or tinfo.get("name") or "").strip()
+                if tname:
+                    tool_calls += 1
+                    params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), Mapping) else {}
+                    if tname in {"read_file", "view_file"}:
+                        entry = _resolve_skill_from_target(_extract_skill_target(params), skill_index_by_realpath)
+                        if entry is not None:
+                            out_text = str(tinfo.get("output") or tinfo.get("error") or su.get("error") or "")
+                            if _is_denied_generic(st_state, out_text):
+                                _record_ev(entry, "denied_read")
+                            elif st_state in {"DONE", "OK", "SUCCESS"} and not tinfo.get("error"):
+                                _record_ev(entry, "loaded")
+                            else:
+                                _record_ev(entry, "failed_read")
+            continue
+        if ev_name == "result":
+            res_obj = row.get("result") if isinstance(row.get("result"), Mapping) else {}
+            resp_text = res_obj.get("response") or res_obj.get("text")
+            if isinstance(resp_text, str) and resp_text:
+                final_result_text = resp_text
+            for dur_key in ("elapsed_ms", "duration_ms"):
+                if isinstance(res_obj.get(dur_key), (int, float)) and not isinstance(res_obj.get(dur_key), bool):
+                    elapsed_ms = int(res_obj[dur_key])
+            if _has_usage_dict(res_obj) and not has_usage:
+                has_usage = True
+                u = _extract_agy_usage(res_obj)
+                for k in usage_totals:
+                    usage_totals[k] += u[k]
             continue
 
         if row.get("model"):
@@ -1018,6 +1079,13 @@ def parse_agy_stream_json(
                 _record_ev(entry, "failed_read")
 
     loaded_ids = sorted({ev["skill_id"] for ev in skill_events.values() if ev["evidence_kind"] == "loaded"})
+    if elapsed_ms is None and has_step_duration:
+        elapsed_ms = elapsed_accum_ms
+    assistant_text = (
+        final_result_text.strip()
+        if final_result_text is not None
+        else ("\n".join(text_parts).strip() or "".join(delta_parts).strip())
+    )
     return {
         "model": model,
         "elapsed_ms": elapsed_ms,
@@ -1025,7 +1093,7 @@ def parse_agy_stream_json(
         "usage": dict(usage_totals) if has_usage else None,
         "events": list(skill_events.values()),
         "loaded_skill_ids": loaded_ids,
-        "assistant_text": "\n".join(text_parts).strip(),
+        "assistant_text": assistant_text,
     }
 
 

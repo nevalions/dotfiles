@@ -11,6 +11,7 @@ import statistics
 import subprocess
 import tempfile
 import time
+import urllib.error
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -93,6 +94,26 @@ class OpenCodeSkillEvalAdapter:
                 session_id=sid,
                 temperature=0.0,
             )
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            return {
+                "status": "blocked",
+                "blocked_reason": f"opencode_http_{code}",
+                "runtime": self.runtime,
+                "model": self.model,
+                "parsed": None,
+                "usage": None,
+            }
+        except json.JSONDecodeError:
+            return {
+                "status": "blocked",
+                "blocked_reason": "opencode_invalid_json",
+                "runtime": self.runtime,
+                "model": self.model,
+                "parsed": None,
+                "usage": None,
+            }
         except Exception:
             return {
                 "status": "blocked",
@@ -164,7 +185,22 @@ class AgyHeadlessEvalAdapter:
             }
         settings_path = home_dir / ".gemini" / "isolated-settings.json"
         settings_path.parent.mkdir(parents=True, exist_ok=True)
-        settings_path.write_text(json.dumps({"telemetry": {"enabled": False}}), encoding="utf-8")
+        real_agy_cli = Path.home() / ".gemini" / "antigravity-cli"
+        iso_agy_cli = home_dir / ".gemini" / "antigravity-cli"
+        if real_agy_cli.is_dir() and not iso_agy_cli.exists():
+            try:
+                if os.path.realpath(home_dir) != os.path.realpath(Path.home()):
+                    os.symlink(real_agy_cli, iso_agy_cli)
+            except OSError:
+                pass
+        settings_payload = {
+            "trustedWorkspaces": [str(workspace_dir)],
+            "permissions": {
+                "deny": ["write_file(*)", "command(*)"],
+                "allow": [f"read_file({workspace_dir})", f"read_file({home_dir})"],
+            },
+        }
+        settings_path.write_text(json.dumps(settings_payload, sort_keys=True), encoding="utf-8")
 
         cmd = [
             self.agy_bin,
@@ -773,15 +809,34 @@ def run_tier3_paired_eval(
                 )
                 res["routing_observable"] = True
             else:
-                sys_prompt = "Answer concisely based on workspace instructions."
+                sys_prompt = (
+                    "Answer concisely based on the provided workspace/home instruction files. "
+                    'Respond ONLY with a valid JSON object: {"answer": "<your response>"}.'
+                )
                 if with_skill and skill_text:
                     sys_prompt = f"{sys_prompt}\n\nActive Skill ({skill_id}):\n{skill_text}"
+                ctx_lines: list[str] = []
+                for label, rel_path in (
+                    ("global (~/.codex/AGENTS.md)", home_dir / ".codex" / "AGENTS.md"),
+                    ("project (AGENTS.md)", ws_dir / "AGENTS.md"),
+                ):
+                    if rel_path.is_file():
+                        ctx_lines.append(f"[{label}]\n{rel_path.read_text(encoding='utf-8', errors='replace').strip()}")
+                user_msg = str(case["prompt"])
+                if ctx_lines:
+                    user_msg = f"{user_msg}\n\nWorkspace/home files:\n" + "\n\n".join(ctx_lines)
+                else:
+                    user_msg = f"{user_msg}\n\nWorkspace/home files:\n(no AGENTS.md files present)"
                 res = adapter.chat_json(
                     system_prompt=sys_prompt,
-                    user_prompt=str(case["prompt"]),
+                    user_prompt=user_msg,
                 )
                 if res["status"] == "ok":
-                    res["assistant_text"] = json.dumps(res.get("parsed") or {})
+                    parsed_obj = res.get("parsed")
+                    if isinstance(parsed_obj, Mapping) and isinstance(parsed_obj.get("answer"), str):
+                        res["assistant_text"] = parsed_obj["answer"]
+                    else:
+                        res["assistant_text"] = json.dumps(parsed_obj or {})
                     res["loaded_skill_ids"] = []
                     res["routing_observable"] = False
             snap_after = _snapshot_tree(ws_dir)

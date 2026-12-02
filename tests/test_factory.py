@@ -7680,6 +7680,67 @@ class TestSkillEvalTiersAndPilot(unittest.TestCase):
             self.assertIn("CANARY_RULE", seen_sys[0])
             self.assertNotIn("CANARY_RULE", seen_sys[1])
 
+    def test_live_stream_json_and_opencode_user_agent(self) -> None:
+        import io
+        import urllib.error
+        from lib.skills_eval import AgyHeadlessEvalAdapter, OpenCodeSkillEvalAdapter
+        from lib.telemetry import parse_agy_stream_json
+
+        seen_headers: list[dict[str, str]] = []
+
+        def fake_http_403(_url: str, headers: dict[str, str], _payload: dict[str, Any], _t: float) -> dict[str, Any]:
+            seen_headers.append(headers)
+            raise urllib.error.HTTPError(_url, 403, "Forbidden", {}, io.BytesIO(b"error code: 1010"))
+
+        oc = OpenCodeSkillEvalAdapter(api_key="k", transport=fake_http_403)
+        blk = oc.chat_json(system_prompt="sys", user_prompt="hi")
+        self.assertEqual(blk["status"], "blocked")
+        self.assertEqual(blk["blocked_reason"], "opencode_http_403")
+        self.assertEqual(seen_headers[0].get("User-Agent"), "opencode/1.0")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sk_md = root / "ws" / ".agents" / "skills" / "check-agents" / "SKILL.md"
+            sk_md.parent.mkdir(parents=True, exist_ok=True)
+            sk_md.write_text("---\nname: check-agents\ndescription: Check.\n---\n", encoding="utf-8")
+            real_md = os.path.realpath(sk_md)
+            sk_idx = {real_md: {"skill_id": "check-agents", "skill_revision": "rev9", "tier": "workspace"}}
+            stream_lines = [
+                json.dumps({"event": "init", "conversation_id": "c-1", "init": {"model": "gemini-4-hydrogen-medium"}}),
+                json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE", "tool_name": "read_file", "tool_info": {"name": "read_file", "parameters": {"Path": str(sk_md)}}}}),
+                json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "read_file", "duration_seconds": 0.2, "tool_info": {"name": "read_file", "parameters": {"Path": str(sk_md)}, "output": "5 lines"}}}),
+                json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "duration_seconds": 1.5, "usage": {"input_tokens": 100, "cache_read_tokens": 20, "output_tokens": 30, "thinking_tokens": 12}}}),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Final answer OK"}}),
+            ]
+            parsed = parse_agy_stream_json(stream_lines, sk_idx)
+            self.assertEqual(parsed["model"], "gemini-4-hydrogen-medium")
+            self.assertEqual(parsed["elapsed_ms"], 1500)
+            self.assertEqual(parsed["tool_calls"], 1)
+            self.assertEqual(parsed["loaded_skill_ids"], ["check-agents"])
+            self.assertEqual(parsed["usage"]["reasoning_tokens"], 12)
+            self.assertEqual(parsed["assistant_text"], "Final answer OK")
+
+            captured_settings: list[dict[str, Any]] = []
+
+            def fake_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                s_idx = cmd.index("--settings") + 1
+                captured_settings.append(json.loads(Path(cmd[s_idx]).read_text(encoding="utf-8")))
+                return subprocess.CompletedProcess(cmd, 0, "\n".join(stream_lines), "")
+
+            agy = AgyHeadlessEvalAdapter(runner=fake_runner)
+            res = agy.run_prompt(
+                prompt="hi",
+                model="gemini-4-hydrogen-medium",
+                effort="medium",
+                home_dir=root / "home",
+                workspace_dir=root / "ws",
+                skill_index_by_realpath=sk_idx,
+            )
+            self.assertEqual(res["status"], "ok")
+            self.assertNotIn("telemetry", captured_settings[0])
+            self.assertIn("trustedWorkspaces", captured_settings[0])
+            self.assertIn("permissions", captured_settings[0])
+
 
 class TestCleanupHoldSelfHeal(unittest.TestCase):
     def _init_repo_with_origin(self, base: Path) -> Path:
