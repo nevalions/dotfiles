@@ -310,6 +310,9 @@ class FactoryController:
         self._lane_watchdog_extensions: dict[str, tuple[float, int]] = {}
         self._lane_progress_extensions: dict[str, tuple[float, int, float]] = {}
         self._ceo_blocked_notified: bool = False
+        self._last_ceo_status: str | None = None
+        self._ceo_settled_at: float | None = None
+        self._ignore_next_ceo_reply_clear: bool = False
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -387,6 +390,7 @@ class FactoryController:
             "command(factory-ctl agent read)",
             "command(factory-ctl agent prompt)",
             "command(factory-ctl notify)",
+            "command(factory-ctl alert)",
             "command(bd show)",
             "command(bd list)",
             "command(bd ready)",
@@ -1356,6 +1360,12 @@ class FactoryController:
                 elif target_handle not in live_names and lane.orch_pane and target_handle.startswith("orch-"):
                     target_handle = lane.orch_pane
                 self.herdr.agent_prompt(target_handle, nudge_text, wait=False)
+            if not startup_blocked:
+                self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_resumed")
+                try:
+                    self._publish_sidebar_stats()
+                except Exception:
+                    pass
             self.ledger.record_event(
                 "lane_resumed",
                 {"reopened": reopened, "nudge_target": nudge_target, "startup_blocked": startup_blocked},
@@ -1531,6 +1541,7 @@ class FactoryController:
         if lane.last_ceo_wake_key == wake_key:
             return False
         text = json.dumps(packet, ensure_ascii=False, sort_keys=True)
+        self._ignore_next_ceo_reply_clear = True
         self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
         updates: dict[str, Any] = {
             "ceo_wakes": lane.ceo_wakes + 1,
@@ -1548,6 +1559,16 @@ class FactoryController:
         return True
 
     def process_lane(self, lane: LaneRecord, *, agent_statuses: dict[str, str] | None = None) -> LaneRecord:
+        prev_status = lane.status
+        updated = self._process_lane_inner(lane, agent_statuses=agent_statuses)
+        if prev_status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "AWAIT_INTAKE") and updated.status in (
+            "RUN",
+            "DONE",
+        ):
+            self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="stage_progress")
+        return updated
+
+    def _process_lane_inner(self, lane: LaneRecord, *, agent_statuses: dict[str, str] | None = None) -> LaneRecord:
         wt = Path(lane.worktree_path)
         fdir = wt / FACTORY_DIR_NAME
         if not fdir.exists():
@@ -1659,6 +1680,7 @@ class FactoryController:
                     },
                     lane_id=lane.lane_id,
                 )
+                self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="blocker_cleared")
 
         if lane.stage == "plan" and (fdir / "plan.md").exists():
             self.ledger.finish_open_agent_tasks(lane.lane_id, stage="plan", status="completed", outcome="plan_ready")
@@ -1738,6 +1760,7 @@ class FactoryController:
                         {"from_stage": "review", "to_stage": "done", "status": "DONE", "reason": "pass_local_only"},
                         lane_id=lane.lane_id,
                     )
+                    self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_done")
                     self._wake_ceo(
                         lane,
                         f"done:{lane.last_candidate_sha}",
@@ -2266,6 +2289,7 @@ class FactoryController:
                     },
                     lane_id=lane.lane_id,
                 )
+                self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_done")
                 self._wake_ceo(
                     lane,
                     f"done:{lane.last_candidate_sha or lane.lane_id}",
@@ -2300,6 +2324,11 @@ class FactoryController:
         write_json(fdir / "hq_approved.json", approval)
         if not self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved"):
             self.ledger.record_event("hq_approved", approval, lane_id=lane.lane_id)
+        self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="approve_done")
+        try:
+            self._publish_sidebar_stats()
+        except Exception:
+            pass
         nudged: str | None = None
         role_prompt: Path | None = None
         if lane.orch_pane:
@@ -2938,7 +2967,9 @@ class FactoryController:
                 pass
 
         attention_count = 0
+        ceo_count = 0
         stale_count = 0
+        alert_lane_ids: set[str] = set()
         try:
             wall_now = time.time()
             token_totals: dict[str, int] = {}
@@ -2977,9 +3008,15 @@ class FactoryController:
                 )
                 if token_name == "factory_alert":
                     attention_count += 1
-                elif token_name == "factory_warn":
+                    alert_lane_ids.add(lane.lane_id)
+                elif lane.status == "NEEDS_CEO":
+                    ceo_count += 1
+                elif token_name == "factory_warn" and lane.status == "RUN":
                     stale_count += 1
                 _send(lane.workspace_id, token_name, text)
+            for alert in self.ledger.list_alerts(open_only=True):
+                if alert.lane_id is None or alert.lane_id not in alert_lane_ids:
+                    attention_count += 1
             for stale_id in list(self._lane_idle_since):
                 if stale_id not in active_ids:
                     self._lane_idle_since.pop(stale_id, None)
@@ -2997,6 +3034,7 @@ class FactoryController:
                     report,
                     max_lanes=self.max_lanes,
                     attention_count=attention_count,
+                    ceo_count=ceo_count,
                     stale_count=stale_count,
                     ceo_blocked=ceo_blocked,
                 )
@@ -3004,16 +3042,16 @@ class FactoryController:
         except Exception:
             pass
 
-    def _collect_herdr_agent_state(self) -> tuple[dict[str, str], str | None, bool]:
+    def _collect_herdr_agent_state(self) -> tuple[dict[str, str], str | None, str | None]:
         statuses: dict[str, str] = {}
         ceo_pane: str | None = None
-        ceo_blocked = False
+        ceo_status: str | None = None
         if self.dry_run or not self.herdr.is_inside_herdr():
-            return statuses, ceo_pane, ceo_blocked
+            return statuses, ceo_pane, ceo_status
         try:
             agents = self.herdr.agent_list()
         except Exception:
-            return statuses, ceo_pane, ceo_blocked
+            return statuses, ceo_pane, ceo_status
         for agent in agents or ():
             if not isinstance(agent, dict):
                 continue
@@ -3024,8 +3062,10 @@ class FactoryController:
                 statuses[pid] = st_str
             if str(agent.get("name") or "").strip().lower() == "ceo":
                 ceo_pane = pid or ceo_pane
-                ceo_blocked = st_str.strip().lower() == "blocked"
-        return statuses, ceo_pane, ceo_blocked
+                norm = st_str.strip().lower()
+                if norm:
+                    ceo_status = norm
+        return statuses, ceo_pane, ceo_status
 
     def _handle_ceo_blocked_transition(self, ceo_pane: str | None, ceo_blocked: bool) -> None:
         if ceo_blocked and not self._ceo_blocked_notified:
@@ -3049,9 +3089,131 @@ class FactoryController:
             self._ceo_blocked_notified = False
             self.ledger.record_event("ceo_unblocked", {"pane_id": ceo_pane})
 
-    def process_all(self) -> list[LaneRecord]:
-        statuses, ceo_pane, ceo_blocked = self._collect_herdr_agent_state()
+    def _handle_ceo_state_transitions(self, ceo_pane: str | None, ceo_status: str | None) -> None:
+        ceo_blocked = ceo_status == "blocked"
         self._handle_ceo_blocked_transition(ceo_pane, ceo_blocked)
+        if ceo_status in ("idle", "blocked", "done"):
+            self._ceo_settled_at = time.time()
+        elif ceo_status == "working":
+            if self._last_ceo_status in ("idle", "blocked", "done"):
+                if self._ignore_next_ceo_reply_clear:
+                    self._ignore_next_ceo_reply_clear = False
+                else:
+                    self.ledger.resolve_alerts(
+                        hq_only=True,
+                        resolved_by="ceo_reply",
+                        created_before=self._ceo_settled_at,
+                    )
+                self._ceo_settled_at = None
+            else:
+                self._ignore_next_ceo_reply_clear = False
+        if ceo_status is not None:
+            self._last_ceo_status = ceo_status
+
+    def record_escalation(
+        self,
+        title: str,
+        *,
+        body: str | None = None,
+        sound: str | None = None,
+        lane_id: str | None = None,
+        source: str = "ceo_notify",
+    ) -> dict[str, Any]:
+        """Record a human-attention alert, optionally binding and escalating a matching active lane."""
+        active_lanes = self.ledger.list_lanes(active_only=True)
+        matched_lane: LaneRecord | None = None
+        resolved_lane_id: str | None = None
+
+        if lane_id is not None and lane_id.strip():
+            target = lane_id.strip()
+            for lane in active_lanes:
+                if target in (lane.lane_id, lane.issue_id):
+                    matched_lane = lane
+                    resolved_lane_id = lane.lane_id
+                    break
+            if matched_lane is None:
+                found = self.find_lane(target)
+                if found is not None:
+                    matched_lane = found
+                    resolved_lane_id = found.lane_id
+                else:
+                    resolved_lane_id = target
+        else:
+            haystack = f"{title}\n{body or ''}"
+            candidates: list[LaneRecord] = []
+            for lane in active_lanes:
+                tokens = [tok for tok in (lane.lane_id, lane.issue_id) if tok]
+                if any(
+                    re.search(rf"(?<![A-Za-z0-9_-]){re.escape(tok)}(?![A-Za-z0-9_-])", haystack)
+                    for tok in tokens
+                ):
+                    candidates.append(lane)
+            if len(candidates) == 1:
+                matched_lane = candidates[0]
+                resolved_lane_id = matched_lane.lane_id
+
+        alert, created = self.ledger.open_alert(
+            title,
+            body=body,
+            lane_id=resolved_lane_id,
+            source=source,
+            sound=sound,
+        )
+        if matched_lane is not None and matched_lane.status in ("NEEDS_CEO", "BLOCKED_LANE", "RUN"):
+            updates: dict[str, Any] = {"status": "NEEDS_USER"}
+            if not matched_lane.blocker_summary:
+                summary_src = (body or title).strip()
+                updates["blocker_summary"] = summary_src[:240]
+            if created:
+                updates["human_escalations"] = int(matched_lane.human_escalations or 0) + 1
+            self.ledger.update_lane(matched_lane.lane_id, **updates)
+
+        try:
+            self._publish_sidebar_stats()
+        except Exception:
+            pass
+        return {
+            "alert_id": alert.alert_id,
+            "created": created,
+            "lane_id": resolved_lane_id,
+            "alert": alert.to_dict(),
+        }
+
+    def ack_alerts(
+        self,
+        *,
+        alert_id: str | None = None,
+        lane_id: str | None = None,
+        all_open: bool = False,
+        resolved_by: str = "manual_ack",
+    ) -> dict[str, Any]:
+        """Resolve matching open human-attention alerts and refresh sidebar badges."""
+        resolved_lane_id = lane_id
+        if lane_id is not None:
+            found = self.find_lane(lane_id)
+            if found is not None:
+                resolved_lane_id = found.lane_id
+        count = self.ledger.resolve_alerts(
+            alert_id=alert_id,
+            lane_id=resolved_lane_id,
+            all_open=all_open,
+            resolved_by=resolved_by,
+        )
+        try:
+            self._publish_sidebar_stats()
+        except Exception:
+            pass
+        return {
+            "resolved": count,
+            "alert_id": alert_id,
+            "lane_id": resolved_lane_id,
+            "all_open": all_open,
+        }
+
+    def process_all(self) -> list[LaneRecord]:
+        statuses, ceo_pane, ceo_status = self._collect_herdr_agent_state()
+        ceo_blocked = ceo_status == "blocked"
+        self._handle_ceo_state_transitions(ceo_pane, ceo_status)
         updated: list[LaneRecord] = []
         for lane in self.ledger.list_lanes(active_only=True):
             updated.append(self.process_lane(lane, agent_statuses=statuses))
@@ -3143,6 +3305,11 @@ class FactoryController:
 
         self.ledger.finish_open_agent_tasks(lane.lane_id, status="completed", outcome="cleaned")
         self.ledger.update_lane(lane.lane_id, status="CLEANED", blocker_summary=None)
+        self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_cleaned")
+        try:
+            self._publish_sidebar_stats()
+        except Exception:
+            pass
         result = {"lane_id": lane.lane_id, "worktree_removed": True, "branch_deleted": branch_deleted}
         self.ledger.record_event("lane_cleaned", result, lane_id=lane.lane_id)
         return result
@@ -3176,6 +3343,11 @@ class FactoryController:
             {"lane_id": lane.lane_id, "reason": reason, "failure_category": eff_cat, "stage": lane.stage},
             lane_id=lane.lane_id,
         )
+        self.ledger.resolve_alerts(lane_id=updated.lane_id, resolved_by="lane_cancelled")
+        try:
+            self._publish_sidebar_stats()
+        except Exception:
+            pass
         return updated
 
     @staticmethod

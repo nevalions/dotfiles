@@ -18,6 +18,8 @@ import {
   appHome,
   readTextFile,
   checking,
+  notify,
+  playSound,
 } from "herdr";
 
 function find(node, id) {
@@ -193,6 +195,8 @@ export default class SpacesPlus extends View {
     this.meta = {};
     this.metaDigest = "";
     this.metaWatch = null;
+    this.notifBusy = false;
+    this.notifStartedAt = Date.now();
     this.paused = false;
     this.shown = new Set(spaces().map((s) => s.id));
     this.born = {};
@@ -221,6 +225,7 @@ export default class SpacesPlus extends View {
 
     this.refreshMachines(cx);
     this.refreshMetadata(cx);
+    this.refreshNotifications(cx);
     this.watchMetadata(cx);
     cx.timer.every(15000, (cx) => {
       if (window()?.visible === false) return;
@@ -238,6 +243,7 @@ export default class SpacesPlus extends View {
       this.checkNew(cx);
     });
     cx.timer.every(META_POLL_MS, (cx) => {
+      this.refreshNotifications(cx);
       if (window()?.visible === false) return;
       this.refreshMetadata(cx);
     });
@@ -264,6 +270,80 @@ export default class SpacesPlus extends View {
 
   metaPath() {
     return `${this.metaDir()}/spaces.json`;
+  }
+
+  notificationsPath() {
+    return `${this.metaDir()}/notifications.json`;
+  }
+
+  refreshNotifications(cx) {
+    if (this.notifBusy) return;
+    this.notifBusy = true;
+    cx.spawn(async () => {
+      try {
+        const rawText = await readTextFile(this.notificationsPath());
+        if (!rawText) return;
+        let parsed;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          return;
+        }
+        const entries = Array.isArray(parsed?.notifications) ? parsed.notifications : [];
+        if (entries.length === 0) return;
+
+        const nowMs = Date.now();
+        const prevSeen = shared("spaces-plus.seenNotifIds");
+        const seen = new Set(Array.isArray(prevSeen) ? prevSeen : []);
+        let changed = false;
+
+        for (const entry of entries) {
+          const id = typeof entry?.id === "string" ? entry.id : "";
+          const ts = typeof entry?.ts_ms === "number" ? entry.ts_ms : 0;
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          changed = true;
+          if (ts <= 0 || nowMs - ts > 300000 || ts < this.notifStartedAt - 2000) {
+            continue;
+          }
+          try {
+            const targetName =
+              typeof entry.space_name === "string" && entry.space_name ? entry.space_name : "factory-hq";
+            const rawLevel = typeof entry.level === "string" ? entry.level.toLowerCase() : "info";
+            const normLevel =
+              rawLevel === "warn"
+                ? "warning"
+                : ["info", "success", "warning", "error"].includes(rawLevel)
+                  ? rawLevel
+                  : "info";
+            const match = spaces().find((s) => s.name === targetName);
+            notify({
+              title: String(entry.title ?? "Factory"),
+              body: entry.body ? String(entry.body) : undefined,
+              level: normLevel,
+              action: match ? { name: "space.select", args: { id: match.id } } : undefined,
+            });
+          } catch {}
+          if (
+            typeof entry.sound === "string" &&
+            entry.sound &&
+            entry.sound !== "none" &&
+            entry.sound !== "off"
+          ) {
+            const mapped = entry.sound === "request" ? "blocked" : entry.sound;
+            try {
+              playSound(mapped);
+            } catch {}
+          }
+        }
+        if (changed) {
+          setShared("spaces-plus.seenNotifIds", [...seen].slice(-100));
+        }
+      } catch {
+      } finally {
+        this.notifBusy = false;
+      }
+    });
   }
 
   refreshMetadata(cx) {
@@ -302,6 +382,7 @@ export default class SpacesPlus extends View {
           await current;
           if (this.metaWatch !== current) return;
           this.refreshMetadata(cx);
+          this.refreshNotifications(cx);
           current = watchFolder(this.metaDir());
           this.metaWatch = current;
         }

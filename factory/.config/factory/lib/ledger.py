@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import time
 import urllib.parse
+import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -255,6 +256,20 @@ CREATE TABLE IF NOT EXISTS skill_evaluations (
     recorded_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS alerts (
+    alert_id TEXT PRIMARY KEY,
+    lane_id TEXT,
+    source TEXT NOT NULL DEFAULT 'notify',
+    title TEXT NOT NULL,
+    body TEXT,
+    sound TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    resolved_at REAL,
+    resolved_by TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_lane_created ON events (lane_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events (kind, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_lane ON agent_tasks (lane_id, started_at, id);
@@ -268,6 +283,8 @@ CREATE INDEX IF NOT EXISTS idx_skill_obs_source ON skill_observations (source, r
 CREATE INDEX IF NOT EXISTS idx_skill_obs_task ON skill_observations (task_hash, attempt_id);
 CREATE INDEX IF NOT EXISTS idx_skill_totals_source ON skill_attempt_totals (source, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_skill_eval_skill ON skill_evaluations (skill_id, skill_revision, tier, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_alerts_status_created ON alerts (status, created_at);
+CREATE INDEX IF NOT EXISTS idx_alerts_lane_status ON alerts (lane_id, status);
 """
 
 _LANE_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -842,6 +859,36 @@ class SkillEvaluationRecord:
             "rubric_verdict": self.rubric_verdict,
             "metrics": dict(self.metrics),
             "recorded_at": self.recorded_at,
+        }
+
+
+@dataclass(frozen=True)
+class AlertRecord:
+    alert_id: str
+    lane_id: str | None
+    source: str
+    title: str
+    body: str | None
+    sound: str | None
+    status: str
+    created_at: float
+    updated_at: float
+    resolved_at: float | None = None
+    resolved_by: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "alert_id": self.alert_id,
+            "lane_id": self.lane_id,
+            "source": self.source,
+            "title": self.title,
+            "body": self.body,
+            "sound": self.sound,
+            "status": self.status,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "resolved_at": self.resolved_at,
+            "resolved_by": self.resolved_by,
         }
 
 
@@ -2275,6 +2322,173 @@ class FactoryLedger:
                 cur = conn.execute(f"DELETE FROM {table_name} WHERE " + " AND ".join(clauses), params)
                 counts[table_name] = int(cur.rowcount or 0)
         return counts
+
+    @staticmethod
+    def _row_to_alert(row: sqlite3.Row) -> AlertRecord:
+        return AlertRecord(
+            alert_id=str(row["alert_id"]),
+            lane_id=row["lane_id"],
+            source=str(row["source"]),
+            title=str(row["title"]),
+            body=row["body"],
+            sound=row["sound"],
+            status=str(row["status"]),
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+            resolved_at=float(row["resolved_at"]) if row["resolved_at"] is not None else None,
+            resolved_by=row["resolved_by"],
+        )
+
+    def open_alert(
+        self,
+        title: str,
+        *,
+        body: str | None = None,
+        lane_id: str | None = None,
+        source: str = "notify",
+        sound: str | None = None,
+        now: float | None = None,
+    ) -> tuple[AlertRecord, bool]:
+        """Open or deduplicate an open human-attention alert."""
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            if lane_id is not None:
+                existing = conn.execute(
+                    "SELECT * FROM alerts WHERE status = 'open' AND lane_id = ? ORDER BY created_at ASC, alert_id ASC LIMIT 1",
+                    (lane_id,),
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    "SELECT * FROM alerts WHERE status = 'open' AND lane_id IS NULL AND title = ? ORDER BY created_at ASC, alert_id ASC LIMIT 1",
+                    (title,),
+                ).fetchone()
+            if existing is not None:
+                next_body = body if body is not None else existing["body"]
+                next_sound = sound if sound is not None else existing["sound"]
+                conn.execute(
+                    """
+                    UPDATE alerts
+                    SET title = ?, body = ?, sound = ?, source = ?, updated_at = ?
+                    WHERE alert_id = ?
+                    """,
+                    (title, next_body, next_sound, source, ts, existing["alert_id"]),
+                )
+                row = conn.execute("SELECT * FROM alerts WHERE alert_id = ?", (existing["alert_id"],)).fetchone()
+                assert row is not None
+                return (self._row_to_alert(row), False)
+
+            alert_id = f"alert-{uuid.uuid4().hex[:12]}"
+            conn.execute(
+                """
+                INSERT INTO alerts (
+                    alert_id, lane_id, source, title, body, sound, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                """,
+                (alert_id, lane_id, source, title, body, sound, ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                (
+                    lane_id,
+                    "human_alert_opened",
+                    json.dumps(
+                        {
+                            "alert_id": alert_id,
+                            "source": source,
+                            "title": title,
+                            "sound": sound,
+                        },
+                        sort_keys=True,
+                    ),
+                    ts,
+                ),
+            )
+            row = conn.execute("SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)).fetchone()
+            assert row is not None
+            return (self._row_to_alert(row), True)
+
+    def list_alerts(
+        self,
+        *,
+        open_only: bool = True,
+        lane_id: str | None = None,
+    ) -> list[AlertRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if open_only:
+            clauses.append("status = 'open'")
+        if lane_id is not None:
+            clauses.append("lane_id = ?")
+            params.append(lane_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM alerts {where} ORDER BY created_at ASC, alert_id ASC",
+                params,
+            ).fetchall()
+        return [self._row_to_alert(row) for row in rows]
+
+    def resolve_alerts(
+        self,
+        *,
+        alert_id: str | None = None,
+        lane_id: str | None = None,
+        hq_only: bool = False,
+        all_open: bool = False,
+        resolved_by: str = "manual",
+        created_before: float | None = None,
+        now: float | None = None,
+    ) -> int:
+        if alert_id is None and lane_id is None and not hq_only and not all_open:
+            raise ValueError("resolve_alerts requires at least one selector")
+        clauses: list[str] = ["status = 'open'"]
+        params: list[Any] = []
+        if alert_id is not None:
+            clauses.append("alert_id = ?")
+            params.append(alert_id)
+        if lane_id is not None:
+            clauses.append("lane_id = ?")
+            params.append(lane_id)
+        if hq_only:
+            clauses.append("lane_id IS NULL")
+        if created_before is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(created_before))
+        where = " AND ".join(clauses)
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT alert_id, lane_id, title FROM alerts WHERE {where}",
+                params,
+            ).fetchall()
+            if not rows:
+                return 0
+            conn.execute(
+                f"""
+                UPDATE alerts
+                SET status = 'resolved', updated_at = ?, resolved_at = ?, resolved_by = ?
+                WHERE {where}
+                """,
+                [ts, ts, resolved_by, *params],
+            )
+            for row in rows:
+                conn.execute(
+                    "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                    (
+                        row["lane_id"],
+                        "human_alert_resolved",
+                        json.dumps(
+                            {
+                                "alert_id": row["alert_id"],
+                                "resolved_by": resolved_by,
+                                "title": row["title"],
+                            },
+                            sort_keys=True,
+                        ),
+                        ts,
+                    ),
+                )
+        return len(rows)
 
 
 class PiTeamRunAdapter:

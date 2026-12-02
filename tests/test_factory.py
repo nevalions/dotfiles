@@ -6667,6 +6667,237 @@ class TestCeoBlockedMonitoring(unittest.TestCase):
             self.assertEqual(len([c for c in herdr.calls if c[0] == "notification_show"]), 2)
             self.assertEqual(len(ledger.list_events(kind="ceo_blocked")), 2)
 
+    def test_hq_sidebar_badge_priority_and_rollup_separation(self) -> None:
+        report = {
+            "summary": {
+                "active_lanes": 2,
+                "completed_lanes": 5,
+                "completion_rate": 0.7,
+                "repairs": {"avg_rounds": 1.0},
+            }
+        }
+        tok, txt = format_hq_sidebar_badge(report, attention_count=1, ceo_count=2, stale_count=3, ceo_blocked=True)
+        self.assertEqual(tok, "factory_alert")
+        self.assertIn("▲CEO+1", txt)
+        self.assertLessEqual(len(txt), 24)
+
+        tok, txt = format_hq_sidebar_badge(report, attention_count=2, ceo_count=1, stale_count=3)
+        self.assertEqual(tok, "factory_alert")
+        self.assertIn("▲2 ATTN", txt)
+        self.assertLessEqual(len(txt), 24)
+
+        tok, txt = format_hq_sidebar_badge(report, attention_count=0, ceo_count=2, stale_count=3)
+        self.assertEqual(tok, "factory_warn")
+        self.assertIn("▲2 CEO", txt)
+        self.assertLessEqual(len(txt), 24)
+
+        tok, txt = format_hq_sidebar_badge(report, attention_count=0, ceo_count=0, stale_count=1)
+        self.assertEqual(tok, "factory_warn")
+        self.assertIn("⏱1 STALE", txt)
+        self.assertLessEqual(len(txt), 24)
+
+        tok, txt = format_hq_sidebar_badge(report)
+        self.assertEqual(tok, "factory_stats")
+        self.assertLessEqual(len(txt), 24)
+
+        def _init_repo(repo: Path) -> None:
+            repo.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+        with tempfile.TemporaryDirectory(prefix="factory-rollup-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            _init_repo(repo)
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            up_res = ctl.up(hq_cwd=base / "hq")
+            hq_ws = up_res["workspace_id"]
+            l1 = ctl.spawn(repo, "dm4-1", title="CEO lane", worktree_base_dir=base / "wts", use_herdr_worktree=False)
+            l2 = ctl.spawn(repo, "dm4-2", title="Wiki lane", worktree_base_dir=base / "wts", use_herdr_worktree=False)
+
+            ledger.update_lane(l1.lane_id, status="NEEDS_CEO", blocker_summary="ceo check")
+            ledger.update_lane(l2.lane_id, status="WAIT_WIKI_LOCK")
+            herdr.calls.clear()
+            ctl._publish_sidebar_stats(agent_statuses={l1.brain_pane: "idle", l2.brain_pane: "idle"})
+            hq_meta = [c for c in herdr.calls if c[0] == "workspace_report_metadata" and c[1][0] == hq_ws]
+            self.assertIn("▲1 CEO", hq_meta[-1][2]["tokens"]["factory_warn"])
+            self.assertNotIn("STALE", hq_meta[-1][2]["tokens"]["factory_warn"])
+
+            import time as _time
+
+            ledger.update_lane(l1.lane_id, status="RUN", blocker_summary=None)
+            cur_l1 = ledger.get_lane(l1.lane_id)
+            assert cur_l1 is not None
+            ctl._lane_idle_since[l1.lane_id] = (cur_l1.updated_at, _time.monotonic() - 400.0)
+            herdr.calls.clear()
+            ctl._publish_sidebar_stats(agent_statuses={l1.brain_pane: "idle", l2.brain_pane: "idle"})
+            hq_meta = [c for c in herdr.calls if c[0] == "workspace_report_metadata" and c[1][0] == hq_ws]
+            self.assertIn("⏱1 STALE", hq_meta[-1][2]["tokens"]["factory_warn"])
+
+            herdr.calls.clear()
+            ctl.record_escalation("Decision needed", body="Confirm dm4-1", sound="request", lane_id=l1.lane_id)
+            hq_meta = [c for c in herdr.calls if c[0] == "workspace_report_metadata" and c[1][0] == hq_ws]
+            self.assertIn("▲1 ATTN", hq_meta[-1][2]["tokens"]["factory_alert"])
+
+    def test_escalation_alert_lifecycle_and_attention_queue(self) -> None:
+        class LiveFakeHerdr(FakeHerdr):
+            def is_inside_herdr(self) -> bool:
+                return True
+
+        def _init_repo(repo: Path) -> None:
+            repo.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+        with tempfile.TemporaryDirectory(prefix="factory-esc-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            _init_repo(repo)
+            jev, sink = _make_stub_jev({})
+            herdr = LiveFakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=False,
+            )
+            up_res = ctl.up(hq_cwd=base / "hq")
+            hq_ws = up_res["workspace_id"]
+
+            la = ctl.spawn(repo, "dm4-a", title="First issue", worktree_base_dir=base / "wts")
+            lb = ctl.spawn(repo, "dm4-b", title="Second issue", worktree_base_dir=base / "wts")
+            ledger.update_lane(la.lane_id, status="NEEDS_CEO")
+
+            esc1 = ctl.record_escalation("Need approval", body=f"Please review {la.issue_id}", sound="request")
+            self.assertEqual(esc1["lane_id"], la.lane_id)
+            self.assertTrue(esc1["created"])
+            updated_a = ledger.get_lane(la.lane_id)
+            assert updated_a is not None
+            self.assertEqual(updated_a.status, "NEEDS_USER")
+            self.assertEqual(updated_a.human_escalations, 1)
+
+            dedup_lane = LaneRecord(**{**updated_a.to_dict(), "blocker_summary": None})
+            dedup_items = collect_attention(
+                lanes=[dedup_lane],
+                releases=[],
+                progress={},
+                alerts=ledger.list_alerts(open_only=True),
+                now=2000.0,
+            )
+            self.assertEqual(len(dedup_items), 1)
+            self.assertEqual(dedup_items[0].kind, "lane")
+            self.assertEqual(dedup_items[0].detail, f"Please review {la.issue_id}")
+
+            esc1_dup = ctl.record_escalation("Need approval again", body="Still waiting", lane_id=la.lane_id)
+            self.assertEqual(esc1_dup["alert_id"], esc1["alert_id"])
+            self.assertFalse(esc1_dup["created"])
+            self.assertEqual(ledger.get_lane(la.lane_id).human_escalations, 1)
+
+            ctl.resume(la.lane_id, focus=False)
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=la.lane_id), [])
+
+            ctl.record_escalation("Blocked test", lane_id=la.lane_id)
+            self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=la.lane_id)), 1)
+            ctl.process_lane(ledger.get_lane(la.lane_id), agent_statuses={la.build_pane: "working"})
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=la.lane_id), [])
+
+            ctl.record_escalation("Stage progress test", lane_id=la.lane_id)
+            self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=la.lane_id)), 1)
+            (Path(la.worktree_path) / ".factory" / "plan.md").write_text("# Plan\n", encoding="utf-8")
+            ctl.process_lane(ledger.get_lane(la.lane_id), agent_statuses={la.brain_pane: "idle", la.build_pane: "idle"})
+            self.assertEqual(ledger.get_lane(la.lane_id).stage, "implement")
+            self.assertEqual(ledger.get_lane(la.lane_id).status, "RUN")
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=la.lane_id), [])
+
+            ctl.record_escalation("Approve done test", lane_id=la.lane_id)
+            ledger.update_lane(la.lane_id, stage="done", status="DONE")
+            ctl.approve_done(la.lane_id)
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=la.lane_id), [])
+
+            ctl.record_escalation("Cancel test", lane_id=lb.lane_id)
+            self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=lb.lane_id)), 1)
+            ctl.cancel_lane(lb.lane_id)
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lb.lane_id), [])
+
+            for ag in herdr.agents:
+                if ag.get("name") == "ceo":
+                    ag["agent_status"] = "working"
+            ctl.process_all()
+            hq_esc = ctl.record_escalation("Cluster decision", body="Pick region", sound="request")
+            self.assertIsNone(hq_esc["lane_id"])
+
+            ctl.process_all()
+            self.assertEqual(len(ledger.list_alerts(open_only=True)), 1)
+
+            for ag in herdr.agents:
+                if ag.get("name") == "ceo":
+                    ag["agent_status"] = "idle"
+            herdr.calls.clear()
+            ctl._sidebar_meta_cache.clear()
+            ctl.process_all()
+            self.assertEqual(len(ledger.list_alerts(open_only=True)), 1)
+            hq_meta = [c for c in herdr.calls if c[0] == "workspace_report_metadata" and c[1][0] == hq_ws]
+            self.assertIn("▲1 ATTN", hq_meta[-1][2]["tokens"]["factory_alert"])
+
+            open_alerts = ledger.list_alerts(open_only=True)
+            att = collect_attention(lanes=[], releases=[], progress={}, alerts=open_alerts, now=2000.0)
+            self.assertEqual(len(att), 1)
+            self.assertEqual(att[0].kind, "alert")
+            self.assertEqual(att[0].severity, "alert")
+            self.assertEqual(att[0].label, "Cluster decision")
+
+            from lib.hq_tui import dashboard_attention
+
+            state = HqTuiState(active_tab="dash", open_alerts=open_alerts)
+            self.assertEqual(len(dashboard_attention(state)), 1)
+            quit_flag, _ = handle_key(state, "\n")
+            self.assertFalse(quit_flag)
+            self.assertEqual(state.status_message, "Pick region")
+
+            opened_ev = ledger.list_events(kind="human_alert_opened")[-1]
+            self.assertEqual(summarize_event(opened_ev)[1], "error")
+
+            ctl._wake_ceo(ledger.get_lane(la.lane_id), "wake:test", {"event": "STALE"})
+            for ag in herdr.agents:
+                if ag.get("name") == "ceo":
+                    ag["agent_status"] = "working"
+            ctl.process_all()
+            self.assertEqual(len(ledger.list_alerts(open_only=True)), 1)
+
+            for ag in herdr.agents:
+                if ag.get("name") == "ceo":
+                    ag["agent_status"] = "idle"
+            ctl.process_all()
+            late_hq_esc = ctl.record_escalation("Late idle alert", body="Created while idle", sound="request")
+            ctl.process_all()
+            for ag in herdr.agents:
+                if ag.get("name") == "ceo":
+                    ag["agent_status"] = "working"
+            ctl.process_all()
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+            self.assertIsNotNone(late_hq_esc["alert_id"])
+            resolved_ev = ledger.list_events(kind="human_alert_resolved")[-1]
+            self.assertEqual(summarize_event(resolved_ev), ("alert resolved (ceo_reply)", "accent"))
+
 
 class TestSkillInventoryAndProbes(unittest.TestCase):
     def test_precedence_symlinks_digest_collisions_and_eligibility(self) -> None:

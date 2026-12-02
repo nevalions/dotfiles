@@ -1177,30 +1177,30 @@ def format_hq_sidebar_badge(
     *,
     max_lanes: int = 4,
     attention_count: int = 0,
+    ceo_count: int = 0,
     stale_count: int = 0,
     ceo_blocked: bool = False,
     max_width: int = 24,
 ) -> tuple[str, str]:
-    """Return `(token_name, text)` for `factory-hq` surfacing attention/stale counts."""
+    """Return `(token_name, text)` for `factory-hq` surfacing attention/ceo/stale counts."""
     summary = report["summary"]
     active = int(summary.get("active_lanes") or 0)
     done = int(summary.get("completed_lanes") or 0)
-    if ceo_blocked:
-        head = f"▲CEO+{attention_count}" if attention_count > 0 else "▲CEO BLOCKED"
+
+    def _fit(token: str, head: str) -> tuple[str, str]:
         full = f"{head} {active}/{max_lanes}act {done}✓"
         if len(full) <= max_width:
-            return ("factory_alert", full)
-        return ("factory_alert", f"{head} {active}/{max_lanes}act"[:max_width])
+            return (token, full)
+        return (token, f"{head} {active}/{max_lanes}act"[:max_width])
+
+    if ceo_blocked:
+        return _fit("factory_alert", f"▲CEO+{attention_count}" if attention_count > 0 else "▲CEO BLOCKED")
     if attention_count > 0:
-        full = f"▲{attention_count} ATTN {active}/{max_lanes}act {done}✓"
-        if len(full) <= max_width:
-            return ("factory_alert", full)
-        return ("factory_alert", f"▲{attention_count} ATTN {active}/{max_lanes}act"[:max_width])
+        return _fit("factory_alert", f"▲{attention_count} ATTN")
+    if ceo_count > 0:
+        return _fit("factory_warn", f"▲{ceo_count} CEO")
     if stale_count > 0:
-        full = f"⏱{stale_count} STALE {active}/{max_lanes}act {done}✓"
-        if len(full) <= max_width:
-            return ("factory_warn", full)
-        return ("factory_warn", f"⏱{stale_count} STALE {active}/{max_lanes}act"[:max_width])
+        return _fit("factory_warn", f"⏱{stale_count} STALE")
     return ("factory_stats", format_hq_sidebar_stats(report, max_lanes=max_lanes, max_width=max_width))
 
 

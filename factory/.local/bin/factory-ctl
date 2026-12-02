@@ -639,6 +639,15 @@ def cmd_preflight(args: argparse.Namespace) -> int:
 
 def cmd_clear_blocker(args: argparse.Namespace) -> int:
     res = clear_blocker(args.worktree)
+    if not args.dry_run:
+        try:
+            ctl = _make_controller(args)
+            wt_resolved = str(Path(args.worktree).expanduser().resolve())
+            for lane in ctl.ledger.list_lanes(active_only=False):
+                if str(Path(lane.worktree_path).expanduser().resolve()) == wt_resolved:
+                    ctl.ack_alerts(lane_id=lane.lane_id, resolved_by="clear_blocker")
+        except Exception:
+            pass
     print(json.dumps(res, indent=2))
     return 0
 
@@ -1472,9 +1481,55 @@ def cmd_agent(args: argparse.Namespace) -> int:
 
 def cmd_notify(args: argparse.Namespace) -> int:
     herdr = _make_herdr_client(dry_run=bool(args.dry_run), backend=getattr(args, "backend", None))
-    res = herdr.notification_show(args.title, body=args.body, sound=args.sound)
+    res = dict(herdr.notification_show(args.title, body=args.body, sound=args.sound))
+    escalate = bool(args.escalate or ((args.sound or "").strip().lower() == "request" and not args.no_escalate))
+    if escalate and not args.dry_run:
+        ctl = _make_controller(args)
+        esc = ctl.record_escalation(
+            args.title,
+            body=args.body,
+            sound=args.sound,
+            lane_id=args.lane,
+            source="ceo_notify",
+        )
+        res["escalated"] = True
+        res["alert_id"] = esc["alert_id"]
+        res["lane_id"] = esc["lane_id"]
+    else:
+        res["escalated"] = False
     print(json.dumps(res, indent=2))
     return 0
+
+
+def cmd_alert(args: argparse.Namespace) -> int:
+    action = args.alert_action
+    if action == "list":
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        alerts = ledger.list_alerts(open_only=not bool(args.all))
+        print(json.dumps({"alerts": [a.to_dict() for a in alerts]}, indent=2))
+        return 0
+    if action == "ack":
+        if not args.lane and not args.id and not args.all:
+            raise ValueError("alert ack requires --lane, --id, or --all")
+        if args.dry_run:
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "resolved": 0,
+                        "alert_id": args.id,
+                        "lane_id": args.lane,
+                        "all_open": bool(args.all),
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        ctl = _make_controller(args)
+        res = ctl.ack_alerts(alert_id=args.id, lane_id=args.lane, all_open=bool(args.all))
+        print(json.dumps(res, indent=2))
+        return 0
+    raise RuntimeError(f"Unknown alert subcommand: {action}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1792,6 +1847,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_nt.add_argument("title", help="Notification title")
     p_nt.add_argument("--body", default=None, help="Optional notification body")
     p_nt.add_argument("--sound", default=None, help="Optional notification sound")
+    p_nt.add_argument("--lane", default=None, help="Optional lane_id or issue_id associated with this alert")
+    p_nt.add_argument("--escalate", action="store_true", help="Record an open human-attention alert in the ledger")
+    p_nt.add_argument("--no-escalate", action="store_true", help="Do not record a ledger alert even if sound is request")
     p_nt.set_defaults(func=cmd_notify)
 
     p_sk = sub.add_parser("skills", help="Inspect, collect, evaluate, and report on AGY/Factory skills")
@@ -1857,6 +1915,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk_purge.add_argument("--all", action="store_true", help="Purge all skill telemetry and eval rows")
     p_sk_purge.add_argument("--json", action="store_true")
     p_sk_purge.set_defaults(func=cmd_skills)
+
+    p_al = sub.add_parser("alert", help="List or acknowledge open human-attention alerts")
+    al_sub = p_al.add_subparsers(dest="alert_action", required=True)
+    p_al_list = al_sub.add_parser("list", help="List human-attention alerts")
+    p_al_list.add_argument("--all", action="store_true", help="Include resolved alerts")
+    p_al_list.set_defaults(func=cmd_alert)
+    p_al_ack = al_sub.add_parser("ack", help="Acknowledge and resolve open human-attention alerts")
+    p_al_ack.add_argument("--lane", default=None, help="Resolve open alerts for a lane_id or issue_id")
+    p_al_ack.add_argument("--id", default=None, help="Resolve a specific alert_id")
+    p_al_ack.add_argument("--all", action="store_true", help="Resolve all open alerts")
+    p_al_ack.set_defaults(func=cmd_alert)
 
     return p
 

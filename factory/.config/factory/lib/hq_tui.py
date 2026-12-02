@@ -18,7 +18,7 @@ from .dashboard import AttentionItem, clamp_segments, collect_attention, render_
 from .experiments import load_experiments_config
 from .graphs import render_graphs_segments
 from .jev_questions import DEFAULT_CALIBRATION_LOG
-from .ledger import EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
+from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot, _fmt_age, resolve_lane_progress
 from .releases import ReleaseWatcher
 from .skills_report import SORT_MODES as SKILL_SORT_MODES
@@ -121,6 +121,7 @@ class HqTuiState:
     dash_selected: int = 0
     dash_scroll: int = 0
     recent_events: list[EventRecord] = field(default_factory=list)
+    open_alerts: list[AlertRecord] = field(default_factory=list)
     agent_statuses: dict[str, str] = field(default_factory=dict)
     ceo_blocked: bool = False
     ceo_detail: str = ""
@@ -263,6 +264,7 @@ def dashboard_attention(state: HqTuiState) -> list[AttentionItem]:
         lanes=state.lanes,
         releases=state.releases,
         progress=state.lane_progress,
+        alerts=state.open_alerts,
         agent_statuses=state.agent_statuses,
         beads_errors=state.beads_snapshot.get("errors") or None,
         ceo_blocked=state.ceo_blocked,
@@ -1155,6 +1157,7 @@ def render_dash_view(
         active_gates=state.active_gates,
         wiki_lock=state.wiki_lock,
         agent_statuses=state.agent_statuses,
+        alerts=state.open_alerts,
         ceo_blocked=state.ceo_blocked,
         ceo_detail=state.ceo_detail,
         since_label=since_label,
@@ -1307,6 +1310,9 @@ def _jump_to_attention(state: HqTuiState, item: AttentionItem) -> set[str]:
     elif item.kind == "ceo":
         state.active_tab = "dash"
         state.status_message = item.detail or "Switch to the ceo pane in factory-hq to respond"
+    elif item.kind == "alert":
+        state.active_tab = "dash"
+        state.status_message = item.detail or item.label or "Human attention required"
     else:
         state.active_tab = item.tab if item.tab in TABS else "beads"
     return actions
@@ -1808,15 +1814,16 @@ def run_hq_tui(
             dict[str, ProgressSnapshot],
             list[EventRecord],
             dict[str, Any] | None,
+            list[AlertRecord],
         ]:
             if ledger_factory is None:
-                return ([], None, {}, None, [], {}, [], None)
+                return ([], None, {}, None, [], {}, [], None, [])
             ledger = ledger_factory()
             since_ts = parse_since(since_spec)
             ro_ledger = ledger if ledger.read_only else FactoryLedger(db_path=ledger.db_path, read_only=True)
             skills_report = compute_skills_report(ro_ledger, since=since_ts, source=skills_source)
             if ledger.read_only:
-                return ([], None, {}, None, [], {}, [], skills_report)
+                return ([], None, {}, None, [], {}, [], skills_report, [])
             lanes = ledger.list_lanes(active_only=False)
             releases = ledger.list_releases(active_only=False)
             wiki_lock = ledger.lock_status("wiki")
@@ -1848,7 +1855,11 @@ def run_hq_tui(
                 events = ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS)[-EVENT_FEED_LIMIT:]
             except Exception:
                 events = []
-            return (lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report)
+            try:
+                open_alerts = ledger.list_alerts(open_only=True)
+            except Exception:
+                open_alerts = []
+            return (lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report, open_alerts)
 
         def _load_agent_statuses() -> dict[str, str] | None:
             if agent_statuses_fn is None:
@@ -1933,12 +1944,12 @@ def run_hq_tui(
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
                     try:
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report = _load_ledger_and_stats(
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = _load_ledger_and_stats(
                             since_spec, skills_source
                         )
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report = (
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = (
                             [],
                             None,
                             {},
@@ -1947,6 +1958,7 @@ def run_hq_tui(
                             {},
                             [],
                             None,
+                            [],
                         )
                     with state_lock:
                         state.beads_snapshot = snap
@@ -1957,6 +1969,7 @@ def run_hq_tui(
                             state.active_gates = gates
                             state.lane_progress = progress_map
                             state.recent_events = events
+                            state.open_alerts = open_alerts
                             if stats_report is not None:
                                 state.stats_report = stats_report
                             if skills_report is not None:
@@ -1977,12 +1990,12 @@ def run_hq_tui(
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
                     try:
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report = _load_ledger_and_stats(
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = _load_ledger_and_stats(
                             since_spec, skills_source
                         )
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report = (
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = (
                             [],
                             None,
                             {},
@@ -1991,6 +2004,7 @@ def run_hq_tui(
                             {},
                             [],
                             None,
+                            [],
                         )
                     if ledger_ok:
                         with state_lock:
@@ -2000,6 +2014,7 @@ def run_hq_tui(
                             state.active_gates = gates
                             state.lane_progress = progress_map
                             state.recent_events = events
+                            state.open_alerts = open_alerts
                             if stats_report is not None:
                                 state.stats_report = stats_report
                             if skills_report is not None:

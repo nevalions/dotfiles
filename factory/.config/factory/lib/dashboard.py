@@ -10,7 +10,7 @@ from typing import Any, Mapping, Sequence
 
 from .beads import BeadIssue, _invert_timestamp
 from .graphs import _fmt_cost, _fmt_dur, _fmt_tokens, _sparkline
-from .ledger import EventRecord, LaneRecord, ReleaseRecord
+from .ledger import AlertRecord, EventRecord, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot
 from .stats import format_lane_sidebar_badge
 from .tui_kit import DashLine, Segment, clamp_segments, kpi_tiles, line_text, merge_columns, pad_segments, section_title
@@ -126,6 +126,7 @@ def collect_attention(
     lanes: Sequence[LaneRecord],
     releases: Sequence[ReleaseRecord],
     progress: Mapping[str, ProgressSnapshot],
+    alerts: Sequence[AlertRecord] | None = None,
     agent_statuses: Mapping[str, str] | None = None,
     beads_errors: Mapping[str, str] | None = None,
     ceo_blocked: bool = False,
@@ -133,10 +134,11 @@ def collect_attention(
     ceo_ts: float | None = None,
     now: float | None = None,
 ) -> list[AttentionItem]:
-    """Collect CEO, lane, release, and scan items needing a human, alerts first then oldest first."""
+    """Collect CEO, lane, release, alert, and scan items needing a human, alerts first then oldest first."""
     ref_now = time.time() if now is None else now
     statuses = agent_statuses or {}
     items: list[AttentionItem] = []
+    lane_alert_items: dict[str, int] = {}
 
     if ceo_blocked:
         items.append(
@@ -172,6 +174,8 @@ def collect_attention(
         detail = _clean(lane.blocker_summary)
         if not detail and prog is not None and prog.detail:
             detail = _clean(prog.detail)
+        if severity == "alert":
+            lane_alert_items[lane.lane_id] = len(items)
         items.append(
             AttentionItem(
                 severity=severity,
@@ -181,6 +185,35 @@ def collect_attention(
                 label=text.lstrip("▲⏱ "),
                 detail=detail,
                 sort_ts=lane.updated_at,
+            )
+        )
+
+    for alert in alerts or ():
+        if alert.status != "open":
+            continue
+        if alert.lane_id and alert.lane_id in lane_alert_items:
+            idx = lane_alert_items[alert.lane_id]
+            existing = items[idx]
+            if not existing.detail:
+                items[idx] = AttentionItem(
+                    severity=existing.severity,
+                    kind=existing.kind,
+                    target_id=existing.target_id,
+                    tab=existing.tab,
+                    label=existing.label,
+                    detail=_clean(alert.body or alert.title),
+                    sort_ts=min(existing.sort_ts, alert.created_at),
+                )
+            continue
+        items.append(
+            AttentionItem(
+                severity="alert",
+                kind="alert",
+                target_id=alert.alert_id,
+                tab="dash",
+                label=_clean(alert.title) or "HUMAN ALERT",
+                detail=_clean(alert.body),
+                sort_ts=alert.created_at,
             )
         )
 
@@ -567,6 +600,12 @@ def summarize_event(ev: EventRecord) -> tuple[str, str]:
         return (f"ceo blocked: {detail}"[:48], "error")
     if kind == "ceo_unblocked":
         return ("ceo unblocked", "accent")
+    if kind == "human_alert_opened":
+        title = _clean(p.get("title") or "human alert")
+        return (f"alert: {title}"[:48], "error")
+    if kind == "human_alert_resolved":
+        by = str(p.get("resolved_by") or "resolved")
+        return (f"alert resolved ({by})"[:48], "accent")
     if kind == "blocker_cleared":
         return (f"unblocked (was {p.get('previous_status') or '?'})", "accent")
     if kind == "lane_spawned":
@@ -632,6 +671,7 @@ def render_dashboard(
     active_gates: Mapping[str, bool] | None = None,
     wiki_lock: Mapping[str, Any] | None = None,
     agent_statuses: Mapping[str, str] | None = None,
+    alerts: Sequence[AlertRecord] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
     since_label: str = "all",
@@ -653,6 +693,7 @@ def render_dashboard(
         lanes=lanes,
         releases=releases,
         progress=progress,
+        alerts=alerts,
         agent_statuses=statuses,
         beads_errors=beads_snapshot.get("errors") or None,
         ceo_blocked=ceo_blocked,

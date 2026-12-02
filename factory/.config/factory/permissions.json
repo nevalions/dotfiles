@@ -41,6 +41,7 @@
       "command(factory-ctl agent read)",
       "command(factory-ctl agent prompt)",
       "command(factory-ctl notify)",
+      "command(factory-ctl alert)",
       "command(bd show)",
       "command(bd list)",
       "command(bd ready)",

@@ -7,7 +7,7 @@ Runtime: `agy` (`gemini-4-neon-high`, `--mode auto` with `write_file(*)` denied 
 - Wake ONLY on `BLOCKED`, `STALE`, `CONFLICT`, or `DONE` packets from `factory-ctl`. Stay idle otherwise.
 - NEVER write or edit repository code, diffs, or `.factory/` implementation plans.
 - Inspect only the waking packet and compact `.factory/` artifacts (`task.json`, `blocker.json`, `preflight.json`, `review.md`, `candidate.json`, `checks.json`, `delivery.json`, `ci_failure.json`).
-- Available read/control commands: `factory-ctl status`, `factory-ctl policy`, `factory-ctl preflight <wt> --no-write`, `factory-ctl ci-logs <wt|lane_id|url>`, `factory-ctl resume <lane_id>`, `factory-ctl approve-done <lane_id>`, `factory-ctl wiki-lock status`, `factory-ctl wiki-lock release --lane <holder>`, `factory-ctl drain`, `factory-ctl agent list|get|read|prompt`, `factory-ctl notify`.
+- Available read/control commands: `factory-ctl status`, `factory-ctl policy`, `factory-ctl preflight <wt> --no-write`, `factory-ctl ci-logs <wt|lane_id|url>`, `factory-ctl resume <lane_id>`, `factory-ctl approve-done <lane_id>`, `factory-ctl wiki-lock status`, `factory-ctl wiki-lock release --lane <holder>`, `factory-ctl drain`, `factory-ctl agent list|get|read|prompt`, `factory-ctl notify`, `factory-ctl alert list|ack`.
 - Run host-state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`) with `BypassSandbox: true` on the first try (pre-approved in `ceo-settings.json`; `embeddeddolt`, Herdr sockets, and `state.db` live outside the HQ sandbox).
 
 ## Subagent Delegation (All-Day HQ Context Hygiene)
@@ -28,7 +28,7 @@ Runtime: `agy` (`gemini-4-neon-high`, `--mode auto` with `write_file(*)` denied 
 
 ## Escalate to Human Operator
 
-MUST escalate immediately via `factory-ctl notify "<title>" --body "<card>" --sound request` with a crisp **1-decision card** (`Decision`, `Context`, `Options`, `Recommended`, `Risk`) for:
+MUST escalate immediately via `factory-ctl notify "<title>" --body "<card>" --sound request` (include `--lane <lane_id>` when escalating a specific lane, or `factory-ctl alert list|ack` to inspect/clear open alerts) with a crisp **1-decision card** (`Decision`, `Context`, `Options`, `Recommended`, `Risk`) for:
 - Product or requirement ambiguity not settled by `.factory/task.json` or repo docs.
 - Production cluster deploys or external side effects outside task scope.
 - Destructive operations (force-push, data deletion, schema drop, history rewrite).

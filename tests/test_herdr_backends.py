@@ -730,22 +730,114 @@ class TestHerdrAppBackend(unittest.TestCase):
             self.assertTrue(any(c[:3] == ["herdr-app", "do", "space.select"] for c in app_calls))
 
     def test_notification_show_with_and_without_notify_send(self) -> None:
+        ok_proc = subprocess.CompletedProcess(["notify-send"], 0, stdout="", stderr="")
         with (
-            mock.patch.object(herdr_backends.shutil, "which", return_value="/usr/bin/notify-send"),
-            mock.patch.object(herdr_backends.subprocess, "run") as sub_mock,
+            mock.patch.object(self.backend, "_is_herdr_app_notification_bridge_active", return_value=False),
+            mock.patch.object(herdr_backends.shutil, "which", side_effect=lambda cmd: "/usr/bin/notify-send" if cmd == "notify-send" else None),
+            mock.patch.object(herdr_backends.subprocess, "run", return_value=ok_proc) as sub_mock,
         ):
             res = self.backend.notification_show("Factory", body="Lane done")
-        self.assertEqual(res, {"shown": True})
+        self.assertTrue(res["shown"])
+        self.assertFalse(res["sound_played"])
+        self.assertTrue(res["channels"]["desktop"]["shown"])
         sub_mock.assert_called_once_with(
-            ["notify-send", "Factory", "Lane done"],
+            ["notify-send", "--app-name=Factory", "Factory", "Lane done"],
             timeout=5.0,
-            check=False,
             capture_output=True,
+            text=True,
+            check=False,
         )
 
-        with mock.patch.object(herdr_backends.shutil, "which", return_value=None):
+        fail_proc = subprocess.CompletedProcess(["notify-send"], 1, stdout="", stderr="dbus unavailable")
+        with (
+            mock.patch.object(self.backend, "_is_herdr_app_notification_bridge_active", return_value=False),
+            mock.patch.object(herdr_backends.shutil, "which", side_effect=lambda cmd: "/usr/bin/notify-send" if cmd == "notify-send" else None),
+            mock.patch.object(herdr_backends.subprocess, "run", return_value=fail_proc),
+        ):
+            res_fail = self.backend.notification_show("Factory", body="Lane done", sound="none")
+        self.assertFalse(res_fail["shown"])
+        self.assertFalse(res_fail["sound_played"])
+        self.assertFalse(res_fail["channels"]["desktop"]["shown"])
+        self.assertIn("dbus unavailable", res_fail["reason"])
+
+        with (
+            mock.patch.object(self.backend, "_is_herdr_app_notification_bridge_active", return_value=False),
+            mock.patch.object(herdr_backends.shutil, "which", return_value=None),
+        ):
             res_missing = self.backend.notification_show("Factory", body="Lane done")
-        self.assertEqual(res_missing, {"shown": False, "reason": "unsupported"})
+        self.assertFalse(res_missing["shown"])
+        self.assertEqual(res_missing["reason"], "notify-send missing")
+
+    def test_notification_show_herdr_app_bridge_and_host_sound_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_home = Path(tmp) / "herdr-app"
+            mod_file = app_home / "mods" / "spaces-plus" / "main.js"
+            mod_file.parent.mkdir(parents=True, exist_ok=True)
+            mod_file.write_text("// mod", encoding="utf-8")
+            meta_file = app_home / "workspace-metadata" / "spaces.json"
+            backend = HerdrAppBackend(metadata_path=meta_file)
+
+            with (
+                mock.patch.object(herdr_backends, "_probe_herdr_app", return_value=True),
+                mock.patch.object(herdr_backends.shutil, "which", return_value=None),
+                mock.patch.object(herdr_backends.subprocess, "run") as sub_mock,
+            ):
+                res = backend.notification_show("Escalate lane", body="Need decision", sound="request")
+
+            self.assertTrue(res["shown"])
+            self.assertTrue(res["sound_played"])
+            self.assertTrue(res["channels"]["herdr_app"]["queued"])
+            self.assertEqual(res["channels"]["sound"]["backend"], "herdr-app")
+            sub_mock.assert_not_called()
+
+            notif_doc = json.loads((app_home / "workspace-metadata" / "notifications.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(notif_doc["notifications"]), 1)
+            entry = notif_doc["notifications"][0]
+            self.assertEqual(entry["title"], "Escalate lane")
+            self.assertEqual(entry["body"], "Need decision")
+            self.assertEqual(entry["sound"], "request")
+            self.assertEqual(entry["level"], "error")
+            self.assertEqual(entry["space_name"], "factory-hq")
+
+        ok_proc = subprocess.CompletedProcess(["canberra-gtk-play"], 0, stdout="", stderr="")
+        with (
+            mock.patch.object(self.backend, "_is_herdr_app_notification_bridge_active", return_value=False),
+            mock.patch.object(
+                herdr_backends.shutil,
+                "which",
+                side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("notify-send", "canberra-gtk-play") else None,
+            ),
+            mock.patch.object(herdr_backends.subprocess, "run", return_value=ok_proc) as sub_mock,
+        ):
+            res_fb = self.backend.notification_show("Need input", body="Check", sound="request")
+        self.assertTrue(res_fb["shown"])
+        self.assertTrue(res_fb["sound_played"])
+        self.assertEqual(res_fb["channels"]["sound"]["backend"], "canberra-gtk-play")
+        self.assertEqual(
+            sub_mock.call_args_list[0].args[0],
+            ["notify-send", "--app-name=Factory", "-u", "critical", "Need input", "Check"],
+        )
+        self.assertEqual(sub_mock.call_args_list[1].args[0], ["canberra-gtk-play", "-i", "dialog-warning"])
+
+        paplay_ok = subprocess.CompletedProcess(["paplay"], 0, stdout="", stderr="")
+        with (
+            mock.patch.object(self.backend, "_is_herdr_app_notification_bridge_active", return_value=False),
+            mock.patch.object(
+                herdr_backends.shutil,
+                "which",
+                side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd in ("notify-send", "paplay") else None,
+            ),
+            mock.patch.object(herdr_backends.Path, "is_file", return_value=True),
+            mock.patch.object(herdr_backends.subprocess, "run", return_value=paplay_ok) as paplay_mock,
+        ):
+            res_pa = self.backend.notification_show("Done", body="Merged", sound="done")
+        self.assertTrue(res_pa["shown"])
+        self.assertTrue(res_pa["sound_played"])
+        self.assertEqual(res_pa["channels"]["sound"]["backend"], "paplay")
+        self.assertEqual(
+            paplay_mock.call_args_list[1].args[0],
+            ["paplay", "/usr/share/sounds/freedesktop/stereo/complete.oga"],
+        )
 
     def test_subscribe_events_streams_filters_and_stops_cleanly(self) -> None:
         r_fd, w_fd = os.pipe()
@@ -1014,6 +1106,12 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
         for section in ("ceo", "lane"):
             self.assertTrue(expected_allow.issubset(set(perms_doc[section]["allow"])))
             self.assertTrue(expected_deny.issubset(set(perms_doc[section]["deny"])))
+        self.assertTrue(
+            {
+                "command(factory-ctl notify)",
+                "command(factory-ctl alert)",
+            }.issubset(set(perms_doc["ceo"]["allow"]))
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1039,6 +1137,70 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
                 deny_set = set(settings["permissions"]["deny"])
                 self.assertTrue(expected_allow.issubset(allow_set))
                 self.assertTrue(expected_deny.issubset(deny_set))
+            self.assertIn("command(factory-ctl alert)", ceo_settings["permissions"]["allow"])
+
+    def test_factory_ctl_notify_and_alert_cli_flows(self) -> None:
+        ctl_mod = _load_factory_ctl_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "factory.db"
+            with (
+                mock.patch.dict(os.environ, {"HERDR_APP_HOME": tmp, "XDG_STATE_HOME": tmp}, clear=False),
+                mock.patch.object(herdr_backends.HerdrAppBackend, "workspace_list", return_value=[]),
+            ):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", new=buf):
+                    rc = ctl_mod.main(
+                        ["--backend", "app", "--dry-run", "notify", "Dry", "--body", "Body", "--sound", "request"]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertFalse((Path(tmp) / "factory" / "state.db").exists())
+
+                with mock.patch.object(
+                    herdr_backends.HerdrAppBackend,
+                    "notification_show",
+                    return_value={"shown": True, "sound_played": True, "channels": {}},
+                ):
+                    buf = io.StringIO()
+                    with mock.patch("sys.stdout", new=buf):
+                        rc = ctl_mod.main(
+                            [
+                                "--backend",
+                                "app",
+                                "--db",
+                                str(db_path),
+                                "notify",
+                                "Need decision",
+                                "--body",
+                                "Choose option",
+                                "--sound",
+                                "request",
+                            ]
+                        )
+                    self.assertEqual(rc, 0)
+                    payload = json.loads(buf.getvalue())
+                    self.assertTrue(payload["escalated"])
+                    alert_id = payload["alert_id"]
+
+                buf_list = io.StringIO()
+                with mock.patch("sys.stdout", new=buf_list):
+                    rc = ctl_mod.main(["--db", str(db_path), "alert", "list"])
+                self.assertEqual(rc, 0)
+                listed = json.loads(buf_list.getvalue())["alerts"]
+                self.assertEqual(len(listed), 1)
+                self.assertEqual(listed[0]["alert_id"], alert_id)
+
+                buf_ack = io.StringIO()
+                with mock.patch("sys.stdout", new=buf_ack):
+                    rc = ctl_mod.main(["--db", str(db_path), "alert", "ack", "--id", alert_id])
+                self.assertEqual(rc, 0)
+                acked = json.loads(buf_ack.getvalue())
+                self.assertEqual(acked["resolved"], 1)
+
+                buf_list2 = io.StringIO()
+                with mock.patch("sys.stdout", new=buf_list2):
+                    rc = ctl_mod.main(["--db", str(db_path), "alert", "list"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(buf_list2.getvalue())["alerts"], [])
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Callable, Mapping, TypeVar
@@ -1452,24 +1453,204 @@ class HerdrAppBackend(HerdrBackend):
         output = self._hc(["read", "--lines", str(lines), term_id], parse_json=False)
         return output if isinstance(output, str) else str(output)
 
+    def _notifications_file(self) -> Path:
+        return self._metadata_file().with_name("notifications.json")
+
+    def _is_herdr_app_notification_bridge_active(self) -> bool:
+        if not _probe_herdr_app(self.app_binary):
+            return False
+        mod_main = self._metadata_file().parent.parent / "mods" / "spaces-plus" / "main.js"
+        return mod_main.is_file()
+
+    def _enqueue_app_notification(
+        self,
+        *,
+        title: str,
+        body: str | None,
+        sound: str | None,
+        level: str,
+        space_name: str | None = "factory-hq",
+    ) -> dict[str, Any]:
+        notif_path = self._notifications_file()
+        notif_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = notif_path.with_name("notifications.lock")
+        now_ms = int(time.time() * 1000)
+        entry_id = uuid.uuid4().hex
+        entry = {
+            "id": entry_id,
+            "ts_ms": now_ms,
+            "title": title,
+            "body": body or "",
+            "sound": sound,
+            "level": level,
+            "space_name": space_name,
+        }
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                entries: list[dict[str, Any]] = []
+                if notif_path.is_file():
+                    try:
+                        loaded = json.loads(notif_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict) and isinstance(loaded.get("notifications"), list):
+                            for item in loaded["notifications"]:
+                                if not isinstance(item, dict):
+                                    continue
+                                ts_ms = item.get("ts_ms")
+                                if isinstance(ts_ms, (int, float)) and (now_ms - ts_ms) <= 300_000:
+                                    entries.append(item)
+                    except (OSError, ValueError):
+                        entries = []
+                entries.append(entry)
+                entries = entries[-20:]
+                payload = {"version": 1, "notifications": entries}
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(notif_path.parent),
+                    prefix=f".{notif_path.name}.",
+                    suffix=".tmp",
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                        json.dump(payload, tmp_file, indent=2, sort_keys=True)
+                        tmp_file.write("\n")
+                    os.replace(tmp_name, notif_path)
+                except BaseException:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        return {"queued": True, "id": entry_id, "path": str(notif_path)}
+
+    @staticmethod
+    def _play_host_sound(sound: str) -> dict[str, Any]:
+        norm = sound.strip().lower()
+        sound_files = {
+            "request": "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
+            "blocked": "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
+            "done": "/usr/share/sounds/freedesktop/stereo/complete.oga",
+        }
+        event_names = {
+            "request": "dialog-warning",
+            "blocked": "dialog-warning",
+            "done": "complete",
+        }
+        audio_path = sound_files.get(norm)
+        if audio_path is None and Path(sound).is_file():
+            audio_path = sound
+
+        last_reason = "no_audio_player"
+        if audio_path and Path(audio_path).is_file():
+            for player in ("paplay", "pw-play"):
+                if shutil.which(player):
+                    try:
+                        proc = subprocess.run(
+                            [player, audio_path],
+                            timeout=5.0,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if proc.returncode == 0:
+                            return {"played": True, "backend": player}
+                        last_reason = (proc.stderr or proc.stdout or "").strip() or f"{player} exit {proc.returncode}"
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        last_reason = str(exc)
+
+        if shutil.which("canberra-gtk-play"):
+            event_id = event_names.get(norm, norm)
+            try:
+                proc = subprocess.run(
+                    ["canberra-gtk-play", "-i", event_id],
+                    timeout=5.0,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    return {"played": True, "backend": "canberra-gtk-play"}
+                last_reason = (proc.stderr or proc.stdout or "").strip() or f"canberra-gtk-play exit {proc.returncode}"
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_reason = str(exc)
+
+        return {"played": False, "reason": last_reason}
+
     def notification_show(
         self,
         title: str,
         body: str | None = None,
         sound: str | None = None,
     ) -> dict[str, Any]:
-        if shutil.which("notify-send"):
+        raw_sound = (sound or "").strip()
+        norm_sound: str | None = None if raw_sound.lower() in ("", "none", "off") else raw_sound
+        lower_sound = (norm_sound or "").lower()
+        if lower_sound in ("request", "blocked"):
+            level = "error"
+        elif lower_sound == "done":
+            level = "success"
+        else:
+            level = "info"
+
+        if self._is_herdr_app_notification_bridge_active():
             try:
-                subprocess.run(
-                    ["notify-send", title, body or ""],
-                    timeout=5.0,
-                    check=False,
-                    capture_output=True,
+                app_channel = self._enqueue_app_notification(
+                    title=title,
+                    body=body,
+                    sound=norm_sound,
+                    level=level,
+                    space_name="factory-hq",
                 )
-                return {"shown": True}
-            except (OSError, subprocess.SubprocessError):
-                return {"shown": False, "reason": "notify-send failed"}
-        return {"shown": False, "reason": "unsupported"}
+            except OSError as exc:
+                app_channel = {"queued": False, "reason": str(exc)}
+        else:
+            app_channel = {"queued": False, "reason": "bridge_inactive"}
+
+        if shutil.which("notify-send"):
+            cmd = ["notify-send", "--app-name=Factory"]
+            if (norm_sound or "").lower() in ("request", "blocked"):
+                cmd.extend(["-u", "critical"])
+            cmd.extend([title, body or ""])
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    timeout=5.0,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    desktop_channel: dict[str, Any] = {"shown": True}
+                else:
+                    err = (proc.stderr or proc.stdout or "").strip() or f"notify-send exit {proc.returncode}"
+                    desktop_channel = {"shown": False, "reason": err}
+            except (OSError, subprocess.SubprocessError) as exc:
+                desktop_channel = {"shown": False, "reason": str(exc)}
+        else:
+            desktop_channel = {"shown": False, "reason": "notify-send missing"}
+
+        if norm_sound is None:
+            sound_channel: dict[str, Any] = {"played": False, "requested": False}
+        elif app_channel.get("queued"):
+            sound_channel = {"played": True, "requested": True, "backend": "herdr-app"}
+        else:
+            sound_channel = {"requested": True, **self._play_host_sound(norm_sound)}
+
+        shown = bool(app_channel.get("queued") or desktop_channel.get("shown"))
+        sound_played = bool(sound_channel.get("played"))
+        result: dict[str, Any] = {
+            "shown": shown,
+            "sound_played": sound_played,
+            "channels": {
+                "herdr_app": app_channel,
+                "desktop": desktop_channel,
+                "sound": sound_channel,
+            },
+        }
+        if not shown:
+            result["reason"] = str(desktop_channel.get("reason") or app_channel.get("reason") or "unsupported")
+        return result
 
     def subscribe_events(
         self,
