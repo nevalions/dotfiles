@@ -79,13 +79,13 @@ class OpenCodeGoClient:
         self.timeout = timeout
         self.transport = transport or _default_transport
 
-    def summarize(
+    def chat_json(
         self,
         *,
-        compact_stats: Mapping[str, Any],
-        jev_decision: Mapping[str, Any],
-        baseline_recommendations: Sequence[Mapping[str, Any]],
+        system_prompt: str,
+        user_prompt: str,
         session_id: str | None = None,
+        temperature: float = 0.0,
     ) -> dict[str, Any]:
         if not self.api_key:
             raise RuntimeError("OPENCODE_GO_API_KEY is not configured")
@@ -96,6 +96,39 @@ class OpenCodeGoClient:
             "Content-Type": "application/json",
             "x-opencode-session": sid,
         }
+        req_payload = {
+            "model": self.model,
+            "temperature": temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        raw_resp = self.transport(url, headers, req_payload, self.timeout)
+        choices = raw_resp.get("choices") or []
+        if not choices or not isinstance(choices[0], Mapping):
+            raise ValueError("OpenCode Go response missing choices[0]")
+        msg = choices[0].get("message") or {}
+        content = str(msg.get("content") or "")
+        cleaned = _strip_code_fences(content)
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, dict):
+            raise ValueError("OpenCode Go assistant content must parse to a JSON object")
+        return {
+            "session_id": sid,
+            "model": str(raw_resp.get("model") or self.model),
+            "parsed": parsed,
+            "usage": raw_resp.get("usage") if isinstance(raw_resp.get("usage"), Mapping) else None,
+        }
+
+    def summarize(
+        self,
+        *,
+        compact_stats: Mapping[str, Any],
+        jev_decision: Mapping[str, Any],
+        baseline_recommendations: Sequence[Mapping[str, Any]],
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
         system_prompt = (
             "You are the Agent Factory Pipeline Advisor (propose-only). "
             "Analyze the bounded pipeline metrics and Jev Gate 7 verdict. "
@@ -109,24 +142,13 @@ class OpenCodeGoClient:
             "jev_gate7": jev_decision,
             "baseline_recommendations": list(baseline_recommendations),
         }
-        req_payload = {
-            "model": self.model,
-            "temperature": 0.2,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, sort_keys=True)},
-            ],
-        }
-        raw_resp = self.transport(url, headers, req_payload, self.timeout)
-        choices = raw_resp.get("choices") or []
-        if not choices or not isinstance(choices[0], Mapping):
-            raise ValueError("OpenCode Go response missing choices[0]")
-        msg = choices[0].get("message") or {}
-        content = str(msg.get("content") or "")
-        cleaned = _strip_code_fences(content)
-        parsed = json.loads(cleaned)
-        if not isinstance(parsed, dict):
-            raise ValueError("OpenCode Go assistant content must parse to a JSON object")
+        res = self.chat_json(
+            system_prompt=system_prompt,
+            user_prompt=json.dumps(user_payload, ensure_ascii=False, sort_keys=True),
+            session_id=session_id,
+            temperature=0.2,
+        )
+        parsed = res["parsed"]
         recs = parsed.get("recommendations")
         if not isinstance(recs, list):
             recs = []
@@ -151,11 +173,11 @@ class OpenCodeGoClient:
             )
         clean_recs = [r for r in clean_recs if r["title"]]
         return {
-            "session_id": sid,
-            "model": str(raw_resp.get("model") or self.model),
+            "session_id": res["session_id"],
+            "model": res["model"],
             "digest": str(parsed.get("digest") or "").strip(),
             "recommendations": clean_recs,
-            "usage": raw_resp.get("usage") if isinstance(raw_resp.get("usage"), Mapping) else None,
+            "usage": res["usage"],
         }
 
 

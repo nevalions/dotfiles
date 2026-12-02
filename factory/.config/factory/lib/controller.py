@@ -46,8 +46,10 @@ from .stats import (
     format_lane_sidebar_badge,
     render_compact_kpis,
 )
+from .skills_inventory import is_skill_telemetry_enabled
 from .telemetry import (
     classify_failure_category,
+    collect_lane_skill_usage,
     collect_lane_token_usage,
     compute_pipeline_version,
     record_pipeline_version,
@@ -882,6 +884,16 @@ class FactoryController:
                 herdr_agents=agents,
                 agy_brain_dir=self.agy_brain_dir,
             )
+            if is_skill_telemetry_enabled():
+                try:
+                    collect_lane_skill_usage(
+                        self.ledger,
+                        lane,
+                        herdr_agents=agents,
+                        agy_brain_dir=self.agy_brain_dir,
+                    )
+                except Exception:
+                    pass
         except Exception:
             pass
 

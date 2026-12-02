@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -19,6 +20,11 @@ from .jev_questions import (
     load_gate_modes,
 )
 from .ledger import FactoryLedger, LaneRecord, PipelineChangeRecord
+from .skills_inventory import (
+    discover_agy_skills,
+    is_skill_telemetry_enabled,
+    load_skills_config,
+)
 
 DEFAULT_AGY_BRAIN_DIR = Path.home() / ".gemini/antigravity-cli/brain"
 CORE_PROMPT_FILES = ("ceo.md", "orchestrator.md", "brain.md", "builder.md")
@@ -577,3 +583,622 @@ def record_opencode_usage(
         source="opencode_api",
     )
     return rec.to_dict()
+
+
+_CONVERSATION_ID_RE = re.compile(r'"?conversationId"?\s*[:=]\s*"?([A-Za-z0-9_-]{6,})"?')
+_DENIED_MARKERS = ("permission denied", "denied by", "matches user-configured deny rule", "access denied")
+
+
+def _extract_skill_target(args: Mapping[str, Any]) -> str:
+    for key in ("Path", "path", "file_path", "target_file", "filename"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _resolve_skill_from_target(
+    target_path: str,
+    skill_index_by_realpath: Mapping[str, Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    if not target_path:
+        return None
+    if target_path in skill_index_by_realpath:
+        return skill_index_by_realpath[target_path]
+    real = os.path.realpath(target_path)
+    return skill_index_by_realpath.get(real)
+
+
+def _is_denied_generic(status: str, content_text: str) -> bool:
+    if status == "DENIED":
+        return True
+    low = content_text.lower()
+    return any(marker in low for marker in _DENIED_MARKERS)
+
+
+def _extract_conversation_id(row: Mapping[str, Any]) -> str | None:
+    payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+    for container in (row, payload):
+        for key in ("content", "result", "output", "text"):
+            val = container.get(key)
+            if isinstance(val, Mapping) and val.get("conversationId"):
+                return str(val["conversationId"]).strip()
+            if isinstance(val, str) and val:
+                m = _CONVERSATION_ID_RE.search(val)
+                if m:
+                    return m.group(1)
+    return None
+
+
+_TOP_LEVEL_TOKEN_KEYS: tuple[str, ...] = (
+    "input_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+)
+
+
+def _extract_row_timestamp(row: Mapping[str, Any]) -> float | None:
+    for key in ("timestamp", "created_at", "ts"):
+        val = row.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        if isinstance(val, str):
+            text = val.strip()
+            if not text:
+                continue
+            if text.endswith("Z"):
+                text = f"{text[:-1]}+00:00"
+            try:
+                return datetime.fromisoformat(text).timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def _has_usage_dict(row: Mapping[str, Any]) -> bool:
+    payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+    if any(
+        isinstance(container.get(key), Mapping)
+        for container in (row, payload)
+        for key in ("usage", "usageMetadata")
+    ):
+        return True
+    return any(
+        isinstance(container.get(key), (int, float)) and not isinstance(container.get(key), bool)
+        for container in (row, payload)
+        for key in _TOP_LEVEL_TOKEN_KEYS
+    )
+
+
+def extract_agy_skill_events(
+    transcript_path: Path,
+    skill_index_by_realpath: Mapping[str, Mapping[str, Any]],
+    *,
+    agy_brain_dir: Path | None = None,
+    role: str = "build",
+    parent_session_hash: str = "",
+    _visited: set[str] | None = None,
+) -> dict[str, Any]:
+    """Stream an AGY transcript.jsonl and extract verified skill load, denied/failed, and subagent events."""
+    visited = _visited if _visited is not None else set()
+    real_transcript = os.path.realpath(transcript_path)
+    session_id = transcript_path.parent.parent.parent.name or transcript_path.stem
+    session_hash = _sha256_text(session_id)[:16]
+    if real_transcript in visited or not transcript_path.is_file():
+        return {
+            "session_hash": session_hash,
+            "parent_session_hash": parent_session_hash,
+            "role": role,
+            "model": "unknown",
+            "elapsed_ms": None,
+            "tool_calls": None,
+            "usage": None,
+            "events": [],
+            "children": [],
+        }
+    visited.add(real_transcript)
+
+    pending_calls: list[dict[str, Any]] = []
+    pending_by_id: dict[str, dict[str, Any]] = {}
+    model = "unknown"
+    planner_count = 0
+    tool_call_count = 0
+    has_usage = False
+    usage_totals = {
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+    first_ts: float | None = None
+    last_ts: float | None = None
+    explicit_elapsed_ms = 0
+    has_explicit_elapsed = False
+
+    skill_stats: dict[tuple[str, str, str], dict[str, Any]] = {}
+    unobserved_events: list[dict[str, Any]] = []
+    children: list[dict[str, Any]] = []
+
+    known_by_id: dict[str, Mapping[str, Any]] = {}
+    for entry in skill_index_by_realpath.values():
+        sid = str(entry.get("skill_id") or "")
+        if sid and sid not in known_by_id:
+            known_by_id[sid] = entry
+
+    def _bump_skill(entry: Mapping[str, Any], evidence_kind: str, *, inc_read: int = 1) -> None:
+        sid = str(entry.get("skill_id") or "")
+        rev = str(entry.get("skill_revision") or "")
+        tier = str(entry.get("tier") or "")
+        key = (sid, rev, evidence_kind)
+        if key not in skill_stats:
+            skill_stats[key] = {
+                "skill_id": sid,
+                "skill_revision": rev,
+                "skill_tier": tier,
+                "evidence_kind": evidence_kind,
+                "measurement_status": "observed",
+                "read_count": 0,
+                "role": role,
+                "session_hash": session_hash,
+                "parent_session_hash": parent_session_hash,
+            }
+        skill_stats[key]["read_count"] += inc_read
+
+    with transcript_path.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, Mapping):
+                continue
+
+            ts = _extract_row_timestamp(row)
+            if ts is not None:
+                if first_ts is None:
+                    first_ts = ts
+                last_ts = ts
+            for dur_key in ("elapsed_ms", "duration_ms"):
+                dur_val = row.get(dur_key)
+                if isinstance(dur_val, (int, float)) and not isinstance(dur_val, bool):
+                    explicit_elapsed_ms += max(0, int(dur_val))
+                    has_explicit_elapsed = True
+
+            rtype = str(row.get("type") or "").strip().upper()
+            payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+
+            if rtype == "USER_INPUT":
+                text = str(row.get("content") or payload.get("content") or row.get("text") or "")
+                for sid, entry in known_by_id.items():
+                    if re.search(rf"(?:^|[\s$/`'\"]){re.escape(sid)}(?:$|[\s/`'\",.:;])", f" {text} "):
+                        _bump_skill(entry, "requested", inc_read=0)
+                continue
+
+            if rtype == "PLANNER_RESPONSE":
+                planner_count += 1
+                row_model = str(row.get("model") or row.get("modelVersion") or payload.get("model") or "").strip()
+                if row_model:
+                    model = row_model
+                if _has_usage_dict(row):
+                    has_usage = True
+                    u = _extract_agy_usage(row)
+                    for k in usage_totals:
+                        usage_totals[k] += u[k]
+                raw_calls = row.get("tool_calls")
+                if not isinstance(raw_calls, list):
+                    raw_calls = payload.get("tool_calls") if isinstance(payload.get("tool_calls"), list) else []
+                for tc in raw_calls:
+                    if not isinstance(tc, Mapping):
+                        continue
+                    tool_call_count += 1
+                    tc_id = str(tc.get("id") or tc.get("tool_call_id") or tc.get("call_id") or "").strip()
+                    tc_args = tc.get("args") if isinstance(tc.get("args"), Mapping) else tc.get("arguments")
+                    if not isinstance(tc_args, Mapping):
+                        tc_args = {}
+                    call_obj = {
+                        "name": str(tc.get("name") or "").strip(),
+                        "args": tc_args,
+                        "id": tc_id,
+                    }
+                    pending_calls.append(call_obj)
+                    if tc_id:
+                        pending_by_id[tc_id] = call_obj
+                continue
+
+            if rtype in {"GENERIC", "TOOL_RESULT"}:
+                call_id = str(row.get("tool_call_id") or row.get("call_id") or payload.get("tool_call_id") or "").strip()
+                paired: dict[str, Any] | None = None
+                if call_id and call_id in pending_by_id:
+                    paired = pending_by_id.pop(call_id)
+                    if paired in pending_calls:
+                        pending_calls.remove(paired)
+                elif pending_calls:
+                    paired = pending_calls.pop(0)
+                    if paired.get("id"):
+                        pending_by_id.pop(paired["id"], None)
+                if paired is None:
+                    continue
+
+                status = str(row.get("status") or payload.get("status") or "").strip().upper()
+                raw_content = row.get("content") if "content" in row else payload.get("content")
+                content_text = (
+                    raw_content
+                    if isinstance(raw_content, str)
+                    else json.dumps(raw_content, ensure_ascii=False)
+                    if raw_content is not None
+                    else ""
+                )
+                err_text = str(row.get("error") or payload.get("error") or "")
+                combined_err = f"{content_text} {err_text}".strip()
+
+                cname = paired["name"]
+                if cname == "read_file":
+                    target = _extract_skill_target(paired["args"])
+                    entry = _resolve_skill_from_target(target, skill_index_by_realpath)
+                    if entry is not None:
+                        if _is_denied_generic(status, combined_err):
+                            _bump_skill(entry, "denied_read", inc_read=1)
+                        elif status == "DONE" and not err_text:
+                            _bump_skill(entry, "loaded", inc_read=1)
+                        else:
+                            _bump_skill(entry, "failed_read", inc_read=1)
+                elif cname == "invoke_subagent":
+                    conv_id = _extract_conversation_id(row)
+                    brain_root = agy_brain_dir or DEFAULT_AGY_BRAIN_DIR
+                    child_path = brain_root / conv_id / ".system_generated" / "logs" / "transcript.jsonl" if conv_id else None
+                    if child_path is not None and child_path.is_file():
+                        child_res = extract_agy_skill_events(
+                            child_path,
+                            skill_index_by_realpath,
+                            agy_brain_dir=brain_root,
+                            role="subagent",
+                            parent_session_hash=session_hash,
+                            _visited=visited,
+                        )
+                        children.append(child_res)
+                    else:
+                        unobserved_events.append(
+                            {
+                                "skill_id": "__subagent__",
+                                "skill_revision": "",
+                                "skill_tier": "",
+                                "evidence_kind": "unobserved",
+                                "measurement_status": "unobserved",
+                                "read_count": 0,
+                                "role": "subagent",
+                                "session_hash": _sha256_text(conv_id or f"{session_id}:unlinked")[:16],
+                                "parent_session_hash": session_hash,
+                            }
+                        )
+
+    for leftover in pending_calls:
+        if leftover["name"] == "read_file":
+            target = _extract_skill_target(leftover["args"])
+            entry = _resolve_skill_from_target(target, skill_index_by_realpath)
+            if entry is not None:
+                _bump_skill(entry, "failed_read", inc_read=1)
+
+    elapsed_ms: int | None = None
+    if has_explicit_elapsed:
+        elapsed_ms = explicit_elapsed_ms
+    elif first_ts is not None and last_ts is not None and last_ts >= first_ts:
+        elapsed_ms = int(round((last_ts - first_ts) * 1000.0))
+
+    return {
+        "session_hash": session_hash,
+        "parent_session_hash": parent_session_hash,
+        "role": role,
+        "model": model,
+        "elapsed_ms": elapsed_ms,
+        "tool_calls": tool_call_count if planner_count > 0 else None,
+        "usage": dict(usage_totals) if has_usage else None,
+        "events": list(skill_stats.values()) + unobserved_events,
+        "children": children,
+    }
+
+
+def parse_agy_stream_json(
+    lines: Sequence[str],
+    skill_index_by_realpath: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Parse headless `agy --print --output-format stream-json` output lines."""
+    pending_calls: list[dict[str, Any]] = []
+    pending_by_id: dict[str, dict[str, Any]] = {}
+    skill_events: dict[tuple[str, str, str], dict[str, Any]] = {}
+    tool_calls = 0
+    has_usage = False
+    usage_totals = {
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+    elapsed_ms: int | None = None
+    model = "unknown"
+    text_parts: list[str] = []
+
+    def _record_ev(entry: Mapping[str, Any], evidence_kind: str) -> None:
+        sid = str(entry.get("skill_id") or "")
+        rev = str(entry.get("skill_revision") or "")
+        tier = str(entry.get("tier") or "")
+        key = (sid, rev, evidence_kind)
+        if key not in skill_events:
+            skill_events[key] = {
+                "skill_id": sid,
+                "skill_revision": rev,
+                "skill_tier": tier,
+                "evidence_kind": evidence_kind,
+                "read_count": 0,
+            }
+        skill_events[key]["read_count"] += 1
+
+    for raw in lines:
+        line = str(raw).strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, Mapping):
+            continue
+
+        if row.get("model"):
+            model = str(row["model"]).strip()
+        for dur_key in ("elapsed_ms", "duration_ms"):
+            if isinstance(row.get(dur_key), (int, float)) and not isinstance(row.get(dur_key), bool):
+                elapsed_ms = int(row[dur_key])
+        if _has_usage_dict(row):
+            has_usage = True
+            u = _extract_agy_usage(row)
+            for k in usage_totals:
+                usage_totals[k] += u[k]
+
+        rtype = str(row.get("type") or "").strip().lower()
+        if rtype in {"text", "assistant", "message", "result"}:
+            msg_text = row.get("text") or row.get("content") or row.get("result")
+            if isinstance(msg_text, str) and msg_text:
+                text_parts.append(msg_text)
+
+        if rtype in {"tool_call", "planner_response"}:
+            calls = row.get("tool_calls") if isinstance(row.get("tool_calls"), list) else [row]
+            for tc in calls:
+                if not isinstance(tc, Mapping):
+                    continue
+                name = str(tc.get("name") or tc.get("tool") or "").strip()
+                if not name:
+                    continue
+                tool_calls += 1
+                args = tc.get("args") if isinstance(tc.get("args"), Mapping) else tc.get("arguments")
+                if not isinstance(args, Mapping):
+                    args = {}
+                tc_id = str(tc.get("id") or tc.get("tool_call_id") or "").strip()
+                obj = {"name": name, "args": args, "id": tc_id}
+                pending_calls.append(obj)
+                if tc_id:
+                    pending_by_id[tc_id] = obj
+        elif rtype in {"tool_result", "generic"}:
+            cid = str(row.get("tool_call_id") or row.get("call_id") or "").strip()
+            paired: dict[str, Any] | None = None
+            if cid and cid in pending_by_id:
+                paired = pending_by_id.pop(cid)
+                if paired in pending_calls:
+                    pending_calls.remove(paired)
+            elif pending_calls:
+                paired = pending_calls.pop(0)
+                if paired.get("id"):
+                    pending_by_id.pop(paired["id"], None)
+            if paired is None:
+                continue
+            status = str(row.get("status") or ("ERROR" if row.get("is_error") else "DONE")).strip().upper()
+            content = str(row.get("content") or row.get("error") or "")
+            if paired["name"] == "read_file":
+                entry = _resolve_skill_from_target(_extract_skill_target(paired["args"]), skill_index_by_realpath)
+                if entry is not None:
+                    if _is_denied_generic(status, content):
+                        _record_ev(entry, "denied_read")
+                    elif status in {"DONE", "OK", "SUCCESS"} and not row.get("is_error"):
+                        _record_ev(entry, "loaded")
+                    else:
+                        _record_ev(entry, "failed_read")
+
+    for leftover in pending_calls:
+        if leftover["name"] == "read_file":
+            entry = _resolve_skill_from_target(_extract_skill_target(leftover["args"]), skill_index_by_realpath)
+            if entry is not None:
+                _record_ev(entry, "failed_read")
+
+    loaded_ids = sorted({ev["skill_id"] for ev in skill_events.values() if ev["evidence_kind"] == "loaded"})
+    return {
+        "model": model,
+        "elapsed_ms": elapsed_ms,
+        "tool_calls": tool_calls,
+        "usage": dict(usage_totals) if has_usage else None,
+        "events": list(skill_events.values()),
+        "loaded_skill_ids": loaded_ids,
+        "assistant_text": "\n".join(text_parts).strip(),
+    }
+
+
+def _lane_skill_outcome(lane: LaneRecord) -> str:
+    status = (lane.status or "").strip().upper()
+    if status in {"DONE", "CLEANED", "DELIVERED", "COMPLETED", "MERGED"}:
+        return "pass"
+    if status in {"BLOCKED_LANE", "FAILED", "BLOCKED", "CANCELLED"}:
+        return "fail"
+    return "unknown"
+
+
+def _flatten_extracted_sessions(node: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    out = [node]
+    for child in node.get("children") or []:
+        out.extend(_flatten_extracted_sessions(child))
+    return out
+
+
+def collect_lane_skill_usage(
+    ledger: FactoryLedger,
+    lane: LaneRecord,
+    *,
+    herdr_agents: Sequence[Mapping[str, Any]] | None = None,
+    agy_brain_dir: Path | None = None,
+    skills_config_path: Path | str | None = None,
+    force: bool = False,
+    home_dir: Path | str | None = None,
+    skill_index_by_realpath: Mapping[str, Mapping[str, Any]] | None = None,
+    source: str = "live",
+) -> int:
+    """Opt-in collection of AGY skill observations and attempt totals for one lane."""
+    if not force and not is_skill_telemetry_enabled(skills_config_path):
+        return 0
+    if ledger.read_only:
+        return 0
+
+    cfg = load_skills_config(skills_config_path)
+    retention_days = int(cfg.get("retention_days") or 30)
+    try:
+        ledger.purge_skill_data(older_than_ts=time.time() - retention_days * 86400.0)
+    except Exception:
+        pass
+
+    try:
+        if skill_index_by_realpath is not None:
+            by_realpath = dict(skill_index_by_realpath)
+            active_skills = list(by_realpath.values())
+        else:
+            ws_dir = Path(lane.worktree_path) if lane.worktree_path and Path(lane.worktree_path).exists() else Path(lane.repo_root)
+            inv = discover_agy_skills(ws_dir, home_dir=home_dir, repo_root=lane.repo_root)
+            by_realpath = inv["by_realpath"]
+            active_skills = inv["active_skills"]
+
+        sessions = discover_agy_sessions_for_lane(
+            lane,
+            herdr_agents=herdr_agents,
+            agy_brain_dir=agy_brain_dir,
+        )
+    except Exception:
+        return 0
+
+    task_hash = _sha256_text(lane.issue_id or lane.lane_id)[:16]
+    run_id = _sha256_text(lane.lane_id)[:16]
+    retry_round = max(0, int(lane.repair_rounds or 0))
+    attempt_id = _sha256_text(f"{lane.lane_id}:{retry_round}")[:16]
+    outcome = _lane_skill_outcome(lane)
+    written = 0
+
+    total_elapsed: int | None = None
+    total_tools: int | None = None
+    total_usage: dict[str, int] | None = None
+    primary_role = "build"
+    primary_model = lane.builder_model or "unknown"
+    any_session = False
+
+    try:
+        for role, items in sorted(sessions.items()):
+            for _sid, transcript_path in items:
+                any_session = True
+                extracted = extract_agy_skill_events(
+                    transcript_path,
+                    by_realpath,
+                    agy_brain_dir=agy_brain_dir,
+                    role=role,
+                )
+                primary_role = role
+                if extracted["model"] and extracted["model"] != "unknown":
+                    primary_model = extracted["model"]
+
+                for sess_node in _flatten_extracted_sessions(extracted):
+                    u = sess_node.get("usage")
+                    if isinstance(u, Mapping):
+                        if total_usage is None:
+                            total_usage = {k: 0 for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens")}
+                        for k in total_usage:
+                            total_usage[k] += int(u.get(k) or 0)
+                    if isinstance(sess_node.get("elapsed_ms"), int):
+                        total_elapsed = (total_elapsed or 0) + int(sess_node["elapsed_ms"])
+                    if isinstance(sess_node.get("tool_calls"), int):
+                        total_tools = (total_tools or 0) + int(sess_node["tool_calls"])
+
+                    sess_u = sess_node.get("usage") if isinstance(sess_node.get("usage"), Mapping) else None
+                    for ev in sess_node.get("events") or []:
+                        ledger.upsert_skill_observation(
+                            task_hash=task_hash,
+                            run_id=run_id,
+                            attempt_id=attempt_id,
+                            retry_round=retry_round,
+                            source=source,
+                            runtime="agy",
+                            role=str(ev.get("role") or sess_node.get("role") or role),
+                            model=str(sess_node.get("model") or primary_model),
+                            session_hash=str(ev.get("session_hash") or sess_node.get("session_hash")),
+                            parent_session_hash=str(ev.get("parent_session_hash") or sess_node.get("parent_session_hash") or ""),
+                            skill_id=str(ev["skill_id"]),
+                            skill_revision=str(ev.get("skill_revision") or ""),
+                            skill_tier=str(ev.get("skill_tier") or ""),
+                            evidence_kind=str(ev["evidence_kind"]),
+                            measurement_status=str(ev.get("measurement_status") or "observed"),
+                            read_count=int(ev.get("read_count") or 0),
+                            outcome=outcome,
+                            elapsed_ms=sess_node.get("elapsed_ms"),
+                            tool_calls=sess_node.get("tool_calls"),
+                            input_tokens=sess_u.get("input_tokens") if sess_u else None,
+                            cache_read_tokens=sess_u.get("cache_read_tokens") if sess_u else None,
+                            cache_write_tokens=sess_u.get("cache_write_tokens") if sess_u else None,
+                            output_tokens=sess_u.get("output_tokens") if sess_u else None,
+                            reasoning_tokens=sess_u.get("reasoning_tokens") if sess_u else None,
+                        )
+                        written += 1
+
+        if any_session:
+            for entry in active_skills:
+                ledger.upsert_skill_observation(
+                    task_hash=task_hash,
+                    run_id=run_id,
+                    attempt_id=attempt_id,
+                    retry_round=retry_round,
+                    source=source,
+                    runtime="agy",
+                    role=primary_role,
+                    model=primary_model,
+                    session_hash=attempt_id,
+                    skill_id=str(entry.get("skill_id") or ""),
+                    skill_revision=str(entry.get("skill_revision") or ""),
+                    skill_tier=str(entry.get("tier") or ""),
+                    evidence_kind="advertised",
+                    measurement_status="observed",
+                    read_count=0,
+                    outcome=outcome,
+                )
+                written += 1
+
+        ledger.upsert_skill_attempt_total(
+            attempt_id=attempt_id,
+            task_hash=task_hash,
+            run_id=run_id,
+            retry_round=retry_round,
+            source=source,
+            runtime="agy",
+            role=primary_role,
+            model=primary_model,
+            measurement_status="observed" if any_session else "unobserved",
+            outcome=outcome,
+            elapsed_ms=total_elapsed,
+            tool_calls=total_tools,
+            input_tokens=total_usage.get("input_tokens") if total_usage else None,
+            cache_read_tokens=total_usage.get("cache_read_tokens") if total_usage else None,
+            cache_write_tokens=total_usage.get("cache_write_tokens") if total_usage else None,
+            output_tokens=total_usage.get("output_tokens") if total_usage else None,
+            reasoning_tokens=total_usage.get("reasoning_tokens") if total_usage else None,
+        )
+    except Exception:
+        return written
+    return written

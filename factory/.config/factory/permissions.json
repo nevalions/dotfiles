@@ -32,6 +32,8 @@
       "command(factory-ctl drain)",
       "command(factory-ctl resume)",
       "command(factory-ctl stats)",
+      "command(factory-ctl skills report)",
+      "command(factory-ctl skills inventory)",
       "command(factory-ctl experiments list)",
       "command(factory-ctl experiments report)",
       "command(factory-ctl agent list)",

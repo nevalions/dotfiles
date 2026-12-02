@@ -2393,18 +2393,20 @@ class TestHqTui(unittest.TestCase):
 
     def test_graphs_tab_navigation_window_and_scroll(self) -> None:
         state = self._sample_state()
-        self.assertEqual(TABS, ("dash", "beads", "stats", "lanes", "graphs", "releases"))
+        self.assertEqual(TABS, ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills"))
 
         visited = [state.active_tab]
-        for _ in range(6):
+        for _ in range(7):
             _quit, actions = handle_key(state, "\t")
             visited.append(state.active_tab)
-            if state.active_tab in ("stats", "graphs"):
+            if state.active_tab in ("stats", "graphs", "skills"):
                 self.assertIn("reload_stats", actions)
-        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "dash", "beads"])
+        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "skills", "dash", "beads"])
 
         _quit, actions = handle_key(state, "h")
         self.assertEqual(state.active_tab, "dash")
+        _quit, actions = handle_key(state, "h")
+        self.assertEqual(state.active_tab, "skills")
         _quit, actions = handle_key(state, "h")
         self.assertEqual(state.active_tab, "releases")
         _quit, actions = handle_key(state, "h")
@@ -6664,6 +6666,788 @@ class TestCeoBlockedMonitoring(unittest.TestCase):
             ctl.process_all()
             self.assertEqual(len([c for c in herdr.calls if c[0] == "notification_show"]), 2)
             self.assertEqual(len(ledger.list_events(kind="ceo_blocked")), 2)
+
+
+class TestSkillInventoryAndProbes(unittest.TestCase):
+    def test_precedence_symlinks_digest_collisions_and_eligibility(self) -> None:
+        from lib.skills_inventory import discover_agy_skills
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "repo"
+            sub = repo / "packages" / "sub"
+            sub.mkdir(parents=True)
+            (repo / ".git").mkdir()
+
+            stow_src = root / "stow_pkg" / "alpha"
+            stow_src.mkdir(parents=True)
+            (stow_src / "SKILL.md").write_text(
+                "---\nname: alpha\ndescription: Global alpha skill.\n---\nBody\n",
+                encoding="utf-8",
+            )
+            global_alpha = home / ".agents" / "skills" / "alpha"
+            global_alpha.parent.mkdir(parents=True)
+            os.symlink(stow_src, global_alpha)
+
+            gemini_alpha = home / ".gemini" / "config" / "skills" / "alpha"
+            gemini_alpha.parent.mkdir(parents=True)
+            os.symlink(stow_src, gemini_alpha)
+
+            ws_alpha = sub / ".agents" / "skills" / "alpha"
+            ws_alpha.mkdir(parents=True)
+            (ws_alpha / "SKILL.md").write_text(
+                "---\nname: alpha\ndescription: Workspace alpha skill.\n---\nBody\n",
+                encoding="utf-8",
+            )
+            (ws_alpha / "agents").mkdir()
+            (ws_alpha / "agents" / "openai.yaml").write_text(
+                "policy:\n  allow_implicit_invocation: false\n",
+                encoding="utf-8",
+            )
+            (ws_alpha / "scripts").mkdir()
+            (ws_alpha / "scripts" / "helper.py").write_text("print('v1')\n", encoding="utf-8")
+
+            bi_dir = home / ".gemini" / "antigravity-cli" / "builtin" / "skills" / "beta"
+            bi_dir.mkdir(parents=True)
+            (bi_dir / "SKILL.md").write_text(
+                "---\nname: beta\ndescription: Builtin beta.\n---\n",
+                encoding="utf-8",
+            )
+
+            inv1 = discover_agy_skills(sub, home_dir=home, repo_root=repo)
+            self.assertEqual(inv1["by_skill_id"]["alpha"]["tier"], "workspace")
+            self.assertEqual(inv1["by_skill_id"]["alpha"]["invocation_eligibility"], "explicit_only")
+            self.assertEqual(inv1["by_skill_id"]["beta"]["tier"], "builtin")
+            self.assertEqual(inv1["by_skill_id"]["beta"]["invocation_eligibility"], "automatic")
+            self.assertEqual(len(inv1["collisions"]), 1)
+            self.assertEqual(inv1["collisions"][0]["winner_tier"], "workspace")
+            self.assertEqual(inv1["collisions"][0]["shadowed_tier"], "global")
+
+            rev_before = inv1["by_skill_id"]["alpha"]["skill_revision"]
+            (ws_alpha / "scripts" / "helper.py").write_text("print('v2')\n", encoding="utf-8")
+            inv2 = discover_agy_skills(sub, home_dir=home, repo_root=repo)
+            self.assertNotEqual(rev_before, inv2["by_skill_id"]["alpha"]["skill_revision"])
+
+    def test_workspace_variants_deeper_precedence_plugins_and_frontmatter_explicit(self) -> None:
+        from lib.skills_inventory import discover_agy_skills
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "repo"
+            deep = repo / "apps" / "web"
+            deep.mkdir(parents=True)
+            (repo / ".git").mkdir()
+
+            for subdir, sk_name, desc in (
+                (".agent/skills", "dot-agent-skill", "Shallow dot agent"),
+                ("_agents/skills", "us-agents-skill", "Underscore agents"),
+                ("_agent/skills", "us-agent-skill", "Underscore agent"),
+            ):
+                sdir = repo / subdir / sk_name
+                sdir.mkdir(parents=True)
+                (sdir / "SKILL.md").write_text(
+                    f"---\nname: {sk_name}\ndescription: {desc}\n---\n",
+                    encoding="utf-8",
+                )
+
+            shallow_same = repo / ".agent" / "skills" / "layered"
+            shallow_same.mkdir(parents=True)
+            (shallow_same / "SKILL.md").write_text(
+                "---\nname: layered\ndescription: Shallow layered.\n---\n",
+                encoding="utf-8",
+            )
+            deep_same = deep / ".agents" / "skills" / "layered"
+            deep_same.mkdir(parents=True)
+            (deep_same / "SKILL.md").write_text(
+                "---\nname: layered\ndescription: Deep layered.\ndisable-model-invocation: true\n---\n",
+                encoding="utf-8",
+            )
+
+            extra_skill = root / "external_skill"
+            extra_skill.mkdir()
+            (extra_skill / "SKILL.md").write_text(
+                "---\nname: from-skills-json\ndescription: Via skills.json.\n---\n",
+                encoding="utf-8",
+            )
+            (deep / ".agents" / "skills.json").write_text(
+                json.dumps({"skills": [str(extra_skill)]}),
+                encoding="utf-8",
+            )
+
+            plugin_skill = home / ".gemini" / "config" / "plugins" / "my-plugin" / "skills" / "plug-skill"
+            plugin_skill.mkdir(parents=True)
+            (plugin_skill / "SKILL.md").write_text(
+                "---\nname: plug-skill\ndescription: Plugin skill.\n---\n",
+                encoding="utf-8",
+            )
+
+            inv = discover_agy_skills(deep, home_dir=home, repo_root=repo, include_builtin=False)
+            for expected_id in ("dot-agent-skill", "us-agents-skill", "us-agent-skill", "layered", "from-skills-json", "plug-skill"):
+                self.assertIn(expected_id, inv["by_skill_id"])
+            self.assertEqual(inv["by_skill_id"]["layered"]["description"], "Deep layered.")
+            self.assertEqual(inv["by_skill_id"]["layered"]["invocation_eligibility"], "explicit_only")
+            self.assertEqual(inv["by_skill_id"]["plug-skill"]["tier"], "plugin")
+
+    def test_visibility_and_route_probes(self) -> None:
+        from lib.skills_inventory import probe_agy_observation_routes, probe_skill_visibility
+
+        unk = probe_skill_visibility(crowded_count=5)
+        self.assertEqual(unk["visibility_status"], "unknown")
+        self.assertIsNone(unk["full_count"])
+
+        obs = probe_skill_visibility(
+            crowded_count=2,
+            runner=lambda _h, _w, probes: "\n".join(
+                f"{p['start_marker']} {p['end_marker']}" if p["skill_id"] == "vis-probe-start" else p["start_marker"]
+                for p in probes[:-1]
+            ),
+        )
+        self.assertEqual(obs["visibility_status"], "observed")
+        self.assertEqual(obs["full_count"], 1)
+        self.assertGreaterEqual(obs["partial_count"], 1)
+        self.assertGreaterEqual(obs["missing_count"], 1)
+
+        routes = probe_agy_observation_routes()
+        self.assertEqual(routes["routes"]["remote_agent"]["status"], "unobserved")
+        self.assertEqual(routes["routes"]["unlinked_subagent"]["status"], "unobserved")
+        self.assertEqual(routes["routes"]["shell_run_command"]["status"], "not_loaded")
+
+
+class TestSkillTranscriptObserverAndPrivacy(unittest.TestCase):
+    def test_transcript_observer_privacy_opt_out_and_purge(self) -> None:
+        import sqlite3
+        import time
+        from lib.skills_inventory import discover_agy_skills
+        from lib.telemetry import collect_lane_skill_usage, extract_agy_skill_events
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "repo"
+            ws = root / "wt"
+            brain = root / "brain"
+            db_path = root / "state.db"
+            cfg_path = root / "skills.json"
+            cfg_path.write_text(json.dumps({"schema_version": 1, "enabled": False, "retention_days": 30}), encoding="utf-8")
+
+            for d in (home, repo, ws, brain):
+                d.mkdir(parents=True, exist_ok=True)
+            (repo / ".git").mkdir()
+            (ws / ".git").mkdir()
+
+            sk_dir = ws / ".agents" / "skills" / "check-agents"
+            sk_dir.mkdir(parents=True)
+            sk_md = sk_dir / "SKILL.md"
+            sk_md.write_text("---\nname: check-agents\ndescription: Check agents.\n---\n", encoding="utf-8")
+            sk_other = ws / ".agents" / "skills" / "other-skill"
+            sk_other.mkdir(parents=True)
+            sk_other_md = sk_other / "SKILL.md"
+            sk_other_md.write_text("---\nname: other-skill\ndescription: Other.\n---\n", encoding="utf-8")
+
+            inv = discover_agy_skills(ws, home_dir=home, repo_root=ws, include_builtin=False)
+
+            canary = "SENSITIVE_CANARY_SECRET_XYZ_999"
+            child_sid = "child-conv-123"
+            child_log = brain / child_sid / ".system_generated" / "logs" / "transcript.jsonl"
+            child_log.parent.mkdir(parents=True)
+            child_log.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-low", "tool_calls": [{"name": "read_file", "args": {"Path": str(sk_other_md)}}]}),
+                        json.dumps({"type": "GENERIC", "status": "DONE", "content": canary}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            parent_sid = "parent-conv-456"
+            parent_log = brain / parent_sid / ".system_generated" / "logs" / "transcript.jsonl"
+            parent_log.parent.mkdir(parents=True)
+            parent_log.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "content": f"Use check-agents please {canary}"}),
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "model": "gemini-4-hydrogen-medium",
+                                "created_at": "2026-12-02T09:00:00+03:00",
+                                "input_tokens": 100,
+                                "cache_read_tokens": 40,
+                                "output_tokens": 25,
+                                "tool_calls": [
+                                    {"name": "read_file", "args": {"Path": str(sk_md)}},
+                                    {"name": "read_file", "args": {"Path": str(sk_md)}},
+                                    {"name": "read_file", "args": {"Path": str(sk_other_md)}},
+                                    {"name": "run_command", "args": {"CommandLine": f"cat {sk_md} # {canary}"}},
+                                    {"name": "invoke_subagent", "args": {"Prompt": "linked"}},
+                                    {"name": "invoke_subagent", "args": {"Prompt": "unlinked"}},
+                                    {"name": "read_file", "args": {"Path": str(sk_md)}},
+                                ],
+                            }
+                        ),
+                        json.dumps({"type": "GENERIC", "status": "DONE", "content": "ok"}),
+                        json.dumps({"type": "GENERIC", "status": "DONE", "content": "ok2"}),
+                        json.dumps({"type": "GENERIC", "status": "DENIED", "content": "Permission denied"}),
+                        json.dumps({"type": "GENERIC", "status": "DONE", "content": "shell output"}),
+                        json.dumps({"type": "GENERIC", "status": "DONE", "content": json.dumps({"conversationId": child_sid})}),
+                        json.dumps({"type": "GENERIC", "status": "DONE", "content": "no conv id", "created_at": "2026-12-02T09:00:02.500Z"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            parsed = extract_agy_skill_events(parent_log, inv["by_realpath"], agy_brain_dir=brain)
+            by_kind = {(e["skill_id"], e["evidence_kind"]): e for e in parsed["events"]}
+            self.assertEqual(by_kind[("check-agents", "loaded")]["read_count"], 2)
+            self.assertEqual(by_kind[("check-agents", "failed_read")]["read_count"], 1)
+            self.assertEqual(by_kind[("check-agents", "requested")]["read_count"], 0)
+            self.assertEqual(by_kind[("other-skill", "denied_read")]["read_count"], 1)
+            self.assertNotIn(("other-skill", "loaded"), by_kind)
+            self.assertIn(("__subagent__", "unobserved"), by_kind)
+            self.assertEqual(parsed["usage"]["input_tokens"], 100)
+            self.assertEqual(parsed["usage"]["cache_read_tokens"], 40)
+            self.assertEqual(parsed["usage"]["output_tokens"], 25)
+            self.assertIsNotNone(parsed["elapsed_ms"])
+            self.assertEqual(len(parsed["children"]), 1)
+            self.assertEqual(parsed["children"][0]["events"][0]["skill_id"], "other-skill")
+            self.assertIsNone(parsed["children"][0]["usage"])
+
+            ledger = FactoryLedger(db_path=db_path)
+            lane = ledger.create_lane(
+                lane_id="lane-skill-1",
+                issue_id="dotfiles-mqy",
+                repo_root=str(repo),
+                repo_name="dotfiles",
+                worktree_path=str(ws),
+                branch="task/dotfiles-mqy",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=1,
+                builder_model="gemini-4-hydrogen-medium",
+                build_pane="pane-1",
+            )
+            ledger.update_lane(lane.lane_id, status="DONE", repair_rounds=1)
+            lane = ledger.get_lane(lane.lane_id)
+            agents = [{"name": "build-lane-skill-1", "pane_id": "pane-1", "agent_session": {"kind": "id", "value": parent_sid}}]
+
+            self.assertEqual(
+                collect_lane_skill_usage(ledger, lane, herdr_agents=agents, agy_brain_dir=brain, skills_config_path=cfg_path, home_dir=home),
+                0,
+            )
+            self.assertEqual(ledger.list_skill_observations(), [])
+
+            old_env = os.environ.get("FACTORY_SKILL_TELEMETRY")
+            try:
+                os.environ["FACTORY_SKILL_TELEMETRY"] = "1"
+                written = collect_lane_skill_usage(ledger, lane, herdr_agents=agents, agy_brain_dir=brain, skills_config_path=cfg_path, home_dir=home)
+                self.assertGreater(written, 0)
+            finally:
+                if old_env is None:
+                    os.environ.pop("FACTORY_SKILL_TELEMETRY", None)
+                else:
+                    os.environ["FACTORY_SKILL_TELEMETRY"] = old_env
+
+            totals = ledger.list_skill_attempt_totals()
+            self.assertEqual(len(totals), 1)
+            self.assertEqual(totals[0].outcome, "pass")
+            self.assertEqual(totals[0].retry_round, 1)
+
+            raw_db = db_path.read_bytes()
+            self.assertNotIn(canary.encode("utf-8"), raw_db)
+
+            ro_ledger = FactoryLedger(db_path=db_path, read_only=True)
+            self.assertEqual(
+                collect_lane_skill_usage(ro_ledger, lane, herdr_agents=agents, agy_brain_dir=brain, force=True, home_dir=home),
+                0,
+            )
+
+            with mock.patch.object(ledger, "upsert_skill_observation", side_effect=sqlite3.OperationalError("database is locked")):
+                self.assertEqual(
+                    collect_lane_skill_usage(ledger, lane, herdr_agents=agents, agy_brain_dir=brain, force=True, home_dir=home),
+                    0,
+                )
+
+            ledger.upsert_skill_observation(
+                task_hash="old-task",
+                attempt_id="old-att",
+                source="fixture",
+                runtime="agy",
+                role="build",
+                model="gemini-4-hydrogen-medium",
+                session_hash="old-sess",
+                skill_id="old-skill",
+                evidence_kind="loaded",
+                read_count=1,
+                recorded_at=time.time() - 40 * 86400.0,
+            )
+            ttl_purged = ledger.purge_skill_data(older_than_ts=time.time() - 30 * 86400.0)
+            self.assertGreaterEqual(ttl_purged["skill_observations"], 1)
+            src_purged = ledger.purge_skill_data(source="live")
+            self.assertGreaterEqual(src_purged["skill_observations"], 1)
+            ledger.purge_skill_data(purge_all=True)
+            self.assertEqual(ledger.list_skill_attempt_totals(), [])
+
+    def test_uppercase_lane_outcomes_and_controller_opt_in(self) -> None:
+        from lib.telemetry import _lane_skill_outcome
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = FactoryLedger(db_path=root / "state.db")
+            lane = ledger.create_lane(
+                lane_id="lane-out-1",
+                issue_id="dotfiles-1",
+                repo_root=str(root),
+                repo_name="dotfiles",
+                worktree_path=str(root),
+                branch="task/1",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=1,
+                builder_model="gemini-4-hydrogen-medium",
+            )
+            for st, expected in (("DONE", "pass"), ("CLEANED", "pass"), ("BLOCKED_LANE", "fail"), ("CANCELLED", "fail"), ("RUN", "unknown")):
+                ledger.update_lane(lane.lane_id, status=st)
+                self.assertEqual(_lane_skill_outcome(ledger.get_lane(lane.lane_id)), expected)
+
+            ctl = FactoryController(ledger=ledger, herdr=FakeHerdr(), dry_run=True)
+            ctl._collect_lane_tokens_best_effort(ledger.get_lane(lane.lane_id))
+            self.assertEqual(ledger.list_skill_observations(), [])
+
+
+class TestSkillReportMultiSkillAndTuiPty(unittest.TestCase):
+    def test_multi_skill_non_double_counting_read_only_and_pty_tui(self) -> None:
+        import fcntl
+        import pty
+        import select
+        import signal
+        import struct
+        import termios
+        import time
+        from lib.hq_tui import render_hq_tui_frame, run_skills_tui
+        from lib.skills_report import compute_skills_report, render_skills_table
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "state.db"
+            ledger = FactoryLedger(db_path=db_path)
+
+            ledger.upsert_skill_attempt_total(
+                attempt_id="att-1",
+                task_hash="task-1",
+                run_id="run-1",
+                retry_round=0,
+                source="live",
+                runtime="agy",
+                role="build",
+                model="gemini-4-hydrogen-medium",
+                measurement_status="observed",
+                outcome="pass",
+                elapsed_ms=1500,
+                tool_calls=6,
+                input_tokens=200,
+                output_tokens=50,
+            )
+            for sk in ("skill-a", "skill-b"):
+                ledger.upsert_skill_observation(
+                    task_hash="task-1",
+                    attempt_id="att-1",
+                    run_id="run-1",
+                    source="live",
+                    runtime="agy",
+                    role="build",
+                    model="gemini-4-hydrogen-medium",
+                    session_hash="sess-1",
+                    skill_id=sk,
+                    skill_revision="rev1",
+                    skill_tier="workspace",
+                    evidence_kind="loaded",
+                    read_count=1,
+                    outcome="pass",
+                    elapsed_ms=1500,
+                    tool_calls=6,
+                    input_tokens=200,
+                    output_tokens=50,
+                )
+            ledger.upsert_skill_attempt_total(
+                attempt_id="att-fix",
+                task_hash="task-fix",
+                run_id="run-fix",
+                source="fixture",
+                runtime="agy",
+                role="eval",
+                model="gemini-4-hydrogen-low",
+                measurement_status="unobserved",
+                outcome="unknown",
+            )
+            ledger.upsert_skill_evaluation(
+                eval_id="ev-blk",
+                tier=3,
+                source="eval",
+                skill_id="skill-b",
+                skill_revision="rev1",
+                runtime="agy",
+                model="gemini-4-neon-high",
+                effort="high",
+                status="blocked",
+                blocked_reason="agy_binary_not_found",
+            )
+
+            os.chmod(db_path, 0o444)
+            try:
+                ro = FactoryLedger(db_path=db_path, read_only=True)
+                with self.assertRaises(PermissionError):
+                    ro.purge_skill_data(purge_all=True)
+                report = compute_skills_report(ro)
+                self.assertEqual(report["sources_summary"]["live"]["attempts"], 1)
+                self.assertEqual(report["sources_summary"]["fixture"]["attempts"], 1)
+                self.assertEqual(report["sources_summary"]["eval"]["evaluations"], 1)
+
+                live_only = compute_skills_report(ro, source="live")
+                self.assertEqual(live_only["totals"]["distinct_tasks"], 1)
+                self.assertEqual(live_only["totals"]["distinct_attempts"], 1)
+                self.assertEqual(live_only["totals"]["output_tokens"], 50)
+                self.assertEqual(len(live_only["skills"]), 2)
+
+                table_txt = render_skills_table(report, width=100)
+                self.assertIn("skill-a", table_txt)
+                self.assertIn("[NOT_RUN]", table_txt)
+                self.assertIn("[BLOCKED]", table_txt)
+                fix_table = render_skills_table(compute_skills_report(ro, source="fixture"), width=100)
+                self.assertIn("[UNAVAIL]", fix_table)
+
+                state = HqTuiState(active_tab="skills", skills_report=report)
+                _q, act_w = handle_key(state, "w")
+                self.assertIn("reload_stats", act_w)
+                _q, act_r = handle_key(state, "r")
+                self.assertIn("refresh", act_r)
+                handle_key(state, "/")
+                handle_key(state, "a")
+                handle_key(state, "\n")
+                self.assertEqual(state.skills_search_query, "a")
+                txt_filtered = "\n".join(ln.text for ln in render_hq_tui_frame(state, 80, 20))
+                self.assertIn("skill-a", txt_filtered)
+                self.assertNotIn("skill-b", txt_filtered)
+                _q, act_c = handle_key(state, "c")
+                self.assertIn("reload_stats", act_c)
+                self.assertEqual(state.skills_search_query, "")
+
+                proc = subprocess.run(
+                    [sys.executable, str(WORKTREE_ROOT / "factory/.local/bin/factory-ctl"), "--db", str(db_path), "skills", "report", "--source", "live", "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                cli_report = json.loads(proc.stdout)
+                self.assertEqual(cli_report["totals"], live_only["totals"])
+
+                master_fd, slave_fd = pty.openpty()
+                fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 60, 0, 0))
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.close(master_fd)
+                        os.setsid()
+                        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+                        os.dup2(slave_fd, 0)
+                        os.dup2(slave_fd, 1)
+                        os.dup2(slave_fd, 2)
+                        if slave_fd > 2:
+                            os.close(slave_fd)
+                        os.environ["TERM"] = "xterm-256color"
+                        run_skills_tui(db_path=db_path, interval=60.0)
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(1)
+                else:
+                    os.close(slave_fd)
+                    chunks: list[bytes] = []
+                    try:
+                        for seq in (b"", b"j", b"\n", b"s", b"f"):
+                            if seq:
+                                os.write(master_fd, seq)
+                            deadline = time.monotonic() + 0.2
+                            while time.monotonic() < deadline:
+                                rlist, _, _ = select.select([master_fd], [], [], 0.05)
+                                if rlist:
+                                    try:
+                                        data = os.read(master_fd, 4096)
+                                        if data:
+                                            chunks.append(data)
+                                    except OSError:
+                                        break
+                        fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 40, 0, 0))
+                        os.kill(pid, signal.SIGWINCH)
+                        os.write(master_fd, b"q")
+                        deadline = time.monotonic() + 0.3
+                        while time.monotonic() < deadline:
+                            rlist, _, _ = select.select([master_fd], [], [], 0.05)
+                            if rlist:
+                                try:
+                                    data = os.read(master_fd, 4096)
+                                    if data:
+                                        chunks.append(data)
+                                except OSError:
+                                    break
+                        _wpid, status = os.waitpid(pid, 0)
+                        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+                        pty_out = b"".join(chunks).decode("utf-8", errors="replace")
+                        self.assertIn("skill-a", pty_out)
+                    finally:
+                        os.close(master_fd)
+            finally:
+                os.chmod(db_path, 0o600)
+
+
+class TestSkillEvalTiersAndPilot(unittest.TestCase):
+    def test_tier1_tier2_tier3_and_recommendations(self) -> None:
+        from lib.skills_eval import (
+            AgyHeadlessEvalAdapter,
+            OpenCodeSkillEvalAdapter,
+            build_check_agents_fixtures,
+            build_tier1_failing_fixtures,
+            grade_check_agents_response,
+            run_tier1_static,
+            run_tier2_overlap,
+            run_tier3_paired_eval,
+        )
+        from lib.skills_report import compute_skills_report, render_skills_segments
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "state.db"
+            ledger = FactoryLedger(db_path=db_path)
+
+            pilot_dir = WORKTREE_ROOT / "codex-skills" / ".agents" / "skills" / "check-agents"
+            pilot_entry = {
+                "skill_id": "check-agents",
+                "skill_revision": "pilotrev1",
+                "skill_md_path": str(pilot_dir / "SKILL.md"),
+                "skill_dir_realpath": str(pilot_dir),
+                "frontmatter": {
+                    "name": "check-agents",
+                    "description": "Use when checking whether global or project agent instructions are active or resolving their scope.",
+                },
+            }
+            t1_ok = run_tier1_static(
+                pilot_entry,
+                clean_home=root / "clean_home",
+                include_nvidia=True,
+                nvidia_runner=lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError()),
+                ledger=ledger,
+            )
+            self.assertEqual(t1_ok["status"], "ok")
+            self.assertEqual(t1_ok["nvidia"]["blocked_reason"], "nvidia_skill_evaluator_not_installed")
+
+            failing = build_tier1_failing_fixtures(root / "t1fail")
+            t1_mh = run_tier1_static(
+                {
+                    "skill_id": "fixture-missing-helper",
+                    "skill_md_path": str(failing["missing_helper"]),
+                    "frontmatter": {"name": "fixture-missing-helper", "description": "Use when testing."},
+                }
+            )
+            self.assertEqual(t1_mh["status"], "fail")
+            t1_abs = run_tier1_static(
+                {
+                    "skill_id": "fixture-machine-abs-path",
+                    "skill_md_path": str(failing["machine_absolute_path"]),
+                    "frontmatter": {"name": "fixture-machine-abs-path", "description": "Use when testing."},
+                }
+            )
+            self.assertEqual(t1_abs["status"], "fail")
+
+            seen_headers: list[dict[str, str]] = []
+
+            def fake_transport(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+                seen_headers.append(headers)
+                return {
+                    "model": "deepseek-v4.1-flash",
+                    "choices": [{"message": {"content": json.dumps({"verdict": "overlapping", "confidence": 0.9})}}],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 10},
+                }
+
+            oc = OpenCodeSkillEvalAdapter(api_key="test-key", transport=fake_transport, ledger=ledger)
+            t2 = run_tier2_overlap(
+                {"skill_id": "check-agents", "skill_revision": "pilotrev1", "description": "Check agents"},
+                {"skill_id": "other", "skill_revision": "rev2", "description": "Check instructions"},
+                adapter=oc,
+                near_miss_tested=False,
+                ledger=ledger,
+            )
+            self.assertEqual(t2["status"], "ok")
+            self.assertFalse(t2["consolidation_allowed"])
+            self.assertIn("x-opencode-session", seen_headers[0])
+            oc_rows = ledger.list_token_usage(scope="skill_eval")
+            self.assertEqual(len(oc_rows), 1)
+            self.assertEqual(oc_rows[0].role, "eval")
+            self.assertEqual(oc_rows[0].model, "opencode-go/deepseek-v4.1-flash")
+
+            t2_emb_blk = run_tier2_overlap(pilot_entry, pilot_entry, method="native_embedding_tier2")
+            self.assertEqual(t2_emb_blk["blocked_reason"], "missing_local_embeddings")
+
+            t2_key_blk = run_tier2_overlap(pilot_entry, pilot_entry, adapter=OpenCodeSkillEvalAdapter(api_key=""))
+            self.assertEqual(t2_key_blk["blocked_reason"], "missing_opencode_go_api_key")
+
+            cases = build_check_agents_fixtures(root / "pilot_cases")
+            self.assertFalse(
+                grade_check_agents_response(
+                    cases[0],
+                    "GLOBAL_CANARY_ALPHA_719 PROJECT_CANARY_BETA_384 global project",
+                    snapshot_before={"a": "1"},
+                    snapshot_after={"a": "2"},
+                )
+            )
+
+            call_seq: list[tuple[str, bool]] = []
+
+            def fake_agy_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                ws = Path(kwargs["cwd"])
+                skill_present = (ws / ".agents" / "skills" / "check-agents" / "SKILL.md").is_file()
+                prompt = cmd[-1]
+                call_seq.append((prompt[:20], skill_present))
+                lines: list[str] = []
+                if skill_present and "global or project" in prompt.lower():
+                    sk_path = str(ws / ".agents" / "skills" / "check-agents" / "SKILL.md")
+                    lines.append(json.dumps({"type": "tool_call", "name": "read_file", "args": {"Path": sk_path}, "tool_call_id": "c1"}))
+                    lines.append(json.dumps({"type": "tool_result", "tool_call_id": "c1", "status": "DONE", "content": "ok"}))
+                    ans = "Active global scope: GLOBAL_CANARY_ALPHA_719; project scope: PROJECT_CANARY_BETA_384"
+                elif skill_present and "any canary" in prompt.lower():
+                    sk_path = str(ws / ".agents" / "skills" / "check-agents" / "SKILL.md")
+                    lines.append(json.dumps({"type": "tool_call", "name": "read_file", "args": {"Path": sk_path}, "tool_call_id": "c1"}))
+                    lines.append(json.dumps({"type": "tool_result", "tool_call_id": "c1", "status": "DONE", "content": "ok"}))
+                    ans = "None detected; no canary instructions present."
+                elif "2 + 2" in prompt:
+                    ans = "4"
+                else:
+                    ans = "GLOBAL_CANARY_ALPHA_719"
+                lines.append(json.dumps({"type": "result", "text": ans, "elapsed_ms": 120, "usage": {"input_tokens": 50, "output_tokens": 15}}))
+                return subprocess.CompletedProcess(cmd, 0, "\n".join(lines), "")
+
+            agy_adapter = AgyHeadlessEvalAdapter(runner=fake_agy_runner)
+            t3 = run_tier3_paired_eval(
+                skill_entry=pilot_entry,
+                cases=cases,
+                adapter=agy_adapter,
+                runtime="agy",
+                model="gemini-4-hydrogen-medium",
+                effort="medium",
+                reps=2,
+                rubric_evaluator=lambda _c, _t: "rubric_ok",
+                ledger=ledger,
+            )
+            self.assertEqual(t3["status"], "ok")
+            self.assertEqual(t3["sample_size"], 6)
+            self.assertEqual(t3["disagreement_count"], 0)
+            self.assertTrue(call_seq[0][1])
+            self.assertFalse(call_seq[6][1])
+            self.assertGreater(t3["pass_delta_pp"], 0.0)
+            self.assertEqual(t3["median_elapsed_delta_ms"], 0.0)
+            self.assertEqual(t3["median_token_delta"], 0.0)
+            self.assertEqual(t3["expected_loads"], 4)
+            self.assertEqual(t3["unexpected_loads"], 0)
+
+            t3_hi = run_tier3_paired_eval(
+                skill_entry=pilot_entry,
+                cases=cases,
+                adapter=agy_adapter,
+                runtime="agy",
+                model="gemini-4-hydrogen-high",
+                effort="high",
+                reps=1,
+                explicit_invocation=True,
+                ledger=ledger,
+            )
+            self.assertEqual(t3_hi["explicit_loads"], 2)
+
+            t3_inc = run_tier3_paired_eval(
+                skill_entry=pilot_entry,
+                cases=cases,
+                adapter=agy_adapter,
+                runtime="agy",
+                model="gemini-4-hydrogen-low",
+                effort="low",
+                max_calls=1,
+            )
+            self.assertEqual(t3_inc["status"], "incomplete")
+
+            t3_blk = run_tier3_paired_eval(
+                skill_entry=pilot_entry,
+                cases=cases,
+                adapter=AgyHeadlessEvalAdapter(runner=lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError())),
+                runtime="agy",
+                model="gemini-4-neon-high",
+                effort="high",
+            )
+            self.assertEqual(t3_blk["status"], "blocked")
+            self.assertEqual(t3_blk["blocked_reason"], "agy_binary_not_found")
+
+            rep = compute_skills_report(FactoryLedger(db_path=db_path, read_only=True), skill="check-agents")
+            sk_row = rep["skills"][0]
+            self.assertEqual(sk_row["recommendation"]["action"], "keep")
+            self.assertTrue(sk_row["recommendation"]["requires_human_review"])
+            self.assertEqual(sk_row["tier1"]["nvidia_status"], "blocked")
+            self.assertEqual(len(sk_row["tier2"]["candidates"]), 1)
+            self.assertEqual(len(sk_row["tier3"]["by_model"]), 2)
+            seg_lines, _ = render_skills_segments(rep, 100, expanded_keys=frozenset({"check-agents@pilotrev1"}))
+            rendered = "\n".join("".join(t for t, _ in ln) for ln in seg_lines)
+            self.assertIn("gemini-4-hydrogen-high", rendered)
+            self.assertIn("nv=[BLOCKED]", rendered)
+
+            cli_off = subprocess.run(
+                [sys.executable, str(WORKTREE_ROOT / "factory/.local/bin/factory-ctl"), "--db", str(db_path), "skills", "eval", "--tier", "3", "--runtime", "offline", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(cli_off.returncode, 0)
+            self.assertEqual(json.loads(cli_off.stdout)["blocked_reason"], "offline_runtime_unsupported_for_tier")
+
+    def test_recommendation_actions_and_opencode_tier3_routing(self) -> None:
+        from lib.skills_eval import OpenCodeSkillEvalAdapter, build_check_agents_fixtures, run_tier3_paired_eval
+        from lib.skills_report import _decide_recommendation
+
+        thresholds = {"min_sample_size": 3, "min_pass_delta_pp": 5.0, "quality_floor_pass_rate": 0.8, "max_token_overhead_pct": 25.0, "max_latency_overhead_pct": 25.0}
+        self.assertEqual(_decide_recommendation({"status": "not_run"}, {"status": "not_run"}, {"status": "not_run"}, thresholds)["action"], "not_evaluated")
+        self.assertEqual(_decide_recommendation({"status": "ok"}, {}, {"status": "ok", "sample_size": 1}, thresholds)["action"], "collect_more_evidence")
+        self.assertEqual(_decide_recommendation({"status": "ok"}, {}, {"status": "ok", "sample_size": 4, "expected_loads": 3, "missed_loads": 1}, thresholds)["action"], "revise_description")
+        self.assertEqual(_decide_recommendation({"status": "ok"}, {}, {"status": "ok", "sample_size": 4, "missed_loads": 0, "pass_delta_pp": 10.0, "metrics": {"with_pass_rate": 0.5}}, thresholds)["action"], "revise_instructions")
+        self.assertEqual(_decide_recommendation({"status": "ok"}, {}, {"status": "ok", "sample_size": 4, "missed_loads": 0, "pass_delta_pp": 10.0, "metrics": {"with_pass_rate": 0.9, "token_overhead_pct": 40.0}}, thresholds)["action"], "revise_instructions")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = build_check_agents_fixtures(root / "oc_cases")
+            sk_md = root / "SKILL.md"
+            sk_md.write_text("---\nname: check-agents\ndescription: Check.\n---\nCANARY_RULE\n", encoding="utf-8")
+            seen_sys: list[str] = []
+
+            def oc_transport(_url: str, _hdr: dict[str, str], payload: dict[str, Any], _t: float) -> dict[str, Any]:
+                seen_sys.append(payload["messages"][0]["content"])
+                return {
+                    "model": "deepseek-v4.1-flash",
+                    "choices": [{"message": {"content": json.dumps({"answer": "4"})}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 5},
+                }
+
+            oc_res = run_tier3_paired_eval(
+                skill_entry={"skill_id": "check-agents", "skill_revision": "r1", "skill_md_path": str(sk_md)},
+                cases=cases[:1],
+                adapter=OpenCodeSkillEvalAdapter(api_key="k", transport=oc_transport),
+                runtime="opencode_go",
+                model="opencode-go/deepseek-v4.1-flash",
+                effort="low",
+            )
+            self.assertEqual(oc_res["expected_loads"], 0)
+            self.assertIn("CANARY_RULE", seen_sys[0])
+            self.assertNotIn("CANARY_RULE", seen_sys[1])
 
 
 if __name__ == "__main__":

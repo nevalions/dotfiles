@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "retention_days": 30,
+  "thresholds": {
+    "min_sample_size": 3,
+    "min_pass_delta_pp": 5.0,
+    "max_token_overhead_pct": 25.0,
+    "max_latency_overhead_pct": 25.0,
+    "quality_floor_pass_rate": 0.8
+  }
+}

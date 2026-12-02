@@ -5,10 +5,12 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import time
-from collections.abc import Iterator
+import urllib.parse
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -170,6 +172,89 @@ CREATE TABLE IF NOT EXISTS releases (
     completed_at REAL
 );
 
+CREATE TABLE IF NOT EXISTS skill_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_hash TEXT NOT NULL,
+    run_id TEXT NOT NULL DEFAULT '',
+    attempt_id TEXT NOT NULL,
+    retry_round INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    runtime TEXT NOT NULL,
+    role TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL DEFAULT '',
+    session_hash TEXT NOT NULL,
+    parent_session_hash TEXT NOT NULL DEFAULT '',
+    skill_id TEXT NOT NULL,
+    skill_revision TEXT NOT NULL DEFAULT '',
+    skill_tier TEXT NOT NULL DEFAULT '',
+    evidence_kind TEXT NOT NULL,
+    measurement_status TEXT NOT NULL DEFAULT 'observed',
+    read_count INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT NOT NULL DEFAULT 'unknown',
+    elapsed_ms INTEGER,
+    tool_calls INTEGER,
+    input_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    output_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    recorded_at REAL NOT NULL,
+    UNIQUE(attempt_id, session_hash, skill_id, skill_revision, evidence_kind)
+);
+
+CREATE TABLE IF NOT EXISTS skill_attempt_totals (
+    attempt_id TEXT PRIMARY KEY,
+    task_hash TEXT NOT NULL,
+    run_id TEXT NOT NULL DEFAULT '',
+    retry_round INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    runtime TEXT NOT NULL,
+    role TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL DEFAULT '',
+    measurement_status TEXT NOT NULL DEFAULT 'observed',
+    outcome TEXT NOT NULL DEFAULT 'unknown',
+    elapsed_ms INTEGER,
+    tool_calls INTEGER,
+    input_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    output_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    recorded_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS skill_evaluations (
+    eval_id TEXT PRIMARY KEY,
+    tier INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    skill_id TEXT NOT NULL,
+    skill_revision TEXT NOT NULL DEFAULT '',
+    peer_skill_id TEXT NOT NULL DEFAULT '',
+    peer_skill_revision TEXT NOT NULL DEFAULT '',
+    runtime TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL DEFAULT '',
+    method TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    blocked_reason TEXT NOT NULL DEFAULT '',
+    verdict TEXT NOT NULL DEFAULT '',
+    sample_size INTEGER NOT NULL DEFAULT 0,
+    pass_delta_pp REAL,
+    median_elapsed_delta_ms REAL,
+    median_token_delta REAL,
+    disagreement_count INTEGER NOT NULL DEFAULT 0,
+    expected_loads INTEGER NOT NULL DEFAULT 0,
+    missed_loads INTEGER NOT NULL DEFAULT 0,
+    unexpected_loads INTEGER NOT NULL DEFAULT 0,
+    explicit_loads INTEGER NOT NULL DEFAULT 0,
+    deterministic_pass INTEGER,
+    rubric_verdict TEXT NOT NULL DEFAULT '',
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    recorded_at REAL NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_lane_created ON events (lane_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events (kind, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_lane ON agent_tasks (lane_id, started_at, id);
@@ -178,6 +263,11 @@ CREATE INDEX IF NOT EXISTS idx_token_usage_lane ON token_usage (lane_id, scope);
 CREATE INDEX IF NOT EXISTS idx_token_usage_scope ON token_usage (scope, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_releases_status ON releases (status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_releases_repo_commit ON releases (repo_name, commit_sha);
+CREATE INDEX IF NOT EXISTS idx_skill_obs_skill ON skill_observations (skill_id, skill_revision, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_skill_obs_source ON skill_observations (source, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_skill_obs_task ON skill_observations (task_hash, attempt_id);
+CREATE INDEX IF NOT EXISTS idx_skill_totals_source ON skill_attempt_totals (source, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_skill_eval_skill ON skill_evaluations (skill_id, skill_revision, tier, recorded_at);
 """
 
 _LANE_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -195,6 +285,80 @@ def _ensure_private_dir(path: Path) -> None:
         os.chmod(path, 0o700)
     except OSError:
         pass
+
+
+SKILL_SOURCES = frozenset({"live", "eval", "fixture"})
+SKILL_RUNTIMES = frozenset({"agy", "opencode_go"})
+SKILL_ROLES = frozenset({"ceo", "orch", "brain", "build", "subagent", "cold_audit", "eval"})
+SKILL_TIERS = frozenset({"", "workspace", "global", "plugin", "builtin"})
+SKILL_EVIDENCE_KINDS = frozenset(
+    {"advertised", "requested", "loaded", "denied_read", "failed_read", "unobserved"}
+)
+SKILL_MEASUREMENT_STATUSES = frozenset({"observed", "unobserved"})
+SKILL_OUTCOMES = frozenset({"pass", "fail", "unknown"})
+SKILL_EVAL_STATUSES = frozenset({"ok", "blocked", "incomplete", "fail"})
+
+_UNSAFE_SKILL_TEXT_RE = re.compile(
+    r"(?:/home/|/Users/|/tmp/|/var/|/etc/|~/|[A-Za-z]:\\|"
+    r"Bearer\s+|sk-[A-Za-z0-9_-]{8,}|OPENCODE_GO_API_KEY|"
+    r"\b(?:api_key|password|secret|token)\s*=)",
+    re.IGNORECASE,
+)
+
+_ENUM_ALLOWLISTS: dict[str, frozenset[str]] = {
+    "source": SKILL_SOURCES,
+    "runtime": SKILL_RUNTIMES,
+    "role": SKILL_ROLES,
+    "skill_tier": SKILL_TIERS,
+    "evidence_kind": SKILL_EVIDENCE_KINDS,
+    "measurement_status": SKILL_MEASUREMENT_STATUSES,
+    "outcome": SKILL_OUTCOMES,
+    "status": SKILL_EVAL_STATUSES,
+}
+
+
+def sanitize_skill_field(field_name: str, value: Any) -> str:
+    """Validate and sanitize a skill metadata string against the privacy allowlist."""
+    text = "" if value is None else str(value).strip()
+    if field_name in _ENUM_ALLOWLISTS:
+        allowed = _ENUM_ALLOWLISTS[field_name]
+        if text not in allowed:
+            raise ValueError(f"Unsupported {field_name}: {text!r}")
+        return text
+    if "\n" in text or "\r" in text or "\0" in text:
+        raise ValueError(f"Control characters disallowed in {field_name}")
+    if len(text) > 160:
+        raise ValueError(f"Field {field_name} exceeds 160 characters")
+    if text and _UNSAFE_SKILL_TEXT_RE.search(text):
+        raise ValueError(f"Disallowed path or credential pattern in {field_name}")
+    if field_name != "model" and ("/" in text or "\\" in text):
+        raise ValueError(f"Path separator disallowed in {field_name}")
+    if field_name == "model" and text.count("/") > 1:
+        raise ValueError(f"Disallowed path in model: {text!r}")
+    return text
+
+
+def sanitize_skill_metrics(metrics: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Allowlist numeric, boolean, and short identifier metric entries only."""
+    if not metrics:
+        return {}
+    clean: dict[str, Any] = {}
+    for raw_k, raw_v in metrics.items():
+        key = sanitize_skill_field("metric_key", raw_k)
+        if isinstance(raw_v, bool) or raw_v is None:
+            clean[key] = raw_v
+        elif isinstance(raw_v, (int, float)):
+            clean[key] = raw_v
+        elif isinstance(raw_v, str):
+            clean[key] = sanitize_skill_field("metric_val", raw_v)
+        elif isinstance(raw_v, (list, tuple)):
+            clean[key] = [
+                v if isinstance(v, (int, float, bool)) else sanitize_skill_field("metric_item", v)
+                for v in raw_v[:16]
+            ]
+        else:
+            raise ValueError(f"Unsupported metric value type for {key}")
+    return clean
 
 
 @dataclass
@@ -511,14 +675,202 @@ class ReleaseRecord:
         }
 
 
+@dataclass(frozen=True)
+class SkillObservationRecord:
+    id: int
+    task_hash: str
+    run_id: str
+    attempt_id: str
+    retry_round: int
+    source: str
+    runtime: str
+    role: str
+    model: str
+    effort: str
+    session_hash: str
+    parent_session_hash: str
+    skill_id: str
+    skill_revision: str
+    skill_tier: str
+    evidence_kind: str
+    measurement_status: str
+    read_count: int
+    outcome: str
+    elapsed_ms: int | None
+    tool_calls: int | None
+    input_tokens: int | None
+    cache_read_tokens: int | None
+    cache_write_tokens: int | None
+    output_tokens: int | None
+    reasoning_tokens: int | None
+    recorded_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "task_hash": self.task_hash,
+            "run_id": self.run_id,
+            "attempt_id": self.attempt_id,
+            "retry_round": self.retry_round,
+            "source": self.source,
+            "runtime": self.runtime,
+            "role": self.role,
+            "model": self.model,
+            "effort": self.effort,
+            "session_hash": self.session_hash,
+            "parent_session_hash": self.parent_session_hash,
+            "skill_id": self.skill_id,
+            "skill_revision": self.skill_revision,
+            "skill_tier": self.skill_tier,
+            "evidence_kind": self.evidence_kind,
+            "measurement_status": self.measurement_status,
+            "read_count": self.read_count,
+            "outcome": self.outcome,
+            "elapsed_ms": self.elapsed_ms,
+            "tool_calls": self.tool_calls,
+            "input_tokens": self.input_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "output_tokens": self.output_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "recorded_at": self.recorded_at,
+        }
+
+
+@dataclass(frozen=True)
+class SkillAttemptTotalRecord:
+    attempt_id: str
+    task_hash: str
+    run_id: str
+    retry_round: int
+    source: str
+    runtime: str
+    role: str
+    model: str
+    effort: str
+    measurement_status: str
+    outcome: str
+    elapsed_ms: int | None
+    tool_calls: int | None
+    input_tokens: int | None
+    cache_read_tokens: int | None
+    cache_write_tokens: int | None
+    output_tokens: int | None
+    reasoning_tokens: int | None
+    recorded_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempt_id": self.attempt_id,
+            "task_hash": self.task_hash,
+            "run_id": self.run_id,
+            "retry_round": self.retry_round,
+            "source": self.source,
+            "runtime": self.runtime,
+            "role": self.role,
+            "model": self.model,
+            "effort": self.effort,
+            "measurement_status": self.measurement_status,
+            "outcome": self.outcome,
+            "elapsed_ms": self.elapsed_ms,
+            "tool_calls": self.tool_calls,
+            "input_tokens": self.input_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "output_tokens": self.output_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "recorded_at": self.recorded_at,
+        }
+
+
+@dataclass(frozen=True)
+class SkillEvaluationRecord:
+    eval_id: str
+    tier: int
+    source: str
+    skill_id: str
+    skill_revision: str
+    peer_skill_id: str
+    peer_skill_revision: str
+    runtime: str
+    model: str
+    effort: str
+    method: str
+    status: str
+    blocked_reason: str
+    verdict: str
+    sample_size: int
+    pass_delta_pp: float | None
+    median_elapsed_delta_ms: float | None
+    median_token_delta: float | None
+    disagreement_count: int
+    expected_loads: int
+    missed_loads: int
+    unexpected_loads: int
+    explicit_loads: int
+    deterministic_pass: bool | None
+    rubric_verdict: str
+    metrics: dict[str, Any]
+    recorded_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "eval_id": self.eval_id,
+            "tier": self.tier,
+            "source": self.source,
+            "skill_id": self.skill_id,
+            "skill_revision": self.skill_revision,
+            "peer_skill_id": self.peer_skill_id,
+            "peer_skill_revision": self.peer_skill_revision,
+            "runtime": self.runtime,
+            "model": self.model,
+            "effort": self.effort,
+            "method": self.method,
+            "status": self.status,
+            "blocked_reason": self.blocked_reason,
+            "verdict": self.verdict,
+            "sample_size": self.sample_size,
+            "pass_delta_pp": self.pass_delta_pp,
+            "median_elapsed_delta_ms": self.median_elapsed_delta_ms,
+            "median_token_delta": self.median_token_delta,
+            "disagreement_count": self.disagreement_count,
+            "expected_loads": self.expected_loads,
+            "missed_loads": self.missed_loads,
+            "unexpected_loads": self.unexpected_loads,
+            "explicit_loads": self.explicit_loads,
+            "deterministic_pass": self.deterministic_pass,
+            "rubric_verdict": self.rubric_verdict,
+            "metrics": dict(self.metrics),
+            "recorded_at": self.recorded_at,
+        }
+
+
 class FactoryLedger:
-    def __init__(self, db_path: Path | None = None) -> None:
+    def __init__(self, db_path: Path | None = None, *, read_only: bool = False) -> None:
         self.db_path = db_path or DEFAULT_DB_PATH
-        _ensure_private_dir(self.db_path.parent)
-        self._init_db()
+        self.read_only = bool(read_only)
+        if not self.read_only:
+            _ensure_private_dir(self.db_path.parent)
+            self._init_db()
+
+    def _require_writable(self) -> None:
+        if self.read_only:
+            raise PermissionError("FactoryLedger is opened in read-only mode")
 
     @contextlib.contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
+        if self.read_only:
+            if not self.db_path.exists():
+                raise FileNotFoundError(str(self.db_path))
+            uri = f"file:{urllib.parse.quote(str(self.db_path.resolve()))}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            try:
+                yield conn
+            finally:
+                conn.close()
+            return
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
@@ -1318,6 +1670,611 @@ class FactoryLedger:
         if row is None:
             raise KeyError(f"Unknown release: {release_id}")
         return self._row_to_release(row)
+
+    @staticmethod
+    def _row_to_skill_observation(row: sqlite3.Row) -> SkillObservationRecord:
+        return SkillObservationRecord(
+            id=int(row["id"]),
+            task_hash=str(row["task_hash"]),
+            run_id=str(row["run_id"]),
+            attempt_id=str(row["attempt_id"]),
+            retry_round=int(row["retry_round"]),
+            source=str(row["source"]),
+            runtime=str(row["runtime"]),
+            role=str(row["role"]),
+            model=str(row["model"]),
+            effort=str(row["effort"]),
+            session_hash=str(row["session_hash"]),
+            parent_session_hash=str(row["parent_session_hash"]),
+            skill_id=str(row["skill_id"]),
+            skill_revision=str(row["skill_revision"]),
+            skill_tier=str(row["skill_tier"]),
+            evidence_kind=str(row["evidence_kind"]),
+            measurement_status=str(row["measurement_status"]),
+            read_count=int(row["read_count"]),
+            outcome=str(row["outcome"]),
+            elapsed_ms=int(row["elapsed_ms"]) if row["elapsed_ms"] is not None else None,
+            tool_calls=int(row["tool_calls"]) if row["tool_calls"] is not None else None,
+            input_tokens=int(row["input_tokens"]) if row["input_tokens"] is not None else None,
+            cache_read_tokens=int(row["cache_read_tokens"]) if row["cache_read_tokens"] is not None else None,
+            cache_write_tokens=int(row["cache_write_tokens"]) if row["cache_write_tokens"] is not None else None,
+            output_tokens=int(row["output_tokens"]) if row["output_tokens"] is not None else None,
+            reasoning_tokens=int(row["reasoning_tokens"]) if row["reasoning_tokens"] is not None else None,
+            recorded_at=float(row["recorded_at"]),
+        )
+
+    @staticmethod
+    def _row_to_skill_attempt_total(row: sqlite3.Row) -> SkillAttemptTotalRecord:
+        return SkillAttemptTotalRecord(
+            attempt_id=str(row["attempt_id"]),
+            task_hash=str(row["task_hash"]),
+            run_id=str(row["run_id"]),
+            retry_round=int(row["retry_round"]),
+            source=str(row["source"]),
+            runtime=str(row["runtime"]),
+            role=str(row["role"]),
+            model=str(row["model"]),
+            effort=str(row["effort"]),
+            measurement_status=str(row["measurement_status"]),
+            outcome=str(row["outcome"]),
+            elapsed_ms=int(row["elapsed_ms"]) if row["elapsed_ms"] is not None else None,
+            tool_calls=int(row["tool_calls"]) if row["tool_calls"] is not None else None,
+            input_tokens=int(row["input_tokens"]) if row["input_tokens"] is not None else None,
+            cache_read_tokens=int(row["cache_read_tokens"]) if row["cache_read_tokens"] is not None else None,
+            cache_write_tokens=int(row["cache_write_tokens"]) if row["cache_write_tokens"] is not None else None,
+            output_tokens=int(row["output_tokens"]) if row["output_tokens"] is not None else None,
+            reasoning_tokens=int(row["reasoning_tokens"]) if row["reasoning_tokens"] is not None else None,
+            recorded_at=float(row["recorded_at"]),
+        )
+
+    def _row_to_skill_evaluation(self, row: sqlite3.Row) -> SkillEvaluationRecord:
+        det_raw = row["deterministic_pass"]
+        return SkillEvaluationRecord(
+            eval_id=str(row["eval_id"]),
+            tier=int(row["tier"]),
+            source=str(row["source"]),
+            skill_id=str(row["skill_id"]),
+            skill_revision=str(row["skill_revision"]),
+            peer_skill_id=str(row["peer_skill_id"]),
+            peer_skill_revision=str(row["peer_skill_revision"]),
+            runtime=str(row["runtime"]),
+            model=str(row["model"]),
+            effort=str(row["effort"]),
+            method=str(row["method"]),
+            status=str(row["status"]),
+            blocked_reason=str(row["blocked_reason"]),
+            verdict=str(row["verdict"]),
+            sample_size=int(row["sample_size"]),
+            pass_delta_pp=float(row["pass_delta_pp"]) if row["pass_delta_pp"] is not None else None,
+            median_elapsed_delta_ms=(
+                float(row["median_elapsed_delta_ms"]) if row["median_elapsed_delta_ms"] is not None else None
+            ),
+            median_token_delta=(
+                float(row["median_token_delta"]) if row["median_token_delta"] is not None else None
+            ),
+            disagreement_count=int(row["disagreement_count"]),
+            expected_loads=int(row["expected_loads"]),
+            missed_loads=int(row["missed_loads"]),
+            unexpected_loads=int(row["unexpected_loads"]),
+            explicit_loads=int(row["explicit_loads"]),
+            deterministic_pass=None if det_raw is None else bool(int(det_raw)),
+            rubric_verdict=str(row["rubric_verdict"]),
+            metrics=self._parse_json(row["metrics_json"], {}),
+            recorded_at=float(row["recorded_at"]),
+        )
+
+    def upsert_skill_observation(
+        self,
+        *,
+        task_hash: str,
+        attempt_id: str,
+        source: str,
+        runtime: str,
+        role: str,
+        model: str,
+        session_hash: str,
+        skill_id: str,
+        evidence_kind: str,
+        run_id: str = "",
+        retry_round: int = 0,
+        effort: str = "",
+        parent_session_hash: str = "",
+        skill_revision: str = "",
+        skill_tier: str = "",
+        measurement_status: str = "observed",
+        read_count: int = 0,
+        outcome: str = "unknown",
+        elapsed_ms: int | None = None,
+        tool_calls: int | None = None,
+        input_tokens: int | None = None,
+        cache_read_tokens: int | None = None,
+        cache_write_tokens: int | None = None,
+        output_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+        recorded_at: float | None = None,
+    ) -> SkillObservationRecord:
+        self._require_writable()
+        clean_task = sanitize_skill_field("task_hash", task_hash)
+        clean_run = sanitize_skill_field("run_id", run_id)
+        clean_attempt = sanitize_skill_field("attempt_id", attempt_id)
+        clean_source = sanitize_skill_field("source", source)
+        clean_runtime = sanitize_skill_field("runtime", runtime)
+        clean_role = sanitize_skill_field("role", role)
+        clean_model = sanitize_skill_field("model", model)
+        clean_effort = sanitize_skill_field("effort", effort)
+        clean_sess = sanitize_skill_field("session_hash", session_hash)
+        clean_parent = sanitize_skill_field("parent_session_hash", parent_session_hash)
+        clean_skill = sanitize_skill_field("skill_id", skill_id)
+        clean_rev = sanitize_skill_field("skill_revision", skill_revision)
+        clean_tier = sanitize_skill_field("skill_tier", skill_tier)
+        clean_ev = sanitize_skill_field("evidence_kind", evidence_kind)
+        clean_mstat = sanitize_skill_field("measurement_status", measurement_status)
+        clean_out = sanitize_skill_field("outcome", outcome)
+        ts = float(recorded_at if recorded_at is not None else time.time())
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO skill_observations (
+                    task_hash, run_id, attempt_id, retry_round, source, runtime, role, model, effort,
+                    session_hash, parent_session_hash, skill_id, skill_revision, skill_tier,
+                    evidence_kind, measurement_status, read_count, outcome, elapsed_ms, tool_calls,
+                    input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens,
+                    recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(attempt_id, session_hash, skill_id, skill_revision, evidence_kind) DO UPDATE SET
+                    task_hash = excluded.task_hash,
+                    run_id = excluded.run_id,
+                    retry_round = excluded.retry_round,
+                    source = excluded.source,
+                    runtime = excluded.runtime,
+                    role = excluded.role,
+                    model = excluded.model,
+                    effort = excluded.effort,
+                    parent_session_hash = excluded.parent_session_hash,
+                    skill_tier = excluded.skill_tier,
+                    measurement_status = excluded.measurement_status,
+                    read_count = excluded.read_count,
+                    outcome = excluded.outcome,
+                    elapsed_ms = excluded.elapsed_ms,
+                    tool_calls = excluded.tool_calls,
+                    input_tokens = excluded.input_tokens,
+                    cache_read_tokens = excluded.cache_read_tokens,
+                    cache_write_tokens = excluded.cache_write_tokens,
+                    output_tokens = excluded.output_tokens,
+                    reasoning_tokens = excluded.reasoning_tokens,
+                    recorded_at = excluded.recorded_at
+                """,
+                (
+                    clean_task,
+                    clean_run,
+                    clean_attempt,
+                    max(0, int(retry_round)),
+                    clean_source,
+                    clean_runtime,
+                    clean_role,
+                    clean_model,
+                    clean_effort,
+                    clean_sess,
+                    clean_parent,
+                    clean_skill,
+                    clean_rev,
+                    clean_tier,
+                    clean_ev,
+                    clean_mstat,
+                    max(0, int(read_count)),
+                    clean_out,
+                    None if elapsed_ms is None else max(0, int(elapsed_ms)),
+                    None if tool_calls is None else max(0, int(tool_calls)),
+                    None if input_tokens is None else max(0, int(input_tokens)),
+                    None if cache_read_tokens is None else max(0, int(cache_read_tokens)),
+                    None if cache_write_tokens is None else max(0, int(cache_write_tokens)),
+                    None if output_tokens is None else max(0, int(output_tokens)),
+                    None if reasoning_tokens is None else max(0, int(reasoning_tokens)),
+                    ts,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT * FROM skill_observations
+                WHERE attempt_id = ? AND session_hash = ? AND skill_id = ?
+                  AND skill_revision = ? AND evidence_kind = ?
+                """,
+                (clean_attempt, clean_sess, clean_skill, clean_rev, clean_ev),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_skill_observation(row)
+
+    def upsert_skill_attempt_total(
+        self,
+        *,
+        attempt_id: str,
+        task_hash: str,
+        source: str,
+        runtime: str,
+        role: str,
+        model: str,
+        run_id: str = "",
+        retry_round: int = 0,
+        effort: str = "",
+        measurement_status: str = "observed",
+        outcome: str = "unknown",
+        elapsed_ms: int | None = None,
+        tool_calls: int | None = None,
+        input_tokens: int | None = None,
+        cache_read_tokens: int | None = None,
+        cache_write_tokens: int | None = None,
+        output_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+        recorded_at: float | None = None,
+    ) -> SkillAttemptTotalRecord:
+        self._require_writable()
+        clean_attempt = sanitize_skill_field("attempt_id", attempt_id)
+        clean_task = sanitize_skill_field("task_hash", task_hash)
+        clean_run = sanitize_skill_field("run_id", run_id)
+        clean_source = sanitize_skill_field("source", source)
+        clean_runtime = sanitize_skill_field("runtime", runtime)
+        clean_role = sanitize_skill_field("role", role)
+        clean_model = sanitize_skill_field("model", model)
+        clean_effort = sanitize_skill_field("effort", effort)
+        clean_mstat = sanitize_skill_field("measurement_status", measurement_status)
+        clean_out = sanitize_skill_field("outcome", outcome)
+        ts = float(recorded_at if recorded_at is not None else time.time())
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO skill_attempt_totals (
+                    attempt_id, task_hash, run_id, retry_round, source, runtime, role, model, effort,
+                    measurement_status, outcome, elapsed_ms, tool_calls, input_tokens,
+                    cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(attempt_id) DO UPDATE SET
+                    task_hash = excluded.task_hash,
+                    run_id = excluded.run_id,
+                    retry_round = excluded.retry_round,
+                    source = excluded.source,
+                    runtime = excluded.runtime,
+                    role = excluded.role,
+                    model = excluded.model,
+                    effort = excluded.effort,
+                    measurement_status = excluded.measurement_status,
+                    outcome = excluded.outcome,
+                    elapsed_ms = excluded.elapsed_ms,
+                    tool_calls = excluded.tool_calls,
+                    input_tokens = excluded.input_tokens,
+                    cache_read_tokens = excluded.cache_read_tokens,
+                    cache_write_tokens = excluded.cache_write_tokens,
+                    output_tokens = excluded.output_tokens,
+                    reasoning_tokens = excluded.reasoning_tokens,
+                    recorded_at = excluded.recorded_at
+                """,
+                (
+                    clean_attempt,
+                    clean_task,
+                    clean_run,
+                    max(0, int(retry_round)),
+                    clean_source,
+                    clean_runtime,
+                    clean_role,
+                    clean_model,
+                    clean_effort,
+                    clean_mstat,
+                    clean_out,
+                    None if elapsed_ms is None else max(0, int(elapsed_ms)),
+                    None if tool_calls is None else max(0, int(tool_calls)),
+                    None if input_tokens is None else max(0, int(input_tokens)),
+                    None if cache_read_tokens is None else max(0, int(cache_read_tokens)),
+                    None if cache_write_tokens is None else max(0, int(cache_write_tokens)),
+                    None if output_tokens is None else max(0, int(output_tokens)),
+                    None if reasoning_tokens is None else max(0, int(reasoning_tokens)),
+                    ts,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM skill_attempt_totals WHERE attempt_id = ?", (clean_attempt,)
+            ).fetchone()
+        assert row is not None
+        return self._row_to_skill_attempt_total(row)
+
+    def upsert_skill_evaluation(
+        self,
+        *,
+        eval_id: str,
+        tier: int,
+        source: str,
+        skill_id: str,
+        runtime: str,
+        model: str,
+        status: str,
+        skill_revision: str = "",
+        peer_skill_id: str = "",
+        peer_skill_revision: str = "",
+        effort: str = "",
+        method: str = "",
+        blocked_reason: str = "",
+        verdict: str = "",
+        sample_size: int = 0,
+        pass_delta_pp: float | None = None,
+        median_elapsed_delta_ms: float | None = None,
+        median_token_delta: float | None = None,
+        disagreement_count: int = 0,
+        expected_loads: int = 0,
+        missed_loads: int = 0,
+        unexpected_loads: int = 0,
+        explicit_loads: int = 0,
+        deterministic_pass: bool | None = None,
+        rubric_verdict: str = "",
+        metrics: Mapping[str, Any] | None = None,
+        recorded_at: float | None = None,
+    ) -> SkillEvaluationRecord:
+        self._require_writable()
+        clean_eval_id = sanitize_skill_field("eval_id", eval_id)
+        clean_source = sanitize_skill_field("source", source)
+        if clean_source not in {"eval", "fixture"}:
+            raise ValueError(f"Evaluation source must be 'eval' or 'fixture', got {clean_source!r}")
+        clean_skill = sanitize_skill_field("skill_id", skill_id)
+        clean_rev = sanitize_skill_field("skill_revision", skill_revision)
+        clean_peer = sanitize_skill_field("peer_skill_id", peer_skill_id)
+        clean_peer_rev = sanitize_skill_field("peer_skill_revision", peer_skill_revision)
+        clean_runtime = sanitize_skill_field("runtime", runtime)
+        clean_model = sanitize_skill_field("model", model)
+        clean_effort = sanitize_skill_field("effort", effort)
+        clean_method = sanitize_skill_field("method", method)
+        clean_status = sanitize_skill_field("status", status)
+        clean_blocked = sanitize_skill_field("blocked_reason", blocked_reason)
+        clean_verdict = sanitize_skill_field("verdict", verdict)
+        clean_rubric = sanitize_skill_field("rubric_verdict", rubric_verdict)
+        clean_metrics = sanitize_skill_metrics(metrics)
+        ts = float(recorded_at if recorded_at is not None else time.time())
+        det_int = None if deterministic_pass is None else (1 if deterministic_pass else 0)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO skill_evaluations (
+                    eval_id, tier, source, skill_id, skill_revision, peer_skill_id, peer_skill_revision,
+                    runtime, model, effort, method, status, blocked_reason, verdict, sample_size,
+                    pass_delta_pp, median_elapsed_delta_ms, median_token_delta, disagreement_count,
+                    expected_loads, missed_loads, unexpected_loads, explicit_loads,
+                    deterministic_pass, rubric_verdict, metrics_json, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(eval_id) DO UPDATE SET
+                    tier = excluded.tier,
+                    source = excluded.source,
+                    skill_id = excluded.skill_id,
+                    skill_revision = excluded.skill_revision,
+                    peer_skill_id = excluded.peer_skill_id,
+                    peer_skill_revision = excluded.peer_skill_revision,
+                    runtime = excluded.runtime,
+                    model = excluded.model,
+                    effort = excluded.effort,
+                    method = excluded.method,
+                    status = excluded.status,
+                    blocked_reason = excluded.blocked_reason,
+                    verdict = excluded.verdict,
+                    sample_size = excluded.sample_size,
+                    pass_delta_pp = excluded.pass_delta_pp,
+                    median_elapsed_delta_ms = excluded.median_elapsed_delta_ms,
+                    median_token_delta = excluded.median_token_delta,
+                    disagreement_count = excluded.disagreement_count,
+                    expected_loads = excluded.expected_loads,
+                    missed_loads = excluded.missed_loads,
+                    unexpected_loads = excluded.unexpected_loads,
+                    explicit_loads = excluded.explicit_loads,
+                    deterministic_pass = excluded.deterministic_pass,
+                    rubric_verdict = excluded.rubric_verdict,
+                    metrics_json = excluded.metrics_json,
+                    recorded_at = excluded.recorded_at
+                """,
+                (
+                    clean_eval_id,
+                    int(tier),
+                    clean_source,
+                    clean_skill,
+                    clean_rev,
+                    clean_peer,
+                    clean_peer_rev,
+                    clean_runtime,
+                    clean_model,
+                    clean_effort,
+                    clean_method,
+                    clean_status,
+                    clean_blocked,
+                    clean_verdict,
+                    max(0, int(sample_size)),
+                    pass_delta_pp,
+                    median_elapsed_delta_ms,
+                    median_token_delta,
+                    max(0, int(disagreement_count)),
+                    max(0, int(expected_loads)),
+                    max(0, int(missed_loads)),
+                    max(0, int(unexpected_loads)),
+                    max(0, int(explicit_loads)),
+                    det_int,
+                    clean_rubric,
+                    json.dumps(clean_metrics, sort_keys=True),
+                    ts,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM skill_evaluations WHERE eval_id = ?", (clean_eval_id,)
+            ).fetchone()
+        assert row is not None
+        return self._row_to_skill_evaluation(row)
+
+    def list_skill_observations(
+        self,
+        *,
+        since: float | None = None,
+        skill_id: str | None = None,
+        skill_revision: str | None = None,
+        runtime: str | None = None,
+        model: str | None = None,
+        role: str | None = None,
+        source: str | None = None,
+    ) -> list[SkillObservationRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since is not None:
+            clauses.append("recorded_at >= ?")
+            params.append(float(since))
+        if skill_id is not None:
+            clauses.append("skill_id = ?")
+            params.append(skill_id)
+        if skill_revision is not None:
+            clauses.append("skill_revision = ?")
+            params.append(skill_revision)
+        if runtime is not None:
+            clauses.append("runtime = ?")
+            params.append(runtime)
+        if model is not None:
+            clauses.append("model = ?")
+            params.append(model)
+        if role is not None:
+            clauses.append("role = ?")
+            params.append(role)
+        if source is not None and source != "all":
+            clauses.append("source = ?")
+            params.append(source)
+        sql = "SELECT * FROM skill_observations"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY recorded_at ASC, id ASC"
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except (FileNotFoundError, sqlite3.OperationalError):
+            if self.read_only:
+                return []
+            raise
+        return [self._row_to_skill_observation(r) for r in rows]
+
+    def list_skill_attempt_totals(
+        self,
+        *,
+        since: float | None = None,
+        runtime: str | None = None,
+        model: str | None = None,
+        role: str | None = None,
+        source: str | None = None,
+    ) -> list[SkillAttemptTotalRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since is not None:
+            clauses.append("recorded_at >= ?")
+            params.append(float(since))
+        if runtime is not None:
+            clauses.append("runtime = ?")
+            params.append(runtime)
+        if model is not None:
+            clauses.append("model = ?")
+            params.append(model)
+        if role is not None:
+            clauses.append("role = ?")
+            params.append(role)
+        if source is not None and source != "all":
+            clauses.append("source = ?")
+            params.append(source)
+        sql = "SELECT * FROM skill_attempt_totals"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY recorded_at ASC, attempt_id ASC"
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except (FileNotFoundError, sqlite3.OperationalError):
+            if self.read_only:
+                return []
+            raise
+        return [self._row_to_skill_attempt_total(r) for r in rows]
+
+    def list_skill_evaluations(
+        self,
+        *,
+        since: float | None = None,
+        skill_id: str | None = None,
+        skill_revision: str | None = None,
+        runtime: str | None = None,
+        model: str | None = None,
+        source: str | None = None,
+        tier: int | None = None,
+    ) -> list[SkillEvaluationRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since is not None:
+            clauses.append("recorded_at >= ?")
+            params.append(float(since))
+        if skill_id is not None:
+            clauses.append("skill_id = ?")
+            params.append(skill_id)
+        if skill_revision is not None:
+            clauses.append("skill_revision = ?")
+            params.append(skill_revision)
+        if runtime is not None:
+            clauses.append("runtime = ?")
+            params.append(runtime)
+        if model is not None:
+            clauses.append("model = ?")
+            params.append(model)
+        if source is not None and source != "all":
+            clauses.append("source = ?")
+            params.append(source)
+        if tier is not None:
+            clauses.append("tier = ?")
+            params.append(int(tier))
+        sql = "SELECT * FROM skill_evaluations"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY recorded_at ASC, eval_id ASC"
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except (FileNotFoundError, sqlite3.OperationalError):
+            if self.read_only:
+                return []
+            raise
+        return [self._row_to_skill_evaluation(r) for r in rows]
+
+    def purge_skill_data(
+        self,
+        *,
+        older_than_ts: float | None = None,
+        skill_id: str | None = None,
+        source: str | None = None,
+        purge_all: bool = False,
+    ) -> dict[str, int]:
+        self._require_writable()
+        if not purge_all and older_than_ts is None and skill_id is None and source is None:
+            raise ValueError("Specify purge_all=True or at least one filter (older_than_ts, skill_id, source)")
+        counts = {"skill_observations": 0, "skill_attempt_totals": 0, "skill_evaluations": 0}
+        with self._connect() as conn:
+            if purge_all:
+                for table_name in counts:
+                    cur = conn.execute(f"DELETE FROM {table_name}")
+                    counts[table_name] = int(cur.rowcount or 0)
+                return counts
+
+            for table_name, has_skill in (
+                ("skill_observations", True),
+                ("skill_evaluations", True),
+                ("skill_attempt_totals", False),
+            ):
+                if skill_id is not None and not has_skill:
+                    continue
+                clauses: list[str] = []
+                params: list[Any] = []
+                if older_than_ts is not None:
+                    clauses.append("recorded_at < ?")
+                    params.append(float(older_than_ts))
+                if skill_id is not None and has_skill:
+                    clauses.append("skill_id = ?")
+                    params.append(skill_id)
+                if source is not None and source != "all":
+                    clauses.append("source = ?")
+                    params.append(source)
+                if not clauses:
+                    continue
+                cur = conn.execute(f"DELETE FROM {table_name} WHERE " + " AND ".join(clauses), params)
+                counts[table_name] = int(cur.rowcount or 0)
+        return counts
 
 
 class PiTeamRunAdapter:

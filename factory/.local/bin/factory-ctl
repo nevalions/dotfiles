@@ -54,7 +54,7 @@ from lib.dashboard import summarize_blocked_pane_output  # noqa: E402
 from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
-from lib.hq_tui import TABS as HQ_TABS, _live_terminal_size, run_hq_tui  # noqa: E402
+from lib.hq_tui import TABS as HQ_TABS, _live_terminal_size, run_hq_tui, run_skills_tui  # noqa: E402
 from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
 from lib.ledger import FactoryLedger, LaneRecord  # noqa: E402
 from lib.progress import (  # noqa: E402
@@ -66,8 +66,22 @@ from lib.progress import (  # noqa: E402
 )
 from lib.releases import ReleaseWatcher, render_releases_board, resolve_deploy_target  # noqa: E402
 from lib.repo_policy import resolve_repo_policy  # noqa: E402
+from lib.skills_eval import (  # noqa: E402
+    AgyHeadlessEvalAdapter,
+    OpenCodeSkillEvalAdapter,
+    build_check_agents_fixtures,
+    run_tier1_static,
+    run_tier2_overlap,
+    run_tier3_paired_eval,
+)
+from lib.skills_inventory import (  # noqa: E402
+    discover_agy_skills,
+    probe_agy_observation_routes,
+    probe_skill_visibility,
+)
+from lib.skills_report import compute_skills_report, render_skills_table  # noqa: E402
 from lib.stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_stats  # noqa: E402
-from lib.telemetry import DEFAULT_AGY_BRAIN_DIR  # noqa: E402
+from lib.telemetry import DEFAULT_AGY_BRAIN_DIR, collect_lane_skill_usage  # noqa: E402
 
 STATUS_ICON = {"in_progress": "◐", "open": "○", "blocked": "●"}
 NEW_BEAD_KEY = "__new__"
@@ -893,6 +907,9 @@ def _run_report_view(
 
     def _build_report() -> dict:
         ledger = FactoryLedger(db_path=db_path)
+        if getattr(args, "sync_skills", False):
+            for ln in ledger.list_lanes(active_only=False):
+                collect_lane_skill_usage(ledger, ln, agy_brain_dir=agy_dir, force=True)
         exp_cfg = load_experiments_config(exp_cfg_path)
         return compute_stats(
             ledger,
@@ -1018,6 +1035,206 @@ def cmd_graphs(args: argparse.Namespace) -> int:
             repo_label=args.repo,
         ),
     )
+
+
+def cmd_skills(args: argparse.Namespace) -> int:
+    db_path = Path(args.db) if getattr(args, "db", None) else None
+    sub = args.skills_cmd
+
+    if sub == "report":
+        ro_ledger = FactoryLedger(db_path=db_path, read_only=True)
+        report = compute_skills_report(
+            ro_ledger,
+            since=args.since,
+            skill=args.skill,
+            revision=args.revision,
+            runtime=args.runtime,
+            model=args.model,
+            role=args.role,
+            source=args.source,
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            width = max(40, int(args.width)) if args.width is not None else 100
+            print(render_skills_table(report, width=width))
+        return 0
+
+    if sub == "tui":
+        if not args.plain and sys.stdin.isatty() and sys.stdout.isatty():
+            try:
+                outcome = run_skills_tui(
+                    db_path=db_path,
+                    interval=args.interval,
+                    initial_since=args.since,
+                    initial_source=args.source,
+                    source_fingerprint_fn=_source_fingerprint,
+                )
+                if outcome == "reload":
+                    os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+                return 0
+            except curses.error:
+                pass
+        ro_ledger = FactoryLedger(db_path=db_path, read_only=True)
+        report = compute_skills_report(ro_ledger, since=args.since, source=args.source)
+        width = _live_terminal_size((100, 24)).columns if sys.stdout.isatty() else 100
+        print(render_skills_table(report, width=max(40, width)))
+        return 0
+
+    if sub == "inventory":
+        cwd = Path(args.cwd) if args.cwd else Path.cwd()
+        home = Path(args.home) if args.home else None
+        inv = discover_agy_skills(cwd, home_dir=home)
+        out: dict[str, object] = {"inventory": inv}
+        if args.probe_visibility:
+            out["visibility_probe"] = probe_skill_visibility()
+        if args.probe_routes:
+            out["route_probe"] = probe_agy_observation_routes()
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"Active skills: {inv['catalog_size']} | Collisions: {len(inv['collisions'])}")
+            for sk in inv["active_skills"]:
+                print(
+                    f"  - {sk['skill_id']} ({sk['tier']}, rev={sk['skill_revision']}, "
+                    f"eligibility={sk['invocation_eligibility']})"
+                )
+        return 0
+
+    if sub == "collect":
+        ledger = FactoryLedger(db_path=db_path)
+        agy_dir = Path(args.agy_brain_dir) if args.agy_brain_dir else DEFAULT_AGY_BRAIN_DIR
+        lanes = ledger.list_lanes(active_only=False)
+        if args.lane:
+            lanes = [ln for ln in lanes if ln.lane_id == args.lane or ln.issue_id == args.lane]
+        elif not args.all_lanes:
+            lanes = [ln for ln in lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED")]
+        written = 0
+        for ln in lanes:
+            written += collect_lane_skill_usage(ledger, ln, agy_brain_dir=agy_dir, force=bool(args.force))
+        result = {"lanes_scanned": len(lanes), "observations_written": written}
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Scanned {len(lanes)} lane(s), wrote {written} skill observation(s).")
+        return 0
+
+    if sub == "eval":
+        runtime = args.runtime
+        tiers = (1, 2, 3) if args.tier == "all" else (int(args.tier),)
+        t2_method = args.method or "opencode_flash_pairwise"
+        needs_live = (2 in tiers and t2_method != "native_embedding_tier2") or (3 in tiers)
+        if runtime == "offline" and needs_live:
+            err = {
+                "status": "blocked",
+                "blocked_reason": "offline_runtime_unsupported_for_tier",
+                "runtime": runtime,
+                "tier": args.tier,
+            }
+            if args.json:
+                print(json.dumps(err, indent=2))
+            else:
+                print("Blocked: --runtime offline is unsupported for Tier 2/3 live evaluation", file=sys.stderr)
+            return 1
+        if (runtime in ("agy", "opencode_go") or needs_live) and not args.allow_live:
+            err = {
+                "status": "blocked",
+                "blocked_reason": "live_eval_requires_allow_live_flag",
+                "runtime": runtime,
+                "tier": args.tier,
+            }
+            if args.json:
+                print(json.dumps(err, indent=2))
+            else:
+                print("Blocked: live eval requires --allow-live", file=sys.stderr)
+            return 1
+
+        inv = discover_agy_skills(Path.cwd())
+        skill_id = args.skill or ("check-agents" if args.pilot else "")
+        skill_entry = inv["by_skill_id"].get(skill_id)
+        if skill_entry is None:
+            for item in inv["active_skills"]:
+                if item["skill_id"] == skill_id:
+                    skill_entry = item
+                    break
+        if skill_entry is None:
+            err = {"status": "blocked", "blocked_reason": f"skill_not_found:{skill_id}"}
+            if args.json:
+                print(json.dumps(err, indent=2))
+            else:
+                print(f"Skill not found in inventory: {skill_id}", file=sys.stderr)
+            return 1
+
+        ledger = FactoryLedger(db_path=db_path)
+        results: dict[str, object] = {}
+        if 1 in tiers:
+            results["tier1"] = run_tier1_static(skill_entry, ledger=ledger, source=args.source)
+        if 2 in tiers:
+            peer_id = args.peer_skill or skill_id
+            peer_entry = inv["by_skill_id"].get(peer_id) or skill_entry
+            oc_adapter = OpenCodeSkillEvalAdapter(ledger=ledger)
+            results["tier2"] = run_tier2_overlap(
+                skill_entry,
+                peer_entry,
+                adapter=oc_adapter,
+                method=t2_method,
+                ledger=ledger,
+                source=args.source,
+            )
+        if 3 in tiers:
+            import tempfile
+
+            with tempfile.TemporaryDirectory(prefix="factory-eval-") as tmp:
+                cases = build_check_agents_fixtures(Path(tmp))
+                if runtime == "opencode_go":
+                    t3_adapter = OpenCodeSkillEvalAdapter(
+                        model=args.model or "opencode-go/deepseek-v4.1-flash",
+                        ledger=ledger,
+                    )
+                    t3_model = args.model or "opencode-go/deepseek-v4.1-flash"
+                else:
+                    t3_adapter = AgyHeadlessEvalAdapter()
+                    t3_model = args.model or "gemini-4-hydrogen-medium"
+                results["tier3"] = run_tier3_paired_eval(
+                    skill_entry=skill_entry,
+                    cases=cases,
+                    adapter=t3_adapter,
+                    runtime="opencode_go" if runtime == "opencode_go" else "agy",
+                    model=t3_model,
+                    effort=args.effort or "medium",
+                    reps=args.reps,
+                    max_calls=args.max_calls,
+                    max_tokens=args.max_tokens,
+                    max_seconds=args.max_seconds,
+                    ledger=ledger,
+                    source=args.source,
+                )
+        if args.json:
+            print(json.dumps(results, indent=2))
+        else:
+            print(json.dumps(results, indent=2))
+        return 0
+
+    if sub == "purge":
+        ledger = FactoryLedger(db_path=db_path)
+        older_ts = (
+            time.time() - float(args.older_than_days) * 86400.0
+            if args.older_than_days is not None
+            else None
+        )
+        deleted = ledger.purge_skill_data(
+            older_than_ts=older_ts,
+            skill_id=args.skill,
+            source=args.source,
+            purge_all=bool(args.all),
+        )
+        if args.json:
+            print(json.dumps(deleted, indent=2))
+        else:
+            print(f"Purged skill rows: {deleted}")
+        return 0
+
+    return 1
 
 
 def cmd_experiments(args: argparse.Namespace) -> int:
@@ -1481,6 +1698,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("--experiments-config", help="Override path to experiments.json")
     p_stats.add_argument("--sync-tokens", dest="sync_tokens", action="store_true", default=None, help="Sync AGY/Jev tokens before reporting")
     p_stats.add_argument("--no-sync-tokens", dest="sync_tokens", action="store_false", help="Skip syncing AGY/Jev tokens")
+    p_stats.add_argument("--sync-skills", action="store_true", default=False, help="Sync opt-in AGY skill telemetry before reporting")
     p_stats.add_argument("--watch", action="store_true", help="Run live self-reloading interactive Stats TUI (or plain refresh loop)")
     p_stats.add_argument("--interval", type=float, default=15.0, help="Refresh interval in seconds for --watch (default: 15.0)")
     p_stats.add_argument("--plain", action="store_true", help="Force plain ANSI refresh loop instead of interactive curses TUI with --watch")
@@ -1575,6 +1793,70 @@ def build_parser() -> argparse.ArgumentParser:
     p_nt.add_argument("--body", default=None, help="Optional notification body")
     p_nt.add_argument("--sound", default=None, help="Optional notification sound")
     p_nt.set_defaults(func=cmd_notify)
+
+    p_sk = sub.add_parser("skills", help="Inspect, collect, evaluate, and report on AGY/Factory skills")
+    sk_sub = p_sk.add_subparsers(dest="skills_cmd", required=True)
+
+    p_sk_rep = sk_sub.add_parser("report", help="Show strictly read-only skill telemetry and evaluation report")
+    p_sk_rep.add_argument("--since", help="Time window (today, 24h, 7d, 30d, 2w, YYYY-MM-DD, ISO-8601, all)")
+    p_sk_rep.add_argument("--skill", help="Filter by skill ID")
+    p_sk_rep.add_argument("--revision", help="Filter by skill revision")
+    p_sk_rep.add_argument("--runtime", help="Filter by runtime (agy, opencode_go)")
+    p_sk_rep.add_argument("--model", help="Filter by model")
+    p_sk_rep.add_argument("--role", help="Filter by role")
+    p_sk_rep.add_argument("--source", choices=("all", "live", "eval", "fixture"), default="all")
+    p_sk_rep.add_argument("--width", type=int, default=None)
+    p_sk_rep.add_argument("--json", action="store_true")
+    p_sk_rep.set_defaults(func=cmd_skills)
+
+    p_sk_tui = sk_sub.add_parser("tui", help="Launch strictly read-only Skills TUI")
+    p_sk_tui.add_argument("--since", help="Initial time window")
+    p_sk_tui.add_argument("--source", choices=("all", "live", "eval", "fixture"), default="all")
+    p_sk_tui.add_argument("--interval", type=float, default=15.0)
+    p_sk_tui.add_argument("--plain", action="store_true")
+    p_sk_tui.set_defaults(func=cmd_skills)
+
+    p_sk_inv = sk_sub.add_parser("inventory", help="Discover active AGY skills and optional probes")
+    p_sk_inv.add_argument("--cwd", help="Workspace directory")
+    p_sk_inv.add_argument("--home", help="Override home directory")
+    p_sk_inv.add_argument("--probe-visibility", action="store_true")
+    p_sk_inv.add_argument("--probe-routes", action="store_true")
+    p_sk_inv.add_argument("--json", action="store_true")
+    p_sk_inv.set_defaults(func=cmd_skills)
+
+    p_sk_col = sk_sub.add_parser("collect", help="Collect skill usage from AGY transcripts")
+    p_sk_col.add_argument("--lane", help="Specific lane or issue ID")
+    p_sk_col.add_argument("--all-lanes", action="store_true")
+    p_sk_col.add_argument("--agy-brain-dir", help="Override AGY brain directory")
+    p_sk_col.add_argument("--force", action="store_true", help="Collect even when enabled=false in skills.json")
+    p_sk_col.add_argument("--json", action="store_true")
+    p_sk_col.set_defaults(func=cmd_skills)
+
+    p_sk_eval = sk_sub.add_parser("eval", help="Run Tier 1/2/3 skill evaluations")
+    p_sk_eval.add_argument("--tier", choices=("1", "2", "3", "all"), default="1")
+    p_sk_eval.add_argument("--skill", help="Skill ID to evaluate")
+    p_sk_eval.add_argument("--peer-skill", help="Peer skill ID for Tier 2 overlap")
+    p_sk_eval.add_argument("--runtime", choices=("offline", "agy", "opencode_go"), default="offline")
+    p_sk_eval.add_argument("--model", help="Explicit evaluator model")
+    p_sk_eval.add_argument("--effort", default="medium", help="Explicit evaluator effort")
+    p_sk_eval.add_argument("--pilot", action="store_true", help="Use check-agents pilot suite")
+    p_sk_eval.add_argument("--method", help="Tier 2 method override")
+    p_sk_eval.add_argument("--reps", type=int, default=1)
+    p_sk_eval.add_argument("--max-calls", type=int, default=20)
+    p_sk_eval.add_argument("--max-tokens", type=int, default=100000)
+    p_sk_eval.add_argument("--max-seconds", type=float, default=120.0)
+    p_sk_eval.add_argument("--source", choices=("eval", "fixture"), default="eval")
+    p_sk_eval.add_argument("--allow-live", action="store_true", help="Required for live agy/opencode_go runs")
+    p_sk_eval.add_argument("--json", action="store_true")
+    p_sk_eval.set_defaults(func=cmd_skills)
+
+    p_sk_purge = sk_sub.add_parser("purge", help="Delete stored skill observations and evaluations")
+    p_sk_purge.add_argument("--older-than-days", type=float, default=None)
+    p_sk_purge.add_argument("--skill", help="Filter by skill ID")
+    p_sk_purge.add_argument("--source", choices=("all", "live", "eval", "fixture"), default=None)
+    p_sk_purge.add_argument("--all", action="store_true", help="Purge all skill telemetry and eval rows")
+    p_sk_purge.add_argument("--json", action="store_true")
+    p_sk_purge.set_defaults(func=cmd_skills)
 
     return p
 

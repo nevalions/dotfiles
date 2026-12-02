@@ -21,16 +21,27 @@ from .jev_questions import DEFAULT_CALIBRATION_LOG
 from .ledger import EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot, _fmt_age, resolve_lane_progress
 from .releases import ReleaseWatcher
+from .skills_report import SORT_MODES as SKILL_SORT_MODES
+from .skills_report import compute_skills_report, render_skills_segments
 from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_compact_kpis
 from .stats_view import render_stats_segments
 from .telemetry import DEFAULT_AGY_BRAIN_DIR
 
-TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases")
-TAB_KEYS: dict[str, str] = {"0": "dash", "1": "beads", "2": "stats", "3": "lanes", "4": "graphs", "5": "releases"}
+TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills")
+TAB_KEYS: dict[str, str] = {
+    "0": "dash",
+    "1": "beads",
+    "2": "stats",
+    "3": "lanes",
+    "4": "graphs",
+    "5": "releases",
+    "6": "skills",
+}
 EVENT_FEED_WINDOW_SECONDS = 7 * 86400
 EVENT_FEED_LIMIT = 40
 SINCE_OPTIONS: tuple[str, ...] = ("all", "24h", "7d", "30d", "today")
 GROUP_BY_OPTIONS: tuple[str, ...] = BREAKDOWN_DIMENSIONS
+SKILL_SOURCE_FILTERS: tuple[str, ...] = ("all", "live", "eval", "fixture")
 VALID_STYLES: frozenset[str] = frozenset(
     {
         "normal",
@@ -114,6 +125,15 @@ class HqTuiState:
     ceo_blocked: bool = False
     ceo_detail: str = ""
     max_lanes: int = 4
+
+    skills_report: dict[str, Any] | None = None
+    skills_selected_index: int = 0
+    skills_expanded: set[str] = field(default_factory=set)
+    skills_scroll: int = 0
+    skills_sort_index: int = 0
+    skills_source_filter: str = "all"
+    skills_search_query: str = ""
+    skills_search_mode: bool = False
 
     last_refreshed_at: datetime | None = None
     refresh_in_flight: bool = False
@@ -278,6 +298,7 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
             ("lanes", "[3] Lanes"),
             ("graphs", "[4] Graphs"),
             ("releases", f"[5] Releases{rel_badge}"),
+            ("skills", "[6] Skills"),
         ]
     else:
         labels = [
@@ -287,6 +308,7 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
             ("lanes", "[3]L"),
             ("graphs", "[4]G"),
             ("releases", f"[5]R{rel_badge}"),
+            ("skills", "[6]K"),
         ]
     parts: list[str] = []
     for tab_id, label in labels:
@@ -309,51 +331,61 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
     if state.search_mode and state.active_tab == "beads":
         prompt = f"Search: /{state.search_query}_  (Enter=keep, Esc=clear)"
         return RenderedLine(clamp_text(prompt, width), "accent")
+    if state.skills_search_mode and state.active_tab == "skills":
+        prompt = f"Search skills: /{state.skills_search_query}_  (Enter=keep, Esc=clear)"
+        return RenderedLine(clamp_text(prompt, width), "accent")
     if state.status_message:
         return RenderedLine(clamp_text(state.status_message, width), "accent")
 
     if state.active_tab == "dash":
         if width >= 96:
-            hint = "j/k:attention  Enter:jump  PgUp/PgDn:scroll  w:window  r:refresh  0-5/Tab:view  q:quit"
+            hint = "j/k:attention  Enter:jump  PgUp/PgDn:scroll  w:window  r:refresh  0-6/Tab:view  q:quit"
         elif width >= 58:
-            hint = "j/k:attn Enter:jump PgDn:scroll w:win r:ref 0-5:tab q:quit"
+            hint = "j/k:attn Enter:jump PgDn:scroll w:win r:ref 0-6:tab q:quit"
         else:
-            hint = "j/k Enter PgDn w r 0-5 q"
+            hint = "j/k Enter PgDn w r 0-6 q"
     elif state.active_tab == "beads":
         if width >= 96:
-            hint = "j/k:nav  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  0-5/Tab:view  q:quit"
+            hint = "j/k:nav  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  0-6/Tab:view  q:quit"
         elif width >= 58:
-            hint = "j/k:nav Enter:detail /:find f:st R:repo r:ref 0-5:tab q:quit"
+            hint = "j/k:nav Enter:detail /:find f:st R:repo r:ref 0-6:tab q:quit"
         else:
-            hint = "j/k Enter / f R r 0-5 q"
+            hint = "j/k Enter / f R r 0-6 q"
     elif state.active_tab == "stats":
         if width >= 88:
-            hint = "j/k:scroll  PgUp/PgDn:page  w:window  b:group-by  r:refresh  0-5/Tab:view  q:quit"
+            hint = "j/k:scroll  PgUp/PgDn:page  w:window  b:group-by  r:refresh  0-6/Tab:view  q:quit"
         elif width >= 52:
-            hint = "j/k:scroll w:win b:group r:ref 0-5:tab q:quit"
+            hint = "j/k:scroll w:win b:group r:ref 0-6:tab q:quit"
         else:
-            hint = "j/k w b r 0-5 q"
+            hint = "j/k w b r 0-6 q"
     elif state.active_tab == "graphs":
         if width >= 84:
-            hint = "j/k:scroll  PgUp/PgDn:page  w:window  r:refresh  0-5/Tab:view  q:quit"
+            hint = "j/k:scroll  PgUp/PgDn:page  w:window  r:refresh  0-6/Tab:view  q:quit"
         elif width >= 48:
-            hint = "j/k:scroll w:win r:ref 0-5:tab q:quit"
+            hint = "j/k:scroll w:win r:ref 0-6:tab q:quit"
         else:
-            hint = "j/k w r 0-5 q"
+            hint = "j/k w r 0-6 q"
     elif state.active_tab == "releases":
         if width >= 94:
-            hint = "j/k:nav  Enter/Space:details  d:deploy  s:skip  c:recheck  r:refresh  0-5/Tab:view  q:quit"
+            hint = "j/k:nav  Enter/Space:details  d:deploy  s:skip  c:recheck  r:refresh  0-6/Tab:view  q:quit"
         elif width >= 56:
-            hint = "j/k Enter d:dep s:skip c:rechk r:ref 0-5:tab q:quit"
+            hint = "j/k Enter d:dep s:skip c:rechk r:ref 0-6:tab q:quit"
         else:
-            hint = "j/k Enter d s c r 0-5 q"
+            hint = "j/k Enter d s c r 0-6 q"
+    elif state.active_tab == "skills":
+        if width >= 96:
+            hint = "j/k:nav  Enter:expand  s:sort  f:source  /:search  c:clear  w:win  r:refresh  0-6/Tab:view  q:quit"
+        elif width >= 56:
+            hint = "j/k Enter s:sort f:src /:find w:win r:ref 0-6:tab q:quit"
+        else:
+            hint = "j/k Enter s f / w r 0-6 q"
     else:
         if width >= 88:
-            hint = "j/k:nav  Enter/Space:details+events  r:refresh  0-5/Tab:view  q:quit"
+            hint = "j/k:nav  Enter/Space:details+events  r:refresh  0-6/Tab:view  q:quit"
         elif width >= 52:
-            hint = "j/k:nav Enter:detail r:ref 0-5:tab q:quit"
+            hint = "j/k:nav Enter:detail r:ref 0-6:tab q:quit"
         else:
-            hint = "j/k Enter r 0-5 q"
+            hint = "j/k Enter r 0-6 q"
     return RenderedLine(clamp_text(hint, width), "muted")
 
 
@@ -650,6 +682,62 @@ def render_graphs_view(
     max_scroll = max(0, len(body) - h)
     scroll = max(0, min(state.graphs_scroll, max_scroll))
     state.graphs_scroll = scroll
+    return body[scroll : scroll + h]
+
+
+def _skills_selectable_keys(state: HqTuiState, width: int = 100) -> list[tuple[str, str]]:
+    if state.skills_report is None:
+        return []
+    sort_by = SKILL_SORT_MODES[state.skills_sort_index % len(SKILL_SORT_MODES)]
+    _, selectable = render_skills_segments(
+        state.skills_report,
+        width,
+        selected_index=state.skills_selected_index,
+        expanded_keys=frozenset(state.skills_expanded),
+        sort_by=sort_by,
+        source_filter=state.skills_source_filter,
+        search_query=state.skills_search_query,
+    )
+    return selectable
+
+
+def render_skills_view(state: HqTuiState, width: int, height: int) -> list[RenderedLine]:
+    """Render the `Skills` tab body within `(width, height)`."""
+    w = max(1, width)
+    h = max(1, height)
+    since_label = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
+    if state.skills_report is None:
+        return [
+            RenderedLine(
+                clamp_text(f"Skills Telemetry | Window: {since_label} [w] | Source: {state.skills_source_filter} [f]", w),
+                "header",
+            ),
+            RenderedLine("-" * w, "divider"),
+            RenderedLine(clamp_text("Loading skills report (read-only)...", w), "muted"),
+        ][:h]
+
+    sort_by = SKILL_SORT_MODES[state.skills_sort_index % len(SKILL_SORT_MODES)]
+    seg_lines, selectable = render_skills_segments(
+        state.skills_report,
+        w,
+        selected_index=state.skills_selected_index,
+        expanded_keys=frozenset(state.skills_expanded),
+        sort_by=sort_by,
+        source_filter=state.skills_source_filter,
+        search_query=state.skills_search_query,
+    )
+    if selectable:
+        state.skills_selected_index = max(0, min(state.skills_selected_index, len(selectable) - 1))
+    else:
+        state.skills_selected_index = 0
+
+    body = [
+        RenderedLine("".join(t for t, _ in ln), "normal", tuple(ln)) if ln else RenderedLine("", "normal")
+        for ln in seg_lines
+    ]
+    max_scroll = max(0, len(body) - h)
+    scroll = max(0, min(state.skills_scroll, max_scroll))
+    state.skills_scroll = scroll
     return body[scroll : scroll + h]
 
 
@@ -1124,6 +1212,8 @@ def render_hq_tui_frame(
         body = render_graphs_view(state, w, body_height, tz=tz)
     elif state.active_tab == "releases":
         body = render_releases_view(state, w, body_height, tz=tz)
+    elif state.active_tab == "skills":
+        body = render_skills_view(state, w, body_height)
     else:
         body = render_beads_view(state, w, body_height, tz=tz)
 
@@ -1254,6 +1344,24 @@ def handle_key(
             sync_beads_selection(state)
         return (False, actions)
 
+    if state.skills_search_mode and state.active_tab == "skills":
+        if k == "\x1b":
+            state.skills_search_query = ""
+            state.skills_search_mode = False
+            state.skills_selected_index = 0
+            state.skills_scroll = 0
+        elif k in ("\n", "\r", "KEY_ENTER"):
+            state.skills_search_mode = False
+        elif k in ("\x7f", "\b", "KEY_BACKSPACE"):
+            state.skills_search_query = state.skills_search_query[:-1]
+            state.skills_selected_index = 0
+            state.skills_scroll = 0
+        elif len(k) == 1 and k.isprintable():
+            state.skills_search_query += k
+            state.skills_selected_index = 0
+            state.skills_scroll = 0
+        return (False, actions)
+
     state.status_message = ""
 
     if k == "q":
@@ -1263,6 +1371,8 @@ def handle_key(
         state.active_tab = TAB_KEYS[k]
         if state.active_tab in ("stats", "graphs", "dash") and state.stats_report is None:
             actions.add("reload_stats")
+        elif state.active_tab == "skills" and state.skills_report is None:
+            actions.add("reload_stats")
         return (False, actions)
 
     if k in ("\t", "l", "KEY_RIGHT"):
@@ -1270,12 +1380,16 @@ def handle_key(
         state.active_tab = TABS[idx]
         if state.active_tab in ("stats", "graphs", "dash") and state.stats_report is None:
             actions.add("reload_stats")
+        elif state.active_tab == "skills" and state.skills_report is None:
+            actions.add("reload_stats")
         return (False, actions)
 
     if k in ("KEY_BTAB", "h", "KEY_LEFT"):
         idx = (TABS.index(state.active_tab) - 1) % len(TABS)
         state.active_tab = TABS[idx]
         if state.active_tab in ("stats", "graphs", "dash") and state.stats_report is None:
+            actions.add("reload_stats")
+        elif state.active_tab == "skills" and state.skills_report is None:
             actions.add("reload_stats")
         return (False, actions)
 
@@ -1487,6 +1601,65 @@ def handle_key(
                 actions.add("release_action")
         return (False, actions)
 
+    if state.active_tab == "skills":
+        selectable = _skills_selectable_keys(state)
+        if k in ("j", "KEY_DOWN"):
+            if selectable:
+                state.skills_selected_index = min(len(selectable) - 1, state.skills_selected_index + 1)
+        elif k in ("k", "KEY_UP"):
+            if selectable:
+                state.skills_selected_index = max(0, state.skills_selected_index - 1)
+        elif k in ("KEY_NPAGE", "\x04"):
+            state.skills_scroll += step
+        elif k in ("KEY_PPAGE", "\x15"):
+            state.skills_scroll = max(0, state.skills_scroll - step)
+        elif k in ("g", "KEY_HOME"):
+            state.skills_selected_index = 0
+            state.skills_scroll = 0
+        elif k in ("G", "KEY_END"):
+            if selectable:
+                state.skills_selected_index = len(selectable) - 1
+        elif k in ("\n", "\r", "KEY_ENTER", " "):
+            if selectable:
+                idx = max(0, min(state.skills_selected_index, len(selectable) - 1))
+                row_key = selectable[idx][0]
+                if row_key in state.skills_expanded:
+                    state.skills_expanded.remove(row_key)
+                else:
+                    state.skills_expanded.add(row_key)
+        elif k == "s":
+            state.skills_sort_index = (state.skills_sort_index + 1) % len(SKILL_SORT_MODES)
+            state.skills_selected_index = 0
+            state.skills_scroll = 0
+        elif k == "f":
+            cur_idx = (
+                SKILL_SOURCE_FILTERS.index(state.skills_source_filter)
+                if state.skills_source_filter in SKILL_SOURCE_FILTERS
+                else 0
+            )
+            state.skills_source_filter = SKILL_SOURCE_FILTERS[(cur_idx + 1) % len(SKILL_SOURCE_FILTERS)]
+            state.skills_selected_index = 0
+            state.skills_scroll = 0
+            actions.add("reload_stats")
+        elif k == "w":
+            state.since_index = (state.since_index + 1) % len(SINCE_OPTIONS)
+            state.skills_scroll = 0
+            actions.add("reload_stats")
+        elif k == "/":
+            state.skills_search_mode = True
+        elif k == "c":
+            state.skills_search_query = ""
+            state.skills_source_filter = "all"
+            state.skills_selected_index = 0
+            state.skills_scroll = 0
+            actions.add("reload_stats")
+        elif k == "\x1b":
+            if state.skills_expanded:
+                state.skills_expanded.clear()
+            elif state.skills_search_query:
+                state.skills_search_query = ""
+        return (False, actions)
+
     return (False, actions)
 
 
@@ -1581,6 +1754,7 @@ def run_hq_tui(
     initial_tab: str = "beads",
     initial_since: str | None = None,
     initial_group_by: str | None = None,
+    initial_source: str | None = None,
     repo_filter: str | None = None,
     calibration_log: Path | None = None,
     experiments_config_path: Path | None = None,
@@ -1596,6 +1770,7 @@ def run_hq_tui(
     start_tab = initial_tab if initial_tab in TABS else "beads"
     start_since_idx = SINCE_OPTIONS.index(initial_since) if initial_since in SINCE_OPTIONS else 0
     start_group_idx = GROUP_BY_OPTIONS.index(initial_group_by) if initial_group_by in GROUP_BY_OPTIONS else 0
+    start_source = initial_source if initial_source in SKILL_SOURCE_FILTERS else "all"
 
     def _tui_main(stdscr: Any) -> None:
         try:
@@ -1610,6 +1785,7 @@ def run_hq_tui(
             active_tab=start_tab,
             since_index=start_since_idx,
             group_by_index=start_group_idx,
+            skills_source_filter=start_source,
             limit=limit,
             max_lanes=max(1, int(max_lanes)),
         )
@@ -1622,6 +1798,7 @@ def run_hq_tui(
 
         def _load_ledger_and_stats(
             since_spec: str,
+            skills_source: str,
         ) -> tuple[
             list[LaneRecord],
             dict[str, Any] | None,
@@ -1630,15 +1807,20 @@ def run_hq_tui(
             list[ReleaseRecord],
             dict[str, ProgressSnapshot],
             list[EventRecord],
+            dict[str, Any] | None,
         ]:
             if ledger_factory is None:
-                return ([], None, {}, None, [], {}, [])
+                return ([], None, {}, None, [], {}, [], None)
             ledger = ledger_factory()
+            since_ts = parse_since(since_spec)
+            ro_ledger = ledger if ledger.read_only else FactoryLedger(db_path=ledger.db_path, read_only=True)
+            skills_report = compute_skills_report(ro_ledger, since=since_ts, source=skills_source)
+            if ledger.read_only:
+                return ([], None, {}, None, [], {}, [], skills_report)
             lanes = ledger.list_lanes(active_only=False)
             releases = ledger.list_releases(active_only=False)
             wiki_lock = ledger.lock_status("wiki")
             gates = active_gates_fn() if active_gates_fn is not None else {}
-            since_ts = parse_since(since_spec)
             exp_cfg = load_experiments_config(experiments_config_path)
             cal_log = calibration_log if calibration_log is not None else DEFAULT_CALIBRATION_LOG
             brain_dir = agy_brain_dir if agy_brain_dir is not None else DEFAULT_AGY_BRAIN_DIR
@@ -1666,7 +1848,7 @@ def run_hq_tui(
                 events = ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS)[-EVENT_FEED_LIMIT:]
             except Exception:
                 events = []
-            return (lanes, wiki_lock, gates, stats_report, releases, progress_map, events)
+            return (lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report)
 
         def _load_agent_statuses() -> dict[str, str] | None:
             if agent_statuses_fn is None:
@@ -1703,6 +1885,7 @@ def run_hq_tui(
                     pending_rel_act = state.pending_release_action
                     state.pending_release_action = None
                     since_spec = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
+                    skills_source = state.skills_source_filter
 
                 if pending_rel_act is not None and ledger_factory is not None:
                     verb, rel_id = pending_rel_act
@@ -1750,10 +1933,21 @@ def run_hq_tui(
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
                     try:
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events = _load_ledger_and_stats(since_spec)
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report = _load_ledger_and_stats(
+                            since_spec, skills_source
+                        )
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events = ([], None, {}, None, [], {}, [])
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report = (
+                            [],
+                            None,
+                            {},
+                            None,
+                            [],
+                            {},
+                            [],
+                            None,
+                        )
                     with state_lock:
                         state.beads_snapshot = snap
                         if ledger_ok:
@@ -1765,6 +1959,8 @@ def run_hq_tui(
                             state.recent_events = events
                             if stats_report is not None:
                                 state.stats_report = stats_report
+                            if skills_report is not None:
+                                state.skills_report = skills_report
                         if statuses is not None:
                             state.agent_statuses = statuses
                         if ceo_status is not None:
@@ -1781,10 +1977,21 @@ def run_hq_tui(
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
                     try:
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events = _load_ledger_and_stats(since_spec)
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report = _load_ledger_and_stats(
+                            since_spec, skills_source
+                        )
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events = ([], None, {}, None, [], {}, [])
+                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report = (
+                            [],
+                            None,
+                            {},
+                            None,
+                            [],
+                            {},
+                            [],
+                            None,
+                        )
                     if ledger_ok:
                         with state_lock:
                             state.lanes = lanes
@@ -1795,6 +2002,8 @@ def run_hq_tui(
                             state.recent_events = events
                             if stats_report is not None:
                                 state.stats_report = stats_report
+                            if skills_report is not None:
+                                state.skills_report = skills_report
                             if statuses is not None:
                                 state.agent_statuses = statuses
                             if ceo_status is not None:
@@ -1892,3 +2101,23 @@ def run_hq_tui(
 
     curses.wrapper(_tui_main)
     return result_holder[0]
+
+
+def run_skills_tui(
+    db_path: Path | None = None,
+    *,
+    interval: float = 15.0,
+    initial_since: str | None = None,
+    initial_source: str | None = None,
+    source_fingerprint_fn: Callable[[], Any] | None = None,
+) -> str:
+    """Run the strictly read-only Skills TUI reusing HQ TUI."""
+    return run_hq_tui(
+        None,
+        ledger_factory=lambda: FactoryLedger(db_path=db_path, read_only=True),
+        interval=interval,
+        source_fingerprint_fn=source_fingerprint_fn,
+        initial_tab="skills",
+        initial_since=initial_since,
+        initial_source=initial_source,
+    )
