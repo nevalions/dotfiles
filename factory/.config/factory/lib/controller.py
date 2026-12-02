@@ -160,6 +160,61 @@ def _git_output(cwd: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
+def _resolve_spawn_base(
+    repo_root: Path,
+    default_branch: str,
+    *,
+    remote: str = "origin",
+    fetch_timeout: float = 20.0,
+) -> tuple[str, str]:
+    """Fetch origin/<default_branch> and return (base_ref, base_sha), falling back locally if offline."""
+    remote_check = subprocess.run(
+        ["git", "remote", "get-url", remote],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if remote_check.returncode == 0 and remote_check.stdout.strip():
+        try:
+            fetch_proc = subprocess.run(
+                ["git", "fetch", "--quiet", remote, default_branch],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                timeout=fetch_timeout,
+            )
+            if fetch_proc.returncode == 0:
+                remote_ref = f"refs/remotes/{remote}/{default_branch}"
+                rev_proc = subprocess.run(
+                    ["git", "rev-parse", "--verify", "--quiet", remote_ref],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                sha = rev_proc.stdout.strip()
+                if rev_proc.returncode == 0 and sha:
+                    return f"{remote}/{default_branch}", sha
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+    local_ref = f"refs/heads/{default_branch}"
+    local_proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", local_ref],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    local_sha = local_proc.stdout.strip()
+    if local_proc.returncode == 0 and local_sha:
+        return default_branch, local_sha
+    return "HEAD", _git_output(repo_root, "rev-parse", "HEAD")
+
+
 def _read_beads_issue(repo_root: Path, issue_id: str) -> dict[str, Any]:
     proc = subprocess.run(
         ["bd", "show", issue_id, "--json"],
@@ -936,7 +991,7 @@ class FactoryController:
         policy = resolve_repo_policy(repo_path)
         repo_root = Path(policy.repo_root)
         delivery_mode = effective_delivery_mode(policy, requested_mode)
-        base_sha = _git_output(repo_root, "rev-parse", "HEAD")
+        base_ref, base_sha = _resolve_spawn_base(repo_root, policy.default_branch)
 
         if not title:
             beads = _read_beads_issue(repo_root, issue_id)
@@ -1008,7 +1063,7 @@ class FactoryController:
             wt_res = self.herdr.worktree_create(
                 cwd=str(repo_root),
                 branch=branch,
-                base=policy.default_branch,
+                base=base_ref,
                 label=lane_id,
                 path=str(wt_path),
                 focus=focus,
@@ -1029,7 +1084,7 @@ class FactoryController:
                 ws_res = self.herdr.worktree_create(
                     cwd=str(repo_root),
                     branch=branch,
-                    base=policy.default_branch,
+                    base=base_ref,
                     label=lane_id,
                     path=str(wt_path),
                     focus=False,

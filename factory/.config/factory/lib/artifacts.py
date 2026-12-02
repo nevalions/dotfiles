@@ -9,7 +9,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .jev_questions import read_secure_env_key
 
@@ -31,6 +31,7 @@ CLEANUP_AUDIT_NETWORK_ENV_KEYS: tuple[str, ...] = (
 )
 SHA_RE = re.compile(r"\b([0-9a-f]{64})\b", re.IGNORECASE)
 FINDING_KEY_RE = re.compile(r"\[(KEY-[A-Za-z0-9_-]+)\]")
+_NON_FAST_FORWARD_RE = re.compile(r"non-fast-forward", re.IGNORECASE)
 
 
 def factory_dir(worktree: str | Path) -> Path:
@@ -64,6 +65,58 @@ def _git(worktree: Path, *args: str) -> subprocess.CompletedProcess[str]:
         text=True,
         check=False,
     )
+
+
+def _can_force_with_lease_branch(lane_branch: str, *, base_branch: str) -> bool:
+    return (
+        bool(lane_branch)
+        and lane_branch.startswith("factory/")
+        and len(lane_branch) > len("factory/")
+        and lane_branch not in (base_branch, "main", "master")
+        and ":" not in lane_branch
+        and ".." not in lane_branch
+        and not lane_branch.startswith("-")
+    )
+
+
+def _is_non_fast_forward_push_error(output: str) -> bool:
+    return bool(_NON_FAST_FORWARD_RE.search(output or ""))
+
+
+def push_feature_branch(
+    wt: Path,
+    *,
+    remote: str,
+    lane_branch: str,
+    base_branch: str,
+    allow_force_with_lease: bool = False,
+    log_fn: Callable[[str], None] | None = None,
+) -> bool:
+    """Push a feature branch, retrying with --force-with-lease only for guarded factory/* NFF rejections.
+
+    Returns True when --force-with-lease was used, False when plain push succeeded.
+    """
+    push_proc = _git(wt, "push", "-u", remote, lane_branch)
+    if push_proc.returncode == 0:
+        return False
+    combined = f"{push_proc.stderr}\n{push_proc.stdout}"
+    if (
+        allow_force_with_lease
+        and _can_force_with_lease_branch(lane_branch, base_branch=base_branch)
+        and _is_non_fast_forward_push_error(combined)
+    ):
+        if log_fn is not None:
+            log_fn(
+                f"Plain push to {remote}/{lane_branch} rejected non-fast-forward; "
+                "retrying with --force-with-lease."
+            )
+        lease_proc = _git(wt, "push", "--force-with-lease", "-u", remote, lane_branch)
+        if lease_proc.returncode != 0:
+            raise RuntimeError(
+                f"git push --force-with-lease failed: {lease_proc.stderr.strip() or lease_proc.stdout.strip()}"
+            )
+        return True
+    raise RuntimeError(f"git push failed: {push_proc.stderr.strip() or push_proc.stdout.strip()}")
 
 
 def freeze_candidate(
@@ -585,13 +638,17 @@ def deliver_push(
 
     use_branch_push = branch_only or delivery_mode == "pr" or delivery_style in ("server_pr_ship", "pr_ci")
     if use_branch_push:
-        if not lane_branch or lane_branch == base_branch:
+        if not lane_branch or lane_branch in (base_branch, "main", "master"):
             raise RuntimeError(f"Refusing branch push: invalid feature branch {lane_branch!r}.")
         if pf.get("dirty_non_factory"):
             raise RuntimeError(f"Commit worktree changes before deliver-push: {pf['dirty_non_factory'][:5]}")
-        push_proc = _git(wt, "push", "-u", remote, lane_branch)
-        if push_proc.returncode != 0:
-            raise RuntimeError(f"git push failed: {push_proc.stderr.strip() or push_proc.stdout.strip()}")
+        push_feature_branch(
+            wt,
+            remote=remote,
+            lane_branch=lane_branch,
+            base_branch=base_branch,
+            allow_force_with_lease=True,
+        )
         fetch_proc = _git(wt, "fetch", remote, lane_branch)
         if fetch_proc.returncode != 0:
             raise RuntimeError(f"git fetch verification failed: {fetch_proc.stderr.strip()}")

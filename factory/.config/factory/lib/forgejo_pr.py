@@ -18,6 +18,7 @@ from .artifacts import (
     _git,
     parse_review,
     preflight_candidate,
+    push_feature_branch,
     read_json,
     write_json,
 )
@@ -543,7 +544,7 @@ def deliver_pr(
 
     base_branch = str(task.get("base_branch") or "main")
     lane_branch = str(task.get("branch") or "")
-    if not lane_branch or lane_branch == base_branch:
+    if not lane_branch or lane_branch in (base_branch, "main", "master"):
         raise RuntimeError(f"Refusing deliver-pr: invalid feature branch {lane_branch!r}.")
 
     policy = task.get("repo_policy") if isinstance(task.get("repo_policy"), Mapping) else {}
@@ -630,12 +631,15 @@ def deliver_pr(
             f"Refusing deliver-pr: {lane_branch} has no commits ahead of {remote}/{base_branch}."
         )
 
-    # Step 1: non-force push feature branch and verify remote SHA.
-    push_proc = _git(wt, "push", "-u", remote, lane_branch)
-    if push_proc.returncode != 0:
-        raise RuntimeError(
-            f"git push failed: {push_proc.stderr.strip() or push_proc.stdout.strip()}"
-        )
+    # Step 1: push feature branch (with guarded --force-with-lease on factory/* NFF) and verify remote SHA.
+    push_feature_branch(
+        wt,
+        remote=remote,
+        lane_branch=lane_branch,
+        base_branch=base_branch,
+        allow_force_with_lease=True,
+        log_fn=log,
+    )
     fetch_branch = _git(wt, "fetch", remote, lane_branch)
     if fetch_branch.returncode != 0:
         raise RuntimeError(f"git fetch verification failed: {fetch_branch.stderr.strip()}")

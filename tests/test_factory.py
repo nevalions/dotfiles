@@ -271,6 +271,9 @@ class TestRolePrompts(unittest.TestCase):
         self.assertIn("closeout.json", brain_text)
         builder_text = (PROMPTS_DIR / "builder.md").read_text(encoding="utf-8").lower()
         self.assertIn("delivery.json", builder_text)
+        self.assertIn("origin/<base_branch>", builder_text)
+        self.assertIn("git merge origin/<base_branch>", builder_text)
+        self.assertIn("--base-sha", builder_text)
 
 
 class TestJevFiveGates(unittest.TestCase):
@@ -4602,7 +4605,21 @@ class FakeForgejoClient:
         return [dict(p) for p in self.pulls.values() if p.get("state") == state]
 
     def get_pull(self, repo: str, number: int) -> dict[str, Any]:
-        return dict(self.pulls[number])
+        pr = dict(self.pulls[number])
+        if pr.get("state") == "open":
+            head = dict(pr.get("head") or {})
+            ref = str(head.get("ref") or "")
+            if ref:
+                proc = subprocess.run(
+                    ["git", "--git-dir", str(self.origin_git_dir), "rev-parse", f"refs/heads/{ref}"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    head["sha"] = proc.stdout.strip()
+                    pr["head"] = head
+        return pr
 
     def create_pull(self, repo: str, *, head: str, base: str, title: str, body: str) -> dict[str, Any]:
         self.create_calls.append({"repo": repo, "head": head, "base": base, "title": title, "body": body})
@@ -4918,6 +4935,347 @@ class TestForgejoPRDelivery(unittest.TestCase):
             cur = ledger.get_lane(lane.lane_id)
             updated = ctl.process_lane(cur, agent_statuses={cur.build_pane: "idle"})
             self.assertIn("PR #29 ci_failed", updated.blocker_summary or "")
+
+
+class TestGuardedForceWithLeaseAndOriginSpawn(unittest.TestCase):
+    def _git(self, repo: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
+
+    def _init_repo_with_origin(
+        self,
+        base: Path,
+        *,
+        name: str = "demo",
+        pr_ci: bool = True,
+    ) -> tuple[Path, Path, Path]:
+        origin = base / "origin.git"
+        repo = base / name
+        wt_dir = base / "worktrees"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+        repo.mkdir()
+        self._git(repo, "init", "-b", "main")
+        self._git(repo, "config", "user.email", "test@example.com")
+        self._git(repo, "config", "user.name", "Test")
+        if pr_ci:
+            wf_dir = repo / ".forgejo" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n",
+                encoding="utf-8",
+            )
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-m", "init")
+        self._git(repo, "remote", "add", "origin", str(origin))
+        self._git(repo, "push", "-u", "origin", "main")
+        return origin, repo, wt_dir
+
+    def _make_controller(self, db_path: Path) -> tuple[FactoryController, FakeHerdr, FactoryLedger]:
+        jev, sink = _make_stub_jev({})
+        herdr = FakeHerdr()
+        ledger = FactoryLedger(db_path=db_path)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            jev=FactoryJevRouter(jev_client=jev, sink=sink),
+            prompts_dir=PROMPTS_DIR,
+            dry_run=True,
+        )
+        return ctl, herdr, ledger
+
+    def test_deliver_pr_rebased_factory_branch_uses_force_with_lease_and_merges(self) -> None:
+        from lib.forgejo_pr import deliver_pr
+
+        with tempfile.TemporaryDirectory(prefix="factory-fwl-pr-") as td:
+            base = Path(td)
+            origin, repo, wt_dir = self._init_repo_with_origin(base)
+            ctl, _, _ = self._make_controller(base / "state.db")
+            lane = ctl.spawn(repo, "fwl-1", title="Rebased PR", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+
+            (wt / "app.py").write_text("x = 2\n", encoding="utf-8")
+            self._git(wt, "add", "app.py")
+            self._git(wt, "commit", "-m", "feat: v1")
+            self._git(wt, "push", "-u", "origin", lane.branch)
+            first_branch_sha = self._git(wt, "rev-parse", "HEAD")
+
+            # Advance origin/main from another clone.
+            peer = base / "peer"
+            subprocess.run(["git", "clone", str(origin), str(peer)], check=True, capture_output=True)
+            self._git(peer, "config", "user.email", "peer@example.com")
+            self._git(peer, "config", "user.name", "Peer")
+            (peer / "upstream.py").write_text("u = 1\n", encoding="utf-8")
+            self._git(peer, "add", "upstream.py")
+            self._git(peer, "commit", "-m", "upstream main commit")
+            self._git(peer, "push", "origin", "main")
+            new_main_sha = self._git(peer, "rev-parse", "HEAD")
+
+            # Rebase worktree onto origin/main, freeze candidate, and pass review.
+            self._git(wt, "fetch", "origin", "main")
+            self._git(wt, "rebase", "origin/main")
+            self._git(repo, "pull", "--ff-only", "origin", "main")
+            rebased_sha = self._git(wt, "rev-parse", "HEAD")
+            self.assertNotEqual(rebased_sha, first_branch_sha)
+            frozen = freeze_candidate(wt, new_main_sha, checks=[{"command": "true", "exit_code": 0}])
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {frozen['candidate_sha256']}\nVERDICT: PASS\n",
+                encoding="utf-8",
+            )
+
+            client = FakeForgejoClient(origin_git_dir=origin, base_repo=repo)
+            client.pulls[64] = {
+                "number": 64,
+                "title": "Rebased PR",
+                "body": "",
+                "state": "open",
+                "draft": False,
+                "merged": False,
+                "mergeable": True,
+                "html_url": "https://git.butakov.su/nevalions/demo/pulls/64",
+                "head": {"ref": lane.branch, "sha": first_branch_sha},
+                "base": {"ref": "main"},
+                "merge_commit_sha": "",
+            }
+            client.status_queue = [
+                {"state": "success", "statuses": [{"context": "CI / test", "status": "success"}]},
+                {"state": "success", "statuses": [{"context": "CI / test", "status": "success"}]},
+            ]
+            logs: list[str] = []
+            res = deliver_pr(
+                wt,
+                client=client,
+                repo_slug="nevalions/demo",
+                poll_interval=0.0,
+                settle_seconds=0.0,
+                log_fn=logs.append,
+            )
+            self.assertEqual(res["status"], "delivered")
+            self.assertTrue(res["remote_verified"])
+            self.assertEqual(res["pr_number"], 64)
+            self.assertEqual(res["source_sha"], rebased_sha)
+            self.assertTrue(any("--force-with-lease" in line for line in logs))
+            self.assertEqual(client.merge_calls[-1]["head_commit_id"], rebased_sha)
+
+    def test_deliver_pr_rejects_stale_lease_when_external_commit_pushed(self) -> None:
+        from lib.forgejo_pr import deliver_pr
+
+        with tempfile.TemporaryDirectory(prefix="factory-fwl-stale-") as td:
+            base = Path(td)
+            origin, repo, wt_dir = self._init_repo_with_origin(base)
+            ctl, _, _ = self._make_controller(base / "state.db")
+            lane = ctl.spawn(repo, "fwl-stale", title="Stale lease", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+
+            (wt / "app.py").write_text("x = 2\n", encoding="utf-8")
+            self._git(wt, "add", "app.py")
+            self._git(wt, "commit", "-m", "feat: v1")
+            self._git(wt, "push", "-u", "origin", lane.branch)
+
+            # External actor pushes a commit to origin/factory/... unseen by wt's tracking ref.
+            peer = base / "peer"
+            subprocess.run(["git", "clone", "-b", lane.branch, str(origin), str(peer)], check=True, capture_output=True)
+            self._git(peer, "config", "user.email", "peer@example.com")
+            self._git(peer, "config", "user.name", "Peer")
+            (peer / "external.py").write_text("ext = 1\n", encoding="utf-8")
+            self._git(peer, "add", "external.py")
+            self._git(peer, "commit", "-m", "external commit")
+            self._git(peer, "push", "origin", lane.branch)
+            external_sha = self._git(peer, "rev-parse", "HEAD")
+
+            # Local worktree amends without fetching lane_branch, then freezes & passes review.
+            (wt / "app.py").write_text("x = 3\n", encoding="utf-8")
+            self._git(wt, "add", "app.py")
+            self._git(wt, "commit", "--amend", "-m", "feat: v2")
+            frozen = freeze_candidate(wt, lane.base_sha, checks=[{"command": "true", "exit_code": 0}])
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {frozen['candidate_sha256']}\nVERDICT: PASS\n",
+                encoding="utf-8",
+            )
+
+            client = FakeForgejoClient(origin_git_dir=origin, base_repo=repo)
+            with self.assertRaisesRegex(RuntimeError, r"fetch first|stale info|force-with-lease failed"):
+                deliver_pr(
+                    wt,
+                    client=client,
+                    repo_slug="nevalions/demo",
+                    poll_interval=0.0,
+                    settle_seconds=0.0,
+                    log_fn=lambda _m: None,
+                )
+            # Remote commit must remain untouched.
+            self.assertEqual(
+                self._git(origin, "rev-parse", f"refs/heads/{lane.branch}"),
+                external_sha,
+            )
+
+    def test_push_guards_and_deliver_push_branch_only(self) -> None:
+        from lib.artifacts import (
+            _can_force_with_lease_branch,
+            _is_non_fast_forward_push_error,
+            deliver_push,
+            push_feature_branch,
+        )
+        from lib.forgejo_pr import deliver_pr
+
+        # Unit checks for branch allow-list and NFF error matcher.
+        self.assertTrue(_can_force_with_lease_branch("factory/demo-1", base_branch="main"))
+        self.assertFalse(_can_force_with_lease_branch("factory/", base_branch="main"))
+        self.assertFalse(_can_force_with_lease_branch("task/demo", base_branch="main"))
+        self.assertFalse(_can_force_with_lease_branch("main", base_branch="main"))
+        self.assertFalse(_can_force_with_lease_branch("master", base_branch="main"))
+        self.assertFalse(_can_force_with_lease_branch("factory/a:b", base_branch="main"))
+        self.assertFalse(_can_force_with_lease_branch("factory/a..b", base_branch="main"))
+        self.assertFalse(_can_force_with_lease_branch("-factory/a", base_branch="main"))
+        self.assertTrue(_is_non_fast_forward_push_error("! [rejected] x -> x (non-fast-forward)"))
+        self.assertFalse(_is_non_fast_forward_push_error("! [rejected] x -> x (fetch first)"))
+        self.assertFalse(_is_non_fast_forward_push_error("fatal: could not read Username"))
+
+        with tempfile.TemporaryDirectory(prefix="factory-fwl-guards-") as td:
+            base = Path(td)
+            origin, repo, wt_dir = self._init_repo_with_origin(base, pr_ci=False)
+
+            # Non-factory/* branch hitting NFF must fail without force-push.
+            task_wt = base / "task-wt"
+            self._git(repo, "worktree", "add", str(task_wt), "-b", "task/demo", "main")
+            (task_wt / "t.py").write_text("t = 1\n", encoding="utf-8")
+            self._git(task_wt, "add", "t.py")
+            self._git(task_wt, "commit", "-m", "task v1")
+            self._git(task_wt, "push", "-u", "origin", "task/demo")
+            v1_sha = self._git(task_wt, "rev-parse", "HEAD")
+            (task_wt / "t.py").write_text("t = 2\n", encoding="utf-8")
+            self._git(task_wt, "add", "t.py")
+            self._git(task_wt, "commit", "--amend", "-m", "task v2")
+            with self.assertRaisesRegex(RuntimeError, "^git push failed:"):
+                push_feature_branch(
+                    task_wt,
+                    remote="origin",
+                    lane_branch="task/demo",
+                    base_branch="main",
+                    allow_force_with_lease=True,
+                )
+            self.assertEqual(self._git(origin, "rev-parse", "refs/heads/task/demo"), v1_sha)
+
+            # Non-NFF error (missing remote) must not retry with --force-with-lease.
+            with self.assertRaisesRegex(RuntimeError, "^git push failed:"):
+                push_feature_branch(
+                    task_wt,
+                    remote="no-such-remote",
+                    lane_branch="factory/demo-1",
+                    base_branch="main",
+                    allow_force_with_lease=True,
+                )
+
+            # Protected branches and non-PASS/SHA mismatch fail before push.
+            ctl, _, _ = self._make_controller(base / "state.db")
+            lane = ctl.spawn(repo, "fwl-dp", title="Branch push", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (wt / "app.py").write_text("x = 2\n", encoding="utf-8")
+            self._git(wt, "add", "app.py")
+            self._git(wt, "commit", "-m", "feat: v1")
+            self._git(wt, "push", "-u", "origin", lane.branch)
+
+            (wt / "app.py").write_text("x = 3\n", encoding="utf-8")
+            self._git(wt, "add", "app.py")
+            self._git(wt, "commit", "--amend", "-m", "feat: v2")
+            v2_sha = self._git(wt, "rev-parse", "HEAD")
+            frozen = freeze_candidate(wt, lane.base_sha, checks=[{"command": "true", "exit_code": 0}])
+
+            # SHA mismatch fails before push.
+            (fdir / "review.md").write_text("candidate_sha256: " + ("0" * 64) + "\nVERDICT: PASS\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "frozen candidate SHA"):
+                deliver_push(wt, branch_only=True)
+            with self.assertRaisesRegex(RuntimeError, "frozen candidate SHA"):
+                deliver_pr(wt, client=FakeForgejoClient(origin_git_dir=origin, base_repo=repo), repo_slug="nevalions/demo")
+
+            # Protected branch in task.json is strictly denied.
+            task_data = json.loads((fdir / "task.json").read_text(encoding="utf-8"))
+            for bad_branch in ("main", "master"):
+                bad_task = dict(task_data, branch=bad_branch)
+                (fdir / "task.json").write_text(json.dumps(bad_task), encoding="utf-8")
+                (fdir / "review.md").write_text(
+                    f"candidate_sha256: {frozen['candidate_sha256']}\nVERDICT: PASS\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(RuntimeError, "invalid feature branch"):
+                    deliver_push(wt, branch_only=True)
+                with self.assertRaisesRegex(RuntimeError, "invalid feature branch"):
+                    deliver_pr(wt, client=FakeForgejoClient(origin_git_dir=origin, base_repo=repo), repo_slug="nevalions/demo")
+
+            # Restore valid branch: deliver_push --branch-only succeeds via guarded --force-with-lease.
+            (fdir / "task.json").write_text(json.dumps(task_data), encoding="utf-8")
+            res = deliver_push(wt, branch_only=True)
+            self.assertEqual(res["status"], "pushed_branch")
+            self.assertEqual(res["commit_sha"], v2_sha)
+            self.assertEqual(self._git(origin, "rev-parse", f"refs/heads/{lane.branch}"), v2_sha)
+
+    def test_spawn_uses_fresh_origin_default_branch_and_falls_back_gracefully(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-spawn-origin-") as td:
+            base = Path(td)
+            origin, repo, wt_dir = self._init_repo_with_origin(base, pr_ci=False)
+
+            # Advance origin/main from a peer clone.
+            peer = base / "peer"
+            subprocess.run(["git", "clone", str(origin), str(peer)], check=True, capture_output=True)
+            self._git(peer, "config", "user.email", "peer@example.com")
+            self._git(peer, "config", "user.name", "Peer")
+            (peer / "remote_only.py").write_text("r = 1\n", encoding="utf-8")
+            self._git(peer, "add", "remote_only.py")
+            self._git(peer, "commit", "-m", "remote main advance")
+            self._git(peer, "push", "origin", "main")
+            origin_main_sha = self._git(peer, "rev-parse", "HEAD")
+
+            # Add an unrelated unpushed local commit on repo's local main.
+            (repo / "unpushed_local.py").write_text("local = 1\n", encoding="utf-8")
+            self._git(repo, "add", "unpushed_local.py")
+            self._git(repo, "commit", "-m", "unpushed local main commit")
+            local_main_sha = self._git(repo, "rev-parse", "HEAD")
+            self.assertNotEqual(local_main_sha, origin_main_sha)
+
+            ctl, herdr, _ = self._make_controller(base / "state1.db")
+            lane = ctl.spawn(repo, "spawn-origin-1", title="Fresh origin base", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            self.assertEqual(lane.base_sha, origin_main_sha)
+            self.assertEqual(self._git(wt, "rev-parse", "HEAD"), origin_main_sha)
+            self.assertFalse((wt / "unpushed_local.py").exists())
+            self.assertTrue((wt / "remote_only.py").exists())
+            # Local main in repo_root must remain untouched.
+            self.assertEqual(self._git(repo, "rev-parse", "refs/heads/main"), local_main_sha)
+            task_doc = json.loads((factory_dir(wt) / "task.json").read_text(encoding="utf-8"))
+            self.assertEqual(task_doc["base_sha"], origin_main_sha)
+            wt_calls = [c for c in herdr.calls if c[0] == "worktree_create"]
+            self.assertEqual(wt_calls[-1][2]["base"], "origin/main")
+
+            # Unreachable/offline origin remote -> falls back cleanly to local main.
+            self._git(repo, "remote", "set-url", "origin", str(base / "missing-remote.git"))
+            ctl2, herdr2, _ = self._make_controller(base / "state2.db")
+            lane2 = ctl2.spawn(repo, "spawn-offline-1", title="Offline fallback", worktree_base_dir=wt_dir)
+            self.assertEqual(lane2.base_sha, local_main_sha)
+            self.assertEqual(self._git(Path(lane2.worktree_path), "rev-parse", "HEAD"), local_main_sha)
+            wt_calls2 = [c for c in herdr2.calls if c[0] == "worktree_create"]
+            self.assertEqual(wt_calls2[-1][2]["base"], "main")
+
+            # No origin remote and repo_root checked out on a different branch -> falls back to refs/heads/main.
+            self._git(repo, "remote", "remove", "origin")
+            self._git(repo, "checkout", "-b", "other-local-branch")
+            (repo / "other_branch.py").write_text("o = 1\n", encoding="utf-8")
+            self._git(repo, "add", "other_branch.py")
+            self._git(repo, "commit", "-m", "other branch commit")
+            ctl3, herdr3, _ = self._make_controller(base / "state3.db")
+            lane3 = ctl3.spawn(repo, "spawn-noremote-1", title="No remote fallback", worktree_base_dir=wt_dir)
+            self.assertEqual(lane3.base_sha, local_main_sha)
+            self.assertEqual(self._git(Path(lane3.worktree_path), "rev-parse", "HEAD"), local_main_sha)
+            self.assertFalse((Path(lane3.worktree_path) / "other_branch.py").exists())
+            wt_calls3 = [c for c in herdr3.calls if c[0] == "worktree_create"]
+            self.assertEqual(wt_calls3[-1][2]["base"], "main")
 
 
 class TestReleaseWatcherAndTui(unittest.TestCase):
