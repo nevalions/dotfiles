@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, tzinfo
+from datetime import datetime, timezone, tzinfo
 import json
 from pathlib import Path
 import shutil
@@ -19,7 +19,20 @@ EXCLUDED_STATUSES: frozenset[str] = frozenset({"closed", "tombstone"})
 def _invert_timestamp(ts: str) -> str:
     if not ts:
         return "\uffff"
-    return "".join(chr(0xFFFE - min(ord(ch), 0xFFFE)) for ch in ts) + "\uffff"
+    raw = ts.strip()
+    if not raw:
+        return "\uffff"
+    norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        target = raw
+    else:
+        if dt.tzinfo is not None:
+            target = dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        else:
+            target = raw
+    return "".join(chr(0xFFFE - min(ord(ch), 0xFFFE)) for ch in target) + "\uffff"
 
 
 @dataclass(frozen=True)
@@ -39,8 +52,8 @@ class BeadIssue:
     repo_path: str = ""
 
     def sort_key(self) -> tuple[str, int, str]:
-        """Sort most recently worked first, then priority ascending, then id ascending."""
-        return (_invert_timestamp(self.updated_at or self.created_at), self.priority, self.id)
+        """Sort newest created first (falling back to updated), then priority ascending, then id ascending."""
+        return (_invert_timestamp(self.created_at or self.updated_at), self.priority, self.id)
 
 
 @dataclass(frozen=True)
@@ -506,8 +519,8 @@ def collect_local_beads(
     }
 
 
-def format_updated_date(ts: str, *, tz: tzinfo | None = None) -> str:
-    """Format an ISO-8601/RFC3339 timestamp as `YYYY-MM-DD HH:MM` in local time or `tz`."""
+def format_iso_timestamp(ts: str, *, tz: tzinfo | None = None, compact: bool = False) -> str:
+    """Format an ISO-8601/RFC3339 timestamp as `YYYY-MM-DD HH:MM` or compact `MM-DD HH:MM`."""
     raw = (ts or "").strip()
     if not raw:
         return "-"
@@ -515,13 +528,35 @@ def format_updated_date(ts: str, *, tz: tzinfo | None = None) -> str:
     try:
         dt = datetime.fromisoformat(norm)
     except ValueError:
-        return raw[:16] or "-"
+        return (raw[:11] if compact else raw[:16]) or "-"
     if dt.tzinfo is None:
         if tz is not None:
             dt = dt.replace(tzinfo=tz)
     else:
         dt = dt.astimezone(tz) if tz is not None else dt.astimezone()
-    return dt.strftime("%Y-%m-%d %H:%M")
+    return dt.strftime("%m-%d %H:%M" if compact else "%Y-%m-%d %H:%M")
+
+
+def format_updated_date(ts: str, *, tz: tzinfo | None = None) -> str:
+    """Format an ISO-8601/RFC3339 timestamp as `YYYY-MM-DD HH:MM` in local time or `tz`."""
+    return format_iso_timestamp(ts, tz=tz, compact=False)
+
+
+def format_epoch_timestamp(ts: float | int | None, *, tz: tzinfo | None = None, compact: bool = False) -> str:
+    """Format a Unix epoch timestamp as `YYYY-MM-DD HH:MM` or compact `MM-DD HH:MM`."""
+    if ts is None or isinstance(ts, bool):
+        return "-"
+    try:
+        value = float(ts)
+    except (TypeError, ValueError):
+        return "-"
+    if value <= 0 or value != value:
+        return "-"
+    try:
+        dt = datetime.fromtimestamp(value, tz=tz)
+    except (OSError, OverflowError, ValueError):
+        return "-"
+    return dt.strftime("%m-%d %H:%M" if compact else "%Y-%m-%d %H:%M")
 
 
 def _clamp_line(line: str, max_width: int) -> str:
@@ -541,7 +576,10 @@ def render_beads_board(
     refreshed_at: datetime | None = None,
 ) -> str:
     """Render a plain-ASCII table of open beads across local repositories."""
-    issues: list[BeadIssue] = list(snapshot.get("issues") or [])
+    issues: list[BeadIssue] = sorted(
+        snapshot.get("issues") or [],
+        key=lambda issue: (*issue.sort_key(), issue.repo),
+    )
     repos_scanned = int(snapshot.get("repos_scanned") or 0)
     repos_with_beads = int(snapshot.get("repos_with_beads") or 0)
     status_counts: dict[str, int] = dict(snapshot.get("status_counts") or {})
@@ -556,7 +594,6 @@ def render_beads_board(
 
     breakdown = ", ".join(f"{k}:{v}" for k, v in sorted(status_counts.items())) if status_counts else "none"
     term_width = max(1, width if width is not None else shutil.get_terminal_size((120, 40)).columns)
-    title_width = max(24, term_width - 70)
 
     lines = [
         _clamp_line(
@@ -568,23 +605,50 @@ def render_beads_board(
         err_summary = "; ".join(f"{repo}: {msg.splitlines()[0]}" for repo, msg in sorted(errors.items()))
         lines.append(_clamp_line(f"Errors ({len(errors)}): {err_summary}", term_width))
 
-    lines.append(_clamp_line(f"{'REPO':<18} {'ID':<18} {'STATUS':<11} {'P':<2} {'UPDATED':<16} TITLE", term_width))
-    lines.append("-" * min(term_width, 70 + title_width))
-
-    visible_issues = issues[:max_rows] if (max_rows is not None and max_rows > 0) else issues
-    for issue in visible_issues:
-        repo_col = (issue.repo or "-")[:18]
-        id_col = (issue.id or "-")[:18]
-        status_col = (issue.status or "-")[:11]
-        prio_col = f"P{issue.priority}"[:2]
-        updated_col = format_updated_date(issue.updated_at or issue.created_at, tz=tz)[:16]
-        title_col = issue.title.replace("\r", " ").replace("\n", " ")[:title_width]
+    if term_width >= 105:
+        title_width = max(24, term_width - 81)
         lines.append(
             _clamp_line(
-                f"{repo_col:<18} {id_col:<18} {status_col:<11} {prio_col:<2} {updated_col:<16} {title_col}",
+                f"{'REPO':<14} {'ID':<16} {'STATUS':<11} {'P':<2} {'CREATED':<16} {'UPDATED':<16} TITLE",
                 term_width,
             )
         )
+        lines.append("-" * min(term_width, 81 + title_width))
+    elif term_width >= 72:
+        title_width = max(12, term_width - 55)
+        lines.append(
+            _clamp_line(
+                f"{'REPO':<12} {'ID':<14} {'STATUS':<11} {'P':<2} {'CREATED':<11} TITLE",
+                term_width,
+            )
+        )
+        lines.append("-" * min(term_width, 55 + title_width))
+    else:
+        title_width = max(8, term_width - 18)
+        lines.append(_clamp_line(f"{'ID':<14} {'P':<2} TITLE", term_width))
+        lines.append("-" * min(term_width, 18 + title_width))
+
+    visible_issues = issues[:max_rows] if (max_rows is not None and max_rows > 0) else issues
+    for issue in visible_issues:
+        title_col = issue.title.replace("\r", " ").replace("\n", " ")[:title_width]
+        prio_col = f"P{issue.priority}"[:2]
+        if term_width >= 105:
+            repo_col = (issue.repo or "-")[:14]
+            id_col = (issue.id or "-")[:16]
+            status_col = (issue.status or "-")[:11]
+            created_col = format_iso_timestamp(issue.created_at, tz=tz, compact=False)[:16]
+            updated_col = format_iso_timestamp(issue.updated_at, tz=tz, compact=False)[:16]
+            row = f"{repo_col:<14} {id_col:<16} {status_col:<11} {prio_col:<2} {created_col:<16} {updated_col:<16} {title_col}"
+        elif term_width >= 72:
+            repo_col = (issue.repo or "-")[:12]
+            id_col = (issue.id or "-")[:14]
+            status_col = (issue.status or "-")[:11]
+            created_col = format_iso_timestamp(issue.created_at, tz=tz, compact=True)[:11]
+            row = f"{repo_col:<12} {id_col:<14} {status_col:<11} {prio_col:<2} {created_col:<11} {title_col}"
+        else:
+            id_col = (issue.id or "-")[:14]
+            row = f"{id_col:<14} {prio_col:<2} {title_col}"
+        lines.append(_clamp_line(row, term_width))
 
     if not issues:
         lines.append(_clamp_line("(no open beads found)", term_width))

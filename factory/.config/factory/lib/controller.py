@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import time
+from datetime import tzinfo
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,6 +25,7 @@ from .artifacts import (
     run_cleanup_audit,
     write_json,
 )
+from .beads import format_epoch_timestamp
 from .dashboard import summarize_blocked_pane_output
 from .experiments import assign_experiments, load_experiments_config, resolve_prompt_path
 from .herdr_client import HerdrClient, HerdrError
@@ -3444,8 +3446,11 @@ class FactoryController:
             return line[:max_w]
         return line[: max_w - 3] + "..."
 
-    def render_board(self, *, width: int | None = None, max_rows: int | None = None) -> str:
-        lanes = self.ledger.list_lanes(active_only=False)
+    def render_board(self, *, width: int | None = None, max_rows: int | None = None, tz: tzinfo | None = None) -> str:
+        lanes = sorted(
+            self.ledger.list_lanes(active_only=False),
+            key=lambda ln: (-ln.created_at, ln.lane_id),
+        )
         wiki_lock = self.ledger.lock_status("wiki")
         kpis_line = render_compact_kpis(compute_stats(self.ledger, include_jev=False))
         header_title = f"=== WORKDAY AGENT FACTORY ({self.ledger.active_lane_count()}/{self.max_lanes} active) ==="
@@ -3454,14 +3459,11 @@ class FactoryController:
             f"Jev Active: {', '.join(k for k, v in self.jev.active_gates.items() if v) or 'none'}"
         )
 
-        if width is None:
-            col_header = f"{'LANE':<24} {'STAGE':<10} {'STATUS':<14} {'PANES':<5} {'MODEL':<24} {'REP':<3} {'ELAPSED':<8} BLOCKER"
-            divider = "-" * 112
-        elif width >= 105:
-            col_header = f"{'LANE':<24} {'STAGE':<10} {'STATUS':<14} {'PANES':<5} {'MODEL':<24} {'REP':<3} {'ELAPSED':<8} BLOCKER"
-            divider = "-" * min(width, 112)
+        if width is None or width >= 105:
+            col_header = f"{'LANE':<18} {'STAGE':<9} {'STATUS':<14} {'PANES':<5} {'MODEL':<14} {'REP':<3} {'CREATED':<16} {'ELAPSED':<7} BLOCKER"
+            divider = "-" * (126 if width is None else min(width, 126))
         elif width >= 72:
-            col_header = f"{'LANE':<18} {'STAGE':<9} {'STATUS':<12} {'MODEL':<16} {'REP':<3} {'ELAPSED':<7} BLOCKER"
+            col_header = f"{'LANE':<16} {'STAGE':<9} {'STATUS':<12} {'REP':<3} {'CREATED':<11} {'ELAPSED':<7} BLOCKER"
             divider = "-" * width
         else:
             col_header = f"{'LANE':<16} {'STAGE':<9} {'STATUS':<12} {'REP':<3} ELAPSED"
@@ -3483,22 +3485,30 @@ class FactoryController:
             mins, secs = divmod(max(0, elapsed_s), 60)
             elapsed_str = f"{mins:02d}m{secs:02d}s"
             blocker = (ln.blocker_summary or "").replace("\r", " ").replace("\n", " ")
-            if not blocker and ln.status == "RUN":
-                prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
-                if prog is not None:
-                    blocker = prog.compact_summary(32, now=now)
             if width is None or width >= 105:
-                row = (
-                    f"{ln.lane_id[:24]:<24} {ln.stage:<10} {ln.status:<14} {ln.lane_count:<5} "
-                    f"{ln.builder_model[:24]:<24} {ln.repair_rounds:<3} {elapsed_str:<8} "
-                    f"{blocker[:32]}"
+                created_str = format_epoch_timestamp(ln.created_at, tz=tz, compact=False)[:16]
+                prefix = (
+                    f"{ln.lane_id[:18]:<18} {ln.stage[:9]:<9} {ln.status[:14]:<14} {ln.lane_count:<5} "
+                    f"{ln.builder_model[:14]:<14} {ln.repair_rounds:<3} {created_str:<16} {elapsed_str[:7]:<7} "
                 )
+                rem = 32 if width is None else max(8, width - len(prefix))
+                if not blocker and ln.status == "RUN":
+                    prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
+                    if prog is not None:
+                        blocker = prog.compact_summary(rem, now=now)
+                row = prefix + blocker[:rem]
             elif width >= 72:
-                row = (
-                    f"{ln.lane_id[:18]:<18} {ln.stage[:9]:<9} {ln.status[:12]:<12} "
-                    f"{ln.builder_model[:16]:<16} {ln.repair_rounds:<3} {elapsed_str:<7} "
-                    f"{blocker[:16]}"
+                created_str = format_epoch_timestamp(ln.created_at, tz=tz, compact=True)[:11]
+                prefix = (
+                    f"{ln.lane_id[:16]:<16} {ln.stage[:9]:<9} {ln.status[:12]:<12} "
+                    f"{ln.repair_rounds:<3} {created_str:<11} {elapsed_str[:7]:<7} "
                 )
+                rem = max(8, width - len(prefix))
+                if not blocker and ln.status == "RUN":
+                    prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
+                    if prog is not None:
+                        blocker = prog.compact_summary(rem, now=now)
+                row = prefix + blocker[:rem]
             else:
                 row = (
                     f"{ln.lane_id[:16]:<16} {ln.stage[:9]:<9} {ln.status[:12]:<12} "

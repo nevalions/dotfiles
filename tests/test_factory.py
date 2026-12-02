@@ -44,6 +44,8 @@ from lib.beads import (  # noqa: E402
     _extract_json,
     collect_local_beads,
     discover_local_bead_repos,
+    format_epoch_timestamp,
+    format_iso_timestamp,
     format_updated_date,
     get_bead_detail,
     list_open_beads,
@@ -685,6 +687,45 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
         ]
         ordered = [i.id for i in sorted(issues, key=lambda b: b.sort_key())]
         self.assertEqual(ordered, ["b-new", "b-mid", "b-old"])
+
+        created_issues = [
+            BeadIssue(
+                id="b-older-created-newer-updated",
+                title="Older Created",
+                status="open",
+                priority=0,
+                created_at="2026-11-28T10:00:00Z",
+                updated_at="2026-11-30T18:00:00Z",
+            ),
+            BeadIssue(
+                id="b-newer-created-plus3",
+                title="Newer Created +03:00",
+                status="open",
+                priority=2,
+                created_at="2026-11-29T15:00:00+03:00",
+                updated_at="2026-11-29T15:00:00+03:00",
+            ),
+            BeadIssue(
+                id="b-newest-created-utc",
+                title="Newest Created UTC",
+                status="open",
+                priority=3,
+                created_at="2026-11-29T13:00:00Z",
+                updated_at="2026-11-29T13:00:00Z",
+            ),
+        ]
+        self.assertEqual(
+            [i.id for i in sorted(created_issues, key=lambda b: b.sort_key())],
+            ["b-newest-created-utc", "b-newer-created-plus3", "b-older-created-newer-updated"],
+        )
+
+        self.assertEqual(format_iso_timestamp("2026-11-29T13:45:00Z", tz=timezone.utc), "2026-11-29 13:45")
+        self.assertEqual(format_iso_timestamp("2026-11-29T13:45:00Z", tz=timezone.utc, compact=True), "11-29 13:45")
+        self.assertEqual(format_iso_timestamp("", tz=timezone.utc), "-")
+        self.assertEqual(format_epoch_timestamp(1764423900.0, tz=timezone.utc), "2025-11-29 13:45")
+        self.assertEqual(format_epoch_timestamp(1764423900.0, tz=timezone.utc, compact=True), "11-29 13:45")
+        self.assertEqual(format_epoch_timestamp(None, tz=timezone.utc), "-")
+        self.assertEqual(format_epoch_timestamp(0.0, tz=timezone.utc), "-")
 
         from unittest.mock import patch
         items = [("__new__", "[+] Create new bead"), ("b-new", "Newest"), ("b-mid", "Middle")]
@@ -2076,6 +2117,61 @@ class TestLocalBeadsTracker(unittest.TestCase):
         self.assertTrue(lines[0].startswith("Beads Tracker (localhost)"))
         self.assertTrue(lines[-1].startswith("... +14 more"))
 
+        tiered_snapshot = {
+            "repos_scanned": 1,
+            "repos_with_beads": 1,
+            "issues": [
+                BeadIssue(
+                    id="dot-old",
+                    title="Older created",
+                    status="open",
+                    priority=1,
+                    created_at="2026-11-28T09:15:00Z",
+                    updated_at="2026-11-30T20:00:00Z",
+                    repo="dotfiles",
+                ),
+                BeadIssue(
+                    id="dot-new",
+                    title="Newer created",
+                    status="open",
+                    priority=2,
+                    created_at="2026-11-29T14:30:00Z",
+                    updated_at="2026-11-29T14:35:00Z",
+                    repo="dotfiles",
+                ),
+                BeadIssue(
+                    id="dot-nocreated",
+                    title="Missing created",
+                    status="open",
+                    priority=0,
+                    created_at="",
+                    updated_at="2026-11-27T08:00:00Z",
+                    repo="dotfiles",
+                ),
+            ],
+            "status_counts": {"open": 3},
+            "errors": {},
+        }
+        wide = render_beads_board(tiered_snapshot, width=120, tz=timezone.utc)
+        self.assertIn("CREATED", wide)
+        self.assertIn("UPDATED", wide)
+        self.assertIn("2026-11-29 14:30", wide)
+        self.assertIn("2026-11-29 14:35", wide)
+        wide_lines = wide.splitlines()
+        self.assertLess(wide.index("dot-new"), wide.index("dot-old"))
+        nocreated_line = next(ln for ln in wide_lines if "dot-nocreated" in ln)
+        self.assertIn(" - ", nocreated_line)
+        self.assertIn("2026-11-27 08:00", nocreated_line)
+
+        med = render_beads_board(tiered_snapshot, width=88, tz=timezone.utc)
+        self.assertIn("CREATED", med)
+        self.assertNotIn("UPDATED", med)
+        self.assertIn("11-29 14:30", med)
+
+        narrow = render_beads_board(tiered_snapshot, width=60, tz=timezone.utc)
+        self.assertNotIn("CREATED", narrow)
+        self.assertNotIn("11-29 14:30", narrow)
+
 
 class TestBeadDetailAndSnapshot(unittest.TestCase):
     def test_get_bead_detail_array_with_note_and_normalization(self) -> None:
@@ -2357,7 +2453,144 @@ class TestHqTui(unittest.TestCase):
         ]
         lanes_text = "\n".join(line.text for line in render_hq_tui_frame(state, 100, 24, tz=timezone.utc))
         self.assertIn("Branch: factory/dotfiles-9i4 -> main", lanes_text)
+        self.assertIn("Created:", lanes_text)
         self.assertIn("stage_transition", lanes_text)
+
+    def test_beads_and_lanes_created_columns_sorting_and_selection(self) -> None:
+        old_issue = BeadIssue(
+            id="dot-old",
+            title="Old created bead",
+            status="open",
+            priority=0,
+            created_at="2026-11-28T08:00:00Z",
+            updated_at="2026-11-30T19:00:00Z",
+            repo="dotfiles",
+            repo_path="/tmp/dotfiles",
+        )
+        new_issue = BeadIssue(
+            id="dot-new",
+            title="New created bead",
+            status="open",
+            priority=2,
+            created_at="2026-11-29T16:20:00Z",
+            updated_at="2026-11-29T16:25:00Z",
+            repo="dotfiles",
+            repo_path="/tmp/dotfiles",
+        )
+        old_lane = LaneRecord(
+            lane_id="lane-old",
+            issue_id="dot-old",
+            repo_root="/tmp/dotfiles",
+            repo_name="dotfiles",
+            worktree_path="/tmp/wt/old",
+            branch="factory/dot-old",
+            base_branch="main",
+            base_sha="abc",
+            delivery_mode="deliver",
+            delivery_style="local_squash_no_ci",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+            workspace_id="w-old",
+            orch_pane="p1",
+            brain_pane="p2",
+            build_pane="p3",
+            pi_run_id=None,
+            stage="review",
+            status="RUN",
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha=None,
+            last_ceo_wake_key=None,
+            blocker_summary=None,
+            created_at=1764316800.0,
+            updated_at=1764317000.0,
+            completed_at=None,
+        )
+        new_lane = LaneRecord(
+            lane_id="lane-new",
+            issue_id="dot-new",
+            repo_root="/tmp/dotfiles",
+            repo_name="dotfiles",
+            worktree_path="/tmp/wt/new",
+            branch="factory/dot-new",
+            base_branch="main",
+            base_sha="def",
+            delivery_mode="deliver",
+            delivery_style="local_squash_no_ci",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+            workspace_id="w-new",
+            orch_pane="p4",
+            brain_pane="p5",
+            build_pane="p6",
+            pi_run_id=None,
+            stage="implement",
+            status="RUN",
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha=None,
+            last_ceo_wake_key=None,
+            blocker_summary=None,
+            created_at=1764433200.0,
+            updated_at=1764433300.0,
+            completed_at=None,
+        )
+        state = HqTuiState(
+            active_tab="beads",
+            beads_snapshot={
+                "repos_scanned": 1,
+                "repos_with_beads": 1,
+                "issues": [old_issue, new_issue],
+                "status_counts": {"open": 2},
+                "errors": {},
+            },
+            lanes=[old_lane, new_lane],
+        )
+
+        beads_wide = "\n".join(ln.text for ln in render_hq_tui_frame(state, 120, 24, tz=timezone.utc))
+        self.assertIn("CREATED", beads_wide)
+        self.assertIn("UPDATED", beads_wide)
+        self.assertIn("2026-11-29 16:20", beads_wide)
+        self.assertLess(beads_wide.index("dot-new"), beads_wide.index("dot-old"))
+        self.assertEqual(state.selected_key, ("/tmp/dotfiles", "dot-new"))
+        handle_key(state, "j")
+        self.assertEqual(state.selected_key, ("/tmp/dotfiles", "dot-old"))
+
+        beads_med = "\n".join(ln.text for ln in render_hq_tui_frame(state, 88, 24, tz=timezone.utc))
+        self.assertIn("CREATED", beads_med)
+        self.assertNotIn("UPDATED", beads_med)
+        self.assertIn("11-29 16:20", beads_med)
+
+        beads_narrow = "\n".join(ln.text for ln in render_hq_tui_frame(state, 60, 24, tz=timezone.utc))
+        self.assertNotIn("CREATED", beads_narrow)
+        self.assertNotIn("11-29 16:20", beads_narrow)
+
+        handle_key(state, "3")
+        self.assertEqual(state.active_tab, "lanes")
+        lanes_wide = "\n".join(ln.text for ln in render_hq_tui_frame(state, 120, 24, tz=timezone.utc))
+        self.assertIn("CREATED", lanes_wide)
+        self.assertIn("ELAPSED", lanes_wide)
+        self.assertIn("2025-11-29 16:20", lanes_wide)
+        self.assertLess(lanes_wide.index("lane-new"), lanes_wide.index("lane-old"))
+        self.assertEqual(state.selected_lane_id, "lane-new")
+        handle_key(state, "j")
+        self.assertEqual(state.selected_lane_id, "lane-old")
+
+        lanes_med = "\n".join(ln.text for ln in render_hq_tui_frame(state, 88, 24, tz=timezone.utc))
+        self.assertIn("CREATED", lanes_med)
+        self.assertIn("11-29 16:20", lanes_med)
+
+        lanes_narrow = "\n".join(ln.text for ln in render_hq_tui_frame(state, 60, 24, tz=timezone.utc))
+        self.assertNotIn("CREATED", lanes_narrow)
+        self.assertNotIn("11-29 16:20", lanes_narrow)
 
     def test_responsive_viewport_bounds_across_sizes(self) -> None:
         state = self._sample_state()
@@ -2830,6 +3063,53 @@ class TestHqDashboard(unittest.TestCase):
             self.assertTrue(any("dotfiles-run1" in row for row in pipeline_rows))
             self.assertTrue(all(" │ " not in row for row in pipeline_rows))
 
+    def test_dash_pipeline_and_backlog_created_sorting_and_dates(self) -> None:
+        l_impl_old = self._make_lane("lane-impl-old", stage="implement", created_at=1764316800.0, updated_at=1764316900.0)
+        l_impl_new = self._make_lane("lane-impl-new", stage="implement", created_at=1764433200.0, updated_at=1764433300.0)
+        l_plan = self._make_lane("lane-plan", stage="plan", created_at=1764230400.0, updated_at=1764230500.0)
+        b_p1_old = BeadIssue(
+            id="b-p1-old",
+            title="P1 older",
+            status="open",
+            priority=1,
+            created_at="2026-11-28T08:00:00Z",
+            updated_at="2026-11-30T18:00:00Z",
+            repo="dotfiles",
+        )
+        b_p1_new = BeadIssue(
+            id="b-p1-new",
+            title="P1 newer",
+            status="open",
+            priority=1,
+            created_at="2026-11-29T16:20:00Z",
+            updated_at="2026-11-29T16:25:00Z",
+            repo="dotfiles",
+        )
+        state = HqTuiState(
+            active_tab="dash",
+            lanes=[l_impl_old, l_impl_new, l_plan],
+            beads_snapshot={
+                "repos_scanned": 1,
+                "repos_with_beads": 1,
+                "issues": [b_p1_old, b_p1_new],
+                "status_counts": {"open": 2},
+                "errors": {},
+            },
+            stats_report={"summary": {}},
+        )
+        frame_wide = render_hq_tui_frame(state, 140, 40, tz=timezone.utc)
+        text_wide = "\n".join(line.text for line in frame_wide)
+        self.assertLess(text_wide.index("lane-plan"), text_wide.index("lane-impl-new"))
+        self.assertLess(text_wide.index("lane-impl-new"), text_wide.index("lane-impl-old"))
+        self.assertLess(text_wide.index("b-p1-new"), text_wide.index("b-p1-old"))
+        self.assertIn("11-29 16:20", text_wide)
+
+        frame_narrow = render_hq_tui_frame(state, 50, 30, tz=timezone.utc)
+        for line in frame_narrow:
+            self.assertLessEqual(len(line.text), 50)
+        text_narrow = "\n".join(line.text for line in frame_narrow)
+        self.assertNotIn("11-29 16:20", text_narrow)
+
     def test_render_dash_empty_state(self) -> None:
         state = HqTuiState(active_tab="dash", stats_report=None)
         frame = render_hq_tui_frame(state, 100, 30, tz=timezone.utc)
@@ -2952,9 +3232,20 @@ class TestResponsiveBoard(unittest.TestCase):
                 ledger.update_lane(lane_id, blocker_summary="waiting on long blocker " + ("z" * 40))
 
             ctl = FactoryController(ledger=ledger, herdr=FakeHerdr(), dry_run=True)
-            unbounded = ctl.render_board()
+            unbounded = ctl.render_board(tz=timezone.utc)
             self.assertIn("WORKDAY AGENT FACTORY", unbounded)
+            self.assertIn("CREATED", unbounded)
+            self.assertIn("ELAPSED", unbounded)
             self.assertIn("dotfiles-004", unbounded)
+            self.assertLess(unbounded.index("dotfiles-004"), unbounded.index("dotfiles-000"))
+
+            med_board = ctl.render_board(width=88, tz=timezone.utc)
+            self.assertIn("CREATED", med_board)
+            self.assertIn("ELAPSED", med_board)
+
+            narrow_board = ctl.render_board(width=60, tz=timezone.utc)
+            self.assertNotIn("CREATED", narrow_board)
+            self.assertIn("ELAPSED", narrow_board)
 
             for width, max_rows in ((60, 3), (88, 2), (120, 4)):
                 rendered = ctl.render_board(width=width, max_rows=max_rows)

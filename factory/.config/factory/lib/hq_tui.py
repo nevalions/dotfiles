@@ -13,7 +13,14 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
-from .beads import BeadDetail, BeadIssue, format_updated_date, get_bead_detail
+from .beads import (
+    BeadDetail,
+    BeadIssue,
+    format_epoch_timestamp,
+    format_iso_timestamp,
+    format_updated_date,
+    get_bead_detail,
+)
 from .dashboard import AttentionItem, clamp_segments, collect_attention, render_dashboard
 from .experiments import load_experiments_config
 from .graphs import render_graphs_segments
@@ -183,7 +190,10 @@ def wrap_lines(text: str, width: int) -> list[str]:
 
 def filter_beads(state: HqTuiState) -> list[BeadIssue]:
     """Return beads matching active status, repo, and search filters."""
-    issues: list[BeadIssue] = list(state.beads_snapshot.get("issues") or [])
+    issues: list[BeadIssue] = sorted(
+        state.beads_snapshot.get("issues") or [],
+        key=lambda issue: (*issue.sort_key(), issue.repo),
+    )
     if state.limit is not None and state.limit > 0:
         issues = issues[: state.limit]
 
@@ -247,7 +257,7 @@ def sync_beads_selection(state: HqTuiState) -> list[BeadIssue]:
 
 def sync_lanes_selection(state: HqTuiState) -> list[LaneRecord]:
     """Ensure `state.selected_lane_id` points to a valid lane when any exist."""
-    lanes = list(state.lanes)
+    lanes = sorted(state.lanes, key=lambda ln: (-ln.created_at, ln.lane_id))
     if not lanes:
         state.selected_lane_id = None
         state.lanes_scroll = 0
@@ -507,21 +517,23 @@ def _format_bead_row(
     style = "selected" if is_selected else "normal"
 
     if width >= 105:
-        repo_col = (issue.repo or "-")[:16]
-        id_col = (issue.id or "-")[:16]
+        repo_col = (issue.repo or "-")[:12]
+        id_col = (issue.id or "-")[:14]
         status_col = (issue.status or "-")[:11]
-        upd_col = format_updated_date(issue.updated_at or issue.created_at, tz=tz)[:16]
-        lane_col = (f"{linked_lane.stage}" if linked_lane is not None else "-")[:10]
-        prefix = f"{marker} {repo_col:<16} {id_col:<16} {status_col:<11} {prio_col:<2} {upd_col:<16} {lane_col:<10} "
+        created_col = format_iso_timestamp(issue.created_at, tz=tz, compact=False)[:16]
+        upd_col = format_iso_timestamp(issue.updated_at, tz=tz, compact=False)[:16]
+        lane_col = (f"{linked_lane.stage}" if linked_lane is not None else "-")[:9]
+        prefix = f"{marker} {repo_col:<12} {id_col:<14} {status_col:<11} {prio_col:<2} {created_col:<16} {upd_col:<16} {lane_col:<9} "
         title_w = max(8, width - len(prefix))
         title_col = issue.title.replace("\r", " ").replace("\n", " ")[:title_w]
         line = prefix + title_col
     elif width >= 72:
-        repo_col = (issue.repo or "-")[:12]
-        id_col = (issue.id or "-")[:14]
+        repo_col = (issue.repo or "-")[:10]
+        id_col = (issue.id or "-")[:13]
         status_col = (issue.status or "-")[:11]
+        created_col = format_iso_timestamp(issue.created_at, tz=tz, compact=True)[:11]
         lane_tag = f"[{linked_lane.stage}] " if linked_lane is not None else ""
-        prefix = f"{marker} {repo_col:<12} {id_col:<14} {status_col:<11} {prio_col:<2} "
+        prefix = f"{marker} {repo_col:<10} {id_col:<13} {status_col:<11} {prio_col:<2} {created_col:<11} "
         title_w = max(8, width - len(prefix))
         title_col = (lane_tag + issue.title.replace("\r", " ").replace("\n", " "))[:title_w]
         line = prefix + title_col
@@ -577,9 +589,9 @@ def render_beads_view(
         lines.append(RenderedLine(clamp_text(f"Errors ({len(errors)}): {err_summary}", w), "error"))
 
     if w >= 105:
-        col_hdr = f"   {'REPO':<16} {'ID':<16} {'STATUS':<11} {'P':<2} {'UPDATED':<16} {'LANE':<10} TITLE"
+        col_hdr = f"   {'REPO':<12} {'ID':<14} {'STATUS':<11} {'P':<2} {'CREATED':<16} {'UPDATED':<16} {'LANE':<9} TITLE"
     elif w >= 72:
-        col_hdr = f"   {'REPO':<12} {'ID':<14} {'STATUS':<11} {'P':<2} TITLE"
+        col_hdr = f"   {'REPO':<10} {'ID':<13} {'STATUS':<11} {'P':<2} {'CREATED':<11} TITLE"
     else:
         col_hdr = f"   {'ID':<14} {'P':<2} TITLE"
 
@@ -751,6 +763,7 @@ def _format_lane_row(
     is_expanded: bool,
     now_ts: float,
     progress: ProgressSnapshot | None = None,
+    tz: tzinfo | None = None,
 ) -> RenderedLine:
     marker = f"{'>' if is_selected else ' '}{'v' if is_expanded else ' '}"
     elapsed_s = int((lane.completed_at or now_ts) - lane.created_at)
@@ -767,18 +780,20 @@ def _format_lane_row(
 
     if width >= 105:
         blocker = (lane.blocker_summary or "").replace("\r", " ").replace("\n", " ")
+        created_col = format_epoch_timestamp(lane.created_at, tz=tz, compact=False)[:16]
         prefix = (
-            f"{marker} {lane.lane_id[:20]:<20} {lane.stage[:10]:<10} {lane.status[:14]:<14} "
-            f"{lane.lane_count:<5} {lane.builder_model[:20]:<20} {lane.repair_rounds:<3} {elapsed_col:<8} "
+            f"{marker} {lane.lane_id[:17]:<17} {lane.stage[:9]:<9} {lane.status[:12]:<12} "
+            f"{lane.lane_count:<5} {lane.builder_model[:12]:<12} {lane.repair_rounds:<3} {created_col:<16} {elapsed_col[:7]:<7} "
         )
         rem = max(4, width - len(prefix))
         if not blocker and progress is not None:
             blocker = progress.compact_summary(rem, now=now_ts)
         line = prefix + blocker[:rem]
     elif width >= 72:
+        created_col = format_epoch_timestamp(lane.created_at, tz=tz, compact=True)[:11]
         prefix = (
-            f"{marker} {lane.lane_id[:16]:<16} {lane.stage[:9]:<9} {lane.status[:12]:<12} "
-            f"{lane.repair_rounds:<3} {elapsed_col:<7} "
+            f"{marker} {lane.lane_id[:15]:<15} {lane.stage[:9]:<9} {lane.status[:12]:<12} "
+            f"{lane.repair_rounds:<3} {created_col:<11} {elapsed_col[:7]:<7} "
         )
         rem = max(4, width - len(prefix))
         tail = progress.compact_summary(rem, now=now_ts) if (progress is not None and not lane.blocker_summary) else lane.builder_model[:rem]
@@ -804,8 +819,14 @@ def _build_lane_dropdown_lines(
         if lane.finding_counts
         else "none"
     )
+    created_str = format_epoch_timestamp(lane.created_at, tz=tz, compact=False)
+    updated_str = format_epoch_timestamp(lane.updated_at, tz=tz, compact=False)
+    ts_line = f"Created: {created_str} | Updated: {updated_str}"
+    if lane.completed_at:
+        ts_line += f" | Completed: {format_epoch_timestamp(lane.completed_at, tz=tz, compact=False)}"
     entries: list[tuple[str, str]] = [
         (f"Lane: {lane.lane_id} | Issue: {lane.issue_id} | Repo: {lane.repo_name}", "detail"),
+        (ts_line, "detail"),
         (f"Repo Root: {lane.repo_root}", "detail"),
         (f"Worktree: {lane.worktree_path}", "detail"),
         (f"Branch: {lane.branch} -> {lane.base_branch}", "detail"),
@@ -916,9 +937,9 @@ def render_lanes_view(
         lines.append(RenderedLine(clamp_text(render_compact_kpis(state.stats_report), w), "muted"))
 
     if w >= 105:
-        col_hdr = f"   {'LANE':<20} {'STAGE':<10} {'STATUS':<14} {'PANES':<5} {'MODEL':<20} {'REP':<3} {'ELAPSED':<8} BLOCKER"
+        col_hdr = f"   {'LANE':<17} {'STAGE':<9} {'STATUS':<12} {'PANES':<5} {'MODEL':<12} {'REP':<3} {'CREATED':<16} {'ELAPSED':<7} BLOCKER"
     elif w >= 72:
-        col_hdr = f"   {'LANE':<16} {'STAGE':<9} {'STATUS':<12} {'REP':<3} {'ELAPSED':<7} MODEL"
+        col_hdr = f"   {'LANE':<15} {'STAGE':<9} {'STATUS':<12} {'REP':<3} {'CREATED':<11} {'ELAPSED':<7} MODEL"
     else:
         col_hdr = f"   {'LANE':<16} {'STAGE':<9} {'STATUS':<12} REP"
 
@@ -948,6 +969,7 @@ def render_lanes_view(
                 is_expanded=is_expanded,
                 now_ts=now_ts,
                 progress=ln_prog,
+                tz=tz,
             )
         )
         if is_expanded:

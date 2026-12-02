@@ -8,7 +8,7 @@ import re
 import time
 from typing import Any, Mapping, Sequence
 
-from .beads import BeadIssue, _invert_timestamp
+from .beads import BeadIssue, _invert_timestamp, format_epoch_timestamp, format_iso_timestamp
 from .graphs import _fmt_cost, _fmt_dur, _fmt_tokens, _sparkline
 from .ledger import AlertRecord, EventRecord, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot
@@ -400,6 +400,7 @@ def _pipeline_section(
     agent_statuses: Mapping[str, str],
     attention_ids: Mapping[str, str],
     now: float,
+    tz: tzinfo | None = None,
 ) -> list[DashLine]:
     active = [ln for ln in lanes if is_lane_active(ln)]
     occupancy = {st: 0 for st in PIPELINE_STAGES}
@@ -413,7 +414,13 @@ def _pipeline_section(
         lines.append(clamp_segments((("  (idle — no lanes running; ceo pane spawns new work)", "muted"),), width))
         return lines
 
-    active.sort(key=lambda ln: (PIPELINE_STAGES.index(ln.stage) if ln.stage in PIPELINE_STAGES else 99, ln.created_at))
+    active.sort(
+        key=lambda ln: (
+            PIPELINE_STAGES.index(ln.stage) if ln.stage in PIPELINE_STAGES else 99,
+            -ln.created_at,
+            ln.lane_id,
+        )
+    )
     id_w = min(18, max(len(ln.lane_id) for ln in active))
     for ln in active:
         sev = attention_ids.get(ln.lane_id)
@@ -425,6 +432,8 @@ def _pipeline_section(
         status_style = "normal" if ln.status == "RUN" else row_style if row_style != "normal" else "warn"
         segs.append((f"{ln.status[:12]:<12} ", status_style))
         segs.append((f"R{ln.repair_rounds} {elapsed:>4} ", "muted"))
+        if width >= 66:
+            segs.append((f"{format_epoch_timestamp(ln.created_at, tz=tz, compact=True)} ", "muted"))
         panes = lane_pane_statuses(ln, agent_statuses)
         if panes:
             glyphs = "".join(_PANE_GLYPHS.get(st, "?") for _role, st in panes)
@@ -445,7 +454,7 @@ def _pipeline_section(
 def _next_up_beads(issues: Sequence[BeadIssue], lanes: Sequence[LaneRecord], limit: int) -> list[BeadIssue]:
     busy = {(ln.repo_name, ln.issue_id) for ln in lanes if is_lane_active(ln)}
     ready = [i for i in issues if i.status == "open" and (i.repo, i.id) not in busy]
-    ready.sort(key=lambda i: (i.priority, _invert_timestamp(i.updated_at or i.created_at), i.repo, i.id))
+    ready.sort(key=lambda i: (i.priority, _invert_timestamp(i.created_at or i.updated_at), i.repo, i.id))
     return ready[:limit]
 
 
@@ -455,6 +464,7 @@ def _backlog_section(
     beads_snapshot: Mapping[str, Any],
     lanes: Sequence[LaneRecord],
     next_limit: int,
+    tz: tzinfo | None = None,
 ) -> list[DashLine]:
     issues: list[BeadIssue] = list(beads_snapshot.get("issues") or [])
     counts: dict[str, int] = dict(beads_snapshot.get("status_counts") or {})
@@ -502,16 +512,14 @@ def _backlog_section(
         id_w = min(18, max(len(i.id) for i in nxt))
         for i in nxt:
             p_style = "error" if i.priority == 0 else "warn" if i.priority == 1 else "normal"
-            lines.append(
-                clamp_segments(
-                    (
-                        (f"  P{i.priority} ", p_style),
-                        (f"{i.id[:id_w]:<{id_w}} ", "normal"),
-                        (_clean(i.title), "detail"),
-                    ),
-                    width,
-                )
-            )
+            row_segs: list[Segment] = [
+                (f"  P{i.priority} ", p_style),
+                (f"{i.id[:id_w]:<{id_w}} ", "normal"),
+            ]
+            if width >= 56:
+                row_segs.append((f"{format_iso_timestamp(i.created_at, tz=tz, compact=True)} ", "muted"))
+            row_segs.append((_clean(i.title), "detail"))
+            lines.append(clamp_segments(tuple(row_segs), width))
     return lines
 
 
@@ -732,10 +740,24 @@ def render_dashboard(
         left_w = (w - 3) // 2
         right_w = w - 3 - left_w
         left = _pipeline_section(
-            width=left_w, lanes=lanes, progress=progress, agent_statuses=statuses, attention_ids=attention_ids, now=ref_now
+            width=left_w,
+            lanes=lanes,
+            progress=progress,
+            agent_statuses=statuses,
+            attention_ids=attention_ids,
+            now=ref_now,
+            tz=tz,
         )
         left.append(())
-        left.extend(_backlog_section(width=left_w, beads_snapshot=beads_snapshot, lanes=lanes, next_limit=max(3, min(8, remaining - len(left) - 6))))
+        left.extend(
+            _backlog_section(
+                width=left_w,
+                beads_snapshot=beads_snapshot,
+                lanes=lanes,
+                next_limit=max(3, min(8, remaining - len(left) - 6)),
+                tz=tz,
+            )
+        )
         right = _releases_section(
             width=right_w,
             releases=releases,
@@ -750,10 +772,18 @@ def render_dashboard(
         lines.extend(merge_columns(left, right, left_w, right_w))
     else:
         lines.extend(
-            _pipeline_section(width=w, lanes=lanes, progress=progress, agent_statuses=statuses, attention_ids=attention_ids, now=ref_now)
+            _pipeline_section(
+                width=w,
+                lanes=lanes,
+                progress=progress,
+                agent_statuses=statuses,
+                attention_ids=attention_ids,
+                now=ref_now,
+                tz=tz,
+            )
         )
         lines.append(())
-        lines.extend(_backlog_section(width=w, beads_snapshot=beads_snapshot, lanes=lanes, next_limit=3))
+        lines.extend(_backlog_section(width=w, beads_snapshot=beads_snapshot, lanes=lanes, next_limit=3, tz=tz))
         lines.append(())
         lines.extend(
             _releases_section(
