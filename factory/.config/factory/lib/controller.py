@@ -28,6 +28,13 @@ from .artifacts import (
 from .beads import format_epoch_timestamp
 from .dashboard import summarize_blocked_pane_output
 from .experiments import assign_experiments, load_experiments_config, resolve_prompt_path
+from .fleet import (
+    FleetConfig,
+    RemoteHostSnapshot,
+    collect_fleet_snapshots,
+    load_fleet_config,
+    relay_ceo_packet_to_master,
+)
 from .herdr_client import HerdrClient, HerdrError
 from .jev_questions import (
     MODEL_BRAIN,
@@ -74,6 +81,8 @@ HERDR_APP_ALLOW_RULES: tuple[str, ...] = (
     "command(hc get)",
     "command(hc read)",
     "command(hc send)",
+    "command(hc machine ls)",
+    "command(hc file read)",
     "command(herdr-app ls)",
     "command(herdr-app status)",
 )
@@ -347,6 +356,7 @@ class FactoryController:
         agy_brain_dir: Path | None = None,
         release_watcher: ReleaseWatcher | None = None,
         ci_log_collector: Callable[..., dict[str, Any]] | None = None,
+        fleet_config: FleetConfig | None = None,
     ) -> None:
         self.ledger = ledger or FactoryLedger()
         self.herdr = herdr or HerdrClient(dry_run=dry_run)
@@ -359,6 +369,7 @@ class FactoryController:
         self.experiments_config_path = experiments_config_path
         self.agy_brain_dir = agy_brain_dir
         self.ci_log_collector = ci_log_collector
+        self.fleet_config = fleet_config or load_fleet_config()
         self.releases = release_watcher or ReleaseWatcher(
             self.ledger,
             herdr=self.herdr,
@@ -372,6 +383,9 @@ class FactoryController:
         self._last_ceo_status: str | None = None
         self._ceo_settled_at: float | None = None
         self._ignore_next_ceo_reply_clear: bool = False
+        self._fleet_last_poll: float = 0.0
+        self._fleet_snapshots: list[RemoteHostSnapshot] = []
+        self._relayed_fleet_wake_keys: set[str] = set()
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -803,10 +817,56 @@ class FactoryController:
             self.herdr.pane_run(stats_pane, self._hq_command("stats --watch"))
         return stats_pane
 
-    def up(self, hq_cwd: str | Path | None = None) -> dict[str, Any]:
-        """Initialize singleton factory-hq workspace at top of list with CEO + live boards."""
+    def _find_existing_worker(self) -> str | None:
+        if not self.dry_run and not self.herdr.is_inside_herdr():
+            return None
+        try:
+            for ws in self.herdr.workspace_list():
+                if not isinstance(ws, dict):
+                    continue
+                label = str(ws.get("label") or ws.get("name") or "").strip().lower()
+                if label == "factory-worker" and ws.get("workspace_id"):
+                    return str(ws["workspace_id"])
+        except Exception:
+            pass
+        return None
+
+    def _up_worker(self, hq_dir: Path) -> dict[str, Any]:
+        cwd = str(hq_dir)
+        existing_worker = self._find_existing_worker()
+        if existing_worker:
+            moved = self.herdr.workspace_move(existing_worker, insert_index=0)
+            self.herdr.workspace_focus(existing_worker)
+            return {
+                "action": "worker_already_running",
+                "role": "worker",
+                "master": self.fleet_config.master,
+                "workspace_id": existing_worker,
+                "pinned_top": moved,
+            }
+        ws = self.herdr.workspace_create("factory-worker", cwd=cwd, focus=True)
+        ws_id = _extract_workspace_id(ws)
+        pinned_top = self.herdr.workspace_move(ws_id, insert_index=0) if ws_id else False
+        board_pane = _extract_pane_id(ws)
+        if board_pane:
+            self.herdr.pane_run(board_pane, self._hq_command("watch"))
+        payload = {
+            "action": "worker_started",
+            "role": "worker",
+            "master": self.fleet_config.master,
+            "workspace_id": ws_id,
+            "board_pane": board_pane,
+            "pinned_top": pinned_top,
+        }
+        self.ledger.record_event("factory_up", payload)
+        return dict(payload)
+
+    def up(self, hq_cwd: str | Path | None = None, *, worker: bool = False) -> dict[str, Any]:
+        """Initialize singleton factory-hq workspace at top of list with CEO + live boards (or headless worker)."""
         hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
         hq_dir.mkdir(parents=True, exist_ok=True)
+        if worker or self.fleet_config.is_worker():
+            return self._up_worker(hq_dir)
         cwd = str(hq_dir)
 
         existing_hq, existing_ceo_ws = self._find_existing_hq()
@@ -1635,8 +1695,24 @@ class FactoryController:
         if lane.last_ceo_wake_key == wake_key:
             return False
         text = json.dumps(packet, ensure_ascii=False, sort_keys=True)
-        self._ignore_next_ceo_reply_clear = True
-        self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
+        relayed_master: str | None = None
+        relay_detail = ""
+        if self.fleet_config.is_worker() and self.fleet_config.master:
+            ok, detail = relay_ceo_packet_to_master(
+                self.fleet_config.master,
+                packet,
+                host_name=self.fleet_config.resolved_host_name(),
+                hc_binary=self.herdr.hc_binary,
+            )
+            if ok:
+                relayed_master = self.fleet_config.master
+                relay_detail = detail
+            else:
+                relay_detail = detail
+                notify_user = True
+        else:
+            self._ignore_next_ceo_reply_clear = True
+            self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
         updates: dict[str, Any] = {
             "ceo_wakes": lane.ceo_wakes + 1,
             "last_ceo_wake_key": wake_key,
@@ -1649,7 +1725,13 @@ class FactoryController:
             )
             updates["human_escalations"] = lane.human_escalations + 1
         self.ledger.update_lane(lane.lane_id, **updates)
-        self.ledger.record_event("ceo_wake", {"wake_key": wake_key, "notify_user": notify_user, "packet": packet}, lane_id=lane.lane_id)
+        ev_payload: dict[str, Any] = {"wake_key": wake_key, "notify_user": notify_user, "packet": packet}
+        if relayed_master:
+            ev_payload["relayed_to_master"] = relayed_master
+            ev_payload["master_target"] = relay_detail
+        elif relay_detail:
+            ev_payload["relay_error"] = relay_detail
+        self.ledger.record_event("ceo_wake", ev_payload, lane_id=lane.lane_id)
         return True
 
     def process_lane(self, lane: LaneRecord, *, agent_statuses: dict[str, str] | None = None) -> LaneRecord:
@@ -3157,6 +3239,12 @@ class FactoryController:
             for alert in self.ledger.list_alerts(open_only=True):
                 if alert.lane_id is None or alert.lane_id not in alert_lane_ids:
                     attention_count += 1
+            for snap in self._fleet_snapshots:
+                if not snap.ok:
+                    continue
+                summary = snap.summary_dict()
+                attention_count += int(summary.get("open_alerts") or 0)
+                ceo_count += int(summary.get("pending_ceo_packets") or 0)
             for stale_id in list(self._lane_idle_since):
                 if stale_id not in active_ids:
                     self._lane_idle_since.pop(stale_id, None)
@@ -3350,6 +3438,50 @@ class FactoryController:
             "all_open": all_open,
         }
 
+    def _poll_fleet_master(self, *, force: bool = False) -> list[RemoteHostSnapshot]:
+        if self.dry_run or not self.fleet_config.is_master():
+            return []
+        mono_now = time.monotonic()
+        if not force and self._fleet_last_poll > 0.0 and (mono_now - self._fleet_last_poll) < 20.0:
+            return self._fleet_snapshots
+        self._fleet_last_poll = mono_now
+        try:
+            snapshots = collect_fleet_snapshots(
+                self.fleet_config,
+                include_beads=False,
+                hc_binary=self.herdr.hc_binary,
+            )
+        except Exception:
+            return self._fleet_snapshots
+        self._fleet_snapshots = snapshots
+        for snap in snapshots:
+            if not snap.ok:
+                continue
+            for pkt in snap.pending_ceo_packets:
+                lane_id = str(pkt.get("lane_id") or "")
+                event_name = str(pkt.get("event") or "")
+                stage = str(pkt.get("stage") or "")
+                wake_key = f"fleet:{snap.machine}:{lane_id}:{event_name}:{stage}"
+                if wake_key in self._relayed_fleet_wake_keys:
+                    continue
+                enriched = dict(pkt)
+                enriched.setdefault("machine", snap.machine)
+                try:
+                    self._ignore_next_ceo_reply_clear = True
+                    self.herdr.agent_prompt(
+                        "ceo",
+                        f"FACTORY_EVENT {json.dumps(enriched, ensure_ascii=False, sort_keys=True)}",
+                        wait=False,
+                    )
+                    self._relayed_fleet_wake_keys.add(wake_key)
+                    self.ledger.record_event(
+                        "fleet_ceo_wake",
+                        {"machine": snap.machine, "wake_key": wake_key, "packet": enriched},
+                    )
+                except Exception:
+                    pass
+        return snapshots
+
     def process_all(self) -> list[LaneRecord]:
         statuses, ceo_pane, ceo_status = self._collect_herdr_agent_state()
         ceo_blocked = ceo_status == "blocked"
@@ -3364,6 +3496,8 @@ class FactoryController:
             self.releases.tick_all()
         except Exception:
             pass
+        if self.fleet_config.is_master():
+            self._poll_fleet_master()
         self._publish_sidebar_stats(agent_statuses=statuses, ceo_blocked=ceo_blocked)
         return updated
 

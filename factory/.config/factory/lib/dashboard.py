@@ -666,6 +666,26 @@ class DashboardFrame:
     selected_line: int | None
 
 
+def _fleet_strip(fleet_hosts: Sequence[Mapping[str, Any]], width: int) -> DashLine:
+    segs: list[Segment] = [("FLEET ", "header")]
+    for idx, host in enumerate(fleet_hosts):
+        if idx > 0:
+            segs.append(("  ·  ", "divider"))
+        name = str(host.get("machine") or host.get("host_name") or "?")
+        ok = bool(host.get("ok", False))
+        state = str(host.get("state") or ("ok" if ok else "offline"))
+        active = int(host.get("active_lanes") or 0)
+        alerts = int(host.get("open_alerts") or 0)
+        blocked = int(host.get("blocked_lanes") or 0)
+        if not ok:
+            segs.append((f"{name}({state})", "warn"))
+        elif alerts > 0 or blocked > 0:
+            segs.append((f"▲{name}:{active}L/{alerts + blocked}!", "error"))
+        else:
+            segs.append((f"●{name}:{active}L", "accent"))
+    return clamp_segments(tuple(segs), width)
+
+
 def render_dashboard(
     *,
     width: int,
@@ -680,6 +700,7 @@ def render_dashboard(
     wiki_lock: Mapping[str, Any] | None = None,
     agent_statuses: Mapping[str, str] | None = None,
     alerts: Sequence[AlertRecord] | None = None,
+    fleet_hosts: Sequence[Mapping[str, Any]] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
     since_label: str = "all",
@@ -711,6 +732,8 @@ def render_dashboard(
     attention_ids = {it.target_id: it.severity for it in attention if it.kind == "lane"}
 
     lines: list[DashLine] = []
+    if fleet_hosts:
+        lines.append(_fleet_strip(fleet_hosts, w))
     att_lines, att_sel = _attention_section(
         attention,
         w,
@@ -719,8 +742,9 @@ def render_dashboard(
         pending_releases=pending_releases,
         open_beads=len(issues),
     )
+    offset = len(lines)
     lines.extend(att_lines)
-    selected_line = att_sel
+    selected_line = (att_sel + offset) if att_sel is not None else None
     lines.append(())
     lines.extend(
         _kpi_section(

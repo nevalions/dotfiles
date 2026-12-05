@@ -202,13 +202,175 @@ def _probe_herdr_app(app_binary: str) -> bool:
         return False
 
 
+def _probe_hc(hc_binary: str) -> bool:
+    if not shutil.which(hc_binary):
+        return False
+    try:
+        proc = subprocess.run(
+            [hc_binary, "server", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _is_app_window_unavailable(exc: HerdrError) -> bool:
+    if exc.returncode == 127:
+        return True
+    err_text = f"{exc} {exc.stderr}".lower()
+    return any(
+        token in err_text
+        for token in (
+            "binary not found",
+            "not running",
+            "no window",
+            "herdr-app.sock",
+            "connection refused",
+            "no such file",
+            "could not connect",
+            "cannot connect",
+            "socket",
+        )
+    )
+
+
+def _strip_machine_prefix(identifier: str, machine: str | None) -> str:
+    if machine and identifier.startswith(f"{machine}/"):
+        return identifier[len(machine) + 1 :]
+    return identifier
+
+
+def _qualify_machine_id(identifier: str, machine: str | None) -> str:
+    if machine and identifier and not identifier.startswith(f"{machine}/"):
+        return f"{machine}/{identifier}"
+    return identifier
+
+
+def _collect_doc_panes(node: Any) -> list[dict[str, Any]]:
+    if not isinstance(node, dict):
+        return []
+    node_type = node.get("type")
+    if node_type == "block":
+        content = node.get("content")
+        if isinstance(content, dict) and isinstance(content.get("terminal"), str):
+            return [
+                {
+                    "pane": node.get("id"),
+                    "terminal": content.get("terminal"),
+                    "name": node.get("title"),
+                }
+            ]
+        return []
+    out: list[dict[str, Any]] = []
+    for child in node.get("children") or []:
+        out.extend(_collect_doc_panes(child))
+    return out
+
+
+def _split_doc_node(
+    node: Any,
+    target_pane_id: str,
+    new_block: dict[str, Any],
+    split_type: str,
+) -> tuple[Any, bool]:
+    if not isinstance(node, dict):
+        return node, False
+    if node.get("type") == "block":
+        if node.get("id") == target_pane_id:
+            wrapper: dict[str, Any] = {
+                "type": split_type,
+                "id": f"s{uuid.uuid4().hex}",
+                "children": [node, new_block],
+            }
+            if "size" in node:
+                wrapper["size"] = node.pop("size")
+            return wrapper, True
+        return node, False
+
+    children = node.get("children")
+    if not isinstance(children, list):
+        return node, False
+
+    if node.get("type") == split_type:
+        for idx, child in enumerate(children):
+            if isinstance(child, dict) and child.get("type") == "block" and child.get("id") == target_pane_id:
+                children.insert(idx + 1, new_block)
+                return node, True
+
+    for idx, child in enumerate(children):
+        updated, matched = _split_doc_node(child, target_pane_id, new_block, split_type)
+        if matched:
+            children[idx] = updated
+            return node, True
+    return node, False
+
+
+def _remove_doc_node(node: Any, target_pane_id: str) -> tuple[Any | None, str | None, bool]:
+    if not isinstance(node, dict):
+        return node, None, False
+    if node.get("type") == "block":
+        if node.get("id") == target_pane_id:
+            content = node.get("content")
+            term_id = content.get("terminal") if isinstance(content, dict) else None
+            return None, str(term_id) if isinstance(term_id, str) else None, True
+        return node, None, False
+
+    children = node.get("children")
+    if not isinstance(children, list):
+        return node, None, False
+
+    new_children: list[Any] = []
+    removed_term: str | None = None
+    matched_any = False
+    for child in children:
+        updated, term_id, matched = _remove_doc_node(child, target_pane_id)
+        if matched:
+            matched_any = True
+            if term_id:
+                removed_term = term_id
+        if updated is not None:
+            new_children.append(updated)
+
+    if not matched_any:
+        return node, None, False
+    if not new_children:
+        return None, removed_term, True
+    if len(new_children) == 1:
+        sole = new_children[0]
+        if isinstance(sole, dict) and "size" in node and "size" not in sole:
+            sole["size"] = node["size"]
+        return sole, removed_term, True
+    node["children"] = new_children
+    return node, removed_term, True
+
+
+def _rename_doc_node(node: Any, target_pane_id: str, name: str) -> bool:
+    if not isinstance(node, dict):
+        return False
+    if node.get("type") == "block":
+        if node.get("id") == target_pane_id:
+            node["title"] = name
+            return True
+        return False
+    for child in node.get("children") or []:
+        if _rename_doc_node(child, target_pane_id, name):
+            return True
+    return False
+
+
 def detect_herdr_backend(
     *,
     backend: str | None = None,
     socket_path: str | None = None,
     app_binary: str = "herdr-app",
+    hc_binary: str = "hc",
     env: Mapping[str, str] | None = None,
     app_probe: Callable[[str], bool] | None = None,
+    hc_probe: Callable[[str], bool] | None = None,
 ) -> str:
     """Resolve which Herdr backend (`tui` or `app`) should be used."""
     if backend is not None:
@@ -234,6 +396,12 @@ def detect_herdr_backend(
 
     probe = app_probe if app_probe is not None else _probe_herdr_app
     if probe(app_binary):
+        return "app"
+
+    if hc_probe is not None:
+        if hc_probe(hc_binary):
+            return "app"
+    elif app_probe is None and _probe_hc(hc_binary):
         return "app"
 
     return "tui"
@@ -738,9 +906,10 @@ class HerdrTuiBackend(HerdrBackend):
 
 
 class HerdrAppBackend(HerdrBackend):
-    """Backend driving `herdr-app` (window/space/pane) and `hc` (terminal/agent)."""
+    """Backend driving `herdr-app` (window/space/pane) and `hc` (terminal/agent), with headless `hc` doc fallback."""
 
     name = "app"
+    DOC_NAME = "herdr-app"
 
     def __init__(
         self,
@@ -748,11 +917,13 @@ class HerdrAppBackend(HerdrBackend):
         hc_binary: str = "hc",
         git_binary: str = "git",
         metadata_path: str | Path | None = None,
+        machine: str | None = None,
     ) -> None:
         self.app_binary = app_binary
         self.hc_binary = hc_binary
         self.git_binary = git_binary
         self._metadata_path = Path(metadata_path).expanduser() if metadata_path is not None else None
+        self.machine = machine.strip() if isinstance(machine, str) and machine.strip() else None
 
     def _metadata_file(self) -> Path:
         if self._metadata_path is not None:
@@ -854,10 +1025,209 @@ class HerdrAppBackend(HerdrBackend):
     ) -> Any:
         return run_cli([self.hc_binary, *args], timeout=timeout, parse_json=parse_json)
 
+    def _hc_rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        req_lines = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"client": "factory-ctl"}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": method, "params": params or {}}),
+        ]
+        try:
+            proc = subprocess.run(
+                [self.hc_binary, "connect"],
+                input="\n".join(req_lines) + "\n",
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise HerdrError(f"{self.hc_binary} binary not found: {self.hc_binary}", returncode=127, stderr=str(exc)) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise HerdrError(f"{self.hc_binary} connect ({method}) timed out after {timeout}s", returncode=124) from exc
+
+        responses: dict[Any, dict[str, Any]] = {}
+        for line in (proc.stdout or "").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict) and "id" in parsed:
+                responses[parsed["id"]] = parsed
+
+        reply = responses.get(2)
+        if reply is None:
+            detail = (proc.stderr or proc.stdout or f"exit status {proc.returncode}").strip()
+            raise HerdrError(f"hc connect {method} failed: {detail}", returncode=proc.returncode or 1, stderr=proc.stderr or "")
+        if "error" in reply and reply["error"] is not None:
+            err = reply["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise HerdrError(f"hc rpc {method} error: {msg}", returncode=1, stderr=json.dumps(err))
+        result = reply.get("result")
+        return result if isinstance(result, dict) else {"value": result}
+
+    def _hc_doc_get(self, name: str = DOC_NAME) -> tuple[dict[str, Any], int]:
+        params: dict[str, Any] = {"name": name}
+        if self.machine:
+            params["on"] = self.machine
+        res = self._hc_rpc("doc.get", params)
+        val = res.get("value")
+        version = int(res.get("version") or 0)
+        if isinstance(val, dict):
+            doc = dict(val)
+            if not isinstance(doc.get("spaces"), list):
+                doc["spaces"] = []
+            return doc, version
+        return {"spaces": []}, version
+
+    def _hc_doc_mutate(
+        self,
+        mutator: Callable[[dict[str, Any]], T],
+        *,
+        name: str = DOC_NAME,
+        retries: int = 4,
+    ) -> T:
+        last_exc: HerdrError | None = None
+        for _ in range(max(1, retries)):
+            doc, version = self._hc_doc_get(name=name)
+            outcome = mutator(doc)
+            params: dict[str, Any] = {"name": name, "value": doc, "version": version}
+            if self.machine:
+                params["on"] = self.machine
+            try:
+                self._hc_rpc("doc.set", params)
+                return outcome
+            except HerdrError as exc:
+                last_exc = exc
+                err_l = f"{exc} {exc.stderr}".lower()
+                if "version" in err_l or "conflict" in err_l or "stale" in err_l:
+                    continue
+                raise
+        raise last_exc or HerdrError(f"hc doc.set {name} exhausted retries")
+
+    def _hc_run_shell(self, cwd: str | None, *, space_id: str, tab_id: str) -> str:
+        local_sp = _strip_machine_prefix(space_id, self.machine)
+        local_tb = _strip_machine_prefix(tab_id, self.machine)
+        cmd = [
+            "run",
+            "--bg",
+            "--keep",
+            "--no-parent",
+            "--no-notify",
+            "--json",
+            "--label",
+            f"herdr.space={local_sp}",
+            "--label",
+            f"herdr.tab={local_tb}",
+        ]
+        if self.machine:
+            cmd.extend(["--on", self.machine])
+        if cwd:
+            cmd.extend(["--cwd", cwd])
+        raw = unwrap_result(self._hc(cmd))
+        term_obj = raw.get("terminal")
+        addr = raw.get("address") or (term_obj.get("address") if isinstance(term_obj, dict) else None)
+        if not isinstance(addr, str) or not addr:
+            raise HerdrError(f"hc run did not return terminal address: {raw}")
+        return _strip_machine_prefix(addr, self.machine)
+
+    def _hc_ls_spaces(self) -> list[dict[str, Any]]:
+        doc, _ = self._hc_doc_get()
+        term_meta: dict[str, dict[str, Any]] = {}
+        try:
+            ls_res = self._hc(["ls", "--json"], timeout=5.0)
+            terminals = ls_res.get("terminals") if isinstance(ls_res, dict) else None
+            if isinstance(terminals, list):
+                for item in terminals:
+                    if not isinstance(item, dict):
+                        continue
+                    addr = item.get("address")
+                    if not isinstance(addr, str) or not addr:
+                        continue
+                    term_meta[addr] = item
+        except HerdrError:
+            pass
+
+        spaces_out: list[dict[str, Any]] = []
+        for sp in doc.get("spaces") or []:
+            if not isinstance(sp, dict):
+                continue
+            raw_sp_id = str(sp.get("id") or "")
+            sp_id = _qualify_machine_id(raw_sp_id, self.machine)
+            tabs_out: list[dict[str, Any]] = []
+            for tab_idx, tb in enumerate(sp.get("tabs") or []):
+                if not isinstance(tb, dict):
+                    continue
+                raw_tb_id = str(tb.get("id") or "")
+                tb_id = _qualify_machine_id(raw_tb_id, self.machine)
+                terms_out: list[dict[str, Any]] = []
+                for block in _collect_doc_panes(tb.get("root")):
+                    raw_pane = str(block.get("pane") or "")
+                    raw_term = str(block.get("terminal") or "")
+                    q_pane = _qualify_machine_id(raw_pane, self.machine)
+                    q_term = _qualify_machine_id(raw_term, self.machine)
+                    t_info = term_meta.get(q_term) or term_meta.get(raw_term) or {}
+                    labels = t_info.get("labels") if isinstance(t_info.get("labels"), dict) else {}
+                    status = _extract_hc_status(t_info.get("status"))
+                    name = block.get("name") or labels.get("factory.agent") or t_info.get("name")
+                    app_kind = labels.get("factory.kind") or t_info.get("agent")
+                    terms_out.append(
+                        {
+                            "terminal": q_term,
+                            "pane": q_pane,
+                            "status": status,
+                            "app": app_kind,
+                            "name": name,
+                            "sub_agents": [],
+                        }
+                    )
+                tabs_out.append(
+                    {
+                        "id": tb_id,
+                        "name": tb.get("name") or str(tab_idx + 1),
+                        "active": tab_idx == 0,
+                        "settled": False,
+                        "terminals": terms_out,
+                    }
+                )
+            spaces_out.append(
+                {
+                    "id": sp_id,
+                    "name": sp.get("name") or "",
+                    "folder": sp.get("folder") or "",
+                    "machine": self.machine,
+                    "active": False,
+                    "tabs": tabs_out,
+                }
+            )
+        return spaces_out
+
     def _ls_spaces(self) -> list[dict[str, Any]]:
-        data = self._app(["ls"])
-        spaces = data.get("spaces", [])
-        return [sp for sp in spaces if isinstance(sp, dict)] if isinstance(spaces, list) else []
+        try:
+            data = self._app(["ls"])
+            spaces = data.get("spaces", [])
+            if not isinstance(spaces, list):
+                return []
+            filtered: list[dict[str, Any]] = []
+            for sp in spaces:
+                if not isinstance(sp, dict):
+                    continue
+                sp_machine = sp.get("machine")
+                norm_machine = sp_machine.strip() if isinstance(sp_machine, str) and sp_machine.strip() else None
+                if norm_machine == self.machine:
+                    filtered.append(sp)
+            return filtered
+        except HerdrError as exc:
+            if not _is_app_window_unavailable(exc):
+                raise
+            return self._hc_ls_spaces()
 
     def _flatten_panes(
         self,
@@ -926,7 +1296,9 @@ class HerdrAppBackend(HerdrBackend):
         return target
 
     def is_inside_herdr(self) -> bool:
-        return bool(os.environ.get("HC_TERMINAL_ID", "").strip())
+        if os.environ.get("HC_TERMINAL_ID", "").strip():
+            return True
+        return os.environ.get("FACTORY_HERDR_ATTACH", "").strip() == "1"
 
     def workspace_list(self) -> list[dict[str, Any]]:
         workspaces: list[dict[str, Any]] = []
@@ -969,7 +1341,14 @@ class HerdrAppBackend(HerdrBackend):
         payload: dict[str, Any] = {"name": name, "focus": focus}
         if cwd is not None:
             payload["folder"] = cwd
-        raw = unwrap_result(self._app_do("space.new", payload))
+        if self.machine is not None:
+            payload["machine"] = self.machine
+        try:
+            raw = unwrap_result(self._app_do("space.new", payload))
+        except HerdrError as exc:
+            if not _is_app_window_unavailable(exc):
+                raise
+            return self._hc_workspace_create(name=name, cwd=cwd, focus=focus)
         sp_id = raw.get("space") or raw.get("space_id") or raw.get("workspace_id")
         tab_id = raw.get("tab") or raw.get("tab_id")
         pane_id = raw.get("pane") or raw.get("pane_id")
@@ -1025,11 +1404,103 @@ class HerdrAppBackend(HerdrBackend):
             "terminal_id": term_id,
         }
 
+    def _hc_workspace_create(
+        self,
+        *,
+        name: str,
+        cwd: str | None = None,
+        focus: bool = False,
+    ) -> dict[str, Any]:
+        raw_sp_id = f"sp{uuid.uuid4().hex}"
+        raw_tab_id = f"tb{uuid.uuid4().hex}"
+        raw_pane_id = f"p{uuid.uuid4().hex}"
+        raw_term_id = self._hc_run_shell(cwd, space_id=raw_sp_id, tab_id=raw_tab_id)
+        folder = cwd or ("" if self.machine else str(Path.home()))
+
+        def _append(doc: dict[str, Any]) -> None:
+            doc.setdefault("spaces", []).append(
+                {
+                    "id": raw_sp_id,
+                    "name": name,
+                    "folder": folder,
+                    "tabs": [
+                        {
+                            "id": raw_tab_id,
+                            "name": "",
+                            "root": {
+                                "type": "block",
+                                "id": raw_pane_id,
+                                "content": {"terminal": raw_term_id},
+                            },
+                        }
+                    ],
+                }
+            )
+
+        self._hc_doc_mutate(_append)
+        sp_id = _qualify_machine_id(raw_sp_id, self.machine)
+        tab_id = _qualify_machine_id(raw_tab_id, self.machine)
+        pane_id = _qualify_machine_id(raw_pane_id, self.machine)
+        term_id = _qualify_machine_id(raw_term_id, self.machine)
+        return {
+            "type": "workspace_created",
+            "workspace": {
+                "workspace_id": sp_id,
+                "label": name,
+                "focused": focus,
+            },
+            "workspace_id": sp_id,
+            "root_pane": {
+                "pane_id": pane_id,
+                "terminal_id": term_id,
+                "workspace_id": sp_id,
+                "tab_id": tab_id,
+                "cwd": cwd,
+            },
+            "pane_id": pane_id,
+            "terminal_id": term_id,
+        }
+
     def workspace_focus(self, workspace_id: str) -> dict[str, Any]:
-        return unwrap_result(self._app_do("space.select", {"id": workspace_id}))
+        try:
+            return unwrap_result(self._app_do("space.select", {"id": workspace_id}))
+        except HerdrError as exc:
+            if not _is_app_window_unavailable(exc):
+                raise
+            return {"type": "workspace_focused", "workspace_id": workspace_id, "headless": True}
 
     def workspace_close(self, workspace_id: str) -> dict[str, Any]:
-        result = unwrap_result(self._app_do("space.close", {"id": workspace_id, "confirmed": True}))
+        try:
+            result = unwrap_result(self._app_do("space.close", {"id": workspace_id, "confirmed": True}))
+        except HerdrError as exc:
+            if not _is_app_window_unavailable(exc):
+                raise
+            target_id = _strip_machine_prefix(workspace_id, self.machine)
+
+            def _remove(doc: dict[str, Any]) -> list[str]:
+                spaces_list = doc.get("spaces") or []
+                terms_to_kill: list[str] = []
+                kept: list[Any] = []
+                for sp in spaces_list:
+                    if isinstance(sp, dict) and sp.get("id") == target_id:
+                        for tb in sp.get("tabs") or []:
+                            if isinstance(tb, dict):
+                                for blk in _collect_doc_panes(tb.get("root")):
+                                    tid = blk.get("terminal")
+                                    if isinstance(tid, str) and tid:
+                                        terms_to_kill.append(_qualify_machine_id(tid, self.machine))
+                    else:
+                        kept.append(sp)
+                doc["spaces"] = kept
+                return terms_to_kill
+
+            killed_terms = self._hc_doc_mutate(_remove)
+            for tid in killed_terms:
+                try:
+                    self._hc(["kill", tid], parse_json=False, timeout=5.0)
+                except HerdrError:
+                    pass
+            result = {"type": "empty", "workspace_id": workspace_id, "headless": True}
         try:
             def _remove_ws(workspaces: dict[str, Any], _now_ms: int) -> None:
                 workspaces.pop(workspace_id, None)
@@ -1043,8 +1514,29 @@ class HerdrAppBackend(HerdrBackend):
         try:
             self._app_do("space.move", {"id": workspace_id, "index": int(insert_index) + 1})
             return True
-        except HerdrError:
-            return False
+        except HerdrError as exc:
+            if not _is_app_window_unavailable(exc):
+                return False
+            target_id = _strip_machine_prefix(workspace_id, self.machine)
+            try:
+                def _reorder(doc: dict[str, Any]) -> bool:
+                    spaces_list = doc.get("spaces")
+                    if not isinstance(spaces_list, list):
+                        return False
+                    found_idx = next(
+                        (i for i, sp in enumerate(spaces_list) if isinstance(sp, dict) and sp.get("id") == target_id),
+                        None,
+                    )
+                    if found_idx is None:
+                        return False
+                    item = spaces_list.pop(found_idx)
+                    dest = max(0, min(int(insert_index), len(spaces_list)))
+                    spaces_list.insert(dest, item)
+                    return True
+
+                return bool(self._hc_doc_mutate(_reorder))
+            except HerdrError:
+                return False
 
     def workspace_report_metadata(
         self,
@@ -1277,11 +1769,79 @@ class HerdrAppBackend(HerdrBackend):
     ) -> dict[str, Any]:
         if direction not in ("right", "down"):
             raise ValueError(f"Unsupported split direction: {direction!r}")
-        raw = unwrap_result(self._app_do("pane.split", {"direction": direction, "pane": pane_id}))
-        new_pane = raw.get("pane") or raw.get("pane_id")
-        new_term = raw.get("terminal") or raw.get("terminal_id")
-        if focus and isinstance(new_pane, str) and new_pane:
-            self._app_do("pane.focus", {"pane": new_pane})
+        try:
+            raw = unwrap_result(self._app_do("pane.split", {"direction": direction, "pane": pane_id}))
+            new_pane = raw.get("pane") or raw.get("pane_id")
+            new_term = raw.get("terminal") or raw.get("terminal_id")
+            if focus and isinstance(new_pane, str) and new_pane:
+                self._app_do("pane.focus", {"pane": new_pane})
+            return {
+                "pane": {
+                    "pane_id": new_pane,
+                    "terminal_id": new_term,
+                },
+                "pane_id": new_pane,
+                "terminal_id": new_term,
+            }
+        except HerdrError as exc:
+            if not _is_app_window_unavailable(exc):
+                raise
+            return self._hc_pane_split(pane_id, direction=direction, cwd=cwd)
+
+    def _hc_pane_split(
+        self,
+        pane_id: str,
+        *,
+        direction: str = "right",
+        cwd: str | None = None,
+    ) -> dict[str, Any]:
+        target_pane = _strip_machine_prefix(pane_id, self.machine)
+        doc, _ = self._hc_doc_get()
+        found_sp_id: str | None = None
+        found_tb_id: str | None = None
+        found_folder: str | None = None
+        for sp in doc.get("spaces") or []:
+            if not isinstance(sp, dict):
+                continue
+            for tb in sp.get("tabs") or []:
+                if not isinstance(tb, dict):
+                    continue
+                if any(b.get("pane") == target_pane for b in _collect_doc_panes(tb.get("root"))):
+                    found_sp_id = str(sp.get("id") or "")
+                    found_tb_id = str(tb.get("id") or "")
+                    found_folder = str(sp.get("folder") or "") or None
+                    break
+            if found_sp_id:
+                break
+        if not found_sp_id or not found_tb_id:
+            raise HerdrError(f"pane_not_found in herdr-core layout: {pane_id}")
+
+        raw_new_pane = f"p{uuid.uuid4().hex}"
+        raw_new_term = self._hc_run_shell(cwd or found_folder, space_id=found_sp_id, tab_id=found_tb_id)
+        new_block = {
+            "type": "block",
+            "id": raw_new_pane,
+            "content": {"terminal": raw_new_term},
+        }
+        split_type = "row" if direction == "right" else "column"
+
+        def _mutate(d: dict[str, Any]) -> bool:
+            for sp in d.get("spaces") or []:
+                if not isinstance(sp, dict) or sp.get("id") != found_sp_id:
+                    continue
+                for tb in sp.get("tabs") or []:
+                    if not isinstance(tb, dict) or tb.get("id") != found_tb_id:
+                        continue
+                    updated, matched = _split_doc_node(tb.get("root"), target_pane, new_block, split_type)
+                    if matched:
+                        tb["root"] = updated
+                        return True
+            return False
+
+        if not self._hc_doc_mutate(_mutate):
+            raise HerdrError(f"failed to split pane {pane_id} in herdr-core layout")
+        new_pane = _qualify_machine_id(raw_new_pane, self.machine)
+        new_term = _qualify_machine_id(raw_new_term, self.machine)
         return {
             "pane": {
                 "pane_id": new_pane,
@@ -1309,7 +1869,42 @@ class HerdrAppBackend(HerdrBackend):
         }
 
     def pane_close(self, pane_id: str) -> dict[str, Any]:
-        return unwrap_result(self._app_do("pane.close", {"pane": pane_id}))
+        try:
+            return unwrap_result(self._app_do("pane.close", {"pane": pane_id}))
+        except HerdrError as exc:
+            if not _is_app_window_unavailable(exc):
+                raise
+            target_pane = _strip_machine_prefix(pane_id, self.machine)
+
+            def _remove(doc: dict[str, Any]) -> str | None:
+                removed_term: str | None = None
+                kept_spaces: list[Any] = []
+                for sp in doc.get("spaces") or []:
+                    if not isinstance(sp, dict):
+                        continue
+                    kept_tabs: list[Any] = []
+                    for tb in sp.get("tabs") or []:
+                        if not isinstance(tb, dict):
+                            continue
+                        updated, term_id, matched = _remove_doc_node(tb.get("root"), target_pane)
+                        if matched and term_id:
+                            removed_term = term_id
+                        if updated is not None:
+                            tb["root"] = updated
+                            kept_tabs.append(tb)
+                    if kept_tabs:
+                        sp["tabs"] = kept_tabs
+                        kept_spaces.append(sp)
+                doc["spaces"] = kept_spaces
+                return removed_term
+
+            term_id = self._hc_doc_mutate(_remove)
+            if term_id:
+                try:
+                    self._hc(["kill", _qualify_machine_id(term_id, self.machine)], parse_json=False, timeout=5.0)
+                except HerdrError:
+                    pass
+            return {"type": "pane_closed", "pane_id": pane_id, "headless": True}
 
     def _enrich_agent_pane(self, pane: dict[str, Any]) -> dict[str, Any]:
         enriched = dict(pane)
@@ -1398,8 +1993,22 @@ class HerdrAppBackend(HerdrBackend):
             pass
         try:
             self._app_do("pane.rename", {"pane": pane_id, "name": name})
-        except HerdrError:
-            pass
+        except HerdrError as exc:
+            if _is_app_window_unavailable(exc):
+                target_pane = _strip_machine_prefix(pane_id, self.machine)
+                try:
+                    def _rename(doc: dict[str, Any]) -> bool:
+                        for sp in doc.get("spaces") or []:
+                            if not isinstance(sp, dict):
+                                continue
+                            for tb in sp.get("tabs") or []:
+                                if isinstance(tb, dict) and _rename_doc_node(tb.get("root"), target_pane, name):
+                                    return True
+                        return False
+
+                    self._hc_doc_mutate(_rename)
+                except HerdrError:
+                    pass
 
         argv = [kind, *(args or [])]
         cmd_str = shlex.join(argv)
@@ -1457,10 +2066,10 @@ class HerdrAppBackend(HerdrBackend):
         return self._metadata_file().with_name("notifications.json")
 
     def _is_herdr_app_notification_bridge_active(self) -> bool:
-        if not _probe_herdr_app(self.app_binary):
-            return False
         mod_main = self._metadata_file().parent.parent / "mods" / "spaces-plus" / "main.js"
-        return mod_main.is_file()
+        if not mod_main.is_file():
+            return False
+        return _probe_herdr_app(self.app_binary) or _probe_hc(self.hc_binary)
 
     def _enqueue_app_notification(
         self,

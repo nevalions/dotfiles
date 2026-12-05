@@ -50,6 +50,7 @@ class BeadIssue:
     assignee: str = ""
     repo: str = ""
     repo_path: str = ""
+    machine: str = ""
 
     def sort_key(self) -> tuple[str, int, str]:
         """Sort newest created first (falling back to updated), then priority ascending, then id ascending."""
@@ -82,6 +83,7 @@ class BeadDetail:
     comment_count: int = 0
     repo: str = ""
     repo_path: str = ""
+    machine: str = ""
 
 
 def _extract_json(stdout: str) -> Any:

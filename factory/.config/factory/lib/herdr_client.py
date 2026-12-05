@@ -47,12 +47,14 @@ class HerdrClient:
         backend: str | None = None,
         app_binary: str = "herdr-app",
         hc_binary: str = "hc",
+        machine: str | None = None,
     ) -> None:
         self.binary = binary
         self.socket_path = socket_path
         self.dry_run = dry_run
         self.app_binary = app_binary
         self.hc_binary = hc_binary
+        self.machine = machine.strip() if isinstance(machine, str) and machine.strip() else None
         self._dry_seq = 0
 
         if backend is None and type(self)._run is not HerdrClient._run:
@@ -62,12 +64,14 @@ class HerdrClient:
                 backend=backend,
                 socket_path=socket_path,
                 app_binary=app_binary,
+                hc_binary=hc_binary,
             )
 
         if resolved_backend == "app":
             self._backend: HerdrBackend = HerdrAppBackend(
                 app_binary=app_binary,
                 hc_binary=hc_binary,
+                machine=self.machine,
             )
         else:
             self._backend = HerdrTuiBackend(

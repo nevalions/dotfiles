@@ -194,6 +194,7 @@ export default class SpacesPlus extends View {
     this.watching = new Map();
     this.meta = {};
     this.metaDigest = "";
+    this.metaBusy = false;
     this.metaWatch = null;
     this.notifBusy = false;
     this.notifStartedAt = Date.now();
@@ -276,68 +277,90 @@ export default class SpacesPlus extends View {
     return `${this.metaDir()}/notifications.json`;
   }
 
+  connectedRemoteMachines() {
+    return (this.machines ?? [])
+      .filter((m) => m && !m.temporary && typeof m.name === "string" && m.name && m.state === "connected")
+      .map((m) => m.name);
+  }
+
   refreshNotifications(cx) {
     if (this.notifBusy) return;
     this.notifBusy = true;
+    const remotes = this.connectedRemoteMachines();
     cx.spawn(async () => {
       try {
-        const rawText = await readTextFile(this.notificationsPath());
-        if (!rawText) return;
-        let parsed;
-        try {
-          parsed = JSON.parse(rawText);
-        } catch {
-          return;
-        }
-        const entries = Array.isArray(parsed?.notifications) ? parsed.notifications : [];
-        if (entries.length === 0) return;
-
+        const sources = [
+          { machine: null, promise: readTextFile(this.notificationsPath()) },
+          ...remotes.map((m) => ({
+            machine: m,
+            promise: readTextFile(".config/herdr-app/workspace-metadata/notifications.json", { on: m }),
+          })),
+        ];
+        const settled = await Promise.allSettled(sources.map((s) => s.promise));
         const nowMs = Date.now();
         const prevSeen = shared("spaces-plus.seenNotifIds");
         const seen = new Set(Array.isArray(prevSeen) ? prevSeen : []);
         let changed = false;
 
-        for (const entry of entries) {
-          const id = typeof entry?.id === "string" ? entry.id : "";
-          const ts = typeof entry?.ts_ms === "number" ? entry.ts_ms : 0;
-          if (!id || seen.has(id)) continue;
-          seen.add(id);
-          changed = true;
-          if (ts <= 0 || nowMs - ts > 300000 || ts < this.notifStartedAt - 2000) {
+        for (let idx = 0; idx < sources.length; idx += 1) {
+          const outcome = settled[idx];
+          if (!outcome || outcome.status !== "fulfilled" || !outcome.value) continue;
+          const machine = sources[idx].machine;
+          let parsed;
+          try {
+            parsed = JSON.parse(outcome.value);
+          } catch {
             continue;
           }
-          try {
-            const targetName =
-              typeof entry.space_name === "string" && entry.space_name ? entry.space_name : "factory-hq";
-            const rawLevel = typeof entry.level === "string" ? entry.level.toLowerCase() : "info";
-            const normLevel =
-              rawLevel === "warn"
-                ? "warning"
-                : ["info", "success", "warning", "error"].includes(rawLevel)
-                  ? rawLevel
-                  : "info";
-            const match = spaces().find((s) => s.name === targetName);
-            notify({
-              title: String(entry.title ?? "Factory"),
-              body: entry.body ? String(entry.body) : undefined,
-              level: normLevel,
-              action: match ? { name: "space.select", args: { id: match.id } } : undefined,
-            });
-          } catch {}
-          if (
-            typeof entry.sound === "string" &&
-            entry.sound &&
-            entry.sound !== "none" &&
-            entry.sound !== "off"
-          ) {
-            const mapped = entry.sound === "request" ? "blocked" : entry.sound;
+          const entries = Array.isArray(parsed?.notifications) ? parsed.notifications : [];
+          for (const entry of entries) {
+            const rawId = typeof entry?.id === "string" ? entry.id : "";
+            const ts = typeof entry?.ts_ms === "number" ? entry.ts_ms : 0;
+            if (!rawId) continue;
+            const id = machine ? `${machine}:${rawId}` : rawId;
+            if (seen.has(id)) continue;
+            seen.add(id);
+            changed = true;
+            if (ts <= 0 || nowMs - ts > 300000 || ts < this.notifStartedAt - 2000) {
+              continue;
+            }
             try {
-              playSound(mapped);
+              const targetName =
+                typeof entry.space_name === "string" && entry.space_name ? entry.space_name : "factory-hq";
+              const rawLevel = typeof entry.level === "string" ? entry.level.toLowerCase() : "info";
+              const normLevel =
+                rawLevel === "warn"
+                  ? "warning"
+                  : ["info", "success", "warning", "error"].includes(rawLevel)
+                    ? rawLevel
+                    : "info";
+              const rawTitle = String(entry.title ?? "Factory");
+              const title = machine && !rawTitle.includes(machine) ? `[${machine}] ${rawTitle}` : rawTitle;
+              const match = spaces().find(
+                (s) => (s.machine ?? null) === machine && s.name === targetName,
+              );
+              notify({
+                title,
+                body: entry.body ? String(entry.body) : undefined,
+                level: normLevel,
+                action: match ? { name: "space.select", args: { id: match.id } } : undefined,
+              });
             } catch {}
+            if (
+              typeof entry.sound === "string" &&
+              entry.sound &&
+              entry.sound !== "none" &&
+              entry.sound !== "off"
+            ) {
+              const mapped = entry.sound === "request" ? "blocked" : entry.sound;
+              try {
+                playSound(mapped);
+              } catch {}
+            }
           }
         }
         if (changed) {
-          setShared("spaces-plus.seenNotifIds", [...seen].slice(-100));
+          setShared("spaces-plus.seenNotifIds", [...seen].slice(-200));
         }
       } catch {
       } finally {
@@ -347,16 +370,39 @@ export default class SpacesPlus extends View {
   }
 
   refreshMetadata(cx) {
+    if (this.metaBusy) return;
+    this.metaBusy = true;
+    const remotes = this.connectedRemoteMachines();
     cx.spawn(async (cx) => {
       let next = {};
       try {
-        const rawText = await readTextFile(this.metaPath());
-        if (rawText) {
-          const parsed = JSON.parse(rawText);
-          next = normalizeMetaWorkspaces(parsed, Date.now());
-          if (!this.metaWatch) this.watchMetadata(cx);
+        const nowMs = Date.now();
+        const sources = [
+          { machine: null, promise: readTextFile(this.metaPath()) },
+          ...remotes.map((m) => ({
+            machine: m,
+            promise: readTextFile(".config/herdr-app/workspace-metadata/spaces.json", { on: m }),
+          })),
+        ];
+        const settled = await Promise.allSettled(sources.map((s) => s.promise));
+        for (let idx = 0; idx < sources.length; idx += 1) {
+          const outcome = settled[idx];
+          if (!outcome || outcome.status !== "fulfilled" || !outcome.value) continue;
+          const machine = sources[idx].machine;
+          try {
+            const parsed = JSON.parse(outcome.value);
+            const normalized = normalizeMetaWorkspaces(parsed, nowMs);
+            if (!machine && !this.metaWatch) this.watchMetadata(cx);
+            for (const [wsId, tokens] of Object.entries(normalized)) {
+              const key = machine && !wsId.startsWith(`${machine}/`) ? `${machine}/${wsId}` : wsId;
+              next[key] = tokens;
+            }
+          } catch {}
         }
-      } catch {}
+      } catch {
+      } finally {
+        this.metaBusy = false;
+      }
       const digest = JSON.stringify(next);
       if (digest !== this.metaDigest) {
         this.meta = next;
@@ -463,6 +509,8 @@ export default class SpacesPlus extends View {
         const r = await hc(["machine", "ls", "--json"]);
         if (r.code === 0) {
           this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary);
+          this.refreshMetadata(cx);
+          this.refreshNotifications(cx);
         }
       } catch {}
       cx.notify();

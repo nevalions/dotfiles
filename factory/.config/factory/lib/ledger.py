@@ -416,9 +416,10 @@ class LaneRecord:
     failure_category: str | None = None
     experiments: dict[str, str] = field(default_factory=dict)
     prompt_variant: str | None = None
+    machine: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "lane_id": self.lane_id,
             "issue_id": self.issue_id,
             "repo_root": self.repo_root,
@@ -456,6 +457,9 @@ class LaneRecord:
             "updated_at": self.updated_at,
             "completed_at": self.completed_at,
         }
+        if self.machine:
+            out["machine"] = self.machine
+        return out
 
 
 @dataclass(frozen=True)
@@ -599,15 +603,19 @@ class EventRecord:
     kind: str
     payload: dict[str, Any]
     created_at: float
+    machine: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "id": self.id,
             "lane_id": self.lane_id,
             "kind": self.kind,
             "payload": self.payload,
             "created_at": self.created_at,
         }
+        if self.machine:
+            out["machine"] = self.machine
+        return out
 
 
 RELEASE_TERMINAL_STATUSES: tuple[str, ...] = ("ci_green", "deployed", "skipped")
@@ -647,6 +655,7 @@ class ReleaseRecord:
     created_at: float
     updated_at: float
     completed_at: float | None
+    machine: str = ""
 
     @property
     def current_stage(self) -> dict[str, Any] | None:
@@ -656,7 +665,7 @@ class ReleaseRecord:
         return None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "release_id": self.release_id,
             "lane_id": self.lane_id,
             "issue_id": self.issue_id,
@@ -690,6 +699,9 @@ class ReleaseRecord:
             "updated_at": self.updated_at,
             "completed_at": self.completed_at,
         }
+        if self.machine:
+            out["machine"] = self.machine
+        return out
 
 
 @dataclass(frozen=True)
@@ -875,9 +887,10 @@ class AlertRecord:
     updated_at: float
     resolved_at: float | None = None
     resolved_by: str | None = None
+    machine: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "alert_id": self.alert_id,
             "lane_id": self.lane_id,
             "source": self.source,
@@ -890,6 +903,9 @@ class AlertRecord:
             "resolved_at": self.resolved_at,
             "resolved_by": self.resolved_by,
         }
+        if self.machine:
+            out["machine"] = self.machine
+        return out
 
 
 class FactoryLedger:

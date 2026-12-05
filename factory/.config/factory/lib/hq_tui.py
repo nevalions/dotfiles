@@ -23,6 +23,7 @@ from .beads import (
 )
 from .dashboard import AttentionItem, clamp_segments, collect_attention, render_dashboard
 from .experiments import load_experiments_config
+from .fleet import RemoteHostSnapshot, merge_beads_snapshots, split_machine_key
 from .graphs import render_graphs_segments
 from .jev_questions import DEFAULT_CALIBRATION_LOG
 from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
@@ -129,6 +130,7 @@ class HqTuiState:
     dash_scroll: int = 0
     recent_events: list[EventRecord] = field(default_factory=list)
     open_alerts: list[AlertRecord] = field(default_factory=list)
+    fleet_hosts: list[dict[str, Any]] = field(default_factory=list)
     agent_statuses: dict[str, str] = field(default_factory=dict)
     ceo_blocked: bool = False
     ceo_detail: str = ""
@@ -1180,6 +1182,7 @@ def render_dash_view(
         wiki_lock=state.wiki_lock,
         agent_statuses=state.agent_statuses,
         alerts=state.open_alerts,
+        fleet_hosts=state.fleet_hosts or None,
         ceo_blocked=state.ceo_blocked,
         ceo_detail=state.ceo_detail,
         since_label=since_label,
@@ -1790,6 +1793,8 @@ def run_hq_tui(
     sync_tokens: bool = False,
     agent_statuses_fn: Callable[[], dict[str, str]] | None = None,
     ceo_status_fn: Callable[[], tuple[bool, str]] | None = None,
+    fleet_snapshots_fn: Callable[[], list[RemoteHostSnapshot]] | None = None,
+    remote_release_action_fn: Callable[[str, str, str], str] | None = None,
     max_lanes: int = 4,
 ) -> str:
     """Run the interactive curses HQ TUI and return `'quit'` or `'reload'`."""
@@ -1923,22 +1928,29 @@ def run_hq_tui(
                 if pending_rel_act is not None and ledger_factory is not None:
                     verb, rel_id = pending_rel_act
                     try:
-                        ledger = ledger_factory()
-                        watcher = ReleaseWatcher(ledger)
-                        if verb == "deploy":
-                            updated_rel = watcher.approve_deploy(rel_id)
-                            msg = f"Deploying {updated_rel.release_id} ({updated_rel.tag or ''})"
-                        elif verb == "skip":
-                            updated_rel = watcher.skip_release(rel_id)
-                            msg = f"Skipped {updated_rel.release_id}"
+                        remote_machine, raw_rel_id = split_machine_key(rel_id)
+                        if remote_machine and remote_release_action_fn is not None:
+                            msg = remote_release_action_fn(remote_machine, verb, raw_rel_id)
+                            with state_lock:
+                                state.status_message = msg
+                            force_refresh.set()
                         else:
-                            updated_rel = watcher.recheck_release(rel_id)
-                            msg = f"Rechecking {updated_rel.release_id} ({updated_rel.status})"
-                        fresh_releases = ledger.list_releases(active_only=False)
-                        with state_lock:
-                            state.releases = fresh_releases
-                            sync_releases_selection(state)
-                            state.status_message = msg
+                            ledger = ledger_factory()
+                            watcher = ReleaseWatcher(ledger)
+                            if verb == "deploy":
+                                updated_rel = watcher.approve_deploy(rel_id)
+                                msg = f"Deploying {updated_rel.release_id} ({updated_rel.tag or ''})"
+                            elif verb == "skip":
+                                updated_rel = watcher.skip_release(rel_id)
+                                msg = f"Skipped {updated_rel.release_id}"
+                            else:
+                                updated_rel = watcher.recheck_release(rel_id)
+                                msg = f"Rechecking {updated_rel.release_id} ({updated_rel.status})"
+                            fresh_releases = ledger.list_releases(active_only=False)
+                            with state_lock:
+                                state.releases = fresh_releases
+                                sync_releases_selection(state)
+                                state.status_message = msg
                     except Exception as exc:
                         with state_lock:
                             state.status_message = f"{verb} failed: {exc}"
@@ -1962,6 +1974,14 @@ def run_hq_tui(
                             }
                     else:
                         snap = _empty_beads_snapshot()
+                    fleet_snaps: list[RemoteHostSnapshot] = []
+                    if fleet_snapshots_fn is not None:
+                        try:
+                            fleet_snaps = list(fleet_snapshots_fn() or [])
+                        except Exception:
+                            fleet_snaps = []
+                    if fleet_snaps:
+                        snap = merge_beads_snapshots(snap, fleet_snaps)
                     ledger_ok = True
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
@@ -1982,8 +2002,25 @@ def run_hq_tui(
                             None,
                             [],
                         )
+                    fleet_host_summaries: list[dict[str, Any]] = []
+                    if fleet_snaps:
+                        merged_statuses = dict(statuses or {})
+                        for rsnap in fleet_snaps:
+                            fleet_host_summaries.append(rsnap.summary_dict())
+                            if not rsnap.ok:
+                                continue
+                            lanes.extend(rsnap.lanes)
+                            releases.extend(rsnap.releases)
+                            open_alerts.extend(rsnap.open_alerts)
+                            events.extend(rsnap.recent_events)
+                            progress_map.update(rsnap.progress)
+                            merged_statuses.update(rsnap.agent_statuses)
+                        events.sort(key=lambda ev: ev.created_at)
+                        events = events[-EVENT_FEED_LIMIT:]
+                        statuses = merged_statuses
                     with state_lock:
                         state.beads_snapshot = snap
+                        state.fleet_hosts = fleet_host_summaries
                         if ledger_ok:
                             state.lanes = lanes
                             state.releases = releases

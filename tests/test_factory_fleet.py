@@ -1,0 +1,446 @@
+"""Unit tests for headless herdr-core fallback, machine scoping, and Federated Master HQ fleet."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+DOTFILES_ROOT = Path(__file__).resolve().parents[1]
+FACTORY_CFG_DIR = DOTFILES_ROOT / "factory" / ".config" / "factory"
+FACTORY_CTL_PATH = DOTFILES_ROOT / "factory" / ".local" / "bin" / "factory-ctl"
+
+if str(FACTORY_CFG_DIR) not in sys.path:
+    sys.path.insert(0, str(FACTORY_CFG_DIR))
+
+from lib import dashboard, fleet, herdr_backends  # noqa: E402
+from lib.beads import BeadIssue  # noqa: E402
+from lib.controller import FactoryController  # noqa: E402
+from lib.fleet import (  # noqa: E402
+    FleetConfig,
+    FleetMachine,
+    build_local_snapshot,
+    build_remote_exec_argv,
+    collect_fleet_snapshots,
+    deserialize_remote_snapshot,
+    discover_hc_machines,
+    format_fleet_status_text,
+    load_fleet_config,
+    merge_beads_snapshots,
+    relay_ceo_packet_to_master,
+    save_fleet_config,
+)
+from lib.herdr_backends import HerdrAppBackend, HerdrError, detect_herdr_backend  # noqa: E402
+from lib.herdr_client import HerdrClient  # noqa: E402
+from lib.ledger import FactoryLedger  # noqa: E402
+
+
+def _load_factory_ctl_module():
+    loader = importlib.machinery.SourceFileLoader("factory_ctl_fleet_test", str(FACTORY_CTL_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class TestHeadlessAndMachineScopedBackend(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.meta_path = Path(self._tmp.name) / "workspace-metadata" / "spaces.json"
+
+    def test_detect_herdr_backend_falls_back_to_hc_probe(self) -> None:
+        with mock.patch.object(herdr_backends, "find_tui_socket", return_value=None):
+            self.assertEqual(
+                detect_herdr_backend(
+                    env={},
+                    app_probe=lambda _: False,
+                    hc_probe=lambda _: True,
+                ),
+                "app",
+            )
+            self.assertEqual(
+                detect_herdr_backend(
+                    env={},
+                    app_probe=lambda _: False,
+                    hc_probe=lambda _: False,
+                ),
+                "tui",
+            )
+
+    def test_is_inside_herdr_supports_factory_herdr_attach_env(self) -> None:
+        backend = HerdrAppBackend(metadata_path=self.meta_path)
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("HC_TERMINAL_ID", "FACTORY_HERDR_ATTACH")}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            self.assertFalse(backend.is_inside_herdr())
+        with mock.patch.dict(os.environ, {**clean_env, "FACTORY_HERDR_ATTACH": "1"}, clear=True):
+            self.assertTrue(backend.is_inside_herdr())
+
+    def test_ls_spaces_filters_by_machine(self) -> None:
+        mixed_spaces = [
+            {"id": "sp1", "name": "factory-hq", "machine": None, "active": True, "tabs": []},
+            {"id": "asus-nix/sp9", "name": "factory-hq", "machine": "asus-nix", "active": False, "tabs": []},
+        ]
+        local_backend = HerdrAppBackend(metadata_path=self.meta_path)
+        remote_backend = HerdrAppBackend(metadata_path=self.meta_path, machine="asus-nix")
+        with mock.patch.object(herdr_backends, "run_cli", return_value={"spaces": mixed_spaces}):
+            local_ws = local_backend.workspace_list()
+            remote_ws = remote_backend.workspace_list()
+        self.assertEqual([w["workspace_id"] for w in local_ws], ["sp1"])
+        self.assertEqual([w["workspace_id"] for w in remote_ws], ["asus-nix/sp9"])
+
+    def test_headless_hc_doc_lifecycle(self) -> None:
+        backend = HerdrAppBackend(app_binary="herdr-app", hc_binary="hc", metadata_path=self.meta_path)
+        doc_store: dict[str, object] = {"value": {"spaces": []}, "version": 1}
+        term_seq = [0]
+        killed: list[str] = []
+
+        def fake_rpc(method: str, params: dict | None = None, *, timeout: float = 10.0) -> dict:
+            params = params or {}
+            if method == "doc.get":
+                return {"value": json.loads(json.dumps(doc_store["value"])), "version": doc_store["version"]}
+            if method == "doc.set":
+                self.assertEqual(params.get("version"), doc_store["version"])
+                doc_store["value"] = json.loads(json.dumps(params["value"]))
+                doc_store["version"] = int(doc_store["version"]) + 1
+                return {"version": doc_store["version"]}
+            raise AssertionError(f"unexpected rpc: {method}")
+
+        def fake_hc(args: list[str], *, timeout: float | None = 30.0, parse_json: bool = True):
+            if args[:1] == ["run"]:
+                term_seq[0] += 1
+                return {"address": f"t{term_seq[0]}"}
+            if args[:1] == ["ls"]:
+                return {
+                    "terminals": [
+                        {"address": f"t{i}", "status": {"state": "idle"}, "labels": {}}
+                        for i in range(1, term_seq[0] + 1)
+                    ]
+                }
+            if args[:1] == ["kill"]:
+                killed.append(args[1])
+                return ""
+            return {}
+
+        no_window = HerdrError("herdr-app not running: no window socket", returncode=1)
+        with (
+            mock.patch.object(backend, "_app", side_effect=no_window),
+            mock.patch.object(backend, "_hc_rpc", side_effect=fake_rpc),
+            mock.patch.object(backend, "_hc", side_effect=fake_hc),
+        ):
+            ws1 = backend.workspace_create("factory-hq", cwd="/tmp/hq", focus=True)
+            ws2 = backend.workspace_create("lane-1", cwd="/tmp/lane1", focus=False)
+            self.assertEqual(len(backend.workspace_list()), 2)
+
+            moved = backend.workspace_move(ws2["workspace_id"], insert_index=0)
+            self.assertTrue(moved)
+            self.assertEqual([w["label"] for w in backend.workspace_list()], ["lane-1", "factory-hq"])
+
+            split_r = backend.pane_split(ws1["pane_id"], direction="right", cwd="/tmp/hq")
+            split_d = backend.pane_split(split_r["pane_id"], direction="down", cwd="/tmp/hq")
+            panes = backend.pane_list(ws1["workspace_id"])
+            self.assertEqual(len(panes), 3)
+
+            focus_res = backend.workspace_focus(ws1["workspace_id"])
+            self.assertTrue(focus_res.get("headless"))
+
+            backend.pane_close(split_d["pane_id"])
+            self.assertEqual(len(backend.pane_list(ws1["workspace_id"])), 2)
+            self.assertIn(split_d["terminal_id"], killed)
+
+            backend.workspace_close(ws2["workspace_id"])
+            self.assertEqual([w["label"] for w in backend.workspace_list()], ["factory-hq"])
+
+    def test_notification_bridge_active_with_headless_hc(self) -> None:
+        app_home = Path(self._tmp.name) / "herdr-app"
+        mod_file = app_home / "mods" / "spaces-plus" / "main.js"
+        mod_file.parent.mkdir(parents=True, exist_ok=True)
+        mod_file.write_text("// mod", encoding="utf-8")
+        backend = HerdrAppBackend(metadata_path=app_home / "workspace-metadata" / "spaces.json")
+        with (
+            mock.patch.object(herdr_backends, "_probe_herdr_app", return_value=False),
+            mock.patch.object(herdr_backends, "_probe_hc", return_value=True),
+        ):
+            self.assertTrue(backend._is_herdr_app_notification_bridge_active())
+
+
+class TestFleetCoordination(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp_path = Path(self._tmp.name)
+
+    def test_fleet_config_save_load_and_env_override(self) -> None:
+        cfg_path = self.tmp_path / "fleet.json"
+        saved = save_fleet_config(
+            FleetConfig(
+                role="master",
+                host_name="archlinux",
+                machines=("asus-nix",),
+                allow_machines=("asus-nix",),
+                poll_timeout_s=12.0,
+            ),
+            config_path=cfg_path,
+        )
+        self.assertEqual(saved, cfg_path)
+        loaded = load_fleet_config(config_path=cfg_path, env={})
+        self.assertEqual(loaded.role, "master")
+        self.assertEqual(loaded.host_name, "archlinux")
+        self.assertEqual(loaded.machines, ("asus-nix",))
+
+        overridden = load_fleet_config(
+            config_path=cfg_path,
+            env={"FACTORY_FLEET_ROLE": "worker", "FACTORY_MASTER": "archlinux"},
+        )
+        self.assertTrue(overridden.is_worker())
+        self.assertEqual(overridden.master, "archlinux")
+
+    def test_discover_hc_machines_filters_temp_and_allowlist(self) -> None:
+        fake_ls = {
+            "machines": [
+                {"name": "asus-nix", "state": "connected", "target": "linroot@100.64.0.13:2222", "temporary": False},
+                {"name": "sandbox-1", "state": "connected", "target": "tmp", "temporary": True},
+                {"name": "other-box", "state": "unreachable", "target": "other", "temporary": False},
+            ]
+        }
+        cfg = FleetConfig(role="master", allow_machines=("asus-nix",), machines=("asus-nix",))
+        found = discover_hc_machines(cfg=cfg, run_fn=lambda _argv, _t: fake_ls)
+        self.assertEqual([m.name for m in found], ["asus-nix"])
+        self.assertTrue(found[0].connected)
+
+    def test_snapshot_roundtrip_and_merge(self) -> None:
+        ledger = FactoryLedger(db_path=self.tmp_path / "worker.db")
+        now = time.time()
+        ledger.create_lane(
+            lane_id="dotfiles-abc",
+            issue_id="dotfiles-abc",
+            repo_root="/home/linroot/dotfiles",
+            repo_name="dotfiles",
+            worktree_path="/tmp/wt",
+            branch="task/abc",
+            base_branch="main",
+            base_sha="deadbeef",
+            delivery_mode="deliver",
+            delivery_style="direct_squash",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-low",
+            workspace_id="sp1",
+            orch_pane="p1",
+            brain_pane="p1",
+            build_pane="p2",
+            pi_run_id=None,
+        )
+        ledger.update_lane("dotfiles-abc", stage="implement", status="NEEDS_CEO", blocker_summary="needs choice")
+        ledger.open_alert("Need human", body="Approve", sound="request", lane_id="dotfiles-abc")
+        raw = build_local_snapshot(
+            ledger,
+            cfg=FleetConfig(role="worker", host_name="asus-nix", master="archlinux"),
+            agent_statuses={"p1": "idle", "p2": "blocked"},
+            pending_ceo_packets=[{"event": "BLOCKED", "lane_id": "dotfiles-abc", "stage": "implement"}],
+            include_beads=False,
+            now=now,
+        )
+        raw["beads_snapshot"] = {
+            "repos_scanned": 1,
+            "repos_with_beads": 1,
+            "repo_paths": ["/home/linroot/dotfiles"],
+            "status_counts": {"open": 1},
+            "errors": {},
+            "issues": [
+                {
+                    "id": "dotfiles-xyz",
+                    "title": "Remote task",
+                    "status": "open",
+                    "priority": 1,
+                    "repo": "dotfiles",
+                    "repo_path": "/home/linroot/dotfiles",
+                }
+            ],
+        }
+        remote = deserialize_remote_snapshot("asus-nix", raw)
+        self.assertTrue(remote.ok)
+        self.assertEqual(remote.lanes[0].lane_id, "asus-nix:dotfiles-abc")
+        self.assertEqual(remote.lanes[0].machine, "asus-nix")
+        self.assertEqual(remote.open_alerts[0].title, "[asus-nix] Need human")
+        self.assertEqual(remote.agent_statuses["asus-nix:p2"], "blocked")
+        self.assertEqual(remote.pending_ceo_packets[0]["machine"], "asus-nix")
+
+        local_beads = {
+            "repos_scanned": 1,
+            "repos_with_beads": 1,
+            "repo_paths": ["/home/linroot/dotfiles"],
+            "status_counts": {"open": 1},
+            "errors": {},
+            "issues": [BeadIssue(id="dotfiles-1", title="Local", status="open", priority=2, repo="dotfiles", repo_path="/home/linroot/dotfiles")],
+        }
+        merged = merge_beads_snapshots(local_beads, [remote])
+        self.assertEqual(merged["repos_scanned"], 2)
+        self.assertEqual(len(merged["issues"]), 2)
+        self.assertIn("asus-nix/dotfiles", [i.repo for i in merged["issues"]])
+
+    def test_collect_fleet_snapshots_handles_offline_machine(self) -> None:
+        machines = [
+            FleetMachine(name="asus-nix", state="unreachable", why="host asleep"),
+            FleetMachine(name="box-2", state="connected"),
+        ]
+        cfg = FleetConfig(role="master")
+        snaps = collect_fleet_snapshots(
+            cfg,
+            machines_override=machines,
+            fetch_fn=lambda m, _argv, _t: {"host": m, "role": "worker", "lanes": [], "releases": [], "open_alerts": [], "recent_events": []},
+        )
+        by_name = {s.machine: s for s in snaps}
+        self.assertFalse(by_name["asus-nix"].ok)
+        self.assertEqual(by_name["asus-nix"].error, "host asleep")
+        self.assertTrue(by_name["box-2"].ok)
+
+        text = format_fleet_status_text("archlinux", "master", [], [], snaps)
+        self.assertIn("archlinux", text)
+        self.assertIn("asus-nix", text)
+        self.assertIn("box-2", text)
+
+    def test_relay_ceo_packet_to_master(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], _timeout: float | None):
+            calls.append(argv)
+            if argv[1] == "ls":
+                return {
+                    "terminals": [
+                        {"address": "t1", "name": "shell", "labels": {}},
+                        {"address": "archlinux/t32", "name": "ceo", "labels": {"factory.agent": "ceo"}},
+                    ]
+                }
+            return {"ok": True}
+
+        ok, target = relay_ceo_packet_to_master(
+            "archlinux",
+            {"event": "BLOCKED", "lane_id": "repo-1"},
+            host_name="asus-nix",
+            run_fn=fake_run,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(target, "archlinux/t32")
+        self.assertEqual(calls[1][:3], ["hc", "send", "--json"])
+        self.assertEqual(calls[1][3], "archlinux/t32")
+        self.assertIn('"machine": "asus-nix"', calls[1][4])
+
+    def test_worker_up_and_ceo_relay_and_master_poll(self) -> None:
+        worker_ledger = FactoryLedger(db_path=self.tmp_path / "w.db")
+        worker_cfg = FleetConfig(role="worker", host_name="asus-nix", master="archlinux")
+        worker_ctl = FactoryController(
+            ledger=worker_ledger,
+            herdr=HerdrClient(dry_run=True),
+            dry_run=True,
+            fleet_config=worker_cfg,
+        )
+        res = worker_ctl.up(hq_cwd=self.tmp_path / "w_hq")
+        self.assertEqual(res["action"], "worker_started")
+        self.assertEqual(res["role"], "worker")
+        self.assertEqual(res["master"], "archlinux")
+
+        worker_ledger.create_lane(
+            lane_id="repo-1",
+            issue_id="repo-1",
+            repo_root=str(self.tmp_path),
+            repo_name="repo",
+            worktree_path=str(self.tmp_path),
+            branch="task/1",
+            base_branch="main",
+            base_sha="abc",
+            delivery_mode="deliver",
+            delivery_style="direct_squash",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-low",
+            workspace_id="w1",
+            orch_pane="w1:p1",
+            brain_pane="w1:p1",
+            build_pane="w1:p2",
+            pi_run_id=None,
+        )
+        lane = worker_ledger.update_lane("repo-1", stage="implement", status="NEEDS_CEO")
+        with mock.patch("lib.controller.relay_ceo_packet_to_master", return_value=(True, "archlinux/t32")) as relay_mock:
+            woke = worker_ctl._wake_ceo(lane, "blk:1", {"event": "BLOCKED", "lane_id": "repo-1"})
+        self.assertTrue(woke)
+        relay_mock.assert_called_once()
+
+        master_ledger = FactoryLedger(db_path=self.tmp_path / "m.db")
+        master_herdr = HerdrClient(dry_run=True)
+        master_ctl = FactoryController(
+            ledger=master_ledger,
+            herdr=master_herdr,
+            dry_run=False,
+            fleet_config=FleetConfig(role="master", host_name="archlinux"),
+        )
+        remote_snap = deserialize_remote_snapshot(
+            "asus-nix",
+            {
+                "host": "asus-nix",
+                "role": "worker",
+                "lanes": [],
+                "releases": [],
+                "open_alerts": [],
+                "recent_events": [],
+                "pending_ceo_packets": [{"event": "BLOCKED", "lane_id": "repo-1", "stage": "implement"}],
+            },
+        )
+        with (
+            mock.patch("lib.controller.collect_fleet_snapshots", return_value=[remote_snap]),
+            mock.patch.object(master_herdr, "agent_prompt") as prompt_mock,
+        ):
+            master_ctl._poll_fleet_master(force=True)
+            master_ctl._poll_fleet_master(force=True)
+        prompt_mock.assert_called_once()
+        self.assertEqual(prompt_mock.call_args.args[0], "ceo")
+        self.assertIn('"machine": "asus-nix"', prompt_mock.call_args.args[1])
+
+    def test_dashboard_renders_fleet_strip(self) -> None:
+        frame = dashboard.render_dashboard(
+            width=100,
+            height=30,
+            lanes=[],
+            releases=[],
+            progress={},
+            beads_snapshot={"issues": [], "status_counts": {}, "errors": {}},
+            stats_report=None,
+            events=[],
+            fleet_hosts=[
+                {"machine": "asus-nix", "ok": True, "state": "connected", "active_lanes": 2, "open_alerts": 0, "blocked_lanes": 0},
+                {"machine": "laptop-2", "ok": False, "state": "unreachable", "active_lanes": 0, "open_alerts": 0, "blocked_lanes": 0},
+            ],
+        )
+        rendered = "\n".join(dashboard.line_text(ln) for ln in frame.lines)
+        self.assertIn("FLEET", rendered)
+        self.assertIn("asus-nix:2L", rendered)
+        self.assertIn("laptop-2(unreachable)", rendered)
+
+    def test_factory_ctl_remote_flag_extraction_and_fleet_cli(self) -> None:
+        ctl_mod = _load_factory_ctl_module()
+        machine, rest = ctl_mod._extract_remote_machine(["--on", "asus-nix", "status", "--json"])
+        self.assertEqual(machine, "asus-nix")
+        self.assertEqual(rest, ["status", "--json"])
+
+        machine2, rest2 = ctl_mod._extract_remote_machine(["--dry-run", "--on=asus-nix", "spawn", "dotfiles", "i-1"])
+        self.assertEqual(machine2, "asus-nix")
+        self.assertEqual(rest2, ["--dry-run", "spawn", "dotfiles", "i-1"])
+
+        exec_argv = build_remote_exec_argv("asus-nix", ["status", "--json"])
+        self.assertEqual(exec_argv[:4], ["hc", "exec", "--on", "asus-nix"])
+        self.assertEqual(exec_argv[-3:], ["--", "factory-ctl", "status", "--json"][-3:])
+
+        cfg_path = self.tmp_path / "cli-fleet.json"
+        rc = ctl_mod.main(["fleet", "init", "--role", "master", "--host-name", "archlinux", "--config", str(cfg_path)])
+        self.assertEqual(rc, 0)
+        self.assertTrue(cfg_path.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

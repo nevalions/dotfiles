@@ -52,6 +52,19 @@ from lib.beads import BeadIssue, collect_local_beads, create_bead, discover_loca
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
 from lib.dashboard import summarize_blocked_pane_output  # noqa: E402
 from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
+from lib.fleet import (  # noqa: E402
+    FleetConfig,
+    VALID_ROLES,
+    build_local_snapshot,
+    collect_fleet_snapshots,
+    fetch_remote_bead_detail,
+    format_fleet_status_text,
+    load_fleet_config,
+    run_remote_factory_ctl,
+    run_remote_factory_json,
+    save_fleet_config,
+    split_machine_key,
+)
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.hq_snapshot import collect_hq_snapshot  # noqa: E402
@@ -175,7 +188,7 @@ def _prompt_new_bead(repo_root: Path) -> BeadIssue | None:
 
 def cmd_up(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
-    res = ctl.up(hq_cwd=args.cwd)
+    res = ctl.up(hq_cwd=args.cwd, worker=bool(getattr(args, "worker", False)))
     print(json.dumps(res, indent=2))
     return 0
 
@@ -546,10 +559,27 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
             last_ceo_status["val"] = (ceo_blocked, ceo_detail)
             return statuses
 
+        fleet_cfg = load_fleet_config()
+
+        def _poll_fleet() -> list:
+            if not fleet_cfg.is_master():
+                return []
+            return collect_fleet_snapshots(fleet_cfg, include_beads=True)
+
+        def _fetch_bead_detail(repo_path: str, issue_id: str):
+            remote_machine, raw_path = split_machine_key(repo_path)
+            if remote_machine:
+                return fetch_remote_bead_detail(remote_machine, raw_path, issue_id)
+            return get_bead_detail(repo_path, issue_id)
+
+        def _remote_release_action(machine: str, verb: str, raw_release_id: str) -> str:
+            run_remote_factory_json(machine, ["release", verb, raw_release_id], timeout_s=30.0)
+            return f"[{machine}] {verb} {raw_release_id} completed"
+
         try:
             outcome = run_hq_tui(
                 _collect,
-                fetch_bead_detail_fn=get_bead_detail,
+                fetch_bead_detail_fn=_fetch_bead_detail,
                 ledger_factory=lambda: FactoryLedger(db_path=db_path),
                 active_gates_fn=load_gate_modes,
                 interval=args.interval,
@@ -558,6 +588,8 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 initial_tab=getattr(args, "tab", "dash"),
                 agent_statuses_fn=_poll_agent_statuses,
                 ceo_status_fn=lambda: last_ceo_status["val"],
+                fleet_snapshots_fn=_poll_fleet if fleet_cfg.is_master() else None,
+                remote_release_action_fn=_remote_release_action if fleet_cfg.is_master() else None,
                 max_lanes=DEFAULT_MAX_LANES,
             )
             if outcome == "reload":
@@ -645,7 +677,6 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
     )
     print(json.dumps(snapshot, indent=2 if args.pretty else None, separators=None if args.pretty else (",", ":")))
     return 0
-
 
 
 def cmd_policy(args: argparse.Namespace) -> int:
@@ -1537,6 +1568,84 @@ def cmd_notify(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fleet(args: argparse.Namespace) -> int:
+    action = args.fleet_cmd
+    cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
+    if action == "init":
+        existing = load_fleet_config(config_path=cfg_path)
+        role = args.role
+        if role not in VALID_ROLES:
+            raise ValueError(f"Unsupported fleet role: {role!r}")
+        master = args.master if args.master is not None else (existing.master if role == "worker" else None)
+        if role == "worker" and not master:
+            raise ValueError("--master <machine> is required when --role worker")
+        machines = tuple(args.machine) if args.machine is not None else existing.machines
+        allow_machines = tuple(args.allow_machine) if args.allow_machine is not None else existing.allow_machines
+        cfg = FleetConfig(
+            role=role,
+            host_name=(args.host_name or existing.host_name or "").strip(),
+            master=master,
+            machines=machines,
+            allow_machines=allow_machines,
+            auto_discover_hc=not bool(args.no_auto_discover),
+            poll_timeout_s=float(args.poll_timeout or existing.poll_timeout_s),
+        )
+        saved = save_fleet_config(cfg, config_path=cfg_path)
+        print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
+        return 0
+
+    cfg = load_fleet_config(config_path=cfg_path)
+    if action == "snapshot":
+        ctl = _make_controller(args)
+        statuses, _ceo_blocked, _ceo_detail = _herdr_agent_snapshot(backend=getattr(args, "backend", None))
+        pending_packets = ctl._collect_pending_ceo_packets()
+        snap = build_local_snapshot(
+            ctl.ledger,
+            cfg=cfg,
+            agent_statuses=statuses,
+            pending_ceo_packets=pending_packets,
+            include_beads=not bool(args.no_beads),
+        )
+        print(json.dumps(snap, indent=2))
+        return 0
+
+    if action == "status":
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        local_lanes = ledger.list_lanes(active_only=False)
+        local_alerts = ledger.list_alerts(open_only=True)
+        remote_snaps = collect_fleet_snapshots(cfg, include_beads=not bool(args.no_beads))
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "config": cfg.to_dict(),
+                        "local": {
+                            "host": cfg.resolved_host_name(),
+                            "role": cfg.role,
+                            "active_lanes": sum(1 for ln in local_lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED")),
+                            "total_lanes": len(local_lanes),
+                            "open_alerts": len(local_alerts),
+                        },
+                        "machines": [s.summary_dict() for s in remote_snaps],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                format_fleet_status_text(
+                    cfg.resolved_host_name(),
+                    cfg.role,
+                    local_lanes,
+                    local_alerts,
+                    remote_snaps,
+                )
+            )
+        return 0
+
+    raise RuntimeError(f"Unknown fleet subcommand: {action}")
+
+
 def cmd_alert(args: argparse.Namespace) -> int:
     action = args.alert_action
     if action == "list":
@@ -1579,10 +1688,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Herdr runtime backend (default: FACTORY_HERDR_BACKEND or auto)",
     )
+    p.add_argument(
+        "--on",
+        dest="on_machine",
+        default=None,
+        help="Run this factory-ctl command on a connected herdr-core machine (`hc machine ls`)",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_up = sub.add_parser("up", help="Start factory-hq workspace with CEO + live board")
     p_up.add_argument("--cwd", help="Working directory for factory-hq")
+    p_up.add_argument("--worker", action="store_true", help="Start headless worker watch pane without a local CEO")
     p_up.set_defaults(func=cmd_up)
 
     p_sp = sub.add_parser("spawn", help="Pick or create a bead in the current repo and spawn a task worktree lane")
@@ -1973,12 +2089,67 @@ def build_parser() -> argparse.ArgumentParser:
     p_al_ack.add_argument("--all", action="store_true", help="Resolve all open alerts")
     p_al_ack.set_defaults(func=cmd_alert)
 
+    p_fl = sub.add_parser("fleet", help="Configure and inspect Federated Master HQ and connected machines")
+    fl_sub = p_fl.add_subparsers(dest="fleet_cmd", required=True)
+    p_fl_init = fl_sub.add_parser("init", help="Configure this host's fleet role (master, worker, or standalone)")
+    p_fl_init.add_argument("--role", choices=("standalone", "master", "worker"), required=True)
+    p_fl_init.add_argument("--host-name", default=None, help="Friendly host label (default: hostname)")
+    p_fl_init.add_argument("--master", default=None, help="Master machine name in `hc machine ls` (required for worker)")
+    p_fl_init.add_argument("--machine", action="append", default=None, help="Explicit worker machine name (repeatable)")
+    p_fl_init.add_argument("--allow-machine", action="append", default=None, help="Restrict federation to listed hc machine names (repeatable)")
+    p_fl_init.add_argument("--no-auto-discover", action="store_true", help="Disable auto-discovery from `hc machine ls`")
+    p_fl_init.add_argument("--poll-timeout", type=float, default=None, help="Remote snapshot timeout in seconds")
+    p_fl_init.add_argument("--config", default=None, help="Override path to fleet.json")
+    p_fl_init.set_defaults(func=cmd_fleet)
+
+    p_fl_st = fl_sub.add_parser("status", help="Show local host and connected fleet machines status")
+    p_fl_st.add_argument("--json", action="store_true")
+    p_fl_st.add_argument("--no-beads", action="store_true", help="Skip remote beads scans for faster status")
+    p_fl_st.add_argument("--config", default=None, help="Override path to fleet.json")
+    p_fl_st.set_defaults(func=cmd_fleet)
+
+    p_fl_sn = fl_sub.add_parser("snapshot", help="Emit JSON snapshot of this host for Master HQ federation")
+    p_fl_sn.add_argument("--json", action="store_true", default=True)
+    p_fl_sn.add_argument("--no-beads", action="store_true", help="Omit local beads scan")
+    p_fl_sn.add_argument("--config", default=None, help="Override path to fleet.json")
+    p_fl_sn.set_defaults(func=cmd_fleet)
+
     return p
 
 
+def _extract_remote_machine(argv: list[str]) -> tuple[str | None, list[str]]:
+    """Extract top-level `--on <machine>` before the subcommand so remote args pass through verbatim."""
+    value_flags = {"--db", "--max-lanes", "--backend"}
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--on" and idx + 1 < len(argv):
+            machine = argv[idx + 1].strip()
+            return (machine or None, [*argv[:idx], *argv[idx + 2 :]])
+        if tok.startswith("--on="):
+            machine = tok.split("=", 1)[1].strip()
+            return (machine or None, [*argv[:idx], *argv[idx + 1 :]])
+        if tok in value_flags:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        break
+    return (None, argv)
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    remote_machine, forwarded_argv = _extract_remote_machine(raw_argv)
+    if remote_machine:
+        if not forwarded_argv:
+            print("factory-ctl error: --on requires a subcommand", file=sys.stderr)
+            return 2
+        proc = run_remote_factory_ctl(remote_machine, forwarded_argv)
+        return int(proc.returncode)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     try:
         return int(args.func(args))
     except Exception as exc:
