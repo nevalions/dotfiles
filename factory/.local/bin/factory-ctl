@@ -54,6 +54,7 @@ from lib.dashboard import summarize_blocked_pane_output  # noqa: E402
 from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
+from lib.hq_snapshot import collect_hq_snapshot  # noqa: E402
 from lib.hq_tui import TABS as HQ_TABS, _live_terminal_size, run_hq_tui, run_skills_tui  # noqa: E402
 from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
 from lib.ledger import FactoryLedger, LaneRecord  # noqa: E402
@@ -610,6 +611,41 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
         if install_sigwinch and prev_sigwinch is not None:
             signal.signal(signal.SIGWINCH, prev_sigwinch)
     return 0
+
+
+def cmd_hq_snapshot(args: argparse.Namespace) -> int:
+    db_path = Path(args.db) if getattr(args, "db", None) else None
+    ledger = FactoryLedger(db_path=db_path)
+    ro_ledger = ledger if ledger.read_only else FactoryLedger(db_path=ledger.db_path, read_only=True)
+    backend = getattr(args, "backend", None)
+
+    def _stats(since_ts: float | None) -> dict:
+        return compute_stats(
+            ledger,
+            since=since_ts,
+            repo=None,
+            calibration_log=DEFAULT_CALIBRATION_LOG,
+            active_gates=load_gate_modes(),
+            include_jev=True,
+            experiments_config=load_experiments_config(None),
+            agy_brain_dir=DEFAULT_AGY_BRAIN_DIR,
+            sync_tokens=bool(args.sync_tokens),
+        )
+
+    snapshot = collect_hq_snapshot(
+        beads_fn=lambda: collect_local_beads(_resolve_beads_watch_repos(args)),
+        ledger=ledger,
+        since=args.since,
+        stats_fn=None if args.no_stats else _stats,
+        skills_fn=None if args.no_skills else (lambda since_ts: compute_skills_report(ro_ledger, since=since_ts)),
+        gates_fn=load_gate_modes,
+        agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend)),
+        parse_since_fn=parse_since,
+        max_lanes=DEFAULT_MAX_LANES,
+    )
+    print(json.dumps(snapshot, indent=2 if args.pretty else None, separators=None if args.pretty else (",", ":")))
+    return 0
+
 
 
 def cmd_policy(args: argparse.Namespace) -> int:
@@ -1616,6 +1652,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_bw.add_argument("--repo", action="append", help="Explicit repository path to scan (repeatable)")
     p_bw.add_argument("--tab", choices=HQ_TABS, default="dash", help="Initial interactive tab (default: dash)")
     p_bw.set_defaults(func=cmd_beads_watch)
+
+    p_hs = sub.add_parser("hq-snapshot", help="Print a JSON snapshot of every factory-hq tab for GUI clients (herdr-app factory-hq mod)")
+    p_hs.add_argument("--since", default="all", help="Stats/Skills window (today, 24h, 7d, 30d, all)")
+    p_hs.add_argument("--repo", action="append", help="Explicit repository path to scan for beads (repeatable)")
+    p_hs.add_argument("--no-stats", action="store_true", help="Skip the Stats/Graphs report")
+    p_hs.add_argument("--no-skills", action="store_true", help="Skip the Skills report")
+    p_hs.add_argument("--no-agents", action="store_true", help="Skip Herdr agent status polling")
+    p_hs.add_argument("--sync-tokens", action="store_true", help="Sync AGY/Jev tokens before reporting (slower)")
+    p_hs.add_argument("--pretty", action="store_true", help="Indent JSON output")
+    p_hs.set_defaults(func=cmd_hq_snapshot)
 
     p_po = sub.add_parser("policy", help="Inspect resolved delivery policy for a repo")
     p_po.add_argument("repo", nargs="?", default=".")

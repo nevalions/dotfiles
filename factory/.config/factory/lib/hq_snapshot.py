@@ -1,0 +1,253 @@
+"""JSON snapshot of every factory-hq tab for GUI clients such as the herdr-app `factory-hq` mod."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, is_dataclass
+from pathlib import Path
+import time
+from typing import Any, Callable, Mapping, Sequence
+
+from .beads import BeadIssue
+from .dashboard import PIPELINE_STAGES, AttentionItem, collect_attention, is_lane_active, lane_pane_statuses, summarize_event
+from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
+from .progress import ProgressSnapshot, resolve_lane_progress
+
+SCHEMA_VERSION = 1
+EVENT_FEED_WINDOW_SECONDS = 7 * 86400
+EVENT_FEED_LIMIT = 60
+DESCRIPTION_LIMIT = 400
+STATS_KEYS: tuple[str, ...] = ("filters", "summary", "stages", "verdicts", "failures", "tokens", "timeseries", "agent_tasks", "jev")
+
+
+def _jsonable(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        return _jsonable(asdict(value))
+    if isinstance(value, Mapping):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, Path):
+        return str(value)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _progress_dict(prog: ProgressSnapshot) -> dict[str, Any]:
+    data = _jsonable(prog)
+    data["is_done"] = prog.is_done
+    data["is_failed"] = prog.is_failed
+    try:
+        data["count_label"] = prog.count_label()
+    except Exception:
+        data["count_label"] = ""
+    return data
+
+
+def _lane_dict(
+    lane: LaneRecord,
+    *,
+    progress: Mapping[str, ProgressSnapshot],
+    agent_statuses: Mapping[str, str],
+    attention: Mapping[str, str],
+) -> dict[str, Any]:
+    data = lane.to_dict()
+    data["active"] = is_lane_active(lane)
+    data["panes"] = [{"role": role, "status": status} for role, status in lane_pane_statuses(lane, agent_statuses)]
+    prog = progress.get(lane.lane_id)
+    data["progress"] = _progress_dict(prog) if prog is not None else None
+    data["attention"] = attention.get(lane.lane_id)
+    return data
+
+
+def _issue_dict(issue: BeadIssue) -> dict[str, Any]:
+    data = _jsonable(issue)
+    desc = str(data.get("description") or "")
+    data["description"] = desc if len(desc) <= DESCRIPTION_LIMIT else desc[: DESCRIPTION_LIMIT - 1] + "…"
+    return data
+
+
+def _event_dict(ev: EventRecord) -> dict[str, Any]:
+    text, style = summarize_event(ev)
+    return {"id": ev.id, "lane_id": ev.lane_id, "kind": ev.kind, "created_at": ev.created_at, "text": text, "style": style}
+
+
+def _kpis(
+    stats_report: Mapping[str, Any] | None,
+    *,
+    active_lanes: int,
+    max_lanes: int,
+    status_counts: Mapping[str, int],
+    open_alerts: int,
+) -> dict[str, Any]:
+    summary = (stats_report or {}).get("summary") or {}
+    ts = (stats_report or {}).get("timeseries") or {}
+    tok_buckets = ts.get("tokens_over_time") or []
+    known_costs = [float(b["cost_usd"]) for b in tok_buckets if b.get("cost_usd") is not None]
+    esc = summary.get("escalations") or {}
+    return {
+        "active_lanes": active_lanes,
+        "max_lanes": max_lanes,
+        "open_beads": int(status_counts.get("open", 0)),
+        "in_progress_beads": int(status_counts.get("in_progress", 0)),
+        "blocked_beads": int(status_counts.get("blocked", 0)),
+        "open_alerts": open_alerts,
+        "total_lanes": int(summary.get("total_lanes") or 0),
+        "completed_lanes": int(summary.get("completed_lanes") or 0),
+        "completion_rate": summary.get("completion_rate"),
+        "first_pass_rate": (summary.get("first_pass") or {}).get("rate"),
+        "avg_repair_rounds": (summary.get("repairs") or {}).get("avg_rounds"),
+        "lead_time_p50": (summary.get("lead_time_seconds") or {}).get("median"),
+        "ceo_wakes": int(esc.get("ceo_wakes") or 0),
+        "human_escalations": int(esc.get("human_escalations") or 0),
+        "tokens_total": sum(int(b.get("total_tokens") or 0) for b in tok_buckets),
+        "cost_usd": sum(known_costs) if known_costs else None,
+        "failure_rate": ((stats_report or {}).get("failures") or {}).get("failure_rate"),
+    }
+
+
+def build_hq_snapshot(
+    *,
+    beads_snapshot: Mapping[str, Any],
+    lanes: Sequence[LaneRecord],
+    releases: Sequence[ReleaseRecord],
+    events: Sequence[EventRecord],
+    alerts: Sequence[AlertRecord],
+    stats_report: Mapping[str, Any] | None,
+    skills_report: Mapping[str, Any] | None = None,
+    progress: Mapping[str, ProgressSnapshot] | None = None,
+    agent_statuses: Mapping[str, str] | None = None,
+    wiki_lock: Mapping[str, Any] | None = None,
+    gates: Mapping[str, bool] | None = None,
+    ceo_blocked: bool = False,
+    ceo_detail: str = "",
+    max_lanes: int = 4,
+    since: str = "all",
+    errors: Mapping[str, str] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Assemble a pure JSON-serializable snapshot of Dash, Beads, Stats, Lanes, Graphs, Releases and Skills."""
+    ref_now = time.time() if now is None else now
+    prog_map = dict(progress or {})
+    statuses = dict(agent_statuses or {})
+    issues: list[BeadIssue] = list(beads_snapshot.get("issues") or [])
+    status_counts = dict(beads_snapshot.get("status_counts") or {})
+    beads_errors = dict(beads_snapshot.get("errors") or {})
+    attention: list[AttentionItem] = collect_attention(
+        lanes=lanes,
+        releases=releases,
+        progress=prog_map,
+        alerts=alerts,
+        agent_statuses=statuses,
+        beads_errors=beads_errors,
+        ceo_blocked=ceo_blocked,
+        ceo_detail=ceo_detail,
+        now=ref_now,
+    )
+    attention_by_lane: dict[str, str] = {}
+    for item in attention:
+        if item.tab == "lanes" and item.target_id not in attention_by_lane:
+            attention_by_lane[item.target_id] = item.severity
+
+    lane_rows = [_lane_dict(ln, progress=prog_map, agent_statuses=statuses, attention=attention_by_lane) for ln in lanes]
+    lane_rows.sort(key=lambda d: (not d["active"], -(d.get("updated_at") or 0.0)))
+    active_count = sum(1 for d in lane_rows if d["active"])
+    occupancy = {st: 0 for st in PIPELINE_STAGES}
+    for d in lane_rows:
+        if d["active"] and d.get("stage") in occupancy:
+            occupancy[d["stage"]] += 1
+
+    release_rows = [_jsonable(r) for r in releases]
+    release_rows.sort(key=lambda d: -(d.get("updated_at") or d.get("created_at") or 0.0))
+
+    return {
+        "schema": SCHEMA_VERSION,
+        "generated_at": ref_now,
+        "since": since,
+        "max_lanes": max_lanes,
+        "ceo": {"blocked": bool(ceo_blocked), "detail": ceo_detail or ""},
+        "kpis": _kpis(stats_report, active_lanes=active_count, max_lanes=max_lanes, status_counts=status_counts, open_alerts=len(alerts)),
+        "attention": [_jsonable(a) for a in attention],
+        "pipeline": {"stages": list(PIPELINE_STAGES), "occupancy": occupancy},
+        "lanes": lane_rows,
+        "releases": release_rows,
+        "beads": {
+            "repos_scanned": beads_snapshot.get("repos_scanned", 0),
+            "repos_with_beads": beads_snapshot.get("repos_with_beads", 0),
+            "status_counts": status_counts,
+            "errors": beads_errors,
+            "issues": [_issue_dict(i) for i in issues],
+        },
+        "events": [_event_dict(ev) for ev in reversed(list(events))],
+        "alerts": [a.to_dict() for a in alerts],
+        "stats": {k: _jsonable(stats_report.get(k)) for k in STATS_KEYS} if stats_report else None,
+        "skills": _jsonable(skills_report) if skills_report is not None else None,
+        "wiki_lock": _jsonable(wiki_lock) if wiki_lock else None,
+        "gates": dict(gates or {}),
+        "errors": dict(errors or {}),
+    }
+
+
+def collect_hq_snapshot(
+    *,
+    beads_fn: Callable[[], Mapping[str, Any]],
+    ledger: FactoryLedger,
+    since: str = "all",
+    stats_fn: Callable[[float | None], Mapping[str, Any] | None] | None = None,
+    skills_fn: Callable[[float | None], Mapping[str, Any] | None] | None = None,
+    gates_fn: Callable[[], Mapping[str, bool]] | None = None,
+    agents_fn: Callable[[], tuple[Mapping[str, str], bool, str]] | None = None,
+    parse_since_fn: Callable[[str], float | None] | None = None,
+    max_lanes: int = 4,
+) -> dict[str, Any]:
+    """Gather live sources best-effort, recording failures in `errors` instead of raising."""
+    errors: dict[str, str] = {}
+
+    def _try(name: str, fn: Callable[[], Any], default: Any) -> Any:
+        try:
+            return fn()
+        except Exception as exc:
+            errors[name] = f"{type(exc).__name__}: {exc}"
+            return default
+
+    since_ts = parse_since_fn(since) if parse_since_fn is not None else None
+    beads_snapshot = _try("beads", beads_fn, {})
+    lanes = _try("lanes", lambda: ledger.list_lanes(active_only=False), [])
+    releases = _try("releases", lambda: ledger.list_releases(active_only=False), [])
+    events = _try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS)[-EVENT_FEED_LIMIT:], [])
+    alerts = _try("alerts", lambda: ledger.list_alerts(open_only=True), [])
+    wiki_lock = _try("wiki_lock", lambda: ledger.lock_status("wiki"), None)
+    gates = _try("gates", gates_fn, {}) if gates_fn is not None else {}
+    stats_report = _try("stats", lambda: stats_fn(since_ts), None) if stats_fn is not None else None
+    skills_report = _try("skills", lambda: skills_fn(since_ts), None) if skills_fn is not None else None
+    statuses, ceo_blocked, ceo_detail = _try("agents", agents_fn, ({}, False, "")) if agents_fn is not None else ({}, False, "")
+
+    progress: dict[str, ProgressSnapshot] = {}
+    for ln in lanes:
+        if not is_lane_active(ln):
+            continue
+        try:
+            prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
+        except Exception:
+            prog = None
+        if prog is not None:
+            progress[ln.lane_id] = prog
+
+    return build_hq_snapshot(
+        beads_snapshot=beads_snapshot,
+        lanes=lanes,
+        releases=releases,
+        events=events,
+        alerts=alerts,
+        stats_report=stats_report,
+        skills_report=skills_report,
+        progress=progress,
+        agent_statuses=statuses,
+        wiki_lock=wiki_lock,
+        gates=gates,
+        ceo_blocked=ceo_blocked,
+        ceo_detail=ceo_detail,
+        max_lanes=max_lanes,
+        since=since,
+        errors=errors,
+    )

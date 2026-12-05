@@ -1,0 +1,1483 @@
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import { exec, home, props, theme, run, spaces, panes, agents, checking, window, nextCommand, notify } from "herdr";
+
+const TABS = [
+  { id: "dash", label: "Dash", key: "0" },
+  { id: "beads", label: "Beads", key: "1" },
+  { id: "stats", label: "Stats", key: "2" },
+  { id: "lanes", label: "Lanes", key: "3" },
+  { id: "graphs", label: "Graphs", key: "4" },
+  { id: "releases", label: "Releases", key: "5" },
+  { id: "skills", label: "Skills", key: "6" },
+];
+const TAB_IDS = TABS.map((t) => t.id);
+const SINCE = ["all", "30d", "7d", "24h", "today"];
+const STAGES = ["plan", "implement", "review", "deliver", "closeout"];
+const STAGE_SHORT = { plan: "plan", implement: "impl", review: "rev", deliver: "deliv", closeout: "close", done: "done" };
+const RELEASE_FAILED = new Set(["ci_failed", "deploy_failed", "rollout_failed"]);
+const RELEASE_SETTLED = new Set(["ci_green", "deployed", "skipped"]);
+const LANE_TERMINAL = new Set(["DONE", "CLEANED", "CANCELLED"]);
+const BEAD_STATUSES = ["all", "open", "in_progress", "blocked", "closed"];
+
+function palette(t) {
+  return {
+    alert: t.ansi1 || t.blocked || "#f38ba8",
+    warn: t.ansi3 || "#f9e2af",
+    ok: t.ansi2 || t.done || "#a6e3a1",
+    info: t.ansi4 || t.accent || "#89b4fa",
+    violet: t.ansi5 || "#cba6f7",
+    teal: t.ansi6 || "#94e2d5",
+    working: t.working || t.ansi4 || "#89b4fa",
+    blocked: t.blocked || t.ansi1 || "#f38ba8",
+    done: t.done || t.ansi2 || "#a6e3a1",
+    idle: t.idle || t.dim || "#6c7086",
+  };
+}
+
+function alpha(color, a) {
+  if (typeof color !== "string" || !color.startsWith("#")) return color;
+  const base = color.length === 9 ? color.slice(0, 7) : color.length === 4 ? `#${color[1]}${color[1]}${color[2]}${color[2]}${color[3]}${color[3]}` : color;
+  const v = Math.max(0, Math.min(255, Math.round(a * 255)));
+  return `${base}${v.toString(16).padStart(2, "0")}`;
+}
+
+function num(v, d = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : d;
+}
+
+function pct(rate) {
+  if (rate === null || rate === undefined || !Number.isFinite(Number(rate))) return "n/a";
+  return `${Math.round(Number(rate) * 100)}%`;
+}
+
+function fmtDur(seconds) {
+  if (seconds === null || seconds === undefined || !Number.isFinite(Number(seconds))) return "n/a";
+  let s = Math.max(0, Math.round(Number(seconds)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h${String(m % 60).padStart(2, "0")}m`;
+  return `${Math.floor(h / 24)}d${h % 24}h`;
+}
+
+function fmtAgo(epochSeconds, nowMs = Date.now()) {
+  if (!epochSeconds) return "";
+  const s = Math.max(0, nowMs / 1000 - Number(epochSeconds));
+  if (s < 60) return `${Math.round(s)}s`;
+  if (s < 3600) return `${Math.round(s / 60)}m`;
+  if (s < 86400) return `${Math.round(s / 3600)}h`;
+  return `${Math.round(s / 86400)}d`;
+}
+
+function fmtIsoAgo(iso, nowMs = Date.now()) {
+  const ms = Date.parse(iso || "");
+  return Number.isFinite(ms) ? fmtAgo(ms / 1000, nowMs) : "";
+}
+
+function fmtTokens(n) {
+  const v = num(n);
+  if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
+  if (v >= 1e6) return `${(v / 1e6).toFixed(1)}M`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(1)}k`;
+  return String(Math.round(v));
+}
+
+function fmtCost(usd) {
+  if (usd === null || usd === undefined) return "";
+  const v = num(usd);
+  return v >= 1 ? `$${v.toFixed(2)}` : `$${v.toFixed(3)}`;
+}
+
+function words(s) {
+  return String(s ?? "").replace(/_/g, " ");
+}
+
+function clip(s, n) {
+  const str = String(s ?? "").replace(/\s+/g, " ").trim();
+  return str.length > n ? `${str.slice(0, n - 1)}…` : str;
+}
+
+function laneActive(lane) {
+  return !LANE_TERMINAL.has(String(lane?.status ?? "")) && lane?.stage !== "done";
+}
+
+function releaseTone(status, c) {
+  if (RELEASE_FAILED.has(status)) return c.alert;
+  if (status === "await_deploy_approval") return c.warn;
+  if (status === "deployed" || status === "ci_green") return c.ok;
+  if (status === "skipped") return c.idle;
+  return c.info;
+}
+
+function laneTone(lane, c) {
+  if (lane?.attention === "alert") return c.alert;
+  if (lane?.attention === "warn") return c.warn;
+  const st = String(lane?.status ?? "");
+  if (st === "RUN") return c.working;
+  if (st.includes("BLOCK") || st.includes("FAIL")) return c.alert;
+  if (LANE_TERMINAL.has(st)) return c.idle;
+  return c.warn;
+}
+
+function priorityTone(p, c) {
+  return [c.alert, c.warn, c.info, c.teal, c.idle][Math.max(0, Math.min(4, num(p, 2)))];
+}
+
+function beadTone(status, c) {
+  return { open: c.info, in_progress: c.working, blocked: c.alert, closed: c.idle, deferred: c.violet }[status] ?? c.idle;
+}
+
+function paneTone(status, c) {
+  return { working: c.working, blocked: c.blocked, done: c.done, idle: c.idle }[status] ?? c.idle;
+}
+
+function evalTone(status, c) {
+  const s = String(status ?? "");
+  if (s === "pass" || s === "passed" || s === "ok") return c.ok;
+  if (s === "fail" || s === "failed" || s === "error") return c.alert;
+  if (s === "warn" || s === "partial" || s === "blocked") return c.warn;
+  return c.idle;
+}
+
+function pill(text, color, { solid = false, size = 11 } = {}) {
+  return div()
+    .flex_none()
+    .px(7)
+    .py(1)
+    .rounded(999)
+    .bg(alpha(color, solid ? 0.9 : 0.16))
+    .text_color(color)
+    .text_size(size)
+    .font_medium()
+    .whitespace_nowrap()
+    .child(String(text));
+}
+
+function dot(color, size = 8) {
+  return div().flex_none().w(size).h(size).rounded(999).bg(color);
+}
+
+function card(t, { title, right, body, accent, grow = false }) {
+  const head = h_flex()
+    .items_center()
+    .justify_between()
+    .gap(8)
+    .child(
+      h_flex()
+        .items_center()
+        .gap(8)
+        .when(Boolean(accent), (el) => el.child(div().w(3).h(14).rounded(2).bg(accent)))
+        .child(div().text_size(12).font_semibold().text_color(t.foreground).child(title)),
+    )
+    .when(right !== undefined && right !== null, (el) => el.child(right));
+  return v_flex()
+    .when(grow, (el) => el.flex_1())
+    .min_w(0)
+    .p(14)
+    .gap(10)
+    .rounded(12)
+    .bg(t.surface)
+    .border_1()
+    .border_color(t.border)
+    .child(head)
+    .child(body);
+}
+
+function tile(t, label, value, { tone, sub } = {}) {
+  return v_flex()
+    .flex_1()
+    .min_w(118)
+    .px(12)
+    .py(10)
+    .gap(2)
+    .rounded(10)
+    .bg(t.raised)
+    .border_1()
+    .border_color(alpha(tone ?? t.border, tone ? 0.35 : 1))
+    .child(div().text_size(10).font_medium().text_color(t.dim).child(label.toUpperCase()))
+    .child(div().text_size(20).font_semibold().text_color(tone ?? t.foreground).truncate().child(String(value)))
+    .when(Boolean(sub), (el) => el.child(div().text_size(11).text_color(t.muted).truncate().child(sub)));
+}
+
+function meter(t, value, max, color, { height = 6 } = {}) {
+  const share = max > 0 ? Math.max(0, Math.min(1, value / max)) : 0;
+  return h_flex()
+    .w_full()
+    .h(height)
+    .rounded(height)
+    .bg(t.hover)
+    .overflow_hidden()
+    .child(div().h_full().w(`${(share * 100).toFixed(1)}%`).rounded(height).bg(color));
+}
+
+function stacked(t, parts, { height = 10 } = {}) {
+  const total = parts.reduce((a, p) => a + num(p.value), 0);
+  return h_flex()
+    .w_full()
+    .h(height)
+    .rounded(height)
+    .bg(t.hover)
+    .overflow_hidden()
+    .children(
+      total > 0
+        ? parts.filter((p) => num(p.value) > 0).map((p) => div().h_full().w(`${((num(p.value) / total) * 100).toFixed(2)}%`).bg(p.color))
+        : [],
+    );
+}
+
+function stageTrack(t, c, stage, { width = 14 } = {}) {
+  const cur = STAGES.indexOf(stage);
+  const idx = stage === "done" ? STAGES.length : cur;
+  return h_flex()
+    .gap(3)
+    .items_center()
+    .children(
+      STAGES.map((st, i) =>
+        div()
+          .w(width)
+          .h(6)
+          .rounded(3)
+          .bg(i < idx ? c.ok : i === idx ? c.working : t.hover)
+          .when(i === idx, (el) => el.loop("opacity", { from: 0.45, to: 1, period: 1400 })),
+      ),
+    );
+}
+
+function legend(t, items) {
+  return h_flex()
+    .gap(12)
+    .flex_wrap()
+    .children(items.map(([label, color]) => h_flex().gap(5).items_center().child(dot(color, 7)).child(div().text_size(11).text_color(t.muted).child(label))));
+}
+
+function columns(t, buckets, series, { height = 150, labelEvery } = {}) {
+  const totals = buckets.map((b) => series.reduce((a, s) => a + num(b[s.key]), 0));
+  const max = Math.max(1, ...totals);
+  const every = labelEvery ?? Math.max(1, Math.ceil(buckets.length / 10));
+  return v_flex()
+    .w_full()
+    .gap(4)
+    .child(
+      h_flex()
+        .w_full()
+        .h(height)
+        .items_end()
+        .gap(3)
+        .px(2)
+        .border_b(1)
+        .border_color(t.border)
+        .children(
+          buckets.map((b, i) =>
+            v_flex()
+              .id(`col-${series[0]?.key ?? "s"}-${i}`)
+              .flex_1()
+              .min_w(2)
+              .h_full()
+              .justify_end()
+              .tooltip(`${b.label ?? i}: ${series.map((s) => `${s.label} ${s.fmt ? s.fmt(num(b[s.key])) : num(b[s.key])}`).join(" · ")}`)
+              .children(
+                series
+                  .slice()
+                  .reverse()
+                  .filter((s) => num(b[s.key]) > 0)
+                  .map((s) => div().w_full().h(Math.max(2, (num(b[s.key]) / max) * (height - 8))).bg(s.color).rounded(2)),
+              ),
+          ),
+        ),
+    )
+    .child(
+      h_flex()
+        .w_full()
+        .gap(3)
+        .px(2)
+        .children(
+          buckets.map((b, i) =>
+            div()
+              .flex_1()
+              .min_w(2)
+              .text_size(9)
+              .text_color(t.dim)
+              .overflow_hidden()
+              .whitespace_nowrap()
+              .child(i % every === 0 ? String(b.label ?? "") : ""),
+          ),
+        ),
+    );
+}
+
+function empty(t, text) {
+  return div().py(10).text_size(12).text_color(t.dim).child(text);
+}
+
+const DEFAULT_INTERVAL_MS = 15000;
+const CONFIRM_MS = 5000;
+const BEAD_LIMIT = 150;
+
+export default class FactoryHq extends View {
+  init(p, cx) {
+    const p0 = p ?? {};
+    this.tab = TAB_IDS.includes(p0.tab) ? p0.tab : "dash";
+    this.since = SINCE.includes(p0.since) ? p0.since : "all";
+    this.data = null;
+    this.error = null;
+    this.loading = false;
+    this.lastOk = 0;
+    this.expanded = new Set();
+    this.beadStatus = "open";
+    this.beadRepo = null;
+    this.lanesAll = false;
+    this.releasesAll = false;
+    this.pending = null;
+    this.flash = null;
+    this.busyAction = null;
+    this.focus = cx.focus_handle();
+    if (checking()) return;
+    const every = Math.max(5000, num(p0.interval_ms, DEFAULT_INTERVAL_MS));
+    cx.timer.every(every, (cx) => {
+      if (window()?.visible === false) return;
+      this.refresh(cx);
+    });
+    this.refresh(cx);
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "focus") this.focus.focus();
+        else if (cmd === "refresh") this.refresh(cx);
+        else if (TAB_IDS.includes(cmd)) this.tab = cmd;
+        cx.notify();
+      }
+    });
+  }
+
+  machine() {
+    return props()?.machine ?? null;
+  }
+
+  command() {
+    const own = props()?.command;
+    if (own) return own;
+    return this.machine() ? "factory-ctl" : `${home()}/.local/bin/factory-ctl`;
+  }
+
+  refresh(cx) {
+    if (this.loading) return;
+    this.loading = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec(this.command(), ["hq-snapshot", "--since", this.since], { on: this.machine(), timeout: 120000 });
+        if (r.code !== 0) throw new Error(String(r.stderr || r.stdout || `exit ${r.code}`).trim().split("\n").slice(-2).join(" "));
+        const parsed = JSON.parse(r.stdout);
+        if (!parsed || typeof parsed !== "object") throw new Error("hq-snapshot returned no object");
+        this.data = parsed;
+        this.error = null;
+        this.lastOk = Date.now();
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+      } finally {
+        this.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  action(key, label, args, cx) {
+    const now = Date.now();
+    if (!this.pending || this.pending.key !== key || now - this.pending.at > CONFIRM_MS) {
+      this.pending = { key, at: now };
+      cx.notify();
+      return;
+    }
+    this.pending = null;
+    this.busyAction = key;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec(this.command(), args, { on: this.machine(), timeout: 120000 });
+        const out = String(r.code === 0 ? r.stdout : r.stderr || r.stdout).trim().split("\n").slice(-1)[0] ?? "";
+        this.flash = { ok: r.code === 0, text: `${label}: ${r.code === 0 ? "done" : "failed"}${out ? ` · ${clip(out, 140)}` : ""}`, at: Date.now() };
+        notify({ title: `Factory HQ · ${label}`, body: clip(out, 200) || undefined, level: r.code === 0 ? "success" : "error" });
+      } catch (e) {
+        this.flash = { ok: false, text: `${label}: ${String(e?.message ?? e)}`, at: Date.now() };
+      } finally {
+        this.busyAction = null;
+        cx.notify();
+        this.refresh(cx);
+      }
+    });
+  }
+
+  setTab(id) {
+    this.tab = id;
+    this.pending = null;
+  }
+
+  toggle(key) {
+    if (this.expanded.has(key)) this.expanded.delete(key);
+    else this.expanded.add(key);
+  }
+
+  laneSpace(lane) {
+    const all = spaces();
+    const wid = lane.workspace_id;
+    if (wid) {
+      const hit = all.find((s) => s.id === wid || s.id.endsWith(`/${wid}`));
+      if (hit) return hit;
+    }
+    const wt = lane.worktree_path;
+    if (!wt) return null;
+    const ps = panes();
+    return all.find((s) => {
+      const tabs = new Set((s.tabs ?? []).map((tb) => tb.id));
+      return ps.some((pn) => tabs.has(pn.tab) && typeof pn.cwd === "string" && pn.cwd.startsWith(wt));
+    }) ?? null;
+  }
+
+  lanePanes(lane) {
+    if (Array.isArray(lane.panes) && lane.panes.length) return lane.panes;
+    const byId = new Map(panes().map((pn) => [pn.pane, pn]));
+    const out = [];
+    for (const [role, id] of [["orch", lane.orch_pane], ["brain", lane.brain_pane], ["build", lane.build_pane]]) {
+      if (!id) continue;
+      const pn = byId.get(id) ?? [...byId.values()].find((x) => x.pane.endsWith(`/${id}`));
+      if (pn?.status) out.push({ role, status: pn.status });
+    }
+    return out;
+  }
+
+  ceoState() {
+    const d = this.data;
+    if (d?.ceo?.blocked) return { blocked: true, detail: d.ceo.detail || "factory-hq needs input" };
+    const ceo = agents().find((a) => String(a.pane_name ?? "").toLowerCase() === "ceo" || (a.space_name === "factory-hq" && /ceo/i.test(a.title ?? "")));
+    if (ceo?.status === "blocked") return { blocked: true, detail: ceo.title || "CEO is waiting for you", address: ceo.address };
+    return { blocked: false, status: ceo?.status ?? null, address: ceo?.address ?? null };
+  }
+
+  button(t, id, label, { tone, onClick, disabled = false, confirm = false } = {}) {
+    const c = tone ?? t.accent;
+    const armed = confirm && this.pending?.key === id && Date.now() - this.pending.at <= CONFIRM_MS;
+    const busy = this.busyAction === id;
+    const text = busy ? "…" : armed ? `Confirm ${label.toLowerCase()}?` : label;
+    return h_flex()
+      .id(`btn-${id}`)
+      .flex_none()
+      .h(24)
+      .px(10)
+      .items_center()
+      .rounded(6)
+      .text_size(11)
+      .font_medium()
+      .border_1()
+      .border_color(alpha(c, armed ? 0.9 : 0.4))
+      .bg(alpha(c, armed ? 0.28 : 0.1))
+      .text_color(c)
+      .when(!disabled && !busy, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(c, 0.22))).on_click((e, cx) => onClick?.(e, cx)))
+      .when(disabled, (el) => el.opacity(0.45))
+      .child(text);
+  }
+
+  chip(t, id, label, active, onClick, tone) {
+    const c = tone ?? t.accent;
+    return h_flex()
+      .id(id)
+      .flex_none()
+      .h(22)
+      .px(9)
+      .items_center()
+      .rounded(999)
+      .text_size(11)
+      .cursor_pointer()
+      .bg(active ? alpha(c, 0.2) : t.raised)
+      .text_color(active ? c : t.muted)
+      .border_1()
+      .border_color(active ? alpha(c, 0.5) : t.border)
+      .hover((s) => s.text_color(t.foreground))
+      .on_click((e, cx) => {
+        onClick(e, cx);
+        cx.notify();
+      })
+      .child(label);
+  }
+
+  render(cx) {
+    const t = theme();
+    const c = palette(t);
+    return v_flex()
+      .id("factory-hq")
+      .track_focus(this.focus)
+      .on_key_down((e, cx) => this.onKey(e, cx))
+      .size_full()
+      .min_h(0)
+      .bg(t.canvas ?? t.background)
+      .text_color(t.foreground)
+      .text_size(12)
+      .child(this.header(t, c, cx))
+      .child(this.tabBar(t, c))
+      .when(Boolean(this.error), (el) =>
+        el.child(
+          h_flex()
+            .mx(16)
+            .mt(10)
+            .px(12)
+            .py(8)
+            .gap(8)
+            .items_center()
+            .rounded(8)
+            .bg(alpha(c.alert, 0.12))
+            .border_1()
+            .border_color(alpha(c.alert, 0.4))
+            .child(dot(c.alert))
+            .child(div().flex_1().min_w(0).text_color(c.alert).truncate().child(this.error)),
+        ),
+      )
+      .when(Boolean(this.flash) && Date.now() - (this.flash?.at ?? 0) < 20000, (el) =>
+        el.child(
+          h_flex()
+            .id("flash")
+            .mx(16)
+            .mt(10)
+            .px(12)
+            .py(6)
+            .gap(8)
+            .items_center()
+            .rounded(8)
+            .bg(alpha(this.flash.ok ? c.ok : c.alert, 0.12))
+            .cursor_pointer()
+            .on_click((_e, cx) => {
+              this.flash = null;
+              cx.notify();
+            })
+            .child(dot(this.flash.ok ? c.ok : c.alert))
+            .child(div().flex_1().min_w(0).truncate().text_color(this.flash.ok ? c.ok : c.alert).child(this.flash.text)),
+        ),
+      )
+      .child(
+        v_flex()
+          .id(`body-${this.tab}`)
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scrollbar()
+          .px(16)
+          .py(14)
+          .gap(14)
+          .child(this.body(t, c, cx)),
+      );
+  }
+
+  onKey(e, cx) {
+    const key = String(e?.key ?? "");
+    const tab = TABS.find((x) => x.key === key);
+    if (tab) this.setTab(tab.id);
+    else if (key === "r") this.refresh(cx);
+    else if (key === "right" || key === "l" || key === "tab") this.setTab(TAB_IDS[(TAB_IDS.indexOf(this.tab) + 1) % TAB_IDS.length]);
+    else if (key === "left" || key === "h") this.setTab(TAB_IDS[(TAB_IDS.indexOf(this.tab) + TAB_IDS.length - 1) % TAB_IDS.length]);
+    else return;
+    cx.stop_propagation();
+    cx.notify();
+  }
+
+  header(t, c, cx) {
+    const d = this.data;
+    const ceo = this.ceoState();
+    const attention = d?.attention?.length ?? 0;
+    const status = this.loading
+      ? div().text_size(11).text_color(t.muted).frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90)
+      : div().text_size(11).text_color(t.dim).child(this.lastOk ? `updated ${fmtAgo(this.lastOk / 1000)} ago` : "no data yet");
+    return h_flex()
+      .flex_none()
+      .h(52)
+      .px(16)
+      .gap(12)
+      .items_center()
+      .bg(t.chrome ?? t.surface)
+      .border_b(1)
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .gap(10)
+          .items_center()
+          .child(
+            div()
+              .w(28)
+              .h(28)
+              .rounded(8)
+              .bg(alpha(c.violet, 0.2))
+              .border_1()
+              .border_color(alpha(c.violet, 0.5))
+              .flex()
+              .items_center()
+              .justify_center()
+              .text_color(c.violet)
+              .font_bold()
+              .child("HQ"),
+          )
+          .child(
+            v_flex()
+              .child(div().text_size(14).font_semibold().child("Factory HQ"))
+              .child(div().text_size(10).text_color(t.dim).child(d ? `${num(d.kpis?.active_lanes)}/${num(d.kpis?.max_lanes, 4)} lanes · ${num(d.kpis?.open_beads)} open beads` : "factory-ctl hq-snapshot")),
+          ),
+      )
+      .child(
+        h_flex()
+          .id("ceo-pill")
+          .gap(6)
+          .items_center()
+          .px(10)
+          .h(26)
+          .rounded(999)
+          .bg(alpha(ceo.blocked ? c.alert : c.ok, 0.14))
+          .border_1()
+          .border_color(alpha(ceo.blocked ? c.alert : c.ok, 0.45))
+          .when(Boolean(ceo.address), (el) => el.cursor_pointer().on_click(() => run("agent.focus", { terminal: ceo.address })))
+          .tooltip(ceo.blocked ? clip(ceo.detail, 200) : "CEO pane")
+          .child(dot(ceo.blocked ? c.alert : ceo.status === "working" ? c.working : c.ok).when(ceo.blocked, (el) => el.loop("opacity", { from: 0.3, to: 1, period: 900 })))
+          .child(div().text_size(11).font_medium().text_color(ceo.blocked ? c.alert : c.ok).child(ceo.blocked ? "CEO blocked" : "CEO ok")),
+      )
+      .when(attention > 0, (el) => el.child(pill(`${attention} need you`, c.warn)))
+      .child(div().flex_1())
+      .child(h_flex().gap(4).children(SINCE.map((s) => this.chip(t, `since-${s}`, s, this.since === s, (_e, cx) => {
+        if (this.since === s) return;
+        this.since = s;
+        this.refresh(cx);
+      }))))
+      .child(status)
+      .child(this.button(t, "refresh", "Refresh", { onClick: (_e, cx) => this.refresh(cx), disabled: this.loading }));
+  }
+
+  tabBar(t, c) {
+    const d = this.data;
+    const counts = {
+      dash: d?.attention?.length ?? 0,
+      beads: num(d?.kpis?.open_beads),
+      lanes: num(d?.kpis?.active_lanes),
+      releases: (d?.releases ?? []).filter((r) => !RELEASE_SETTLED.has(r.status)).length,
+    };
+    return h_flex()
+      .flex_none()
+      .h(40)
+      .px(12)
+      .gap(2)
+      .items_end()
+      .bg(t.chrome ?? t.surface)
+      .border_b(1)
+      .border_color(t.border)
+      .children(
+        TABS.map((tb) => {
+          const active = this.tab === tb.id;
+          const n = counts[tb.id];
+          const tone = tb.id === "dash" && n > 0 ? c.warn : t.dim;
+          return h_flex()
+            .id(`tab-${tb.id}`)
+            .h(34)
+            .px(12)
+            .gap(6)
+            .items_center()
+            .cursor_pointer()
+            .border_b(2)
+            .border_color(active ? t.accent : alpha(t.accent, 0))
+            .text_color(active ? t.foreground : t.muted)
+            .hover((s) => s.text_color(t.foreground))
+            .on_click((_e, cx) => {
+              this.setTab(tb.id);
+              cx.notify();
+            })
+            .child(div().text_size(10).text_color(t.dim).child(tb.key))
+            .child(div().text_size(12).font_medium().child(tb.label))
+            .when(Boolean(n), (el) => el.child(div().px(5).rounded(999).bg(alpha(tone, 0.18)).text_size(10).text_color(tone).child(String(n))));
+        }),
+      );
+  }
+
+  body(t, c, cx) {
+    if (!this.data) {
+      return v_flex()
+        .py(40)
+        .items_center()
+        .gap(8)
+        .child(div().text_size(14).text_color(t.muted).child(this.loading || checking() ? "Loading factory snapshot…" : "No factory data"))
+        .child(div().text_size(11).text_color(t.dim).child(`${this.command()} hq-snapshot --since ${this.since}`));
+    }
+    switch (this.tab) {
+      case "beads":
+        return this.beadsView(t, c);
+      case "stats":
+        return this.statsView(t, c);
+      case "lanes":
+        return this.lanesView(t, c);
+      case "graphs":
+        return this.graphsView(t, c);
+      case "releases":
+        return this.releasesView(t, c);
+      case "skills":
+        return this.skillsView(t, c);
+      default:
+        return this.dashView(t, c);
+    }
+  }
+
+  kpiTiles(t, c) {
+    const k = this.data.kpis ?? {};
+    const fp = k.first_pass_rate;
+    const fpTone = fp === null || fp === undefined ? undefined : fp >= 0.7 ? c.ok : fp >= 0.4 ? c.warn : c.alert;
+    return h_flex()
+      .flex_wrap()
+      .gap(8)
+      .child(tile(t, "Active", `${num(k.active_lanes)}/${num(k.max_lanes, 4)}`, { tone: k.active_lanes ? c.working : undefined, sub: "lanes running" }))
+      .child(tile(t, "Beads", num(k.open_beads), { sub: `${num(k.in_progress_beads)} wip · ${num(k.blocked_beads)} blocked` }))
+      .child(tile(t, "Done", `${num(k.completed_lanes)}/${num(k.total_lanes)}`, { sub: pct(k.completion_rate) }))
+      .child(tile(t, "1st pass", pct(fp), { tone: fpTone, sub: `avg repairs ${k.avg_repair_rounds === null || k.avg_repair_rounds === undefined ? "n/a" : num(k.avg_repair_rounds).toFixed(1)}` }))
+      .child(tile(t, "Lead p50", fmtDur(k.lead_time_p50), { sub: `fail ${pct(k.failure_rate)}` }))
+      .child(tile(t, "Escalations", `${num(k.ceo_wakes)}/${num(k.human_escalations)}`, { tone: k.human_escalations ? c.warn : undefined, sub: "ceo / human" }))
+      .child(tile(t, "Tokens", fmtTokens(k.tokens_total), { sub: fmtCost(k.cost_usd) || "cost unknown" }));
+  }
+
+  attentionList(t, c) {
+    const items = this.data.attention ?? [];
+    if (!items.length) {
+      return h_flex().gap(8).items_center().py(6).child(dot(c.ok)).child(div().text_color(t.muted).child("All clear — nothing needs a human."));
+    }
+    return v_flex().gap(6).children(
+      items.map((a, i) => {
+        const tone = a.severity === "alert" ? c.alert : c.warn;
+        return h_flex()
+          .id(`att-${i}`)
+          .gap(10)
+          .px(10)
+          .py(8)
+          .items_center()
+          .rounded(8)
+          .bg(alpha(tone, 0.08))
+          .border_1()
+          .border_color(alpha(tone, 0.3))
+          .cursor_pointer()
+          .hover((s) => s.bg(alpha(tone, 0.16)))
+          .on_click((_e, cx) => {
+            if (TAB_IDS.includes(a.tab) && a.tab !== "dash") {
+              this.setTab(a.tab);
+              if (a.target_id) this.expanded.add(`${a.tab}:${a.target_id}`);
+            } else if (a.kind === "ceo") {
+              const ceo = this.ceoState();
+              if (ceo.address) run("agent.focus", { terminal: ceo.address });
+            }
+            cx.notify();
+          })
+          .child(div().w(3).h(26).rounded(2).bg(tone))
+          .child(pill(words(a.kind).toUpperCase(), tone))
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .child(div().font_semibold().truncate().child(`${a.target_id && a.kind !== "ceo" ? `${a.target_id} · ` : ""}${a.label}`))
+              .when(Boolean(a.detail), (el) => el.child(div().text_size(11).text_color(t.muted).truncate().child(a.detail))),
+          )
+          .child(div().text_size(10).text_color(t.dim).child(fmtAgo(a.sort_ts)))
+          .when(a.kind === "alert", (el) =>
+            el.child(this.button(t, `ack-${a.target_id}`, "Ack", { tone, confirm: true, onClick: (_e, cx) => this.action(`ack-${a.target_id}`, "Ack alert", ["alert", "ack", "--id", a.target_id], cx) })),
+          );
+      }),
+    );
+  }
+
+  pipeline(t, c) {
+    const d = this.data;
+    const occ = d.pipeline?.occupancy ?? {};
+    const active = (d.lanes ?? []).filter((l) => l.active);
+    return v_flex()
+      .gap(10)
+      .child(
+        h_flex()
+          .gap(6)
+          .children(
+            STAGES.map((st) => {
+              const n = num(occ[st]);
+              return v_flex()
+                .flex_1()
+                .items_center()
+                .py(8)
+                .rounded(8)
+                .bg(n ? alpha(c.working, 0.14) : t.raised)
+                .border_1()
+                .border_color(n ? alpha(c.working, 0.4) : t.border)
+                .child(div().text_size(18).font_semibold().text_color(n ? c.working : t.dim).child(String(n)))
+                .child(div().text_size(10).text_color(t.muted).child(STAGE_SHORT[st] ?? st));
+            }),
+          ),
+      )
+      .child(
+        active.length
+          ? v_flex().gap(4).children(active.map((l) => this.laneRow(t, c, l, { compact: true })))
+          : empty(t, "Idle — no lanes running; the CEO pane spawns new work."),
+      );
+  }
+
+  nextUp(t, c, limit) {
+    const d = this.data;
+    const busy = new Set((d.lanes ?? []).filter((l) => l.active).map((l) => `${l.repo_name}:${l.issue_id}`));
+    const ready = (d.beads?.issues ?? [])
+      .filter((i) => i.status === "open" && !busy.has(`${i.repo}:${i.id}`))
+      .sort((a, b) => num(a.priority, 2) - num(b.priority, 2) || String(b.created_at).localeCompare(String(a.created_at)))
+      .slice(0, limit);
+    if (!ready.length) return empty(t, "No ready beads.");
+    return v_flex().gap(2).children(ready.map((i) => this.beadRow(t, c, i, { compact: true })));
+  }
+
+  activity(t, c, limit) {
+    const evs = (this.data.events ?? []).slice(0, limit);
+    if (!evs.length) return empty(t, "No events in the last 7 days.");
+    const tone = (s) => ({ error: c.alert, warn: c.warn, accent: c.ok, header: c.info, muted: t.dim })[s] ?? t.muted;
+    return v_flex().gap(3).children(
+      evs.map((ev) =>
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(div().w(32).flex_none().text_size(10).text_color(t.dim).child(fmtAgo(ev.created_at)))
+          .child(dot(tone(ev.style), 6))
+          .child(div().w(130).flex_none().text_size(11).text_color(t.muted).truncate().child(ev.lane_id ?? "hq"))
+          .child(div().flex_1().min_w(0).text_size(11).text_color(tone(ev.style) === t.dim ? t.muted : tone(ev.style)).truncate().child(ev.text)),
+      ),
+    );
+  }
+
+  dashView(t, c) {
+    const d = this.data;
+    const rel = (d.releases ?? []).filter((r) => !RELEASE_SETTLED.has(r.status)).slice(0, 5);
+    return v_flex()
+      .gap(14)
+      .child(card(t, { title: "Attention", accent: (d.attention ?? []).length ? c.warn : c.ok, right: div().text_size(11).text_color(t.dim).child(`${(d.attention ?? []).length} items`), body: this.attentionList(t, c) }))
+      .child(this.kpiTiles(t, c))
+      .child(
+        h_flex()
+          .gap(14)
+          .items_start()
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(14)
+              .child(card(t, { title: "Pipeline", accent: c.working, right: div().text_size(11).text_color(t.dim).child(`${(d.lanes ?? []).filter((l) => l.active).length} active`), body: this.pipeline(t, c) }))
+              .child(card(t, { title: "Next up", accent: c.info, body: this.nextUp(t, c, 8) })),
+          )
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(14)
+              .child(card(t, { title: "Releases", accent: c.teal, body: rel.length ? v_flex().gap(4).children(rel.map((r) => this.releaseRow(t, c, r, { compact: true }))) : empty(t, "No releases in flight.") }))
+              .child(card(t, { title: "Activity", accent: c.violet, body: this.activity(t, c, 18) })),
+          ),
+      );
+  }
+
+  beadRow(t, c, i, { compact = false } = {}) {
+    const key = `beads:${i.repo}:${i.id}`;
+    const open = this.expanded.has(key);
+    const pt = priorityTone(i.priority, c);
+    return v_flex()
+      .child(
+        h_flex()
+          .id(`bead-${i.repo}-${i.id}-${compact ? "c" : "f"}`)
+          .gap(8)
+          .px(8)
+          .py(5)
+          .items_center()
+          .rounded(6)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .when(open, (el) => el.bg(t.selected ?? t.hover))
+          .on_click((_e, cx) => {
+            this.toggle(key);
+            cx.notify();
+          })
+          .child(div().w(26).flex_none().text_size(10).font_bold().text_color(pt).child(`P${num(i.priority, 2)}`))
+          .when(!compact, (el) => el.child(pill(words(i.status), beadTone(i.status, c))))
+          .child(div().w(compact ? 110 : 140).flex_none().text_size(11).text_color(t.muted).truncate().child(i.id))
+          .child(div().flex_1().min_w(0).truncate().child(i.title))
+          .when(!compact, (el) => el.child(div().w(60).flex_none().text_size(10).text_color(t.dim).truncate().child(i.issue_type)))
+          .child(div().w(compact ? 90 : 130).flex_none().text_size(10).text_color(t.dim).truncate().child(i.repo))
+          .child(div().w(30).flex_none().text_size(10).text_color(t.dim).child(fmtIsoAgo(i.updated_at || i.created_at))),
+      )
+      .when(open, (el) =>
+        el.child(
+          v_flex()
+            .ml(34)
+            .mb(6)
+            .px(10)
+            .py(8)
+            .gap(4)
+            .rounded(6)
+            .bg(t.raised)
+            .child(div().text_size(11).text_color(t.muted).child(`${i.repo_path}${i.assignee ? ` · ${i.assignee}` : ""} · created ${fmtIsoAgo(i.created_at)} ago`))
+            .child(div().text_size(12).text_color(t.foreground).child(i.description || "No description.")),
+        ),
+      );
+  }
+
+  beadsView(t, c) {
+    const b = this.data.beads ?? {};
+    const issues = b.issues ?? [];
+    const counts = b.status_counts ?? {};
+    const repos = new Map();
+    for (const i of issues) if (this.beadStatus === "all" || i.status === this.beadStatus) repos.set(i.repo, (repos.get(i.repo) ?? 0) + 1);
+    const topRepos = [...repos.entries()].sort((a, b2) => b2[1] - a[1]).slice(0, 12);
+    const filtered = issues
+      .filter((i) => (this.beadStatus === "all" || i.status === this.beadStatus) && (!this.beadRepo || i.repo === this.beadRepo))
+      .sort((a, b2) => num(a.priority, 2) - num(b2.priority, 2) || String(b2.updated_at || b2.created_at).localeCompare(String(a.updated_at || a.created_at)));
+    const shown = filtered.slice(0, BEAD_LIMIT);
+    const errs = Object.entries(b.errors ?? {});
+    return v_flex()
+      .gap(12)
+      .child(
+        h_flex()
+          .flex_wrap()
+          .gap(8)
+          .child(tile(t, "Open", num(counts.open), { tone: c.info }))
+          .child(tile(t, "In progress", num(counts.in_progress), { tone: c.working }))
+          .child(tile(t, "Blocked", num(counts.blocked), { tone: counts.blocked ? c.alert : undefined }))
+          .child(tile(t, "Closed", num(counts.closed)))
+          .child(tile(t, "Repos", `${num(b.repos_with_beads)}/${num(b.repos_scanned)}`, { sub: "with beads / scanned" })),
+      )
+      .when(errs.length > 0, (el) => el.child(card(t, { title: "Scan errors", accent: c.warn, body: v_flex().gap(2).children(errs.map(([r, e]) => div().text_size(11).text_color(c.warn).truncate().child(`${r}: ${e}`))) })))
+      .child(
+        card(t, {
+          title: "Beads",
+          accent: c.info,
+          right: div().text_size(11).text_color(t.dim).child(filtered.length > shown.length ? `showing ${shown.length} of ${filtered.length}` : `${filtered.length}`),
+          body: v_flex()
+            .gap(8)
+            .child(h_flex().gap(4).flex_wrap().children(BEAD_STATUSES.map((s) => this.chip(t, `bs-${s}`, `${words(s)}${s !== "all" && counts[s] ? ` ${counts[s]}` : ""}`, this.beadStatus === s, () => {
+              this.beadStatus = s;
+              this.beadRepo = null;
+            }, s === "all" ? undefined : beadTone(s, c)))))
+            .child(h_flex().gap(4).flex_wrap().child(this.chip(t, "br-all", "all repos", !this.beadRepo, () => (this.beadRepo = null))).children(topRepos.map(([r, n]) => this.chip(t, `br-${r}`, `${r} ${n}`, this.beadRepo === r, () => (this.beadRepo = this.beadRepo === r ? null : r)))))
+            .child(shown.length ? v_flex().gap(1).children(shown.map((i) => this.beadRow(t, c, i))) : empty(t, "No beads match.")),
+        }),
+      );
+  }
+
+  statsView(t, c) {
+    const s = this.data.stats;
+    if (!s) return empty(t, "Stats unavailable.");
+    const sum = s.summary ?? {};
+    const ver = s.verdicts ?? {};
+    const fail = s.failures ?? {};
+    const lead = sum.lead_time_seconds ?? {};
+    const stages = Object.entries(s.stages ?? {});
+    const stageMax = Math.max(1, ...stages.map(([, v]) => num(v.p90_seconds)));
+    const findings = (sum.repairs?.top_findings ?? []).slice(0, 10);
+    const findMax = Math.max(1, ...findings.map((f) => num(f.count)));
+    const byVerdict = Object.entries(ver.by_verdict ?? {});
+    const verdictTone = (v) => (v === "PASS" ? c.ok : v === "FIX" ? c.warn : v === "BLOCK" || v === "FAIL" ? c.alert : c.info);
+    const models = [];
+    for (const [scope, entry] of Object.entries(s.tokens?.by_scope ?? {})) for (const m of entry?.by_model ?? []) models.push({ scope, ...m });
+    models.sort((a, b) => num(b.total_tokens) - num(a.total_tokens));
+    const tokMax = Math.max(1, ...models.map((m) => num(m.total_tokens)));
+    const kv = (obj, toneFn) =>
+      h_flex().gap(6).flex_wrap().children(Object.entries(obj ?? {}).sort((a, b) => num(b[1]) - num(a[1])).map(([k, v]) => pill(`${words(k)} ${v}`, toneFn ? toneFn(k) : t.muted)));
+    return v_flex()
+      .gap(14)
+      .child(this.kpiTiles(t, c))
+      .child(
+        h_flex()
+          .gap(14)
+          .items_start()
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(14)
+              .child(
+                card(t, {
+                  title: "Review verdicts",
+                  accent: c.ok,
+                  right: div().text_size(11).text_color(t.dim).child(`${num(ver.total)} total · cap hit ${num(ver.cap_exceeded_count)}`),
+                  body: v_flex()
+                    .gap(8)
+                    .child(stacked(t, byVerdict.map(([k, v]) => ({ value: v, color: verdictTone(k) })), { height: 12 }))
+                    .child(legend(t, byVerdict.map(([k, v]) => [`${k} ${v}`, verdictTone(k)]))),
+                }),
+              )
+              .child(
+                card(t, {
+                  title: "Stage timings",
+                  accent: c.working,
+                  right: legend(t, [["median", c.info], ["p90", alpha(c.info, 0.35)]]),
+                  body: v_flex().gap(8).children(
+                    stages.map(([name, v]) =>
+                      v_flex()
+                        .gap(3)
+                        .child(
+                          h_flex()
+                            .justify_between()
+                            .child(div().font_medium().child(name))
+                            .child(div().text_size(11).text_color(t.muted).child(`p50 ${fmtDur(v.median_seconds)} · p90 ${fmtDur(v.p90_seconds)} · max ${fmtDur(v.max_seconds)} · ${num(v.visits)} visits`)),
+                        )
+                        .child(
+                          div()
+                            .relative()
+                            .w_full()
+                            .h(8)
+                            .child(div().absolute().top(0).left(0).h(8).w(`${((Math.min(num(v.p90_seconds), stageMax) / stageMax) * 100).toFixed(1)}%`).rounded(4).bg(alpha(c.info, 0.35)))
+                            .child(div().absolute().top(0).left(0).h(8).w(`${((Math.min(num(v.median_seconds), stageMax) / stageMax) * 100).toFixed(1)}%`).rounded(4).bg(c.info)),
+                        ),
+                    ),
+                  ),
+                }),
+              )
+              .child(
+                card(t, {
+                  title: "Lead time",
+                  accent: c.teal,
+                  body: h_flex()
+                    .flex_wrap()
+                    .gap(8)
+                    .child(tile(t, "min", fmtDur(lead.min)))
+                    .child(tile(t, "p50", fmtDur(lead.median)))
+                    .child(tile(t, "mean", fmtDur(lead.mean)))
+                    .child(tile(t, "p90", fmtDur(lead.p90)))
+                    .child(tile(t, "max", fmtDur(lead.max))),
+                }),
+              ),
+          )
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(14)
+              .child(
+                card(t, {
+                  title: "Top repair findings",
+                  accent: c.warn,
+                  right: div().text_size(11).text_color(t.dim).child(`${num(sum.repairs?.total_rounds)} rounds · ${num(sum.repairs?.lanes_with_repairs)} lanes`),
+                  body: findings.length
+                    ? v_flex().gap(6).children(
+                        findings.map((f) =>
+                          v_flex()
+                            .gap(2)
+                            .child(h_flex().justify_between().child(div().text_size(11).truncate().child(f.key)).child(div().text_size(11).text_color(t.muted).child(String(f.count))))
+                            .child(meter(t, num(f.count), findMax, c.warn, { height: 5 })),
+                        ),
+                      )
+                    : empty(t, "No repair findings."),
+                }),
+              )
+              .child(
+                card(t, {
+                  title: "Failures",
+                  accent: c.alert,
+                  right: div().text_size(11).text_color(t.dim).child(`rate ${pct(fail.failure_rate)} · ${num(fail.blocker_events_total)} blocker events`),
+                  body: v_flex()
+                    .gap(8)
+                    .child(h_flex().gap(8).child(pill(`terminal ${num(fail.terminal_failed_lanes)}`, fail.terminal_failed_lanes ? c.alert : t.muted)).child(pill(`blocked now ${num(fail.currently_blocked_lanes)}`, fail.currently_blocked_lanes ? c.warn : t.muted)))
+                    .when(Object.keys(fail.by_category ?? {}).length > 0, (el) => el.child(kv(fail.by_category, () => c.alert)))
+                    .when(Object.keys(fail.by_stage ?? {}).length > 0, (el) => el.child(kv(fail.by_stage, () => c.warn)))
+                    .children((fail.recent_failures ?? []).slice(0, 6).map((r) => div().text_size(11).text_color(t.muted).truncate().child(typeof r === "string" ? r : `${r.lane_id ?? ""} ${words(r.category ?? r.failure_category ?? "")} ${r.stage ?? ""}`))),
+                }),
+              )
+              .child(card(t, { title: "Lanes by status", accent: c.violet, body: v_flex().gap(8).child(kv(sum.by_status)).child(kv(sum.by_delivery_mode, () => c.info)) })),
+          ),
+      )
+      .child(
+        card(t, {
+          title: "Tokens by model",
+          accent: c.violet,
+          right: div().text_size(11).text_color(t.dim).child(`${num(s.tokens?.unobserved_total)} unobserved sessions`),
+          body: models.length
+            ? v_flex().gap(6).children(
+                models.slice(0, 12).map((m, i) =>
+                  h_flex()
+                    .gap(10)
+                    .items_center()
+                    .child(div().w(80).flex_none().text_size(10).text_color(t.dim).truncate().child(words(m.scope)))
+                    .child(div().w(220).flex_none().text_size(11).truncate().child(m.model ?? "?"))
+                    .child(div().w(46).flex_none().text_size(10).text_color(t.dim).child(m.runtime ?? ""))
+                    .child(div().flex_1().min_w(40).child(meter(t, num(m.total_tokens), tokMax, [c.violet, c.info, c.teal, c.ok][i % 4], { height: 6 })))
+                    .child(div().w(60).flex_none().text_size(11).text_right().child(fmtTokens(m.total_tokens)))
+                    .child(div().w(70).flex_none().text_size(10).text_color(t.dim).text_right().child(`${num(m.observed_sessions)}/${num(m.observed_sessions) + num(m.unobserved_sessions)} obs`))
+                    .child(div().w(54).flex_none().text_size(10).text_color(t.muted).text_right().child(fmtCost(m.cost_usd) || "—")),
+                ),
+              )
+            : empty(t, "No token data."),
+        }),
+      );
+  }
+
+  laneRow(t, c, l, { compact = false } = {}) {
+    const key = `lanes:${l.lane_id}`;
+    const open = !compact && this.expanded.has(key);
+    const tone = laneTone(l, c);
+    const prog = l.progress && !l.progress.is_done ? l.progress : null;
+    const space = this.laneSpace(l);
+    const lp = this.lanePanes(l);
+    const elapsed = fmtDur((l.completed_at ?? Date.now() / 1000) - num(l.created_at));
+    const row = h_flex()
+      .id(`lane-${l.lane_id}-${compact ? "c" : "f"}`)
+      .gap(10)
+      .px(10)
+      .py(compact ? 6 : 8)
+      .items_center()
+      .rounded(8)
+      .bg(compact ? alpha(tone, 0.05) : t.surface)
+      .border_1()
+      .border_color(alpha(tone, l.attention ? 0.5 : 0.18))
+      .cursor_pointer()
+      .hover((s) => s.bg(alpha(tone, 0.1)))
+      .on_click((_e, cx) => {
+        if (compact) {
+          this.setTab("lanes");
+          this.expanded.add(key);
+        } else this.toggle(key);
+        cx.notify();
+      })
+      .child(div().w(3).h(compact ? 22 : 30).rounded(2).bg(tone))
+      .child(
+        v_flex()
+          .w(compact ? 150 : 190)
+          .flex_none()
+          .child(div().font_semibold().truncate().child(l.lane_id))
+          .child(div().text_size(10).text_color(t.dim).truncate().child(compact ? l.repo_name : `${l.repo_name} · ${l.branch}`)),
+      )
+      .child(v_flex().flex_none().gap(3).child(stageTrack(t, c, l.stage)).child(div().text_size(10).text_color(t.muted).child(STAGE_SHORT[l.stage] ?? l.stage)))
+      .child(pill(words(l.status), tone))
+      .child(h_flex().flex_none().gap(3).children(lp.map((pn) => dot(paneTone(pn.status, c), 7).when(pn.status === "working", (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1100 })))))
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(3)
+          .when(Boolean(prog), (el) =>
+            el
+              .child(div().text_size(11).text_color(t.muted).truncate().child(`${prog.count_label || ""} ${prog.current_target || prog.phase || ""}`.trim()))
+              .when(prog.total !== null && prog.total !== undefined && num(prog.total) > 0, (el2) => el2.child(meter(t, num(prog.completed), num(prog.total), prog.is_failed ? c.alert : c.working, { height: 4 }))),
+          )
+          .when(!prog && Boolean(l.blocker_summary), (el) => el.child(div().text_size(11).text_color(c.warn).truncate().child(l.blocker_summary)))
+          .when(!prog && !l.blocker_summary && !compact, (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(`${l.delivery_mode} · ${l.delivery_style} · ${l.builder_model}`))),
+      )
+      .child(div().flex_none().text_size(10).text_color(t.dim).child(`R${num(l.repair_rounds)} · ${elapsed}`))
+      .when(Boolean(space) && !compact, (el) =>
+        el.child(
+          this.button(t, `open-${l.lane_id}`, "Open", {
+            onClick: (_e, cx) => {
+              cx.stop_propagation();
+              run("space.select", { id: space.id });
+            },
+          }),
+        ),
+      );
+    if (!open) return row;
+    const facts = [
+      ["issue", l.issue_id],
+      ["worktree", l.worktree_path],
+      ["base", `${l.base_branch} @ ${String(l.base_sha ?? "").slice(0, 8)}`],
+      ["candidate", l.last_candidate_sha ? String(l.last_candidate_sha).slice(0, 12) : "—"],
+      ["model", l.builder_model],
+      ["delivery", `${l.delivery_mode} / ${l.delivery_style}`],
+      ["pipeline", l.pipeline_version ?? "—"],
+      ["escalations", `ceo ${num(l.ceo_wakes)} · human ${num(l.human_escalations)} · jev overrides ${num(l.jev_overrides)}`],
+      ["first pass", l.first_pass_accept === null || l.first_pass_accept === undefined ? "—" : l.first_pass_accept ? "yes" : "no"],
+      ["updated", `${fmtAgo(l.updated_at)} ago`],
+    ];
+    const findings = Object.entries(l.finding_counts ?? {});
+    return v_flex()
+      .gap(0)
+      .child(row)
+      .child(
+        v_flex()
+          .ml(14)
+          .mt(4)
+          .mb(6)
+          .p(12)
+          .gap(6)
+          .rounded(8)
+          .bg(t.raised)
+          .children(facts.map(([k, v]) => h_flex().gap(10).child(div().w(90).flex_none().text_size(11).text_color(t.dim).child(k)).child(div().flex_1().min_w(0).text_size(11).truncate().child(String(v ?? "—")))))
+          .when(findings.length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().children(findings.map(([k, v]) => pill(`${k} ×${v}`, c.warn)))))
+          .when(Boolean(l.blocker_summary), (el) => el.child(div().text_size(11).text_color(c.warn).child(l.blocker_summary)))
+          .when(Array.isArray(l.progress?.items) && l.progress.items.length > 0, (el) =>
+            el.child(v_flex().gap(2).children(l.progress.items.slice(0, 12).map((it) => h_flex().gap(6).child(dot(evalTone(it.status, c), 6)).child(div().text_size(11).text_color(t.muted).truncate().child(`${it.name ?? it.target ?? it.id ?? ""} ${it.status ?? ""}`))))),
+          )
+          .child(
+            h_flex()
+              .gap(6)
+              .pt(4)
+              .child(this.button(t, `ack-lane-${l.lane_id}`, "Ack alerts", { tone: c.warn, confirm: true, onClick: (_e, cx) => this.action(`ack-lane-${l.lane_id}`, `Ack ${l.lane_id}`, ["alert", "ack", "--lane", l.lane_id], cx) }))
+              .when(l.stage === "closeout" || l.status === "DONE", (el) =>
+                el.child(this.button(t, `approve-${l.lane_id}`, "Approve done", { tone: c.ok, confirm: true, onClick: (_e, cx) => this.action(`approve-${l.lane_id}`, `Approve ${l.lane_id}`, ["approve-done", l.lane_id], cx) })),
+              ),
+          ),
+      );
+  }
+
+  lanesView(t, c) {
+    const lanes = this.data.lanes ?? [];
+    const shown = this.lanesAll ? lanes : lanes.filter((l) => l.active);
+    const gates = Object.entries(this.data.gates ?? {});
+    const lock = this.data.wiki_lock;
+    return v_flex()
+      .gap(12)
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(this.chip(t, "lanes-active", `active ${lanes.filter((l) => l.active).length}`, !this.lanesAll, () => (this.lanesAll = false)))
+          .child(this.chip(t, "lanes-all", `all ${lanes.length}`, this.lanesAll, () => (this.lanesAll = true)))
+          .child(div().flex_1())
+          .when(Boolean(lock?.holder ?? lock?.owner ?? lock?.held), (el) => el.child(pill(`wiki lock: ${lock.holder ?? lock.owner ?? "held"}`, c.warn)))
+          .children(gates.map(([g, on]) => pill(`${words(g)} ${on ? "on" : "off"}`, on ? c.ok : t.dim))),
+      )
+      .child(shown.length ? v_flex().gap(6).children(shown.map((l) => this.laneRow(t, c, l))) : empty(t, this.lanesAll ? "No lanes recorded." : "No active lanes. Toggle “all” for history."));
+  }
+
+  graphsView(t, c) {
+    const s = this.data.stats;
+    if (!s) return empty(t, "Stats unavailable.");
+    const ts = s.timeseries ?? {};
+    const thr = ts.throughput ?? [];
+    const tok = ts.tokens_over_time ?? [];
+    const stages = Object.entries(s.stages ?? {});
+    const stageTotal = Math.max(1, ...stages.map(([, v]) => num(v.total_seconds)));
+    const lanesTotal = thr.reduce((a, b) => a + num(b.total), 0);
+    const tokTotal = tok.reduce((a, b) => a + num(b.total_tokens), 0);
+    return v_flex()
+      .gap(14)
+      .child(
+        card(t, {
+          title: `Throughput per ${ts.granularity ?? "bucket"}`,
+          accent: c.ok,
+          right: legend(t, [["completed", c.ok], ["failed/blocked", c.alert], ["active", c.working]]),
+          body: thr.length
+            ? v_flex()
+                .gap(6)
+                .child(columns(t, thr, [
+                  { key: "completed", label: "completed", color: c.ok },
+                  { key: "failed_blocked", label: "failed", color: c.alert },
+                  { key: "active", label: "active", color: c.working },
+                ]))
+                .child(div().text_size(11).text_color(t.dim).child(`${lanesTotal} lanes in window`))
+            : empty(t, "No throughput data."),
+        }),
+      )
+      .child(
+        card(t, {
+          title: "Tokens over time",
+          accent: c.violet,
+          right: div().text_size(11).text_color(t.dim).child(`${fmtTokens(tokTotal)} total`),
+          body: tok.length ? columns(t, tok, [{ key: "total_tokens", label: "tokens", color: c.violet, fmt: fmtTokens }]) : empty(t, "No token data."),
+        }),
+      )
+      .child(
+        card(t, {
+          title: "Where time goes (total per stage)",
+          accent: c.working,
+          body: v_flex()
+            .gap(10)
+            .child(stacked(t, stages.map(([, v], i) => ({ value: num(v.total_seconds), color: [c.info, c.working, c.warn, c.teal, c.violet, c.ok][i % 6] })), { height: 14 }))
+            .child(
+              v_flex().gap(6).children(
+                stages.map(([name, v], i) =>
+                  h_flex()
+                    .gap(10)
+                    .items_center()
+                    .child(dot([c.info, c.working, c.warn, c.teal, c.violet, c.ok][i % 6], 8))
+                    .child(div().w(90).flex_none().child(name))
+                    .child(div().flex_1().child(meter(t, num(v.total_seconds), stageTotal, [c.info, c.working, c.warn, c.teal, c.violet, c.ok][i % 6], { height: 8 })))
+                    .child(div().w(80).flex_none().text_size(11).text_right().child(fmtDur(v.total_seconds)))
+                    .child(div().w(70).flex_none().text_size(10).text_color(t.dim).text_right().child(`${num(v.visits)} visits`)),
+                ),
+              ),
+            ),
+        }),
+      );
+  }
+
+  releaseRow(t, c, r, { compact = false } = {}) {
+    const key = `releases:${r.release_id}`;
+    const open = !compact && this.expanded.has(key);
+    const tone = releaseTone(r.status, c);
+    const label = r.tag || String(r.commit_sha ?? "").slice(0, 8);
+    const settled = RELEASE_SETTLED.has(r.status);
+    const failed = RELEASE_FAILED.has(r.status);
+    const row = h_flex()
+      .id(`rel-${r.release_id}-${compact ? "c" : "f"}`)
+      .gap(10)
+      .px(10)
+      .py(compact ? 6 : 8)
+      .items_center()
+      .rounded(8)
+      .bg(compact ? alpha(tone, 0.05) : t.surface)
+      .border_1()
+      .border_color(alpha(tone, 0.25))
+      .cursor_pointer()
+      .hover((s) => s.bg(alpha(tone, 0.1)))
+      .on_click((_e, cx) => {
+        if (compact) {
+          this.setTab("releases");
+          this.expanded.add(key);
+        } else this.toggle(key);
+        cx.notify();
+      })
+      .child(div().w(3).h(compact ? 22 : 30).rounded(2).bg(tone))
+      .child(
+        v_flex()
+          .w(compact ? 130 : 180)
+          .flex_none()
+          .child(div().font_semibold().truncate().child(r.repo_name))
+          .child(div().text_size(10).text_color(t.dim).truncate().child(`${label}${r.issue_id ? ` · ${r.issue_id}` : ""}`)),
+      )
+      .child(pill(words(r.status), tone))
+      .when(!compact, (el) => el.child(pill(`ci ${r.ci_state}`, r.ci_state === "success" ? c.ok : r.ci_state === "failure" ? c.alert : c.info)))
+      .when(!compact && (r.stages ?? []).length > 0, (el) =>
+        el.child(
+          h_flex()
+            .gap(3)
+            .children((r.stages ?? []).map((_st, i) => div().w(16).h(6).rounded(3).bg(i < num(r.current_stage_idx) ? c.ok : i === num(r.current_stage_idx) && !settled ? c.working : t.hover))),
+        ),
+      )
+      .child(div().flex_1().min_w(0).text_size(11).text_color(failed ? c.alert : t.muted).truncate().child(r.error_summary || r.rollout_detail || ""))
+      .child(div().flex_none().text_size(10).text_color(t.dim).child(fmtAgo(r.updated_at || r.created_at)))
+      .when(!compact && r.status === "await_deploy_approval", (el) =>
+        el
+          .child(this.button(t, `deploy-${r.release_id}`, "Deploy", { tone: c.ok, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`deploy-${r.release_id}`, `Deploy ${label}`, ["release", "deploy", r.release_id], cx); } }))
+          .child(this.button(t, `skip-${r.release_id}`, "Skip", { tone: t.muted, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`skip-${r.release_id}`, `Skip ${label}`, ["release", "skip", r.release_id], cx); } })),
+      )
+      .when(!compact && failed, (el) => el.child(this.button(t, `recheck-${r.release_id}`, "Recheck", { tone: c.warn, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`recheck-${r.release_id}`, `Recheck ${label}`, ["release", "recheck", r.release_id, "--tick"], cx); } })));
+    if (!open) return row;
+    const checks = Object.entries(r.ci_checks ?? {});
+    return v_flex()
+      .child(row)
+      .child(
+        v_flex()
+          .ml(14)
+          .mt(4)
+          .mb(6)
+          .p(12)
+          .gap(8)
+          .rounded(8)
+          .bg(t.raised)
+          .child(div().text_size(11).text_color(t.muted).child(`${r.repo_slug ?? r.repo_root} · ${r.base_branch} @ ${String(r.commit_sha ?? "").slice(0, 12)} · deploy ${r.deploy_mode}`))
+          .when(Boolean(r.pr_url), (el) => el.child(div().text_size(11).text_color(c.info).child(`PR ${r.pr_url}`)))
+          .when(Boolean(r.kube_pr_url), (el) => el.child(div().text_size(11).text_color(c.info).child(`kube PR ${r.kube_pr_url}`)))
+          .when(checks.length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().children(checks.map(([k, v]) => pill(`${k}: ${v}`, v === "success" ? c.ok : v === "failure" || v === "error" ? c.alert : c.info)))))
+          .when((r.failed_checks ?? []).length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().children(r.failed_checks.map((k) => pill(`✗ ${k}`, c.alert)))))
+          .when((r.risk_flags ?? []).length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().children(r.risk_flags.map((k) => pill(`risk ${k}`, c.warn)))))
+          .when((r.stages ?? []).length > 0, (el) =>
+            el.child(
+              v_flex().gap(3).children(
+                r.stages.map((st, i) => {
+                  const st_tone = i < num(r.current_stage_idx) ? c.ok : i === num(r.current_stage_idx) && !settled ? c.working : t.dim;
+                  return h_flex()
+                    .gap(8)
+                    .items_center()
+                    .child(dot(st_tone, 7))
+                    .child(div().w(200).flex_none().text_size(11).truncate().child(st.name ?? `stage ${i + 1}`))
+                    .child(div().text_size(10).text_color(t.dim).truncate().child(`${st.cluster ?? ""} ${st.namespace ?? ""} ${(st.images ?? []).join(", ")}${st.hold ? " · hold" : st.auto_deploy ? " · auto" : ""}`));
+                }),
+              ),
+            ),
+          )
+          .when(Boolean(r.rollback_cmd), (el) => el.child(div().text_size(10).text_color(t.dim).child(`rollback: ${r.rollback_cmd}`))),
+      );
+  }
+
+  releasesView(t, c) {
+    const rels = this.data.releases ?? [];
+    const active = rels.filter((r) => !RELEASE_SETTLED.has(r.status));
+    const shown = this.releasesAll ? rels : active;
+    const byStatus = {};
+    for (const r of rels) byStatus[r.status] = (byStatus[r.status] ?? 0) + 1;
+    return v_flex()
+      .gap(12)
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(this.chip(t, "rel-active", `in flight ${active.length}`, !this.releasesAll, () => (this.releasesAll = false)))
+          .child(this.chip(t, "rel-all", `all ${rels.length}`, this.releasesAll, () => (this.releasesAll = true)))
+          .child(div().flex_1())
+          .children(Object.entries(byStatus).map(([s, n]) => pill(`${words(s)} ${n}`, releaseTone(s, c)))),
+      )
+      .child(shown.length ? v_flex().gap(6).children(shown.map((r) => this.releaseRow(t, c, r))) : empty(t, this.releasesAll ? "No releases tracked." : "No releases in flight."));
+  }
+
+  skillsView(t, c) {
+    const s = this.data.skills;
+    if (!s) return empty(t, "Skills report unavailable (opt in via ~/.config/factory/skills.json or FACTORY_SKILL_TELEMETRY=1).");
+    const tot = s.totals ?? {};
+    const skills = (s.skills ?? []).slice().sort((a, b) => num(b.observed_loads) + num(b.total_reads) - (num(a.observed_loads) + num(a.total_reads)) || String(a.skill_id).localeCompare(String(b.skill_id)));
+    const maxReads = Math.max(1, ...skills.map((k) => num(k.total_reads) + num(k.observed_loads)));
+    const rec = (r) => (r === null || r === undefined ? "" : typeof r === "string" ? r : r.action ?? r.summary ?? r.verdict ?? r.reason ?? "");
+    const tierDot = (label, tr) => h_flex().gap(3).items_center().child(dot(evalTone(tr?.status, c), 7)).child(div().text_size(9).text_color(t.dim).child(label));
+    return v_flex()
+      .gap(14)
+      .child(
+        h_flex()
+          .flex_wrap()
+          .gap(8)
+          .child(tile(t, "Tasks", num(tot.distinct_tasks), { sub: `${num(tot.distinct_attempts)} attempts` }))
+          .child(tile(t, "Retries", num(tot.retries), { tone: tot.retries ? c.warn : undefined }))
+          .child(tile(t, "Verified", `${num(tot.verified_passes)}/${num(tot.evaluated_tasks)}`, { tone: c.ok, sub: `${num(tot.unknown_outcomes)} unknown` }))
+          .child(tile(t, "Observed", `${num(tot.observed_count)}/${num(tot.observed_count) + num(tot.unobserved_count)}`, { sub: "sessions with telemetry" }))
+          .child(tile(t, "Tokens in", fmtTokens(num(tot.input_tokens) + num(tot.cache_read_tokens)), { sub: `${fmtTokens(tot.cache_read_tokens)} cached` }))
+          .child(tile(t, "Tokens out", fmtTokens(tot.output_tokens))),
+      )
+      .child(h_flex().gap(6).flex_wrap().children(Object.entries(s.sources_summary ?? {}).map(([k, v]) => pill(`${k}: ${num(v.attempts)} att · ${num(v.observations)} obs · ${num(v.evaluations)} eval`, k === "live" ? c.info : k === "eval" ? c.violet : t.muted))))
+      .child(
+        card(t, {
+          title: "Skills",
+          accent: c.teal,
+          right: div().text_size(11).text_color(t.dim).child(`${skills.length} skills`),
+          body: skills.length
+            ? v_flex().gap(2).children(
+                skills.map((k) => {
+                  const key = `skills:${k.skill_id}`;
+                  const open = this.expanded.has(key);
+                  const use = num(k.total_reads) + num(k.observed_loads);
+                  return v_flex()
+                    .child(
+                      h_flex()
+                        .id(`skill-${k.skill_id}`)
+                        .gap(10)
+                        .px(8)
+                        .py(5)
+                        .items_center()
+                        .rounded(6)
+                        .cursor_pointer()
+                        .hover((st) => st.bg(t.hover))
+                        .on_click((_e, cx) => {
+                          this.toggle(key);
+                          cx.notify();
+                        })
+                        .child(div().w(200).flex_none().truncate().font_medium().child(k.skill_id))
+                        .child(div().w(62).flex_none().child(pill(k.skill_tier ?? "?", k.skill_tier === "builtin" ? t.muted : c.info, { size: 10 })))
+                        .child(div().w(120).flex_none().child(meter(t, use, maxReads, c.teal, { height: 5 })))
+                        .child(div().w(70).flex_none().text_size(10).text_color(t.muted).child(`${num(k.observed_loads)} ld · ${num(k.total_reads)} rd`))
+                        .child(div().w(70).flex_none().text_size(10).text_color(t.muted).child(`${num(k.verified_passes)}/${num(k.evaluated_tasks)} pass`))
+                        .child(div().w(80).flex_none().child(pill(words(k.coverage_status ?? "?"), k.coverage_status === "observed" ? c.ok : c.warn, { size: 10 })))
+                        .child(h_flex().flex_none().gap(8).child(tierDot("T1", k.tier1)).child(tierDot("T2", k.tier2)).child(tierDot("T3", k.tier3)))
+                        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).truncate().child(clip(rec(k.recommendation), 120))),
+                    )
+                    .when(open, (el) =>
+                      el.child(
+                        v_flex()
+                          .ml(10)
+                          .mb(6)
+                          .p(10)
+                          .gap(4)
+                          .rounded(6)
+                          .bg(t.raised)
+                          .child(div().text_size(11).text_color(t.muted).child(`revision ${k.skill_revision ?? "?"} · lanes ${num(k.distinct_lanes)} · tasks ${num(k.distinct_tasks)} · retries ${num(k.retries)}`))
+                          .child(div().text_size(11).text_color(t.muted).child(`reads: repeated ${num(k.repeated_reads)} · denied ${num(k.denied_reads)} · failed ${num(k.failed_reads)} · advertised ${num(k.advertised_count)} · requested ${num(k.requested_count)}`))
+                          .child(div().text_size(11).text_color(t.muted).child(`median: ${k.median_elapsed_ms === null || k.median_elapsed_ms === undefined ? "n/a" : fmtDur(num(k.median_elapsed_ms) / 1000)} · ${k.median_tool_calls ?? "n/a"} tool calls · ${fmtTokens(k.median_input_tokens)} in / ${fmtTokens(k.median_output_tokens)} out`))
+                          .child(div().text_size(11).text_color(t.muted).child(`tier1 ${k.tier1?.status ?? "?"} (${(k.tier1?.finding_codes ?? []).join(", ") || "no findings"}) · tier2 ${k.tier2?.status ?? "?"} · tier3 ${k.tier3?.status ?? "?"}`))
+                          .when(Boolean(rec(k.recommendation)), (el2) => el2.child(div().text_size(12).child(rec(k.recommendation)))),
+                      ),
+                    );
+                }),
+              )
+            : empty(t, "No skills observed."),
+        }),
+      );
+  }
+}

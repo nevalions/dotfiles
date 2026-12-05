@@ -1,0 +1,273 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+
+const STUBS = {
+  "gpui-kit": "export const div = () => globalThis.__hq.el('div'); export const svg = () => globalThis.__hq.el('svg'); export class View {}",
+  "gpui-base": "export const v_flex = () => globalThis.__hq.el('v_flex'); export const h_flex = () => globalThis.__hq.el('h_flex'); export const ScrollHandle = { new: () => ({}) };",
+  herdr: [
+    "exec", "home", "props", "theme", "run", "spaces", "panes", "agents", "checking", "window", "nextCommand", "notify",
+  ].map((n) => `export const ${n} = (...a) => globalThis.__hq.herdr.${n}(...a);`).join("\n"),
+};
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (Object.hasOwn(STUBS, specifier)) return { url: `data:text/javascript,${encodeURIComponent(STUBS[specifier])}`, shortCircuit: true };
+    return next(specifier, context);
+  },
+});
+
+const allowed = process.env.HQ_METHODS ? new Set(readFileSync(process.env.HQ_METHODS, "utf8").split(/\s+/).filter(Boolean)) : null;
+const ELEMENT = Symbol("element");
+
+function makeEl(kind, sink) {
+  const node = { kind, children: [], handlers: {}, consumed: false, calls: [] };
+  const proxy = new Proxy(node, {
+    get(target, prop) {
+      if (prop === ELEMENT) return target;
+      if (typeof prop === "symbol") return undefined;
+      if (allowed && !allowed.has(prop)) throw new Error(`unknown gpui-kit method .${prop}() on ${kind}`);
+      return (...args) => {
+        target.calls.push(prop);
+        if (prop === "child") {
+          addChild(target, args[0]);
+          return proxy;
+        }
+        if (prop === "children") {
+          for (const ch of args[0]) addChild(target, ch);
+          return proxy;
+        }
+        if (prop === "when") return args[0] ? args[1](proxy) ?? proxy : proxy;
+        if (prop === "map") return args[0](proxy);
+        if (prop === "hover" || prop === "active") {
+          args[0](makeEl("style", sink));
+          return proxy;
+        }
+        if (prop.startsWith("on_")) {
+          const fn = args.find((a) => typeof a === "function");
+          target.handlers[prop] = fn;
+          sink.handlers.push({ kind: prop, fn, node: target });
+          return proxy;
+        }
+        return proxy;
+      };
+    },
+  });
+  return proxy;
+}
+
+function addChild(parent, ch) {
+  if (typeof ch === "string" || typeof ch === "number" || typeof ch === "boolean") {
+    parent.children.push(String(ch));
+    return;
+  }
+  const inner = ch?.[ELEMENT];
+  if (!inner) throw new Error(`invalid child ${ch === null ? "null" : typeof ch}: ${JSON.stringify(ch)}`);
+  if (inner.consumed) throw new Error("element reused as a child");
+  inner.consumed = true;
+  parent.children.push(inner);
+}
+
+function text(node) {
+  if (typeof node === "string") return node;
+  return node.children.map(text).join(" ");
+}
+
+const THEME = Object.fromEntries(
+  ["background", "surface", "canvas", "chrome", "raised", "hover", "selected", "border", "foreground", "muted", "dim", "accent", "solid", "solid_foreground", "working", "blocked", "done", "idle"].map((k, i) => [k, `#${(0x101010 + i * 0x070707).toString(16).slice(0, 6)}`]),
+);
+for (let i = 0; i < 16; i++) THEME[`ansi${i}`] = `#${(0x202020 + i * 0x0a0a0a).toString(16).slice(0, 6)}`;
+
+function harness(snapshot, overrides = {}) {
+  const sink = { handlers: [], runs: [], execs: [], notifies: [] };
+  globalThis.__hq = {
+    el: (kind) => makeEl(kind, sink),
+    herdr: {
+      exec: async (cmd, args, opts) => {
+        sink.execs.push({ cmd, args, opts });
+        if (args[0] === "hq-snapshot") return { code: 0, stdout: JSON.stringify(snapshot), stderr: "" };
+        return { code: 0, stdout: "ok", stderr: "" };
+      },
+      home: () => "/home/test",
+      props: () => overrides.props ?? {},
+      theme: () => THEME,
+      run: (name, args) => sink.runs.push({ name, args }),
+      spaces: () => overrides.spaces ?? [],
+      panes: () => overrides.panes ?? [],
+      agents: () => overrides.agents ?? [],
+      checking: () => Boolean(overrides.checking),
+      window: () => ({ visible: true }),
+      nextCommand: () => Promise.reject(new Error("harness: no commands")),
+      notify: (n) => sink.notifies.push(n),
+    },
+  };
+  const tasks = [];
+  const cx = {
+    focus_handle: () => ({ focus() {} }),
+    timer: { every() {} },
+    spawn: (fn) => tasks.push(fn(cx)),
+    notify() {},
+    stop_propagation() {},
+  };
+  return { sink, cx, tasks, settle: async () => { while (tasks.length) await tasks.shift().catch((e) => { if (!/harness: no commands/.test(String(e))) throw e; }); } };
+}
+
+const NOW = Date.now() / 1000;
+const lane = (id, extra = {}) => ({
+  lane_id: id, issue_id: id, repo_root: "/r/demo", repo_name: "demo", worktree_path: `/w/${id}`, branch: `factory/${id}`, base_branch: "main", base_sha: "abcdef1234567890",
+  delivery_mode: "deliver", delivery_style: "pr_ci", lane_count: 2, builder_model: "model-x", workspace_id: `sp-${id}`, orch_pane: null, brain_pane: `pb-${id}`, build_pane: `pd-${id}`,
+  pi_run_id: null, stage: "implement", status: "RUN", repair_rounds: 1, finding_counts: { "KEY-1": 2 }, ceo_wakes: 1, human_escalations: 0, jev_overrides: 0, first_pass_accept: null,
+  last_candidate_sha: null, last_ceo_wake_key: null, blocker_summary: null, pipeline_version: "v1", pipeline_meta: {}, failure_category: null, experiments: {}, prompt_variant: null,
+  created_at: NOW - 3600, updated_at: NOW - 60, completed_at: null, active: true, panes: [], progress: null, attention: null, ...extra,
+});
+const SNAPSHOT = {
+  schema: 1, generated_at: NOW, since: "all", max_lanes: 4,
+  ceo: { blocked: true, detail: "needs approval" },
+  kpis: { active_lanes: 2, max_lanes: 4, open_beads: 3, in_progress_beads: 1, blocked_beads: 1, open_alerts: 1, total_lanes: 5, completed_lanes: 3, completion_rate: 0.6, first_pass_rate: 0.5, avg_repair_rounds: 1.2, lead_time_p50: 4000, ceo_wakes: 4, human_escalations: 1, tokens_total: 1234567, cost_usd: 0.42, failure_rate: 0.1 },
+  attention: [
+    { severity: "alert", kind: "alert", target_id: "al-1", tab: "dash", label: "Human alert", detail: "look", sort_ts: NOW - 30 },
+    { severity: "warn", kind: "lane", target_id: "demo-2", tab: "lanes", label: "STALE", detail: "", sort_ts: NOW - 300 },
+    { severity: "warn", kind: "release", target_id: "rel-1", tab: "releases", label: "DEPLOY? v1", detail: "d=deploy", sort_ts: NOW - 90 },
+  ],
+  pipeline: { stages: ["plan", "implement", "review", "deliver", "closeout"], occupancy: { plan: 0, implement: 1, review: 0, deliver: 0, closeout: 1 } },
+  lanes: [
+    lane("demo-1", { progress: { source: "x", kind: "ansible", updated_at: NOW, phase: "apply", current_target: "host-a", completed: 2, total: 5, failed: 0, detail: "", items: [{ name: "host-a", status: "ok" }], status: "running", is_done: false, is_failed: false, count_label: "2/5" } }),
+    lane("demo-2", { stage: "closeout", status: "BLOCKED", blocker_summary: "waiting for review", attention: "warn" }),
+    lane("demo-3", { stage: "done", status: "CLEANED", active: false, completed_at: NOW - 100 }),
+  ],
+  releases: [
+    { release_id: "rel-1", lane_id: "demo-1", issue_id: "demo-1", repo_root: "/r/demo", repo_name: "demo", repo_slug: "me/demo", base_branch: "main", commit_sha: "1234567890abcdef", pr_number: 3, pr_url: "https://forge/pr/3", tag: "v1", status: "await_deploy_approval", ci_state: "success", ci_checks: { build: "success" }, failed_checks: [], risk_flags: ["db"], stages: [{ name: "bay", cluster: "bay", images: ["demo"], auto_deploy: true }, { name: "vas", cluster: "vas", images: ["demo"], hold: true }], current_stage_idx: 0, deploy_mode: "manual", deploy_pid: null, deploy_log_path: null, kube_pr_number: null, kube_pr_url: null, rollout_detail: "ready", error_summary: null, rollback_cmd: "undo", created_at: NOW - 500, updated_at: NOW - 90, completed_at: null },
+    { release_id: "rel-2", lane_id: null, issue_id: null, repo_root: "/r/demo", repo_name: "demo", repo_slug: null, base_branch: "main", commit_sha: "fedcba0987654321", pr_number: null, pr_url: null, tag: null, status: "ci_failed", ci_state: "failure", ci_checks: { build: "failure" }, failed_checks: ["build"], risk_flags: [], stages: [], current_stage_idx: 0, deploy_mode: "none", rollout_detail: null, error_summary: "build broke", created_at: NOW - 900, updated_at: NOW - 800, completed_at: null },
+    { release_id: "rel-3", repo_root: "/r/demo", repo_name: "demo", base_branch: "main", commit_sha: "aaaaaaaabbbbbbbb", status: "deployed", ci_state: "success", ci_checks: {}, failed_checks: [], risk_flags: [], stages: [], current_stage_idx: 1, deploy_mode: "auto", created_at: NOW - 9000, updated_at: NOW - 8000 },
+  ],
+  beads: {
+    repos_scanned: 3, repos_with_beads: 2, status_counts: { open: 3, in_progress: 1, blocked: 1, closed: 4 }, errors: { "/r/broken": "bd failed" },
+    issues: [
+      { id: "demo-9", title: "Ready work", status: "open", priority: 0, updated_at: "2026-12-01T10:00:00Z", created_at: "2026-12-01T10:00:00Z", description: "Do it", issue_type: "task", assignee: "", repo: "demo", repo_path: "/r/demo" },
+      { id: "demo-1", title: "Busy work", status: "in_progress", priority: 2, updated_at: "", created_at: "", description: "", issue_type: "feature", assignee: "me", repo: "demo", repo_path: "/r/demo" },
+      { id: "other-1", title: "Stuck", status: "blocked", priority: 1, updated_at: "", created_at: "", description: "", issue_type: "bug", assignee: "", repo: "other", repo_path: "/r/other" },
+    ],
+  },
+  events: [
+    { id: 2, lane_id: "demo-1", kind: "stage_transition", created_at: NOW - 50, text: "plan→impl", style: "normal" },
+    { id: 1, lane_id: null, kind: "ceo_blocked", created_at: NOW - 70, text: "ceo blocked", style: "error" },
+  ],
+  alerts: [{ alert_id: "al-1", lane_id: null, source: "ceo", title: "Human alert", body: "look", sound: null, status: "open", created_at: NOW - 30, updated_at: NOW - 30, resolved_at: null, resolved_by: null }],
+  stats: {
+    filters: {},
+    summary: { total_lanes: 5, completed_lanes: 3, completion_rate: 0.6, by_status: { CLEANED: 3, RUN: 2 }, by_delivery_mode: { deliver: 5 }, first_pass: { rate: 0.5 }, repairs: { total_rounds: 4, lanes_with_repairs: 2, avg_rounds: 1.2, top_findings: [{ key: "KEY-1", count: 3 }] }, escalations: { ceo_wakes: 4, human_escalations: 1 }, lead_time_seconds: { min: 100, median: 4000, mean: 5000, p90: 9000, max: 12000 } },
+    stages: { plan: { visits: 3, total_seconds: 900, median_seconds: 300, p90_seconds: 500, max_seconds: 600 }, implement: { visits: 4, total_seconds: 9000, median_seconds: 2000, p90_seconds: 4000, max_seconds: 5000 } },
+    verdicts: { total: 5, by_verdict: { PASS: 3, FIX: 2 }, cap_exceeded_count: 0 },
+    failures: { terminal_failed_lanes: 1, currently_blocked_lanes: 1, failure_rate: 0.1, by_category: { infra: 1 }, by_stage: { deliver: 1 }, blocker_events_total: 2, recent_failures: [{ lane_id: "demo-x", category: "infra", stage: "deliver" }] },
+    tokens: { by_scope: { lane_agent: { by_model: [{ model: "m1", runtime: "agy", observed_sessions: 2, unobserved_sessions: 1, total_tokens: 1000000, cost_usd: null }] } }, unobserved_total: 1 },
+    timeseries: { granularity: "day", throughput: [{ label: "12-01", completed: 2, failed_blocked: 1, active: 0, total: 3 }, { label: "12-02", completed: 0, failed_blocked: 0, active: 0, total: 0 }], tokens_over_time: [{ label: "12-01", total_tokens: 500 }, { label: "12-02", total_tokens: 0 }] },
+  },
+  skills: {
+    totals: { distinct_tasks: 2, distinct_attempts: 3, retries: 1, verified_passes: 2, evaluated_tasks: 2, unknown_outcomes: 0, observed_count: 1, unobserved_count: 2, input_tokens: 10, cache_read_tokens: 20, output_tokens: 5 },
+    sources_summary: { live: { attempts: 3, observations: 4, evaluations: 0 } },
+    skills: [{ skill_id: "work", skill_revision: "abc", skill_tier: "user", observed_loads: 2, total_reads: 3, repeated_reads: 0, denied_reads: 0, failed_reads: 0, advertised_count: 1, requested_count: 1, distinct_lanes: 1, distinct_tasks: 1, retries: 0, verified_passes: 1, evaluated_tasks: 1, coverage_status: "observed", median_elapsed_ms: 1200, median_tool_calls: 3, median_input_tokens: 10, median_output_tokens: 2, tier1: { status: "pass", finding_codes: [] }, tier2: { status: "not_run" }, tier3: { status: "fail" }, recommendation: { action: "keep" } }],
+  },
+  wiki_lock: { holder: "demo-1" },
+  gates: { ci_failure: true, ceo_wake: false },
+  errors: {},
+};
+
+const TABS = ["dash", "beads", "stats", "lanes", "graphs", "releases", "skills"];
+const snapshotFile = process.env.HQ_SNAPSHOT;
+const snapshots = { synthetic: SNAPSHOT, ...(snapshotFile ? { live: JSON.parse(readFileSync(snapshotFile, "utf8")) } : {}), empty: { schema: 1 } };
+const { default: FactoryHq } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
+
+async function boot(snapshot, overrides) {
+  const h = harness(snapshot, overrides);
+  const view = new FactoryHq();
+  view.init(overrides?.props ?? {}, h.cx);
+  await h.settle();
+  return { view, ...h };
+}
+
+for (const [name, snap] of Object.entries(snapshots)) {
+  test(`every tab renders collapsed and fully expanded (${name} snapshot)`, async () => {
+    const { view, cx, sink } = await boot(snap, { spaces: [{ id: "sp-demo-1", tabs: [] }], panes: [{ pane: "pb-demo-1", tab: "t", status: "working", cwd: "/w/demo-1" }] });
+    assert.ok(view.data, "snapshot loaded");
+    assert.equal(view.error, null);
+    assert.deepEqual(sink.execs[0].args, ["hq-snapshot", "--since", "all"]);
+    for (const tab of TABS) {
+      view.tab = tab;
+      view.expanded = new Set();
+      view.render(cx);
+      const keys = new Set();
+      for (const l of snap.lanes ?? []) keys.add(`lanes:${l.lane_id}`);
+      for (const r of snap.releases ?? []) keys.add(`releases:${r.release_id}`);
+      for (const i of snap.beads?.issues ?? []) keys.add(`beads:${i.repo}:${i.id}`);
+      for (const k of snap.skills?.skills ?? []) keys.add(`skills:${k.skill_id}`);
+      view.expanded = keys;
+      view.lanesAll = true;
+      view.releasesAll = true;
+      view.beadStatus = "all";
+      view.render(cx);
+      view.lanesAll = false;
+      view.releasesAll = false;
+      view.beadStatus = "open";
+    }
+  });
+}
+
+test("dash shows attention, KPIs and the blocked CEO", async () => {
+  const { view, cx } = await boot(SNAPSHOT);
+  const out = text(view.render(cx)[ELEMENT]);
+  for (const needle of ["CEO blocked", "Human alert", "3 need you", "Pipeline", "Next up", "Ready work", "plan→impl", "1/4".replace("1/4", "2/4")]) assert.ok(out.includes(needle), `missing ${needle}`);
+  assert.ok(!out.includes("Busy work"), "in-progress bead is not in Next up");
+});
+
+test("destructive actions need a second click and call factory-ctl", async () => {
+  const { view, cx, sink, settle } = await boot(SNAPSHOT);
+  view.action("deploy-rel-1", "Deploy v1", ["release", "deploy", "rel-1"], cx);
+  await settle();
+  assert.equal(sink.execs.filter((e) => e.args[0] === "release").length, 0, "first click only arms");
+  view.action("deploy-rel-1", "Deploy v1", ["release", "deploy", "rel-1"], cx);
+  await settle();
+  const call = sink.execs.find((e) => e.args[0] === "release");
+  assert.deepEqual(call.args, ["release", "deploy", "rel-1"]);
+  assert.equal(call.cmd, "/home/test/.local/bin/factory-ctl");
+  assert.equal(sink.notifies.at(-1).level, "success");
+  assert.equal(sink.execs.at(-1).args[0], "hq-snapshot", "refreshes after the action");
+});
+
+test("remote machine and custom command props are honoured", async () => {
+  const { sink } = await boot(SNAPSHOT, { props: { machine: "bay" } });
+  assert.equal(sink.execs[0].cmd, "factory-ctl");
+  assert.equal(sink.execs[0].opts.on, "bay");
+  const custom = await boot(SNAPSHOT, { props: { command: "/opt/fctl" } });
+  assert.equal(custom.sink.execs[0].cmd, "/opt/fctl");
+});
+
+test("a failing snapshot surfaces the error without dropping old data", async () => {
+  const { view, cx, settle } = await boot(SNAPSHOT);
+  globalThis.__hq.herdr.exec = async () => ({ code: 1, stdout: "", stderr: "factory-ctl error: boom" });
+  view.refresh(cx);
+  await settle();
+  assert.match(view.error, /boom/);
+  assert.ok(view.data, "keeps last good snapshot");
+  view.render(cx);
+});
+
+test("checking mode never runs factory-ctl", async () => {
+  const { view, cx, sink } = await boot(SNAPSHOT, { checking: true });
+  assert.equal(sink.execs.length, 0);
+  view.render(cx);
+});
+
+test("keyboard digits switch tabs and lane rows open their herdr space", async () => {
+  const { view, cx, sink } = await boot(SNAPSHOT, { spaces: [{ id: "sp-demo-1", tabs: [] }] });
+  view.onKey({ key: "5" }, cx);
+  assert.equal(view.tab, "releases");
+  view.onKey({ key: "left" }, cx);
+  assert.equal(view.tab, "graphs");
+  view.tab = "lanes";
+  view.render(cx);
+  const open = sink.handlers.filter((h) => h.kind === "on_click" && text(h.node).trim() === "Open");
+  assert.ok(open.length >= 1);
+  open[0].fn({}, cx);
+  assert.deepEqual(sink.runs.at(-1), { name: "space.select", args: { id: "sp-demo-1" } });
+});

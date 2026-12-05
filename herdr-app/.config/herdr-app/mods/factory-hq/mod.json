@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "Factory HQ",
+  "focusable": true,
+  "overlay": { "kind": "dialog", "width": 0.9, "height": 0.88 },
+  "palette": [
+    { "title": "Factory HQ", "command": "mod.open", "args": { "name": "factory-hq" }, "words": "factory hq dashboard beads lanes releases stats skills" },
+    { "title": "Factory HQ in a new tab", "command": "tab.new", "args": { "name": "factory-hq", "mod": "factory-hq" }, "words": "factory hq dashboard tab" },
+    { "title": "Factory HQ: refresh", "command": "factory-hq.refresh", "words": "factory hq reload" }
+  ]
+}

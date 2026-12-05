@@ -1,0 +1,224 @@
+"""Tests for the factory-hq JSON snapshot consumed by the herdr-app `factory-hq` mod."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+WORKTREE_ROOT = Path(__file__).resolve().parents[1]
+FACTORY_CFG = WORKTREE_ROOT / "factory/.config/factory"
+FACTORY_CTL = WORKTREE_ROOT / "factory/.local/bin/factory-ctl"
+if str(FACTORY_CFG) not in sys.path:
+    sys.path.insert(0, str(FACTORY_CFG))
+
+from lib.beads import BeadIssue  # noqa: E402
+from lib.hq_snapshot import DESCRIPTION_LIMIT, build_hq_snapshot, collect_hq_snapshot  # noqa: E402
+from lib.ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord  # noqa: E402
+from lib.progress import ProgressSnapshot  # noqa: E402
+
+NOW = 10_000.0
+
+
+def _lane(lane_id: str, *, stage: str = "implement", status: str = "RUN", updated_at: float = NOW - 60, blocker: str | None = None) -> LaneRecord:
+    return LaneRecord(
+        lane_id=lane_id,
+        issue_id=lane_id,
+        repo_root="/tmp/demo",
+        repo_name="demo",
+        worktree_path=f"/tmp/wt/{lane_id}",
+        branch=f"factory/{lane_id}",
+        base_branch="main",
+        base_sha="abc123",
+        delivery_mode="deliver",
+        delivery_style="pr_ci",
+        lane_count=2,
+        builder_model="model-x",
+        workspace_id="w1",
+        orch_pane=None,
+        brain_pane="p2",
+        build_pane="p3",
+        pi_run_id=None,
+        stage=stage,
+        status=status,
+        repair_rounds=1,
+        finding_counts={"KEY-1": 1},
+        ceo_wakes=0,
+        human_escalations=0,
+        jev_overrides=0,
+        first_pass_accept=None,
+        last_candidate_sha=None,
+        last_ceo_wake_key=None,
+        blocker_summary=blocker,
+        created_at=NOW - 3600,
+        updated_at=updated_at,
+        completed_at=None,
+    )
+
+
+def _release(release_id: str, status: str) -> ReleaseRecord:
+    return ReleaseRecord(
+        release_id=release_id,
+        lane_id="demo-1",
+        issue_id="demo-1",
+        repo_root="/tmp/demo",
+        repo_name="demo",
+        repo_slug="me/demo",
+        base_branch="main",
+        commit_sha="1234567890abcdef",
+        pr_number=None,
+        pr_url=None,
+        tag="v1",
+        status=status,
+        ci_state="success",
+        ci_checks={},
+        failed_checks=[],
+        risk_flags=[],
+        stages=[{"name": "bay", "cluster": "bay"}],
+        current_stage_idx=0,
+        deploy_mode="manual",
+        deploy_pid=None,
+        deploy_log_path=None,
+        kube_pr_number=None,
+        kube_pr_url=None,
+        kube_merge_sha=None,
+        previous_pins={},
+        rollback_cmd=None,
+        rollout_detail="ready",
+        last_notified_key=None,
+        error_summary=None,
+        created_at=NOW - 500,
+        updated_at=NOW - 100,
+        completed_at=None,
+    )
+
+
+class BuildHqSnapshotTests(unittest.TestCase):
+    def _build(self, **overrides):
+        kwargs = dict(
+            beads_snapshot={
+                "repos_scanned": 2,
+                "repos_with_beads": 1,
+                "status_counts": {"open": 2, "in_progress": 1},
+                "errors": {},
+                "issues": [
+                    BeadIssue(id="demo-9", title="Ready", status="open", priority=1, description="x" * (DESCRIPTION_LIMIT + 50), repo="demo"),
+                    BeadIssue(id="demo-1", title="Busy", status="in_progress", repo="demo"),
+                ],
+            },
+            lanes=[_lane("demo-1"), _lane("demo-2", stage="done", status="CLEANED", updated_at=NOW - 30)],
+            releases=[_release("rel-1", "await_deploy_approval"), _release("rel-2", "deployed")],
+            events=[EventRecord(id=1, lane_id="demo-1", kind="stage_transition", payload={"from_stage": "plan", "to_stage": "implement"}, created_at=NOW - 10)],
+            alerts=[AlertRecord(alert_id="al-1", lane_id=None, source="ceo", title="Need you", body="approve", sound=None, status="open", created_at=NOW - 5, updated_at=NOW - 5)],
+            stats_report={
+                "summary": {"total_lanes": 2, "completed_lanes": 1, "completion_rate": 0.5, "first_pass": {"rate": 0.5}, "escalations": {"ceo_wakes": 3, "human_escalations": 1}},
+                "timeseries": {"tokens_over_time": [{"total_tokens": 100, "cost_usd": 0.5}, {"total_tokens": 50, "cost_usd": None}]},
+                "failures": {"failure_rate": 0.0},
+                "breakdowns": {"huge": True},
+            },
+            progress={"demo-1": ProgressSnapshot(source="file", kind="ansible", updated_at=NOW, completed=2, total=4)},
+            agent_statuses={"p3": "working"},
+            ceo_blocked=True,
+            ceo_detail="approve deploy",
+            now=NOW,
+        )
+        kwargs.update(overrides)
+        return build_hq_snapshot(**kwargs)
+
+    def test_snapshot_is_json_serializable_and_covers_every_tab(self) -> None:
+        snap = self._build()
+        json.dumps(snap)
+        for key in ("kpis", "attention", "pipeline", "lanes", "releases", "beads", "events", "alerts", "stats", "skills", "ceo"):
+            self.assertIn(key, snap)
+        self.assertEqual(snap["schema"], 1)
+        self.assertNotIn("breakdowns", snap["stats"])
+
+    def test_kpis_aggregate_lanes_beads_tokens_and_alerts(self) -> None:
+        k = self._build()["kpis"]
+        self.assertEqual(k["active_lanes"], 1)
+        self.assertEqual(k["open_beads"], 2)
+        self.assertEqual(k["in_progress_beads"], 1)
+        self.assertEqual(k["open_alerts"], 1)
+        self.assertEqual(k["tokens_total"], 150)
+        self.assertAlmostEqual(k["cost_usd"], 0.5)
+        self.assertEqual(k["human_escalations"], 1)
+
+    def test_attention_lists_ceo_alert_and_deploy_approval(self) -> None:
+        snap = self._build()
+        kinds = [a["kind"] for a in snap["attention"]]
+        self.assertIn("ceo", kinds)
+        self.assertIn("alert", kinds)
+        self.assertIn("release", kinds)
+        self.assertTrue(snap["ceo"]["blocked"])
+
+    def test_lanes_carry_progress_pane_status_and_active_first(self) -> None:
+        lanes = self._build()["lanes"]
+        self.assertEqual([ln["lane_id"] for ln in lanes], ["demo-1", "demo-2"])
+        self.assertTrue(lanes[0]["active"])
+        self.assertFalse(lanes[1]["active"])
+        self.assertEqual(lanes[0]["progress"]["completed"], 2)
+        self.assertIn("count_label", lanes[0]["progress"])
+        self.assertIn({"role": "build", "status": "working"}, lanes[0]["panes"])
+        self.assertEqual(self._build()["pipeline"]["occupancy"]["implement"], 1)
+
+    def test_events_are_newest_first_with_summary_text(self) -> None:
+        ev = self._build()["events"][0]
+        self.assertEqual(ev["kind"], "stage_transition")
+        self.assertIn("plan", ev["text"])
+
+    def test_bead_descriptions_are_truncated(self) -> None:
+        issues = self._build()["beads"]["issues"]
+        self.assertEqual(len(issues[0]["description"]), DESCRIPTION_LIMIT)
+        self.assertTrue(issues[0]["description"].endswith("\u2026"))
+
+    def test_missing_stats_yield_null_stats_and_zero_kpis(self) -> None:
+        snap = self._build(stats_report=None, skills_report=None)
+        self.assertIsNone(snap["stats"])
+        self.assertIsNone(snap["skills"])
+        self.assertEqual(snap["kpis"]["tokens_total"], 0)
+
+
+class CollectHqSnapshotTests(unittest.TestCase):
+    def test_source_failures_are_recorded_not_raised(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+
+            def _boom():
+                raise RuntimeError("bd missing")
+
+            snap = collect_hq_snapshot(
+                beads_fn=_boom,
+                ledger=ledger,
+                stats_fn=lambda _since: (_ for _ in ()).throw(ValueError("stats down")),
+                agents_fn=lambda: ({}, False, ""),
+            )
+        self.assertIn("beads", snap["errors"])
+        self.assertIn("stats", snap["errors"])
+        self.assertEqual(snap["lanes"], [])
+        json.dumps(snap)
+
+    def test_cli_prints_snapshot_for_empty_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "norepo"
+            repo.mkdir()
+            env = {**os.environ, "HOME": tmp, "XDG_STATE_HOME": str(Path(tmp) / "state")}
+            proc = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "--db", str(Path(tmp) / "state.db"), "hq-snapshot", "--repo", str(repo), "--no-agents", "--no-skills"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=120,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        snap = json.loads(proc.stdout)
+        self.assertEqual(snap["schema"], 1)
+        self.assertIsNone(snap["skills"])
+        self.assertEqual(snap["kpis"]["active_lanes"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

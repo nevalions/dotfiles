@@ -6,6 +6,7 @@
     "ctrl-a q": "window.close",
 
     "ctrl-a w": "mod.open:picker",
+    "ctrl-a f": "mod.open:factory-hq",
     "ctrl-a g": "app.palette",
     "ctrl-a shift-n": "space.new",
     "ctrl-a shift-w": "space.rename",
