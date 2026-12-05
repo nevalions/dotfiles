@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Prune old unused images from the dedicated local CI daemon only when idle."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+DIND = "forgejo-local-dind-dind-1"
+HOST = ["/usr/bin/docker", "--host=unix:///var/run/docker.sock"]
+INNER = HOST + ["exec", DIND, "docker", "--host=unix:///var/run/docker.sock"]
+
+
+def run(args, timeout=30):
+    env = {k: v for k, v in os.environ.items() if k not in {
+        "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_CONFIG"}}
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
+    if result.returncode:
+        raise RuntimeError("Docker activity check or maintenance failed; no further cleanup attempted")
+    return result.stdout.strip()
+
+
+def idle():
+    state = json.loads(run(HOST + ["inspect", "--format", "{{json .State}}", DIND]))
+    if not state.get("Running") or state.get("Paused") or state.get("Restarting"):
+        raise RuntimeError("DinD is unavailable")
+    containers = [json.loads(line) for line in run(INNER + ["ps", "--format", "{{json .}}"]).splitlines()]
+    for container in containers:
+        if not (container["Names"].startswith("buildx_buildkit_")
+                and container["Image"].startswith("moby/buildkit:")):
+            print("Skipped: active CI or unknown inner container", flush=True)
+            return False
+        records = run(INNER + ["exec", container["Names"], "buildctl", "debug", "histories", "--format", "{{json .}}"])
+        for line in records.splitlines():
+            record = json.loads(line).get("record")
+            if not isinstance(record, dict) or not record.get("CompletedAt"):
+                print("Skipped: active or unrecognized BuildKit record", flush=True)
+                return False
+    active = run(INNER + ["buildx", "history", "ls", "--builder", "default", "--filter", "status=running", "--format", "{{json .}}"])
+    if active:
+        print("Skipped: active default-builder build", flush=True)
+        return False
+    print("Idle: no CI containers or active BuildKit records", flush=True)
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    with (runtime / "forgejo-runner-space.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Skipped: existing DinD space maintenance is running", flush=True)
+            return 0
+        if not idle():
+            return 0
+        if args.apply:
+            run(INNER + ["image", "prune", "--all", "--force", "--filter", "until=168h"], timeout=600)
+            print("Pruned unused images created more than 168 hours ago; volumes untouched", flush=True)
+        else:
+            print("Check only: would prune unused images older than 168h; nothing deleted", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(1)

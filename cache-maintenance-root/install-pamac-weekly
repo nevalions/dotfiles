@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd -- "$(dirname -- "$0")"
+test "$(id -u)" = 0
+install -d -m 755 /etc/systemd/system/pamac-cleancache.timer.d
+install -m 644 weekly.conf /etc/systemd/system/pamac-cleancache.timer.d/weekly.conf
+systemctl daemon-reload
+systemctl enable pamac-cleancache.timer
+systemctl restart pamac-cleancache.timer
+systemctl list-timers pamac-cleancache.timer --no-pager

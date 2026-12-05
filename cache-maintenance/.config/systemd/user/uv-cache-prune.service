@@ -1,0 +1,9 @@
+[Unit]
+Description=Prune unused uv cache entries
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/uv cache prune
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=15min
