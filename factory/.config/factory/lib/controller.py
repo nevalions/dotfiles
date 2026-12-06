@@ -88,6 +88,8 @@ CLEANUP_TRANSIENT_RETRY_S = 60.0
 CLEANUP_TRANSIENT_MAX_RETRIES = 2
 CLEANUP_TRANSIENT_COOLDOWN_RETRY_S = 600.0
 DEFAULT_WIKI_LOCK_STALE_SECONDS = 600.0
+INTAKE_IDLE_GRACE_SECONDS = 15.0
+_GENERIC_INTAKE_SUMMARY = "Waiting for user intake answers in task pane"
 
 HERDR_APP_ALLOW_RULES: tuple[str, ...] = (
     "command(hc ls)",
@@ -408,6 +410,10 @@ class FactoryController:
         )
         self._sidebar_meta_cache: dict[str, tuple[str, str, float]] = {}
         self._lane_idle_since: dict[str, tuple[float, float]] = {}
+        self._lane_intake_seen_working: set[str] = set()
+        self._lane_plan_brain_seen_working: set[str] = set()
+        self._lane_intake_idle_since: dict[str, tuple[float, float]] = {}
+        self._lane_last_intake_status: dict[str, str] = {}
         self._lane_watchdog_extensions: dict[str, tuple[float, int]] = {}
         self._lane_progress_extensions: dict[str, tuple[float, int, float]] = {}
         self._ceo_blocked_notified: bool = False
@@ -1781,7 +1787,7 @@ class FactoryController:
 
             nudge_target, nudge_text = self._resume_nudge(lane)
             if not startup_blocked and nudge_target and lane.status not in ("DONE", "CLEANED"):
-                if lane.status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "WAIT_WIKI_LOCK"):
+                if lane.status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "WAIT_WIKI_LOCK", "AWAIT_INTAKE"):
                     lane = self.ledger.update_lane(lane.lane_id, status="RUN", blocker_summary=None)
                     self._lane_idle_since.pop(lane.lane_id, None)
                     self._lane_watchdog_extensions.pop(lane.lane_id, None)
@@ -1794,6 +1800,8 @@ class FactoryController:
                     target_handle = lane.orch_pane
                 self.herdr.agent_prompt(target_handle, nudge_text, wait=False)
             if not startup_blocked:
+                (wt_path / FACTORY_DIR_NAME / "intake_questions.json").unlink(missing_ok=True)
+                self._clear_intake_tracking(lane.lane_id)
                 self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_resumed")
                 try:
                     self._publish_sidebar_stats()
@@ -1997,12 +2005,23 @@ class FactoryController:
             "last_ceo_wake_key": wake_key,
         }
         if notify_user:
-            self.herdr.notification_show(
-                f"Factory decision needed: {lane.lane_id}",
-                body=str(packet.get("failure") or packet.get("summary") or wake_key),
-                sound="request",
-            )
-            updates["human_escalations"] = lane.human_escalations + 1
+            notify_body = str(packet.get("failure") or packet.get("summary") or wake_key)
+            open_alerts = self.ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+            has_non_intake_alert = any(a.source != "await_intake" for a in open_alerts)
+            if not has_non_intake_alert:
+                self.ledger.open_alert(
+                    f"Factory decision needed: {lane.lane_id}",
+                    body=notify_body,
+                    lane_id=lane.lane_id,
+                    source="blocker",
+                    sound="request",
+                )
+                self.herdr.notification_show(
+                    f"Factory decision needed: {lane.lane_id}",
+                    body=notify_body,
+                    sound="request",
+                )
+                updates["human_escalations"] = lane.human_escalations + 1
         self.ledger.update_lane(lane.lane_id, **updates)
         ev_payload: dict[str, Any] = {"wake_key": wake_key, "notify_user": notify_user, "packet": packet}
         if relayed_master:
@@ -2035,13 +2054,60 @@ class FactoryController:
             for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
             if pid
         )
+        any_working_pane = any(
+            statuses.get(pid) == "working"
+            for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
+            if pid
+        )
         blocker = read_json(fdir / "blocker.json")
-        if blocker is None and blocked_pane and lane.stage == "plan" and not (fdir / "plan.md").exists():
-            return self.ledger.update_lane(
-                lane.lane_id,
-                status="AWAIT_INTAKE",
-                blocker_summary="Waiting for user intake answers in task pane",
+        intake_pane = self._intake_pane_id(lane)
+        intake_status = str(statuses.get(intake_pane) or "").strip().lower() if intake_pane else ""
+        prev_intake_status = self._lane_last_intake_status.get(lane.lane_id)
+        has_plan_md = (fdir / "plan.md").exists()
+        intake_questions, intake_summary = self._read_intake_questions(fdir)
+
+        if lane.stage == "plan" and not has_plan_md and intake_pane:
+            if intake_status == "working":
+                self._lane_intake_seen_working.add(lane.lane_id)
+            if lane.orch_pane and lane.brain_pane and str(statuses.get(lane.brain_pane) or "").strip().lower() == "working":
+                self._lane_plan_brain_seen_working.add(lane.lane_id)
+            if intake_status:
+                self._lane_last_intake_status[lane.lane_id] = intake_status
+
+        if blocker is None and lane.stage == "plan" and not has_plan_md:
+            if blocked_pane:
+                self._lane_intake_idle_since.pop(lane.lane_id, None)
+                return self._enter_await_intake(lane, summary=intake_summary, statuses=statuses)
+            if intake_questions is not None and intake_status != "working" and not any_working_pane:
+                self._lane_intake_idle_since.pop(lane.lane_id, None)
+                return self._enter_await_intake(lane, summary=intake_summary, statuses=statuses)
+            if lane.status == "AWAIT_INTAKE" and not any_working_pane:
+                return self._enter_await_intake(lane, summary=intake_summary, statuses=statuses)
+            task_data = read_json(fdir / "task.json")
+            raw_brief = task_data.get("clarified_brief") if isinstance(task_data, dict) else None
+            has_clarified_brief = bool(raw_brief.strip()) if isinstance(raw_brief, str) else bool(raw_brief)
+            three_pane_handed_off = bool(lane.orch_pane) and (
+                lane.lane_id in self._lane_plan_brain_seen_working or has_clarified_brief
             )
+            if (
+                intake_pane
+                and intake_status in ("idle", "done")
+                and not any_working_pane
+                and lane.lane_id in self._lane_intake_seen_working
+                and not three_pane_handed_off
+            ):
+                mono_now = time.monotonic()
+                prev_idle = self._lane_intake_idle_since.get(lane.lane_id)
+                if prev_idle is not None and prev_idle[0] == lane.updated_at:
+                    idle_elapsed = max(0.0, mono_now - prev_idle[1])
+                else:
+                    self._lane_intake_idle_since[lane.lane_id] = (lane.updated_at, mono_now)
+                    idle_elapsed = 0.0
+                if idle_elapsed >= self._intake_idle_grace_seconds():
+                    self._lane_intake_idle_since.pop(lane.lane_id, None)
+                    return self._enter_await_intake(lane, summary=intake_summary, statuses=statuses)
+            else:
+                self._lane_intake_idle_since.pop(lane.lane_id, None)
         if blocker is not None or blocked_pane:
             pkt = blocker or {
                 "goal": lane.issue_id,
@@ -2106,38 +2172,46 @@ class FactoryController:
             )
             return self.ledger.get_lane(lane.lane_id) or lane
 
-        any_working_pane = any(
-            statuses.get(pid) == "working"
-            for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
-            if pid
-        )
         if lane.status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "AWAIT_INTAKE") and any_working_pane:
-            prev_wake = lane.last_ceo_wake_key or ""
-            still_progress_stalled = False
-            if prev_wake.startswith("progress_stall:"):
-                prog = resolve_lane_progress(wt, lane_id=lane.lane_id)
-                still_progress_stalled = prog is not None and prog.is_stalled()
-            if not still_progress_stalled:
-                prev_status = lane.status
-                updates: dict[str, Any] = {"status": "RUN", "blocker_summary": None}
-                if prev_wake.startswith(("block:", "stale:", "progress_stall:")):
-                    updates["last_ceo_wake_key"] = None
-                lane = self.ledger.update_lane(lane.lane_id, **updates)
-                self._lane_idle_since.pop(lane.lane_id, None)
-                self._lane_watchdog_extensions.pop(lane.lane_id, None)
-                self._lane_progress_extensions.pop(lane.lane_id, None)
-                self.ledger.record_event(
-                    "blocker_cleared",
-                    {
-                        "previous_status": prev_status,
-                        "stage": lane.stage,
-                        "reason": "pane_working_without_blocker",
-                    },
-                    lane_id=lane.lane_id,
-                )
-                self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="blocker_cleared")
+            skip_intake_clear = (
+                lane.stage == "plan"
+                and not has_plan_md
+                and intake_questions is not None
+                and intake_status == "working"
+                and prev_intake_status == "working"
+            )
+            if not skip_intake_clear:
+                prev_wake = lane.last_ceo_wake_key or ""
+                still_progress_stalled = False
+                if prev_wake.startswith("progress_stall:"):
+                    prog = resolve_lane_progress(wt, lane_id=lane.lane_id)
+                    still_progress_stalled = prog is not None and prog.is_stalled()
+                if not still_progress_stalled:
+                    prev_status = lane.status
+                    updates: dict[str, Any] = {"status": "RUN", "blocker_summary": None}
+                    if prev_wake.startswith(("block:", "stale:", "progress_stall:")):
+                        updates["last_ceo_wake_key"] = None
+                    lane = self.ledger.update_lane(lane.lane_id, **updates)
+                    self._lane_idle_since.pop(lane.lane_id, None)
+                    self._lane_watchdog_extensions.pop(lane.lane_id, None)
+                    self._lane_progress_extensions.pop(lane.lane_id, None)
+                    if prev_status == "AWAIT_INTAKE" or (prev_status == "NEEDS_USER" and intake_questions is not None):
+                        (fdir / "intake_questions.json").unlink(missing_ok=True)
+                        self._lane_intake_idle_since.pop(lane.lane_id, None)
+                    self.ledger.record_event(
+                        "blocker_cleared",
+                        {
+                            "previous_status": prev_status,
+                            "stage": lane.stage,
+                            "reason": "pane_working_without_blocker",
+                        },
+                        lane_id=lane.lane_id,
+                    )
+                    self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="blocker_cleared")
 
-        if lane.stage == "plan" and (fdir / "plan.md").exists():
+        if lane.stage == "plan" and has_plan_md:
+            (fdir / "intake_questions.json").unlink(missing_ok=True)
+            self._clear_intake_tracking(lane.lane_id)
             self.ledger.finish_open_agent_tasks(lane.lane_id, stage="plan", status="completed", outcome="plan_ready")
             lane = self.ledger.update_lane(lane.lane_id, stage="implement", status="RUN", blocker_summary=None)
             self.ledger.record_event(
@@ -3413,6 +3487,90 @@ class FactoryController:
         return self.ledger.get_lane(lane.lane_id) or lane
 
     @staticmethod
+    def _intake_idle_grace_seconds() -> float:
+        raw = os.environ.get("FACTORY_INTAKE_IDLE_GRACE_SECONDS", "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                if val >= 0:
+                    return val
+            except ValueError:
+                pass
+        return INTAKE_IDLE_GRACE_SECONDS
+
+    @staticmethod
+    def _intake_pane_id(lane: LaneRecord) -> str | None:
+        return lane.orch_pane or lane.brain_pane
+
+    @staticmethod
+    def _read_intake_questions(fdir: Path) -> tuple[dict[str, Any] | None, str]:
+        data = read_json(fdir / "intake_questions.json")
+        if not isinstance(data, dict):
+            return None, _GENERIC_INTAKE_SUMMARY
+        summary = str(data.get("summary") or "").strip()
+        if not summary:
+            questions = data.get("questions")
+            if isinstance(questions, list):
+                items = [str(q).strip() for q in questions if str(q).strip()]
+                if items:
+                    summary = "; ".join(items)
+        if not summary:
+            summary = _GENERIC_INTAKE_SUMMARY
+        return data, summary[:240]
+
+    def _clear_intake_tracking(self, lane_id: str) -> None:
+        self._lane_intake_seen_working.discard(lane_id)
+        self._lane_plan_brain_seen_working.discard(lane_id)
+        self._lane_intake_idle_since.pop(lane_id, None)
+        self._lane_last_intake_status.pop(lane_id, None)
+
+    def _enter_await_intake(
+        self,
+        lane: LaneRecord,
+        *,
+        summary: str,
+        statuses: dict[str, str],
+    ) -> LaneRecord:
+        was_await_intake = lane.status == "AWAIT_INTAKE"
+        next_summary = summary
+        if lane.blocker_summary:
+            if summary == _GENERIC_INTAKE_SUMMARY or (was_await_intake and lane.blocker_summary != _GENERIC_INTAKE_SUMMARY):
+                next_summary = lane.blocker_summary
+        if was_await_intake and next_summary == lane.blocker_summary:
+            return lane
+        updates: dict[str, Any] = {
+            "status": "AWAIT_INTAKE",
+            "blocker_summary": next_summary,
+        }
+        if not was_await_intake:
+            open_alerts = self.ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+            if not open_alerts:
+                _, created = self.ledger.open_alert(
+                    f"Intake input needed: {lane.lane_id}",
+                    body=next_summary,
+                    lane_id=lane.lane_id,
+                    source="await_intake",
+                    sound="request",
+                )
+                if created:
+                    try:
+                        self.herdr.notification_show(
+                            f"Intake input needed: {lane.lane_id}",
+                            body=next_summary,
+                            sound="request",
+                        )
+                    except Exception:
+                        pass
+                    updates["human_escalations"] = int(lane.human_escalations or 0) + 1
+        updated = self.ledger.update_lane(lane.lane_id, **updates)
+        if not was_await_intake:
+            try:
+                self._publish_sidebar_stats(agent_statuses=statuses)
+            except Exception:
+                pass
+        return updated
+
+    @staticmethod
     def _stale_idle_threshold() -> float:
         raw = os.environ.get("FACTORY_STALE_IDLE_SECONDS", "").strip()
         if raw:
@@ -3560,6 +3718,18 @@ class FactoryController:
             for stale_id in list(self._lane_idle_since):
                 if stale_id not in active_ids:
                     self._lane_idle_since.pop(stale_id, None)
+            for stale_id in list(self._lane_intake_seen_working):
+                if stale_id not in active_ids:
+                    self._lane_intake_seen_working.discard(stale_id)
+            for stale_id in list(self._lane_plan_brain_seen_working):
+                if stale_id not in active_ids:
+                    self._lane_plan_brain_seen_working.discard(stale_id)
+            for stale_id in list(self._lane_intake_idle_since):
+                if stale_id not in active_ids:
+                    self._lane_intake_idle_since.pop(stale_id, None)
+            for stale_id in list(self._lane_last_intake_status):
+                if stale_id not in active_ids:
+                    self._lane_last_intake_status.pop(stale_id, None)
             for stale_id in list(self._lane_progress_extensions):
                 if stale_id not in active_ids:
                     self._lane_progress_extensions.pop(stale_id, None)
@@ -3701,9 +3871,18 @@ class FactoryController:
             source=source,
             sound=sound,
         )
-        if matched_lane is not None and matched_lane.status in ("NEEDS_CEO", "BLOCKED_LANE", "RUN"):
-            updates: dict[str, Any] = {"status": "NEEDS_USER"}
-            if not matched_lane.blocker_summary:
+        if matched_lane is not None and matched_lane.status in ("NEEDS_CEO", "BLOCKED_LANE", "RUN", "AWAIT_INTAKE"):
+            fdir = Path(matched_lane.worktree_path) / FACTORY_DIR_NAME
+            has_blocker = (fdir / "blocker.json").is_file()
+            is_intake_wait = (
+                matched_lane.stage == "plan"
+                and (fdir / "intake_questions.json").is_file()
+                and not has_blocker
+                and not (fdir / "plan.md").is_file()
+            ) or (matched_lane.status == "AWAIT_INTAKE" and not has_blocker)
+            next_status = "AWAIT_INTAKE" if is_intake_wait else "NEEDS_USER"
+            updates: dict[str, Any] = {"status": next_status}
+            if not matched_lane.blocker_summary or matched_lane.blocker_summary == _GENERIC_INTAKE_SUMMARY:
                 summary_src = (body or title).strip()
                 updates["blocker_summary"] = summary_src[:240]
             if created:

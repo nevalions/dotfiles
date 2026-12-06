@@ -269,6 +269,13 @@ class TestRolePrompts(unittest.TestCase):
         self.assertIn("never spawn write-capable subagents", ceo_text)
         brain_text = (PROMPTS_DIR / "brain.md").read_text(encoding="utf-8").lower()
         self.assertIn("closeout.json", brain_text)
+        for role_name in ("brain.md", "orchestrator.md"):
+            role_text = (PROMPTS_DIR / role_name).read_text(encoding="utf-8").lower()
+            self.assertIn(".factory/blocker.json", role_text)
+            self.assertIn("needs_human", role_text)
+            self.assertIn("intake_questions.json", role_text)
+            self.assertIn("factory-ctl notify", role_text)
+            self.assertIn("--lane", role_text)
         builder_text = (PROMPTS_DIR / "builder.md").read_text(encoding="utf-8").lower()
         self.assertIn("delivery.json", builder_text)
         self.assertIn("origin/<base_branch>", builder_text)
@@ -8750,6 +8757,342 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
                 res_os = run_cleanup_audit(root, summary={"bead_closed": True}, dry_run=False)
                 self.assertEqual(res_os["verdict"], "HOLD")
                 self.assertTrue(res_os["transient"])
+
+
+class TestIntakeAlerting(unittest.TestCase):
+    def _init_disposable_repo(self, root: Path) -> None:
+        def git(*args: str) -> None:
+            subprocess.run(["git", *args], cwd=str(root), check=True, capture_output=True, text=True)
+
+        root.mkdir(parents=True, exist_ok=True)
+        git("init", "-b", "main")
+        git("config", "user.name", "linroot")
+        git("config", "user.email", "nevalions@gmail.com")
+        (root / "AGENTS.md").write_text("This repo has no CI, intentionally.\n", encoding="utf-8")
+        (root / ".gitignore").write_text(".env.local\n.factory/\n", encoding="utf-8")
+        (root / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+        git("add", "AGENTS.md", ".gitignore", "app.py")
+        git("commit", "-m", "chore: initial commit")
+
+    def _make_ctl(self, base: Path) -> tuple[FactoryController, FactoryLedger, FakeHerdr]:
+        jev, sink = _make_stub_jev({})
+        herdr = FakeHerdr()
+        ledger = FactoryLedger(db_path=base / "state.db")
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            jev=FactoryJevRouter(jev_client=jev, sink=sink),
+            prompts_dir=PROMPTS_DIR,
+            dry_run=True,
+        )
+        return ctl, ledger, herdr
+
+    def test_two_pane_brain_working_to_idle_intake_wait_and_auto_clear(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-intake-2p-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+            up_res = ctl.up(hq_cwd=base / "hq")
+            hq_ws = up_res["workspace_id"]
+            lane = ctl.spawn(repo, "in-2p-1", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+
+            with mock.patch.dict(os.environ, {"FACTORY_INTAKE_IDLE_GRACE_SECONDS": "0.0"}):
+                still_run = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle"})
+                self.assertEqual(still_run.status, "RUN")
+                self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane.lane_id), [])
+                self.assertEqual([c for c in herdr.calls if c[0] == "notification_show"], [])
+
+                working = ctl.process_lane(still_run, agent_statuses={lane.brain_pane: "working"})
+                self.assertEqual(working.status, "RUN")
+
+                await_lane = ctl.process_lane(working, agent_statuses={lane.brain_pane: "idle"})
+                self.assertEqual(await_lane.status, "AWAIT_INTAKE")
+                self.assertEqual(await_lane.ceo_wakes, 0)
+                self.assertEqual(await_lane.human_escalations, 1)
+
+                alerts = ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+                self.assertEqual(len(alerts), 1)
+                self.assertEqual(alerts[0].source, "await_intake")
+                notifs = [c for c in herdr.calls if c[0] == "notification_show"]
+                self.assertEqual(len(notifs), 1)
+                self.assertEqual(notifs[0][2].get("sound"), "request")
+
+                meta_calls = [c for c in herdr.calls if c[0] == "workspace_report_metadata"]
+                hq_tokens = [c[2]["tokens"] for c in meta_calls if c[1][0] == hq_ws]
+                lane_tokens = [c[2]["tokens"] for c in meta_calls if c[1][0] == lane.workspace_id]
+                self.assertTrue(any("▲1 ATTN" in str(t.get("factory_alert", "")) for t in hq_tokens))
+                self.assertTrue(any("▲INTAKE" in str(t.get("factory_alert", "")) for t in lane_tokens))
+
+                again = ctl.process_lane(await_lane, agent_statuses={lane.brain_pane: "idle"})
+                self.assertEqual(again.status, "AWAIT_INTAKE")
+                self.assertEqual(again.updated_at, await_lane.updated_at)
+                self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=lane.lane_id)), 1)
+                self.assertEqual(len([c for c in herdr.calls if c[0] == "notification_show"]), 1)
+
+                ctl.ack_alerts(lane_id=lane.lane_id)
+                self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane.lane_id), [])
+                after_ack = ctl.process_lane(again, agent_statuses={lane.brain_pane: "idle"})
+                self.assertEqual(after_ack.status, "AWAIT_INTAKE")
+                self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane.lane_id), [])
+                self.assertEqual(len([c for c in herdr.calls if c[0] == "notification_show"]), 1)
+
+                resumed = ctl.process_lane(after_ack, agent_statuses={lane.brain_pane: "working"})
+                self.assertEqual(resumed.status, "RUN")
+                self.assertIsNone(resumed.blocker_summary)
+
+                await_again = ctl.process_lane(resumed, agent_statuses={lane.brain_pane: "idle"})
+                self.assertEqual(await_again.status, "AWAIT_INTAKE")
+                self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=lane.lane_id)), 1)
+
+                (factory_dir(lane.worktree_path) / "plan.md").write_text("# Plan\n", encoding="utf-8")
+                planned = ctl.process_lane(await_again, agent_statuses={lane.brain_pane: "idle"})
+                self.assertEqual(planned.stage, "implement")
+                self.assertEqual(planned.status, "RUN")
+                self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane.lane_id), [])
+                resolved = [a for a in ledger.list_alerts(open_only=False, lane_id=lane.lane_id) if a.resolved_by == "stage_progress"]
+                self.assertEqual(len(resolved), 1)
+
+    def test_explicit_intake_questions_marker_and_mid_turn_race_protection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-intake-q-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+
+            lane1 = ctl.spawn(repo, "in-q-1", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+            qpath1 = factory_dir(lane1.worktree_path) / "intake_questions.json"
+            qpath1.write_text(
+                json.dumps({"stage": "plan", "summary": "Confirm target repo and scope", "questions": ["Which repo?"]}),
+                encoding="utf-8",
+            )
+            res1 = ctl.process_lane(lane1, agent_statuses={})
+            self.assertEqual(res1.status, "AWAIT_INTAKE")
+            self.assertEqual(res1.blocker_summary, "Confirm target repo and scope")
+            self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=lane1.lane_id)), 1)
+            self.assertEqual(len([c for c in herdr.calls if c[0] == "notification_show"]), 1)
+
+            res1_work = ctl.process_lane(res1, agent_statuses={lane1.brain_pane: "working"})
+            self.assertEqual(res1_work.status, "RUN")
+            self.assertFalse(qpath1.exists())
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane1.lane_id), [])
+
+            lane2 = ctl.spawn(repo, "in-q-2", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+            qpath2 = factory_dir(lane2.worktree_path) / "intake_questions.json"
+            lane2 = ctl.process_lane(lane2, agent_statuses={lane2.brain_pane: "working"})
+            qpath2.write_text(
+                json.dumps({"stage": "plan", "summary": "Need target cluster choice", "questions": ["Bay or Vas?"]}),
+                encoding="utf-8",
+            )
+            esc = ctl.record_escalation(
+                f"Intake questions: {lane2.lane_id}",
+                body="Need target cluster choice",
+                sound="request",
+                lane_id=lane2.lane_id,
+            )
+            self.assertTrue(esc["created"])
+            mid_lane = ledger.get_lane(lane2.lane_id)
+            assert mid_lane is not None
+            self.assertEqual(mid_lane.status, "AWAIT_INTAKE")
+
+            still_working = ctl.process_lane(mid_lane, agent_statuses={lane2.brain_pane: "working"})
+            self.assertEqual(still_working.status, "AWAIT_INTAKE")
+            self.assertTrue(qpath2.exists())
+            self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=lane2.lane_id)), 1)
+
+            notifs_before = len([c for c in herdr.calls if c[0] == "notification_show"])
+            settled_idle = ctl.process_lane(still_working, agent_statuses={lane2.brain_pane: "idle"})
+            self.assertEqual(settled_idle.status, "AWAIT_INTAKE")
+            self.assertEqual(len([c for c in herdr.calls if c[0] == "notification_show"]), notifs_before)
+
+            resumed = ctl.process_lane(settled_idle, agent_statuses={lane2.brain_pane: "working"})
+            self.assertEqual(resumed.status, "RUN")
+            self.assertFalse(qpath2.exists())
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane2.lane_id), [])
+
+    def test_three_pane_intake_wait_vs_normal_orch_to_brain_handoff(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-intake-3p-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+
+            with mock.patch.dict(os.environ, {"FACTORY_INTAKE_IDLE_GRACE_SECONDS": "0.0"}):
+                lane_wait = ctl.spawn(repo, "in-3p-wait", title="temp", lanes_opt="3", worktree_base_dir=wt_dir)
+                lane_wait = ctl.process_lane(lane_wait, agent_statuses={lane_wait.orch_pane: "working", lane_wait.brain_pane: "idle"})
+                lane_wait = ctl.process_lane(lane_wait, agent_statuses={lane_wait.orch_pane: "idle", lane_wait.brain_pane: "idle"})
+                self.assertEqual(lane_wait.status, "AWAIT_INTAKE")
+                self.assertEqual(lane_wait.ceo_wakes, 0)
+                self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=lane_wait.lane_id)), 1)
+
+                lane_brief = ctl.spawn(repo, "in-3p-brief", title="temp", lanes_opt="3", worktree_base_dir=wt_dir)
+                lane_brief = ctl.process_lane(lane_brief, agent_statuses={lane_brief.orch_pane: "working", lane_brief.brain_pane: "idle"})
+                task_path = factory_dir(lane_brief.worktree_path) / "task.json"
+                task_data = json.loads(task_path.read_text(encoding="utf-8"))
+                task_data["clarified_brief"] = "Confirmed scope and acceptance criteria"
+                task_path.write_text(json.dumps(task_data), encoding="utf-8")
+                lane_brief = ctl.process_lane(lane_brief, agent_statuses={lane_brief.orch_pane: "idle", lane_brief.brain_pane: "idle"})
+                self.assertEqual(lane_brief.status, "RUN")
+                self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane_brief.lane_id), [])
+
+                lane_handoff = ctl.spawn(repo, "in-3p-handoff", title="temp", lanes_opt="3", worktree_base_dir=wt_dir)
+                lane_handoff = ctl.process_lane(lane_handoff, agent_statuses={lane_handoff.orch_pane: "working", lane_handoff.brain_pane: "working"})
+                lane_handoff = ctl.process_lane(lane_handoff, agent_statuses={lane_handoff.orch_pane: "idle", lane_handoff.brain_pane: "idle"})
+                self.assertEqual(lane_handoff.status, "RUN")
+                self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane_handoff.lane_id), [])
+
+    def test_two_pane_hard_intake_blocker_dedups_notify_and_wakes_ceo(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-intake-blk-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+
+            lane = ctl.spawn(repo, "in-blk-1", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+            fdir = factory_dir(lane.worktree_path)
+            (fdir / "blocker.json").write_text(
+                json.dumps({
+                    "goal": "in-blk-1",
+                    "stage": "plan",
+                    "files_changed": [],
+                    "tests_run": [],
+                    "failure": "Wrong target repo: targets kube-lvl47, not ansible",
+                    "options": ["Re-spawn in kube-lvl47", "Cancel lane"],
+                    "recommended": "Re-spawn in kube-lvl47",
+                    "risk": "low",
+                    "needs_human": True,
+                }),
+                encoding="utf-8",
+            )
+            ctl.record_escalation(
+                f"Intake blocked: {lane.lane_id}",
+                body="Wrong target repo: targets kube-lvl47, not ansible",
+                sound="request",
+                lane_id=lane.lane_id,
+            )
+            herdr.notification_show(
+                f"Intake blocked: {lane.lane_id}",
+                body="Wrong target repo: targets kube-lvl47, not ansible",
+                sound="request",
+            )
+            cur = ledger.get_lane(lane.lane_id)
+            assert cur is not None
+            updated = ctl.process_lane(cur, agent_statuses={lane.brain_pane: "idle"})
+            self.assertEqual(updated.status, "NEEDS_USER")
+            self.assertEqual(updated.ceo_wakes, 1)
+            self.assertEqual(updated.human_escalations, 1)
+            self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=lane.lane_id)), 1)
+            self.assertEqual(len([c for c in herdr.calls if c[0] == "notification_show"]), 1)
+
+    def test_resume_on_await_intake_resets_status_unlinks_questions_and_resolves_alerts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-intake-res-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, _herdr = self._make_ctl(base)
+
+            lane = ctl.spawn(repo, "in-res-1", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+            qpath = factory_dir(lane.worktree_path) / "intake_questions.json"
+            qpath.write_text(
+                json.dumps({"stage": "plan", "summary": "Confirm acceptance criteria", "questions": ["Scope?"]}),
+                encoding="utf-8",
+            )
+            await_lane = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle"})
+            self.assertEqual(await_lane.status, "AWAIT_INTAKE")
+            self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=lane.lane_id)), 1)
+
+            res = ctl.resume(lane.lane_id)
+            self.assertEqual(res["lane"]["status"], "RUN")
+            self.assertIsNone(res["lane"]["blocker_summary"])
+            self.assertFalse(qpath.exists())
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane.lane_id), [])
+            resolved = [a for a in ledger.list_alerts(open_only=False, lane_id=lane.lane_id) if a.resolved_by == "lane_resumed"]
+            self.assertEqual(len(resolved), 1)
+
+    def test_fresh_controller_after_watch_restart_clears_await_intake_on_working(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-intake-restart-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl1, ledger, _herdr1 = self._make_ctl(base)
+
+            lane = ctl1.spawn(repo, "in-rst-1", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+            qpath = factory_dir(lane.worktree_path) / "intake_questions.json"
+            qpath.write_text(
+                json.dumps({"stage": "plan", "summary": "Confirm scope", "questions": ["Scope?"]}),
+                encoding="utf-8",
+            )
+            await_lane = ctl1.process_lane(lane, agent_statuses={lane.brain_pane: "idle"})
+            self.assertEqual(await_lane.status, "AWAIT_INTAKE")
+            self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=lane.lane_id)), 1)
+
+            jev2, sink2 = _make_stub_jev({})
+            ctl2 = FactoryController(
+                ledger=ledger,
+                herdr=FakeHerdr(),
+                jev=FactoryJevRouter(jev_client=jev2, sink=sink2),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            cleared = ctl2.process_lane(await_lane, agent_statuses={lane.brain_pane: "working"})
+            self.assertEqual(cleared.status, "RUN")
+            self.assertIsNone(cleared.blocker_summary)
+            self.assertFalse(qpath.exists())
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane.lane_id), [])
+
+    def test_three_pane_brain_working_clears_await_intake_with_leftover_questions(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-intake-3p-clr-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, _herdr = self._make_ctl(base)
+
+            lane = ctl.spawn(repo, "in-3p-clr", title="temp", lanes_opt="3", worktree_base_dir=wt_dir)
+            qpath = factory_dir(lane.worktree_path) / "intake_questions.json"
+            qpath.write_text(
+                json.dumps({"stage": "plan", "summary": "Clarify target env", "questions": ["Bay or Vas?"]}),
+                encoding="utf-8",
+            )
+            await_lane = ctl.process_lane(lane, agent_statuses={lane.orch_pane: "idle", lane.brain_pane: "idle"})
+            self.assertEqual(await_lane.status, "AWAIT_INTAKE")
+            self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=lane.lane_id)), 1)
+
+            cleared = ctl.process_lane(await_lane, agent_statuses={lane.orch_pane: "idle", lane.brain_pane: "working"})
+            self.assertEqual(cleared.status, "RUN")
+            self.assertIsNone(cleared.blocker_summary)
+            self.assertFalse(qpath.exists())
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane.lane_id), [])
+
+    def test_enter_await_intake_preserves_richer_needs_user_summary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-intake-rich-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, _herdr = self._make_ctl(base)
+
+            lane = ctl.spawn(repo, "in-rich-1", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+            ctl.record_escalation(
+                f"Intake questions: {lane.lane_id}",
+                body="Specific intake question from agent",
+                sound="request",
+                lane_id=lane.lane_id,
+            )
+            cur = ledger.get_lane(lane.lane_id)
+            assert cur is not None
+            self.assertEqual(cur.status, "NEEDS_USER")
+            self.assertEqual(cur.blocker_summary, "Specific intake question from agent")
+
+            await_lane = ctl.process_lane(cur, agent_statuses={lane.brain_pane: "blocked"})
+            self.assertEqual(await_lane.status, "AWAIT_INTAKE")
+            self.assertEqual(await_lane.blocker_summary, "Specific intake question from agent")
 
 
 if __name__ == "__main__":

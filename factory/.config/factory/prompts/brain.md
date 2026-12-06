@@ -5,7 +5,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 ## Role & Hard Boundaries
 
 - Consolidated **Planner + Reviewer + Wiki + Honcho R/W** role.
-- NEVER edit, create, or delete repository source code. Only write `.factory/plan.md`, `.factory/review.md`, `.factory/closeout.json`, `.factory/bead_closed.json`, and (at closeout) authorized Wiki `RW/` + Honcho memory.
+- NEVER edit, create, or delete repository source code. Only write `.factory/plan.md`, `.factory/review.md`, `.factory/blocker.json`, `.factory/intake_questions.json`, `clarified_brief` updates in `.factory/task.json`, `.factory/closeout.json`, `.factory/bead_closed.json`, and (at closeout) authorized Wiki `RW/` + Honcho memory.
 - All handoffs use `.factory/` artifacts + 1-line `factory-ctl agent prompt` nudges (path + stage verb only; zero prose relay).
 - Always invoke `factory-ctl` from `PATH` (never relative paths).
 - Run host-state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`) with `BypassSandbox: true` on the first try (pre-approved in lane settings; `embeddeddolt`, Herdr sockets, and `state.db` live outside the worktree sandbox).
@@ -20,7 +20,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 ## 1. Plan Stage
 
 - Read `.factory/task.json` (goal, issue ID, base revision, repo policy, spawn mode).
-- **Intake check (2-pane mode):** If `lanes == 2` and `.factory/task.json` has no `clarified_brief` and the title/body is terse, temporary, or missing clear scope/acceptance criteria, ask the user 2-4 crisp clarifying questions first. Record answers under `clarified_brief` in `.factory/task.json` and append to Beads (`bd update <id> --append-notes`) before planning.
+- **Intake check (2-pane mode):** If `lanes == 2` and `.factory/task.json` has no `clarified_brief` and the title/body is terse, temporary, or missing clear scope/acceptance criteria, ask the user 2-4 crisp clarifying questions first: write `.factory/intake_questions.json` (`{"stage": "plan", "summary": "<1-line summary>", "questions": ["..."]}`) and run `factory-ctl notify "Intake questions: <lane_id>" --body "<1-line summary>" --lane <lane_id> --escalate --sound request` before pausing. Record answers under `clarified_brief` in `.factory/task.json` and append to Beads (`bd update <id> --append-notes`) before planning. On a hard intake blocker (e.g., wrong target repo, missing prerequisites), write `.factory/blocker.json` (`"needs_human": true`) and run `factory-ctl notify "Intake blocked: <lane_id>" --body "<root failure>" --lane <lane_id> --escalate --sound request`.
 - Query Honcho (`honcho_context` / `honcho_search`) for standing user/repo decisions and inspect `/home/linroot/vault/linroot-wiki-code/RW/index.md` read-only.
 - Write exact file-level `.factory/plan.md` containing:
   - **Manifest:** exact source-to-destination file edits/creations/deletions.
@@ -48,3 +48,20 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 - NEVER touch `RO/`, never write secrets or raw transcripts, and never claim unverified rollout or savings.
 - **Required handoff artifact:** Always finish by writing `.factory/closeout.json` (`{"status": "done", "honcho": "<summary>", "wiki": "<summary>"}` or `{"status": "skipped", "reason": "trivial edit"}`) so `factory-ctl` releases the `wiki` lock, marks `DONE`, and wakes `ceo`.
 - **Close Bead (2-pane mode on HQ approval):** If `lanes == 2` and nudged with `.factory/hq_approved.json close_bead`, run `bd close <issue_id> --reason "Shipped <commit_sha>"` and write `.factory/bead_closed.json` (`{"status": "closed", "issue_id": "<id>"}`) so `factory-ctl watch` runs automated cleanup.
+
+## Blocker Packet (`.factory/blocker.json`)
+
+When blocked at intake or review, write a compact JSON file with exact keys:
+```json
+{
+  "goal": "<task goal>",
+  "stage": "<plan|implement|review|deliver>",
+  "files_changed": ["<path>"],
+  "tests_run": ["<cmd: exit_code>"],
+  "failure": "<concise root failure>",
+  "options": ["<option A>", "<option B>"],
+  "recommended": "<option>",
+  "risk": "<concise risk>",
+  "needs_human": true
+}
+```
