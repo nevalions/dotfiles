@@ -11,7 +11,7 @@ import subprocess
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from .beads import BeadIssue, _extract_issue_list, _extract_json, _issue_from_dict
+from .beads import BeadIssue, list_labeled_ready_beads
 from .fleet import RemoteHostSnapshot, run_remote_factory_json, split_machine_key
 from .ledger import EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
 
@@ -224,42 +224,6 @@ def is_in_quiet_hours(quiet_hours: tuple[int, int] | None, *, now_hour: int | No
     return hour >= start_h or hour < end_h
 
 
-def list_labeled_ready_beads(
-    repo_root: str | Path,
-    label: str,
-    *,
-    timeout: float = 10.0,
-) -> list[BeadIssue]:
-    """Query open/ready beads in `repo_root` carrying `label`."""
-    root_path = Path(repo_root).expanduser()
-    try:
-        resolved = root_path.resolve()
-    except OSError:
-        resolved = root_path
-    repo_name = resolved.name or str(resolved)
-    repo_path = str(resolved)
-    try:
-        proc = subprocess.run(
-            ["bd", "ready", "--label", label, "--limit", "20", "--json"],
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if proc.returncode != 0:
-        return []
-    parsed = _extract_json(proc.stdout)
-    issues: list[BeadIssue] = []
-    for item in _extract_issue_list(parsed):
-        if not item.get("id"):
-            continue
-        issues.append(_issue_from_dict(item, repo=repo_name, repo_path=repo_path))
-    return issues
-
-
 def _repo_matches_allowlist(candidate: ProactiveCandidate, allow_repos: tuple[str, ...]) -> bool:
     if not allow_repos:
         return False
@@ -424,9 +388,15 @@ def gather_proactive_candidates(
         if not snap.ok:
             continue
         rb = snap.beads_snapshot or {}
+        remote_labeled_map = (rb.get("labeled_issues") or {}).get(auto_spawn_label) or {}
         for issue in rb.get("issues") or []:
             if not isinstance(issue, BeadIssue):
                 continue
+            repo_labeled_ids = set(remote_labeled_map.get(issue.repo_path) or ())
+            if not repo_labeled_ids:
+                _, raw_rpath = split_machine_key(issue.repo_path)
+                repo_labeled_ids = set(remote_labeled_map.get(raw_rpath) or ())
+            remote_labels: tuple[str, ...] = (auto_spawn_label,) if issue.id in repo_labeled_ids else ()
             out.append(
                 ProactiveCandidate(
                     issue_id=issue.id,
@@ -436,7 +406,7 @@ def gather_proactive_candidates(
                     repo=issue.repo,
                     repo_path=issue.repo_path,
                     machine=snap.machine,
-                    labels=(),
+                    labels=remote_labels,
                     created_at=issue.created_at,
                     updated_at=issue.updated_at,
                 )

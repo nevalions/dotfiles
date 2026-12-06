@@ -298,6 +298,42 @@ def list_open_beads(
     return (issues, None)
 
 
+def list_labeled_ready_beads(
+    repo_root: str | Path,
+    label: str,
+    *,
+    timeout: float = 10.0,
+) -> list[BeadIssue]:
+    """Query open/ready beads in `repo_root` carrying `label`."""
+    root_path = Path(repo_root).expanduser()
+    try:
+        resolved = root_path.resolve()
+    except OSError:
+        resolved = root_path
+    repo_name = resolved.name or str(resolved)
+    repo_path = str(resolved)
+    try:
+        proc = subprocess.run(
+            ["bd", "ready", "--label", label, "--limit", "20", "--json"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    parsed = _extract_json(proc.stdout)
+    issues: list[BeadIssue] = []
+    for item in _extract_issue_list(parsed):
+        if not item.get("id"):
+            continue
+        issues.append(_issue_from_dict(item, repo=repo_name, repo_path=repo_path))
+    return issues
+
+
 def _parse_int(raw_val: Any, default: int = 0) -> int:
     if raw_val is None:
         return default

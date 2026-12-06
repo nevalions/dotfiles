@@ -12,7 +12,13 @@ import subprocess
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from .beads import BeadDetail, BeadIssue, collect_local_beads, discover_local_bead_repos
+from .beads import (
+    BeadDetail,
+    BeadIssue,
+    collect_local_beads,
+    discover_local_bead_repos,
+    list_labeled_ready_beads,
+)
 from .herdr_backends import HerdrError, run_cli
 from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot, resolve_lane_progress
@@ -565,6 +571,8 @@ def build_local_snapshot(
     pending_ceo_packets: Sequence[Mapping[str, Any]] = (),
     include_beads: bool = True,
     beads_repos: Sequence[Path] | None = None,
+    auto_spawn_label: str = "auto-factory",
+    labeled_reader: Callable[[str | Path, str], list[BeadIssue]] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Serialize this machine's Factory state into a compact JSON snapshot for Master HQ."""
@@ -593,6 +601,7 @@ def build_local_snapshot(
         "issues": [],
         "status_counts": {},
         "errors": {},
+        "labeled_issues": {},
     }
     if include_beads:
         if beads_repos is None:
@@ -601,6 +610,14 @@ def build_local_snapshot(
         else:
             repos = list(beads_repos)
         snap = collect_local_beads(repos)
+        reader = labeled_reader or list_labeled_ready_beads
+        labeled_map: dict[str, list[str]] = {}
+        lbl = str(auto_spawn_label or "").strip()
+        if lbl:
+            for rpath in snap.get("repo_paths") or []:
+                found = reader(str(rpath), lbl)
+                if found:
+                    labeled_map[str(rpath)] = sorted({b.id for b in found if b.id})
         beads_payload = {
             "repos_scanned": snap.get("repos_scanned", 0),
             "repos_with_beads": snap.get("repos_with_beads", 0),
@@ -608,6 +625,7 @@ def build_local_snapshot(
             "status_counts": dict(snap.get("status_counts") or {}),
             "errors": dict(snap.get("errors") or {}),
             "issues": [asdict(issue) for issue in (snap.get("issues") or [])],
+            "labeled_issues": {lbl: labeled_map} if (lbl and labeled_map) else {},
         }
 
     return {
@@ -673,6 +691,21 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
     errors_map: dict[str, str] = {}
     for k, v in (raw_beads.get("errors") or {}).items():
         errors_map[f"{machine}:{k}"] = str(v)
+    labeled_issues_out: dict[str, dict[str, list[str]]] = {}
+    raw_labeled = raw_beads.get("labeled_issues") or {}
+    if isinstance(raw_labeled, Mapping):
+        for lbl_name, repo_map in raw_labeled.items():
+            if not lbl_name or not isinstance(repo_map, Mapping):
+                continue
+            qual_map: dict[str, list[str]] = {}
+            for rpath, id_list in repo_map.items():
+                if not rpath or not isinstance(id_list, (list, tuple)):
+                    continue
+                cleaned_ids = [str(i).strip() for i in id_list if str(i or "").strip()]
+                if cleaned_ids:
+                    qual_map[qualify_machine_key(machine, str(rpath))] = cleaned_ids
+            if qual_map:
+                labeled_issues_out[str(lbl_name)] = qual_map
     beads_snapshot = {
         "repos_scanned": int(raw_beads.get("repos_scanned") or 0),
         "repos_with_beads": int(raw_beads.get("repos_with_beads") or 0),
@@ -680,6 +713,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         "status_counts": dict(raw_beads.get("status_counts") or {}),
         "errors": errors_map,
         "issues": issues,
+        "labeled_issues": labeled_issues_out,
     }
 
     packets: list[dict[str, Any]] = []

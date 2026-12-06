@@ -865,6 +865,51 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
         self.assertIsNotNone(hooks["remote_release_action_fn"])
         self.assertIsNotNone(hooks["agent_statuses_fn"])
 
+    def test_remote_snapshot_propagates_auto_factory_labels_to_master_proactive(self) -> None:
+        worker_ledger = FactoryLedger(db_path=Path(self._tmp.name) / "worker-lbl.db")
+        kube_path = Path("/home/linroot/code/kube-lvl47")
+        issue = BeadIssue(
+            id="kube-ren1",
+            title="[renovate] nevalions/kube-lvl47#720: cryptography patch",
+            status="open",
+            priority=2,
+            repo="kube-lvl47",
+            repo_path=str(kube_path),
+        )
+        fake_local_beads = {
+            "repos_scanned": 1,
+            "repos_with_beads": 1,
+            "repo_paths": [str(kube_path)],
+            "status_counts": {"open": 1},
+            "errors": {},
+            "issues": [issue],
+        }
+        with mock.patch.object(fleet, "collect_local_beads", return_value=fake_local_beads):
+            raw_snap = build_local_snapshot(
+                worker_ledger,
+                cfg=FleetConfig(role="worker", host_name="archlinux", master="bay-claw"),
+                include_beads=True,
+                beads_repos=[kube_path],
+                labeled_reader=lambda rpath, lbl: [issue] if lbl == "auto-factory" else [],
+            )
+        remote_snap = deserialize_remote_snapshot("archlinux", raw_snap)
+        cands = proactive.gather_proactive_candidates(
+            {"repo_paths": [], "issues": []},
+            [remote_snap],
+            auto_spawn_label="auto-factory",
+        )
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0].machine, "archlinux")
+        self.assertEqual(cands[0].labels, ("auto-factory",))
+        plan = evaluate_proactive_tick(
+            ProactiveConfig(enabled=True, mode="propose_and_labeled", allow_repos=("kube-lvl47",), max_auto_lanes=2),
+            candidates=cands,
+            lanes=[],
+        )
+        self.assertEqual(len(plan.spawn_actions), 1)
+        self.assertEqual(plan.spawn_actions[0].issue_id, "kube-ren1")
+        self.assertEqual(plan.spawn_actions[0].machine, "archlinux")
+
 
 if __name__ == "__main__":
     unittest.main()
