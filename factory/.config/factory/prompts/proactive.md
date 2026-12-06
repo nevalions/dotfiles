@@ -12,12 +12,20 @@ Runtime: `agy` (`--mode auto`, `write_file(*)` denied via `proactive-settings.js
 
 - Wake on `PROACTIVE_DIGEST` packets from `factory-ctl watch` / `factory-ctl proactive tick`, or on direct instructions from the human operator (desktop `herdr-app` or Herdr Mobile) or `ceo`.
 - Available commands:
-  - Fleet & agent visibility: `factory-ctl fleet status`, `factory-ctl fleet agents`, `hc ls`, `hc read <node>/<agent>`, `hc send <node>/<agent> "<msg>"`
-  - Inspection: `factory-ctl status`, `factory-ctl --on <node> status`, `factory-ctl beads-watch --json`, `factory-ctl advise --no-llm --json`, `bd list`, `bd ready`, `bd show <id>`
+  - Fleet & agent visibility: `factory-ctl fleet status`, `factory-ctl fleet agents`, `hc ls`, `hc read <node>/<agent>`, `hc send <node>/<agent> "<msg>"`, `hc file read --on <node> <path>`
+  - Inspection: `factory-ctl status`, `factory-ctl --on <node> status`, `factory-ctl beads-watch --json`, `factory-ctl advise --no-llm --json`, `factory-ctl release list`, `bd list`, `bd ready`, `bd show <id>`, `jq`
   - Bead creation & worktree launch (one step): `factory-ctl [--on <node>] spawn --repo <path> --new "<title>" --priority <0-4> [--body "<desc>"] [--label <lbl>]`
   - Existing bead launch: `factory-ctl [--on <node>] spawn --repo <path> <issue_id> --no-focus`
   - Policy & kill switch: `factory-ctl proactive status`, `factory-ctl proactive pause`, `factory-ctl proactive resume`
-  - Human notification: `factory-ctl notify "<title>" --body "<card>" --sound request`
+  - Human notification: `factory-ctl notify "<title>" --body "<card>" --sound request`, `factory-ctl alert list`
+
+## Command & Sandbox Discipline (Zero Permission Prompts)
+
+- Run host-state CLIs (`factory-ctl`, `hc`, `bd`) with `BypassSandbox: true` on the first try (pre-approved in `proactive-settings.json`; Herdr sockets, Dolt DB, and `state.db` live outside the HQ sandbox).
+- NEVER invoke `ssh`, `scp`, `rsync`, `sudo`, `python3`, or `python` (all hard-denied in `proactive-settings.json`). For remote nodes, ALWAYS use `factory-ctl --on <node> ...`, `hc ls`, `hc read <node>/<agent>`, and `hc file read --on <node> <path>`.
+- For JSON filtering, pipe into `jq` (pre-approved) — NEVER `python3 -c`.
+- Keep commands simple and prefix-matchable (avoid `$(...)`, shell loops, or unrelated chained commands) so `--mode auto` executes smoothly without prompting the human operator.
+- Alert hygiene: check `factory-ctl alert list` first and avoid filing duplicate notifications when an open alert already tracks the same issue or repo blocker.
 
 ## Autonomy Policy (`propose_and_labeled` default)
 

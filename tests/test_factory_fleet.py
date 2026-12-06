@@ -638,6 +638,46 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
         self.assertEqual(parsed.priority, 1)
         self.assertEqual(parsed.label, ["auto-factory"])
 
+    def test_hq_and_proactive_settings_auto_permissions_and_hard_denies(self) -> None:
+        ledger = FactoryLedger(db_path=self.tmp_path / "perms.db")
+        hq_dir = (self.tmp_path / "hq-perms").resolve()
+        hq_dir.mkdir(parents=True, exist_ok=True)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=HerdrClient(dry_run=True),
+            dry_run=True,
+            prompts_dir=Path(__file__).resolve().parents[1] / "factory" / ".config" / "factory" / "prompts",
+        )
+        ceo_cfg = json.loads(ctl._write_ceo_settings(hq_dir).read_text(encoding="utf-8"))
+        pro_cfg = json.loads(ctl._write_proactive_settings(hq_dir).read_text(encoding="utf-8"))
+
+        for name, cfg in (("ceo", ceo_cfg), ("proactive", pro_cfg)):
+            self.assertIn(str(hq_dir), cfg.get("trustedWorkspaces", []), f"{name} missing trustedWorkspaces")
+            self.assertTrue(cfg.get("allowNonWorkspaceAccess"))
+            allow = cfg["permissions"]["allow"]
+            deny = cfg["permissions"]["deny"]
+            for expected_allow in (
+                "command(factory-ctl --on)",
+                "command(factory-ctl beads-watch)",
+                "command(factory-ctl advise)",
+                "command(factory-ctl release)",
+                "command(hc file read)",
+                "command(jq)",
+                "command(rg)",
+            ):
+                self.assertIn(expected_allow, allow, f"{name} missing allow rule {expected_allow}")
+            for expected_deny in (
+                "write_file(*)",
+                "command(ssh)",
+                "command(scp)",
+                "command(rsync)",
+                "command(sudo)",
+                "command(python3)",
+                "command(python)",
+                "command(git push)",
+            ):
+                self.assertIn(expected_deny, deny, f"{name} missing deny rule {expected_deny}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -104,6 +104,12 @@ HERDR_APP_DENY_RULES: tuple[str, ...] = (
 
 CEO_HARD_DENY: tuple[str, ...] = (
     "write_file(*)",
+    "command(ssh)",
+    "command(scp)",
+    "command(rsync)",
+    "command(sudo)",
+    "command(python3)",
+    "command(python)",
     "command(git commit)",
     "command(git push)",
     "command(git reset)",
@@ -528,7 +534,11 @@ class FactoryController:
             "deny": _expand_rules([*tpl["deny"], *CEO_HARD_DENY], mapping),
             "allow": _expand_rules([*tpl["allow"], *HERDR_APP_ALLOW_RULES, *proactive_extra_allow], mapping),
         }
+        ask_rules = _expand_rules(tpl["ask"], mapping)
+        if ask_rules:
+            perms["ask"] = ask_rules
         settings = {
+            "trustedWorkspaces": [str(hq_dir), str(worktrees_dir), str(config_dir)],
             "allowNonWorkspaceAccess": True,
             "permissions": perms,
         }
@@ -945,6 +955,8 @@ class FactoryController:
             str(settings_path),
             "--add-dir",
             str(self.prompts_dir.parent),
+            "--add-dir",
+            str(Path.home() / ".herdr/worktrees"),
         ] if kind == "agy" else []
         blocked = False
         try:
