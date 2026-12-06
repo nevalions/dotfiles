@@ -272,7 +272,7 @@ def build_remote_exec_argv(
     timeout_s: float = 60.0,
     cwd: str | None = None,
 ) -> list[str]:
-    """Build the `hc exec --on <machine> ... -- factory-ctl ...` argv."""
+    """Build the `hc exec --on <machine> ...` argv, ensuring `$HOME/.local/bin` is on remote PATH."""
     clamped_timeout = max(1, min(600, int(round(timeout_s))))
     cmd = [
         hc_binary,
@@ -288,7 +288,16 @@ def build_remote_exec_argv(
     ]
     if cwd:
         cmd.extend(["--cwd", cwd])
-    cmd.extend(["--", remote_factory_bin, *factory_argv])
+    cmd.extend(
+        [
+            "--",
+            "sh",
+            "-c",
+            f'PATH="$HOME/.local/bin:$HOME/.gemini/antigravity-cli/bin:$PATH"; export PATH; exec {remote_factory_bin} "$@"',
+            "_",
+            *factory_argv,
+        ]
+    )
     return cmd
 
 
@@ -887,6 +896,85 @@ def relay_ceo_packet_to_master(
         return (True, target_addr)
     except Exception as exc:
         return (False, f"hc send to {target_addr} failed: {exc}")
+
+
+def list_fleet_agents(
+    *,
+    hc_binary: str = "hc",
+    include_shells: bool = False,
+    run_fn: Callable[[list[str], float | None], Any] | None = None,
+) -> list[dict[str, Any]]:
+    """List live agents (and optionally all terminals) across local and connected `hc` machines."""
+    try:
+        if run_fn is not None:
+            raw = run_fn([hc_binary, "ls", "--json"], 5.0)
+        else:
+            raw = run_cli([hc_binary, "ls", "--json"], timeout=5.0, parse_json=True)
+    except (HerdrError, OSError):
+        return []
+
+    terminals = raw.get("terminals") if isinstance(raw, dict) else None
+    if not isinstance(terminals, list):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for item in terminals:
+        if not isinstance(item, dict):
+            continue
+        addr = str(item.get("address") or "").strip()
+        if not addr:
+            continue
+        labels = item.get("labels") if isinstance(item.get("labels"), dict) else {}
+        role = str(labels.get("factory.agent") or "").strip()
+        kind = str(labels.get("factory.kind") or item.get("agent") or "").strip()
+        raw_status = item.get("status")
+        status = (
+            str(raw_status.get("state") or "")
+            if isinstance(raw_status, dict)
+            else (str(raw_status) if raw_status else "")
+        )
+        name = role or str(item.get("name") or "").strip()
+        if not include_shells and not (role or kind or status):
+            continue
+        if "/" in addr:
+            machine, local_addr = addr.split("/", 1)
+        else:
+            machine, local_addr = ("local", addr)
+        out.append(
+            {
+                "address": addr,
+                "local_address": local_addr,
+                "machine": machine,
+                "name": name or local_addr,
+                "role": role,
+                "kind": kind or "shell",
+                "status": status or str(item.get("state") or "live"),
+                "space": str(labels.get("herdr.space") or ""),
+                "cwd": str(item.get("cwd") or ""),
+            }
+        )
+    out.sort(key=lambda a: ("" if a["machine"] == "local" else a["machine"], a["name"], a["address"]))
+    return out
+
+
+def format_fleet_agents_text(agents: Sequence[Mapping[str, Any]]) -> str:
+    """Render a compact table of addressable agents across local and connected nodes."""
+    if not agents:
+        return "(no live agents found)"
+    rows = [
+        f"MACHINE          ADDRESS              NAME                   KIND        STATUS     CWD",
+        f"{'-' * 98}",
+    ]
+    for ag in agents:
+        rows.append(
+            f"{str(ag.get('machine') or 'local')[:16]:<16} "
+            f"{str(ag.get('address') or '')[:20]:<20} "
+            f"{str(ag.get('name') or '')[:22]:<22} "
+            f"{str(ag.get('kind') or '')[:11]:<11} "
+            f"{str(ag.get('status') or '')[:10]:<10} "
+            f"{str(ag.get('cwd') or '')[:32]}"
+        )
+    return "\n".join(rows)
 
 
 def format_fleet_status_text(

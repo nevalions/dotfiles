@@ -20,7 +20,7 @@ FACTORY_CTL_PATH = DOTFILES_ROOT / "factory" / ".local" / "bin" / "factory-ctl"
 if str(FACTORY_CFG_DIR) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG_DIR))
 
-from lib import dashboard, fleet, herdr_backends  # noqa: E402
+from lib import dashboard, fleet, herdr_backends, proactive  # noqa: E402
 from lib.beads import BeadIssue  # noqa: E402
 from lib.controller import FactoryController  # noqa: E402
 from lib.fleet import (  # noqa: E402
@@ -31,11 +31,22 @@ from lib.fleet import (  # noqa: E402
     collect_fleet_snapshots,
     deserialize_remote_snapshot,
     discover_hc_machines,
+    format_fleet_agents_text,
     format_fleet_status_text,
+    list_fleet_agents,
     load_fleet_config,
     merge_beads_snapshots,
     relay_ceo_packet_to_master,
     save_fleet_config,
+)
+from lib.proactive import (  # noqa: E402
+    ProactiveCandidate,
+    ProactiveConfig,
+    evaluate_proactive_tick,
+    execute_proactive_plan,
+    is_in_quiet_hours,
+    load_proactive_config,
+    save_proactive_config,
 )
 from lib.herdr_backends import HerdrAppBackend, HerdrError, detect_herdr_backend  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
@@ -434,12 +445,198 @@ class TestFleetCoordination(unittest.TestCase):
 
         exec_argv = build_remote_exec_argv("asus-nix", ["status", "--json"])
         self.assertEqual(exec_argv[:4], ["hc", "exec", "--on", "asus-nix"])
-        self.assertEqual(exec_argv[-3:], ["--", "factory-ctl", "status", "--json"][-3:])
+        self.assertEqual(exec_argv[-3:], ["_", "status", "--json"])
+        self.assertIn("exec factory-ctl", exec_argv[-4])
 
         cfg_path = self.tmp_path / "cli-fleet.json"
         rc = ctl_mod.main(["fleet", "init", "--role", "master", "--host-name", "archlinux", "--config", str(cfg_path)])
         self.assertEqual(rc, 0)
         self.assertTrue(cfg_path.is_file())
+
+
+class TestProactiveAndMeshFeatures(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp_path = Path(self._tmp.name)
+
+    def test_proactive_config_save_load_pause_and_quiet_hours(self) -> None:
+        cfg_path = self.tmp_path / "proactive.json"
+        save_proactive_config(
+            ProactiveConfig(
+                enabled=True,
+                paused=False,
+                mode="propose_and_labeled",
+                auto_spawn_label="auto-factory",
+                allow_repos=("dotfiles",),
+                max_auto_lanes=2,
+                quiet_hours=(23, 7),
+            ),
+            config_path=cfg_path,
+        )
+        loaded = load_proactive_config(config_path=cfg_path, env={})
+        self.assertTrue(loaded.enabled)
+        self.assertFalse(loaded.paused)
+        self.assertEqual(loaded.mode, "propose_and_labeled")
+        self.assertEqual(loaded.quiet_hours, (23, 7))
+        self.assertTrue(is_in_quiet_hours((23, 7), now_hour=1))
+        self.assertFalse(is_in_quiet_hours((23, 7), now_hour=14))
+
+        env_paused = load_proactive_config(config_path=cfg_path, env={"FACTORY_PROACTIVE_PAUSED": "1"})
+        self.assertTrue(env_paused.paused)
+
+    def test_evaluate_proactive_tick_propose_and_labeled_mode(self) -> None:
+        cfg = ProactiveConfig(
+            enabled=True,
+            paused=False,
+            mode="propose_and_labeled",
+            auto_spawn_label="auto-factory",
+            max_auto_lanes=2,
+            max_proposals_per_tick=2,
+        )
+        candidates = [
+            ProactiveCandidate(
+                issue_id="dotfiles-1",
+                title="Auto task",
+                priority=1,
+                status="open",
+                repo="dotfiles",
+                repo_path="/home/linroot/dotfiles",
+                labels=("auto-factory",),
+            ),
+            ProactiveCandidate(
+                issue_id="dotfiles-2",
+                title="Propose task",
+                priority=1,
+                status="open",
+                repo="dotfiles",
+                repo_path="/home/linroot/dotfiles",
+                labels=(),
+            ),
+            ProactiveCandidate(
+                issue_id="dotfiles-3",
+                title="Low prio task",
+                priority=4,
+                status="open",
+                repo="dotfiles",
+                repo_path="/home/linroot/dotfiles",
+                labels=(),
+            ),
+        ]
+        plan = evaluate_proactive_tick(cfg, candidates=candidates, lanes=[])
+        self.assertFalse(plan.skipped)
+        self.assertEqual([c.issue_id for c in plan.spawn_actions], ["dotfiles-1"])
+        self.assertEqual([c.issue_id for c in plan.proposals], ["dotfiles-2"])
+
+        paused_plan = evaluate_proactive_tick(
+            ProactiveConfig(enabled=True, paused=True),
+            candidates=candidates,
+            lanes=[],
+        )
+        self.assertTrue(paused_plan.skipped)
+        self.assertEqual(paused_plan.skip_reason, "paused")
+
+        propose_only = evaluate_proactive_tick(
+            ProactiveConfig(enabled=True, mode="propose"),
+            candidates=candidates,
+            lanes=[],
+        )
+        self.assertEqual(propose_only.spawn_actions, ())
+        self.assertEqual([c.issue_id for c in propose_only.proposals], ["dotfiles-1", "dotfiles-2"])
+
+    def test_execute_proactive_plan_spawns_and_deduplicates(self) -> None:
+        ledger = FactoryLedger(db_path=self.tmp_path / "proactive.db")
+        cfg = ProactiveConfig(enabled=True, mode="propose_and_labeled", max_auto_lanes=2)
+        c1 = ProactiveCandidate(
+            issue_id="dotfiles-a",
+            title="Auto labeled",
+            priority=1,
+            status="open",
+            repo="dotfiles",
+            repo_path="/home/linroot/dotfiles",
+            labels=("auto-factory",),
+        )
+        c2 = ProactiveCandidate(
+            issue_id="dotfiles-b",
+            title="Needs human review",
+            priority=2,
+            status="open",
+            repo="dotfiles",
+            repo_path="/home/linroot/dotfiles",
+            labels=(),
+        )
+        plan = evaluate_proactive_tick(cfg, candidates=[c1, c2], lanes=[])
+        spawned_calls: list[tuple[str, str]] = []
+        notified: list[str] = []
+        res = execute_proactive_plan(
+            plan,
+            ledger=ledger,
+            spawn_local_fn=lambda rp, iid: (spawned_calls.append((rp, iid)) or {"lane_id": iid}),
+            notify_agent_fn=lambda msg: (notified.append(msg) or True),
+        )
+        self.assertEqual(spawned_calls, [("/home/linroot/dotfiles", "dotfiles-a")])
+        self.assertEqual(len(notified), 1)
+        self.assertIn("PROACTIVE_DIGEST", notified[0])
+        self.assertEqual(len(res["spawned"]), 1)
+        self.assertEqual(len(res["proposed"]), 1)
+
+        # Second evaluation within cooldown skips already-spawned and already-proposed items.
+        plan2 = evaluate_proactive_tick(
+            cfg,
+            candidates=[c1, c2],
+            lanes=[],
+            recent_events=ledger.list_events(),
+        )
+        self.assertEqual(plan2.spawn_actions, ())
+        self.assertEqual(plan2.proposals, ())
+
+    def test_controller_up_proactive_and_localhost_standalone(self) -> None:
+        ledger = FactoryLedger(db_path=self.tmp_path / "standalone.db")
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=HerdrClient(dry_run=True),
+            dry_run=True,
+            fleet_config=FleetConfig(role="standalone", host_name="localhost-box"),
+            proactive_config=ProactiveConfig(enabled=True, mode="propose_and_labeled"),
+        )
+        res = ctl.up(hq_cwd=self.tmp_path / "hq")
+        self.assertEqual(res["action"], "started")
+        self.assertIn("proactive", res)
+        self.assertEqual(res["proactive"]["action"], "started")
+
+    def test_list_fleet_agents_cross_node_and_local_only(self) -> None:
+        fake_ls = {
+            "terminals": [
+                {"address": "t1", "name": "ceo", "labels": {"factory.agent": "ceo", "factory.kind": "agy", "herdr.space": "sp1"}, "status": {"state": "idle"}, "cwd": "/home/linroot"},
+                {"address": "t2", "name": "shell", "labels": {}, "status": None, "cwd": "/tmp"},
+                {"address": "archlinux/t7", "name": "build-1", "labels": {"factory.agent": "build-1", "factory.kind": "agy", "herdr.space": "sp9"}, "status": {"state": "working"}, "cwd": "/home/linroot/dotfiles"},
+            ]
+        }
+        agents = list_fleet_agents(run_fn=lambda _argv, _t: fake_ls)
+        self.assertEqual([a["address"] for a in agents], ["t1", "archlinux/t7"])
+        self.assertEqual(agents[0]["machine"], "local")
+        self.assertEqual(agents[1]["machine"], "archlinux")
+        text = format_fleet_agents_text(agents)
+        self.assertIn("archlinux/t7", text)
+        self.assertIn("build-1", text)
+
+    def test_proactive_cli_init_pause_resume_and_spawn_new_flag(self) -> None:
+        ctl_mod = _load_factory_ctl_module()
+        cfg_path = self.tmp_path / "proactive-cli.json"
+        self.assertEqual(
+            ctl_mod.main(["proactive", "init", "--mode", "propose_and_labeled", "--label", "auto-factory", "--config", str(cfg_path)]),
+            0,
+        )
+        self.assertEqual(ctl_mod.main(["proactive", "pause", "--config", str(cfg_path)]), 0)
+        self.assertTrue(load_proactive_config(config_path=cfg_path, env={}).paused)
+        self.assertEqual(ctl_mod.main(["proactive", "resume", "--config", str(cfg_path)]), 0)
+        self.assertFalse(load_proactive_config(config_path=cfg_path, env={}).paused)
+
+        parser = ctl_mod.build_parser()
+        parsed = parser.parse_args(["spawn", "--repo", "/tmp/repo", "--new", "Add endpoint", "--priority", "1", "--label", "auto-factory"])
+        self.assertEqual(parsed.new, "Add endpoint")
+        self.assertEqual(parsed.priority, 1)
+        self.assertEqual(parsed.label, ["auto-factory"])
 
 
 if __name__ == "__main__":

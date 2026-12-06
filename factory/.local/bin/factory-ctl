@@ -58,12 +58,20 @@ from lib.fleet import (  # noqa: E402
     build_local_snapshot,
     collect_fleet_snapshots,
     fetch_remote_bead_detail,
+    format_fleet_agents_text,
     format_fleet_status_text,
+    list_fleet_agents,
     load_fleet_config,
     run_remote_factory_ctl,
     run_remote_factory_json,
     save_fleet_config,
     split_machine_key,
+)
+from lib.proactive import (  # noqa: E402
+    ProactiveConfig,
+    VALID_PROACTIVE_MODES,
+    load_proactive_config,
+    save_proactive_config,
 )
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
@@ -188,7 +196,11 @@ def _prompt_new_bead(repo_root: Path) -> BeadIssue | None:
 
 def cmd_up(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
-    res = ctl.up(hq_cwd=args.cwd, worker=bool(getattr(args, "worker", False)))
+    res = ctl.up(
+        hq_cwd=args.cwd,
+        worker=bool(getattr(args, "worker", False)),
+        with_proactive=bool(getattr(args, "with_proactive", False)),
+    )
     print(json.dumps(res, indent=2))
     return 0
 
@@ -200,6 +212,23 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     repo_root = Path(policy.repo_root)
     title = args.title or ""
     body = args.body or ""
+    new_title = (getattr(args, "new", None) or "").strip()
+
+    if new_title:
+        if issue:
+            raise ValueError("Cannot combine --new/--create with an existing issue ID")
+        prio = max(0, min(4, int(getattr(args, "priority", 2))))
+        labels = list(getattr(args, "label", None) or ())
+        created = create_bead(
+            repo_root,
+            new_title,
+            description=body,
+            priority=prio,
+            labels=labels,
+        )
+        issue = created.id
+        title = title or created.title
+        body = body or created.description
 
     if not issue:
         beads = list_beads(repo_root)
@@ -1643,7 +1672,98 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             )
         return 0
 
+    if action == "agents":
+        agents = list_fleet_agents(include_shells=bool(getattr(args, "all", False)))
+        if args.json:
+            print(json.dumps({"agents": agents}, indent=2))
+        else:
+            print(format_fleet_agents_text(agents))
+        return 0
+
     raise RuntimeError(f"Unknown fleet subcommand: {action}")
+
+
+def cmd_proactive(args: argparse.Namespace) -> int:
+    action = args.proactive_cmd
+    cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
+    if action == "init":
+        existing = load_proactive_config(config_path=cfg_path)
+        mode = args.mode or existing.mode
+        if mode not in VALID_PROACTIVE_MODES:
+            raise ValueError(f"Unsupported proactive mode: {mode!r}")
+        quiet_hours = existing.quiet_hours
+        if getattr(args, "quiet_hours", None):
+            parts = str(args.quiet_hours).split("-", 1)
+            if len(parts) != 2:
+                raise ValueError("--quiet-hours must be START-END (e.g. 23-7)")
+            quiet_hours = (int(parts[0]) % 24, int(parts[1]) % 24)
+        allow_repos = tuple(args.allow_repo) if args.allow_repo is not None else existing.allow_repos
+        cfg = ProactiveConfig(
+            enabled=not bool(args.disabled),
+            paused=bool(args.paused),
+            mode=mode,
+            auto_spawn_label=(args.label or existing.auto_spawn_label).strip(),
+            allow_repos=allow_repos,
+            max_auto_lanes=int(args.max_auto_lanes) if args.max_auto_lanes is not None else existing.max_auto_lanes,
+            max_proposals_per_tick=int(args.max_proposals) if args.max_proposals is not None else existing.max_proposals_per_tick,
+            poll_interval_s=float(args.interval) if args.interval is not None else existing.poll_interval_s,
+            cooldown_seconds=float(args.cooldown) if args.cooldown is not None else existing.cooldown_seconds,
+            preferred_worker=(args.preferred_worker if args.preferred_worker is not None else existing.preferred_worker).strip(),
+            quiet_hours=quiet_hours,
+            model=(args.model or existing.model).strip(),
+        )
+        saved = save_proactive_config(cfg, config_path=cfg_path)
+        print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
+        return 0
+
+    if action in ("pause", "resume"):
+        existing = load_proactive_config(config_path=cfg_path)
+        cfg = ProactiveConfig(
+            enabled=existing.enabled,
+            paused=(action == "pause"),
+            mode=existing.mode,
+            auto_spawn_label=existing.auto_spawn_label,
+            allow_repos=existing.allow_repos,
+            max_auto_lanes=existing.max_auto_lanes,
+            max_proposals_per_tick=existing.max_proposals_per_tick,
+            poll_interval_s=existing.poll_interval_s,
+            cooldown_seconds=existing.cooldown_seconds,
+            preferred_worker=existing.preferred_worker,
+            quiet_hours=existing.quiet_hours,
+            model=existing.model,
+        )
+        saved = save_proactive_config(cfg, config_path=cfg_path)
+        print(json.dumps({"saved": str(saved), "paused": cfg.paused, "config": cfg.to_dict()}, indent=2))
+        return 0
+
+    if action == "status":
+        cfg = load_proactive_config(config_path=cfg_path)
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        recent = [
+            ev.to_dict()
+            for ev in ledger.list_events(since=time.time() - 86400)
+            if ev.kind in ("proactive_spawn", "proactive_proposal", "proactive_up")
+        ][-15:]
+        payload = {"config": cfg.to_dict(), "recent_events": recent}
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if action == "up":
+        ctl = _make_controller(args)
+        res = ctl.up_proactive(hq_cwd=args.cwd)
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if action == "tick":
+        cfg = load_proactive_config(config_path=cfg_path)
+        ctl = _make_controller(args)
+        ctl._explicit_proactive_config = cfg
+        ctl.proactive_config = cfg
+        res = ctl.tick_proactive(force=bool(args.force), dry_run=bool(args.dry_run))
+        print(json.dumps(res, indent=2))
+        return 0
+
+    raise RuntimeError(f"Unknown proactive subcommand: {action}")
 
 
 def cmd_alert(args: argparse.Namespace) -> int:
@@ -1699,12 +1819,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_up = sub.add_parser("up", help="Start factory-hq workspace with CEO + live board")
     p_up.add_argument("--cwd", help="Working directory for factory-hq")
     p_up.add_argument("--worker", action="store_true", help="Start headless worker watch pane without a local CEO")
+    p_up.add_argument("--with-proactive", action="store_true", help="Also ensure the factory-proactive coordinator space is running")
     p_up.set_defaults(func=cmd_up)
 
     p_sp = sub.add_parser("spawn", help="Pick or create a bead in the current repo and spawn a task worktree lane")
     p_sp.add_argument("first", nargs="?", help="Optional issue ID (or repo path when passing both repo and issue)")
     p_sp.add_argument("second", nargs="?", help="Optional issue ID when first arg is a repo path")
     p_sp.add_argument("--repo", help="Target git repository path (default: current directory)")
+    p_sp.add_argument("--new", "--create", dest="new", help="Create a new bead with this title and immediately spawn its separate worktree lane")
+    p_sp.add_argument("--priority", type=int, default=2, help="Priority 0-4 when creating a new bead with --new (default: 2)")
+    p_sp.add_argument("--label", action="append", default=None, help="Label to apply when creating a new bead with --new (repeatable)")
     p_sp.add_argument("--title", help="Override issue title")
     p_sp.add_argument("--body", help="Override issue body")
     p_sp.add_argument("--mode", default="auto", choices=("auto", "local-only", "commit-only", "pr", "deliver"))
@@ -2113,6 +2237,52 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_sn.add_argument("--no-beads", action="store_true", help="Omit local beads scan")
     p_fl_sn.add_argument("--config", default=None, help="Override path to fleet.json")
     p_fl_sn.set_defaults(func=cmd_fleet)
+
+    p_fl_ag = fl_sub.add_parser("agents", help="List addressable live agents across local and connected hc machines")
+    p_fl_ag.add_argument("--all", action="store_true", help="Include plain shells as well as active agents")
+    p_fl_ag.add_argument("--json", action="store_true")
+    p_fl_ag.set_defaults(func=cmd_fleet)
+
+    p_pr = sub.add_parser("proactive", help="Manage the Herdr-orchestrated proactive triage & dispatch agent")
+    pr_sub = p_pr.add_subparsers(dest="proactive_cmd", required=True)
+    p_pr_init = pr_sub.add_parser("init", help="Configure proactive policy in ~/.config/factory/proactive.json")
+    p_pr_init.add_argument("--mode", choices=("propose", "propose_and_labeled", "auto_spawn"), default=None)
+    p_pr_init.add_argument("--label", default=None, help="Auto-spawn bead label (default: auto-factory)")
+    p_pr_init.add_argument("--allow-repo", action="append", default=None, help="Repo name or path allowed for auto-spawn (repeatable)")
+    p_pr_init.add_argument("--max-auto-lanes", type=int, default=None, help="Max concurrent active lanes across fleet")
+    p_pr_init.add_argument("--max-proposals", type=int, default=None, help="Max proposals per tick")
+    p_pr_init.add_argument("--interval", type=float, default=None, help="Tick interval seconds (default: 300)")
+    p_pr_init.add_argument("--cooldown", type=float, default=None, help="Dedupe cooldown seconds (default: 3600)")
+    p_pr_init.add_argument("--preferred-worker", default=None, help="Optional preferred worker machine name")
+    p_pr_init.add_argument("--quiet-hours", default=None, help="Quiet hours range START-END (e.g. 23-7)")
+    p_pr_init.add_argument("--model", default=None, help="Model for proactive coordinator pane")
+    p_pr_init.add_argument("--paused", action="store_true", help="Initialize in paused state")
+    p_pr_init.add_argument("--disabled", action="store_true", help="Initialize disabled")
+    p_pr_init.add_argument("--config", default=None, help="Override path to proactive.json")
+    p_pr_init.set_defaults(func=cmd_proactive)
+
+    p_pr_up = pr_sub.add_parser("up", help="Start or recover the factory-proactive space and agent")
+    p_pr_up.add_argument("--cwd", help="Working directory for factory-proactive")
+    p_pr_up.add_argument("--config", default=None, help="Override path to proactive.json")
+    p_pr_up.set_defaults(func=cmd_proactive)
+
+    p_pr_st = pr_sub.add_parser("status", help="Show proactive policy and recent proactive events")
+    p_pr_st.add_argument("--config", default=None, help="Override path to proactive.json")
+    p_pr_st.set_defaults(func=cmd_proactive)
+
+    p_pr_tk = pr_sub.add_parser("tick", help="Run one proactive evaluation/dispatch tick now")
+    p_pr_tk.add_argument("--force", action="store_true", default=True, help="Ignore poll interval cooldown")
+    p_pr_tk.add_argument("--dry-run", action="store_true", help="Evaluate without spawning or messaging")
+    p_pr_tk.add_argument("--config", default=None, help="Override path to proactive.json")
+    p_pr_tk.set_defaults(func=cmd_proactive)
+
+    p_pr_pa = pr_sub.add_parser("pause", help="Immediately pause proactive ticks (kill switch)")
+    p_pr_pa.add_argument("--config", default=None, help="Override path to proactive.json")
+    p_pr_pa.set_defaults(func=cmd_proactive)
+
+    p_pr_rs = pr_sub.add_parser("resume", help="Resume paused proactive ticks")
+    p_pr_rs.add_argument("--config", default=None, help="Override path to proactive.json")
+    p_pr_rs.set_defaults(func=cmd_proactive)
 
     return p
 

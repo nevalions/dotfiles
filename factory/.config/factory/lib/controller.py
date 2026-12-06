@@ -25,7 +25,7 @@ from .artifacts import (
     run_cleanup_audit,
     write_json,
 )
-from .beads import format_epoch_timestamp
+from .beads import collect_local_beads, discover_local_bead_repos, format_epoch_timestamp
 from .dashboard import summarize_blocked_pane_output
 from .experiments import assign_experiments, load_experiments_config, resolve_prompt_path
 from .fleet import (
@@ -36,6 +36,13 @@ from .fleet import (
     relay_ceo_packet_to_master,
 )
 from .herdr_client import HerdrClient, HerdrError
+from .proactive import (
+    ProactiveConfig,
+    evaluate_proactive_tick,
+    execute_proactive_plan,
+    gather_proactive_candidates,
+    load_proactive_config,
+)
 from .jev_questions import (
     MODEL_BRAIN,
     MODEL_BUILDER_DEFAULT,
@@ -357,6 +364,7 @@ class FactoryController:
         release_watcher: ReleaseWatcher | None = None,
         ci_log_collector: Callable[..., dict[str, Any]] | None = None,
         fleet_config: FleetConfig | None = None,
+        proactive_config: ProactiveConfig | None = None,
     ) -> None:
         self.ledger = ledger or FactoryLedger()
         self.herdr = herdr or HerdrClient(dry_run=dry_run)
@@ -370,6 +378,8 @@ class FactoryController:
         self.agy_brain_dir = agy_brain_dir
         self.ci_log_collector = ci_log_collector
         self.fleet_config = fleet_config or load_fleet_config()
+        self._explicit_proactive_config = proactive_config
+        self.proactive_config = proactive_config or load_proactive_config()
         self.releases = release_watcher or ReleaseWatcher(
             self.ledger,
             herdr=self.herdr,
@@ -386,6 +396,7 @@ class FactoryController:
         self._fleet_last_poll: float = 0.0
         self._fleet_snapshots: list[RemoteHostSnapshot] = []
         self._relayed_fleet_wake_keys: set[str] = set()
+        self._proactive_last_tick: float = 0.0
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -490,6 +501,38 @@ class FactoryController:
             "permissions": perms,
         }
         out = hq_dir / "ceo-settings.json"
+        write_json(out, settings)
+        return out
+
+    def _write_proactive_settings(self, hq_dir: Path) -> Path:
+        home = Path.home()
+        worktrees_dir = home / ".herdr/worktrees"
+        config_dir = self.prompts_dir.parent
+        wiki_dir = home / "vault/linroot-wiki-code"
+        mapping = {
+            "home": str(home),
+            "hq_dir": str(hq_dir),
+            "worktrees_dir": str(worktrees_dir),
+            "config_dir": str(config_dir),
+            "wiki_dir": str(wiki_dir),
+        }
+        tpl = self._load_permissions_template()["ceo"]
+        proactive_extra_allow = [
+            "command(factory-ctl spawn)",
+            "command(factory-ctl proactive)",
+            "command(factory-ctl advise)",
+            "command(factory-ctl beads-watch)",
+            "command(bd create)",
+        ]
+        perms: dict[str, list[str]] = {
+            "deny": _expand_rules([*tpl["deny"], *CEO_HARD_DENY], mapping),
+            "allow": _expand_rules([*tpl["allow"], *HERDR_APP_ALLOW_RULES, *proactive_extra_allow], mapping),
+        }
+        settings = {
+            "allowNonWorkspaceAccess": True,
+            "permissions": perms,
+        }
+        out = hq_dir / "proactive-settings.json"
         write_json(out, settings)
         return out
 
@@ -861,7 +904,188 @@ class FactoryController:
         self.ledger.record_event("factory_up", payload)
         return dict(payload)
 
-    def up(self, hq_cwd: str | Path | None = None, *, worker: bool = False) -> dict[str, Any]:
+    def _find_existing_proactive(self) -> tuple[str | None, str | None]:
+        ws_id: str | None = None
+        agent_ws: str | None = None
+        if not self.dry_run and not self.herdr.is_inside_herdr():
+            return None, None
+        try:
+            for ws in self.herdr.workspace_list():
+                if not isinstance(ws, dict):
+                    continue
+                label = str(ws.get("label") or ws.get("name") or "").strip().lower()
+                if label == "factory-proactive" and ws.get("workspace_id"):
+                    ws_id = str(ws["workspace_id"])
+                    break
+        except Exception:
+            pass
+        try:
+            for ag in self.herdr.agent_list():
+                if not isinstance(ag, dict):
+                    continue
+                if str(ag.get("name") or "").strip().lower() == "proactive":
+                    agent_ws = str(ag.get("workspace_id") or "")
+                    break
+        except Exception:
+            pass
+        return ws_id, agent_ws
+
+    def _launch_proactive_in_pane(self, pane_id: str, settings_path: Path) -> bool:
+        cfg = self._explicit_proactive_config or load_proactive_config()
+        prompt_path = self.prompts_dir / "proactive.md"
+        kind = os.environ.get("FACTORY_PROACTIVE_KIND", "").strip() or "agy"
+        args = [
+            "--model",
+            cfg.model,
+            "--effort",
+            "high",
+            "--mode",
+            "auto",
+            "--settings",
+            str(settings_path),
+            "--add-dir",
+            str(self.prompts_dir.parent),
+        ] if kind == "agy" else []
+        blocked = False
+        try:
+            self.herdr.agent_start("proactive", kind=kind, pane_id=pane_id, args=args or None)
+        except HerdrError as exc:
+            err_text = f"{exc} {exc.stderr}".lower()
+            if "agent_not_ready" in err_text or "blocked during startup" in err_text:
+                blocked = True
+            else:
+                raise
+        if not blocked:
+            startup_prompt = (
+                f"Load role instructions from {prompt_path}. "
+                f"Standing policy mode={cfg.mode}, auto_spawn_label={cfg.auto_spawn_label}, max_auto_lanes={cfg.max_auto_lanes}. "
+                "Wait for PROACTIVE_DIGEST packets from factory-ctl or direct operator requests."
+            )
+            self.herdr.agent_prompt("proactive", startup_prompt, wait=False)
+        return blocked
+
+    def up_proactive(self, hq_cwd: str | Path | None = None) -> dict[str, Any]:
+        """Ensure the singleton `factory-proactive` Herdr space and `proactive` agent are running."""
+        hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
+        hq_dir.mkdir(parents=True, exist_ok=True)
+        cwd = str(hq_dir)
+        settings_path = self._write_proactive_settings(hq_dir)
+        existing_ws, existing_agent_ws = self._find_existing_proactive()
+        if existing_ws:
+            if not existing_agent_ws:
+                try:
+                    panes = self.herdr.pane_list(existing_ws)
+                except Exception:
+                    panes = []
+                if panes and isinstance(panes[0], dict) and panes[0].get("pane_id"):
+                    pane_id = str(panes[0]["pane_id"])
+                    blocked = self._launch_proactive_in_pane(pane_id, settings_path)
+                    payload = {
+                        "action": "recovered_proactive",
+                        "workspace_id": existing_ws,
+                        "proactive_pane": pane_id,
+                        "proactive_settings": str(settings_path),
+                        "proactive_blocked": blocked,
+                    }
+                    self.ledger.record_event("proactive_up", payload)
+                    return payload
+            return {
+                "action": "already_running",
+                "workspace_id": existing_ws,
+                "proactive_settings": str(settings_path),
+            }
+        ws = self.herdr.workspace_create("factory-proactive", cwd=cwd, focus=False)
+        ws_id = _extract_workspace_id(ws)
+        pane_id = _extract_pane_id(ws)
+        blocked = False
+        if pane_id:
+            blocked = self._launch_proactive_in_pane(pane_id, settings_path)
+        payload = {
+            "action": "started",
+            "workspace_id": ws_id,
+            "proactive_pane": pane_id,
+            "proactive_settings": str(settings_path),
+            "proactive_blocked": blocked,
+        }
+        self.ledger.record_event("proactive_up", payload)
+        return payload
+
+    def tick_proactive(self, *, force: bool = False, dry_run: bool = False) -> dict[str, Any]:
+        """Run one bounded proactive evaluation + execution tick (works standalone or Master HQ)."""
+        cfg = self._explicit_proactive_config or load_proactive_config()
+        self.proactive_config = cfg
+        mono_now = time.monotonic()
+        if not force and self._proactive_last_tick > 0.0 and (mono_now - self._proactive_last_tick) < cfg.poll_interval_s:
+            return {"skipped": True, "reason": "cooldown", "spawned": [], "proposed": []}
+        self._proactive_last_tick = mono_now
+
+        if not cfg.enabled:
+            return {"skipped": True, "reason": "disabled", "spawned": [], "proposed": []}
+        if cfg.paused:
+            return {"skipped": True, "reason": "paused", "spawned": [], "proposed": []}
+
+        local_lanes = self.ledger.list_lanes(active_only=False)
+        local_releases = self.ledger.list_releases(active_only=False)
+        extra_repos = [ln.repo_root for ln in local_lanes if ln.repo_root]
+        local_repos = discover_local_bead_repos(extra_repos=extra_repos)
+        local_beads = collect_local_beads(local_repos)
+
+        remote_snaps: list[RemoteHostSnapshot] = []
+        if self.fleet_config.is_master():
+            try:
+                remote_snaps = collect_fleet_snapshots(
+                    self.fleet_config,
+                    include_beads=True,
+                    hc_binary=self.herdr.hc_binary,
+                )
+            except Exception:
+                remote_snaps = []
+
+        all_lanes = list(local_lanes)
+        all_releases = list(local_releases)
+        for snap in remote_snaps:
+            if snap.ok:
+                all_lanes.extend(snap.lanes)
+                all_releases.extend(snap.releases)
+
+        candidates = gather_proactive_candidates(
+            local_beads,
+            remote_snaps,
+            auto_spawn_label=cfg.auto_spawn_label,
+        )
+        recent_events = self.ledger.list_events(since=time.time() - cfg.cooldown_seconds)
+        plan = evaluate_proactive_tick(
+            cfg,
+            candidates=candidates,
+            lanes=all_lanes,
+            releases=all_releases,
+            recent_events=recent_events,
+        )
+
+        def _spawn_local(repo_path: str, issue_id: str) -> dict[str, Any]:
+            lane = self.spawn(Path(repo_path), issue_id, focus=False)
+            return lane.to_dict()
+
+        def _notify_proactive(msg: str) -> bool:
+            if self.dry_run:
+                return True
+            for target in ("proactive", "ceo"):
+                try:
+                    self.herdr.agent_prompt(target, msg, wait=False)
+                    return True
+                except Exception:
+                    continue
+            return False
+
+        return execute_proactive_plan(
+            plan,
+            ledger=self.ledger,
+            spawn_local_fn=_spawn_local,
+            notify_agent_fn=_notify_proactive,
+            dry_run=dry_run or self.dry_run,
+        )
+
+    def up(self, hq_cwd: str | Path | None = None, *, worker: bool = False, with_proactive: bool = False) -> dict[str, Any]:
         """Initialize singleton factory-hq workspace at top of list with CEO + live boards (or headless worker)."""
         hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
         hq_dir.mkdir(parents=True, exist_ok=True)
@@ -982,7 +1206,7 @@ class FactoryController:
                 "replayed_lanes": replayed_lanes,
             },
         )
-        return {
+        result = {
             "action": "started",
             "workspace_id": ws_id,
             "ceo_pane": ceo_pane,
@@ -994,6 +1218,9 @@ class FactoryController:
             "pinned_top": pinned_top,
             "replayed_lanes": replayed_lanes,
         }
+        if with_proactive or self.proactive_config.enabled:
+            result["proactive"] = self.up_proactive(hq_dir)
+        return result
 
     @staticmethod
     def _jev_gate_override(lane: LaneRecord, gate_name: str) -> bool | None:
@@ -3498,6 +3725,11 @@ class FactoryController:
             pass
         if self.fleet_config.is_master():
             self._poll_fleet_master()
+        if not self.dry_run and (self._explicit_proactive_config or load_proactive_config()).enabled:
+            try:
+                self.tick_proactive()
+            except Exception:
+                pass
         self._publish_sidebar_stats(agent_statuses=statuses, ceo_blocked=ceo_blocked)
         return updated
 

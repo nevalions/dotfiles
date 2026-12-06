@@ -669,6 +669,7 @@ def create_bead(
     priority: int = 2,
     issue_type: str = "task",
     acceptance: str = "",
+    labels: Iterable[str] = (),
     actor: str | None = None,
 ) -> BeadIssue:
     """Create a new bead via `bd create --json` and return the created `BeadIssue`."""
@@ -680,6 +681,10 @@ def create_bead(
         cmd.extend(["-d", description])
     if acceptance:
         cmd.extend(["--acceptance", acceptance])
+    for lbl in labels:
+        cleaned = str(lbl or "").strip()
+        if cleaned:
+            cmd.extend(["-l", cleaned])
     cmd.append("--json")
 
     try:
