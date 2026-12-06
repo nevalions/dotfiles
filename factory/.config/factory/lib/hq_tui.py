@@ -845,7 +845,7 @@ def _build_lane_dropdown_lines(
         entries.append((f"Blocker: {lane.blocker_summary}", "error"))
 
     progress = state.lane_progress.get(lane.lane_id)
-    if progress is None and _is_lane_active(lane):
+    if progress is None and _is_lane_active(lane) and not lane.machine:
         progress = resolve_lane_progress(lane.worktree_path, lane_id=lane.lane_id)
     if progress is not None:
         age_lbl = _fmt_age(progress.age_seconds(now=ref_now))
@@ -1832,6 +1832,8 @@ def run_hq_tui(
         def _load_ledger_and_stats(
             since_spec: str,
             skills_source: str,
+            *,
+            extra_lanes: Sequence[LaneRecord] | None = None,
         ) -> tuple[
             list[LaneRecord],
             dict[str, Any] | None,
@@ -1868,6 +1870,7 @@ def run_hq_tui(
                 experiments_config=exp_cfg,
                 agy_brain_dir=brain_dir,
                 sync_tokens=sync_tokens,
+                extra_lanes=extra_lanes,
             )
             progress_map: dict[str, ProgressSnapshot] = {}
             for ln in lanes:
@@ -1905,8 +1908,36 @@ def run_hq_tui(
             except Exception:
                 return None
 
+        def _merge_fleet_records(
+            fleet_snaps: Sequence[RemoteHostSnapshot],
+            lanes: list[LaneRecord],
+            releases: list[ReleaseRecord],
+            open_alerts: list[AlertRecord],
+            events: list[EventRecord],
+            progress_map: dict[str, ProgressSnapshot],
+            statuses: dict[str, str] | None,
+        ) -> tuple[list[dict[str, Any]], list[EventRecord], dict[str, str] | None]:
+            fleet_host_summaries: list[dict[str, Any]] = []
+            if not fleet_snaps:
+                return (fleet_host_summaries, events, statuses)
+            merged_statuses = dict(statuses or {})
+            for rsnap in fleet_snaps:
+                fleet_host_summaries.append(rsnap.summary_dict())
+                if not rsnap.ok:
+                    continue
+                lanes.extend(rsnap.lanes)
+                releases.extend(rsnap.releases)
+                open_alerts.extend(rsnap.open_alerts)
+                events.extend(rsnap.recent_events)
+                progress_map.update(rsnap.progress)
+                merged_statuses.update(rsnap.agent_statuses)
+            events.sort(key=lambda ev: ev.created_at)
+            events = events[-EVENT_FEED_LIMIT:]
+            return (fleet_host_summaries, events, merged_statuses)
+
         def _worker() -> None:
             last_full_refresh = 0.0
+            last_fleet_snaps: list[RemoteHostSnapshot] = []
             refresh_period = max(0.5, float(interval))
             while not stop_event.is_set():
                 now = time.monotonic()
@@ -1980,14 +2011,16 @@ def run_hq_tui(
                             fleet_snaps = list(fleet_snapshots_fn() or [])
                         except Exception:
                             fleet_snaps = []
+                    last_fleet_snaps = fleet_snaps
                     if fleet_snaps:
                         snap = merge_beads_snapshots(snap, fleet_snaps)
+                    remote_lanes = [ln for rsnap in fleet_snaps if rsnap.ok for ln in rsnap.lanes]
                     ledger_ok = True
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
                     try:
                         lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = _load_ledger_and_stats(
-                            since_spec, skills_source
+                            since_spec, skills_source, extra_lanes=remote_lanes or None
                         )
                     except Exception:
                         ledger_ok = False
@@ -2002,22 +2035,9 @@ def run_hq_tui(
                             None,
                             [],
                         )
-                    fleet_host_summaries: list[dict[str, Any]] = []
-                    if fleet_snaps:
-                        merged_statuses = dict(statuses or {})
-                        for rsnap in fleet_snaps:
-                            fleet_host_summaries.append(rsnap.summary_dict())
-                            if not rsnap.ok:
-                                continue
-                            lanes.extend(rsnap.lanes)
-                            releases.extend(rsnap.releases)
-                            open_alerts.extend(rsnap.open_alerts)
-                            events.extend(rsnap.recent_events)
-                            progress_map.update(rsnap.progress)
-                            merged_statuses.update(rsnap.agent_statuses)
-                        events.sort(key=lambda ev: ev.created_at)
-                        events = events[-EVENT_FEED_LIMIT:]
-                        statuses = merged_statuses
+                    fleet_host_summaries, events, statuses = _merge_fleet_records(
+                        fleet_snaps, lanes, releases, open_alerts, events, progress_map, statuses
+                    )
                     with state_lock:
                         state.beads_snapshot = snap
                         state.fleet_hosts = fleet_host_summaries
@@ -2045,12 +2065,13 @@ def run_hq_tui(
                     last_full_refresh = time.monotonic()
                 elif do_stats:
                     force_stats.clear()
+                    remote_lanes = [ln for rsnap in last_fleet_snaps if rsnap.ok for ln in rsnap.lanes]
                     ledger_ok = True
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
                     try:
                         lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = _load_ledger_and_stats(
-                            since_spec, skills_source
+                            since_spec, skills_source, extra_lanes=remote_lanes or None
                         )
                     except Exception:
                         ledger_ok = False
@@ -2065,8 +2086,12 @@ def run_hq_tui(
                             None,
                             [],
                         )
+                    fleet_host_summaries, events, statuses = _merge_fleet_records(
+                        last_fleet_snaps, lanes, releases, open_alerts, events, progress_map, statuses
+                    )
                     if ledger_ok:
                         with state_lock:
+                            state.fleet_hosts = fleet_host_summaries
                             state.lanes = lanes
                             state.releases = releases
                             state.wiki_lock = wiki_lock
@@ -2082,6 +2107,7 @@ def run_hq_tui(
                                 state.agent_statuses = statuses
                             if ceo_status is not None:
                                 state.ceo_blocked, state.ceo_detail = ceo_status
+                            sync_lanes_selection(state)
                             sync_releases_selection(state)
 
                 for req_key in pending_beads:

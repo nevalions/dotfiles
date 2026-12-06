@@ -33,6 +33,7 @@ from .fleet import (
     RemoteHostSnapshot,
     collect_fleet_snapshots,
     load_fleet_config,
+    qualify_machine_key,
     relay_ceo_packet_to_master,
 )
 from .herdr_client import HerdrClient, HerdrError
@@ -3431,6 +3432,7 @@ class FactoryController:
         ceo_count = 0
         stale_count = 0
         alert_lane_ids: set[str] = set()
+        remote_lanes: list[LaneRecord] = []
         try:
             wall_now = time.time()
             token_totals: dict[str, int] = {}
@@ -3481,9 +3483,41 @@ class FactoryController:
             for snap in self._fleet_snapshots:
                 if not snap.ok:
                     continue
-                summary = snap.summary_dict()
-                attention_count += int(summary.get("open_alerts") or 0)
-                ceo_count += int(summary.get("pending_ceo_packets") or 0)
+                remote_alert_lane_ids: set[str] = set()
+                remote_ceo_lane_ids: set[str] = set()
+                for rlane in snap.lanes:
+                    remote_lanes.append(rlane)
+                    if rlane.status in ("CLEANED", "CANCELLED"):
+                        continue
+                    r_has_blocked = any(
+                        snap.agent_statuses.get(pid) == "blocked"
+                        for pid in (rlane.orch_pane, rlane.brain_pane, rlane.build_pane)
+                        if pid
+                    )
+                    r_prog = snap.progress.get(rlane.lane_id) if rlane.status == "RUN" else None
+                    r_tok, _r_text = format_lane_sidebar_badge(
+                        rlane,
+                        now=wall_now,
+                        has_blocked_pane=r_has_blocked,
+                        progress=r_prog,
+                    )
+                    if r_tok == "factory_alert":
+                        attention_count += 1
+                        remote_alert_lane_ids.add(rlane.lane_id)
+                    elif rlane.status == "NEEDS_CEO":
+                        ceo_count += 1
+                        remote_ceo_lane_ids.add(rlane.lane_id)
+                    elif r_tok == "factory_warn" and rlane.status == "RUN":
+                        stale_count += 1
+                for ralert in snap.open_alerts:
+                    if ralert.lane_id is None or ralert.lane_id not in remote_alert_lane_ids:
+                        attention_count += 1
+                for pkt in snap.pending_ceo_packets:
+                    raw_lid = str(pkt.get("lane_id") or "")
+                    q_lid = qualify_machine_key(snap.machine, raw_lid) if raw_lid else ""
+                    if q_lid and (q_lid in remote_ceo_lane_ids or q_lid in remote_alert_lane_ids):
+                        continue
+                    ceo_count += 1
             for stale_id in list(self._lane_idle_since):
                 if stale_id not in active_ids:
                     self._lane_idle_since.pop(stale_id, None)
@@ -3495,8 +3529,10 @@ class FactoryController:
 
         try:
             hq_ws, _ = self._find_existing_hq()
+            if not hq_ws and self.fleet_config.is_worker():
+                hq_ws = self._find_existing_worker()
             if hq_ws:
-                report = compute_stats(self.ledger, include_jev=False)
+                report = compute_stats(self.ledger, include_jev=False, extra_lanes=remote_lanes or None)
                 hq_tok, hq_text = format_hq_sidebar_badge(
                     report,
                     max_lanes=self.max_lanes,
@@ -3880,21 +3916,45 @@ class FactoryController:
         return line[: max_w - 3] + "..."
 
     def render_board(self, *, width: int | None = None, max_rows: int | None = None, tz: tzinfo | None = None) -> str:
+        remote_lanes: list[LaneRecord] = []
+        remote_progress: dict[str, ProgressSnapshot] = {}
+        for snap in self._fleet_snapshots:
+            if snap.ok:
+                remote_lanes.extend(snap.lanes)
+                remote_progress.update(snap.progress)
         lanes = sorted(
-            self.ledger.list_lanes(active_only=False),
+            [*self.ledger.list_lanes(active_only=False), *remote_lanes],
             key=lambda ln: (-ln.created_at, ln.lane_id),
         )
+        active_count = sum(1 for ln in lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
         wiki_lock = self.ledger.lock_status("wiki")
-        kpis_line = render_compact_kpis(compute_stats(self.ledger, include_jev=False))
-        header_title = f"=== WORKDAY AGENT FACTORY ({self.ledger.active_lane_count()}/{self.max_lanes} active) ==="
+        kpis_line = render_compact_kpis(
+            compute_stats(self.ledger, include_jev=False, extra_lanes=remote_lanes or None)
+        )
+        header_title = f"=== WORKDAY AGENT FACTORY ({active_count}/{self.max_lanes} active) ==="
         lock_line = (
             f"Wiki Lock: {wiki_lock['holder'] if wiki_lock else 'free'} | "
             f"Jev Active: {', '.join(k for k, v in self.jev.active_gates.items() if v) or 'none'}"
         )
 
+        fleet_line: str | None = None
+        if self._fleet_snapshots:
+            fleet_bits: list[str] = []
+            for snap in self._fleet_snapshots:
+                s = snap.summary_dict()
+                if not s["ok"]:
+                    fleet_bits.append(f"{snap.machine}({s['state']})")
+                elif s["open_alerts"] > 0 or s["blocked_lanes"] > 0:
+                    fleet_bits.append(f"▲{snap.machine}:{s['active_lanes']}L/{s['open_alerts'] + s['blocked_lanes']}!")
+                else:
+                    fleet_bits.append(f"●{snap.machine}:{s['active_lanes']}L")
+            fleet_line = "Fleet: " + " · ".join(fleet_bits)
+
+        lane_col_w = 24 if remote_lanes else 18
         if width is None or width >= 105:
-            col_header = f"{'LANE':<18} {'STAGE':<9} {'STATUS':<14} {'PANES':<5} {'MODEL':<14} {'REP':<3} {'CREATED':<16} {'ELAPSED':<7} BLOCKER"
-            divider = "-" * (126 if width is None else min(width, 126))
+            col_header = f"{'LANE':<{lane_col_w}} {'STAGE':<9} {'STATUS':<14} {'PANES':<5} {'MODEL':<14} {'REP':<3} {'CREATED':<16} {'ELAPSED':<7} BLOCKER"
+            div_w = 126 + (lane_col_w - 18)
+            divider = "-" * (div_w if width is None else min(width, div_w))
         elif width >= 72:
             col_header = f"{'LANE':<16} {'STAGE':<9} {'STATUS':<12} {'REP':<3} {'CREATED':<11} {'ELAPSED':<7} BLOCKER"
             divider = "-" * width
@@ -3906,10 +3966,16 @@ class FactoryController:
             self._clamp_board_line(header_title, width),
             self._clamp_board_line(lock_line, width),
             self._clamp_board_line(kpis_line, width),
-            "",
-            self._clamp_board_line(col_header, width),
-            self._clamp_board_line(divider, width),
         ]
+        if fleet_line is not None:
+            lines.append(self._clamp_board_line(fleet_line, width))
+        lines.extend(
+            [
+                "",
+                self._clamp_board_line(col_header, width),
+                self._clamp_board_line(divider, width),
+            ]
+        )
 
         visible_lanes = lanes[:max_rows] if (max_rows is not None and max_rows > 0) else lanes
         now = time.time()
@@ -3921,12 +3987,16 @@ class FactoryController:
             if width is None or width >= 105:
                 created_str = format_epoch_timestamp(ln.created_at, tz=tz, compact=False)[:16]
                 prefix = (
-                    f"{ln.lane_id[:18]:<18} {ln.stage[:9]:<9} {ln.status[:14]:<14} {ln.lane_count:<5} "
+                    f"{ln.lane_id[:lane_col_w]:<{lane_col_w}} {ln.stage[:9]:<9} {ln.status[:14]:<14} {ln.lane_count:<5} "
                     f"{ln.builder_model[:14]:<14} {ln.repair_rounds:<3} {created_str:<16} {elapsed_str[:7]:<7} "
                 )
                 rem = 32 if width is None else max(8, width - len(prefix))
                 if not blocker and ln.status == "RUN":
-                    prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
+                    prog = (
+                        remote_progress.get(ln.lane_id)
+                        if ln.machine
+                        else resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
+                    )
                     if prog is not None:
                         blocker = prog.compact_summary(rem, now=now)
                 row = prefix + blocker[:rem]
@@ -3938,7 +4008,11 @@ class FactoryController:
                 )
                 rem = max(8, width - len(prefix))
                 if not blocker and ln.status == "RUN":
-                    prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
+                    prog = (
+                        remote_progress.get(ln.lane_id)
+                        if ln.machine
+                        else resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
+                    )
                     if prog is not None:
                         blocker = prog.compact_summary(rem, now=now)
                 row = prefix + blocker[:rem]

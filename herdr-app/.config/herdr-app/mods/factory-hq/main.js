@@ -424,7 +424,15 @@ export default class FactoryHq extends View {
     const all = spaces();
     const wid = lane.workspace_id;
     if (wid) {
-      const hit = all.find((s) => s.id === wid || s.id.endsWith(`/${wid}`));
+      const rawWid = wid.includes(":") ? wid.split(":").slice(1).join(":") : wid;
+      const mach = lane.machine || (wid.includes(":") ? wid.split(":", 1)[0] : null);
+      const hit = all.find(
+        (s) =>
+          s.id === wid ||
+          s.id === rawWid ||
+          (mach && s.id === `${mach}/${rawWid}`) ||
+          s.id.endsWith(`/${rawWid}`),
+      );
       if (hit) return hit;
     }
     const wt = lane.worktree_path;
@@ -442,7 +450,8 @@ export default class FactoryHq extends View {
     const out = [];
     for (const [role, id] of [["orch", lane.orch_pane], ["brain", lane.brain_pane], ["build", lane.build_pane]]) {
       if (!id) continue;
-      const pn = byId.get(id) ?? [...byId.values()].find((x) => x.pane.endsWith(`/${id}`));
+      const rawId = id.includes(":") ? id.split(":").slice(1).join(":") : id;
+      const pn = byId.get(id) ?? byId.get(rawId) ?? [...byId.values()].find((x) => x.pane.endsWith(`/${rawId}`));
       if (pn?.status) out.push({ role, status: pn.status });
     }
     return out;
@@ -841,11 +850,38 @@ export default class FactoryHq extends View {
     );
   }
 
+  fleetStrip(t, c) {
+    const hosts = this.data?.fleet ?? [];
+    if (!hosts.length) return null;
+    return h_flex()
+      .flex_wrap()
+      .gap(6)
+      .items_center()
+      .child(div().text_size(10).font_semibold().text_color(t.dim).child("FLEET"))
+      .children(
+        hosts.map((h) => {
+          const name = h.machine || h.host_name || "?";
+          const ok = Boolean(h.ok);
+          const active = num(h.active_lanes);
+          const issues = num(h.open_alerts) + num(h.blocked_lanes);
+          const tone = !ok ? c.warn : issues > 0 ? c.alert : active > 0 ? c.working : c.ok;
+          const label = !ok
+            ? `${name} (${h.state || "offline"})`
+            : issues > 0
+              ? `▲ ${name} · ${active}L · ${issues}!`
+              : `● ${name} · ${active}L`;
+          return pill(label, tone);
+        }),
+      );
+  }
+
   dashView(t, c) {
     const d = this.data;
     const rel = (d.releases ?? []).filter((r) => !RELEASE_SETTLED.has(r.status)).slice(0, 5);
+    const fleet = this.fleetStrip(t, c);
     return v_flex()
       .gap(14)
+      .when(Boolean(fleet), (el) => el.child(fleet))
       .child(card(t, { title: "Attention", accent: (d.attention ?? []).length ? c.warn : c.ok, right: div().text_size(11).text_color(t.dim).child(`${(d.attention ?? []).length} items`), body: this.attentionList(t, c) }))
       .child(this.kpiTiles(t, c))
       .child(

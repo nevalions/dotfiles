@@ -9,6 +9,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .beads import BeadIssue
 from .dashboard import PIPELINE_STAGES, AttentionItem, collect_attention, is_lane_active, lane_pane_statuses, summarize_event
+from .fleet import RemoteHostSnapshot, merge_beads_snapshots
 from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot, resolve_lane_progress
 
@@ -119,6 +120,7 @@ def build_hq_snapshot(
     agent_statuses: Mapping[str, str] | None = None,
     wiki_lock: Mapping[str, Any] | None = None,
     gates: Mapping[str, bool] | None = None,
+    fleet_hosts: Sequence[Mapping[str, Any]] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
     max_lanes: int = 4,
@@ -184,6 +186,7 @@ def build_hq_snapshot(
         "skills": _jsonable(skills_report) if skills_report is not None else None,
         "wiki_lock": _jsonable(wiki_lock) if wiki_lock else None,
         "gates": dict(gates or {}),
+        "fleet": [_jsonable(h) for h in (fleet_hosts or ())],
         "errors": dict(errors or {}),
     }
 
@@ -194,9 +197,11 @@ def collect_hq_snapshot(
     ledger: FactoryLedger,
     since: str = "all",
     stats_fn: Callable[[float | None], Mapping[str, Any] | None] | None = None,
+    stats_with_lanes_fn: Callable[[float | None, Sequence[LaneRecord]], Mapping[str, Any] | None] | None = None,
     skills_fn: Callable[[float | None], Mapping[str, Any] | None] | None = None,
     gates_fn: Callable[[], Mapping[str, bool]] | None = None,
     agents_fn: Callable[[], tuple[Mapping[str, str], bool, str]] | None = None,
+    fleet_snapshots_fn: Callable[[], Sequence[RemoteHostSnapshot]] | None = None,
     parse_since_fn: Callable[[str], float | None] | None = None,
     max_lanes: int = 4,
 ) -> dict[str, Any]:
@@ -212,15 +217,14 @@ def collect_hq_snapshot(
 
     since_ts = parse_since_fn(since) if parse_since_fn is not None else None
     beads_snapshot = _try("beads", beads_fn, {})
-    lanes = _try("lanes", lambda: ledger.list_lanes(active_only=False), [])
-    releases = _try("releases", lambda: ledger.list_releases(active_only=False), [])
-    events = _try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS)[-EVENT_FEED_LIMIT:], [])
-    alerts = _try("alerts", lambda: ledger.list_alerts(open_only=True), [])
+    lanes = list(_try("lanes", lambda: ledger.list_lanes(active_only=False), []))
+    releases = list(_try("releases", lambda: ledger.list_releases(active_only=False), []))
+    events = list(_try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS)[-EVENT_FEED_LIMIT:], []))
+    alerts = list(_try("alerts", lambda: ledger.list_alerts(open_only=True), []))
     wiki_lock = _try("wiki_lock", lambda: ledger.lock_status("wiki"), None)
     gates = _try("gates", gates_fn, {}) if gates_fn is not None else {}
-    stats_report = _try("stats", lambda: stats_fn(since_ts), None) if stats_fn is not None else None
-    skills_report = _try("skills", lambda: skills_fn(since_ts), None) if skills_fn is not None else None
-    statuses, ceo_blocked, ceo_detail = _try("agents", agents_fn, ({}, False, "")) if agents_fn is not None else ({}, False, "")
+    statuses_raw, ceo_blocked, ceo_detail = _try("agents", agents_fn, ({}, False, "")) if agents_fn is not None else ({}, False, "")
+    statuses = dict(statuses_raw)
 
     progress: dict[str, ProgressSnapshot] = {}
     for ln in lanes:
@@ -232,6 +236,34 @@ def collect_hq_snapshot(
             prog = None
         if prog is not None:
             progress[ln.lane_id] = prog
+
+    fleet_hosts: list[dict[str, Any]] = []
+    remote_lanes: list[LaneRecord] = []
+    if fleet_snapshots_fn is not None:
+        fleet_snaps = list(_try("fleet", lambda: list(fleet_snapshots_fn() or []), []))
+        if fleet_snaps:
+            beads_snapshot = merge_beads_snapshots(beads_snapshot, fleet_snaps)
+            for rsnap in fleet_snaps:
+                fleet_hosts.append(rsnap.summary_dict())
+                if not rsnap.ok:
+                    continue
+                remote_lanes.extend(rsnap.lanes)
+                lanes.extend(rsnap.lanes)
+                releases.extend(rsnap.releases)
+                alerts.extend(rsnap.open_alerts)
+                events.extend(rsnap.recent_events)
+                progress.update(rsnap.progress)
+                statuses.update(rsnap.agent_statuses)
+            events.sort(key=lambda ev: ev.created_at)
+            events = events[-EVENT_FEED_LIMIT:]
+
+    if stats_with_lanes_fn is not None:
+        stats_report = _try("stats", lambda: stats_with_lanes_fn(since_ts, remote_lanes), None)
+    elif stats_fn is not None:
+        stats_report = _try("stats", lambda: stats_fn(since_ts), None)
+    else:
+        stats_report = None
+    skills_report = _try("skills", lambda: skills_fn(since_ts), None) if skills_fn is not None else None
 
     return build_hq_snapshot(
         beads_snapshot=beads_snapshot,
@@ -245,6 +277,7 @@ def collect_hq_snapshot(
         agent_statuses=statuses,
         wiki_lock=wiki_lock,
         gates=gates,
+        fleet_hosts=fleet_hosts,
         ceo_blocked=ceo_blocked,
         ceo_detail=ceo_detail,
         max_lanes=max_lanes,

@@ -375,9 +375,24 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
+    if ctl.fleet_config.is_master() and not getattr(args, "local", False):
+        ctl._poll_fleet_master(force=True)
     if args.json:
-        lanes = [ln.to_dict() for ln in ctl.ledger.list_lanes(active_only=args.active_only)]
-        print(json.dumps({"lanes": lanes, "wiki_lock": ctl.ledger.lock_status("wiki")}, indent=2))
+        all_lanes = list(ctl.ledger.list_lanes(active_only=args.active_only))
+        for snap in ctl._fleet_snapshots:
+            if not snap.ok:
+                continue
+            for ln in snap.lanes:
+                if args.active_only and ln.status in ("DONE", "CLEANED", "CANCELLED"):
+                    continue
+                all_lanes.append(ln)
+        payload: dict[str, object] = {
+            "lanes": [ln.to_dict() for ln in all_lanes],
+            "wiki_lock": ctl.ledger.lock_status("wiki"),
+        }
+        if ctl._fleet_snapshots:
+            payload["fleet"] = [snap.summary_dict() for snap in ctl._fleet_snapshots]
+        print(json.dumps(payload, indent=2))
     else:
         print(ctl.render_board())
     return 0
@@ -479,7 +494,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
             if not args.quiet:
                 if sys.stdout.isatty():
                     term = _live_terminal_size((120, 24))
-                    board = ctl.render_board(width=term.columns, max_rows=max(1, term.lines - 7))
+                    header_lines = 8 if ctl._fleet_snapshots else 7
+                    board = ctl.render_board(width=term.columns, max_rows=max(1, term.lines - header_lines))
                     clamped_board = "\n".join(board.splitlines()[: max(1, term.lines)])
                     sys.stdout.write("\033[2J\033[H" + clamped_board)
                     sys.stdout.flush()
@@ -496,8 +512,13 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 
 def _resolve_beads_watch_repos(args: argparse.Namespace) -> list[Path]:
-    if args.repo:
-        return [Path(r).expanduser() for r in args.repo]
+    raw_repo = getattr(args, "repo", None)
+    if raw_repo:
+        if isinstance(raw_repo, (list, tuple)):
+            return [Path(r).expanduser() for r in raw_repo if r]
+        cand = Path(str(raw_repo)).expanduser()
+        if cand.is_dir():
+            return [cand]
     db_path = Path(args.db) if getattr(args, "db", None) else None
     extra_repos: list[str] = []
     try:
@@ -506,6 +527,45 @@ def _resolve_beads_watch_repos(args: argparse.Namespace) -> list[Path]:
     except Exception:
         extra_repos = []
     return discover_local_bead_repos(extra_repos=extra_repos)
+
+
+def _make_hq_tui_hooks(args: argparse.Namespace) -> dict[str, object]:
+    backend = getattr(args, "backend", None)
+    last_ceo_status: dict[str, tuple[bool, str]] = {"val": (False, "")}
+
+    def _collect_beads() -> dict:
+        return collect_local_beads(_resolve_beads_watch_repos(args))
+
+    def _poll_agent_statuses() -> dict[str, str]:
+        statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend)
+        last_ceo_status["val"] = (ceo_blocked, ceo_detail)
+        return statuses
+
+    fleet_cfg = load_fleet_config()
+
+    def _poll_fleet() -> list:
+        if not fleet_cfg.is_master():
+            return []
+        return collect_fleet_snapshots(fleet_cfg, include_beads=True)
+
+    def _fetch_bead_detail(repo_path: str, issue_id: str):
+        remote_machine, raw_path = split_machine_key(repo_path)
+        if remote_machine:
+            return fetch_remote_bead_detail(remote_machine, raw_path, issue_id)
+        return get_bead_detail(repo_path, issue_id)
+
+    def _remote_release_action(machine: str, verb: str, raw_release_id: str) -> str:
+        run_remote_factory_json(machine, ["release", verb, raw_release_id], timeout_s=30.0)
+        return f"[{machine}] {verb} {raw_release_id} completed"
+
+    return {
+        "collect_beads_fn": _collect_beads,
+        "fetch_bead_detail_fn": _fetch_bead_detail,
+        "agent_statuses_fn": _poll_agent_statuses,
+        "ceo_status_fn": lambda: last_ceo_status["val"],
+        "fleet_snapshots_fn": _poll_fleet if fleet_cfg.is_master() else None,
+        "remote_release_action_fn": _remote_release_action if fleet_cfg.is_master() else None,
+    }
 
 
 def _herdr_agent_snapshot(backend: str | None = None) -> tuple[dict[str, str], bool, str]:
@@ -580,45 +640,21 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
 
     if sys.stdout.isatty() and sys.stdin.isatty() and not getattr(args, "plain", False):
         db_path = Path(args.db) if getattr(args, "db", None) else None
-        backend = getattr(args, "backend", None)
-        last_ceo_status: dict[str, tuple[bool, str]] = {"val": (False, "")}
-
-        def _poll_agent_statuses() -> dict[str, str]:
-            statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend)
-            last_ceo_status["val"] = (ceo_blocked, ceo_detail)
-            return statuses
-
-        fleet_cfg = load_fleet_config()
-
-        def _poll_fleet() -> list:
-            if not fleet_cfg.is_master():
-                return []
-            return collect_fleet_snapshots(fleet_cfg, include_beads=True)
-
-        def _fetch_bead_detail(repo_path: str, issue_id: str):
-            remote_machine, raw_path = split_machine_key(repo_path)
-            if remote_machine:
-                return fetch_remote_bead_detail(remote_machine, raw_path, issue_id)
-            return get_bead_detail(repo_path, issue_id)
-
-        def _remote_release_action(machine: str, verb: str, raw_release_id: str) -> str:
-            run_remote_factory_json(machine, ["release", verb, raw_release_id], timeout_s=30.0)
-            return f"[{machine}] {verb} {raw_release_id} completed"
-
+        hooks = _make_hq_tui_hooks(args)
         try:
             outcome = run_hq_tui(
                 _collect,
-                fetch_bead_detail_fn=_fetch_bead_detail,
+                fetch_bead_detail_fn=hooks["fetch_bead_detail_fn"],
                 ledger_factory=lambda: FactoryLedger(db_path=db_path),
                 active_gates_fn=load_gate_modes,
                 interval=args.interval,
                 limit=args.limit,
                 source_fingerprint_fn=_source_fingerprint,
                 initial_tab=getattr(args, "tab", "dash"),
-                agent_statuses_fn=_poll_agent_statuses,
-                ceo_status_fn=lambda: last_ceo_status["val"],
-                fleet_snapshots_fn=_poll_fleet if fleet_cfg.is_master() else None,
-                remote_release_action_fn=_remote_release_action if fleet_cfg.is_master() else None,
+                agent_statuses_fn=hooks["agent_statuses_fn"],
+                ceo_status_fn=hooks["ceo_status_fn"],
+                fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
+                remote_release_action_fn=hooks["remote_release_action_fn"],
                 max_lanes=DEFAULT_MAX_LANES,
             )
             if outcome == "reload":
@@ -675,12 +711,36 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
 
 
 def cmd_hq_snapshot(args: argparse.Namespace) -> int:
+    fleet_cfg = load_fleet_config()
+    local_only = bool(getattr(args, "local", False))
+    if fleet_cfg.is_worker() and fleet_cfg.master and not local_only and not getattr(args, "db", None):
+        remote_argv = ["hq-snapshot", "--since", args.since]
+        if args.no_stats:
+            remote_argv.append("--no-stats")
+        if args.no_skills:
+            remote_argv.append("--no-skills")
+        if args.no_agents:
+            remote_argv.append("--no-agents")
+        if args.sync_tokens:
+            remote_argv.append("--sync-tokens")
+        try:
+            remote_snap = run_remote_factory_json(
+                fleet_cfg.master,
+                remote_argv,
+                timeout_s=max(30.0, fleet_cfg.poll_timeout_s * 3.0),
+            )
+            if isinstance(remote_snap, dict) and "schema" in remote_snap:
+                print(json.dumps(remote_snap, indent=2 if args.pretty else None, separators=None if args.pretty else (",", ":")))
+                return 0
+        except Exception:
+            pass
+
     db_path = Path(args.db) if getattr(args, "db", None) else None
     ledger = FactoryLedger(db_path=db_path)
     ro_ledger = ledger if ledger.read_only else FactoryLedger(db_path=ledger.db_path, read_only=True)
     backend = getattr(args, "backend", None)
 
-    def _stats(since_ts: float | None) -> dict:
+    def _stats_with_lanes(since_ts: float | None, extra_lanes: list[LaneRecord]) -> dict:
         return compute_stats(
             ledger,
             since=since_ts,
@@ -691,16 +751,24 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
             experiments_config=load_experiments_config(None),
             agy_brain_dir=DEFAULT_AGY_BRAIN_DIR,
             sync_tokens=bool(args.sync_tokens),
+            extra_lanes=extra_lanes or None,
         )
+
+    fleet_snaps_fn = (
+        (lambda: collect_fleet_snapshots(fleet_cfg, include_beads=True))
+        if (fleet_cfg.is_master() and not local_only)
+        else None
+    )
 
     snapshot = collect_hq_snapshot(
         beads_fn=lambda: collect_local_beads(_resolve_beads_watch_repos(args)),
         ledger=ledger,
         since=args.since,
-        stats_fn=None if args.no_stats else _stats,
+        stats_with_lanes_fn=None if args.no_stats else _stats_with_lanes,
         skills_fn=None if args.no_skills else (lambda since_ts: compute_skills_report(ro_ledger, since=since_ts)),
         gates_fn=load_gate_modes,
         agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend)),
+        fleet_snapshots_fn=fleet_snaps_fn,
         parse_since_fn=parse_since,
         max_lanes=DEFAULT_MAX_LANES,
     )
@@ -1010,12 +1078,22 @@ def _run_report_view(
     else:
         sync_tokens = bool(args.sync_tokens)
 
+    fleet_cfg = load_fleet_config()
+
     def _build_report() -> dict:
         ledger = FactoryLedger(db_path=db_path)
         if getattr(args, "sync_skills", False):
             for ln in ledger.list_lanes(active_only=False):
                 collect_lane_skill_usage(ledger, ln, agy_brain_dir=agy_dir, force=True)
         exp_cfg = load_experiments_config(exp_cfg_path)
+        remote_lanes: list[LaneRecord] = []
+        if fleet_cfg.is_master() and not getattr(args, "local", False):
+            try:
+                for snap in collect_fleet_snapshots(fleet_cfg, include_beads=False):
+                    if snap.ok:
+                        remote_lanes.extend(snap.lanes)
+            except Exception:
+                remote_lanes = []
         return compute_stats(
             ledger,
             since=since_ts,
@@ -1026,6 +1104,7 @@ def _run_report_view(
             experiments_config=exp_cfg,
             agy_brain_dir=agy_dir,
             sync_tokens=sync_tokens,
+            extra_lanes=remote_lanes or None,
         )
 
     def _resolve_width(tty_fallback: int) -> int:
@@ -1045,10 +1124,11 @@ def _run_report_view(
         return 0
 
     if sys.stdout.isatty() and sys.stdin.isatty() and not getattr(args, "plain", False) and not args.json:
+        hooks = _make_hq_tui_hooks(args)
         try:
             outcome = run_hq_tui(
-                None,
-                fetch_bead_detail_fn=get_bead_detail,
+                hooks["collect_beads_fn"],
+                fetch_bead_detail_fn=hooks["fetch_bead_detail_fn"],
                 ledger_factory=lambda: FactoryLedger(db_path=db_path),
                 active_gates_fn=load_gate_modes,
                 interval=args.interval,
@@ -1061,6 +1141,11 @@ def _run_report_view(
                 experiments_config_path=exp_cfg_path,
                 agy_brain_dir=agy_dir,
                 sync_tokens=sync_tokens,
+                agent_statuses_fn=hooks["agent_statuses_fn"],
+                ceo_status_fn=hooks["ceo_status_fn"],
+                fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
+                remote_release_action_fn=hooks["remote_release_action_fn"],
+                max_lanes=DEFAULT_MAX_LANES,
             )
             if outcome == "reload":
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
@@ -1856,6 +1941,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("status", help="Show global multi-repo factory board")
     p_st.add_argument("--json", action="store_true")
     p_st.add_argument("--active-only", action="store_true")
+    p_st.add_argument("--local", action="store_true", help="Only show local host lanes (skip fleet polling on Master HQ)")
     p_st.set_defaults(func=cmd_status)
 
     p_prog = sub.add_parser(
@@ -1900,6 +1986,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hs.add_argument("--no-skills", action="store_true", help="Skip the Skills report")
     p_hs.add_argument("--no-agents", action="store_true", help="Skip Herdr agent status polling")
     p_hs.add_argument("--sync-tokens", action="store_true", help="Sync AGY/Jev tokens before reporting (slower)")
+    p_hs.add_argument("--local", action="store_true", help="Build snapshot strictly from this host (skip fleet federation/master proxy)")
     p_hs.add_argument("--pretty", action="store_true", help="Indent JSON output")
     p_hs.set_defaults(func=cmd_hq_snapshot)
 
@@ -2043,6 +2130,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("--watch", action="store_true", help="Run live self-reloading interactive Stats TUI (or plain refresh loop)")
     p_stats.add_argument("--interval", type=float, default=15.0, help="Refresh interval in seconds for --watch (default: 15.0)")
     p_stats.add_argument("--plain", action="store_true", help="Force plain ANSI refresh loop instead of interactive curses TUI with --watch")
+    p_stats.add_argument("--local", action="store_true", help="Only include local host lanes (skip fleet polling on Master HQ)")
     p_stats.set_defaults(func=cmd_stats)
 
     p_graphs = sub.add_parser("graphs", help="Render terminal charts for throughput, stage durations, and token usage")
@@ -2058,6 +2146,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_graphs.add_argument("--watch", action="store_true", help="Run live self-reloading interactive Graphs TUI (or plain refresh loop)")
     p_graphs.add_argument("--interval", type=float, default=15.0, help="Refresh interval in seconds for --watch (default: 15.0)")
     p_graphs.add_argument("--plain", action="store_true", help="Force plain ANSI refresh loop instead of interactive curses TUI with --watch")
+    p_graphs.add_argument("--local", action="store_true", help="Only include local host lanes (skip fleet polling on Master HQ)")
     p_graphs.set_defaults(func=cmd_graphs)
 
     p_cancel = sub.add_parser("cancel", help="Cancel a lane and record failure/token telemetry")

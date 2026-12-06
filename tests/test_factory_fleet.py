@@ -678,6 +678,193 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
             ):
                 self.assertIn(expected_deny, deny, f"{name} missing deny rule {expected_deny}")
 
+    def test_deserialize_remote_snapshot_with_progress_and_blocked_lanes(self) -> None:
+        from lib.progress import ProgressSnapshot
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "prog-worker.db")
+        now = time.time()
+        ledger.create_lane(
+            lane_id="ansible-bfrp",
+            issue_id="ansible-bfrp",
+            repo_root="/home/linroot/ansible",
+            repo_name="ansible",
+            worktree_path=str(self.tmp_path / "wt-bfrp"),
+            branch="factory/ansible-bfrp",
+            base_branch="main",
+            base_sha="abc123",
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+            workspace_id="sp-lane",
+            orch_pane=None,
+            brain_pane="p1",
+            build_pane="p2",
+            pi_run_id=None,
+        )
+        ledger.update_lane("ansible-bfrp", stage="deliver", status="BLOCKED_LANE", blocker_summary="PR CI failed")
+        raw = build_local_snapshot(
+            ledger,
+            cfg=FleetConfig(role="worker", host_name="archlinux", master="bay-claw"),
+            include_beads=False,
+            now=now,
+        )
+        raw["progress"] = {
+            "ansible-bfrp": ProgressSnapshot(
+                source="file",
+                kind="ansible",
+                updated_at=now - 5.0,
+                heartbeat_ttl_s=300.0,
+                phase="soak",
+                current_target="node-1",
+                completed=2,
+                total=5,
+                detail="waiting soak",
+                status="running",
+            ).to_dict(now=now)
+        }
+        snap = deserialize_remote_snapshot("archlinux", raw)
+        self.assertTrue(snap.ok)
+        self.assertEqual(snap.summary_dict()["blocked_lanes"], 1)
+        prog = snap.progress["archlinux:ansible-bfrp"]
+        self.assertEqual(prog.completed, 2)
+        self.assertEqual(prog.total, 5)
+        self.assertEqual(prog.current_target, "node-1")
+        self.assertEqual(prog.phase, "soak")
+
+    def test_master_render_board_and_sidebar_badges_include_fleet_lanes(self) -> None:
+        from lib.progress import ProgressSnapshot
+
+        worker_ledger = FactoryLedger(db_path=self.tmp_path / "arch-worker.db")
+        now = time.time()
+        worker_ledger.create_lane(
+            lane_id="ansible-bfrp",
+            issue_id="ansible-bfrp",
+            repo_root="/home/linroot/ansible",
+            repo_name="ansible",
+            worktree_path=str(self.tmp_path / "wt-active"),
+            branch="factory/ansible-bfrp",
+            base_branch="main",
+            base_sha="abc123",
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+            workspace_id="sp-lane",
+            orch_pane=None,
+            brain_pane="p1",
+            build_pane="p2",
+            pi_run_id=None,
+        )
+        worker_ledger.update_lane("ansible-bfrp", stage="deliver", status="RUN")
+        worker_ledger.create_lane(
+            lane_id="kube-8gdo",
+            issue_id="kube-8gdo",
+            repo_root="/home/linroot/kube-lvl47",
+            repo_name="kube-lvl47",
+            worktree_path=str(self.tmp_path / "wt-done"),
+            branch="factory/kube-8gdo",
+            base_branch="main",
+            base_sha="def456",
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+            workspace_id="sp-done",
+            orch_pane=None,
+            brain_pane="p3",
+            build_pane="p4",
+            pi_run_id=None,
+        )
+        worker_ledger.update_lane(
+            "kube-8gdo",
+            stage="done",
+            status="CLEANED",
+            first_pass_accept=1,
+            completed_at=now - 60.0,
+        )
+
+        raw = build_local_snapshot(
+            worker_ledger,
+            cfg=FleetConfig(role="worker", host_name="archlinux", master="bay-claw"),
+            include_beads=False,
+            now=now,
+        )
+        raw["progress"] = {
+            "ansible-bfrp": ProgressSnapshot(
+                source="file",
+                kind="ansible",
+                updated_at=now - 10.0,
+                phase="verify",
+                current_target="host-a",
+                completed=3,
+                total=4,
+                status="running",
+            ).to_dict(now=now)
+        }
+        remote_snap = deserialize_remote_snapshot("archlinux", raw)
+
+        master_ledger = FactoryLedger(db_path=self.tmp_path / "bay-master.db")
+        master_ledger.open_alert("Proactive Triage: ansible-dj5", body="P1 ready", source="proactive")
+        reported: dict[str, dict[str, str]] = {}
+
+        class _FakeHerdr(HerdrClient):
+            def __init__(self, ws_label: str) -> None:
+                super().__init__(dry_run=True)
+                self._ws_label = ws_label
+
+            def is_inside_herdr(self) -> bool:
+                return True
+
+            def workspace_list(self) -> list[dict]:
+                return [{"workspace_id": "sp-hq", "label": self._ws_label, "name": self._ws_label}]
+
+            def agent_list(self) -> list[dict]:
+                return []
+
+            def workspace_report_metadata(self, workspace_id: str, *, source: str = "factory-ctl", tokens=None, clear_tokens=None, ttl_ms=None) -> dict:
+                reported[workspace_id] = dict(tokens or {})
+                return {"supported": True}
+
+        master_ctl = FactoryController(
+            ledger=master_ledger,
+            herdr=_FakeHerdr("factory-hq"),
+            dry_run=True,
+            fleet_config=FleetConfig(role="master", host_name="bay-claw"),
+        )
+        master_ctl._fleet_snapshots = [remote_snap]
+
+        board = master_ctl.render_board(width=140)
+        self.assertIn("(1/4 active)", board)
+        self.assertIn("done=1/2 (50%)", board)
+        self.assertIn("Fleet: ●archlinux:1L", board)
+        self.assertIn("archlinux:ansible-bfrp", board)
+        self.assertIn("3/4 host-a:verify", board)
+
+        master_ctl._publish_sidebar_stats()
+        self.assertEqual(reported.get("sp-hq", {}).get("factory_alert"), "▲1 ATTN 1/4act 1✓")
+
+        reported.clear()
+        worker_ctl = FactoryController(
+            ledger=worker_ledger,
+            herdr=_FakeHerdr("factory-worker"),
+            dry_run=True,
+            fleet_config=FleetConfig(role="worker", host_name="archlinux", master="bay-claw"),
+        )
+        worker_ctl._publish_sidebar_stats()
+        self.assertIn("1/4act 1✓", reported.get("sp-hq", {}).get("factory_stats", ""))
+
+    def test_hq_tui_hooks_wire_fleet_and_status_polls_master(self) -> None:
+        ctl_mod = _load_factory_ctl_module()
+        parser = ctl_mod.build_parser()
+        args = parser.parse_args(["stats", "--watch"])
+        with mock.patch.object(ctl_mod, "load_fleet_config", return_value=FleetConfig(role="master", host_name="bay-claw")):
+            hooks = ctl_mod._make_hq_tui_hooks(args)
+        self.assertIsNotNone(hooks["collect_beads_fn"])
+        self.assertIsNotNone(hooks["fleet_snapshots_fn"])
+        self.assertIsNotNone(hooks["remote_release_action_fn"])
+        self.assertIsNotNone(hooks["agent_statuses_fn"])
+
 
 if __name__ == "__main__":
     unittest.main()

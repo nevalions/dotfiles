@@ -271,3 +271,34 @@ test("keyboard digits switch tabs and lane rows open their herdr space", async (
   open[0].fn({}, cx);
   assert.deepEqual(sink.runs.at(-1), { name: "space.select", args: { id: "sp-demo-1" } });
 });
+
+test("dash renders fleet strip and laneSpace resolves machine-qualified workspace ids", async () => {
+  const fleetSnap = {
+    ...SNAPSHOT,
+    fleet: [
+      { machine: "archlinux", ok: true, state: "connected", active_lanes: 1, blocked_lanes: 0, open_alerts: 0 },
+      { machine: "asus-nix", ok: false, state: "unreachable", active_lanes: 0, blocked_lanes: 0, open_alerts: 0 },
+    ],
+    lanes: [
+      {
+        ...SNAPSHOT.lanes[0],
+        lane_id: "archlinux:demo-1",
+        workspace_id: "archlinux:sp-remote-1",
+        machine: "archlinux",
+      },
+    ],
+  };
+  const { view, cx, sink } = await boot(fleetSnap, {
+    spaces: [{ id: "archlinux/sp-remote-1", tabs: [] }],
+  });
+  const dashText = text(view.render(cx)[ELEMENT]);
+  assert.ok(dashText.includes("FLEET"), "dash renders FLEET label");
+  assert.ok(dashText.includes("archlinux · 1L"), "dash renders connected fleet host pill");
+  assert.ok(dashText.includes("asus-nix (unreachable)"), "dash renders offline fleet host pill");
+  view.tab = "lanes";
+  view.render(cx);
+  const open = sink.handlers.filter((h) => h.kind === "on_click" && text(h.node).trim() === "Open");
+  assert.ok(open.length >= 1, "Open button rendered for machine-qualified lane workspace");
+  open[0].fn({}, cx);
+  assert.deepEqual(sink.runs.at(-1), { name: "space.select", args: { id: "archlinux/sp-remote-1" } });
+});

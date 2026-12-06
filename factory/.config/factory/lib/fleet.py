@@ -106,7 +106,11 @@ class RemoteHostSnapshot:
 
     def summary_dict(self) -> dict[str, Any]:
         active_lanes = sum(1 for ln in self.lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
-        blocked_lanes = sum(1 for ln in self.lanes if ln.status in ("BLOCKED", "NEEDS_CEO", "ESCALATED"))
+        blocked_lanes = sum(
+            1
+            for ln in self.lanes
+            if ln.status in ("BLOCKED", "NEEDS_CEO", "NEEDS_USER", "BLOCKED_LANE", "AWAIT_INTAKE", "WAIT_WIKI_LOCK", "ESCALATED")
+        )
         open_beads = len(self.beads_snapshot.get("issues") or [])
         active_releases = sum(1 for r in self.releases if r.status not in ("ci_green", "deployed", "skipped"))
         return {
@@ -523,18 +527,33 @@ def _bead_from_dict(raw: Mapping[str, Any], *, machine: str) -> BeadIssue:
 
 
 def _progress_from_dict(raw: Mapping[str, Any]) -> ProgressSnapshot:
+    raw_items = raw.get("items")
+    items: tuple[dict[str, Any], ...] = (
+        tuple(dict(item) for item in raw_items if isinstance(item, Mapping))
+        if isinstance(raw_items, (list, tuple))
+        else ()
+    )
+    ttl_val = raw.get("heartbeat_ttl_s")
+    if ttl_val is None:
+        ttl_val = raw.get("heartbeat_ttl_seconds")
+    completed_val = raw.get("completed")
+    if completed_val is None:
+        completed_val = raw.get("step")
     return ProgressSnapshot(
         source=str(raw.get("source") or "remote"),
-        phase=str(raw.get("phase") or ""),
-        step=int(raw["step"]) if raw.get("step") is not None else None,
-        total=int(raw["total"]) if raw.get("total") is not None else None,
-        percent=float(raw["percent"]) if raw.get("percent") is not None else None,
-        current_item=str(raw.get("current_item") or ""),
-        detail=str(raw.get("detail") or ""),
+        kind=str(raw.get("kind") or "generic"),
         updated_at=float(raw.get("updated_at") or 0.0),
-        heartbeat_ttl_seconds=float(raw.get("heartbeat_ttl_seconds") or 360.0),
-        state=str(raw.get("state") or "running"),
-        log_path=str(raw.get("log_path") or ""),
+        heartbeat_ttl_s=float(ttl_val) if ttl_val is not None else 360.0,
+        phase=str(raw.get("phase") or ""),
+        current_wave=str(raw.get("current_wave") or ""),
+        current_target=str(raw.get("current_target") or raw.get("current_item") or ""),
+        completed=int(completed_val) if completed_val is not None else 0,
+        total=int(raw["total"]) if raw.get("total") is not None else None,
+        failed=int(raw.get("failed") or 0),
+        detail=str(raw.get("detail") or ""),
+        log_path=str(raw["log_path"]) if raw.get("log_path") else None,
+        items=items,
+        status=str(raw.get("status") or raw.get("state") or "running"),
     )
 
 

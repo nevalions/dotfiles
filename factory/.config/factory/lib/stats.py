@@ -9,7 +9,7 @@ import statistics
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .experiments import compute_experiment_stats, load_experiments_config
 from .jev_questions import DEFAULT_CALIBRATION_LOG, load_gate_modes
@@ -521,7 +521,8 @@ def _compute_token_stats(
     if sync_tokens:
         sync_jev_token_usage(ledger, calibration_log)
         for ln in lanes:
-            collect_lane_token_usage(ledger, ln, agy_brain_dir=agy_brain_dir)
+            if not getattr(ln, "machine", None):
+                collect_lane_token_usage(ledger, ln, agy_brain_dir=agy_brain_dir)
 
     all_rows = ledger.list_token_usage(since=since)
     rows = [
@@ -859,10 +860,13 @@ def compute_stats(
     experiments_config: Mapping[str, Any] | None = None,
     agy_brain_dir: Path | None = None,
     sync_tokens: bool = False,
+    extra_lanes: Sequence[LaneRecord] | None = None,
 ) -> dict[str, Any]:
     """Compute pipeline KPIs, stage timings, breakdowns, and optional Jev gate telemetry."""
     ref_now = now if now is not None else time.time()
-    all_lanes = ledger.list_lanes(active_only=False)
+    all_lanes = list(ledger.list_lanes(active_only=False))
+    if extra_lanes:
+        all_lanes.extend(extra_lanes)
 
     repo_names: set[str] = set()
     if repo is not None:

@@ -17,9 +17,11 @@ if str(FACTORY_CFG) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG))
 
 from lib.beads import BeadIssue  # noqa: E402
+from lib.fleet import RemoteHostSnapshot  # noqa: E402
 from lib.hq_snapshot import DESCRIPTION_LIMIT, build_hq_snapshot, collect_hq_snapshot  # noqa: E402
 from lib.ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord  # noqa: E402
 from lib.progress import ProgressSnapshot  # noqa: E402
+from lib.stats import compute_stats  # noqa: E402
 
 NOW = 10_000.0
 
@@ -218,6 +220,47 @@ class CollectHqSnapshotTests(unittest.TestCase):
         self.assertEqual(snap["schema"], 1)
         self.assertIsNone(snap["skills"])
         self.assertEqual(snap["kpis"]["active_lanes"], 0)
+
+    def test_collect_hq_snapshot_merges_fleet_lanes_beads_and_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "master.db")
+            remote_active = _lane("archlinux:ansible-bfrp", stage="deliver", status="RUN", updated_at=NOW - 30)
+            remote_done = _lane("archlinux:kube-8gdo", stage="done", status="CLEANED", updated_at=NOW - 90)
+            remote_snap = RemoteHostSnapshot(
+                machine="archlinux",
+                state="connected",
+                ok=True,
+                role="worker",
+                host_name="archlinux",
+                ts=NOW,
+                lanes=[remote_active, remote_done],
+                releases=[_release("archlinux:rel-1", "await_deploy_approval")],
+                open_alerts=[AlertRecord(alert_id="archlinux:al-1", lane_id=None, source="remote", title="[archlinux] Need check", body="", sound=None, status="open", created_at=NOW - 10, updated_at=NOW - 10, machine="archlinux")],
+                beads_snapshot={
+                    "repos_scanned": 2,
+                    "repos_with_beads": 1,
+                    "repo_paths": ["archlinux:/home/linroot/ansible"],
+                    "status_counts": {"open": 3},
+                    "errors": {},
+                    "issues": [BeadIssue(id="ansible-1", title="Remote task", status="open", priority=1, repo="archlinux/ansible", repo_path="archlinux:/home/linroot/ansible", machine="archlinux")],
+                },
+                progress={"archlinux:ansible-bfrp": ProgressSnapshot(source="file", kind="ansible", updated_at=NOW, completed=2, total=4)},
+            )
+            snap = collect_hq_snapshot(
+                beads_fn=lambda: {"repos_scanned": 0, "repos_with_beads": 0, "repo_paths": [], "status_counts": {}, "errors": {}, "issues": []},
+                ledger=ledger,
+                stats_with_lanes_fn=lambda since_ts, extra: compute_stats(ledger, since=since_ts, include_jev=False, extra_lanes=extra),
+                agents_fn=lambda: ({}, False, ""),
+                fleet_snapshots_fn=lambda: [remote_snap],
+            )
+        self.assertEqual(snap["kpis"]["active_lanes"], 1)
+        self.assertEqual(snap["kpis"]["total_lanes"], 2)
+        self.assertEqual(snap["kpis"]["completed_lanes"], 1)
+        self.assertEqual(snap["kpis"]["open_beads"], 3)
+        self.assertEqual(len(snap["lanes"]), 2)
+        self.assertEqual(len(snap["fleet"]), 1)
+        self.assertEqual(snap["fleet"][0]["machine"], "archlinux")
+        self.assertEqual(snap["lanes"][0]["progress"]["completed"], 2)
 
 
 if __name__ == "__main__":
