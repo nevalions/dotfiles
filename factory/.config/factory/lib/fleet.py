@@ -15,9 +15,15 @@ from typing import Any, Callable, Mapping, Sequence
 from .beads import (
     BeadDetail,
     BeadIssue,
+    EXCLUDED_STATUSES,
+    _fresher_timestamp,
+    canonical_repo_name,
+    choose_authoritative_record,
     collect_local_beads,
     discover_local_bead_repos,
     list_labeled_ready_beads,
+    parse_iso_timestamp,
+    sync_local_beads_repos,
 )
 from .herdr_backends import HerdrError, run_cli
 from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
@@ -599,6 +605,7 @@ def build_local_snapshot(
         "repos_with_beads": 0,
         "repo_paths": [],
         "issues": [],
+        "closed_issues": {},
         "status_counts": {},
         "errors": {},
         "labeled_issues": {},
@@ -626,6 +633,7 @@ def build_local_snapshot(
             "errors": dict(snap.get("errors") or {}),
             "issues": [asdict(issue) for issue in (snap.get("issues") or [])],
             "labeled_issues": {lbl: labeled_map} if (lbl and labeled_map) else {},
+            "closed_issues": dict(snap.get("closed_issues") or {}),
         }
 
     return {
@@ -706,6 +714,19 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
                     qual_map[qualify_machine_key(machine, str(rpath))] = cleaned_ids
             if qual_map:
                 labeled_issues_out[str(lbl_name)] = qual_map
+    closed_issues: dict[str, str] = {}
+    raw_closed = raw_beads.get("closed_issues") or {}
+    if isinstance(raw_closed, Mapping):
+        for k, v in raw_closed.items():
+            if not k:
+                continue
+            raw_key = str(k)
+            if ":" in raw_key:
+                repo_part, issue_part = raw_key.split(":", 1)
+                norm_key = f"{canonical_repo_name(repo_part, '', machine)}:{issue_part}"
+            else:
+                norm_key = raw_key
+            closed_issues[norm_key] = _fresher_timestamp(closed_issues.get(norm_key, ""), str(v or ""))
     beads_snapshot = {
         "repos_scanned": int(raw_beads.get("repos_scanned") or 0),
         "repos_with_beads": int(raw_beads.get("repos_with_beads") or 0),
@@ -714,6 +735,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         "errors": errors_map,
         "issues": issues,
         "labeled_issues": labeled_issues_out,
+        "closed_issues": closed_issues,
     }
 
     packets: list[dict[str, Any]] = []
@@ -800,17 +822,50 @@ def collect_fleet_snapshots(
         return list(pool.map(_poll_one, machines))
 
 
+def _is_superseded_by_closed(issue: BeadIssue, closed_ts_str: str | None) -> bool:
+    if closed_ts_str is None:
+        return False
+    issue_ts = parse_iso_timestamp(issue.updated_at)
+    if issue_ts is None:
+        issue_ts = parse_iso_timestamp(issue.created_at)
+    closed_ts = parse_iso_timestamp(closed_ts_str)
+    if issue_ts is None or closed_ts is None:
+        return True
+    return closed_ts >= issue_ts
+
+
+def _normalize_closed_map(raw_closed: Mapping[str, Any] | None, machine: str = "") -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not isinstance(raw_closed, Mapping):
+        return out
+    for k, v in raw_closed.items():
+        if not k:
+            continue
+        raw_key = str(k)
+        if ":" in raw_key:
+            repo_part, issue_part = raw_key.split(":", 1)
+            norm_key = f"{canonical_repo_name(repo_part, '', machine)}:{issue_part}"
+        else:
+            norm_key = raw_key
+        out[norm_key] = _fresher_timestamp(out.get(norm_key, ""), str(v or ""))
+    return out
+
+
 def merge_beads_snapshots(
     local_snapshot: Mapping[str, Any],
     remote_snapshots: Sequence[RemoteHostSnapshot],
 ) -> dict[str, Any]:
-    """Merge local and remote beads snapshots for Master HQ TUI."""
+    """Merge and deduplicate local and remote beads snapshots for Master HQ TUI."""
     repos_scanned = int(local_snapshot.get("repos_scanned") or 0)
     repos_with_beads = int(local_snapshot.get("repos_with_beads") or 0)
     repo_paths = list(local_snapshot.get("repo_paths") or [])
-    issues: list[BeadIssue] = list(local_snapshot.get("issues") or [])
-    status_counts: dict[str, int] = dict(local_snapshot.get("status_counts") or {})
+    raw_issues: list[BeadIssue] = list(local_snapshot.get("issues") or [])
+    raw_status_counts: dict[str, int] = {
+        str(k): int(v or 0)
+        for k, v in (local_snapshot.get("status_counts") or {}).items()
+    }
     errors: dict[str, str] = dict(local_snapshot.get("errors") or {})
+    merged_closed: dict[str, str] = _normalize_closed_map(local_snapshot.get("closed_issues"))
 
     for snap in remote_snapshots:
         if not snap.ok:
@@ -819,11 +874,57 @@ def merge_beads_snapshots(
         repos_scanned += int(rb.get("repos_scanned") or 0)
         repos_with_beads += int(rb.get("repos_with_beads") or 0)
         repo_paths.extend(rb.get("repo_paths") or [])
-        issues.extend(rb.get("issues") or [])
+        raw_issues.extend(rb.get("issues") or [])
         for k, v in (rb.get("status_counts") or {}).items():
-            status_counts[k] = status_counts.get(k, 0) + int(v or 0)
+            raw_status_counts[str(k)] = raw_status_counts.get(str(k), 0) + int(v or 0)
         for k, v in (rb.get("errors") or {}).items():
             errors[k] = str(v)
+        for ck, cv in _normalize_closed_map(rb.get("closed_issues"), machine=snap.machine).items():
+            merged_closed[ck] = _fresher_timestamp(merged_closed.get(ck, ""), cv)
+
+    deduped_by_key: dict[tuple[str, str], BeadIssue] = {}
+    dropped_status_counts: dict[str, int] = {}
+
+    for issue in raw_issues:
+        canon_repo = canonical_repo_name(issue.repo, issue.repo_path, issue.machine)
+        key = (canon_repo, issue.id)
+        existing = deduped_by_key.get(key)
+        if existing is None:
+            deduped_by_key[key] = issue
+            continue
+        winner = choose_authoritative_record(existing, issue)
+        loser = issue if winner is existing else existing
+        deduped_by_key[key] = winner
+        loser_status = loser.status.strip().lower() or "unknown"
+        dropped_status_counts[loser_status] = dropped_status_counts.get(loser_status, 0) + 1
+
+    issues: list[BeadIssue] = []
+    for (canon_repo, issue_id), issue in deduped_by_key.items():
+        status_norm = issue.status.strip().lower() or "unknown"
+        closed_ts = merged_closed.get(f"{canon_repo}:{issue_id}")
+        if status_norm in EXCLUDED_STATUSES or _is_superseded_by_closed(issue, closed_ts):
+            dropped_status_counts[status_norm] = dropped_status_counts.get(status_norm, 0) + 1
+            continue
+        issues.append(issue)
+
+    if raw_status_counts:
+        status_counts: dict[str, int] = {}
+        for k, v in raw_status_counts.items():
+            remaining = max(0, int(v) - dropped_status_counts.get(k, 0))
+            if remaining > 0:
+                status_counts[k] = remaining
+    else:
+        status_counts = {}
+        for issue in issues:
+            sk = issue.status.strip().lower() or "unknown"
+            status_counts[sk] = status_counts.get(sk, 0) + 1
+
+    if raw_issues:
+        unique_repos = {
+            canonical_repo_name(i.repo, i.repo_path, i.machine) or i.repo_path or i.repo
+            for i in issues
+        }
+        repos_with_beads = len(unique_repos)
 
     issues.sort(key=lambda issue: (*issue.sort_key(), issue.repo))
     return {
@@ -831,6 +932,7 @@ def merge_beads_snapshots(
         "repos_with_beads": repos_with_beads,
         "repo_paths": repo_paths,
         "issues": issues,
+        "closed_issues": merged_closed,
         "status_counts": status_counts,
         "errors": errors,
     }
@@ -1053,3 +1155,517 @@ def format_fleet_status_text(
             f"{snap.machine[:20]:<20} {s['role']:<11} {state_str:<12} {s['active_lanes']:<7} {s['blocked_lanes']:<8} {s['open_alerts']:<7} {detail}"
         )
     return "\n".join(rows)
+
+
+def _coerce_bead_issue(item: BeadIssue | Mapping[str, Any], *, machine: str = "") -> BeadIssue:
+    if isinstance(item, BeadIssue):
+        return item
+    return _bead_from_dict(item, machine=machine)
+
+
+def _normalize_remote_url(raw_url: str) -> str:
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    return cleaned.lower()
+
+
+def compute_beads_drift_report(
+    host_snapshots: Mapping[str, Mapping[str, Any]],
+    *,
+    repo_filter: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Compare per-host beads snapshots to detect stale open, metadata, and missing issues on shared repos."""
+    filters = {f.strip() for f in repo_filter if f and f.strip()}
+    host_names = sorted(host_snapshots.keys())
+
+    repo_groups: dict[str, dict[str, Any]] = {}
+    for host in host_names:
+        snap = host_snapshots[host] or {}
+        remotes_map = snap.get("remotes") if isinstance(snap.get("remotes"), Mapping) else {}
+        host_repos: dict[str, dict[str, Any]] = {}
+
+        def _ensure_host_repo(canon: str, repo_path: str = "") -> dict[str, Any]:
+            remote_raw = ""
+            if remotes_map:
+                remote_raw = str(remotes_map.get(repo_path) or remotes_map.get(canon) or "")
+            group_key = _normalize_remote_url(remote_raw) or canon
+            grp = repo_groups.setdefault(
+                group_key,
+                {"repo": canon, "group_key": group_key, "hosts": {}},
+            )
+            entry = grp["hosts"].setdefault(
+                host,
+                {"repo": canon, "repo_path": repo_path, "issues": {}, "closed": {}},
+            )
+            if repo_path and not entry["repo_path"]:
+                entry["repo_path"] = repo_path
+            return entry
+
+        for rp in snap.get("repo_paths") or []:
+            rp_str = str(rp or "")
+            canon = canonical_repo_name("", rp_str, machine=host)
+            if not canon:
+                continue
+            if filters and canon not in filters and rp_str not in filters:
+                continue
+            _ensure_host_repo(canon, rp_str)
+
+        for raw_issue in snap.get("issues") or []:
+            issue = _coerce_bead_issue(raw_issue, machine=host)
+            if not issue.id:
+                continue
+            canon = canonical_repo_name(issue.repo, issue.repo_path, issue.machine or host)
+            if not canon:
+                continue
+            if filters and canon not in filters and issue.repo_path not in filters:
+                continue
+            entry = _ensure_host_repo(canon, issue.repo_path)
+            entry["issues"][issue.id] = issue
+
+        for ck, cv in _normalize_closed_map(snap.get("closed_issues"), machine=host).items():
+            if ":" not in ck:
+                continue
+            canon, issue_id = ck.split(":", 1)
+            if not canon or not issue_id:
+                continue
+            if filters and canon not in filters:
+                continue
+            matched = False
+            for grp in repo_groups.values():
+                if grp["repo"] == canon and host in grp["hosts"]:
+                    grp["hosts"][host]["closed"][issue_id] = _fresher_timestamp(
+                        grp["hosts"][host]["closed"].get(issue_id, ""),
+                        cv,
+                    )
+                    matched = True
+            if not matched:
+                entry = _ensure_host_repo(canon)
+                entry["closed"][issue_id] = _fresher_timestamp(entry["closed"].get(issue_id, ""), cv)
+
+    repo_reports: list[dict[str, Any]] = []
+    for group_key in sorted(repo_groups.keys()):
+        grp = repo_groups[group_key]
+        participating = grp["hosts"]
+        if len(participating) < 2:
+            continue
+
+        all_issue_ids: set[str] = set()
+        merged_closed: dict[str, str] = {}
+        auth_open: dict[str, BeadIssue] = {}
+        for h_entry in participating.values():
+            for iid, issue in h_entry["issues"].items():
+                all_issue_ids.add(iid)
+                existing = auth_open.get(iid)
+                auth_open[iid] = issue if existing is None else choose_authoritative_record(existing, issue)
+            for iid, cts in h_entry["closed"].items():
+                all_issue_ids.add(iid)
+                merged_closed[iid] = _fresher_timestamp(merged_closed.get(iid, ""), cts)
+
+        auth_state: dict[str, tuple[str, BeadIssue | None]] = {}
+        for iid in all_issue_ids:
+            winner = auth_open.get(iid)
+            closed_ts = merged_closed.get(iid)
+            if winner is None:
+                auth_state[iid] = ("closed", None)
+            elif winner.status.strip().lower() in EXCLUDED_STATUSES or _is_superseded_by_closed(winner, closed_ts):
+                auth_state[iid] = ("closed", None)
+            else:
+                auth_state[iid] = ("open", winner)
+
+        per_host_report: dict[str, dict[str, Any]] = {}
+        repo_drifted = False
+        for host in sorted(participating.keys()):
+            h_entry = participating[host]
+            h_issues: dict[str, BeadIssue] = h_entry["issues"]
+            h_closed: dict[str, str] = h_entry["closed"]
+            stale_open_ids: list[str] = []
+            stale_meta_ids: list[str] = []
+            missing_open_ids: list[str] = []
+
+            for iid in sorted(all_issue_ids):
+                kind, winner = auth_state[iid]
+                local_issue = h_issues.get(iid)
+                if kind == "closed":
+                    if local_issue is not None:
+                        stale_open_ids.append(iid)
+                elif winner is not None:
+                    if local_issue is None:
+                        missing_open_ids.append(iid)
+                    else:
+                        local_ts = parse_iso_timestamp(local_issue.updated_at) or parse_iso_timestamp(local_issue.created_at)
+                        winner_ts = parse_iso_timestamp(winner.updated_at) or parse_iso_timestamp(winner.created_at)
+                        older = local_ts is not None and winner_ts is not None and local_ts < winner_ts
+                        mismatch = (
+                            local_issue.status.strip().lower() != winner.status.strip().lower()
+                            or local_issue.priority != winner.priority
+                        )
+                        if older or mismatch:
+                            stale_meta_ids.append(iid)
+
+            sample_stale: list[str] = []
+            for iid in stale_open_ids + stale_meta_ids + missing_open_ids:
+                if iid not in sample_stale:
+                    sample_stale.append(iid)
+                if len(sample_stale) >= 5:
+                    break
+
+            if stale_open_ids or stale_meta_ids or missing_open_ids:
+                repo_drifted = True
+
+            per_host_report[host] = {
+                "open_count": len(h_issues),
+                "stale_open_count": len(stale_open_ids),
+                "stale_metadata_count": len(stale_meta_ids),
+                "missing_open_count": len(missing_open_ids),
+                "sample_stale_ids": sample_stale,
+            }
+
+        repo_reports.append(
+            {
+                "repo": grp["repo"],
+                "drifted": repo_drifted,
+                "hosts": per_host_report,
+            }
+        )
+
+    return {
+        "hosts": host_names,
+        "shared_repos": len(repo_reports),
+        "drifted_repos": sum(1 for r in repo_reports if r["drifted"]),
+        "total_stale_open": sum(
+            h["stale_open_count"]
+            for r in repo_reports
+            for h in r["hosts"].values()
+        ),
+        "repos": repo_reports,
+    }
+
+
+def _run_remote_sync_beads(
+    machine: str,
+    *,
+    dry_run: bool = False,
+    pull: bool = True,
+    push: bool = True,
+    strategy: str | None = None,
+    repo_filter: Sequence[str] = (),
+    hc_binary: str = "hc",
+    remote_factory_bin: str = "factory-ctl",
+    timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    argv = ["fleet", "sync-beads", "--local", "--json"]
+    if dry_run:
+        argv.append("--dry-run")
+    if pull and not push:
+        argv.append("--pull-only")
+    elif push and not pull:
+        argv.append("--push-only")
+    if strategy:
+        argv.extend(["--strategy", strategy])
+    for repo in repo_filter:
+        argv.extend(["--repo", repo])
+
+    proc = run_remote_factory_ctl(
+        machine,
+        argv,
+        hc_binary=hc_binary,
+        remote_factory_bin=remote_factory_bin,
+        timeout_s=timeout_s,
+        capture_output=True,
+    )
+    stdout = (proc.stdout or "").strip()
+    if stdout:
+        try:
+            payload = json.loads(stdout)
+            if isinstance(payload, dict):
+                return payload
+        except ValueError:
+            pass
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"remote sync-beads exited {proc.returncode}").strip()
+        return {"ok": False, "error": err, "repos": [], "synced": 0, "skipped_no_remote": 0, "failed": 1}
+    return {"ok": False, "error": "invalid JSON from remote sync-beads", "repos": [], "synced": 0, "skipped_no_remote": 0, "failed": 1}
+
+
+def _extract_host_sync_counts(res: Mapping[str, Any], host_name: str) -> dict[str, Any]:
+    hosts_map = res.get("hosts")
+    if isinstance(hosts_map, Mapping):
+        if host_name in hosts_map and isinstance(hosts_map[host_name], Mapping):
+            return dict(hosts_map[host_name])
+        reported_host = str(res.get("host") or "").strip()
+        if reported_host and reported_host in hosts_map and isinstance(hosts_map[reported_host], Mapping):
+            return dict(hosts_map[reported_host])
+        if len(hosts_map) == 1:
+            only_entry = next(iter(hosts_map.values()))
+            if isinstance(only_entry, Mapping):
+                return dict(only_entry)
+    if isinstance(res.get("summary"), Mapping):
+        summary = res["summary"]
+        failed = int(summary.get("failed_repos", summary.get("failed", 0)) or 0)
+        return {
+            "ok": bool(summary.get("ok", failed == 0)),
+            "synced": int(summary.get("synced_repos", summary.get("synced", 0)) or 0),
+            "skipped_no_remote": int(summary.get("skipped_no_remote", 0) or 0),
+            "failed": failed,
+        }
+    return dict(res)
+
+
+def sync_fleet_beads(
+    cfg: FleetConfig,
+    *,
+    local_repos: Sequence[Path] | None = None,
+    dry_run: bool = False,
+    local_only: bool = False,
+    pull: bool = True,
+    push: bool = True,
+    strategy: str | None = None,
+    repo_filter: Sequence[str] = (),
+    machine_filter: Sequence[str] = (),
+    hc_binary: str = "hc",
+    remote_factory_bin: str = "factory-ctl",
+    machines_override: Sequence[FleetMachine | str] | None = None,
+    local_beads_fn: Callable[[Sequence[Path]], Mapping[str, Any]] | None = None,
+    remote_snapshot_fn: Callable[[str], RemoteHostSnapshot] | None = None,
+    local_sync_fn: Callable[..., Mapping[str, Any]] | None = None,
+    remote_sync_fn: Callable[..., Mapping[str, Any]] | None = None,
+    timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    """Orchestrate localhost-first federated Dolt beads sync and drift reporting across `hc` workers."""
+    local_host = cfg.resolved_host_name()
+    repos = list(local_repos) if local_repos is not None else discover_local_bead_repos()
+
+    target_machines: list[FleetMachine] = []
+    if not local_only and not (cfg.role == "standalone" and machines_override is None):
+        if machines_override is not None:
+            target_machines = [
+                m if isinstance(m, FleetMachine) else FleetMachine(name=str(m), state="connected")
+                for m in machines_override
+            ]
+        else:
+            target_machines = discover_hc_machines(cfg=cfg, hc_binary=hc_binary)
+        m_filters = {m.strip() for m in machine_filter if m and m.strip()}
+        if m_filters:
+            target_machines = [m for m in target_machines if m.name in m_filters]
+
+    host_snapshots: dict[str, Mapping[str, Any]] = {}
+    if target_machines:
+        host_snapshots[local_host] = dict((local_beads_fn or collect_local_beads)(repos))
+
+    hosts_out: dict[str, dict[str, Any]] = {}
+    offline_machines: list[str] = []
+    connected_machines: list[str] = []
+
+    for m in target_machines:
+        if not m.connected:
+            offline_machines.append(m.name)
+            hosts_out[m.name] = {
+                "ok": False,
+                "state": m.state,
+                "error": m.why or m.state,
+                "repos": [],
+                "synced": 0,
+                "would_sync": 0,
+                "skipped_no_remote": 0,
+                "failed": 0,
+            }
+            continue
+        try:
+            if remote_snapshot_fn is not None:
+                snap = remote_snapshot_fn(m.name)
+            else:
+                payload = run_remote_factory_json(
+                    m.name,
+                    ["fleet", "snapshot", "--json"],
+                    hc_binary=hc_binary,
+                    remote_factory_bin=remote_factory_bin,
+                    timeout_s=cfg.poll_timeout_s,
+                )
+                snap = deserialize_remote_snapshot(m.name, payload, state=m.state)
+        except Exception as exc:
+            offline_machines.append(m.name)
+            hosts_out[m.name] = {
+                "ok": False,
+                "state": m.state,
+                "error": str(exc),
+                "repos": [],
+                "synced": 0,
+                "would_sync": 0,
+                "skipped_no_remote": 0,
+                "failed": 0,
+            }
+            continue
+
+        if not snap.ok:
+            offline_machines.append(m.name)
+            hosts_out[m.name] = {
+                "ok": False,
+                "state": snap.state,
+                "error": snap.error or snap.state,
+                "repos": [],
+                "synced": 0,
+                "would_sync": 0,
+                "skipped_no_remote": 0,
+                "failed": 0,
+            }
+            continue
+
+        host_snapshots[m.name] = snap.beads_snapshot
+        connected_machines.append(m.name)
+
+    drift = compute_beads_drift_report(host_snapshots, repo_filter=repo_filter)
+    do_local_sync = local_sync_fn or sync_local_beads_repos
+    do_remote_sync = remote_sync_fn or _run_remote_sync_beads
+
+    local_sync_res = dict(
+        do_local_sync(
+            repos,
+            pull=pull,
+            push=push,
+            dry_run=dry_run,
+            strategy=strategy,
+            repo_filter=repo_filter,
+            timeout=timeout_s,
+        )
+    )
+    local_sync_res.setdefault("ok", int(local_sync_res.get("failed", 0)) == 0)
+    hosts_out[local_host] = local_sync_res
+
+    participating_hosts: list[str] = []
+    if local_sync_res.get("ok", True) and int(local_sync_res.get("failed", 0)) == 0:
+        participating_hosts.append(local_host)
+
+    for machine in connected_machines:
+        try:
+            raw_res = do_remote_sync(
+                machine,
+                dry_run=dry_run,
+                pull=pull,
+                push=push,
+                strategy=strategy,
+                repo_filter=repo_filter,
+                hc_binary=hc_binary,
+                remote_factory_bin=remote_factory_bin,
+                timeout_s=timeout_s,
+            )
+            host_res = _extract_host_sync_counts(raw_res, machine)
+            host_res.setdefault("ok", int(host_res.get("failed", 0)) == 0 and not host_res.get("error"))
+        except Exception as exc:
+            host_res = {
+                "ok": False,
+                "error": str(exc),
+                "repos": [],
+                "synced": 0,
+                "would_sync": 0,
+                "skipped_no_remote": 0,
+                "failed": 1,
+            }
+        hosts_out[machine] = host_res
+        if host_res.get("ok", True) and int(host_res.get("failed", 0)) == 0:
+            participating_hosts.append(machine)
+
+    if not dry_run and pull and push and len(participating_hosts) >= 2:
+        for host_name in participating_hosts[:-1]:
+            if host_name == local_host:
+                conv_res = dict(
+                    do_local_sync(
+                        repos,
+                        pull=True,
+                        push=False,
+                        dry_run=False,
+                        strategy=strategy,
+                        repo_filter=repo_filter,
+                        timeout=timeout_s,
+                    )
+                )
+            else:
+                try:
+                    raw_conv = do_remote_sync(
+                        host_name,
+                        dry_run=False,
+                        pull=True,
+                        push=False,
+                        strategy=strategy,
+                        repo_filter=repo_filter,
+                        hc_binary=hc_binary,
+                        remote_factory_bin=remote_factory_bin,
+                        timeout_s=timeout_s,
+                    )
+                    conv_res = _extract_host_sync_counts(raw_conv, host_name)
+                except Exception as exc:
+                    conv_res = {"ok": False, "error": str(exc), "failed": 1}
+            hosts_out[host_name]["converge_pull"] = conv_res
+            conv_failed = int(conv_res.get("failed", 0))
+            if conv_failed > 0 or not conv_res.get("ok", True):
+                hosts_out[host_name]["failed"] = int(hosts_out[host_name].get("failed", 0)) + max(1, conv_failed)
+                hosts_out[host_name]["ok"] = False
+
+    synced_repos = 0
+    skipped_no_remote = 0
+    failed_repos = 0
+    any_connected_error = False
+    for h_name, h_res in hosts_out.items():
+        if h_name in offline_machines:
+            continue
+        synced_repos += int(h_res.get("synced", 0))
+        skipped_no_remote += int(h_res.get("skipped_no_remote", 0))
+        failed_repos += int(h_res.get("failed", 0))
+        if not h_res.get("ok", True):
+            any_connected_error = True
+
+    return {
+        "dry_run": dry_run,
+        "local_only": local_only,
+        "host": local_host,
+        "role": cfg.role,
+        "drift": drift,
+        "hosts": hosts_out,
+        "offline_machines": offline_machines,
+        "summary": {
+            "ok": failed_repos == 0 and not any_connected_error,
+            "synced_repos": synced_repos,
+            "skipped_no_remote": skipped_no_remote,
+            "failed_repos": failed_repos,
+            "drifted_repos": int(drift.get("drifted_repos", 0)),
+            "total_stale_open": int(drift.get("total_stale_open", 0)),
+        },
+    }
+
+
+def format_fleet_sync_beads_text(report: Mapping[str, Any]) -> str:
+    """Render a concise human-readable summary of federated Dolt drift and sync results."""
+    summary = report.get("summary") or {}
+    drift = report.get("drift") or {}
+    mode = "DRY-RUN" if report.get("dry_run") else "SYNC"
+    lines = [
+        f"Fleet Beads {mode} ({report.get('host', 'local')} / {report.get('role', 'standalone')}): "
+        f"ok={summary.get('ok', False)} synced={summary.get('synced_repos', 0)} "
+        f"skipped={summary.get('skipped_no_remote', 0)} failed={summary.get('failed_repos', 0)} "
+        f"drifted_repos={summary.get('drifted_repos', 0)} stale_open={summary.get('total_stale_open', 0)}"
+    ]
+    offline = report.get("offline_machines") or []
+    if offline:
+        lines.append(f"Offline machines: {', '.join(str(m) for m in offline)}")
+
+    for repo_info in drift.get("repos") or []:
+        if not repo_info.get("drifted"):
+            continue
+        host_parts: list[str] = []
+        for h_name, h_stats in sorted((repo_info.get("hosts") or {}).items()):
+            host_parts.append(
+                f"{h_name}(open={h_stats.get('open_count', 0)}, stale_open={h_stats.get('stale_open_count', 0)}, "
+                f"stale_meta={h_stats.get('stale_metadata_count', 0)}, missing={h_stats.get('missing_open_count', 0)})"
+            )
+        lines.append(f"  DRIFT {repo_info.get('repo')}: " + ", ".join(host_parts))
+
+    for h_name, h_res in sorted((report.get("hosts") or {}).items()):
+        if h_name in offline:
+            lines.append(f"  {h_name}: offline ({h_res.get('error', 'unreachable')})")
+            continue
+        lines.append(
+            f"  {h_name}: ok={h_res.get('ok', True)} synced={h_res.get('synced', 0)} "
+            f"would_sync={h_res.get('would_sync', 0)} skipped={h_res.get('skipped_no_remote', 0)} "
+            f"failed={h_res.get('failed', 0)}"
+        )
+    return "\n".join(lines)

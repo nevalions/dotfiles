@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import json
 import os
@@ -11,8 +11,16 @@ import subprocess
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from .beads import BeadIssue, list_labeled_ready_beads
-from .fleet import RemoteHostSnapshot, run_remote_factory_json, split_machine_key
+from .beads import (
+    BeadIssue,
+    EXCLUDED_STATUSES,
+    canonical_repo_name,
+    choose_authoritative_record,
+    is_epic_issue,
+    list_labeled_ready_beads,
+    parse_iso_timestamp,
+)
+from .fleet import RemoteHostSnapshot, _normalize_closed_map, run_remote_factory_json, split_machine_key
 from .ledger import EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
 
 VALID_PROACTIVE_MODES: frozenset[str] = frozenset({"propose", "propose_and_labeled", "auto_spawn"})
@@ -70,14 +78,90 @@ class ProactiveCandidate:
     labels: tuple[str, ...] = ()
     created_at: str = ""
     updated_at: str = ""
+    issue_type: str = "task"
 
     def dedupe_key(self) -> str:
-        prefix = f"{self.machine}:" if self.machine else ""
-        return f"{prefix}{self.repo}:{self.issue_id}"
+        canon_repo = canonical_repo_name(self.repo, self.repo_path, self.machine)
+        return f"{canon_repo}:{self.issue_id}"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+
+def canonical_dedupe_key(raw_key: str, *, repo: str = "", issue_id: str = "") -> str:
+    """Normalize current or legacy (`machine:machine/repo:id`) cooldown keys to `canonical_repo:issue_id`."""
+    cleaned = (raw_key or "").strip()
+    if cleaned:
+        parts = cleaned.split(":")
+        if len(parts) >= 3:
+            machine_part = parts[0]
+            repo_part = parts[1]
+            id_part = parts[-1]
+            return f"{canonical_repo_name(repo_part, '', machine_part)}:{id_part}"
+        if len(parts) == 2:
+            repo_part, id_part = parts
+            return f"{canonical_repo_name(repo_part)}:{id_part}"
+        return cleaned
+    if repo and issue_id:
+        return f"{canonical_repo_name(repo)}:{issue_id}"
+    return ""
+
+
+def _candidate_superseded_by_closed(cand: ProactiveCandidate, closed_ts_str: str | None) -> bool:
+    if closed_ts_str is None:
+        return False
+    cand_ts = parse_iso_timestamp(cand.updated_at)
+    if cand_ts is None:
+        cand_ts = parse_iso_timestamp(cand.created_at)
+    closed_ts = parse_iso_timestamp(closed_ts_str)
+    if cand_ts is None or closed_ts is None:
+        return True
+    return closed_ts >= cand_ts
+
+
+def dedupe_proactive_candidates(
+    candidates: Sequence[ProactiveCandidate],
+    *,
+    closed_issues: Mapping[str, str] | None = None,
+    preferred_worker: str = "",
+) -> list[ProactiveCandidate]:
+    """Deduplicate proactive candidates by `(canonical_repo, issue_id)` before status/epic filtering."""
+    norm_closed = _normalize_closed_map(closed_issues)
+    winners: dict[tuple[str, str], ProactiveCandidate] = {}
+    all_labels: dict[tuple[str, str], list[str]] = {}
+
+    for cand in candidates:
+        canon_repo = canonical_repo_name(cand.repo, cand.repo_path, cand.machine)
+        key = (canon_repo, cand.issue_id)
+        bucket = all_labels.setdefault(key, [])
+        for lbl in cand.labels:
+            if lbl and lbl not in bucket:
+                bucket.append(lbl)
+        existing = winners.get(key)
+        if existing is None:
+            winners[key] = cand
+        else:
+            winners[key] = choose_authoritative_record(
+                existing,
+                cand,
+                preferred_machine=preferred_worker,
+                prefer_epic=True,
+            )
+
+    out: list[ProactiveCandidate] = []
+    for key, winner in winners.items():
+        status_l = winner.status.strip().lower()
+        if status_l in EXCLUDED_STATUSES:
+            continue
+        canon_key = f"{key[0]}:{key[1]}"
+        if _candidate_superseded_by_closed(winner, norm_closed.get(canon_key)):
+            continue
+        if not winner.labels:
+            merged_labels = tuple(all_labels.get(key) or ())
+            if merged_labels:
+                winner = replace(winner, labels=merged_labels)
+        out.append(winner)
+    return out
 
 @dataclass(frozen=True)
 class ProactiveTickPlan:
@@ -269,7 +353,12 @@ def evaluate_proactive_tick(
     for ev in recent_events:
         if ref_now - ev.created_at > cfg.cooldown_seconds:
             continue
-        key = str(ev.payload.get("dedupe_key") or "")
+        raw_key = str(ev.payload.get("dedupe_key") or "")
+        key = canonical_dedupe_key(
+            raw_key,
+            repo=str(ev.payload.get("repo") or ""),
+            issue_id=str(ev.payload.get("issue_id") or ""),
+        )
         if not key:
             continue
         if ev.kind == "proactive_proposal":
@@ -277,11 +366,14 @@ def evaluate_proactive_tick(
         elif ev.kind == "proactive_spawn":
             recent_spawned_keys.add(key)
 
+    deduped_candidates = dedupe_proactive_candidates(candidates, preferred_worker=cfg.preferred_worker)
     eligible: list[ProactiveCandidate] = []
     seen_keys: set[str] = set()
-    for cand in candidates:
+    for cand in deduped_candidates:
         status_l = cand.status.strip().lower()
         if status_l not in ("open", "ready"):
+            continue
+        if is_epic_issue(issue_type=cand.issue_type, title=cand.title, labels=cand.labels):
             continue
         if (cand.machine or "", cand.issue_id) in active_issue_keys or cand.issue_id in active_issue_ids:
             continue
@@ -365,6 +457,7 @@ def gather_proactive_candidates(
             labeled_ids_by_repo[rpath] = {b.id for b in found}
 
     out: list[ProactiveCandidate] = []
+    merged_closed = _normalize_closed_map(local_beads_snapshot.get("closed_issues"))
     for issue in local_beads_snapshot.get("issues") or []:
         if not isinstance(issue, BeadIssue):
             continue
@@ -381,6 +474,7 @@ def gather_proactive_candidates(
                 labels=labels,
                 created_at=issue.created_at,
                 updated_at=issue.updated_at,
+                issue_type=issue.issue_type,
             )
         )
 
@@ -389,6 +483,11 @@ def gather_proactive_candidates(
             continue
         rb = snap.beads_snapshot or {}
         remote_labeled_map = (rb.get("labeled_issues") or {}).get(auto_spawn_label) or {}
+        for ck, cv in _normalize_closed_map(rb.get("closed_issues"), machine=snap.machine).items():
+            existing_ts = parse_iso_timestamp(merged_closed.get(ck, ""))
+            cand_ts = parse_iso_timestamp(cv)
+            if existing_ts is None or (cand_ts is not None and cand_ts > existing_ts):
+                merged_closed[ck] = cv
         for issue in rb.get("issues") or []:
             if not isinstance(issue, BeadIssue):
                 continue
@@ -409,9 +508,10 @@ def gather_proactive_candidates(
                     labels=remote_labels,
                     created_at=issue.created_at,
                     updated_at=issue.updated_at,
+                    issue_type=issue.issue_type,
                 )
             )
-    return out
+    return dedupe_proactive_candidates(out, closed_issues=merged_closed)
 
 
 def execute_proactive_plan(

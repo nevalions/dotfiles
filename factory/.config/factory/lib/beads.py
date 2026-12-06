@@ -10,10 +10,155 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 
 EXCLUDED_STATUSES: frozenset[str] = frozenset({"closed", "tombstone"})
+_EPIC_LABELS: frozenset[str] = frozenset({"epic", "umbrella"})
+_EPIC_TITLE_PREFIXES: tuple[str, ...] = ("[epic]", "[umbrella]", "epic:", "umbrella:")
+
+
+def canonical_repo_name(repo: str, repo_path: str = "", machine: str = "") -> str:
+    """Return canonical repository name without `<machine>/` or `<machine>:` prefixes."""
+    cleaned_repo = (repo or "").strip()
+    cleaned_machine = (machine or "").strip()
+    if cleaned_repo:
+        if cleaned_machine and cleaned_repo.startswith(f"{cleaned_machine}/"):
+            return cleaned_repo[len(cleaned_machine) + 1 :]
+        if "/" in cleaned_repo:
+            return cleaned_repo.split("/", 1)[1]
+        return cleaned_repo
+
+    cleaned_path = (repo_path or "").strip()
+    if not cleaned_path:
+        return ""
+    if cleaned_machine and cleaned_path.startswith(f"{cleaned_machine}:"):
+        cleaned_path = cleaned_path[len(cleaned_machine) + 1 :]
+    elif ":" in cleaned_path and not cleaned_path.startswith("/"):
+        _, _, remainder = cleaned_path.partition(":")
+        if remainder.startswith("/") or remainder.startswith("~"):
+            cleaned_path = remainder
+    return Path(cleaned_path).name or cleaned_path
+
+
+def parse_iso_timestamp(ts: str) -> float | None:
+    """Parse an ISO-8601/RFC3339 timestamp string into UTC epoch seconds, or `None`."""
+    raw = (ts or "").strip()
+    if not raw:
+        return None
+    norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def status_authority_rank(status: str) -> int:
+    """Return authority rank: closed/tombstone (3) > non-open (2) > open/ready (1) > empty (0)."""
+    norm = (status or "").strip().lower()
+    if not norm:
+        return 0
+    if norm in EXCLUDED_STATUSES:
+        return 3
+    if norm in ("open", "ready"):
+        return 1
+    return 2
+
+
+def is_epic_issue(*, issue_type: str = "", title: str = "", labels: Sequence[str] = ()) -> bool:
+    """Return True if an issue is an epic or umbrella issue by type, label, or leading title tag."""
+    if (issue_type or "").strip().lower() == "epic":
+        return True
+    for label in labels:
+        if str(label).strip().lower() in _EPIC_LABELS:
+            return True
+    title_norm = (title or "").lstrip().lower()
+    return any(title_norm.startswith(prefix) for prefix in _EPIC_TITLE_PREFIXES)
+
+
+def _record_timestamp(record: Any) -> float | None:
+    ts = parse_iso_timestamp(getattr(record, "updated_at", "") or "")
+    if ts is not None:
+        return ts
+    return parse_iso_timestamp(getattr(record, "created_at", "") or "")
+
+
+def _record_is_epic(record: Any) -> bool:
+    return is_epic_issue(
+        issue_type=getattr(record, "issue_type", "") or "",
+        title=getattr(record, "title", "") or "",
+        labels=getattr(record, "labels", ()) or (),
+    )
+
+
+def choose_authoritative_record(
+    existing: Any,
+    candidate: Any,
+    *,
+    preferred_machine: str = "",
+    prefer_epic: bool = False,
+) -> Any:
+    """Select the authoritative record between two copies of the same `(canonical_repo, issue_id)`."""
+    ts_existing = _record_timestamp(existing)
+    ts_candidate = _record_timestamp(candidate)
+    if ts_existing is not None and ts_candidate is not None and ts_existing != ts_candidate:
+        return candidate if ts_candidate > ts_existing else existing
+
+    rank_existing = status_authority_rank(getattr(existing, "status", ""))
+    rank_candidate = status_authority_rank(getattr(candidate, "status", ""))
+    if rank_existing != rank_candidate:
+        return candidate if rank_candidate > rank_existing else existing
+
+    if (ts_existing is None) != (ts_candidate is None):
+        return candidate if ts_candidate is not None else existing
+
+    if prefer_epic:
+        epic_existing = _record_is_epic(existing)
+        epic_candidate = _record_is_epic(candidate)
+        if epic_existing != epic_candidate:
+            return candidate if epic_candidate else existing
+
+    pref = (preferred_machine or "").strip()
+    if pref:
+        pref_existing = (getattr(existing, "machine", "") or "") == pref
+        pref_candidate = (getattr(candidate, "machine", "") or "") == pref
+        if pref_existing != pref_candidate:
+            return candidate if pref_candidate else existing
+
+    local_existing = not (getattr(existing, "machine", "") or "")
+    local_candidate = not (getattr(candidate, "machine", "") or "")
+    if local_existing != local_candidate:
+        return candidate if local_candidate else existing
+
+    key_existing = (
+        getattr(existing, "machine", "") or "",
+        getattr(existing, "repo_path", "") or "",
+        getattr(existing, "repo", "") or "",
+    )
+    key_candidate = (
+        getattr(candidate, "machine", "") or "",
+        getattr(candidate, "repo_path", "") or "",
+        getattr(candidate, "repo", "") or "",
+    )
+    return candidate if key_candidate < key_existing else existing
+
+
+def _fresher_timestamp(ts_a: str, ts_b: str) -> str:
+    parsed_a = parse_iso_timestamp(ts_a)
+    parsed_b = parse_iso_timestamp(ts_b)
+    if parsed_a is not None and parsed_b is not None:
+        return ts_b if parsed_b > parsed_a else ts_a
+    if parsed_b is not None:
+        return ts_b
+    if parsed_a is not None:
+        return ts_a
+    return ts_b or ts_a
 
 
 def _invert_timestamp(ts: str) -> str:
@@ -242,6 +387,70 @@ def discover_local_bead_repos(
         seen.add(resolved)
         discovered.append(resolved)
     return discovered
+
+
+def _list_repo_beads_with_closed(
+    repo_root: str | Path,
+    *,
+    limit: int = 0,
+    timeout: float = 10.0,
+) -> tuple[list[BeadIssue], dict[str, str], str | None]:
+    """List open beads and a canonical `closed_issues` index for `repo_root`."""
+    root_path = Path(repo_root).expanduser()
+    try:
+        resolved = root_path.resolve()
+    except OSError:
+        resolved = root_path
+    repo_name = resolved.name or str(resolved)
+    repo_path = str(resolved)
+
+    cmd = ["bd", "list"]
+    if limit == 0:
+        cmd.append("--all")
+    cmd.extend(["--brief", "--skip-labels", "--limit", str(limit), "--json"])
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return ([], {}, str(exc))
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"bd list exited with code {proc.returncode}").strip()
+        return ([], {}, err)
+
+    parsed = _extract_json(proc.stdout)
+    if parsed is None:
+        if proc.stdout.strip():
+            return ([], {}, "malformed JSON from bd list")
+        return ([], {}, None)
+
+    if not isinstance(parsed, (list, dict)) or (
+        isinstance(parsed, dict) and parsed.get("issues") is not None and not isinstance(parsed.get("issues"), list)
+    ):
+        return ([], {}, "unexpected JSON payload from bd list")
+
+    canon_repo = canonical_repo_name(repo_name, repo_path)
+    issues: list[BeadIssue] = []
+    closed_index: dict[str, str] = {}
+    for item in _extract_issue_list(parsed):
+        if not item.get("id"):
+            continue
+        issue = _issue_from_dict(item, repo=repo_name, repo_path=repo_path)
+        if issue.status.strip().lower() in EXCLUDED_STATUSES:
+            closed_ts = str(item.get("closed_at") or issue.updated_at or issue.created_at or "")
+            key = f"{canon_repo}:{issue.id}"
+            closed_index[key] = _fresher_timestamp(closed_index.get(key, ""), closed_ts)
+            continue
+        issues.append(issue)
+
+    return (issues, closed_index, None)
 
 
 def list_open_beads(
@@ -516,21 +725,24 @@ def collect_local_beads(
 
     errors: dict[str, str] = {}
     by_key: dict[tuple[str, str], BeadIssue] = {}
+    closed_issues: dict[str, str] = {}
     if unique_repos:
         workers = max(1, min(max_workers, len(unique_repos)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
-                (repo_path, pool.submit(list_open_beads, repo_path, limit=limit_per_repo, timeout=timeout))
+                (repo_path, pool.submit(_list_repo_beads_with_closed, repo_path, limit=limit_per_repo, timeout=timeout))
                 for repo_path in unique_repos
             ]
             for repo_path, future in futures:
                 try:
-                    repo_issues, err = future.result()
+                    repo_issues, repo_closed, err = future.result()
                 except Exception as exc:
                     errors[repo_path.name or str(repo_path)] = str(exc)
                     continue
                 if err:
                     errors[repo_path.name or str(repo_path)] = err
+                for closed_key, closed_ts in repo_closed.items():
+                    closed_issues[closed_key] = _fresher_timestamp(closed_issues.get(closed_key, ""), closed_ts)
                 for issue in repo_issues:
                     if issue.status.strip().lower() in EXCLUDED_STATUSES:
                         continue
@@ -552,6 +764,7 @@ def collect_local_beads(
         "repos_with_beads": len(repos_with_beads),
         "repo_paths": [str(p) for p in unique_repos],
         "issues": sorted_issues,
+        "closed_issues": closed_issues,
         "status_counts": status_counts,
         "errors": errors,
     }
@@ -829,3 +1042,230 @@ def pick_item(
             return key
 
     return None
+
+
+def list_dolt_remotes(
+    repo_root: str | Path,
+    *,
+    timeout: float = 10.0,
+    run_fn: Any = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """List configured Dolt remotes for `repo_root` via `bd dolt remote list --json`."""
+    root_path = Path(repo_root).expanduser()
+    try:
+        resolved = root_path.resolve()
+    except OSError:
+        resolved = root_path
+    repo_path = str(resolved)
+    runner = run_fn or subprocess.run
+
+    try:
+        proc = runner(
+            ["bd", "dolt", "remote", "list", "--json"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return ([], str(exc))
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"bd dolt remote list exited with code {proc.returncode}").strip()
+        return ([], err)
+
+    parsed = _extract_json(proc.stdout or "")
+    if parsed is None:
+        if (proc.stdout or "").strip():
+            return ([], "malformed JSON from bd dolt remote list")
+        return ([], None)
+
+    if isinstance(parsed, list):
+        return ([item for item in parsed if isinstance(item, dict)], None)
+    if isinstance(parsed, dict) and isinstance(parsed.get("remotes"), list):
+        return ([item for item in parsed["remotes"] if isinstance(item, dict)], None)
+    return ([], "unexpected JSON payload from bd dolt remote list")
+
+
+def sync_local_repo_dolt(
+    repo_root: str | Path,
+    *,
+    pull: bool = True,
+    push: bool = True,
+    dry_run: bool = False,
+    strategy: str | None = None,
+    timeout: float = 30.0,
+    run_fn: Any = None,
+) -> dict[str, Any]:
+    """Safely pull then push embedded Dolt beads for `repo_root` when a remote is configured."""
+    root_path = Path(repo_root).expanduser()
+    try:
+        resolved = root_path.resolve()
+    except OSError:
+        resolved = root_path
+    repo_path = str(resolved)
+    repo_name = resolved.name or repo_path
+    runner = run_fn or subprocess.run
+
+    remotes, remote_err = list_dolt_remotes(resolved, timeout=min(timeout, 10.0), run_fn=runner)
+    if remote_err:
+        return {
+            "repo": repo_name,
+            "repo_path": repo_path,
+            "ok": False,
+            "status": "error",
+            "remotes": [],
+            "actions": [],
+            "error": remote_err,
+        }
+    if not remotes:
+        return {
+            "repo": repo_name,
+            "repo_path": repo_path,
+            "ok": True,
+            "status": "skipped_no_remote",
+            "remotes": [],
+            "actions": [],
+        }
+
+    pull_cmd = ["bd", "dolt", "pull"]
+    if strategy:
+        pull_cmd.extend(["--strategy", strategy])
+    push_cmd = ["bd", "dolt", "push", "--no-adopt"]
+
+    if dry_run:
+        planned: list[dict[str, Any]] = []
+        if pull:
+            planned.append({"action": "pull", "cmd": pull_cmd, "status": "planned"})
+        if push:
+            planned.append({"action": "push", "cmd": push_cmd, "status": "planned"})
+        return {
+            "repo": repo_name,
+            "repo_path": repo_path,
+            "ok": True,
+            "status": "would_sync",
+            "remotes": remotes,
+            "actions": planned,
+        }
+
+    actions: list[dict[str, Any]] = []
+    steps: list[tuple[str, list[str]]] = []
+    if pull:
+        steps.append(("pull", pull_cmd))
+    if push:
+        steps.append(("push", push_cmd))
+
+    for action_name, cmd in steps:
+        try:
+            proc = runner(
+                cmd,
+                cwd=repo_path,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            err = str(exc)
+            actions.append({"action": action_name, "cmd": cmd, "ok": False, "error": err})
+            return {
+                "repo": repo_name,
+                "repo_path": repo_path,
+                "ok": False,
+                "status": "error",
+                "remotes": remotes,
+                "actions": actions,
+                "error": err,
+            }
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"bd dolt {action_name} exited with code {proc.returncode}").strip()
+            actions.append({"action": action_name, "cmd": cmd, "ok": False, "error": err})
+            return {
+                "repo": repo_name,
+                "repo_path": repo_path,
+                "ok": False,
+                "status": "error",
+                "remotes": remotes,
+                "actions": actions,
+                "error": err,
+            }
+        actions.append({"action": action_name, "cmd": cmd, "ok": True})
+
+    return {
+        "repo": repo_name,
+        "repo_path": repo_path,
+        "ok": True,
+        "status": "synced",
+        "remotes": remotes,
+        "actions": actions,
+    }
+
+
+def sync_local_beads_repos(
+    repos: Iterable[str | Path],
+    *,
+    pull: bool = True,
+    push: bool = True,
+    dry_run: bool = False,
+    strategy: str | None = None,
+    repo_filter: Sequence[str] = (),
+    timeout: float = 30.0,
+    run_fn: Any = None,
+) -> dict[str, Any]:
+    """Run `sync_local_repo_dolt` across unique discovered repos, returning a summary dict."""
+    unique_repos: list[Path] = []
+    seen_repos: set[Path] = set()
+    for repo in repos:
+        raw_path = Path(repo).expanduser()
+        try:
+            resolved = raw_path.resolve()
+        except OSError:
+            resolved = raw_path
+        if resolved in seen_repos:
+            continue
+        seen_repos.add(resolved)
+        unique_repos.append(resolved)
+
+    filters = {f.strip() for f in repo_filter if f and f.strip()}
+    if filters:
+        filtered: list[Path] = []
+        for path in unique_repos:
+            canon = canonical_repo_name(path.name, str(path))
+            if canon in filters or path.name in filters or str(path) in filters:
+                filtered.append(path)
+        unique_repos = filtered
+
+    results: list[dict[str, Any]] = []
+    synced = 0
+    would_sync = 0
+    skipped_no_remote = 0
+    failed = 0
+    for path in unique_repos:
+        res = sync_local_repo_dolt(
+            path,
+            pull=pull,
+            push=push,
+            dry_run=dry_run,
+            strategy=strategy,
+            timeout=timeout,
+            run_fn=run_fn,
+        )
+        results.append(res)
+        if not res.get("ok"):
+            failed += 1
+        elif res.get("status") == "skipped_no_remote":
+            skipped_no_remote += 1
+        elif res.get("status") == "would_sync":
+            would_sync += 1
+        elif res.get("status") == "synced":
+            synced += 1
+
+    return {
+        "dry_run": dry_run,
+        "repos": results,
+        "synced": synced,
+        "would_sync": would_sync,
+        "skipped_no_remote": skipped_no_remote,
+        "failed": failed,
+    }

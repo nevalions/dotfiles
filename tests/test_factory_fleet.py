@@ -21,14 +21,21 @@ if str(FACTORY_CFG_DIR) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG_DIR))
 
 from lib import dashboard, fleet, herdr_backends, proactive  # noqa: E402
-from lib.beads import BeadIssue  # noqa: E402
+from lib.beads import (  # noqa: E402
+    BeadIssue,
+    canonical_repo_name,
+    list_dolt_remotes,
+    sync_local_repo_dolt,
+)
 from lib.controller import FactoryController  # noqa: E402
 from lib.fleet import (  # noqa: E402
     FleetConfig,
     FleetMachine,
+    RemoteHostSnapshot,
     build_local_snapshot,
     build_remote_exec_argv,
     collect_fleet_snapshots,
+    compute_beads_drift_report,
     deserialize_remote_snapshot,
     discover_hc_machines,
     format_fleet_agents_text,
@@ -38,12 +45,17 @@ from lib.fleet import (  # noqa: E402
     merge_beads_snapshots,
     relay_ceo_packet_to_master,
     save_fleet_config,
+    sync_fleet_beads,
 )
 from lib.proactive import (  # noqa: E402
     ProactiveCandidate,
     ProactiveConfig,
+    canonical_dedupe_key,
+    dedupe_proactive_candidates,
     evaluate_proactive_tick,
     execute_proactive_plan,
+    gather_proactive_candidates,
+    is_epic_issue,
     is_in_quiet_hours,
     load_proactive_config,
     save_proactive_config,
@@ -909,6 +921,498 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
         self.assertEqual(len(plan.spawn_actions), 1)
         self.assertEqual(plan.spawn_actions[0].issue_id, "kube-ren1")
         self.assertEqual(plan.spawn_actions[0].machine, "archlinux")
+
+
+class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_merge_beads_snapshots_dedupes_by_canonical_repo_and_freshness(self) -> None:
+        local_snap = {
+            "repos_scanned": 1,
+            "repos_with_beads": 1,
+            "repo_paths": ["/home/linroot/ansible"],
+            "issues": [
+                BeadIssue(
+                    id="ans-1",
+                    title="Downgraded issue",
+                    status="open",
+                    priority=3,
+                    updated_at="2026-12-06T12:00:00Z",
+                    repo="ansible",
+                    repo_path="/home/linroot/ansible",
+                    machine="",
+                ),
+                BeadIssue(
+                    id="ans-2",
+                    title="In progress locally",
+                    status="in_progress",
+                    priority=2,
+                    updated_at="2026-12-06T10:00:00Z",
+                    repo="ansible",
+                    repo_path="/home/linroot/ansible",
+                    machine="",
+                ),
+                BeadIssue(
+                    id="ans-4",
+                    title="Reopened locally",
+                    status="open",
+                    priority=2,
+                    updated_at="2026-12-06T14:00:00Z",
+                    repo="ansible",
+                    repo_path="/home/linroot/ansible",
+                    machine="",
+                ),
+            ],
+            "closed_issues": {
+                "ansible:ans-3": "2026-12-06T13:00:00Z",
+            },
+            "status_counts": {"open": 2, "in_progress": 1},
+            "errors": {},
+        }
+        remote_snap = deserialize_remote_snapshot(
+            "asus-nix",
+            {
+                "role": "worker",
+                "host": "asus-nix",
+                "beads_snapshot": {
+                    "repos_scanned": 1,
+                    "repos_with_beads": 1,
+                    "repo_paths": ["/home/linroot/ansible"],
+                    "issues": [
+                        {
+                            "id": "ans-1",
+                            "title": "Stale P1 copy",
+                            "status": "open",
+                            "priority": 1,
+                            "updated_at": "2026-12-05T12:00:00Z",
+                            "repo": "ansible",
+                            "repo_path": "/home/linroot/ansible",
+                        },
+                        {
+                            "id": "ans-2",
+                            "title": "Stale open copy",
+                            "status": "open",
+                            "priority": 2,
+                            "updated_at": "2026-12-06T10:00:00Z",
+                            "repo": "ansible",
+                            "repo_path": "/home/linroot/ansible",
+                        },
+                        {
+                            "id": "ans-3",
+                            "title": "Stale open closed elsewhere",
+                            "status": "open",
+                            "priority": 1,
+                            "updated_at": "2026-12-06T11:00:00Z",
+                            "repo": "ansible",
+                            "repo_path": "/home/linroot/ansible",
+                        },
+                        {
+                            "id": "ans-5",
+                            "title": "Unique remote issue",
+                            "status": "open",
+                            "priority": 2,
+                            "updated_at": "2026-12-06T11:00:00Z",
+                            "repo": "ansible",
+                            "repo_path": "/home/linroot/ansible",
+                        },
+                    ],
+                    "closed_issues": {
+                        "ansible:ans-4": "2026-12-06T12:00:00Z",
+                    },
+                    "status_counts": {"open": 4},
+                    "errors": {},
+                },
+            },
+        )
+
+        merged = merge_beads_snapshots(local_snap, [remote_snap])
+        by_id = {i.id: i for i in merged["issues"]}
+        self.assertEqual(set(by_id.keys()), {"ans-1", "ans-2", "ans-4", "ans-5"})
+        self.assertEqual(by_id["ans-1"].priority, 3)
+        self.assertEqual(by_id["ans-2"].status, "in_progress")
+        self.assertEqual(merged["repos_with_beads"], 1)
+        self.assertEqual(merged["status_counts"], {"open": 3, "in_progress": 1})
+
+    def test_proactive_dedupe_cooldown_labels_and_epic_filtering(self) -> None:
+        self.assertEqual(canonical_repo_name("asus-nix/kube-lvl47", machine="asus-nix"), "kube-lvl47")
+        self.assertEqual(canonical_dedupe_key("asus-nix:asus-nix/kube-lvl47:kl-1"), "kube-lvl47:kl-1")
+        self.assertEqual(canonical_dedupe_key("archlinux:kube-lvl47:kl-1"), "kube-lvl47:kl-1")
+
+        self.assertTrue(is_epic_issue(issue_type="epic", title="Normal title"))
+        self.assertTrue(is_epic_issue(title="[epic] Umbrella work"))
+        self.assertTrue(is_epic_issue(title="  [EPIC] Umbrella work"))
+        self.assertTrue(is_epic_issue(title="[umbrella] Track rollout"))
+        self.assertTrue(is_epic_issue(title="Epic: Big migration"))
+        self.assertTrue(is_epic_issue(labels=("umbrella",)))
+        self.assertFalse(is_epic_issue(issue_type="task", title="Fix epic fail in parser"))
+
+        local_beads = {
+            "repo_paths": ["/home/linroot/kube-lvl47"],
+            "issues": [
+                BeadIssue(
+                    id="kl-1",
+                    title="Auto-labeled task",
+                    status="open",
+                    priority=1,
+                    updated_at="2026-12-06T10:00:00Z",
+                    repo="kube-lvl47",
+                    repo_path="/home/linroot/kube-lvl47",
+                ),
+                BeadIssue(
+                    id="kl-epic",
+                    title="[epic] Should be skipped",
+                    status="open",
+                    priority=1,
+                    issue_type="epic",
+                    updated_at="2026-12-06T10:00:00Z",
+                    repo="kube-lvl47",
+                    repo_path="/home/linroot/kube-lvl47",
+                ),
+            ],
+            "closed_issues": {"kube-lvl47:kl-closed": "2026-12-06T12:00:00Z"},
+        }
+        remote_snap = RemoteHostSnapshot(
+            machine="asus-nix",
+            state="connected",
+            ok=True,
+            beads_snapshot={
+                "issues": [
+                    BeadIssue(
+                        id="kl-1",
+                        title="Auto-labeled task",
+                        status="open",
+                        priority=1,
+                        updated_at="2026-12-06T11:00:00Z",
+                        repo="asus-nix/kube-lvl47",
+                        repo_path="asus-nix:/home/linroot/kube-lvl47",
+                        machine="asus-nix",
+                    ),
+                    BeadIssue(
+                        id="kl-closed",
+                        title="Stale open on remote",
+                        status="open",
+                        priority=1,
+                        updated_at="2026-12-06T10:00:00Z",
+                        repo="asus-nix/kube-lvl47",
+                        repo_path="asus-nix:/home/linroot/kube-lvl47",
+                        machine="asus-nix",
+                    ),
+                ],
+                "closed_issues": {},
+            },
+        )
+        cands = gather_proactive_candidates(
+            local_beads,
+            [remote_snap],
+            labeled_reader=lambda _rp, lbl: [
+                BeadIssue(id="kl-1", title="Auto-labeled task", status="open", priority=1)
+            ]
+            if lbl == "auto-factory"
+            else [],
+        )
+        self.assertEqual([c.issue_id for c in cands], ["kl-1", "kl-epic"])
+        self.assertEqual(cands[0].dedupe_key(), "kube-lvl47:kl-1")
+        self.assertIn("auto-factory", cands[0].labels)
+
+        cfg = ProactiveConfig(enabled=True, mode="propose_and_labeled", allow_repos=("kube-lvl47",))
+        plan = evaluate_proactive_tick(cfg, candidates=cands, lanes=[])
+        self.assertEqual([c.issue_id for c in plan.spawn_actions], ["kl-1"])
+        self.assertEqual(plan.proposals, ())
+
+        stale_vs_in_progress = dedupe_proactive_candidates(
+            [
+                ProactiveCandidate(
+                    issue_id="kl-2",
+                    title="Stale open",
+                    priority=1,
+                    status="open",
+                    repo="asus-nix/kube-lvl47",
+                    repo_path="asus-nix:/home/linroot/kube-lvl47",
+                    machine="asus-nix",
+                    updated_at="2026-12-06T09:00:00Z",
+                ),
+                ProactiveCandidate(
+                    issue_id="kl-2",
+                    title="In progress",
+                    priority=1,
+                    status="in_progress",
+                    repo="kube-lvl47",
+                    repo_path="/home/linroot/kube-lvl47",
+                    updated_at="2026-12-06T09:00:00Z",
+                ),
+            ]
+        )
+        plan2 = evaluate_proactive_tick(cfg, candidates=stale_vs_in_progress, lanes=[])
+        self.assertEqual(plan2.spawn_actions, ())
+        self.assertEqual(plan2.proposals, ())
+
+    def test_dolt_remotes_and_sync_local_repo_dolt(self) -> None:
+        class _Proc:
+            def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = "") -> None:
+                self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = stderr
+
+        repo_dir = self.tmp_path / "dotfiles"
+        repo_dir.mkdir()
+
+        def _no_remote_runner(cmd, **_kwargs):
+            self.assertEqual(cmd, ["bd", "dolt", "remote", "list", "--json"])
+            return _Proc(0, "[]\nNOTE: bd --json output format will change in v2.0\n")
+
+        remotes, err = list_dolt_remotes(repo_dir, run_fn=_no_remote_runner)
+        self.assertIsNone(err)
+        self.assertEqual(remotes, [])
+
+        skip_res = sync_local_repo_dolt(repo_dir, run_fn=_no_remote_runner)
+        self.assertTrue(skip_res["ok"])
+        self.assertEqual(skip_res["status"], "skipped_no_remote")
+
+        calls: list[list[str]] = []
+
+        def _sync_runner(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if cmd[:3] == ["bd", "dolt", "remote"]:
+                return _Proc(0, '[{"name": "origin", "url": "https://forgejo.example/dolt"}]')
+            return _Proc(0, "")
+
+        dry_res = sync_local_repo_dolt(repo_dir, dry_run=True, strategy="ours", run_fn=_sync_runner)
+        self.assertTrue(dry_res["ok"])
+        self.assertEqual(dry_res["status"], "would_sync")
+        self.assertEqual(len(calls), 1)
+
+        calls.clear()
+        live_res = sync_local_repo_dolt(repo_dir, dry_run=False, strategy="theirs", run_fn=_sync_runner)
+        self.assertTrue(live_res["ok"])
+        self.assertEqual(live_res["status"], "synced")
+        self.assertEqual(
+            calls,
+            [
+                ["bd", "dolt", "remote", "list", "--json"],
+                ["bd", "dolt", "pull", "--strategy", "theirs"],
+                ["bd", "dolt", "push", "--no-adopt"],
+            ],
+        )
+        for cmd in calls:
+            self.assertNotIn("--force", cmd)
+            self.assertNotIn("--yes", cmd)
+
+        calls.clear()
+
+        def _pull_fail_runner(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if cmd[:3] == ["bd", "dolt", "remote"]:
+                return _Proc(0, '[{"name": "origin", "url": "https://forgejo.example/dolt"}]')
+            if cmd[:3] == ["bd", "dolt", "pull"]:
+                return _Proc(1, "", "merge conflict")
+            return _Proc(0, "")
+
+        fail_res = sync_local_repo_dolt(repo_dir, run_fn=_pull_fail_runner)
+        self.assertFalse(fail_res["ok"])
+        self.assertEqual(fail_res["status"], "error")
+        self.assertEqual(len(calls), 2)
+
+    def test_compute_beads_drift_report_and_sync_fleet_beads(self) -> None:
+        drift = compute_beads_drift_report(
+            {
+                "archlinux": {
+                    "repo_paths": ["/home/linroot/ansible"],
+                    "issues": [
+                        BeadIssue(id="ans-2", title="Open", status="open", priority=1, updated_at="2026-12-06T12:00:00Z", repo="ansible", repo_path="/home/linroot/ansible"),
+                    ],
+                    "closed_issues": {"ansible:ans-1": "2026-12-06T12:00:00Z"},
+                },
+                "asus-nix": {
+                    "repo_paths": ["asus-nix:/home/linroot/ansible"],
+                    "issues": [
+                        BeadIssue(id="ans-1", title="Stale open", status="open", priority=1, updated_at="2026-12-05T12:00:00Z", repo="asus-nix/ansible", repo_path="asus-nix:/home/linroot/ansible", machine="asus-nix"),
+                        BeadIssue(id="ans-2", title="Stale prio", status="open", priority=2, updated_at="2026-12-06T11:00:00Z", repo="asus-nix/ansible", repo_path="asus-nix:/home/linroot/ansible", machine="asus-nix"),
+                    ],
+                    "closed_issues": {},
+                },
+            }
+        )
+        self.assertEqual(drift["shared_repos"], 1)
+        self.assertEqual(drift["drifted_repos"], 1)
+        self.assertEqual(drift["total_stale_open"], 1)
+        asus_stats = drift["repos"][0]["hosts"]["asus-nix"]
+        self.assertEqual(asus_stats["stale_open_count"], 1)
+        self.assertEqual(asus_stats["stale_metadata_count"], 1)
+        self.assertEqual(asus_stats["sample_stale_ids"], ["ans-1", "ans-2"])
+
+        sync_calls: list[tuple[str, bool, bool, bool]] = []
+        report = sync_fleet_beads(
+            FleetConfig(role="master", host_name="bay-claw"),
+            local_repos=[self.tmp_path / "ansible"],
+            machines_override=[
+                FleetMachine(name="archlinux", state="connected"),
+                FleetMachine(name="asus-nix", state="offline", why="tailscale down"),
+            ],
+            local_beads_fn=lambda _r: {"repo_paths": [str(self.tmp_path / "ansible")], "issues": [], "closed_issues": {}},
+            remote_snapshot_fn=lambda m: RemoteHostSnapshot(
+                machine=m,
+                state="connected",
+                ok=True,
+                beads_snapshot={"repo_paths": ["archlinux:/home/linroot/ansible"], "issues": [], "closed_issues": {}},
+            ),
+            local_sync_fn=lambda _r, **kw: (
+                sync_calls.append(("bay-claw", kw["pull"], kw["push"], kw["dry_run"]))
+                or {"ok": True, "synced": 1, "skipped_no_remote": 0, "failed": 0, "repos": []}
+            ),
+            remote_sync_fn=lambda m, **kw: (
+                sync_calls.append((m, kw["pull"], kw["push"], kw["dry_run"]))
+                or {"ok": True, "synced": 1, "skipped_no_remote": 0, "failed": 0, "repos": []}
+            ),
+        )
+        self.assertTrue(report["summary"]["ok"])
+        self.assertEqual(report["offline_machines"], ["asus-nix"])
+        self.assertEqual(
+            sync_calls,
+            [
+                ("bay-claw", True, True, False),
+                ("archlinux", True, True, False),
+                ("bay-claw", True, False, False),
+            ],
+        )
+
+        standalone = sync_fleet_beads(
+            FleetConfig(role="standalone", host_name="laptop"),
+            local_repos=[self.tmp_path / "ansible"],
+            local_beads_fn=lambda _r: {"repo_paths": [], "issues": [], "closed_issues": {}},
+            local_sync_fn=lambda _r, **kw: {"ok": True, "synced": 0, "would_sync": 1, "skipped_no_remote": 0, "failed": 0, "repos": []},
+            dry_run=True,
+        )
+        self.assertTrue(standalone["summary"]["ok"])
+        self.assertTrue(standalone["dry_run"])
+
+        ctl_mod = _load_factory_ctl_module()
+        parser = ctl_mod.build_parser()
+        args = parser.parse_args(["fleet", "sync-beads", "--dry-run", "--local", "--json"])
+        with mock.patch.object(ctl_mod, "load_fleet_config", return_value=FleetConfig(role="standalone", host_name="laptop")), mock.patch.object(
+            ctl_mod,
+            "sync_fleet_beads",
+            return_value={
+                "dry_run": True,
+                "local_only": True,
+                "host": "laptop",
+                "role": "standalone",
+                "drift": {"shared_repos": 0, "drifted_repos": 0, "total_stale_open": 0, "repos": []},
+                "hosts": {},
+                "offline_machines": [],
+                "summary": {"ok": True, "synced_repos": 0, "skipped_no_remote": 0, "failed_repos": 0, "drifted_repos": 0, "total_stale_open": 0},
+            },
+        ):
+            rc = ctl_mod.cmd_fleet(args)
+        self.assertEqual(rc, 0)
+
+    def test_remote_sync_host_alias_mismatch_and_drift_edge_cases(self) -> None:
+        drift = compute_beads_drift_report(
+            {
+                "archlinux": {
+                    "repo_paths": ["/home/linroot/src/ansible"],
+                    "remotes": {"/home/linroot/src/ansible": "https://forgejo.example/org/ansible.git"},
+                    "issues": [
+                        BeadIssue(
+                            id="ans-reopened",
+                            title="Reopened on archlinux",
+                            status="open",
+                            priority=1,
+                            updated_at="2026-12-06T14:00:00Z",
+                            repo="ansible",
+                            repo_path="/home/linroot/src/ansible",
+                        ),
+                    ],
+                    "closed_issues": {"ansible:ans-closed": "2026-12-06T13:00:00Z"},
+                },
+                "asus-nix": {
+                    "repo_paths": ["asus-nix:/srv/ansible"],
+                    "remotes": {"asus-nix:/srv/ansible": "https://forgejo.example/org/ansible"},
+                    "issues": [
+                        BeadIssue(
+                            id="ans-closed",
+                            title="Stale open on asus-nix",
+                            status="open",
+                            priority=1,
+                            updated_at="2026-12-06T11:00:00Z",
+                            repo="asus-nix/ansible",
+                            repo_path="asus-nix:/srv/ansible",
+                            machine="asus-nix",
+                        ),
+                    ],
+                    "closed_issues": {"ansible:ans-reopened": "2026-12-06T12:00:00Z"},
+                },
+            }
+        )
+        self.assertEqual(drift["shared_repos"], 1)
+        self.assertEqual(drift["drifted_repos"], 1)
+        self.assertEqual(drift["total_stale_open"], 1)
+        asus_stats = drift["repos"][0]["hosts"]["asus-nix"]
+        self.assertEqual(asus_stats["stale_open_count"], 1)
+        self.assertEqual(asus_stats["missing_open_count"], 1)
+        self.assertEqual(asus_stats["sample_stale_ids"], ["ans-closed", "ans-reopened"])
+
+        fail_report = sync_fleet_beads(
+            FleetConfig(role="master", host_name="bay-claw"),
+            local_repos=[self.tmp_path / "ansible"],
+            machines_override=[FleetMachine(name="asus-nix", state="connected")],
+            local_beads_fn=lambda _r: {"repo_paths": [], "issues": [], "closed_issues": {}},
+            remote_snapshot_fn=lambda m: RemoteHostSnapshot(
+                machine=m,
+                state="connected",
+                ok=True,
+                beads_snapshot={"repo_paths": [], "issues": [], "closed_issues": {}},
+            ),
+            local_sync_fn=lambda _r, **_kw: {"ok": True, "synced": 1, "skipped_no_remote": 0, "failed": 0, "repos": []},
+            remote_sync_fn=lambda _m, **_kw: {
+                "host": "asus-nix.local",
+                "hosts": {
+                    "asus-nix.local": {
+                        "ok": False,
+                        "synced": 0,
+                        "skipped_no_remote": 0,
+                        "failed": 1,
+                        "repos": [],
+                    }
+                },
+                "summary": {"ok": False, "synced_repos": 0, "skipped_no_remote": 0, "failed_repos": 1},
+            },
+        )
+        self.assertFalse(fail_report["summary"]["ok"])
+        self.assertEqual(fail_report["summary"]["failed_repos"], 1)
+
+        ok_report = sync_fleet_beads(
+            FleetConfig(role="master", host_name="bay-claw"),
+            local_repos=[self.tmp_path / "ansible"],
+            machines_override=[FleetMachine(name="asus-nix", state="connected")],
+            local_beads_fn=lambda _r: {"repo_paths": [], "issues": [], "closed_issues": {}},
+            remote_snapshot_fn=lambda m: RemoteHostSnapshot(
+                machine=m,
+                state="connected",
+                ok=True,
+                beads_snapshot={"repo_paths": [], "issues": [], "closed_issues": {}},
+            ),
+            local_sync_fn=lambda _r, **_kw: {"ok": True, "synced": 1, "skipped_no_remote": 0, "failed": 0, "repos": []},
+            remote_sync_fn=lambda _m, **_kw: {
+                "host": "asus-nix.local",
+                "hosts": {
+                    "asus-nix.local": {
+                        "ok": True,
+                        "synced": 2,
+                        "skipped_no_remote": 0,
+                        "failed": 0,
+                        "repos": [],
+                    }
+                },
+                "summary": {"ok": True, "synced_repos": 2, "skipped_no_remote": 0, "failed_repos": 0},
+            },
+        )
+        self.assertTrue(ok_report["summary"]["ok"])
+        self.assertEqual(ok_report["summary"]["synced_repos"], 3)
 
 
 if __name__ == "__main__":

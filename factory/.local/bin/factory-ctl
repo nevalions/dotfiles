@@ -60,12 +60,14 @@ from lib.fleet import (  # noqa: E402
     fetch_remote_bead_detail,
     format_fleet_agents_text,
     format_fleet_status_text,
+    format_fleet_sync_beads_text,
     list_fleet_agents,
     load_fleet_config,
     run_remote_factory_ctl,
     run_remote_factory_json,
     save_fleet_config,
     split_machine_key,
+    sync_fleet_beads,
 )
 from lib.proactive import (  # noqa: E402
     ProactiveConfig,
@@ -1772,6 +1774,27 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             print(format_fleet_agents_text(agents))
         return 0
 
+    if action == "sync-beads":
+        if args.pull_only and args.push_only:
+            raise ValueError("--pull-only and --push-only are mutually exclusive")
+        report = sync_fleet_beads(
+            cfg,
+            dry_run=bool(args.dry_run),
+            local_only=bool(args.local),
+            pull=not bool(args.push_only),
+            push=not bool(args.pull_only),
+            strategy=args.strategy,
+            repo_filter=tuple(args.repo or ()),
+            machine_filter=tuple(args.machine or ()),
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_fleet_sync_beads_text(report))
+        if args.dry_run or report.get("summary", {}).get("ok", True):
+            return 0
+        return 1
+
     raise RuntimeError(f"Unknown fleet subcommand: {action}")
 
 
@@ -2445,6 +2468,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_ag.add_argument("--all", action="store_true", help="Include plain shells as well as active agents")
     p_fl_ag.add_argument("--json", action="store_true")
     p_fl_ag.set_defaults(func=cmd_fleet)
+
+    p_fl_sb = fl_sub.add_parser("sync-beads", help="Sync embedded Dolt beads across local and connected hc machines")
+    p_fl_sb.add_argument("--dry-run", action="store_true", help="Report cross-host drift and planned Dolt actions without pulling/pushing")
+    p_fl_sb.add_argument("--local", action="store_true", help="Sync only local repositories without polling remote hc machines")
+    p_fl_sb.add_argument("--pull-only", action="store_true", help="Only run bd dolt pull (skip push)")
+    p_fl_sb.add_argument("--push-only", action="store_true", help="Only run bd dolt push --no-adopt (skip pull)")
+    p_fl_sb.add_argument("--repo", action="append", default=None, help="Filter to a specific repo name or path (repeatable)")
+    p_fl_sb.add_argument("--machine", action="append", default=None, help="Filter to a specific remote hc machine (repeatable)")
+    p_fl_sb.add_argument("--strategy", choices=("ours", "theirs"), default=None, help="Conflict resolution strategy for bd dolt pull")
+    p_fl_sb.add_argument("--json", action="store_true")
+    p_fl_sb.add_argument("--config", default=None, help="Override path to fleet.json")
+    p_fl_sb.set_defaults(func=cmd_fleet)
 
     p_pr = sub.add_parser("proactive", help="Manage the Herdr-orchestrated proactive triage & dispatch agent")
     pr_sub = p_pr.add_subparsers(dest="proactive_cmd", required=True)

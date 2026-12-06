@@ -8,7 +8,7 @@ import re
 import time
 from typing import Any, Mapping, Sequence
 
-from .beads import BeadIssue, _invert_timestamp, format_epoch_timestamp, format_iso_timestamp
+from .beads import BeadIssue, _invert_timestamp, canonical_repo_name, format_epoch_timestamp, format_iso_timestamp
 from .graphs import _fmt_cost, _fmt_dur, _fmt_tokens, _sparkline
 from .ledger import AlertRecord, EventRecord, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot
@@ -452,8 +452,12 @@ def _pipeline_section(
 
 
 def _next_up_beads(issues: Sequence[BeadIssue], lanes: Sequence[LaneRecord], limit: int) -> list[BeadIssue]:
-    busy = {(ln.repo_name, ln.issue_id) for ln in lanes if is_lane_active(ln)}
-    ready = [i for i in issues if i.status == "open" and (i.repo, i.id) not in busy]
+    busy = {(canonical_repo_name(ln.repo_name, ln.repo_root, ln.machine), ln.issue_id) for ln in lanes if is_lane_active(ln)}
+    ready = [
+        i
+        for i in issues
+        if i.status == "open" and (canonical_repo_name(i.repo, i.repo_path, i.machine), i.id) not in busy
+    ]
     ready.sort(key=lambda i: (i.priority, _invert_timestamp(i.created_at or i.updated_at), i.repo, i.id))
     return ready[:limit]
 

@@ -16,6 +16,7 @@ from typing import Any, Callable, Sequence
 from .beads import (
     BeadDetail,
     BeadIssue,
+    canonical_repo_name,
     format_epoch_timestamp,
     format_iso_timestamp,
     format_updated_date,
@@ -229,6 +230,8 @@ def match_lane_for_bead(issue: BeadIssue, lanes: Sequence[LaneRecord]) -> LaneRe
         return None
     exact_matches: list[LaneRecord] = []
     name_matches: list[LaneRecord] = []
+    canon_matches: list[LaneRecord] = []
+    issue_canon = canonical_repo_name(issue.repo, issue.repo_path, issue.machine)
     for ln in lanes:
         if ln.issue_id != issue.id:
             continue
@@ -236,8 +239,10 @@ def match_lane_for_bead(issue: BeadIssue, lanes: Sequence[LaneRecord]) -> LaneRe
             exact_matches.append(ln)
         elif issue.repo and ln.repo_name == issue.repo:
             name_matches.append(ln)
+        elif issue_canon and canonical_repo_name(ln.repo_name, ln.repo_root, ln.machine) == issue_canon:
+            canon_matches.append(ln)
 
-    candidates = exact_matches or name_matches
+    candidates = exact_matches or name_matches or canon_matches
     if not candidates:
         return None
     candidates.sort(key=lambda ln: (0 if _is_lane_active(ln) else 1, -ln.updated_at, ln.lane_id))
