@@ -37,6 +37,11 @@ from .fleet import (
     relay_ceo_packet_to_master,
 )
 from .herdr_client import HerdrClient, HerdrError
+from .kube_watch import (
+    KubeWatchConfig,
+    KubeWatcher,
+    load_kube_watch_config,
+)
 from .proactive import (
     ProactiveConfig,
     evaluate_proactive_tick,
@@ -372,6 +377,8 @@ class FactoryController:
         ci_log_collector: Callable[..., dict[str, Any]] | None = None,
         fleet_config: FleetConfig | None = None,
         proactive_config: ProactiveConfig | None = None,
+        kube_watch_config: KubeWatchConfig | None = None,
+        kube_watcher: KubeWatcher | None = None,
     ) -> None:
         self.ledger = ledger or FactoryLedger()
         self.herdr = herdr or HerdrClient(dry_run=dry_run)
@@ -387,6 +394,13 @@ class FactoryController:
         self.fleet_config = fleet_config or load_fleet_config()
         self._explicit_proactive_config = proactive_config
         self.proactive_config = proactive_config or load_proactive_config()
+        self._explicit_kube_watch_config = kube_watch_config
+        self.kube_watch_config = kube_watch_config or load_kube_watch_config()
+        self.kube_watcher = kube_watcher or KubeWatcher(
+            self.ledger,
+            jev_router=self.jev,
+            notify_human_fn=self._notify_kube_escalation,
+        )
         self.releases = release_watcher or ReleaseWatcher(
             self.ledger,
             herdr=self.herdr,
@@ -1022,6 +1036,31 @@ class FactoryController:
         }
         self.ledger.record_event("proactive_up", payload)
         return payload
+
+    def _notify_kube_escalation(self, title: str, body: str) -> None:
+        if not self.dry_run:
+            try:
+                self.herdr.notification_show(title, body=body, sound="request")
+            except Exception:
+                pass
+            self.record_escalation(title, body=body, sound="request", source="kube_watch")
+
+    def tick_kube_watch(
+        self,
+        *,
+        force: bool = False,
+        dry_run: bool = False,
+        sources: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """Run one bounded Kubernetes alert / CVE / Renovate PR watch tick."""
+        cfg = self._explicit_kube_watch_config or load_kube_watch_config()
+        self.kube_watch_config = cfg
+        return self.kube_watcher.tick(
+            cfg_override=cfg,
+            force=force,
+            dry_run=dry_run or self.dry_run,
+            sources=sources,
+        )
 
     def tick_proactive(self, *, force: bool = False, dry_run: bool = False) -> dict[str, Any]:
         """Run one bounded proactive evaluation + execution tick (works standalone or Master HQ)."""
@@ -3773,6 +3812,11 @@ class FactoryController:
             pass
         if self.fleet_config.is_master():
             self._poll_fleet_master()
+        if not self.dry_run and (self._explicit_kube_watch_config or load_kube_watch_config()).enabled:
+            try:
+                self.tick_kube_watch()
+            except Exception:
+                pass
         if not self.dry_run and (self._explicit_proactive_config or load_proactive_config()).enabled:
             try:
                 self.tick_proactive()

@@ -29,6 +29,7 @@
       "command(factory-ctl --on)",
       "command(factory-ctl fleet)",
       "command(factory-ctl proactive)",
+      "command(factory-ctl kube-watch)",
       "command(factory-ctl spawn)",
       "command(factory-ctl status)",
       "command(factory-ctl progress)",

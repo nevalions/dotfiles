@@ -270,6 +270,34 @@ CREATE TABLE IF NOT EXISTS alerts (
     resolved_by TEXT
 );
 
+CREATE TABLE IF NOT EXISTS llm_provider_health (
+    provider_key TEXT PRIMARY KEY,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    open_until REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    last_ok_at REAL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kube_watch_items (
+    fingerprint TEXT PRIMARY KEY,
+    source_type TEXT NOT NULL,
+    cluster TEXT NOT NULL DEFAULT '',
+    repo_name TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT 'warning',
+    bead_id TEXT NOT NULL DEFAULT '',
+    pr_number INTEGER,
+    head_sha TEXT NOT NULL DEFAULT '',
+    triage_action TEXT NOT NULL DEFAULT 'propose',
+    status TEXT NOT NULL DEFAULT 'open',
+    first_seen_at REAL NOT NULL,
+    last_seen_at REAL NOT NULL,
+    resolved_at REAL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_lane_created ON events (lane_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events (kind, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_lane ON agent_tasks (lane_id, started_at, id);
@@ -285,6 +313,8 @@ CREATE INDEX IF NOT EXISTS idx_skill_totals_source ON skill_attempt_totals (sour
 CREATE INDEX IF NOT EXISTS idx_skill_eval_skill ON skill_evaluations (skill_id, skill_revision, tier, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_status_created ON alerts (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_lane_status ON alerts (lane_id, status);
+CREATE INDEX IF NOT EXISTS idx_kube_watch_status ON kube_watch_items (status, source_type, last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_kube_watch_bead ON kube_watch_items (bead_id);
 """
 
 _LANE_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -460,6 +490,70 @@ class LaneRecord:
         if self.machine:
             out["machine"] = self.machine
         return out
+
+
+@dataclass(frozen=True)
+class ProviderHealthRecord:
+    provider_key: str
+    consecutive_failures: int
+    open_until: float
+    last_error: str
+    last_ok_at: float | None
+    updated_at: float
+
+    def is_open(self, *, now: float | None = None) -> bool:
+        ref = time.time() if now is None else float(now)
+        return self.open_until > ref
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "provider_key": self.provider_key,
+            "consecutive_failures": self.consecutive_failures,
+            "open_until": self.open_until,
+            "last_error": self.last_error,
+            "last_ok_at": self.last_ok_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True)
+class KubeWatchItem:
+    fingerprint: str
+    source_type: str
+    cluster: str
+    repo_name: str
+    repo_root: str
+    title: str
+    severity: str
+    bead_id: str
+    pr_number: int | None
+    head_sha: str
+    triage_action: str
+    status: str
+    first_seen_at: float
+    last_seen_at: float
+    resolved_at: float | None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "fingerprint": self.fingerprint,
+            "source_type": self.source_type,
+            "cluster": self.cluster,
+            "repo_name": self.repo_name,
+            "repo_root": self.repo_root,
+            "title": self.title,
+            "severity": self.severity,
+            "bead_id": self.bead_id,
+            "pr_number": self.pr_number,
+            "head_sha": self.head_sha,
+            "triage_action": self.triage_action,
+            "status": self.status,
+            "first_seen_at": self.first_seen_at,
+            "last_seen_at": self.last_seen_at,
+            "resolved_at": self.resolved_at,
+            "meta": self.meta,
+        }
 
 
 @dataclass(frozen=True)
@@ -2505,6 +2599,241 @@ class FactoryLedger:
                     ),
                 )
         return len(rows)
+
+    def _row_to_provider_health(self, row: sqlite3.Row) -> ProviderHealthRecord:
+        return ProviderHealthRecord(
+            provider_key=str(row["provider_key"]),
+            consecutive_failures=int(row["consecutive_failures"]),
+            open_until=float(row["open_until"]),
+            last_error=str(row["last_error"] or ""),
+            last_ok_at=float(row["last_ok_at"]) if row["last_ok_at"] is not None else None,
+            updated_at=float(row["updated_at"]),
+        )
+
+    def get_provider_health(self, provider_key: str) -> ProviderHealthRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM llm_provider_health WHERE provider_key = ?",
+                (provider_key,),
+            ).fetchone()
+        return self._row_to_provider_health(row) if row is not None else None
+
+    def list_provider_health(self) -> list[ProviderHealthRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM llm_provider_health ORDER BY provider_key ASC",
+            ).fetchall()
+        return [self._row_to_provider_health(r) for r in rows]
+
+    def record_provider_success(self, provider_key: str, *, now: float | None = None) -> ProviderHealthRecord:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO llm_provider_health (
+                    provider_key, consecutive_failures, open_until, last_error, last_ok_at, updated_at
+                ) VALUES (?, 0, 0, '', ?, ?)
+                ON CONFLICT(provider_key) DO UPDATE SET
+                    consecutive_failures = 0,
+                    open_until = 0,
+                    last_error = '',
+                    last_ok_at = excluded.last_ok_at,
+                    updated_at = excluded.updated_at
+                """,
+                (provider_key, ts, ts),
+            )
+            row = conn.execute(
+                "SELECT * FROM llm_provider_health WHERE provider_key = ?",
+                (provider_key,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_provider_health(row)
+
+    def record_provider_failure(
+        self,
+        provider_key: str,
+        error: str,
+        *,
+        failure_threshold: int = 3,
+        cooldown_s: float = 600.0,
+        now: float | None = None,
+    ) -> ProviderHealthRecord:
+        ts = time.time() if now is None else float(now)
+        thresh = max(1, int(failure_threshold))
+        err_clean = str(error or "")[:300]
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT consecutive_failures, last_ok_at FROM llm_provider_health WHERE provider_key = ?",
+                (provider_key,),
+            ).fetchone()
+            failures = (int(existing["consecutive_failures"]) + 1) if existing is not None else 1
+            last_ok = existing["last_ok_at"] if existing is not None else None
+            open_until = (ts + max(1.0, float(cooldown_s))) if failures >= thresh else 0.0
+            conn.execute(
+                """
+                INSERT INTO llm_provider_health (
+                    provider_key, consecutive_failures, open_until, last_error, last_ok_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider_key) DO UPDATE SET
+                    consecutive_failures = excluded.consecutive_failures,
+                    open_until = excluded.open_until,
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at
+                """,
+                (provider_key, failures, open_until, err_clean, last_ok, ts),
+            )
+            row = conn.execute(
+                "SELECT * FROM llm_provider_health WHERE provider_key = ?",
+                (provider_key,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_provider_health(row)
+
+    def _row_to_kube_watch_item(self, row: sqlite3.Row) -> KubeWatchItem:
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except ValueError:
+            meta = {}
+        return KubeWatchItem(
+            fingerprint=str(row["fingerprint"]),
+            source_type=str(row["source_type"]),
+            cluster=str(row["cluster"] or ""),
+            repo_name=str(row["repo_name"] or ""),
+            repo_root=str(row["repo_root"] or ""),
+            title=str(row["title"] or ""),
+            severity=str(row["severity"] or "warning"),
+            bead_id=str(row["bead_id"] or ""),
+            pr_number=int(row["pr_number"]) if row["pr_number"] is not None else None,
+            head_sha=str(row["head_sha"] or ""),
+            triage_action=str(row["triage_action"] or "propose"),
+            status=str(row["status"] or "open"),
+            first_seen_at=float(row["first_seen_at"]),
+            last_seen_at=float(row["last_seen_at"]),
+            resolved_at=float(row["resolved_at"]) if row["resolved_at"] is not None else None,
+            meta=meta,
+        )
+
+    def get_kube_watch_item(self, fingerprint: str) -> KubeWatchItem | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM kube_watch_items WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+        return self._row_to_kube_watch_item(row) if row is not None else None
+
+    def upsert_kube_watch_item(
+        self,
+        *,
+        fingerprint: str,
+        source_type: str,
+        cluster: str = "",
+        repo_name: str = "",
+        repo_root: str = "",
+        title: str = "",
+        severity: str = "warning",
+        bead_id: str = "",
+        pr_number: int | None = None,
+        head_sha: str = "",
+        triage_action: str = "propose",
+        status: str = "open",
+        meta: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> KubeWatchItem:
+        ts = time.time() if now is None else float(now)
+        meta_json = json.dumps(dict(meta or {}), sort_keys=True, ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO kube_watch_items (
+                    fingerprint, source_type, cluster, repo_name, repo_root, title,
+                    severity, bead_id, pr_number, head_sha, triage_action, status,
+                    first_seen_at, last_seen_at, resolved_at, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                ON CONFLICT(fingerprint) DO UPDATE SET
+                    source_type = excluded.source_type,
+                    cluster = excluded.cluster,
+                    repo_name = excluded.repo_name,
+                    repo_root = excluded.repo_root,
+                    title = excluded.title,
+                    severity = excluded.severity,
+                    bead_id = CASE WHEN excluded.bead_id != '' THEN excluded.bead_id ELSE kube_watch_items.bead_id END,
+                    pr_number = COALESCE(excluded.pr_number, kube_watch_items.pr_number),
+                    head_sha = CASE WHEN excluded.head_sha != '' THEN excluded.head_sha ELSE kube_watch_items.head_sha END,
+                    triage_action = excluded.triage_action,
+                    status = excluded.status,
+                    last_seen_at = excluded.last_seen_at,
+                    resolved_at = CASE WHEN excluded.status = 'open' THEN NULL ELSE kube_watch_items.resolved_at END,
+                    meta_json = excluded.meta_json
+                """,
+                (
+                    fingerprint,
+                    source_type,
+                    cluster,
+                    repo_name,
+                    repo_root,
+                    title,
+                    severity,
+                    bead_id,
+                    pr_number,
+                    head_sha,
+                    triage_action,
+                    status,
+                    ts,
+                    ts,
+                    meta_json,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM kube_watch_items WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_kube_watch_item(row)
+
+    def mark_kube_watch_resolved(self, fingerprint: str, *, now: float | None = None) -> KubeWatchItem | None:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE kube_watch_items
+                SET status = 'resolved', resolved_at = ?, last_seen_at = ?
+                WHERE fingerprint = ? AND status != 'resolved'
+                """,
+                (ts, ts, fingerprint),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM kube_watch_items WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+        return self._row_to_kube_watch_item(row) if row is not None else None
+
+    def list_kube_watch_items(
+        self,
+        *,
+        status: str | None = None,
+        source_type: str | None = None,
+        limit: int = 200,
+    ) -> list[KubeWatchItem]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if source_type is not None:
+            clauses.append("source_type = ?")
+            params.append(source_type)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM kube_watch_items {where} ORDER BY last_seen_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_kube_watch_item(r) for r in rows]
 
 
 class PiTeamRunAdapter:

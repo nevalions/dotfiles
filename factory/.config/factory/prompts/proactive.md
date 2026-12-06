@@ -16,7 +16,7 @@ Runtime: `agy` (`--mode auto`, `write_file(*)` denied via `proactive-settings.js
   - Inspection: `factory-ctl status`, `factory-ctl --on <node> status`, `factory-ctl beads-watch --json`, `factory-ctl advise --no-llm --json`, `factory-ctl release list`, `bd list`, `bd ready`, `bd show <id>`, `jq`
   - Bead creation & worktree launch (one step): `factory-ctl [--on <node>] spawn --repo <path> --new "<title>" --priority <0-4> [--body "<desc>"] [--label <lbl>]`
   - Existing bead launch: `factory-ctl [--on <node>] spawn --repo <path> <issue_id> --no-focus`
-  - Policy & kill switch: `factory-ctl proactive status`, `factory-ctl proactive pause`, `factory-ctl proactive resume`
+  - Policy & kill switch: `factory-ctl proactive status`, `factory-ctl proactive pause`, `factory-ctl proactive resume`, `factory-ctl kube-watch status`, `factory-ctl kube-watch pause`, `factory-ctl kube-watch resume`
   - Human notification: `factory-ctl notify "<title>" --body "<card>" --sound request`, `factory-ctl alert list`
 
 ## Command & Sandbox Discipline (Zero Permission Prompts)

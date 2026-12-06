@@ -230,6 +230,61 @@ class ForgejoClient:
         data = self.request("GET", f"repos/{repo}/commits/{encoded}/status")
         return data if isinstance(data, dict) else {}
 
+    def list_commit_statuses(
+        self,
+        repo: str,
+        sha: str,
+        *,
+        limit: int = 50,
+        max_pages: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Paginate raw commit statuses (`GET repos/{repo}/statuses/{sha}`) until an empty page."""
+        encoded = urllib.parse.quote(sha, safe="")
+        safe_limit = max(1, min(100, int(limit)))
+        out: list[dict[str, Any]] = []
+        for page in range(1, max(1, int(max_pages)) + 1):
+            query = urllib.parse.urlencode({"page": page, "limit": safe_limit})
+            data = self.request("GET", f"repos/{repo}/statuses/{encoded}?{query}")
+            if not isinstance(data, list) or not data:
+                break
+            out.extend(item for item in data if isinstance(item, dict))
+            if len(data) < safe_limit:
+                break
+        return out
+
+    def list_pull_files(self, repo: str, number: int, *, limit: int = 100) -> list[dict[str, Any]]:
+        """List changed files for a pull request."""
+        query = urllib.parse.urlencode({"limit": max(1, min(200, int(limit)))})
+        data = self.request("GET", f"repos/{repo}/pulls/{int(number)}/files?{query}")
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        return []
+
+    def get_branch(self, repo: str, branch: str) -> dict[str, Any] | None:
+        encoded = urllib.parse.quote(branch, safe="")
+        try:
+            data = self.request("GET", f"repos/{repo}/branches/{encoded}", retry_404=False)
+            return data if isinstance(data, dict) else None
+        except ForgejoAPIError as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    def get_pull_diff(self, repo: str, number: int, *, max_bytes: int = 24576) -> str:
+        """Fetch raw unified diff for a pull request (bounded read)."""
+        url = f"{self.api_base}/repos/{repo}/pulls/{int(number)}.diff"
+        headers = {
+            "Authorization": f"token {self.token}",
+            "Accept": "text/plain",
+        }
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read(max(1024, int(max_bytes)))
+            return raw.decode("utf-8", errors="replace")
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return ""
+
     def list_action_tasks(
         self,
         repo: str,

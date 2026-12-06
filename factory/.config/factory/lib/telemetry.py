@@ -522,12 +522,14 @@ def sync_jev_token_usage(ledger: FactoryLedger, calibration_log: Path | None = N
     return count
 
 
-def record_opencode_usage(
+def record_llm_usage(
     ledger: FactoryLedger,
     *,
     model: str,
     session_id: str,
     usage: Mapping[str, Any] | None,
+    runtime: str = "opencode_go",
+    source: str = "opencode_api",
     lane_id: str = "",
     role: str = "advisor",
     scope: str = "advisor_llm",
@@ -537,7 +539,7 @@ def record_opencode_usage(
         rec = ledger.upsert_token_usage(
             lane_id=lane_id,
             scope=scope,
-            runtime="opencode_go",
+            runtime=runtime,
             role=role,
             model=model,
             session_id=session_id,
@@ -569,7 +571,7 @@ def record_opencode_usage(
     rec = ledger.upsert_token_usage(
         lane_id=lane_id,
         scope=scope,
-        runtime="opencode_go",
+        runtime=runtime,
         role=role,
         model=model,
         session_id=session_id,
@@ -581,9 +583,33 @@ def record_opencode_usage(
         reasoning_tokens=max(0, reasoning_tokens),
         api_calls=1,
         cost_usd=None,
-        source="opencode_api",
+        source=source,
     )
     return rec.to_dict()
+
+
+def record_opencode_usage(
+    ledger: FactoryLedger,
+    *,
+    model: str,
+    session_id: str,
+    usage: Mapping[str, Any] | None,
+    lane_id: str = "",
+    role: str = "advisor",
+    scope: str = "advisor_llm",
+) -> dict[str, Any]:
+    """Record OpenCode Go usage via the shared OpenAI-compatible usage normalizer."""
+    return record_llm_usage(
+        ledger,
+        model=model,
+        session_id=session_id,
+        usage=usage,
+        runtime="opencode_go",
+        source="opencode_api",
+        lane_id=lane_id,
+        role=role,
+        scope=scope,
+    )
 
 
 _CONVERSATION_ID_RE = re.compile(r'"?conversationId"?\s*[:=]\s*"?([A-Za-z0-9_-]{6,})"?')

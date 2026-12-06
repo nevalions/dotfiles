@@ -31,6 +31,8 @@ DEFAULT_ACTIVE_GATES: dict[str, bool] = {
     "ci_failure": True,
     "cleanup_ready": True,
     "pipeline_advisor": True,
+    "kube_alert_triage": False,
+    "renovate_pr_safety": False,
 }
 
 MODEL_CEO = "gemini-4-neon-high"
@@ -201,6 +203,40 @@ def _questions_pipeline_advisor(jg: Any) -> dict[str, Any]:
         ),
         "needs_model_tier_adjustment": jg.noul(
             "Do model-level completion, repair, or escalation metrics suggest adjusting the default model or lane tier?"
+        ),
+    }
+
+
+def _questions_kube_alert_triage(jg: Any) -> dict[str, Any]:
+    return {
+        "is_routine_update_or_hygiene": jg.noul(
+            "Does `alert` describe a routine version/image freshness drift, CVE package rebuild, or housekeeping task rather than a live service outage?"
+        ),
+        "is_safe_gitops_remediation": jg.noul(
+            "Can `alert` be resolved purely via a scoped GitOps manifest, image pin, or recipe PR without live cluster mutation, secrets, or hardware work?"
+        ),
+        "touches_critical_infra_or_data": jg.noul(
+            "Does `alert` affect cluster control plane, networking/DNS/TLS, storage/disks, databases, authentication, or secrets?"
+        ),
+        "needs_human_investigation": jg.noul(
+            "Does `alert` require operator diagnosis, an upgrade-policy decision, vault/credential unlock, or a major version migration?"
+        ),
+    }
+
+
+def _questions_renovate_pr_safety(jg: Any) -> dict[str, Any]:
+    return {
+        "is_pure_dependency_pin_bump": jg.noul(
+            "Does `diff` only update dependency versions, image tags, digests, or lockfile pins without altering application logic, templates, or scripts?"
+        ),
+        "mentions_breaking_or_migration": jg.noul(
+            "Do `pr.title` or `pr.body` mention breaking changes, CRD/schema migrations, config key renames, or manual upgrade steps?"
+        ),
+        "touches_stateful_or_auth_runtime": jg.noul(
+            "Does this update modify a database, authentication/IdP service, storage/CSI driver, ingress/gateway, or security-policy component?"
+        ),
+        "has_unexplained_scope_changes": jg.noul(
+            "Does `diff` modify files or settings unrelated to the dependency named in `pr.title`?"
         ),
     }
 
@@ -745,5 +781,116 @@ class FactoryJevRouter:
             incumbent,
             evaluate,
             {"repo": repo_name or "all"},
+            active_override=active_override,
+        )
+
+    def gate8_kube_alert_triage(
+        self,
+        *,
+        fingerprint: str,
+        alert: Mapping[str, Any],
+        computed: Mapping[str, Any],
+        active_override: bool | None = None,
+    ) -> GateResult:
+        policy_allowlisted = bool(computed.get("policy_allowlisted", False))
+        deterministic_action = str(computed.get("deterministic_action") or "propose")
+        if deterministic_action not in ("auto_spawn", "propose", "escalate_human"):
+            deterministic_action = "propose"
+
+        incumbent = lambda: {
+            "action": deterministic_action,
+            "reason": "incumbent_deterministic_policy",
+        }
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            if str(computed.get("severity") or "").lower() == "critical" or bool(computed.get("force_human", False)):
+                return {"action": "escalate_human", "reason": "deterministic_critical_or_forced_human"}, (), {}
+            qs = _questions_kube_alert_triage(self.jg)
+            state = {
+                "alert": dict(alert),
+                "computed": dict(computed),
+            }
+            v = self._ask(state, qs, context={"gate": "kube_alert_triage", "fingerprint": fingerprint})
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, 0.75)
+            routine = v["is_routine_update_or_hygiene"].at(0.75)
+            gitops = v["is_safe_gitops_remediation"].at(0.75)
+            critical_infra = v["touches_critical_infra_or_data"].at(0.75)
+            human_needed = v["needs_human_investigation"].at(0.75)
+
+            if critical_infra is True or human_needed is True:
+                cand = {"action": "escalate_human", "reason": "jev_critical_or_human_required"}
+            elif (
+                policy_allowlisted
+                and routine is True
+                and gitops is True
+                and critical_infra is False
+                and human_needed is False
+            ):
+                cand = {"action": "auto_spawn", "reason": "jev_safe_routine_gitops"}
+            else:
+                cand = {"action": "propose", "reason": "jev_propose_or_unsure"}
+            return cand, unsure, probs
+
+        return self._apply_mode(
+            "kube_alert_triage",
+            incumbent,
+            evaluate,
+            {"fingerprint": fingerprint},
+            active_override=active_override,
+        )
+
+    def gate9_renovate_pr_safety(
+        self,
+        *,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        pr: Mapping[str, Any],
+        changed_paths: list[str],
+        diff_text: str,
+        computed: Mapping[str, Any],
+        active_override: bool | None = None,
+    ) -> GateResult:
+        deterministic_eligible = bool(computed.get("deterministic_eligible", False))
+        incumbent = lambda: {
+            "action": "auto_spawn_renovate" if deterministic_eligible else "propose",
+            "reason": "incumbent_deterministic_policy",
+        }
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            if not deterministic_eligible:
+                return {"action": "propose", "reason": "deterministic_precheck_not_eligible"}, (), {}
+            qs = _questions_renovate_pr_safety(self.jg)
+            state = {
+                "repo": repo,
+                "pr": dict(pr),
+                "changed_paths": list(changed_paths),
+                "computed": dict(computed),
+                "diff": diff_text[:10000],
+            }
+            v = self._ask(
+                state,
+                qs,
+                context={"gate": "renovate_pr_safety", "repo": repo, "pr_number": pr_number, "head_sha": head_sha},
+            )
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, 0.75)
+            pure_pin = v["is_pure_dependency_pin_bump"].at(0.75)
+            breaking = v["mentions_breaking_or_migration"].at(0.75)
+            stateful_auth = v["touches_stateful_or_auth_runtime"].at(0.75)
+            unexplained = v["has_unexplained_scope_changes"].at(0.75)
+
+            if pure_pin is True and breaking is False and stateful_auth is False and unexplained is False:
+                cand = {"action": "auto_spawn_renovate", "reason": "jev_verified_safe_pin_bump"}
+            else:
+                cand = {"action": "propose", "reason": "jev_risk_or_unsure_hold"}
+            return cand, unsure, probs
+
+        return self._apply_mode(
+            "renovate_pr_safety",
+            incumbent,
+            evaluate,
+            {"repo": repo, "pr_number": pr_number, "head_sha": head_sha},
             active_override=active_override,
         )

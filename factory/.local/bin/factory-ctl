@@ -73,6 +73,13 @@ from lib.proactive import (  # noqa: E402
     load_proactive_config,
     save_proactive_config,
 )
+from lib.kube_watch import (  # noqa: E402
+    KubeWatchConfig,
+    VALID_KUBE_WATCH_MODES,
+    discover_default_renovate_repos,
+    load_kube_watch_config,
+    save_kube_watch_config,
+)
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.hq_snapshot import collect_hq_snapshot  # noqa: E402
@@ -1851,6 +1858,113 @@ def cmd_proactive(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unknown proactive subcommand: {action}")
 
 
+def cmd_kube_watch(args: argparse.Namespace) -> int:
+    action = args.kube_watch_cmd
+    cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
+    if action == "init":
+        existing = load_kube_watch_config(config_path=cfg_path)
+        mode = args.mode or existing.mode
+        if mode not in VALID_KUBE_WATCH_MODES:
+            raise ValueError(f"Unsupported kube-watch mode: {mode!r}")
+        kube_repo = (args.kube_repo or existing.kube_repo).strip()
+        clusters = tuple(args.cluster) if args.cluster is not None else existing.clusters
+        renovate_repos = existing.renovate_repos
+        if not renovate_repos or getattr(args, "discover_repos", False):
+            discovered = discover_default_renovate_repos(kube_repo=Path(kube_repo).expanduser())
+            if discovered:
+                renovate_repos = discovered
+        cfg = KubeWatchConfig(
+            enabled=not bool(args.disabled),
+            paused=bool(args.paused),
+            mode=mode,
+            auto_spawn_label=(args.label or existing.auto_spawn_label).strip(),
+            kube_repo=kube_repo,
+            clusters=clusters,
+            alertmanager_namespace=existing.alertmanager_namespace,
+            alertmanager_service=existing.alertmanager_service,
+            alert_poll_interval_s=float(args.alert_interval) if args.alert_interval is not None else existing.alert_poll_interval_s,
+            renovate_poll_interval_s=float(args.renovate_interval) if args.renovate_interval is not None else existing.renovate_poll_interval_s,
+            cve_poll_interval_s=float(args.cve_interval) if args.cve_interval is not None else existing.cve_poll_interval_s,
+            watch_alerts=not bool(args.no_alerts) if args.no_alerts else existing.watch_alerts,
+            watch_renovate=not bool(args.no_renovate) if args.no_renovate else existing.watch_renovate,
+            watch_cves=not bool(args.no_cves) if args.no_cves else existing.watch_cves,
+            ignored_alerts=existing.ignored_alerts,
+            critical_human_alerts=existing.critical_human_alerts,
+            renovate_repos=renovate_repos,
+            renovate_safe_paths=existing.renovate_safe_paths,
+            renovate_blocked_paths=existing.renovate_blocked_paths,
+            use_jev=not bool(args.no_jev) if args.no_jev else existing.use_jev,
+            use_flash=not bool(args.no_flash) if args.no_flash else existing.use_flash,
+            max_beads_per_tick=int(args.max_beads) if args.max_beads is not None else existing.max_beads_per_tick,
+            sync_dolt=not bool(args.no_dolt_sync) if args.no_dolt_sync else existing.sync_dolt,
+            flash_providers=existing.flash_providers,
+        )
+        saved = save_kube_watch_config(cfg, config_path=cfg_path)
+        print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
+        return 0
+
+    if action in ("pause", "resume"):
+        existing = load_kube_watch_config(config_path=cfg_path)
+        cfg = KubeWatchConfig(
+            enabled=existing.enabled,
+            paused=(action == "pause"),
+            mode=existing.mode,
+            auto_spawn_label=existing.auto_spawn_label,
+            kube_repo=existing.kube_repo,
+            clusters=existing.clusters,
+            alertmanager_namespace=existing.alertmanager_namespace,
+            alertmanager_service=existing.alertmanager_service,
+            alert_poll_interval_s=existing.alert_poll_interval_s,
+            renovate_poll_interval_s=existing.renovate_poll_interval_s,
+            cve_poll_interval_s=existing.cve_poll_interval_s,
+            watch_alerts=existing.watch_alerts,
+            watch_renovate=existing.watch_renovate,
+            watch_cves=existing.watch_cves,
+            ignored_alerts=existing.ignored_alerts,
+            critical_human_alerts=existing.critical_human_alerts,
+            renovate_repos=existing.renovate_repos,
+            renovate_safe_paths=existing.renovate_safe_paths,
+            renovate_blocked_paths=existing.renovate_blocked_paths,
+            use_jev=existing.use_jev,
+            use_flash=existing.use_flash,
+            max_beads_per_tick=existing.max_beads_per_tick,
+            sync_dolt=existing.sync_dolt,
+            flash_providers=existing.flash_providers,
+        )
+        saved = save_kube_watch_config(cfg, config_path=cfg_path)
+        print(json.dumps({"saved": str(saved), "paused": cfg.paused, "config": cfg.to_dict()}, indent=2))
+        return 0
+
+    if action == "status":
+        cfg = load_kube_watch_config(config_path=cfg_path)
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        items = ledger.list_kube_watch_items(status=None if getattr(args, "all", False) else "open")
+        providers = [p.to_dict() for p in ledger.list_provider_health()]
+        payload = {
+            "config": cfg.to_dict(),
+            "tracked_items": [i.to_dict() for i in items],
+            "flash_providers_health": providers,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if action == "tick":
+        cfg = load_kube_watch_config(config_path=cfg_path)
+        ctl = _make_controller(args)
+        ctl._explicit_kube_watch_config = cfg
+        ctl.kube_watch_config = cfg
+        sources = list(args.source) if getattr(args, "source", None) else None
+        res = ctl.tick_kube_watch(
+            force=bool(args.force),
+            dry_run=bool(args.dry_run),
+            sources=sources,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    raise RuntimeError(f"Unknown kube-watch subcommand: {action}")
+
+
 def cmd_alert(args: argparse.Namespace) -> int:
     action = args.alert_action
     if action == "list":
@@ -2372,6 +2486,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_rs = pr_sub.add_parser("resume", help="Resume paused proactive ticks")
     p_pr_rs.add_argument("--config", default=None, help="Override path to proactive.json")
     p_pr_rs.set_defaults(func=cmd_proactive)
+
+    p_kw = sub.add_parser("kube-watch", help="Watch Kubernetes alerts, CVE triage levers, and Forgejo Renovate PRs")
+    kw_sub = p_kw.add_subparsers(dest="kube_watch_cmd", required=True)
+    p_kw_init = kw_sub.add_parser("init", help="Configure ~/.config/factory/kube-watch.json")
+    p_kw_init.add_argument("--mode", choices=("propose", "propose_and_renovate", "auto_safe"), default=None)
+    p_kw_init.add_argument("--label", default=None, help="Auto-spawn bead label (default: auto-factory)")
+    p_kw_init.add_argument("--kube-repo", default=None, help="Path to kube-lvl47 checkout")
+    p_kw_init.add_argument("--cluster", action="append", default=None, help="Cluster kubectl context to watch (repeatable)")
+    p_kw_init.add_argument("--discover-repos", action="store_true", help="Re-discover Forgejo Renovate repos from deploy-targets.json")
+    p_kw_init.add_argument("--alert-interval", type=float, default=None, help="Alertmanager poll interval seconds")
+    p_kw_init.add_argument("--renovate-interval", type=float, default=None, help="Renovate PR poll interval seconds")
+    p_kw_init.add_argument("--cve-interval", type=float, default=None, help="CVE triage poll interval seconds")
+    p_kw_init.add_argument("--max-beads", type=int, default=None, help="Max new beads created per tick")
+    p_kw_init.add_argument("--no-alerts", action="store_true", help="Disable Alertmanager polling")
+    p_kw_init.add_argument("--no-renovate", action="store_true", help="Disable Forgejo Renovate PR polling")
+    p_kw_init.add_argument("--no-cves", action="store_true", help="Disable cve-triage.py polling")
+    p_kw_init.add_argument("--no-jev", action="store_true", help="Disable Jev Gates 8/9 evaluation")
+    p_kw_init.add_argument("--no-flash", action="store_true", help="Disable FlashRouter enrichment")
+    p_kw_init.add_argument("--no-dolt-sync", action="store_true", help="Disable best-effort bd dolt pull/push")
+    p_kw_init.add_argument("--paused", action="store_true", help="Initialize paused")
+    p_kw_init.add_argument("--disabled", action="store_true", help="Initialize disabled")
+    p_kw_init.add_argument("--config", default=None, help="Override path to kube-watch.json")
+    p_kw_init.set_defaults(func=cmd_kube_watch)
+
+    p_kw_st = kw_sub.add_parser("status", help="Show kube-watch policy, tracked items, and Flash provider health")
+    p_kw_st.add_argument("--all", action="store_true", help="Include resolved items")
+    p_kw_st.add_argument("--config", default=None, help="Override path to kube-watch.json")
+    p_kw_st.set_defaults(func=cmd_kube_watch)
+
+    p_kw_tk = kw_sub.add_parser("tick", help="Run one kube/CVE/Renovate watch tick now")
+    p_kw_tk.add_argument("--force", action="store_true", default=True, help="Ignore per-source poll intervals")
+    p_kw_tk.add_argument("--dry-run", action="store_true", help="Evaluate without creating beads or mutating state")
+    p_kw_tk.add_argument("--source", action="append", choices=("alerts", "renovate", "cves"), default=None, help="Limit tick to specific source(s)")
+    p_kw_tk.add_argument("--config", default=None, help="Override path to kube-watch.json")
+    p_kw_tk.set_defaults(func=cmd_kube_watch)
+
+    p_kw_pa = kw_sub.add_parser("pause", help="Immediately pause kube-watch ticks (kill switch)")
+    p_kw_pa.add_argument("--config", default=None, help="Override path to kube-watch.json")
+    p_kw_pa.set_defaults(func=cmd_kube_watch)
+
+    p_kw_rs = kw_sub.add_parser("resume", help="Resume paused kube-watch ticks")
+    p_kw_rs.add_argument("--config", default=None, help="Override path to kube-watch.json")
+    p_kw_rs.set_defaults(func=cmd_kube_watch)
 
     return p
 

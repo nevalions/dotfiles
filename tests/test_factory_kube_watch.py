@@ -1,0 +1,573 @@
+"""Unit tests for FlashRouter fallbacks, Jev Gates 8-9, and KubeWatcher (Alertmanager/CVE/Renovate)."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import urllib.error
+
+DOTFILES_ROOT = Path(__file__).resolve().parents[1]
+FACTORY_CFG_DIR = DOTFILES_ROOT / "factory" / ".config" / "factory"
+FACTORY_CTL_PATH = DOTFILES_ROOT / "factory" / ".local" / "bin" / "factory-ctl"
+
+if str(FACTORY_CFG_DIR) not in sys.path:
+    sys.path.insert(0, str(FACTORY_CFG_DIR))
+
+from lib.beads import BeadIssue  # noqa: E402
+from lib.jev_questions import DEFAULT_ACTIVE_GATES, FactoryJevRouter, load_jevgate  # noqa: E402
+from lib.kube_watch import (  # noqa: E402
+    KubeWatchConfig,
+    KubeWatcher,
+    RenovateRepoTarget,
+    classify_semver_delta,
+    collect_alertmanager_signals,
+    collect_cve_triage_signals,
+    collect_renovate_pr_signals,
+    evaluate_raw_statuses_strict,
+    load_kube_watch_config,
+    save_kube_watch_config,
+)
+from lib.ledger import FactoryLedger  # noqa: E402
+from lib.llm_router import FlashRouter, LLMProviderSpec  # noqa: E402
+
+
+def _load_factory_ctl_module():
+    loader = importlib.machinery.SourceFileLoader("factory_ctl_kube_watch_test", str(FACTORY_CTL_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class _StubJev:
+    """Deterministic fake Jev client returning configured Noul probabilities."""
+
+    def __init__(self, probs: dict[str, float]) -> None:
+        self.jg = load_jevgate()
+        self.probs = probs
+        self.calls: list[dict] = []
+
+    def ask(self, state: str, questions: dict, **kwargs):
+        self.calls.append({"state": state, "questions": list(questions.keys()), **kwargs})
+        return {k: self.jg.Noul(self.probs.get(k, 0.5)) for k in questions}
+
+
+class TestFlashRouterFallbacks(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db_path = Path(self._tmp.name) / "state.db"
+        self.ledger = FactoryLedger(db_path=self.db_path)
+
+    def _providers(self) -> tuple[LLMProviderSpec, ...]:
+        return (
+            LLMProviderSpec(
+                provider="opencode-go",
+                model="deepseek-v4.1-flash",
+                base_url="https://opencode.ai/zen/go/v1",
+                api_key_env="OPENCODE_GO_API_KEY",
+                runtime="opencode_go",
+                usage_source="opencode_api",
+                extra_headers=(("User-Agent", "opencode/1.0"),),
+                requires_opencode_session=True,
+                api_key_override="k-opencode",
+            ),
+            LLMProviderSpec(
+                provider="kimi-coding",
+                model="kimi-for-coding",
+                base_url="https://api.kimi.com/coding/v1",
+                api_key_env="KIMI_API_KEY",
+                runtime="kimi_coding",
+                usage_source="kimi_api",
+                api_key_override="k-kimi",
+            ),
+        )
+
+    def test_primary_success_and_headers(self) -> None:
+        seen_headers: list[dict[str, str]] = []
+
+        def fake_transport(url, headers, payload, timeout):
+            seen_headers.append(dict(headers))
+            return {
+                "model": "deepseek-v4.1-flash",
+                "choices": [{"message": {"content": '{"summary": "all good"}'}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 30},
+            }
+
+        router = FlashRouter(providers=self._providers(), ledger=self.ledger, transport=fake_transport)
+        res = router.chat_json(system_prompt="sys", user_prompt="usr", session_id="sid-1")
+        self.assertTrue(res.ok)
+        self.assertFalse(res.fallback_used)
+        self.assertEqual(res.provider, "opencode-go")
+        self.assertEqual(res.parsed, {"summary": "all good"})
+        self.assertEqual(seen_headers[0]["x-opencode-session"], "sid-1")
+        self.assertEqual(seen_headers[0]["User-Agent"], "opencode/1.0")
+        self.assertIsNotNone(res.usage_row)
+        self.assertEqual(res.usage_row["input_tokens"], 120)
+
+    def test_failover_and_circuit_breaker(self) -> None:
+        clock = [1000.0]
+        calls: list[str] = []
+
+        def fake_transport(url, headers, payload, timeout):
+            calls.append(url)
+            if "opencode.ai" in url:
+                raise urllib.error.HTTPError(url, 429, "rate limited", hdrs=None, fp=None)
+            return {
+                "model": "kimi-for-coding",
+                "choices": [{"message": {"content": '```json\n{"summary": "fallback ok"}\n```'}}],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 20},
+            }
+
+        router = FlashRouter(
+            providers=self._providers(),
+            ledger=self.ledger,
+            transport=fake_transport,
+            failure_threshold=2,
+            circuit_cooldown_s=300.0,
+            now_fn=lambda: clock[0],
+        )
+
+        r1 = router.chat_json(system_prompt="s", user_prompt="u")
+        self.assertTrue(r1.ok)
+        self.assertTrue(r1.fallback_used)
+        self.assertEqual(r1.provider, "kimi-coding")
+
+        r2 = router.chat_json(system_prompt="s", user_prompt="u")
+        self.assertTrue(r2.ok)
+        self.assertEqual(r2.provider, "kimi-coding")
+
+        health = self.ledger.get_provider_health("opencode-go/deepseek-v4.1-flash")
+        self.assertIsNotNone(health)
+        assert health is not None
+        self.assertTrue(health.is_open(now=clock[0]))
+
+        calls.clear()
+        r3 = router.chat_json(system_prompt="s", user_prompt="u")
+        self.assertTrue(r3.ok)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("kimi.com", calls[0])
+        self.assertEqual(r3.attempts[0]["reason"], "circuit_open")
+
+        clock[0] += 301.0
+        calls.clear()
+        r4 = router.chat_json(system_prompt="s", user_prompt="u")
+        self.assertTrue(r4.ok)
+        self.assertEqual(len(calls), 2)
+
+    def test_all_providers_fail_closed(self) -> None:
+        def always_fail(url, headers, payload, timeout):
+            raise TimeoutError("timed out")
+
+        router = FlashRouter(providers=self._providers(), ledger=self.ledger, transport=always_fail)
+        res = router.chat_json(system_prompt="s", user_prompt="u")
+        self.assertFalse(res.ok)
+        self.assertIsNone(res.parsed)
+        self.assertIn("transport_TimeoutError", res.error)
+
+
+class TestJevGates8And9(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.cal_log = Path(self._tmp.name) / "jev-cal.jsonl"
+
+    def test_default_modes_are_shadow(self) -> None:
+        self.assertFalse(DEFAULT_ACTIVE_GATES["kube_alert_triage"])
+        self.assertFalse(DEFAULT_ACTIVE_GATES["renovate_pr_safety"])
+
+    def test_gate8_kube_alert_triage_truth_table(self) -> None:
+        safe_stub = _StubJev(
+            {
+                "is_routine_update_or_hygiene": 0.92,
+                "is_safe_gitops_remediation": 0.91,
+                "touches_critical_infra_or_data": 0.05,
+                "needs_human_investigation": 0.08,
+            }
+        )
+        router = FactoryJevRouter(
+            jev_client=safe_stub,
+            calibration_log=self.cal_log,
+            active_gates={"kube_alert_triage": True},
+        )
+        res = router.gate8_kube_alert_triage(
+            fingerprint="kube-alert:bay:AppVersionOutdated:default:foo",
+            alert={"title": "AppVersionOutdated"},
+            computed={"severity": "warning", "policy_allowlisted": True, "deterministic_action": "propose"},
+        )
+        self.assertEqual(res.decision["action"], "auto_spawn")
+
+        crit = router.gate8_kube_alert_triage(
+            fingerprint="kube-alert:bay:NodeDown:cluster:bay-worker1",
+            alert={"title": "NodeDown"},
+            computed={"severity": "critical", "policy_allowlisted": True, "deterministic_action": "escalate_human"},
+        )
+        self.assertEqual(crit.decision["action"], "escalate_human")
+
+        unsure_router = FactoryJevRouter(
+            jev_client=_StubJev({"is_routine_update_or_hygiene": 0.52}),
+            calibration_log=self.cal_log,
+            active_gates={"kube_alert_triage": True},
+        )
+        unsure = unsure_router.gate8_kube_alert_triage(
+            fingerprint="kube-alert:bay:Something:ns:app",
+            alert={"title": "Something"},
+            computed={"severity": "warning", "policy_allowlisted": True, "deterministic_action": "propose"},
+        )
+        self.assertEqual(unsure.decision["action"], "propose")
+        self.assertIn("is_routine_update_or_hygiene", unsure.unsure_keys)
+
+    def test_gate9_renovate_pr_safety_truth_table(self) -> None:
+        safe_stub = _StubJev(
+            {
+                "is_pure_dependency_pin_bump": 0.95,
+                "mentions_breaking_or_migration": 0.04,
+                "touches_stateful_or_auth_runtime": 0.06,
+                "has_unexplained_scope_changes": 0.03,
+            }
+        )
+        router = FactoryJevRouter(
+            jev_client=safe_stub,
+            calibration_log=self.cal_log,
+            active_gates={"renovate_pr_safety": True},
+        )
+        ok_res = router.gate9_renovate_pr_safety(
+            repo="nevalions/kube-lvl47",
+            pr_number=712,
+            head_sha="abc123",
+            pr={"title": "Update cryptography 50.0.0 to 50.0.2", "body": "patch"},
+            changed_paths=["llm/image/security-requirements.txt"],
+            diff_text="-cryptography==50.0.0\n+cryptography==50.0.2",
+            computed={"deterministic_eligible": True},
+        )
+        self.assertEqual(ok_res.decision["action"], "auto_spawn_renovate")
+
+        blocked_pre = router.gate9_renovate_pr_safety(
+            repo="nevalions/kube-lvl47",
+            pr_number=713,
+            head_sha="def456",
+            pr={"title": "Major bump", "body": ""},
+            changed_paths=["authelia/base/deployment.yaml"],
+            diff_text="",
+            computed={"deterministic_eligible": False},
+        )
+        self.assertEqual(blocked_pre.decision["action"], "propose")
+
+        risky_router = FactoryJevRouter(
+            jev_client=_StubJev(
+                {
+                    "is_pure_dependency_pin_bump": 0.95,
+                    "mentions_breaking_or_migration": 0.88,
+                    "touches_stateful_or_auth_runtime": 0.05,
+                    "has_unexplained_scope_changes": 0.05,
+                }
+            ),
+            calibration_log=self.cal_log,
+            active_gates={"renovate_pr_safety": True},
+        )
+        risky_res = risky_router.gate9_renovate_pr_safety(
+            repo="nevalions/kube-lvl47",
+            pr_number=714,
+            head_sha="ghi789",
+            pr={"title": "Update foo", "body": "BREAKING CHANGE: migration required"},
+            changed_paths=["_shared/versions"],
+            diff_text="",
+            computed={"deterministic_eligible": True},
+        )
+        self.assertEqual(risky_res.decision["action"], "propose")
+
+
+class _FakeForgejoClient:
+    def __init__(self, pulls, statuses_by_sha, files_by_pr, branch_sha="base000", req_contexts=None) -> None:
+        self._pulls = pulls
+        self._statuses = statuses_by_sha
+        self._files = files_by_pr
+        self._branch_sha = branch_sha
+        self._req_contexts = req_contexts or ["security-pr / semgrep (pull_request)"]
+
+    def list_pulls(self, repo: str, *, state: str = "open", limit: int = 50):
+        return list(self._pulls)
+
+    def get_branch(self, repo: str, branch: str):
+        return {"commit": {"id": self._branch_sha}}
+
+    def get_branch_protection(self, repo: str, branch: str):
+        return {"enable_status_check": True, "status_check_contexts": list(self._req_contexts)}
+
+    def list_commit_statuses(self, repo: str, sha: str, **kwargs):
+        return list(self._statuses.get(sha, []))
+
+    def list_pull_files(self, repo: str, number: int, **kwargs):
+        return [{"filename": p} for p in self._files.get(number, [])]
+
+    def get_pull_diff(self, repo: str, number: int, **kwargs):
+        return "-old\n+new\n"
+
+
+class TestKubeWatcher(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp_dir = Path(self._tmp.name)
+        self.kube_repo = self.tmp_dir / "kube-lvl47"
+        (self.kube_repo / "scripts").mkdir(parents=True)
+        (self.kube_repo / "scripts" / "cve-triage.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        self.ledger = FactoryLedger(db_path=self.tmp_dir / "state.db")
+
+    def test_semver_and_strict_statuses(self) -> None:
+        self.assertEqual(classify_semver_delta("Update cryptography from 50.0.0 to 50.0.2"), "patch")
+        self.assertEqual(classify_semver_delta("Update nginx from 1.29.0 to 1.30.0"), "minor")
+        self.assertEqual(classify_semver_delta("Update postgres from 17.2 to 18.0"), "major")
+        self.assertEqual(classify_semver_delta("Update ci/postgres-backup digest to sha256:abcdef123456"), "digest")
+
+        strict_ok = evaluate_raw_statuses_strict(
+            [
+                {"id": 10, "context": "ci/test", "status": "failure"},
+                {"id": 11, "context": "ci/test", "status": "success"},
+                {"id": 12, "context": "renovate/stability-days", "status": "success"},
+            ],
+            ["ci/test"],
+        )
+        self.assertTrue(strict_ok["all_required_success"])
+        self.assertEqual(strict_ok["stability_days_status"], "success")
+
+        strict_skipped = evaluate_raw_statuses_strict(
+            [{"id": 15, "context": "ci/test", "status": "skipped"}],
+            ["ci/test"],
+        )
+        self.assertFalse(strict_skipped["all_required_success"])
+        self.assertEqual(strict_skipped["failed_or_blocked"], ["ci/test"])
+
+    def test_collect_alertmanager_and_cve_signals(self) -> None:
+        cfg = KubeWatchConfig(enabled=True, kube_repo=str(self.kube_repo), clusters=("bay",))
+
+        def fake_kubectl(args):
+            payload = [
+                {"labels": {"alertname": "Watchdog", "severity": "none"}, "annotations": {}},
+                {
+                    "labels": {"alertname": "NodeDown", "severity": "critical", "node": "bay-worker1"},
+                    "annotations": {"summary": "Node bay-worker1 unreachable"},
+                },
+                {
+                    "labels": {"alertname": "AppVersionOutdated", "severity": "warning", "app": "renovate"},
+                    "annotations": {"summary": "renovate 44.17.3 -> 44.17.5"},
+                },
+            ]
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
+
+        sigs, ok_clusters, errs = collect_alertmanager_signals(cfg, kubectl_runner=fake_kubectl)
+        self.assertEqual(errs, [])
+        self.assertEqual(ok_clusters, ["bay"])
+        self.assertEqual(len(sigs), 2)
+        by_type = {s.source_type: s for s in sigs}
+        self.assertEqual(by_type["alertmanager"].deterministic_action, "escalate_human")
+        self.assertEqual(by_type["version_freshness"].policy_allowlisted, True)
+
+        def fake_cve(argv, cwd):
+            sub = argv[2]
+            if sub == "aggregate":
+                out = {"levers": [{"package": "openssl", "fix_version": "3.0.19", "critical": 1, "high": 4, "images": ["a", "b"]}]}
+            elif sub == "waivers":
+                out = {"stale": [{"cve": "CVE-2026-1111"}]}
+            else:
+                out = {"at_risk": [{"ref": "news-backend:v1.1.4"}]}
+            return subprocess.CompletedProcess(argv, 1, stdout=json.dumps(out), stderr="")
+
+        cve_sigs, cve_ok, cve_errs = collect_cve_triage_signals(cfg, cmd_runner=fake_cve)
+        self.assertTrue(cve_ok)
+        self.assertEqual(cve_errs, [])
+        self.assertEqual(len(cve_sigs), 3)
+        pin_sig = [s for s in cve_sigs if s.fingerprint.startswith("kube-cve-pin-risk:")][0]
+        self.assertEqual(pin_sig.deterministic_action, "escalate_human")
+
+    def test_renovate_policy_and_watcher_tick_dedupe_and_resolution(self) -> None:
+        target = RenovateRepoTarget(repo="nevalions/kube-lvl47", local_path=str(self.kube_repo))
+        cfg = KubeWatchConfig(
+            enabled=True,
+            mode="propose_and_renovate",
+            kube_repo=str(self.kube_repo),
+            clusters=("bay",),
+            renovate_repos=(target,),
+            watch_cves=False,
+            use_jev=True,
+            use_flash=False,
+            sync_dolt=False,
+        )
+
+        pulls = [
+            {
+                "number": 720,
+                "title": "Update cryptography from 50.0.0 to 50.0.2",
+                "body": "Patch update",
+                "draft": False,
+                "merge_base": "base000",
+                "html_url": "https://git.butakov.su/nevalions/kube-lvl47/pulls/720",
+                "head": {"ref": "renovate/cryptography-50.x", "sha": "sha-safe-1", "repo": {"full_name": "nevalions/kube-lvl47"}},
+                "base": {"ref": "master", "repo": {"full_name": "nevalions/kube-lvl47"}},
+            },
+            {
+                "number": 721,
+                "title": "Update authelia from 4.39.20 to 4.39.21",
+                "body": "Auth patch",
+                "draft": False,
+                "merge_base": "base000",
+                "html_url": "https://git.butakov.su/nevalions/kube-lvl47/pulls/721",
+                "head": {"ref": "renovate/authelia-4.x", "sha": "sha-blocked-1", "repo": {"full_name": "nevalions/kube-lvl47"}},
+                "base": {"ref": "master", "repo": {"full_name": "nevalions/kube-lvl47"}},
+            },
+        ]
+        statuses = {
+            "sha-safe-1": [
+                {"id": 1, "context": "security-pr / semgrep (pull_request)", "status": "success"},
+                {"id": 2, "context": "renovate/stability-days", "status": "success"},
+            ],
+            "sha-blocked-1": [
+                {"id": 3, "context": "security-pr / semgrep (pull_request)", "status": "success"},
+                {"id": 4, "context": "renovate/stability-days", "status": "success"},
+            ],
+        }
+        files = {
+            720: ["llm/image/security-requirements.txt"],
+            721: ["authelia/base/deployment.yaml"],
+        }
+
+        alerts_payload = [
+            {
+                "labels": {"alertname": "NodeDown", "severity": "critical", "node": "bay-worker2"},
+                "annotations": {"summary": "bay-worker2 down"},
+            }
+        ]
+        kubectl_fail = [False]
+
+        def fake_kubectl(args):
+            if kubectl_fail[0]:
+                return subprocess.CompletedProcess(args, 1, stdout="", stderr="connection refused")
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(alerts_payload), stderr="")
+
+        created_beads: dict[str, BeadIssue] = {}
+        bead_seq = [0]
+        notifications: list[tuple[str, str]] = []
+
+        def fake_create_bead(repo_root, title, **kwargs):
+            bead_seq[0] += 1
+            bid = f"kube-w{bead_seq[0]}"
+            issue = BeadIssue(
+                id=bid,
+                title=title,
+                status="open",
+                priority=kwargs.get("priority", 2),
+                repo="kube-lvl47",
+                repo_path=str(repo_root),
+            )
+            created_beads[bid] = issue
+            return issue
+
+        def fake_list_open(repo_root):
+            return list(created_beads.values()), None
+
+        jev_stub = _StubJev(
+            {
+                "is_pure_dependency_pin_bump": 0.96,
+                "mentions_breaking_or_migration": 0.02,
+                "touches_stateful_or_auth_runtime": 0.02,
+                "has_unexplained_scope_changes": 0.02,
+            }
+        )
+        jev_router = FactoryJevRouter(
+            jev_client=jev_stub,
+            calibration_log=self.tmp_dir / "cal.jsonl",
+            active_gates={"kube_alert_triage": False, "renovate_pr_safety": True},
+        )
+
+        watcher = KubeWatcher(
+            self.ledger,
+            jev_router=jev_router,
+            kubectl_runner=fake_kubectl,
+            forgejo_client_factory=lambda _base: _FakeForgejoClient(pulls, statuses, files),
+            create_bead_fn=fake_create_bead,
+            list_open_beads_fn=fake_list_open,
+            notify_human_fn=lambda t, b: notifications.append((t, b)),
+        )
+
+        res1 = watcher.tick(cfg_override=cfg, force=True)
+        self.assertFalse(res1["skipped"])
+        self.assertEqual(len(res1["created"]), 3)
+        by_fp = {c["fingerprint"]: c for c in res1["created"]}
+        self.assertTrue(by_fp["renovate:nevalions/kube-lvl47#720"]["auto_labeled"])
+        self.assertIn("auto-factory", by_fp["renovate:nevalions/kube-lvl47#720"]["labels"])
+        self.assertFalse(by_fp["renovate:nevalions/kube-lvl47#721"]["auto_labeled"])
+        self.assertEqual(by_fp["kube-alert:bay:NodeDown:cluster:bay-worker2"]["triage_action"], "escalate_human")
+        self.assertEqual(len(notifications), 1)
+
+        res2 = watcher.tick(cfg_override=cfg, force=True)
+        self.assertEqual(len(res2["created"]), 0)
+        self.assertEqual(len(res2["updated"]), 3)
+
+        kubectl_fail[0] = True
+        res3 = watcher.tick(cfg_override=cfg, force=True)
+        self.assertEqual(res3["resolved"], [])
+        self.assertTrue(any("connection refused" in e for e in res3["errors"]))
+
+        kubectl_fail[0] = False
+        alerts_payload.clear()
+        res4 = watcher.tick(cfg_override=cfg, force=True)
+        self.assertEqual(len(res4["resolved"]), 1)
+        self.assertEqual(res4["resolved"][0]["fingerprint"], "kube-alert:bay:NodeDown:cluster:bay-worker2")
+
+    def test_cli_kube_watch_init_pause_resume_status(self) -> None:
+        mod = _load_factory_ctl_module()
+        cfg_path = self.tmp_dir / "kube-watch.json"
+        db_path = self.tmp_dir / "cli.db"
+
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = mod.main(
+                [
+                    "--db",
+                    str(db_path),
+                    "kube-watch",
+                    "init",
+                    "--mode",
+                    "propose_and_renovate",
+                    "--kube-repo",
+                    str(self.kube_repo),
+                    "--cluster",
+                    "bay",
+                    "--config",
+                    str(cfg_path),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        loaded = load_kube_watch_config(config_path=cfg_path)
+        self.assertTrue(loaded.enabled)
+        self.assertEqual(loaded.mode, "propose_and_renovate")
+        self.assertEqual(loaded.clusters, ("bay",))
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(mod.main(["--db", str(db_path), "kube-watch", "pause", "--config", str(cfg_path)]), 0)
+        self.assertTrue(load_kube_watch_config(config_path=cfg_path).paused)
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(mod.main(["--db", str(db_path), "kube-watch", "resume", "--config", str(cfg_path)]), 0)
+        self.assertFalse(load_kube_watch_config(config_path=cfg_path).paused)
+
+        st_buf = io.StringIO()
+        with mock.patch("sys.stdout", st_buf):
+            self.assertEqual(mod.main(["--db", str(db_path), "kube-watch", "status", "--config", str(cfg_path)]), 0)
+        st = json.loads(st_buf.getvalue())
+        self.assertIn("config", st)
+        self.assertIn("tracked_items", st)
+        self.assertIn("flash_providers_health", st)
+
+
+if __name__ == "__main__":
+    unittest.main()

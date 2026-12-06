@@ -14,6 +14,7 @@ from typing import Any, Callable, Mapping, Sequence
 from .beads import create_bead, list_open_beads
 from .jev_questions import DEFAULT_CONFIG_DIR, FactoryJevRouter, read_secure_env_key
 from .ledger import DEFAULT_STATE_DIR, FactoryLedger
+from .llm_router import FlashRouter
 from .stats import compute_stats, parse_since
 from .telemetry import record_opencode_usage
 
@@ -398,14 +399,13 @@ def run_advisor(
     if not use_llm:
         status = "degraded_no_llm"
         digest = _fallback_digest(report, jev_result_dict, recommendations)
-    else:
-        client = llm_client or OpenCodeGoClient()
-        if not client.api_key:
+    elif llm_client is not None:
+        if not llm_client.api_key:
             status = "degraded_no_llm"
             digest = _fallback_digest(report, jev_result_dict, recommendations)
         else:
             try:
-                llm_out = client.summarize(
+                llm_out = llm_client.summarize(
                     compact_stats=_compact_stats_for_llm(report),
                     jev_decision=jev_result_dict,
                     baseline_recommendations=baseline_recs,
@@ -433,6 +433,66 @@ def run_advisor(
             except (RuntimeError, ValueError, TypeError, urllib.error.URLError, TimeoutError, OSError) as exc:
                 status = "degraded_no_llm"
                 digest = _fallback_digest(report, jev_result_dict, recommendations) + f" (LLM fallback: {type(exc).__name__})"
+    else:
+        flash = FlashRouter(ledger=ledger)
+        system_prompt = (
+            "You are the Agent Factory Pipeline Advisor (propose-only). "
+            "Analyze the bounded pipeline metrics and Jev Gate 7 verdict. "
+            "Respond ONLY with valid JSON containing keys: "
+            "'digest' (2-4 sentence summary) and 'recommendations' (array of objects with "
+            "'priority' 0-3, 'category', 'title', 'rationale', 'proposed_action'). "
+            "Never suggest bypassing safety gates or auto-mutating production configs."
+        )
+        user_payload = {
+            "stats": _compact_stats_for_llm(report),
+            "jev_gate7": jev_result_dict,
+            "baseline_recommendations": list(baseline_recs),
+        }
+        routed = flash.chat_json(
+            system_prompt=system_prompt,
+            user_prompt=json.dumps(user_payload, ensure_ascii=False, sort_keys=True),
+            session_prefix="factory-advisor",
+            temperature=0.2,
+            role="advisor",
+            scope="advisor_llm",
+        )
+        if not routed.ok or not isinstance(routed.parsed, dict):
+            status = "degraded_no_llm"
+            suffix = f" (LLM fallback: {routed.error})" if routed.error else ""
+            digest = _fallback_digest(report, jev_result_dict, recommendations) + suffix
+        else:
+            parsed = routed.parsed
+            llm_model = f"{routed.provider}/{routed.model}" if routed.provider and "/" not in routed.model else routed.model
+            llm_session_id = routed.session_id
+            llm_usage_row = routed.usage_row
+            digest = str(parsed.get("digest") or "").strip() or _fallback_digest(report, jev_result_dict, recommendations)
+            recs_raw = parsed.get("recommendations")
+            if isinstance(recs_raw, list):
+                seen_titles = {_normalize_title(r["title"]) for r in recommendations}
+                for item in recs_raw:
+                    if not isinstance(item, Mapping):
+                        continue
+                    title = str(item.get("title") or "").strip()
+                    norm = _normalize_title(title)
+                    if not norm or norm in seen_titles:
+                        continue
+                    seen_titles.add(norm)
+                    raw_prio = item.get("priority", 2)
+                    try:
+                        prio = max(0, min(3, int(raw_prio))) if raw_prio is not None else 2
+                    except (TypeError, ValueError):
+                        prio = 2
+                    recommendations.append(
+                        {
+                            "priority": prio,
+                            "category": str(item.get("category") or "workflow"),
+                            "title": title,
+                            "rationale": str(item.get("rationale") or "").strip(),
+                            "proposed_action": str(item.get("proposed_action") or "").strip(),
+                            "source": routed.runtime or "opencode_go",
+                        }
+                    )
+                recommendations.sort(key=lambda r: (int(r.get("priority", 2)), str(r.get("title", ""))))
 
     pv_list = report.get("pipeline_versions") or []
     latest_pv = str(pv_list[-1]["version"]) if pv_list else None
