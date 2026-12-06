@@ -523,6 +523,57 @@ class TestKubeWatcher(unittest.TestCase):
         self.assertEqual(len(res4["resolved"]), 1)
         self.assertEqual(res4["resolved"][0]["fingerprint"], "kube-alert:bay:NodeDown:cluster:bay-worker2")
 
+    def test_deferred_cap_short_circuits_jev_and_flash(self) -> None:
+        cfg = KubeWatchConfig(
+            enabled=True,
+            mode="propose",
+            kube_repo=str(self.kube_repo),
+            clusters=("bay",),
+            watch_renovate=False,
+            watch_cves=False,
+            use_jev=True,
+            use_flash=True,
+            max_beads_per_tick=1,
+            sync_dolt=False,
+        )
+        alerts = [
+            {"labels": {"alertname": f"Alert{i}", "severity": "warning", "app": f"app{i}"}, "annotations": {"summary": f"s{i}"}}
+            for i in range(4)
+        ]
+        jev_stub = _StubJev({})
+        jev_router = FactoryJevRouter(jev_client=jev_stub, calibration_log=self.tmp_dir / "cap-cal.jsonl")
+        flash_calls = [0]
+
+        def fake_transport(url, headers, payload, timeout):
+            flash_calls[0] += 1
+            return {"model": "deepseek-v4.1-flash", "choices": [{"message": {"content": '{"summary":"ok"}'}}]}
+
+        flash = FlashRouter(
+            providers=(
+                LLMProviderSpec(
+                    provider="opencode-go",
+                    model="deepseek-v4.1-flash",
+                    base_url="https://opencode.ai/zen/go/v1",
+                    api_key_env="OPENCODE_GO_API_KEY",
+                    api_key_override="k",
+                ),
+            ),
+            ledger=self.ledger,
+            transport=fake_transport,
+        )
+        watcher = KubeWatcher(
+            self.ledger,
+            jev_router=jev_router,
+            flash_router=flash,
+            kubectl_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=json.dumps(alerts), stderr=""),
+            list_open_beads_fn=lambda _: ([], None),
+        )
+        res = watcher.tick(cfg_override=cfg, force=True, dry_run=True)
+        self.assertEqual(len(res["created"]), 1)
+        self.assertEqual(len(res["updated"]), 3)
+        self.assertEqual(flash_calls[0], 1)
+        self.assertEqual(len(jev_stub.calls), 1)
+
     def test_cli_kube_watch_init_pause_resume_status(self) -> None:
         mod = _load_factory_ctl_module()
         cfg_path = self.tmp_dir / "kube-watch.json"

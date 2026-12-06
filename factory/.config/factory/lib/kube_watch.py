@@ -102,7 +102,7 @@ _VERSION_ALERT_RE = re.compile(
     r".*(Outdated|LineAvailable|VersionCheckFailing|EOLApproaching|EndOfLife)$"
 )
 _CVE_ALERT_RE = re.compile(
-    r"^(HarborVulnerability|CriticalVulnerabilities|HighVulnerabilityCount)"
+    r"^(Harbor.*Vulnerabilit|CriticalVulnerabilities|HighVulnerabilityCount)"
 )
 _SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)(?:\.(\d+))?")
 _TO_VERSION_RE = re.compile(
@@ -1347,6 +1347,16 @@ class KubeWatcher:
                 updated.append({"fingerprint": signal.fingerprint, "bead_id": "", "action": "title_deduped"})
                 continue
 
+            if len(created) >= cfg.max_beads_per_tick and not already_tracked_open:
+                updated.append(
+                    {
+                        "fingerprint": signal.fingerprint,
+                        "action": "deferred_cap",
+                        "triage_action": signal.deterministic_action,
+                    }
+                )
+                continue
+
             triage_action, jev_meta = self._evaluate_signal(cfg, signal, jev=jev)
             flash_text = ""
             flash_model = ""
@@ -1358,16 +1368,6 @@ class KubeWatcher:
             auto_labeled = triage_action in ("auto_spawn", "auto_spawn_renovate")
             if auto_labeled and cfg.auto_spawn_label not in bead_labels:
                 bead_labels.append(cfg.auto_spawn_label)
-
-            if len(created) >= cfg.max_beads_per_tick and not already_tracked_open:
-                updated.append(
-                    {
-                        "fingerprint": signal.fingerprint,
-                        "action": "deferred_cap",
-                        "triage_action": triage_action,
-                    }
-                )
-                continue
 
             description, acceptance = _format_bead_description(
                 signal,
