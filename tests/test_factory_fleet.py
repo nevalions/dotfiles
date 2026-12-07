@@ -1633,6 +1633,69 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
         )
         self.assertIsNone(ledger.get_proactive_triage("kube-lvl47:kube-86l5"))
 
+    def test_gate10_subagent_tier_and_proactive_digest_annotation(self) -> None:
+        from lib.jev_questions import FactoryJevRouter, load_jevgate
+        from lib.proactive import compute_candidate_tier_facts, execute_proactive_plan, ProactiveTickPlan
+
+        jg = load_jevgate()
+
+        class _StubJev:
+            def __init__(self, probs: dict[str, float]) -> None:
+                self.probs = probs
+                self.calls = 0
+
+            def ask(self, _state, questions, **_kw):
+                self.calls += 1
+                return {k: jg.Noul(self.probs.get(k, 0.5)) for k in questions}
+
+        class _Sink:
+            def __init__(self) -> None:
+                self.rows: list[dict] = []
+
+            def write(self, rec: dict) -> None:
+                self.rows.append(rec)
+
+        now = 1_796_600_000.0
+        c_dup1 = ProactiveCandidate(issue_id="kube-a", title="[kube/bay] EtcdWalFsyncVerySlow", priority=1, status="open", repo="archlinux/kube-lvl47", repo_path="archlinux:/code/kube-lvl47", machine="archlinux")
+        c_dup2 = ProactiveCandidate(issue_id="kube-b", title="[kube/bay] EtcdWalFsyncVerySlow", priority=1, status="open", repo="archlinux/kube-lvl47", repo_path="archlinux:/code/kube-lvl47", machine="archlinux")
+        c_future = ProactiveCandidate(issue_id="kube-c", title="Recheck waiver before 2027-01-05 expiry", priority=1, status="open", repo="archlinux/kube-lvl47", repo_path="archlinux:/code/kube-lvl47", machine="archlinux")
+        c_deep = ProactiveCandidate(issue_id="kube-d", title="Debug subtle Flux controller deadlock", priority=1, status="open", repo="archlinux/kube-lvl47", repo_path="archlinux:/code/kube-lvl47", machine="archlinux")
+
+        f_dup = compute_candidate_tier_facts(c_dup1, [c_dup1, c_dup2, c_future, c_deep], now=now)
+        self.assertTrue(f_dup["has_exact_title_duplicate"])
+        f_fut = compute_candidate_tier_facts(c_future, [c_dup1, c_dup2, c_future, c_deep], now=now)
+        self.assertTrue(f_fut["mentions_future_date"])
+
+        stub = _StubJev({"needs_deep_code_investigation": 0.91, "is_routine_or_clearly_bounded": 0.12})
+        router = FactoryJevRouter(jev_client=stub, sink=_Sink(), active_gates={"subagent_tier": True})
+
+        # Deterministic pre-screen avoids calling Jev for exact duplicates and future dates
+        r_dup = router.gate10_subagent_tier(issue_id=c_dup1.issue_id, title=c_dup1.title, repo=c_dup1.repo, computed=f_dup)
+        self.assertEqual(r_dup.decision["subagent_model"], "flash_lite")
+        self.assertEqual(stub.calls, 0)
+
+        r_deep = router.gate10_subagent_tier(issue_id=c_deep.issue_id, title=c_deep.title, repo=c_deep.repo, computed={"has_exact_title_duplicate": False, "mentions_future_date": False})
+        self.assertEqual(r_deep.decision["subagent_model"], "flash")
+        self.assertEqual(stub.calls, 1)
+
+        # execute_proactive_plan embeds recommended_subagent_model in PROACTIVE_DIGEST
+        ledger = FactoryLedger(db_path=self.tmp_path / "tier-digest.db")
+        sent: list[str] = []
+        plan = ProactiveTickPlan(proposals=(c_dup1, c_deep), available_slots=2)
+        res = execute_proactive_plan(
+            plan,
+            ledger=ledger,
+            spawn_local_fn=lambda _r, _i: {},
+            notify_agent_fn=lambda msg: (sent.append(msg), True)[1],
+            subagent_tier_fn=lambda c: {"subagent_model": "flash" if c.issue_id == "kube-d" else "flash_lite", "reason": "test"},
+        )
+        self.assertEqual(len(sent), 1)
+        payload = json.loads(sent[0].split(" ", 1)[1])
+        by_id = {p["issue_id"]: p for p in payload["proposals"]}
+        self.assertEqual(by_id["kube-a"]["recommended_subagent_model"], "flash_lite")
+        self.assertEqual(by_id["kube-d"]["recommended_subagent_model"], "flash")
+        self.assertEqual(res["proposed"][1]["recommended_subagent_model"], "flash")
+
 
 if __name__ == "__main__":
     unittest.main()

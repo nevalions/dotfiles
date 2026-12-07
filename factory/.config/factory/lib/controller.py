@@ -44,6 +44,7 @@ from .kube_watch import (
 )
 from .proactive import (
     ProactiveConfig,
+    compute_candidate_tier_facts,
     evaluate_proactive_tick,
     execute_proactive_plan,
     gather_proactive_candidates,
@@ -52,9 +53,12 @@ from .proactive import (
 from .jev_questions import (
     MODEL_BRAIN,
     MODEL_BUILDER_DEFAULT,
+    MODEL_BUILDER_FAST,
     MODEL_CEO,
     MODEL_ORCHESTRATOR,
     FactoryJevRouter,
+    model_effort_for,
+    promote_model_tier,
 )
 from .ledger import FactoryLedger, LaneRecord, PiTeamRunAdapter
 from .progress import ProgressSnapshot, resolve_lane_progress
@@ -1160,11 +1164,25 @@ class FactoryController:
                     continue
             return False
 
+        def _subagent_tier(cand: Any) -> dict[str, Any]:
+            facts = compute_candidate_tier_facts(cand, candidates)
+            res = self.jev.gate10_subagent_tier(
+                issue_id=cand.issue_id,
+                title=cand.title,
+                repo=cand.repo,
+                priority=cand.priority,
+                issue_type=cand.issue_type,
+                labels=cand.labels,
+                computed=facts,
+            )
+            return dict(res.decision)
+
         return execute_proactive_plan(
             plan,
             ledger=self.ledger,
             spawn_local_fn=_spawn_local,
             notify_agent_fn=_notify_proactive,
+            subagent_tier_fn=_subagent_tier,
             dry_run=dry_run or self.dry_run,
         )
 
@@ -1312,6 +1330,67 @@ class FactoryController:
             return bool(gates[gate_name])
         return None
 
+    @staticmethod
+    def _lane_brain_model(lane: LaneRecord) -> str:
+        meta = lane.pipeline_meta or {}
+        raw = str(meta.get("brain_model") or "").strip()
+        return raw or MODEL_BRAIN
+
+    def _maybe_upgrade_downgraded_models(
+        self,
+        lane: LaneRecord,
+        *,
+        fdir: Path,
+        repair_round: int,
+    ) -> tuple[LaneRecord, bool, bool]:
+        """Auto-upgrade Jev-downgraded Builder/Brain models by one tier when a lane hits VERDICT: FIX."""
+        old_builder = lane.builder_model
+        old_brain = self._lane_brain_model(lane)
+        new_builder = promote_model_tier(old_builder, role="build") if old_builder == MODEL_BUILDER_FAST else old_builder
+        new_brain = promote_model_tier(old_brain, role="brain") if old_brain != MODEL_BRAIN else old_brain
+
+        builder_upgraded = new_builder != old_builder
+        brain_upgraded = new_brain != old_brain
+        if not builder_upgraded and not brain_upgraded:
+            return lane, False, False
+
+        meta = dict(lane.pipeline_meta or {})
+        if brain_upgraded:
+            meta["brain_model"] = new_brain
+            meta["brain_effort"] = model_effort_for(new_brain, default="high")
+            meta["brain_upgrade_pending"] = True
+        updates: dict[str, Any] = {"pipeline_meta": meta}
+        if builder_upgraded:
+            updates["builder_model"] = new_builder
+        lane = self.ledger.update_lane(lane.lane_id, **updates)
+
+        task_path = fdir / "task.json"
+        task_data = read_json(task_path)
+        if isinstance(task_data, dict):
+            if builder_upgraded:
+                task_data["builder_model"] = new_builder
+                task_data["builder_effort"] = model_effort_for(new_builder, default="medium")
+            if brain_upgraded:
+                task_data["brain_model"] = new_brain
+                task_data["brain_effort"] = model_effort_for(new_brain, default="high")
+            write_json(task_path, task_data)
+
+        self.ledger.record_event(
+            "model_tier_upgrade",
+            {
+                "repair_round": repair_round,
+                "builder_from": old_builder,
+                "builder_to": new_builder,
+                "builder_upgraded": builder_upgraded,
+                "brain_from": old_brain,
+                "brain_to": new_brain,
+                "brain_upgraded": brain_upgraded,
+                "reason": "review_fix_auto_upgrade",
+            },
+            lane_id=lane.lane_id,
+        )
+        return lane, builder_upgraded, brain_upgraded
+
     def _collect_lane_tokens_best_effort(self, lane: LaneRecord) -> None:
         try:
             agents = None
@@ -1393,11 +1472,16 @@ class FactoryController:
             active_override=jev_gate_overrides.get("intake") if "intake" in jev_gate_overrides else None,
         )
         lane_count = int(gate1.decision["lanes"])
+        brain_model = str(gate1.decision.get("brain_model") or MODEL_BRAIN)
+        brain_effort = str(gate1.decision.get("brain_effort") or model_effort_for(brain_model, default="high"))
         builder_model = str(gate1.decision["builder_model"])
-        builder_effort = str(gate1.decision.get("builder_effort", "medium"))
+        builder_effort = str(gate1.decision.get("builder_effort") or model_effort_for(builder_model, default="medium"))
         if exp_effects.get("builder_model"):
             builder_model = str(exp_effects["builder_model"])
-            builder_effort = "low" if builder_model.endswith("-low") else "medium"
+            builder_effort = model_effort_for(builder_model, default="medium")
+        if exp_effects.get("brain_model"):
+            brain_model = str(exp_effects["brain_model"])
+            brain_effort = model_effort_for(brain_model, default="high")
         if lanes_opt in ("2", "3"):
             lane_count = int(lanes_opt)
         elif exp_effects.get("lanes") in (2, 3):
@@ -1414,6 +1498,8 @@ class FactoryController:
         pipeline_version = str(pv_info["version"])
         pipeline_meta = {
             **pv_info,
+            "brain_model": brain_model,
+            "brain_effort": brain_effort,
             "experiment_jev_gates": jev_gate_overrides,
             "experiment_details": exp_res["details"],
         }
@@ -1489,6 +1575,8 @@ class FactoryController:
             "delivery_mode": delivery_mode,
             "repo_policy": policy.to_dict(),
             "lanes": lane_count,
+            "brain_model": brain_model,
+            "brain_effort": brain_effort,
             "builder_model": builder_model,
             "builder_effort": builder_effort,
             "jev_gate1": gate1.to_dict(),
@@ -1517,6 +1605,8 @@ class FactoryController:
                 wt_path=wt_path,
                 root_pane=root_pane,
                 lane_count=lane_count,
+                brain_model=brain_model,
+                brain_effort=brain_effort,
                 builder_model=builder_model,
                 builder_effort=builder_effort,
                 repo_name=policy.repo_name,
@@ -1582,7 +1672,7 @@ class FactoryController:
                 )
         if not startup_blocked:
             lead_role = "orch" if (orch_pane or lane_count == 3) else "brain"
-            lead_model = MODEL_ORCHESTRATOR if lead_role == "orch" else MODEL_BRAIN
+            lead_model = MODEL_ORCHESTRATOR if lead_role == "orch" else brain_model
             lead_pane = orch_pane if lead_role == "orch" else brain_pane
             self.ledger.start_agent_task(
                 lane_id=lane_id,
@@ -1609,6 +1699,8 @@ class FactoryController:
         lane_count: int,
         builder_model: str,
         builder_effort: str,
+        brain_model: str = MODEL_BRAIN,
+        brain_effort: str | None = None,
         repo_name: str | None = None,
         repo_root: str | Path | None = None,
     ) -> tuple[str | None, str | None, str | None, list[str]]:
@@ -1639,9 +1731,10 @@ class FactoryController:
 
         lane_settings = self._write_lane_settings(wt_path, repo_name=repo_name, repo_root=repo_root)
         add_dir_args = _lane_add_dir_args(repo_root)
+        eff_brain = brain_effort or model_effort_for(brain_model, default="high")
         specs: list[tuple[str | None, str, list[str]]] = [
             (orch_pane, _agent_name("orch", lane_id), ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings), *add_dir_args]),
-            (brain_pane, _agent_name("brain", lane_id), ["--model", MODEL_BRAIN, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings), *add_dir_args]),
+            (brain_pane, _agent_name("brain", lane_id), ["--model", brain_model, "--effort", eff_brain, "--mode", "auto", "--settings", str(lane_settings), *add_dir_args]),
             (build_pane, _agent_name("build", lane_id), ["--model", builder_model, "--effort", builder_effort, "--mode", "auto", "--settings", str(lane_settings), *add_dir_args]),
         ]
         for pane_id, name, args in specs:
@@ -1782,12 +1875,15 @@ class FactoryController:
                 ws_id = _extract_workspace_id(wt_res) or lane.workspace_id
                 root_pane = _extract_pane_id(wt_res)
                 if root_pane:
-                    effort = "low" if lane.builder_model.endswith("-low") else "medium"
+                    effort = model_effort_for(lane.builder_model, default="medium")
+                    lane_brain_model = self._lane_brain_model(lane)
                     orch_p, brain_p, build_p, startup_blocked = self._start_lane_panes(
                         lane_id=lane.lane_id,
                         wt_path=wt_path,
                         root_pane=root_pane,
                         lane_count=lane.lane_count,
+                        brain_model=lane_brain_model,
+                        brain_effort=model_effort_for(lane_brain_model, default="high"),
                         builder_model=lane.builder_model,
                         builder_effort=effort,
                         repo_name=lane.repo_name,
@@ -1974,7 +2070,7 @@ class FactoryController:
             lane_settings = self._write_lane_settings(wt_path, repo_name=lane.repo_name, repo_root=lane.repo_root)
             add_dir_args = _lane_add_dir_args(lane.repo_root)
             if role == "build":
-                effort = "low" if lane.builder_model.endswith("-low") else "medium"
+                effort = model_effort_for(lane.builder_model, default="medium")
                 args = [
                     "--model", lane.builder_model,
                     "--effort", effort,
@@ -1983,9 +2079,10 @@ class FactoryController:
                     *add_dir_args,
                 ]
             else:
+                lane_brain_model = self._lane_brain_model(lane)
                 args = [
-                    "--model", MODEL_BRAIN,
-                    "--effort", "high",
+                    "--model", lane_brain_model,
+                    "--effort", model_effort_for(lane_brain_model, default="high"),
                     "--mode", "auto",
                     "--settings", str(lane_settings),
                     *add_dir_args,
@@ -2447,8 +2544,11 @@ class FactoryController:
                     },
                     lane_id=lane.lane_id,
                 )
+                lane, builder_upgraded, _brain_upgraded = self._maybe_upgrade_downgraded_models(
+                    lane, fdir=fdir, repair_round=new_rounds
+                )
                 rotated_build = False
-                if new_rounds > ROTATE_AFTER_ROUND and lane.build_pane:
+                if (new_rounds > ROTATE_AFTER_ROUND or builder_upgraded) and lane.build_pane:
                     lane, rotated_build = self._rotate_pane(lane, "build")
                 self.ledger.start_agent_task(
                     lane_id=lane.lane_id,
@@ -2578,7 +2678,7 @@ class FactoryController:
                     stage="closeout",
                     action="closeout",
                     attempt=1,
-                    model=MODEL_BRAIN,
+                    model=self._lane_brain_model(lane),
                     pane_id=lane.brain_pane,
                 )
                 if lane.brain_pane:
@@ -3255,16 +3355,21 @@ class FactoryController:
             },
             lane_id=lane.lane_id,
         )
+        brain_upgrade_pending = bool((lane.pipeline_meta or {}).get("brain_upgrade_pending"))
         rotated_brain = False
-        if lane.repair_rounds >= ROTATE_AFTER_ROUND and lane.brain_pane:
+        if (lane.repair_rounds >= ROTATE_AFTER_ROUND or brain_upgrade_pending) and lane.brain_pane:
             lane, rotated_brain = self._rotate_pane(lane, "brain")
+            if brain_upgrade_pending:
+                meta = dict(lane.pipeline_meta or {})
+                meta.pop("brain_upgrade_pending", None)
+                lane = self.ledger.update_lane(lane.lane_id, pipeline_meta=meta)
         self.ledger.start_agent_task(
             lane_id=lane.lane_id,
             role="brain",
             stage="review",
             action="review",
             attempt=lane.repair_rounds + 1,
-            model=MODEL_BRAIN,
+            model=self._lane_brain_model(lane),
             pane_id=lane.brain_pane,
         )
         if lane.brain_pane:

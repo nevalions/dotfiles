@@ -33,13 +33,41 @@ DEFAULT_ACTIVE_GATES: dict[str, bool] = {
     "pipeline_advisor": True,
     "kube_alert_triage": False,
     "renovate_pr_safety": False,
+    "subagent_tier": False,
 }
 
 MODEL_CEO = "gemini-4-neon-high"
 MODEL_ORCHESTRATOR = "gemini-4-hydrogen-high"
 MODEL_BRAIN = "gemini-4-neon-high"
+MODEL_BRAIN_STANDARD = "gemini-4-hydrogen-high"
+MODEL_BRAIN_FAST = "gemini-4-hydrogen-medium"
 MODEL_BUILDER_DEFAULT = "gemini-4-hydrogen-medium"
 MODEL_BUILDER_FAST = "gemini-4-hydrogen-low"
+
+BRAIN_TIER_LADDER: tuple[str, ...] = (MODEL_BRAIN_FAST, MODEL_BRAIN_STANDARD, MODEL_BRAIN)
+BUILDER_TIER_LADDER: tuple[str, ...] = (MODEL_BUILDER_FAST, MODEL_BUILDER_DEFAULT, MODEL_ORCHESTRATOR)
+
+
+def model_effort_for(model: str, *, default: str = "medium") -> str:
+    m = (model or "").strip().lower()
+    if m.endswith("-low"):
+        return "low"
+    if m.endswith("-medium"):
+        return "medium"
+    if m.endswith("-xhigh"):
+        return "xhigh"
+    if m.endswith("-high"):
+        return "high"
+    return default
+
+
+def promote_model_tier(model: str, *, role: str) -> str:
+    ladder = BRAIN_TIER_LADDER if role == "brain" else BUILDER_TIER_LADDER
+    if model in ladder:
+        idx = ladder.index(model)
+        if idx + 1 < len(ladder):
+            return ladder[idx + 1]
+    return model
 
 
 def load_jevgate() -> Any:
@@ -88,15 +116,34 @@ def _questions_intake(jg: Any) -> dict[str, Any]:
     return {
         "is_mechanical_edit": jg.noul(
             "Is this task a bounded, mechanical edit following an established pattern "
-            "(config update, fixture, rename, boilerplate) without design ambiguity?"
+            "(image/tag/version bump, waiver/doc update, config pin, fixture, rename, boilerplate) "
+            "without design ambiguity?"
+        ),
+        "needs_deep_architecture_reasoning": jg.noul(
+            "Does this task require cross-module architecture design, non-trivial concurrency "
+            "or state-machine design, subtle failure-mode analysis, or novel algorithm design?"
         ),
         "needs_multi_slice_orchestration": jg.noul(
             "Does this task span multiple dependent slices, cross-cutting subsystems, "
             "or complex coordination that benefits from a dedicated task orchestrator?"
         ),
         "touches_high_risk_area": jg.noul(
-            "Does this task touch authentication, authorization, persisted data/migrations, "
-            "deployment/GitOps config, concurrency/locks, or destructive operations?"
+            "Does this task modify authentication, authorization/RBAC, secrets/credentials, "
+            "persisted database schemas or migrations, concurrency locks, or destructive/irreversible "
+            "operations (not routine pinned image tag, digest, or dependency version bumps)?"
+        ),
+    }
+
+
+def _questions_subagent_tier(jg: Any) -> dict[str, Any]:
+    return {
+        "needs_deep_code_investigation": jg.noul(
+            "Does verifying whether this issue is still valid or safe to auto-fix require "
+            "tracing multi-file code paths, runtime interactions, or subtle architectural invariants?"
+        ),
+        "is_routine_or_clearly_bounded": jg.noul(
+            "Is this issue a routine alert, version/waiver expiry check, likely duplicate, "
+            "or narrowly bounded config, doc, or test item that a quick single-pass check can classify?"
         ),
     }
 
@@ -400,6 +447,8 @@ class FactoryJevRouter:
     ) -> GateResult:
         incumbent = lambda: {
             "lanes": 2,
+            "brain_model": MODEL_BRAIN,
+            "brain_effort": "high",
             "builder_model": MODEL_BUILDER_DEFAULT,
             "builder_effort": "medium",
             "reason": "incumbent_default",
@@ -416,33 +465,42 @@ class FactoryJevRouter:
             keys = tuple(qs.keys())
             unsure, probs = self._extract_meta(v, keys, 0.7)
             mech = v["is_mechanical_edit"].at(0.7)
+            deep_arch = v["needs_deep_architecture_reasoning"].at(0.7)
             multi = v["needs_multi_slice_orchestration"].at(0.7)
             risky = v["touches_high_risk_area"].at(0.7)
 
-            if multi is True or risky is True:
+            if multi is True or risky is True or deep_arch is True:
                 cand = {
-                    "lanes": 3,
+                    "lanes": 3 if (multi is True or risky is True) else 2,
+                    "brain_model": MODEL_BRAIN,
+                    "brain_effort": "high",
                     "builder_model": MODEL_BUILDER_DEFAULT,
                     "builder_effort": "medium",
                     "reason": "complex_or_high_risk",
                 }
-            elif mech is True and multi is False and risky is False:
+            elif mech is True and deep_arch is False and multi is False and risky is False:
                 cand = {
                     "lanes": 2,
+                    "brain_model": MODEL_BRAIN_FAST,
+                    "brain_effort": model_effort_for(MODEL_BRAIN_FAST, default="medium"),
                     "builder_model": MODEL_BUILDER_FAST,
-                    "builder_effort": "low",
+                    "builder_effort": model_effort_for(MODEL_BUILDER_FAST, default="low"),
                     "reason": "mechanical_fast_lane",
                 }
-            elif multi is False and risky is False:
+            elif deep_arch is False and multi is False and risky is False:
                 cand = {
                     "lanes": 2,
+                    "brain_model": MODEL_BRAIN_STANDARD,
+                    "brain_effort": model_effort_for(MODEL_BRAIN_STANDARD, default="high"),
                     "builder_model": MODEL_BUILDER_DEFAULT,
-                    "builder_effort": "medium",
+                    "builder_effort": model_effort_for(MODEL_BUILDER_DEFAULT, default="medium"),
                     "reason": "standard_two_pane",
                 }
             else:
                 cand = {
                     "lanes": 3,
+                    "brain_model": MODEL_BRAIN,
+                    "brain_effort": "high",
                     "builder_model": MODEL_BUILDER_DEFAULT,
                     "builder_effort": "medium",
                     "reason": "unsure_safe_fallback",
@@ -892,5 +950,62 @@ class FactoryJevRouter:
             incumbent,
             evaluate,
             {"repo": repo, "pr_number": pr_number, "head_sha": head_sha},
+            active_override=active_override,
+        )
+
+    def gate10_subagent_tier(
+        self,
+        *,
+        issue_id: str,
+        title: str,
+        repo: str,
+        priority: int = 2,
+        issue_type: str = "task",
+        labels: list[str] | tuple[str, ...] = (),
+        computed: Mapping[str, Any] | None = None,
+        active_override: bool | None = None,
+    ) -> GateResult:
+        comp = dict(computed or {})
+        incumbent = lambda: {
+            "subagent_model": "flash_lite",
+            "reason": "incumbent_flash_lite",
+        }
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            if comp.get("has_exact_title_duplicate") or comp.get("mentions_future_date"):
+                return {"subagent_model": "flash_lite", "reason": "deterministic_fast_check"}, (), {}
+            qs = _questions_subagent_tier(self.jg)
+            state = {
+                "issue": {
+                    "id": issue_id,
+                    "title": title,
+                    "repo": repo,
+                    "priority": priority,
+                    "issue_type": issue_type,
+                    "labels": list(labels),
+                },
+                "computed": comp,
+            }
+            v = self._ask(state, qs, context={"gate": "subagent_tier", "issue_id": issue_id, "repo": repo})
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, 0.7)
+            deep = v["needs_deep_code_investigation"].at(0.7)
+            routine = v["is_routine_or_clearly_bounded"].at(0.7)
+
+            if deep is True:
+                cand = {"subagent_model": "flash", "reason": "jev_deep_investigation_flash"}
+            elif deep is False and routine is True:
+                cand = {"subagent_model": "flash_lite", "reason": "jev_routine_flash_lite"}
+            elif deep is False:
+                cand = {"subagent_model": "flash_lite", "reason": "jev_non_deep_flash_lite"}
+            else:
+                cand = {"subagent_model": "flash", "reason": "jev_unsure_safe_flash"}
+            return cand, unsure, probs
+
+        return self._apply_mode(
+            "subagent_tier",
+            incumbent,
+            evaluate,
+            {"issue_id": issue_id, "repo": repo},
             active_override=active_override,
         )

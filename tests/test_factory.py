@@ -285,8 +285,11 @@ class TestRolePrompts(unittest.TestCase):
 
 class TestJevFiveGates(unittest.TestCase):
     def test_shadow_mode_keeps_incumbent_and_logs(self) -> None:
+        from lib.jev_questions import MODEL_BRAIN, MODEL_BRAIN_FAST
+
         jev, sink = _make_stub_jev({
             "is_mechanical_edit": 0.95,
+            "needs_deep_architecture_reasoning": 0.05,
             "needs_multi_slice_orchestration": 0.05,
             "touches_high_risk_area": 0.05,
         })
@@ -294,12 +297,17 @@ class TestJevFiveGates(unittest.TestCase):
         res = router.gate1_intake(issue_id="t-1", title="Rename constant", body="", repo_name="demo", computed={})
         self.assertFalse(res.active)
         self.assertEqual(res.decision["builder_model"], MODEL_BUILDER_DEFAULT)
+        self.assertEqual(res.decision["brain_model"], MODEL_BRAIN)
         self.assertEqual(res.candidate["builder_model"], MODEL_BUILDER_FAST)
+        self.assertEqual(res.candidate["brain_model"], MODEL_BRAIN_FAST)
         self.assertTrue(any(r.get("kind") == "shadow" for r in sink.rows))
 
     def test_gate1_active_mechanical_vs_complex_vs_unsure(self) -> None:
+        from lib.jev_questions import MODEL_BRAIN, MODEL_BRAIN_FAST, MODEL_BRAIN_STANDARD
+
         jev_fast, sink = _make_stub_jev({
             "is_mechanical_edit": 0.92,
+            "needs_deep_architecture_reasoning": 0.05,
             "needs_multi_slice_orchestration": 0.05,
             "touches_high_risk_area": 0.05,
         })
@@ -308,6 +316,21 @@ class TestJevFiveGates(unittest.TestCase):
         )
         self.assertEqual(r1.decision["lanes"], 2)
         self.assertEqual(r1.decision["builder_model"], MODEL_BUILDER_FAST)
+        self.assertEqual(r1.decision["brain_model"], MODEL_BRAIN_FAST)
+        self.assertEqual(r1.decision["brain_effort"], "medium")
+
+        jev_std, sink_std = _make_stub_jev({
+            "is_mechanical_edit": 0.15,
+            "needs_deep_architecture_reasoning": 0.10,
+            "needs_multi_slice_orchestration": 0.05,
+            "touches_high_risk_area": 0.05,
+        })
+        r_std = FactoryJevRouter(jev_client=jev_std, sink=sink_std, active_gates={"intake": True}).gate1_intake(
+            issue_id="t-std", title="Add CLI flag", body="", repo_name="demo", computed={}
+        )
+        self.assertEqual(r_std.decision["lanes"], 2)
+        self.assertEqual(r_std.decision["brain_model"], MODEL_BRAIN_STANDARD)
+        self.assertEqual(r_std.decision["builder_model"], MODEL_BUILDER_DEFAULT)
 
         jev_fail, sink2 = _make_stub_jev({})
         r2 = FactoryJevRouter(jev_client=jev_fail, sink=sink2, active_gates={"intake": True}).gate1_intake(
@@ -315,6 +338,7 @@ class TestJevFiveGates(unittest.TestCase):
         )
         self.assertEqual(r2.decision["lanes"], 3)
         self.assertEqual(r2.decision["builder_model"], MODEL_BUILDER_DEFAULT)
+        self.assertEqual(r2.decision["brain_model"], MODEL_BRAIN)
 
     def test_gate2_watchdog_progress_vs_loop_vs_limit(self) -> None:
         jev, sink = _make_stub_jev({"is_making_progress": 0.9, "is_repeating_same_failure": 0.05})
@@ -530,6 +554,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
 
             jev, sink = _make_stub_jev({
                 "is_mechanical_edit": 0.9,
+                "needs_deep_architecture_reasoning": 0.05,
                 "needs_multi_slice_orchestration": 0.05,
                 "touches_high_risk_area": 0.05,
                 "changes_auth_or_access": 0.92,
@@ -9147,6 +9172,73 @@ class TestIntakeAlerting(unittest.TestCase):
             self.assertTrue(ceo_prompts)
             self.assertIn(f'"blocked_pane": "build-{cur.lane_id}"', ceo_prompts[-1])
             self.assertIn('"needs_human": false', ceo_prompts[-1])
+
+    def test_jev_cost_downgrade_spawns_fast_brain_and_auto_upgrades_on_fix(self) -> None:
+        from lib.jev_questions import MODEL_BRAIN_FAST, MODEL_BRAIN_STANDARD
+
+        with tempfile.TemporaryDirectory(prefix="factory-cost-up-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = FakeHerdr()
+            jev, sink = _make_stub_jev({
+                "is_mechanical_edit": 0.94,
+                "needs_deep_architecture_reasoning": 0.06,
+                "needs_multi_slice_orchestration": 0.04,
+                "touches_high_risk_area": 0.05,
+            })
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink, active_gates={"intake": True}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+
+            lane = ctl.spawn(repo, "bump-1", title="Bump image digest", worktree_base_dir=wt_dir)
+            self.assertEqual(lane.builder_model, MODEL_BUILDER_FAST)
+            self.assertEqual(ctl._lane_brain_model(lane), MODEL_BRAIN_FAST)
+
+            start_calls = {c[1][0]: c[2].get("args", []) for c in herdr.calls if c[0] == "agent_start"}
+            brain_args = start_calls[f"brain-{lane.lane_id}"]
+            build_args = start_calls[f"build-{lane.lane_id}"]
+            self.assertIn(MODEL_BRAIN_FAST, brain_args)
+            self.assertIn("medium", brain_args)
+            self.assertIn(MODEL_BUILDER_FAST, build_args)
+            self.assertIn("low", build_args)
+
+            # Simulate review VERDICT: FIX -> auto-upgrades Builder to medium & rotates build pane, queues Brain upgrade to high
+            fdir = factory_dir(lane.worktree_path)
+            sha = "a" * 64
+            ledger.update_lane(lane.lane_id, stage="review", status="RUN", last_candidate_sha=sha)
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {sha}\nVERDICT: FIX\n- [KEY-1] Missed comment\n",
+                encoding="utf-8",
+            )
+            herdr.calls.clear()
+            cur = ledger.get_lane(lane.lane_id)
+            assert cur is not None
+            repaired = ctl.process_lane(cur, agent_statuses={cur.brain_pane: "idle"})
+            self.assertEqual(repaired.stage, "implement")
+            self.assertEqual(repaired.builder_model, MODEL_BUILDER_DEFAULT)
+            self.assertEqual(ctl._lane_brain_model(repaired), MODEL_BRAIN_STANDARD)
+            self.assertTrue(repaired.pipeline_meta.get("brain_upgrade_pending"))
+
+            rotated_starts = [c for c in herdr.calls if c[0] == "agent_start" and c[1][0] == f"build-{lane.lane_id}"]
+            self.assertEqual(len(rotated_starts), 1)
+            self.assertIn(MODEL_BUILDER_DEFAULT, rotated_starts[0][2]["args"])
+            self.assertIn("medium", rotated_starts[0][2]["args"])
+
+            upgrade_events = ledger.list_events(lane_id=lane.lane_id, kind="model_tier_upgrade")
+            self.assertEqual(len(upgrade_events), 1)
+            self.assertTrue(upgrade_events[0].payload["builder_upgraded"])
+            self.assertTrue(upgrade_events[0].payload["brain_upgraded"])
+
+            task_doc = json.loads((fdir / "task.json").read_text(encoding="utf-8"))
+            self.assertEqual(task_doc["builder_model"], MODEL_BUILDER_DEFAULT)
+            self.assertEqual(task_doc["brain_model"], MODEL_BRAIN_STANDARD)
 
 
 if __name__ == "__main__":

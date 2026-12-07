@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -575,6 +576,40 @@ def gather_proactive_candidates(
     return dedupe_proactive_candidates(out, closed_issues=merged_closed)
 
 
+_FUTURE_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+
+
+def compute_candidate_tier_facts(
+    cand: ProactiveCandidate,
+    all_candidates: Sequence[ProactiveCandidate] = (),
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Deterministic code-computed facts fed to Jev Gate 10 (`subagent_tier`)."""
+    ref_now = time.time() if now is None else float(now)
+    canon_repo = canonical_repo_name(cand.repo, cand.repo_path, cand.machine)
+    norm_title = cand.title.strip().lower()
+    has_dup = False
+    if norm_title:
+        for other in all_candidates:
+            if other.issue_id == cand.issue_id:
+                continue
+            if canonical_repo_name(other.repo, other.repo_path, other.machine) == canon_repo:
+                if other.title.strip().lower() == norm_title:
+                    has_dup = True
+                    break
+    mentions_future = False
+    for match in _FUTURE_DATE_RE.findall(cand.title or ""):
+        ts = parse_iso_timestamp(f"{match}T00:00:00Z")
+        if ts is not None and ts > ref_now + 86400.0:
+            mentions_future = True
+            break
+    return {
+        "has_exact_title_duplicate": has_dup,
+        "mentions_future_date": mentions_future,
+    }
+
+
 def execute_proactive_plan(
     plan: ProactiveTickPlan,
     *,
@@ -582,6 +617,7 @@ def execute_proactive_plan(
     spawn_local_fn: Callable[[str, str], dict[str, Any]],
     spawn_remote_fn: Callable[[str, str, str], dict[str, Any]] | None = None,
     notify_agent_fn: Callable[[str], bool] | None = None,
+    subagent_tier_fn: Callable[[ProactiveCandidate], Mapping[str, Any]] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Execute a `ProactiveTickPlan` safely, recording audit events in `ledger`."""
@@ -625,11 +661,27 @@ def execute_proactive_plan(
 
     proposed: list[dict[str, Any]] = []
     if plan.proposals or plan.release_alerts:
+        enriched_proposals: list[dict[str, Any]] = []
+        for prop in plan.proposals:
+            prop_dict = prop.to_dict()
+            rec_model = "flash_lite"
+            rec_reason = "default_flash_lite"
+            if subagent_tier_fn is not None:
+                try:
+                    tier_info = subagent_tier_fn(prop) or {}
+                    rec_model = str(tier_info.get("subagent_model") or "flash_lite")
+                    rec_reason = str(tier_info.get("reason") or rec_reason)
+                except Exception:
+                    rec_model = "flash_lite"
+                    rec_reason = "tier_error_fallback"
+            prop_dict["recommended_subagent_model"] = rec_model
+            prop_dict["subagent_tier_reason"] = rec_reason
+            enriched_proposals.append(prop_dict)
         digest = {
             "event": "PROACTIVE_DIGEST",
             "active_lanes": plan.active_lanes,
             "available_slots": plan.available_slots,
-            "proposals": [p.to_dict() for p in plan.proposals],
+            "proposals": enriched_proposals,
             "release_alerts": list(plan.release_alerts),
             "spawned": spawned,
         }
@@ -639,8 +691,8 @@ def execute_proactive_plan(
                 delivered = bool(notify_agent_fn(f"PROACTIVE_DIGEST {json.dumps(digest, ensure_ascii=False, sort_keys=True)}"))
             except Exception as exc:
                 errors.append(f"notify proactive agent: {exc}")
-        for prop in plan.proposals:
-            proposed.append(prop.to_dict())
+        for prop, prop_dict in zip(plan.proposals, enriched_proposals):
+            proposed.append(prop_dict)
             if not dry_run:
                 ledger.record_event(
                     "proactive_proposal",
@@ -649,6 +701,7 @@ def execute_proactive_plan(
                         "issue_id": prop.issue_id,
                         "repo": prop.repo,
                         "machine": prop.machine or "local",
+                        "recommended_subagent_model": prop_dict["recommended_subagent_model"],
                         "delivered": delivered,
                     },
                 )
