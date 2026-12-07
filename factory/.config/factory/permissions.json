@@ -111,6 +111,8 @@
       "command(kubectl delete)",
       "command(kubectl patch)",
       "command(herdr server stop)",
+      "command(hc exec)",
+      "command(hc run)",
       "command(hc server stop)",
       "command(hc server restart)",
       "command(hc kill)",
@@ -259,6 +261,8 @@
     "ask": [],
     "deny": [
       "command(herdr server stop)",
+      "command(hc exec)",
+      "command(hc run)",
       "command(hc server stop)",
       "command(hc server restart)",
       "command(hc kill)",

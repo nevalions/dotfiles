@@ -132,11 +132,15 @@ CEO_HARD_DENY: tuple[str, ...] = (
     "command(kubectl delete)",
     "command(kubectl patch)",
     "command(herdr server stop)",
+    "command(hc exec)",
+    "command(hc run)",
     *HERDR_APP_DENY_RULES,
 )
 
 LANE_HARD_DENY: tuple[str, ...] = (
     "command(herdr server stop)",
+    "command(hc exec)",
+    "command(hc run)",
     *HERDR_APP_DENY_RULES,
     "command(git push --force)",
     "command(git push -f)",
@@ -555,6 +559,8 @@ class FactoryController:
             "command(factory-ctl advise)",
             "command(factory-ctl beads-watch)",
             "command(factory-ctl bead)",
+            "command(factory-ctl kube-watch)",
+            "command(factory-ctl --help)",
             "command(bd create)",
             "command(bd update)",
             "command(bd close)",
@@ -981,11 +987,12 @@ class FactoryController:
         cfg = self._explicit_proactive_config or load_proactive_config()
         prompt_path = self.prompts_dir / "proactive.md"
         kind = os.environ.get("FACTORY_PROACTIVE_KIND", "").strip() or "agy"
+        effort = "low" if cfg.model.endswith("-low") else ("medium" if cfg.model.endswith("-medium") else "high")
         args = [
             "--model",
             cfg.model,
             "--effort",
-            "high",
+            effort,
             "--mode",
             "auto",
             "--settings",

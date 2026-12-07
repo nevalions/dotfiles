@@ -52,7 +52,7 @@ class ProactiveConfig:
     cooldown_seconds: float = DEFAULT_COOLDOWN_S
     preferred_worker: str = ""
     quiet_hours: tuple[int, int] | None = None
-    model: str = "gemini-4-neon-high"
+    model: str = "gemini-4-hydrogen-medium"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -274,7 +274,7 @@ def load_proactive_config(
 
     preferred_worker = str(data.get("preferred_worker") or "").strip()
     quiet_hours = _parse_quiet_hours(data.get("quiet_hours"))
-    model = str(data.get("model") or "gemini-4-neon-high").strip() or "gemini-4-neon-high"
+    model = str(data.get("model") or "gemini-4-hydrogen-medium").strip() or "gemini-4-hydrogen-medium"
 
     return ProactiveConfig(
         enabled=enabled,

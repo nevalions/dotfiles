@@ -1523,9 +1523,13 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
         proactive_path = ctl._write_proactive_settings(self.tmp_path / "hq-pro")
         pro_cfg = json.loads(proactive_path.read_text(encoding="utf-8"))
         self.assertIn("command(factory-ctl bead)", pro_cfg["permissions"]["allow"])
+        self.assertIn("command(factory-ctl kube-watch)", pro_cfg["permissions"]["allow"])
         self.assertIn("command(bd close)", pro_cfg["permissions"]["allow"])
         self.assertIn("command(bd label)", pro_cfg["permissions"]["allow"])
         self.assertIn("write_file(*)", pro_cfg["permissions"]["deny"])
+        self.assertIn("command(hc exec)", pro_cfg["permissions"]["deny"])
+        self.assertIn("command(hc run)", pro_cfg["permissions"]["deny"])
+        self.assertEqual(ProactiveConfig().model, "gemini-4-hydrogen-medium")
 
     def test_proactive_triage_verdicts_control_autospawn_and_snooze(self) -> None:
         from lib.ledger import ProactiveTriageRecord

@@ -1961,6 +1961,7 @@ def cmd_bead(args: argparse.Namespace) -> int:
             repo_path,
             args.issue_id,
             grep_term=getattr(args, "grep", "") or "",
+            path_filter=getattr(args, "path", "") or "",
             git_log_limit=int(getattr(args, "commits", 15) or 15),
         )
         ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
@@ -2662,6 +2663,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bd_ins.add_argument("--repo", required=True, help="Local repository path")
     p_bd_ins.add_argument("issue_id", help="Bead issue ID")
     p_bd_ins.add_argument("--grep", default="", help="Optional grep pattern inside the repo")
+    p_bd_ins.add_argument("--path", default="", help="Optional relative subdir/file path for scoped git log and listing")
     p_bd_ins.add_argument("--commits", type=int, default=15, help="Recent commit count")
     p_bd_ins.add_argument("--json", action="store_true", default=True)
     p_bd_ins.set_defaults(func=cmd_bead)

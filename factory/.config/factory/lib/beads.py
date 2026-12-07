@@ -1291,6 +1291,7 @@ def inspect_bead_context(
     issue_id: str,
     *,
     grep_term: str = "",
+    path_filter: str = "",
     git_log_limit: int = 15,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
@@ -1322,7 +1323,10 @@ def inspect_bead_context(
         bead_error = str(exc)
 
     recent_commits: list[str] = []
+    path_commits: list[str] = []
+    path_entries: list[str] = []
     git_branch = ""
+    cleaned_path = (path_filter or "").strip().lstrip("/")
     try:
         br = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
@@ -1342,6 +1346,19 @@ def inspect_bead_context(
         )
         if gl.returncode == 0:
             recent_commits = [ln for ln in gl.stdout.splitlines() if ln.strip()]
+        if cleaned_path and ".." not in Path(cleaned_path).parts:
+            pgl = subprocess.run(
+                ["git", "-C", str(root), "log", "-n10", "--oneline", "--", cleaned_path],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if pgl.returncode == 0:
+                path_commits = [ln for ln in pgl.stdout.splitlines() if ln.strip()]
+            target_p = (root / cleaned_path).resolve()
+            if target_p.is_relative_to(root) and target_p.is_dir():
+                path_entries = sorted(entry.name + ("/" if entry.is_dir() else "") for entry in target_p.iterdir())[:80]
     except (OSError, subprocess.TimeoutExpired):
         pass
 
@@ -1391,6 +1408,9 @@ def inspect_bead_context(
         "bead_error": bead_error,
         "git_branch": git_branch,
         "recent_commits": recent_commits,
+        "path_filter": cleaned_path,
+        "path_commits": path_commits,
+        "path_entries": path_entries,
         "similar_open_beads": similar_open,
         "grep_matches": grep_matches,
     }

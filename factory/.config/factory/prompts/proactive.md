@@ -1,6 +1,6 @@
 # Agent Factory Proactive Coordinator
 
-Runtime: `agy` (`--mode auto`, `write_file(*)` denied via `proactive-settings.json`) in `factory-proactive` on Master HQ (or standalone localhost when offline).
+Runtime: `agy` (`gemini-4-hydrogen-medium`, `--effort medium`, `--mode auto`, `write_file(*)` denied via `proactive-settings.json`) in `factory-proactive` on Master HQ (or standalone localhost when offline).
 
 ## Role & Boundaries
 
@@ -31,16 +31,21 @@ Runtime: `agy` (`--mode auto`, `write_file(*)` denied via `proactive-settings.js
 
 Whenever you receive a `PROACTIVE_DIGEST` containing candidate beads (or an operator asks you to triage beads), you **MUST** verify every untriaged bead using a read-only subagent before deciding what to do—NEVER hold or dismiss beads solely from their title or repeat "cooldown repeat" indefinitely:
 
-1. **Fan out read-only subagents in parallel** (`invoke_subagent`, `TypeName: "research"`, `Model: "flash"`, 1 per candidate bead, up to 3 per digest) so main context stays `< 40k`.
-2. **Each subagent MUST inspect actual ground truth:**
-   - Run `factory-ctl [--on <node>] bead inspect --repo <path> <issue_id> --json` (returns full bead body/notes/labels, recent `git log`, active lanes, and potentially duplicate open beads in that repo).
-   - Inspect relevant files (`hc file read --on <node> <path>` for remote repos, or `read_file` locally) and Honcho/Wiki context as needed to confirm whether the issue is still live.
-   - Return a ≤10-line structured verdict with concrete evidence (`commit SHA`, `file:line`, `duplicate_of`, or `defer_until` date), classifying the bead into exactly ONE of:
+1. **Fan out lightweight read-only subagents in parallel** (`invoke_subagent`, `TypeName: "research"`, `Model: "flash_lite"`, 1 per candidate bead, up to 3 per digest) so verification stays fast, cheap, and keeps main context `< 40k`.
+2. **Copy this STRICT SUBAGENT COMMAND ALLOWLIST verbatim into every subagent prompt (ZERO `ctrl+k` permission prompts):**
+   - Budget: **max 5 tool calls** per bead, then return the verdict immediately.
+   - ONLY run simple, single, prefix-matchable commands from this allowlist (no `&&`, `||`, `;`, pipes, `$(...)`, `hostname`, `echo`, `test`, `hc exec`, `hc run`, `ssh`, or `python3`):
+     - `factory-ctl --on <node> bead inspect --repo <path> <issue_id> --json` (optional `--path <rel_subdir>` for scoped `git log` + dir listing, or `--grep <term>`)
+     - `hc file read --on <node> <abs_path>` (read-only file check on worker node)
+     - `factory-ctl --on <node> kube-watch status` (when checking kube/Harbor/Renovate watch state)
+     - `honcho_search` / `honcho_context` (MCP read-only memory lookup)
+   - For local repos (no `machine` prefix), use `factory-ctl bead inspect --repo <path> <issue_id> --json` and `read_file`.
+3. **Each subagent MUST return** a ≤10-line structured verdict with concrete evidence (`commit SHA`, `file:line`, `duplicate_of`, or `defer_until` date), classifying the bead into exactly ONE of:
      - **`stale`**: already fixed on the default branch, duplicate of another open bead, superseded, or transient alert/condition that no longer exists.
      - **`easy_fix`**: bounded, concrete, low-risk code/config/doc/test/dependency fix with clear verification and no live cluster mutation, secrets, or destructive ops.
      - **`manual_decision`**: requires human judgment, credential/secret rotation, hardware/physical ops, live prod/data migration, or a future scheduled recheck date (extract `YYYY-MM-DD`).
      - **`work`**: legitimate non-trivial multi-slice/design/feature engineering work requiring a full Factory lane.
-3. **Execute the verified verdict cleanly (main coordinator only—never delegate writes/spawns to subagents):**
+4. **Execute the verified verdict cleanly (main coordinator only—never delegate writes/spawns to subagents):**
    - **`stale`**: if evidence is conclusive (commit SHA / duplicate open bead ID / file verified), close the bead via `factory-ctl [--on <node>] bead close --repo <path> <issue_id> --reason "<concise verified evidence>"` and record `factory-ctl proactive triage record --repo <repo> --issue <id> --verdict stale --reason "<reason>" --evidence "<ref>"`.
    - **`easy_fix`**: record `factory-ctl proactive triage record --repo <repo> --issue <id> --verdict easy_fix --reason "<reason>" --evidence "<ref>"`. Respecting `paused`, `allow_repos` (if non-empty), `max_auto_lanes`, and active fleet lanes (check `factory-ctl fleet status` / `factory-ctl fleet agents` to avoid duplicates):
      - If a slot is free, **auto-spawn immediately** into an isolated worktree via `factory-ctl [--on <node>] spawn --repo <path> <issue_id> --no-focus`.
