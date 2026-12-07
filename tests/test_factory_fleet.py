@@ -1414,6 +1414,221 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
         self.assertTrue(ok_report["summary"]["ok"])
         self.assertEqual(ok_report["summary"]["synced_repos"], 3)
 
+    def test_relay_ceo_packet_to_master_finds_labeled_ceo_without_labels_field(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], _timeout: float | None):
+            calls.append(argv)
+            if argv[:4] == ["hc", "ls", "--json", "--label"]:
+                return {
+                    "terminals": [
+                        {
+                            "address": "bay-claw/t7",
+                            "agent": "antigravity",
+                            "cwd": "/home/linroot/.local/state/factory",
+                            "state": "live",
+                            "status": "done",
+                            "where": "factory-hq / 1",
+                        }
+                    ]
+                }
+            return {"ok": True}
+
+        ok, target = relay_ceo_packet_to_master(
+            "bay-claw",
+            {"event": "BLOCKED", "lane_id": "kube-lvl47-kube-ghu7"},
+            host_name="archlinux",
+            run_fn=fake_run,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(target, "bay-claw/t7")
+        self.assertEqual(calls[0], ["hc", "ls", "--json", "--label", "factory.agent=ceo"])
+        self.assertEqual(calls[1][:4], ["hc", "send", "--json", "bay-claw/t7"])
+
+    def test_list_fleet_agents_infers_hq_and_proactive_roles_without_labels(self) -> None:
+        fake_ls = {
+            "terminals": [
+                {"address": "bay-claw/t7", "agent": "antigravity", "state": "live", "status": "done", "where": "factory-hq / 1", "cwd": "/home/linroot/.local/state/factory"},
+                {"address": "bay-claw/t11", "agent": "antigravity", "state": "live", "status": "done", "where": "factory-proactive / 1", "cwd": "/home/linroot/.local/state/factory"},
+                {"address": "bay-claw/t8", "agent": "zsh", "state": "live", "where": "factory-hq / 1", "cwd": "/home/linroot/.local/state/factory"},
+            ]
+        }
+        agents = list_fleet_agents(run_fn=lambda _argv, _t: fake_ls)
+        by_addr = {a["address"]: a for a in agents}
+        self.assertIn("bay-claw/t7", by_addr)
+        self.assertIn("bay-claw/t11", by_addr)
+        self.assertNotIn("bay-claw/t8", by_addr)
+        self.assertEqual(by_addr["bay-claw/t7"]["name"], "ceo")
+        self.assertEqual(by_addr["bay-claw/t11"]["name"], "proactive")
+
+    def test_lane_permissions_for_kube_lvl47_and_ci_images(self) -> None:
+        ledger = FactoryLedger(db_path=self.tmp_path / "lane-perms.db")
+        ctl = FactoryController(ledger=ledger, herdr=HerdrClient(dry_run=True), dry_run=True)
+
+        for repo_name, expected_cmds in (
+            (
+                "kube-lvl47",
+                [
+                    "command(docker push)",
+                    "command(docker build)",
+                    "command(trivy)",
+                    "command(yamllint)",
+                    "command(kubeconform)",
+                    "command(kubectl kustomize)",
+                    "command(bash captcha/image/)",
+                    "command(python3 .forgejo/)",
+                    "command(scripts/ship.sh)",
+                ],
+            ),
+            (
+                "ci-images",
+                [
+                    "command(./build.sh)",
+                    "command(bash build.sh)",
+                    "command(docker push)",
+                    "command(docker build)",
+                    "command(trivy)",
+                    "command(shellcheck)",
+                    "command(./init/render-repo-variables.sh)",
+                    "command(./scripts/)",
+                ],
+            ),
+        ):
+            repo_dir = self.tmp_path / repo_name
+            repo_dir.mkdir(parents=True, exist_ok=True)
+            wt_dir = self.tmp_path / "worktrees" / f"{repo_name}-t1"
+            wt_dir.mkdir(parents=True, exist_ok=True)
+            settings_path = ctl._write_lane_settings(wt_dir, repo_name=repo_name, repo_root=repo_dir)
+            cfg = json.loads(settings_path.read_text(encoding="utf-8"))
+            allow = set(cfg["permissions"]["allow"])
+            deny = set(cfg["permissions"]["deny"])
+            for cmd in expected_cmds:
+                self.assertIn(cmd, allow, f"missing {cmd} in {repo_name} lane settings")
+            for forbidden in (
+                "command(kubectl apply)",
+                "command(kubectl delete)",
+                "command(kubectl patch)",
+                "command(kubectl replace)",
+                "command(kubectl edit)",
+                "command(kubectl scale)",
+                "command(kubectl exec)",
+                "command(kubectl rollout)",
+                "command(git push --force)",
+            ):
+                self.assertIn(forbidden, deny)
+            self.assertNotIn(str(repo_dir.resolve()), cfg["trustedWorkspaces"])
+            self.assertIn(str(wt_dir.resolve()), cfg["trustedWorkspaces"])
+            self.assertIn(str(wt_dir.parent), cfg["trustedWorkspaces"])
+
+        proactive_path = ctl._write_proactive_settings(self.tmp_path / "hq-pro")
+        pro_cfg = json.loads(proactive_path.read_text(encoding="utf-8"))
+        self.assertIn("command(factory-ctl bead)", pro_cfg["permissions"]["allow"])
+        self.assertIn("command(bd close)", pro_cfg["permissions"]["allow"])
+        self.assertIn("command(bd label)", pro_cfg["permissions"]["allow"])
+        self.assertIn("write_file(*)", pro_cfg["permissions"]["deny"])
+
+    def test_proactive_triage_verdicts_control_autospawn_and_snooze(self) -> None:
+        from lib.ledger import ProactiveTriageRecord
+
+        now = 1_800_000_000.0
+        cfg = ProactiveConfig(
+            enabled=True,
+            paused=False,
+            mode="propose_and_labeled",
+            auto_spawn_label="auto-factory",
+            allow_repos=(),
+            max_auto_lanes=2,
+            max_proposals_per_tick=3,
+        )
+        cands = [
+            ProactiveCandidate(issue_id="b-stale", title="Already fixed", priority=1, status="open", repo="archlinux/kube-lvl47", repo_path="archlinux:/code/kube-lvl47", machine="archlinux", updated_at="2026-12-01T00:00:00Z"),
+            ProactiveCandidate(issue_id="b-manual", title="Rotate secret", priority=1, status="open", repo="archlinux/ansible", repo_path="archlinux:/ansible", machine="archlinux", updated_at="2026-12-01T00:00:00Z"),
+            ProactiveCandidate(issue_id="b-easy", title="Fix lint typo", priority=2, status="open", repo="archlinux/kube-lvl47", repo_path="archlinux:/code/kube-lvl47", machine="archlinux", updated_at="2026-12-02T00:00:00Z"),
+            ProactiveCandidate(issue_id="b-p3", title="Untriaged P3 task", priority=3, status="open", repo="archlinux/dotfiles", repo_path="archlinux:/dotfiles", machine="archlinux", updated_at="2026-12-02T00:00:00Z"),
+        ]
+        triages = [
+            ProactiveTriageRecord(
+                dedupe_key="kube-lvl47:b-stale",
+                issue_id="b-stale",
+                repo="kube-lvl47",
+                machine="archlinux",
+                verdict="stale",
+                reason="Already fixed on main",
+                evidence="abc1234",
+                bead_updated_at="2026-12-01T00:00:00Z",
+                triaged_at=now - 60,
+                snooze_until=now + 86400,
+            ),
+            ProactiveTriageRecord(
+                dedupe_key="ansible:b-manual",
+                issue_id="b-manual",
+                repo="ansible",
+                machine="archlinux",
+                verdict="manual_decision",
+                reason="Requires manual secret rotation",
+                evidence="",
+                bead_updated_at="2026-12-01T00:00:00Z",
+                triaged_at=now - 60,
+                snooze_until=now + 86400,
+            ),
+            ProactiveTriageRecord(
+                dedupe_key="kube-lvl47:b-easy",
+                issue_id="b-easy",
+                repo="kube-lvl47",
+                machine="archlinux",
+                verdict="easy_fix",
+                reason="One-line lint fix verified by subagent",
+                evidence="file.yaml:12",
+                bead_updated_at="2026-12-02T00:00:00Z",
+                triaged_at=now - 60,
+                snooze_until=now + 86400,
+            ),
+        ]
+
+        plan = evaluate_proactive_tick(
+            cfg,
+            candidates=cands,
+            lanes=[],
+            triage_records=triages,
+            now=now,
+        )
+        self.assertEqual([c.issue_id for c in plan.spawn_actions], ["b-easy"])
+        self.assertEqual([c.issue_id for c in plan.proposals], ["b-p3"])
+
+        # Updating a manual_decision bead's timestamp invalidates the snooze so it gets re-triaged
+        updated_cands = [
+            ProactiveCandidate(issue_id="b-manual", title="Rotate secret", priority=1, status="open", repo="archlinux/ansible", repo_path="archlinux:/ansible", machine="archlinux", updated_at="2026-12-07T10:00:00Z"),
+        ]
+        plan2 = evaluate_proactive_tick(cfg, candidates=updated_cands, lanes=[], triage_records=triages, now=now)
+        self.assertEqual([c.issue_id for c in plan2.proposals], ["b-manual"])
+
+    def test_proactive_triage_cli_record_list_clear(self) -> None:
+        ctl_mod = _load_factory_ctl_module()
+        db_path = self.tmp_path / "triage-cli.db"
+        self.assertEqual(
+            ctl_mod.main([
+                "--db", str(db_path),
+                "proactive", "triage", "record",
+                "--repo", "archlinux/kube-lvl47",
+                "--issue", "kube-86l5",
+                "--verdict", "manual_decision",
+                "--reason", "Waiver expiry check deferred until 2027-01-05",
+                "--defer-until", "2027-01-05",
+            ]),
+            0,
+        )
+        ledger = FactoryLedger(db_path=db_path)
+        rec = ledger.get_proactive_triage("kube-lvl47:kube-86l5")
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec.verdict, "manual_decision")
+        self.assertGreater(rec.snooze_until, 1_790_000_000.0)
+        self.assertEqual(
+            ctl_mod.main(["--db", str(db_path), "proactive", "triage", "clear", "--repo", "kube-lvl47", "--issue", "kube-86l5"]),
+            0,
+        )
+        self.assertIsNone(ledger.get_proactive_triage("kube-lvl47:kube-86l5"))
+
 
 if __name__ == "__main__":
     unittest.main()

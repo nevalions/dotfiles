@@ -619,6 +619,89 @@ class TestKubeWatcher(unittest.TestCase):
         self.assertIn("tracked_items", st)
         self.assertIn("flash_providers_health", st)
 
+    def test_classify_semver_delta_handles_renovate_markdown_backticks_and_links(self) -> None:
+        from lib.kube_watch import classify_semver_delta
+
+        self.assertEqual(
+            classify_semver_delta(
+                "chore(deps): update docker.butakov.su/library/news-writer-parser docker tag to v0.2.119",
+                "| Package | Change |\n| --- | --- |\n| news-writer-parser | `v0.2.118` -> `v0.2.119` |",
+            ),
+            "patch",
+        )
+        self.assertEqual(
+            classify_semver_delta(
+                "chore(deps): update actions/checkout action to v4.4.0",
+                "| actions/checkout | [`v4.3.0`](https://github.com/actions/checkout) -> [`v4.4.0`](https://github.com/actions/checkout) |",
+            ),
+            "minor",
+        )
+
+    def test_flapping_alert_dedupes_against_open_bead_after_resolved(self) -> None:
+        cfg = KubeWatchConfig(
+            enabled=True,
+            paused=False,
+            mode="propose_and_renovate",
+            kube_repo=str(self.kube_repo),
+            clusters=("bay",),
+            use_jev=False,
+            use_flash=False,
+            sync_dolt=False,
+        )
+        created_beads: list[BeadIssue] = []
+
+        def fake_create(repo_root: str, title: str, **kwargs) -> BeadIssue:
+            issue = BeadIssue(
+                id=f"kube-flap-{len(created_beads) + 1}",
+                title=title,
+                status="open",
+                priority=int(kwargs.get("priority", 1)),
+                repo="kube-lvl47",
+                repo_path=repo_root,
+            )
+            created_beads.append(issue)
+            return issue
+
+        alert_payload = json.dumps([
+            {
+                "status": {"state": "active"},
+                "labels": {
+                    "alertname": "EtcdWalFsyncVerySlow",
+                    "severity": "critical",
+                    "instance": "192.168.10.13:2381",
+                },
+                "annotations": {"summary": "etcd WAL fsync slow"},
+            }
+        ])
+        state = {"active": True}
+
+        def fake_kubectl(args: list[str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, stdout=alert_payload if state["active"] else "[]", stderr="")
+
+        watcher = KubeWatcher(
+            self.ledger,
+            kubectl_runner=fake_kubectl,
+            list_open_beads_fn=lambda _r: (list(created_beads), ""),
+            create_bead_fn=fake_create,
+        )
+
+        # 1st tick: fires -> creates 1 bead
+        r1 = watcher.tick(cfg_override=cfg, force=True, sources=("alerts",))
+        self.assertEqual(len(r1["created"]), 1)
+        self.assertEqual(len(created_beads), 1)
+
+        # 2nd tick: transiently resolves -> marks kube_watch_item resolved, bead remains open
+        state["active"] = False
+        r2 = watcher.tick(cfg_override=cfg, force=True, sources=("alerts",))
+        self.assertEqual(len(r2["resolved"]), 1)
+
+        # 3rd tick: fires again -> MUST dedupe against still-open bead, NOT create a duplicate!
+        state["active"] = True
+        r3 = watcher.tick(cfg_override=cfg, force=True, sources=("alerts",))
+        self.assertEqual(len(r3["created"]), 0)
+        self.assertEqual(len(created_beads), 1)
+        self.assertEqual(r3["updated"][0]["bead_id"], "kube-flap-1")
+
 
 if __name__ == "__main__":
     unittest.main()

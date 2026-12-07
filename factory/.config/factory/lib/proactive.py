@@ -21,9 +21,16 @@ from .beads import (
     parse_iso_timestamp,
 )
 from .fleet import RemoteHostSnapshot, _normalize_closed_map, run_remote_factory_json, split_machine_key
-from .ledger import EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
+from .ledger import EventRecord, FactoryLedger, LaneRecord, ProactiveTriageRecord, ReleaseRecord
 
 VALID_PROACTIVE_MODES: frozenset[str] = frozenset({"propose", "propose_and_labeled", "auto_spawn"})
+VALID_TRIAGE_VERDICTS: frozenset[str] = frozenset({"stale", "easy_fix", "manual_decision", "work"})
+DEFAULT_TRIAGE_SNOOZE_HOURS: dict[str, float] = {
+    "stale": 168.0,
+    "easy_fix": 24.0,
+    "manual_decision": 168.0,
+    "work": 24.0,
+}
 DEFAULT_AUTO_SPAWN_LABEL = "auto-factory"
 DEFAULT_POLL_INTERVAL_S = 300.0
 DEFAULT_COOLDOWN_S = 3600.0
@@ -319,6 +326,12 @@ def _repo_matches_allowlist(candidate: ProactiveCandidate, allow_repos: tuple[st
     return False
 
 
+def _triage_is_current(rec: ProactiveTriageRecord, cand: ProactiveCandidate) -> bool:
+    if not rec.bead_updated_at or not cand.updated_at:
+        return True
+    return rec.bead_updated_at == cand.updated_at
+
+
 def evaluate_proactive_tick(
     cfg: ProactiveConfig,
     *,
@@ -326,6 +339,7 @@ def evaluate_proactive_tick(
     lanes: Sequence[LaneRecord],
     releases: Sequence[ReleaseRecord] = (),
     recent_events: Sequence[EventRecord] = (),
+    triage_records: Sequence[ProactiveTriageRecord] = (),
     now: float | None = None,
     now_hour: int | None = None,
 ) -> ProactiveTickPlan:
@@ -347,6 +361,15 @@ def evaluate_proactive_tick(
     for ln in active_lanes_list:
         active_issue_keys.add((ln.machine or "", ln.issue_id))
         active_issue_ids.add(ln.issue_id)
+
+    triage_by_key: dict[str, ProactiveTriageRecord] = {}
+    for rec in triage_records:
+        tkey = canonical_dedupe_key(rec.dedupe_key, repo=rec.repo, issue_id=rec.issue_id)
+        if not tkey:
+            continue
+        prev = triage_by_key.get(tkey)
+        if prev is None or rec.triaged_at >= prev.triaged_at:
+            triage_by_key[tkey] = rec
 
     recent_proposed_keys: set[str] = set()
     recent_spawned_keys: set[str] = set()
@@ -380,6 +403,14 @@ def evaluate_proactive_tick(
         dkey = cand.dedupe_key()
         if dkey in seen_keys:
             continue
+        triage = triage_by_key.get(dkey)
+        if (
+            triage is not None
+            and triage.verdict == "stale"
+            and _triage_is_current(triage, cand)
+            and (triage.snooze_until <= 0 or ref_now < triage.snooze_until)
+        ):
+            continue
         seen_keys.add(dkey)
         eligible.append(cand)
 
@@ -387,6 +418,18 @@ def evaluate_proactive_tick(
 
     spawn_actions: list[ProactiveCandidate] = []
     spawned_keys: set[str] = set()
+    verified_easy_fix_keys: set[str] = set()
+    for cand in eligible:
+        dkey = cand.dedupe_key()
+        triage = triage_by_key.get(dkey)
+        if (
+            triage is not None
+            and triage.verdict == "easy_fix"
+            and _triage_is_current(triage, cand)
+            and (triage.snooze_until <= 0 or ref_now < triage.snooze_until)
+        ):
+            verified_easy_fix_keys.add(dkey)
+
     if available_slots > 0 and cfg.mode in ("propose_and_labeled", "auto_spawn"):
         for cand in eligible:
             if len(spawn_actions) >= available_slots:
@@ -395,8 +438,9 @@ def evaluate_proactive_tick(
             if dkey in recent_spawned_keys:
                 continue
             has_label = cfg.auto_spawn_label in cand.labels
+            is_verified_easy_fix = dkey in verified_easy_fix_keys
             if cfg.mode == "propose_and_labeled":
-                if not has_label:
+                if not (has_label or is_verified_easy_fix):
                     continue
                 if cfg.allow_repos and not _repo_matches_allowlist(cand, cfg.allow_repos):
                     continue
@@ -408,13 +452,30 @@ def evaluate_proactive_tick(
 
     proposals: list[ProactiveCandidate] = []
     if cfg.max_proposals_per_tick > 0:
-        for cand in eligible:
+        for max_prio in (2, 3):
             if len(proposals) >= cfg.max_proposals_per_tick:
                 break
-            dkey = cand.dedupe_key()
-            if dkey in spawned_keys or dkey in recent_spawned_keys or dkey in recent_proposed_keys:
-                continue
-            if cand.priority <= 2:
+            for cand in eligible:
+                if len(proposals) >= cfg.max_proposals_per_tick:
+                    break
+                if cand.priority > max_prio or (max_prio == 3 and cand.priority <= 2):
+                    continue
+                dkey = cand.dedupe_key()
+                if (
+                    dkey in spawned_keys
+                    or dkey in recent_spawned_keys
+                    or dkey in recent_proposed_keys
+                    or dkey in verified_easy_fix_keys
+                ):
+                    continue
+                triage = triage_by_key.get(dkey)
+                if (
+                    triage is not None
+                    and triage.verdict in ("manual_decision", "work")
+                    and _triage_is_current(triage, cand)
+                    and ref_now < triage.snooze_until
+                ):
+                    continue
                 proposals.append(cand)
 
     release_alerts: list[dict[str, Any]] = []
@@ -566,6 +627,8 @@ def execute_proactive_plan(
     if plan.proposals or plan.release_alerts:
         digest = {
             "event": "PROACTIVE_DIGEST",
+            "active_lanes": plan.active_lanes,
+            "available_slots": plan.available_slots,
             "proposals": [p.to_dict() for p in plan.proposals],
             "release_alerts": list(plan.release_alerts),
             "spawned": spawned,

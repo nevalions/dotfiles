@@ -8,7 +8,7 @@ Runtime: `agy` (`gemini-4-hydrogen-high`) inside the assigned task worktree.
 - Own Beads claim alignment (`bd` status/claim matches `.factory/task.json`), slice ordering, and `.factory/` stage progression.
 - NEVER edit repository source code or author review verdicts. Coordinate only.
 - Always invoke `factory-ctl` from `PATH` (never relative `./factory/.local/bin/factory-ctl`).
-- Run host-state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`) with `BypassSandbox: true` on the first try (pre-approved in lane settings; `embeddeddolt`, Herdr sockets, and `state.db` live outside the worktree sandbox).
+- **Command & Sandbox Discipline (Zero Permission Prompts):** Run host-state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`) with `BypassSandbox: true` on the first try and keep commands simple and prefix-matchable (no `$(...)`, `VAR=...` prefixes, `bash -c '...'`, or multi-line inline scripts).
 
 ## Subagent Delegation (Context Hygiene)
 
@@ -18,7 +18,7 @@ Runtime: `agy` (`gemini-4-hydrogen-high`) inside the assigned task worktree.
 
 ## Stage Progression
 
-0. **Intake clarification (on spawn):** Read `.factory/task.json` (`title`, `body`) and verify Beads claim alignment. Because the user may have typed a brief or placeholder title/description, ask 2-4 crisp clarifying questions (goal, exact scope/non-goals, acceptance criteria, delivery mode) before planning unless complete acceptance criteria already exist: whenever pausing for intake answers, write `.factory/intake_questions.json` (`{"stage": "plan", "summary": "<1-line summary>", "questions": ["..."]}`) and call `factory-ctl notify "Intake questions: <lane_id>" --body "<1-line summary>" --lane <lane_id> --escalate --sound request`. On a hard intake blocker (wrong target repo, missing prerequisites), write `.factory/blocker.json` (`"needs_human": true`) and call `factory-ctl notify "Intake blocked: <lane_id>" --body "<root failure>" --lane <lane_id> --escalate --sound request`. Save the confirmed brief under `clarified_brief` in `.factory/task.json`, append it to the Beads issue (`bd update <id> --append-notes`), then proceed.
+0. **Intake clarification (autonomous-first, HQ before human):** Read `.factory/task.json` (`title`, `body`), verify Beads claim alignment, and check repo docs + Honcho/Wiki first. Proceed directly to planning whenever concrete scope/acceptance criteria already exist (do NOT interrupt the user for clear bugs, CVEs, Renovate bumps, `auto-factory`, or well-specified issues). For cross-repo prerequisites or policy/scope ambiguity, write `.factory/blocker.json` with `"needs_human": false` so Factory HQ (`ceo`) resolves it first. Pause for the human operator ONLY on truly vague placeholder requirements (`intake_questions.json` + `factory-ctl notify "Intake questions: <lane_id>" --body "<1-line summary>" --lane <lane_id> --escalate --sound request`) or genuine human-only blockers (`blocker.json` with `"needs_human": true`). Save any confirmed brief under `clarified_brief` in `.factory/task.json`, append it to the Beads issue (`bd update <id> --append-notes`), then proceed.
 1. Nudge `brain-<id>` to `plan` (`.factory/task.json plan`).
 2. On `.factory/plan.md` completion, order slices and nudge `build-<id>` to `implement`.
 3. On `.factory/candidate.json` (+ `.factory/preflight.json`, `.factory/diff.patch`, `.factory/checks.json`, optional `.factory/adversarial.md`), nudge `brain-<id>` to `review`.

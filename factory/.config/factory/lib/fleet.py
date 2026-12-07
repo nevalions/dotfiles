@@ -1024,21 +1024,41 @@ def relay_ceo_packet_to_master(
         return run_cli(argv, timeout=timeout, parse_json=True)
 
     target_addr: str | None = None
+    _SHELL_AGENTS = frozenset({"", "shell", "zsh", "bash", "sh", "fish"})
+
+    def _find_ceo_in_terminals(terminals: Any, *, trust_label_filter: bool = False) -> str | None:
+        if not isinstance(terminals, list):
+            return None
+        fallback_hq_addr: str | None = None
+        for term in terminals:
+            if not isinstance(term, dict):
+                continue
+            addr = str(term.get("address") or "")
+            if not addr.startswith(prefix):
+                continue
+            state = str(term.get("state") or "").strip().lower()
+            if state in ("finished", "exited", "dead"):
+                continue
+            if trust_label_filter:
+                return addr
+            labels = term.get("labels") if isinstance(term.get("labels"), dict) else {}
+            name = str(labels.get("factory.agent") or term.get("name") or "").strip().lower()
+            if name == "ceo":
+                return addr
+            where = str(term.get("where") or "").strip().lower()
+            agent_kind = str(term.get("agent") or "").strip().lower()
+            if fallback_hq_addr is None and where.startswith("factory-hq") and agent_kind not in _SHELL_AGENTS:
+                fallback_hq_addr = addr
+        return fallback_hq_addr
+
     try:
-        ls_res = _call([hc_binary, "ls", "--json"], 5.0)
-        terminals = ls_res.get("terminals") if isinstance(ls_res, dict) else None
-        if isinstance(terminals, list):
-            for term in terminals:
-                if not isinstance(term, dict):
-                    continue
-                addr = str(term.get("address") or "")
-                if not addr.startswith(prefix):
-                    continue
-                labels = term.get("labels") if isinstance(term.get("labels"), dict) else {}
-                name = str(labels.get("factory.agent") or term.get("name") or "").strip().lower()
-                if name == "ceo":
-                    target_addr = addr
-                    break
+        ls_labeled = _call([hc_binary, "ls", "--json", "--label", "factory.agent=ceo"], 5.0)
+        labeled_terms = ls_labeled.get("terminals") if isinstance(ls_labeled, dict) else None
+        target_addr = _find_ceo_in_terminals(labeled_terms, trust_label_filter=True)
+        if not target_addr:
+            ls_res = _call([hc_binary, "ls", "--json"], 5.0)
+            terminals = ls_res.get("terminals") if isinstance(ls_res, dict) else None
+            target_addr = _find_ceo_in_terminals(terminals, trust_label_filter=False)
     except Exception as exc:
         return (False, f"master ceo discovery failed: {exc}")
 
@@ -1073,6 +1093,7 @@ def list_fleet_agents(
         return []
 
     out: list[dict[str, Any]] = []
+    _SHELL_KINDS = frozenset({"", "shell", "zsh", "bash", "sh", "fish"})
     for item in terminals:
         if not isinstance(item, dict):
             continue
@@ -1082,6 +1103,13 @@ def list_fleet_agents(
         labels = item.get("labels") if isinstance(item.get("labels"), dict) else {}
         role = str(labels.get("factory.agent") or "").strip()
         kind = str(labels.get("factory.kind") or item.get("agent") or "").strip()
+        where = str(item.get("where") or "").strip()
+        if not role and kind.lower() not in _SHELL_KINDS:
+            where_l = where.lower()
+            if where_l.startswith("factory-hq"):
+                role = "ceo"
+            elif where_l.startswith("factory-proactive"):
+                role = "proactive"
         raw_status = item.get("status")
         status = (
             str(raw_status.get("state") or "")
@@ -1089,7 +1117,7 @@ def list_fleet_agents(
             else (str(raw_status) if raw_status else "")
         )
         name = role or str(item.get("name") or "").strip()
-        if not include_shells and not (role or kind or status):
+        if not include_shells and not (role or status or (kind and kind.lower() not in _SHELL_KINDS)):
             continue
         if "/" in addr:
             machine, local_addr = addr.split("/", 1)
@@ -1104,7 +1132,7 @@ def list_fleet_agents(
                 "role": role,
                 "kind": kind or "shell",
                 "status": status or str(item.get("state") or "live"),
-                "space": str(labels.get("herdr.space") or ""),
+                "space": str(labels.get("herdr.space") or where),
                 "cwd": str(item.get("cwd") or ""),
             }
         )

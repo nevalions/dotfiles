@@ -145,6 +145,11 @@ LANE_HARD_DENY: tuple[str, ...] = (
     "command(kubectl apply)",
     "command(kubectl delete)",
     "command(kubectl patch)",
+    "command(kubectl replace)",
+    "command(kubectl edit)",
+    "command(kubectl scale)",
+    "command(kubectl exec)",
+    "command(kubectl rollout)",
     "write_file({wiki_dir}/RO)",
 )
 
@@ -549,7 +554,17 @@ class FactoryController:
             "command(factory-ctl proactive)",
             "command(factory-ctl advise)",
             "command(factory-ctl beads-watch)",
+            "command(factory-ctl bead)",
             "command(bd create)",
+            "command(bd update)",
+            "command(bd close)",
+            "command(bd label)",
+            "command(bd comments)",
+            "command(bd dolt pull)",
+            "command(bd dolt push)",
+            "command(kubectl get)",
+            "command(kubectl describe)",
+            "command(kubectl logs)",
         ]
         perms: dict[str, list[str]] = {
             "deny": _expand_rules([*tpl["deny"], *CEO_HARD_DENY], mapping),
@@ -620,8 +635,9 @@ class FactoryController:
         if ask_rules:
             perms["ask"] = ask_rules
         trusted: list[str] = []
-        for entry in (str(wt_path), str(config_dir), *_lane_metadata_dirs(repo_root)):
-            if entry not in trusted:
+        trusted_candidates = [str(wt_path), str(wt_path.parent), str(config_dir), str(wiki_dir), *_lane_metadata_dirs(repo_root)]
+        for entry in trusted_candidates:
+            if entry and entry not in trusted:
                 trusted.append(entry)
         settings = {
             "trustedWorkspaces": trusted,
@@ -1112,12 +1128,14 @@ class FactoryController:
             auto_spawn_label=cfg.auto_spawn_label,
         )
         recent_events = self.ledger.list_events(since=time.time() - cfg.cooldown_seconds)
+        triage_records = self.ledger.list_proactive_triage()
         plan = evaluate_proactive_tick(
             cfg,
             candidates=candidates,
             lanes=all_lanes,
             releases=all_releases,
             recent_events=recent_events,
+            triage_records=triage_records,
         )
 
         def _spawn_local(repo_path: str, issue_id: str) -> dict[str, Any]:
@@ -2109,6 +2127,13 @@ class FactoryController:
             else:
                 self._lane_intake_idle_since.pop(lane.lane_id, None)
         if blocker is not None or blocked_pane:
+            blocked_role_names: list[str] = []
+            for role_prefix, pid in (("orch", lane.orch_pane), ("brain", lane.brain_pane), ("build", lane.build_pane)):
+                if pid and statuses.get(pid) == "blocked":
+                    blocked_role_names.append(_agent_name(role_prefix, lane.lane_id))
+            primary_blocked_pane = blocked_role_names[0] if blocked_role_names else (
+                _agent_name("build", lane.lane_id) if lane.build_pane else _agent_name("brain", lane.lane_id)
+            )
             pkt = blocker or {
                 "goal": lane.issue_id,
                 "stage": lane.stage,
@@ -2119,11 +2144,12 @@ class FactoryController:
             if lane.status in ("NEEDS_CEO", "NEEDS_USER", "BLOCKED_LANE") and lane.last_ceo_wake_key == wake_key:
                 return lane
             recent = ""
-            if lane.build_pane and not self.dry_run:
+            if primary_blocked_pane and not self.dry_run:
                 try:
-                    recent = self.herdr.agent_read(_agent_name("build", lane.lane_id), lines=30)
+                    recent = self.herdr.agent_read(primary_blocked_pane, lines=40)
                 except Exception:
                     recent = ""
+            blocked_excerpt = summarize_blocked_pane_output(recent) if recent else ""
             gate3 = self.jev.gate3_escalation(
                 lane_id=lane.lane_id,
                 lanes=lane.lane_count,
@@ -2156,18 +2182,24 @@ class FactoryController:
                 failure_category=failure_cat,
             )
             self._collect_lane_tokens_best_effort(lane)
+            wake_packet: dict[str, Any] = {
+                "event": "BLOCKED",
+                "lane_id": lane.lane_id,
+                "stage": lane.stage,
+                "blocker_path": str(fdir / "blocker.json"),
+                "failure": pkt.get("failure", "blocked"),
+                "recommended": pkt.get("recommended", ""),
+                "needs_human": notify,
+            }
+            if blocked_role_names:
+                wake_packet["blocked_pane"] = primary_blocked_pane
+                wake_packet["blocked_panes"] = blocked_role_names
+            if blocked_excerpt:
+                wake_packet["blocked_summary"] = blocked_excerpt
             self._wake_ceo(
                 lane,
                 wake_key,
-                {
-                    "event": "BLOCKED",
-                    "lane_id": lane.lane_id,
-                    "stage": lane.stage,
-                    "blocker_path": str(fdir / "blocker.json"),
-                    "failure": pkt.get("failure", "blocked"),
-                    "recommended": pkt.get("recommended", ""),
-                    "needs_human": notify,
-                },
+                wake_packet,
                 notify_user=notify,
             )
             return self.ledger.get_lane(lane.lane_id) or lane
@@ -2211,6 +2243,7 @@ class FactoryController:
 
         if lane.stage == "plan" and has_plan_md:
             (fdir / "intake_questions.json").unlink(missing_ok=True)
+            self._clear_stale_stage_progress(fdir)
             self._clear_intake_tracking(lane.lane_id)
             self.ledger.finish_open_agent_tasks(lane.lane_id, stage="plan", status="completed", outcome="plan_ready")
             lane = self.ledger.update_lane(lane.lane_id, stage="implement", status="RUN", blocker_summary=None)
@@ -2303,6 +2336,7 @@ class FactoryController:
                         },
                     )
                     return self.ledger.get_lane(lane.lane_id) or lane
+                self._clear_stale_stage_progress(fdir)
                 lane = self.ledger.update_lane(
                     lane.lane_id,
                     stage="deliver",
@@ -2524,6 +2558,7 @@ class FactoryController:
                             )
                         except Exception:
                             pass
+                self._clear_stale_stage_progress(fdir)
                 lane = self.ledger.update_lane(lane.lane_id, stage="closeout", status="RUN", blocker_summary=None)
                 self.ledger.record_event(
                     "stage_transition",
@@ -2799,6 +2834,7 @@ class FactoryController:
                     status="completed",
                     outcome=str(closeout.get("status")),
                 )
+                self._clear_stale_stage_progress(fdir)
                 lane = self.ledger.update_lane(
                     lane.lane_id,
                     stage="done",
@@ -3180,6 +3216,7 @@ class FactoryController:
             active_override=self._jev_gate_override(lane, "diff_risk"),
         )
         write_json(fdir / "gate4.json", gate4.to_dict())
+        self._clear_stale_stage_progress(fdir)
         self.ledger.finish_open_agent_tasks(lane.lane_id, stage=from_stage, status="completed", outcome=reason)
         if gate4.decision.get("needs_adversarial_review"):
             audit_task = self.ledger.start_agent_task(
@@ -3309,6 +3346,16 @@ class FactoryController:
             return max(0.0, now - prev_idle[1]), True, False
         self._lane_idle_since[lane.lane_id] = (lane.updated_at, now)
         return 0.0, True, False
+
+    @staticmethod
+    def _clear_stale_stage_progress(fdir: Path) -> None:
+        prog_path = fdir / "progress.json"
+        if not prog_path.is_file():
+            return
+        raw = read_json(prog_path)
+        if isinstance(raw, dict) and raw.get("log_path"):
+            return
+        prog_path.unlink(missing_ok=True)
 
     def _maybe_handle_progress_stall(
         self,

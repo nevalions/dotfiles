@@ -1269,3 +1269,221 @@ def sync_local_beads_repos(
         "skipped_no_remote": skipped_no_remote,
         "failed": failed,
     }
+
+
+def _best_effort_bd_dolt_push(repo_path: Path, *, timeout: float = 15.0) -> bool:
+    try:
+        proc = subprocess.run(
+            ["bd", "dolt", "push"],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def inspect_bead_context(
+    repo_path: str | Path,
+    issue_id: str,
+    *,
+    grep_term: str = "",
+    git_log_limit: int = 15,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Read-only inspection bundle for proactive subagents verifying a bead against repo reality."""
+    root = Path(repo_path).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Repository path not found: {root}")
+
+    bead_raw: dict[str, Any] = {}
+    bead_error = ""
+    try:
+        proc = subprocess.run(
+            ["bd", "show", issue_id, "--json"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                bead_raw = parsed[0]
+            elif isinstance(parsed, dict):
+                bead_raw = parsed
+        else:
+            bead_error = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        bead_error = str(exc)
+
+    recent_commits: list[str] = []
+    git_branch = ""
+    try:
+        br = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if br.returncode == 0:
+            git_branch = br.stdout.strip()
+        gl = subprocess.run(
+            ["git", "-C", str(root), "log", f"-n{max(1, min(int(git_log_limit), 50))}", "--oneline"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if gl.returncode == 0:
+            recent_commits = [ln for ln in gl.stdout.splitlines() if ln.strip()]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    similar_open: list[dict[str, Any]] = []
+    target_title = str(bead_raw.get("title") or "").strip().lower()
+    target_tokens = {tok for tok in target_title.replace("/", " ").replace(":", " ").replace("(", " ").replace(")", " ").split() if len(tok) >= 4}
+    open_issues, _err = list_open_beads(root)
+    for other in open_issues:
+        if other.id == issue_id:
+            continue
+        other_title = other.title.strip().lower()
+        if not target_title:
+            continue
+        if other_title == target_title:
+            similar_open.append({"id": other.id, "title": other.title, "priority": other.priority, "exact_title": True})
+            continue
+        if target_tokens:
+            other_tokens = {tok for tok in other_title.replace("/", " ").replace(":", " ").replace("(", " ").replace(")", " ").split() if len(tok) >= 4}
+            overlap = len(target_tokens & other_tokens)
+            if overlap >= max(3, int(len(target_tokens) * 0.6)):
+                similar_open.append({"id": other.id, "title": other.title, "priority": other.priority, "exact_title": False})
+    similar_open = similar_open[:10]
+
+    grep_matches: list[str] = []
+    if grep_term.strip():
+        rg_bin = shutil.which("rg")
+        cmd = [rg_bin, "-n", "--max-count", "5", "--no-heading", grep_term.strip(), "."] if rg_bin else ["git", "-C", str(root), "grep", "-n", grep_term.strip()]
+        try:
+            gp = subprocess.run(
+                cmd,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            if gp.returncode == 0:
+                grep_matches = [ln[:240] for ln in gp.stdout.splitlines()[:40]]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    return {
+        "repo": root.name,
+        "repo_path": str(root),
+        "issue_id": issue_id,
+        "bead": bead_raw,
+        "bead_error": bead_error,
+        "git_branch": git_branch,
+        "recent_commits": recent_commits,
+        "similar_open_beads": similar_open,
+        "grep_matches": grep_matches,
+    }
+
+
+def close_bead(
+    repo_path: str | Path,
+    issue_id: str,
+    *,
+    reason: str,
+    push_dolt: bool = True,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Close a bead with an explicit verified reason and best-effort Dolt push."""
+    root = Path(repo_path).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Repository path not found: {root}")
+    cleaned_reason = (reason or "").strip()
+    if not cleaned_reason:
+        raise ValueError("close_bead requires a non-empty --reason")
+    proc = subprocess.run(
+        ["bd", "close", issue_id, "--reason", cleaned_reason],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"bd close {issue_id} failed: {(proc.stderr or proc.stdout).strip()}")
+    dolt_pushed = _best_effort_bd_dolt_push(root) if push_dolt else False
+    return {
+        "ok": True,
+        "repo": root.name,
+        "repo_path": str(root),
+        "issue_id": issue_id,
+        "reason": cleaned_reason,
+        "dolt_pushed": dolt_pushed,
+    }
+
+
+def label_bead(
+    repo_path: str | Path,
+    issue_id: str,
+    *,
+    add: Sequence[str] = (),
+    remove: Sequence[str] = (),
+    push_dolt: bool = True,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Add or remove labels on a bead and best-effort push Dolt state."""
+    root = Path(repo_path).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Repository path not found: {root}")
+    added: list[str] = []
+    removed: list[str] = []
+    for raw_lbl in add:
+        lbl = str(raw_lbl or "").strip()
+        if not lbl:
+            continue
+        proc = subprocess.run(
+            ["bd", "label", "add", issue_id, lbl],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"bd label add {issue_id} {lbl} failed: {(proc.stderr or proc.stdout).strip()}")
+        added.append(lbl)
+    for raw_lbl in remove:
+        lbl = str(raw_lbl or "").strip()
+        if not lbl:
+            continue
+        proc = subprocess.run(
+            ["bd", "label", "remove", issue_id, lbl],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"bd label remove {issue_id} {lbl} failed: {(proc.stderr or proc.stdout).strip()}")
+        removed.append(lbl)
+    dolt_pushed = _best_effort_bd_dolt_push(root) if (push_dolt and (added or removed)) else False
+    return {
+        "ok": True,
+        "repo": root.name,
+        "repo_path": str(root),
+        "issue_id": issue_id,
+        "added": added,
+        "removed": removed,
+        "dolt_pushed": dolt_pushed,
+    }

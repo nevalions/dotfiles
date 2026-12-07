@@ -298,6 +298,20 @@ CREATE TABLE IF NOT EXISTS kube_watch_items (
     meta_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS proactive_triage (
+    dedupe_key TEXT PRIMARY KEY,
+    issue_id TEXT NOT NULL,
+    repo TEXT NOT NULL DEFAULT '',
+    machine TEXT NOT NULL DEFAULT '',
+    verdict TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    bead_updated_at TEXT NOT NULL DEFAULT '',
+    triaged_at REAL NOT NULL,
+    snooze_until REAL NOT NULL DEFAULT 0,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_lane_created ON events (lane_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events (kind, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_lane ON agent_tasks (lane_id, started_at, id);
@@ -552,6 +566,36 @@ class KubeWatchItem:
             "first_seen_at": self.first_seen_at,
             "last_seen_at": self.last_seen_at,
             "resolved_at": self.resolved_at,
+            "meta": self.meta,
+        }
+
+
+@dataclass(frozen=True)
+class ProactiveTriageRecord:
+    dedupe_key: str
+    issue_id: str
+    repo: str
+    machine: str
+    verdict: str
+    reason: str
+    evidence: str
+    bead_updated_at: str
+    triaged_at: float
+    snooze_until: float
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dedupe_key": self.dedupe_key,
+            "issue_id": self.issue_id,
+            "repo": self.repo,
+            "machine": self.machine,
+            "verdict": self.verdict,
+            "reason": self.reason,
+            "evidence": self.evidence,
+            "bead_updated_at": self.bead_updated_at,
+            "triaged_at": self.triaged_at,
+            "snooze_until": self.snooze_until,
             "meta": self.meta,
         }
 
@@ -2834,6 +2878,120 @@ class FactoryLedger:
                 params,
             ).fetchall()
         return [self._row_to_kube_watch_item(r) for r in rows]
+
+    def _row_to_proactive_triage(self, row: sqlite3.Row) -> ProactiveTriageRecord:
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except ValueError:
+            meta = {}
+        return ProactiveTriageRecord(
+            dedupe_key=row["dedupe_key"],
+            issue_id=row["issue_id"],
+            repo=row["repo"],
+            machine=row["machine"],
+            verdict=row["verdict"],
+            reason=row["reason"],
+            evidence=row["evidence"],
+            bead_updated_at=row["bead_updated_at"],
+            triaged_at=float(row["triaged_at"]),
+            snooze_until=float(row["snooze_until"]),
+            meta=meta,
+        )
+
+    def upsert_proactive_triage(
+        self,
+        *,
+        dedupe_key: str,
+        issue_id: str,
+        verdict: str,
+        repo: str = "",
+        machine: str = "",
+        reason: str = "",
+        evidence: str = "",
+        bead_updated_at: str = "",
+        snooze_until: float = 0.0,
+        meta: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> ProactiveTriageRecord:
+        ts = time.time() if now is None else float(now)
+        meta_json = json.dumps(dict(meta or {}), ensure_ascii=False, sort_keys=True)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO proactive_triage (
+                    dedupe_key, issue_id, repo, machine, verdict, reason, evidence,
+                    bead_updated_at, triaged_at, snooze_until, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(dedupe_key) DO UPDATE SET
+                    issue_id = excluded.issue_id,
+                    repo = CASE WHEN excluded.repo != '' THEN excluded.repo ELSE proactive_triage.repo END,
+                    machine = CASE WHEN excluded.machine != '' THEN excluded.machine ELSE proactive_triage.machine END,
+                    verdict = excluded.verdict,
+                    reason = excluded.reason,
+                    evidence = excluded.evidence,
+                    bead_updated_at = CASE WHEN excluded.bead_updated_at != '' THEN excluded.bead_updated_at ELSE proactive_triage.bead_updated_at END,
+                    triaged_at = excluded.triaged_at,
+                    snooze_until = excluded.snooze_until,
+                    meta_json = excluded.meta_json
+                """,
+                (
+                    dedupe_key,
+                    issue_id,
+                    repo,
+                    machine,
+                    verdict,
+                    reason,
+                    evidence,
+                    bead_updated_at,
+                    ts,
+                    float(snooze_until),
+                    meta_json,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM proactive_triage WHERE dedupe_key = ?",
+                (dedupe_key,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_proactive_triage(row)
+
+    def get_proactive_triage(self, dedupe_key: str) -> ProactiveTriageRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM proactive_triage WHERE dedupe_key = ?",
+                (dedupe_key,),
+            ).fetchone()
+        return self._row_to_proactive_triage(row) if row is not None else None
+
+    def list_proactive_triage(
+        self,
+        *,
+        verdict: str | None = None,
+        limit: int = 500,
+    ) -> list[ProactiveTriageRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if verdict is not None:
+            clauses.append("verdict = ?")
+            params.append(verdict)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM proactive_triage {where} ORDER BY triaged_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_proactive_triage(r) for r in rows]
+
+    def delete_proactive_triage(self, dedupe_key: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM proactive_triage WHERE dedupe_key = ?",
+                (dedupe_key,),
+            )
+        return cur.rowcount > 0
 
 
 class PiTeamRunAdapter:

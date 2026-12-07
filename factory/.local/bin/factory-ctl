@@ -48,7 +48,20 @@ from lib.forgejo_pr import (  # noqa: E402
     DEFAULT_SETTLE_SECONDS,
     deliver_pr,
 )
-from lib.beads import BeadIssue, collect_local_beads, create_bead, discover_local_bead_repos, get_bead_detail, list_beads, pick_item, render_beads_board  # noqa: E402
+from lib.beads import (  # noqa: E402
+    BeadIssue,
+    close_bead,
+    collect_local_beads,
+    create_bead,
+    discover_local_bead_repos,
+    get_bead_detail,
+    inspect_bead_context,
+    label_bead,
+    list_beads,
+    parse_iso_timestamp,
+    pick_item,
+    render_beads_board,
+)
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
 from lib.dashboard import summarize_blocked_pane_output  # noqa: E402
 from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
@@ -70,8 +83,11 @@ from lib.fleet import (  # noqa: E402
     sync_fleet_beads,
 )
 from lib.proactive import (  # noqa: E402
+    DEFAULT_TRIAGE_SNOOZE_HOURS,
     ProactiveConfig,
     VALID_PROACTIVE_MODES,
+    VALID_TRIAGE_VERDICTS,
+    canonical_dedupe_key,
     load_proactive_config,
     save_proactive_config,
 )
@@ -1857,11 +1873,67 @@ def cmd_proactive(args: argparse.Namespace) -> int:
         recent = [
             ev.to_dict()
             for ev in ledger.list_events(since=time.time() - 86400)
-            if ev.kind in ("proactive_spawn", "proactive_proposal", "proactive_up")
+            if ev.kind in ("proactive_spawn", "proactive_proposal", "proactive_up", "proactive_triage")
         ][-15:]
-        payload = {"config": cfg.to_dict(), "recent_events": recent}
+        triaged = ledger.list_proactive_triage()
+        verdict_counts: dict[str, int] = {}
+        for rec in triaged:
+            verdict_counts[rec.verdict] = verdict_counts.get(rec.verdict, 0) + 1
+        payload = {
+            "config": cfg.to_dict(),
+            "triage_counts": verdict_counts,
+            "recent_events": recent,
+        }
         print(json.dumps(payload, indent=2))
         return 0
+
+    if action == "triage":
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        triage_cmd = args.triage_cmd
+        if triage_cmd == "list":
+            records = ledger.list_proactive_triage(verdict=getattr(args, "verdict", None))
+            print(json.dumps({"records": [r.to_dict() for r in records]}, indent=2))
+            return 0
+        if triage_cmd == "record":
+            verdict = str(args.verdict or "").strip().lower()
+            if verdict not in VALID_TRIAGE_VERDICTS:
+                raise ValueError(f"Unsupported triage verdict: {verdict!r}")
+            dkey = canonical_dedupe_key("", repo=args.repo, issue_id=args.issue)
+            if not dkey:
+                raise ValueError("Both --repo and --issue are required")
+            now_ts = time.time()
+            snooze_until = 0.0
+            defer_until_raw = (getattr(args, "defer_until", None) or "").strip()
+            if defer_until_raw:
+                ts_defer = parse_iso_timestamp(defer_until_raw if "T" in defer_until_raw else f"{defer_until_raw}T00:00:00Z")
+                if ts_defer is None:
+                    raise ValueError(f"Invalid --defer-until date/timestamp: {defer_until_raw!r}")
+                snooze_until = ts_defer
+            else:
+                hours = float(args.snooze_hours) if args.snooze_hours is not None else DEFAULT_TRIAGE_SNOOZE_HOURS.get(verdict, 24.0)
+                snooze_until = now_ts + max(0.0, hours) * 3600.0
+            rec = ledger.upsert_proactive_triage(
+                dedupe_key=dkey,
+                issue_id=args.issue.strip(),
+                repo=args.repo.strip(),
+                machine=(getattr(args, "machine", None) or "").strip(),
+                verdict=verdict,
+                reason=(args.reason or "").strip(),
+                evidence=(getattr(args, "evidence", None) or "").strip(),
+                bead_updated_at=(getattr(args, "bead_updated_at", None) or "").strip(),
+                snooze_until=snooze_until,
+                meta={"defer_until": defer_until_raw} if defer_until_raw else {},
+                now=now_ts,
+            )
+            ledger.record_event("proactive_triage", rec.to_dict())
+            print(json.dumps(rec.to_dict(), indent=2))
+            return 0
+        if triage_cmd == "clear":
+            dkey = canonical_dedupe_key("", repo=args.repo, issue_id=args.issue)
+            removed = ledger.delete_proactive_triage(dkey)
+            print(json.dumps({"dedupe_key": dkey, "removed": removed}, indent=2))
+            return 0
+        raise RuntimeError(f"Unknown proactive triage subcommand: {triage_cmd}")
 
     if action == "up":
         ctl = _make_controller(args)
@@ -1879,6 +1951,47 @@ def cmd_proactive(args: argparse.Namespace) -> int:
         return 0
 
     raise RuntimeError(f"Unknown proactive subcommand: {action}")
+
+
+def cmd_bead(args: argparse.Namespace) -> int:
+    action = args.bead_cmd
+    repo_path = Path(args.repo).expanduser().resolve()
+    if action == "inspect":
+        ctx = inspect_bead_context(
+            repo_path,
+            args.issue_id,
+            grep_term=getattr(args, "grep", "") or "",
+            git_log_limit=int(getattr(args, "commits", 15) or 15),
+        )
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        active_lanes = [
+            {"lane_id": ln.lane_id, "issue_id": ln.issue_id, "stage": ln.stage, "status": ln.status}
+            for ln in ledger.list_lanes(active_only=True)
+            if ln.repo_root == str(repo_path) or ln.issue_id == args.issue_id
+        ]
+        ctx["active_lanes"] = active_lanes
+        print(json.dumps(ctx, indent=2))
+        return 0
+    if action == "close":
+        res = close_bead(
+            repo_path,
+            args.issue_id,
+            reason=args.reason,
+            push_dolt=not bool(getattr(args, "no_push", False)),
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    if action == "label":
+        res = label_bead(
+            repo_path,
+            args.issue_id,
+            add=args.add or (),
+            remove=args.remove or (),
+            push_dolt=not bool(getattr(args, "no_push", False)),
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    raise RuntimeError(f"Unknown bead subcommand: {action}")
 
 
 def cmd_kube_watch(args: argparse.Namespace) -> int:
@@ -2521,6 +2634,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_rs = pr_sub.add_parser("resume", help="Resume paused proactive ticks")
     p_pr_rs.add_argument("--config", default=None, help="Override path to proactive.json")
     p_pr_rs.set_defaults(func=cmd_proactive)
+
+    p_pr_tr = pr_sub.add_parser("triage", help="Manage persistent subagent bead triage dispositions")
+    pr_tr_sub = p_pr_tr.add_subparsers(dest="triage_cmd", required=True)
+    p_pr_tr_ls = pr_tr_sub.add_parser("list", help="List recorded bead triage verdicts")
+    p_pr_tr_ls.add_argument("--verdict", choices=("stale", "easy_fix", "manual_decision", "work"), default=None)
+    p_pr_tr_ls.set_defaults(func=cmd_proactive)
+    p_pr_tr_rec = pr_tr_sub.add_parser("record", help="Record a verified bead triage verdict")
+    p_pr_tr_rec.add_argument("--repo", required=True, help="Repository name or machine/repo")
+    p_pr_tr_rec.add_argument("--issue", required=True, help="Bead issue ID")
+    p_pr_tr_rec.add_argument("--verdict", required=True, choices=("stale", "easy_fix", "manual_decision", "work"))
+    p_pr_tr_rec.add_argument("--reason", required=True, help="Concise verified rationale")
+    p_pr_tr_rec.add_argument("--evidence", default="", help="Concrete reference (commit SHA, file:line, duplicate ID)")
+    p_pr_tr_rec.add_argument("--machine", default="", help="Origin machine name")
+    p_pr_tr_rec.add_argument("--bead-updated-at", default="", help="Bead updated_at timestamp for invalidation on edit")
+    p_pr_tr_rec.add_argument("--snooze-hours", type=float, default=None, help="Hours to suppress re-proposing")
+    p_pr_tr_rec.add_argument("--defer-until", default="", help="ISO date/timestamp (e.g. 2027-01-05) for scheduled rechecks")
+    p_pr_tr_rec.set_defaults(func=cmd_proactive)
+    p_pr_tr_clr = pr_tr_sub.add_parser("clear", help="Clear a recorded bead triage verdict")
+    p_pr_tr_clr.add_argument("--repo", required=True)
+    p_pr_tr_clr.add_argument("--issue", required=True)
+    p_pr_tr_clr.set_defaults(func=cmd_proactive)
+
+    p_bd = sub.add_parser("bead", help="Inspect, label, or close Beads issues (supports --on <machine>)")
+    bd_sub = p_bd.add_subparsers(dest="bead_cmd", required=True)
+    p_bd_ins = bd_sub.add_parser("inspect", help="Read-only inspection of a bead plus recent git log and duplicate check")
+    p_bd_ins.add_argument("--repo", required=True, help="Local repository path")
+    p_bd_ins.add_argument("issue_id", help="Bead issue ID")
+    p_bd_ins.add_argument("--grep", default="", help="Optional grep pattern inside the repo")
+    p_bd_ins.add_argument("--commits", type=int, default=15, help="Recent commit count")
+    p_bd_ins.add_argument("--json", action="store_true", default=True)
+    p_bd_ins.set_defaults(func=cmd_bead)
+    p_bd_cls = bd_sub.add_parser("close", help="Close a verified stale/duplicate/completed bead")
+    p_bd_cls.add_argument("--repo", required=True, help="Local repository path")
+    p_bd_cls.add_argument("issue_id", help="Bead issue ID")
+    p_bd_cls.add_argument("--reason", required=True, help="Verified closure reason with evidence")
+    p_bd_cls.add_argument("--no-push", action="store_true", help="Skip best-effort bd dolt push")
+    p_bd_cls.set_defaults(func=cmd_bead)
+    p_bd_lbl = bd_sub.add_parser("label", help="Add or remove labels on a bead")
+    p_bd_lbl.add_argument("--repo", required=True, help="Local repository path")
+    p_bd_lbl.add_argument("issue_id", help="Bead issue ID")
+    p_bd_lbl.add_argument("--add", action="append", default=None, help="Label to add (repeatable)")
+    p_bd_lbl.add_argument("--remove", action="append", default=None, help="Label to remove (repeatable)")
+    p_bd_lbl.add_argument("--no-push", action="store_true", help="Skip best-effort bd dolt push")
+    p_bd_lbl.set_defaults(func=cmd_bead)
 
     p_kw = sub.add_parser("kube-watch", help="Watch Kubernetes alerts, CVE triage levers, and Forgejo Renovate PRs")
     kw_sub = p_kw.add_subparsers(dest="kube_watch_cmd", required=True)

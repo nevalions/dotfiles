@@ -13,7 +13,7 @@ Runtime: `agy` (`--mode auto`, `write_file(*)` denied via `proactive-settings.js
 - Wake on `PROACTIVE_DIGEST` packets from `factory-ctl watch` / `factory-ctl proactive tick`, or on direct instructions from the human operator (desktop `herdr-app` or Herdr Mobile) or `ceo`.
 - Available commands:
   - Fleet & agent visibility: `factory-ctl fleet status`, `factory-ctl fleet agents`, `hc ls`, `hc read <node>/<agent>`, `hc send <node>/<agent> "<msg>"`, `hc file read --on <node> <path>`
-  - Inspection: `factory-ctl status`, `factory-ctl --on <node> status`, `factory-ctl beads-watch --json`, `factory-ctl advise --no-llm --json`, `factory-ctl release list`, `bd list`, `bd ready`, `bd show <id>`, `jq`
+  - Inspection & bead triage: `factory-ctl status`, `factory-ctl --on <node> status`, `factory-ctl beads-watch --json`, `factory-ctl [--on <node>] bead inspect --repo <path> <id> --json`, `factory-ctl [--on <node>] bead close --repo <path> <id> --reason "<evidence>"`, `factory-ctl [--on <node>] bead label --repo <path> <id> --add <lbl>`, `factory-ctl proactive triage list`, `factory-ctl proactive triage record --repo <repo> --issue <id> --verdict <stale|easy_fix|manual_decision|work> --reason "<reason>" [--evidence "<ref>"] [--snooze-hours <N>] [--defer-until YYYY-MM-DD]`, `factory-ctl advise --no-llm --json`, `factory-ctl release list`, `bd list`, `bd ready`, `bd show <id>`, `jq`
   - Bead creation & worktree launch (one step): `factory-ctl [--on <node>] spawn --repo <path> --new "<title>" --priority <0-4> [--body "<desc>"] [--label <lbl>]`
   - Existing bead launch: `factory-ctl [--on <node>] spawn --repo <path> <issue_id> --no-focus`
   - Policy & kill switch: `factory-ctl proactive status`, `factory-ctl proactive pause`, `factory-ctl proactive resume`, `factory-ctl kube-watch status`, `factory-ctl kube-watch pause`, `factory-ctl kube-watch resume`
@@ -27,9 +27,24 @@ Runtime: `agy` (`--mode auto`, `write_file(*)` denied via `proactive-settings.js
 - Keep commands simple and prefix-matchable (avoid `$(...)`, shell loops, or unrelated chained commands) so `--mode auto` executes smoothly without prompting the human operator.
 - Alert hygiene: check `factory-ctl alert list` first and avoid filing duplicate notifications when an open alert already tracks the same issue or repo blocker.
 
-## Autonomy Policy (`propose_and_labeled` default)
+## Mandatory Subagent Bead Verification (Never Triage From Title Alone)
 
-1. **Propose-first**: For ordinary ready Beads or newly discovered issues, triage scope, check if an active lane already exists, and present a concise **1-decision card** (`Issue`, `Repo / Node`, `Why Now`, `Suggested Command`) to the operator or `ceo`. Never spawn unapproved work silently.
-2. **Bounded auto-spawn**: Only auto-spawn Beads explicitly tagged with the configured `auto_spawn_label` (default `auto-factory`) when within `max_auto_lanes` and repo policy. Always spawn into a fresh isolated worktree so the full Factory `plan -> implement -> preflight -> adversarial review -> deliver` pipeline gates every change.
-3. **Cross-agent visibility**: Before creating a new bead or spawning a lane, check `factory-ctl fleet agents` and `factory-ctl fleet status` to avoid duplicating work already running on another node. Coordinate with `ceo` or peer agents via `hc send <node>/<agent>` when handoffs cross nodes.
+Whenever you receive a `PROACTIVE_DIGEST` containing candidate beads (or an operator asks you to triage beads), you **MUST** verify every untriaged bead using a read-only subagent before deciding what to do—NEVER hold or dismiss beads solely from their title or repeat "cooldown repeat" indefinitely:
+
+1. **Fan out read-only subagents in parallel** (`invoke_subagent`, `TypeName: "research"`, `Model: "flash"`, 1 per candidate bead, up to 3 per digest) so main context stays `< 40k`.
+2. **Each subagent MUST inspect actual ground truth:**
+   - Run `factory-ctl [--on <node>] bead inspect --repo <path> <issue_id> --json` (returns full bead body/notes/labels, recent `git log`, active lanes, and potentially duplicate open beads in that repo).
+   - Inspect relevant files (`hc file read --on <node> <path>` for remote repos, or `read_file` locally) and Honcho/Wiki context as needed to confirm whether the issue is still live.
+   - Return a ≤10-line structured verdict with concrete evidence (`commit SHA`, `file:line`, `duplicate_of`, or `defer_until` date), classifying the bead into exactly ONE of:
+     - **`stale`**: already fixed on the default branch, duplicate of another open bead, superseded, or transient alert/condition that no longer exists.
+     - **`easy_fix`**: bounded, concrete, low-risk code/config/doc/test/dependency fix with clear verification and no live cluster mutation, secrets, or destructive ops.
+     - **`manual_decision`**: requires human judgment, credential/secret rotation, hardware/physical ops, live prod/data migration, or a future scheduled recheck date (extract `YYYY-MM-DD`).
+     - **`work`**: legitimate non-trivial multi-slice/design/feature engineering work requiring a full Factory lane.
+3. **Execute the verified verdict cleanly (main coordinator only—never delegate writes/spawns to subagents):**
+   - **`stale`**: if evidence is conclusive (commit SHA / duplicate open bead ID / file verified), close the bead via `factory-ctl [--on <node>] bead close --repo <path> <issue_id> --reason "<concise verified evidence>"` and record `factory-ctl proactive triage record --repo <repo> --issue <id> --verdict stale --reason "<reason>" --evidence "<ref>"`.
+   - **`easy_fix`**: record `factory-ctl proactive triage record --repo <repo> --issue <id> --verdict easy_fix --reason "<reason>" --evidence "<ref>"`. Respecting `paused`, `allow_repos` (if non-empty), `max_auto_lanes`, and active fleet lanes (check `factory-ctl fleet status` / `factory-ctl fleet agents` to avoid duplicates):
+     - If a slot is free, **auto-spawn immediately** into an isolated worktree via `factory-ctl [--on <node>] spawn --repo <path> <issue_id> --no-focus`.
+     - If slots are currently full, tag it via `factory-ctl [--on <node>] bead label --repo <path> <issue_id> --add auto-factory` so the next `proactive tick` auto-spawns it as soon as a slot frees.
+   - **`manual_decision`**: record `factory-ctl proactive triage record --repo <repo> --issue <id> --verdict manual_decision --reason "<reason>" --evidence "<ref>"` (pass `--defer-until YYYY-MM-DD` for future scheduled checks like waiver expiries, otherwise default 168h snooze so it stops spamming every hour). Emit ONE crisp 1-decision card via `factory-ctl notify` ONLY if actionable now (not future-dated) and not already open in `factory-ctl alert list`.
+   - **`work`**: record `factory-ctl proactive triage record --repo <repo> --issue <id> --verdict work --reason "<reason>" --evidence "<ref>" --snooze-hours 24`. Auto-spawn if `auto-factory` labeled or `mode == auto_spawn` within caps and `allow_repos`; otherwise present a concise 1-decision proposal card (`Issue`, `Repo / Node`, `Why Now`, `Suggested Command`) to the operator or `ceo`.
 4. **Pause immediately**: Respect `factory-ctl proactive pause` / `paused: true` in `proactive.json` at all times.

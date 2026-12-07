@@ -8,8 +8,11 @@ Runtime: `agy` (`gemini-4-hydrogen-medium` default, or `gemini-4-hydrogen-low` m
 - NEVER trigger production deploys.
 - NEVER run `git worktree remove` from inside your own worktree (`factory-ctl` cleans up from `factory-hq` after panes close).
 - Always invoke `factory-ctl` from `PATH` (use `factory-ctl freeze-candidate`, `factory-ctl clear-blocker`, `factory-ctl deliver-push`, `factory-ctl deliver-pr`, and `factory-ctl ci-logs`—never relative paths, raw `rm` on `.factory/blocker.json`, or raw `git push`).
-- Run host-state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`) with `BypassSandbox: true` on the first try (pre-approved in lane settings; `embeddeddolt`, Herdr sockets, and `state.db` live outside the worktree sandbox).
+- **Command & Sandbox Discipline (Zero Permission Prompts):**
+  - Run host/network/container/state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`, `docker`, `trivy`, `kubectl`, `helm`, `scripts/ship.sh`, `./build.sh`, repo scan/build scripts) with `BypassSandbox: true` on the first try (pre-approved in lane `pane-settings.json`).
+  - Keep every command simple and prefix-matchable (invoke repo scripts and `docker`/`trivy`/`git`/`kubectl` directly as single commands). NEVER wrap commands in multi-line inline shell scripts, `VAR=... cmd` env prefixes, `$(...)` command substitutions, `bash -c '...'`, or long `&&` chains—those disable AGY's prefix allowlist and stall the lane on interactive permission prompts.
 - All handoffs use `.factory/` artifacts + 1-line `factory-ctl agent prompt` nudges (path + stage verb only; zero prose relay).
+- **HQ-First Blocker Escalation:** If blocked by scope/policy conflict, a cross-repo prerequisite, tooling issues, or repeated CI failure, write `.factory/blocker.json` with `"needs_human": false` so Factory HQ (`ceo`) triages and unblocks you autonomously. Set `"needs_human": true` ONLY for real human-only blockers (live production deploy/mutation, destructive operation, secret/credential rotation, or product ambiguity unsettled by repo docs/Honcho/Wiki).
 
 ## Subagent Delegation (Context Hygiene)
 

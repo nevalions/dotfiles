@@ -9094,6 +9094,60 @@ class TestIntakeAlerting(unittest.TestCase):
             self.assertEqual(await_lane.status, "AWAIT_INTAKE")
             self.assertEqual(await_lane.blocker_summary, "Specific intake question from agent")
 
+    def test_progress_stall_cleared_on_stage_transition_and_ignored_when_working(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="factory-prog-clear-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, _herdr = self._make_ctl(base)
+
+            lane = ctl.spawn(repo, "prog-1", title="Fix progress", lanes_opt="2", worktree_base_dir=wt_dir)
+            fdir = factory_dir(lane.worktree_path)
+            old_ts = time.time() - 3600.0
+            (fdir / "progress.json").write_text(
+                json.dumps({
+                    "phase": "plan_ready",
+                    "status": "running",
+                    "current_target": "build-prog-1",
+                    "completed": 1,
+                    "total": 1,
+                    "heartbeat_ttl_s": 300,
+                    "updated_at": old_ts,
+                }),
+                encoding="utf-8",
+            )
+            (fdir / "plan.md").write_text("# Plan\n", encoding="utf-8")
+            moved = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle"})
+            self.assertEqual(moved.stage, "implement")
+            self.assertFalse((fdir / "progress.json").exists())
+
+            still_running = ctl.process_lane(moved, agent_statuses={lane.build_pane: "working"})
+            self.assertEqual(still_running.status, "RUN")
+            self.assertEqual(still_running.ceo_wakes, 0)
+
+    def test_blocked_pane_packet_names_actual_blocked_pane(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-blk-pane-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+
+            lane = ctl.spawn(repo, "blk-1", title="Fix block", lanes_opt="2", worktree_base_dir=wt_dir)
+            ledger.update_lane(lane.lane_id, stage="implement", status="RUN")
+            cur = ledger.get_lane(lane.lane_id)
+            assert cur is not None
+
+            updated = ctl.process_lane(cur, agent_statuses={cur.build_pane: "blocked"})
+            self.assertEqual(updated.status, "NEEDS_CEO")
+            ceo_prompts = [c[1][1] for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertTrue(ceo_prompts)
+            self.assertIn(f'"blocked_pane": "build-{cur.lane_id}"', ceo_prompts[-1])
+            self.assertIn('"needs_human": false', ceo_prompts[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,9 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 - NEVER edit, create, or delete repository source code. Only write `.factory/plan.md`, `.factory/review.md`, `.factory/blocker.json`, `.factory/intake_questions.json`, `clarified_brief` updates in `.factory/task.json`, `.factory/closeout.json`, `.factory/bead_closed.json`, and (at closeout) authorized Wiki `RW/` + Honcho memory.
 - All handoffs use `.factory/` artifacts + 1-line `factory-ctl agent prompt` nudges (path + stage verb only; zero prose relay).
 - Always invoke `factory-ctl` from `PATH` (never relative paths).
-- Run host-state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`) with `BypassSandbox: true` on the first try (pre-approved in lane settings; `embeddeddolt`, Herdr sockets, and `state.db` live outside the worktree sandbox).
+- **Command & Sandbox Discipline (Zero Permission Prompts):**
+  - Run host/network/container/state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`, `docker`, `trivy`, `kubectl`) with `BypassSandbox: true` on the first try (pre-approved in lane `pane-settings.json`).
+  - Keep commands simple and prefix-matchable (no multi-line inline shell blobs, `VAR=...` prefixes, `$(...)`, `bash -c '...'`, or chained compound commands that defeat AGY's prefix allowlist).
 
 ## Subagent Delegation (Context Hygiene)
 
@@ -20,8 +22,9 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 ## 1. Plan Stage
 
 - Read `.factory/task.json` (goal, issue ID, base revision, repo policy, spawn mode).
-- **Intake check (2-pane mode):** If `lanes == 2` and `.factory/task.json` has no `clarified_brief` and the title/body is terse, temporary, or missing clear scope/acceptance criteria, ask the user 2-4 crisp clarifying questions first: write `.factory/intake_questions.json` (`{"stage": "plan", "summary": "<1-line summary>", "questions": ["..."]}`) and run `factory-ctl notify "Intake questions: <lane_id>" --body "<1-line summary>" --lane <lane_id> --escalate --sound request` before pausing. Record answers under `clarified_brief` in `.factory/task.json` and append to Beads (`bd update <id> --append-notes`) before planning. On a hard intake blocker (e.g., wrong target repo, missing prerequisites), write `.factory/blocker.json` (`"needs_human": true`) and run `factory-ctl notify "Intake blocked: <lane_id>" --body "<root failure>" --lane <lane_id> --escalate --sound request`.
-- Query Honcho (`honcho_context` / `honcho_search`) for standing user/repo decisions and inspect `/home/linroot/vault/linroot-wiki-code/RW/index.md` read-only.
+- **Intake check (autonomous-first, HQ before human):** Query Honcho (`honcho_context` / `honcho_search`), `/home/linroot/vault/linroot-wiki-code/RW/index.md`, and repo docs (`AGENTS.md` / `CLAUDE.md`) FIRST. If `.factory/task.json` + Bead details + repo docs/Honcho/Wiki already provide concrete scope (including Renovate, CVE, bugfix, `auto-factory`, or routine maintenance tasks), proceed directly to planning WITHOUT pausing for user intake.
+  - For cross-repo prerequisites (e.g., needing a `ci-images` base rebuild before `kube-lvl47`), policy questions, or recoverable blockers, ask **Factory HQ (`ceo`) FIRST** by writing `.factory/blocker.json` with `"needs_human": false` (do NOT notify the user directly).
+  - Pause for human input ONLY on real human-only blockers: truly placeholder/vague product requirements unsettled by Honcho/Wiki/repo docs (`lanes == 2` without `clarified_brief` -> write `.factory/intake_questions.json` with `{"stage": "plan", "summary": "<1-line summary>", "questions": ["..."]}` and run `factory-ctl notify "Intake questions: <lane_id>" --body "<1-line summary>" --lane <lane_id> --escalate --sound request`), or hard unrecoverable external blockers (`blocker.json` with `"needs_human": true`). Record any user answers under `clarified_brief` in `.factory/task.json` and append to Beads (`bd update <id> --append-notes`) before planning.
 - Write exact file-level `.factory/plan.md` containing:
   - **Manifest:** exact source-to-destination file edits/creations/deletions.
   - **Invariants:** behavioral, schema, and boundary invariants that must hold.
@@ -62,6 +65,7 @@ When blocked at intake or review, write a compact JSON file with exact keys:
   "options": ["<option A>", "<option B>"],
   "recommended": "<option>",
   "risk": "<concise risk>",
-  "needs_human": true
+  "needs_human": false
 }
 ```
+Set `"needs_human": false` by default so Factory HQ (`ceo`) triages and resolves policy, scope, or cross-repo blockers first. Use `"needs_human": true` ONLY for real human-only decisions (product ambiguity unsettled by Honcho/Wiki/docs, live prod deploy/mutation, destructive op, or secret rotation).

@@ -671,11 +671,15 @@ def collect_cve_triage_signals(
     return signals, any_ok, errors
 
 
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+
+
 def classify_semver_delta(title: str, body: str = "") -> str:
     """Deterministically classify a Renovate PR into digest/patch/minor/major/unknown."""
-    text = f"{title}\n{body[:2000]}"
+    raw_text = f"{title}\n{body[:3000]}"
     if _DIGEST_RE.search(title) or "update digest" in title.lower():
         return "digest"
+    text = _MD_LINK_RE.sub(r"\1", raw_text).replace("`", "")
     m = _TO_VERSION_RE.search(text)
     if not m:
         return "unknown"
@@ -1279,7 +1283,7 @@ class KubeWatcher:
         active_issue_ids = {ln.issue_id for ln in active_lanes}
 
         open_beads_by_repo: dict[str, dict[str, BeadIssue]] = {}
-        open_titles_by_repo: dict[str, set[str]] = {}
+        open_titles_by_repo: dict[str, dict[str, str]] = {}
         pulled_repos: set[str] = set()
         dirty_dolt_repos: set[str] = set()
 
@@ -1291,7 +1295,7 @@ class KubeWatcher:
                 _best_effort_dolt_sync(Path(repo_root), "pull")
             issues, _err = self._list_open_beads(repo_root)
             open_beads_by_repo[repo_root] = {b.id: b for b in issues}
-            open_titles_by_repo[repo_root] = {b.title.strip().lower() for b in issues}
+            open_titles_by_repo[repo_root] = {b.title.strip().lower(): b.id for b in issues}
 
         created: list[dict[str, Any]] = []
         updated: list[dict[str, Any]] = []
@@ -1308,7 +1312,6 @@ class KubeWatcher:
 
             already_tracked_open = (
                 existing is not None
-                and existing.status == "open"
                 and (
                     (existing.bead_id and existing.bead_id in repo_open_beads)
                     or (existing.bead_id and existing.bead_id in active_issue_ids)
@@ -1343,8 +1346,26 @@ class KubeWatcher:
                 updated.append({"fingerprint": signal.fingerprint, "bead_id": existing.bead_id, "action": "deduped"})
                 continue
 
-            if existing is None and signal.title.strip().lower() in open_titles_by_repo[signal.repo_root]:
-                updated.append({"fingerprint": signal.fingerprint, "bead_id": "", "action": "title_deduped"})
+            existing_title_bead = open_titles_by_repo[signal.repo_root].get(signal.title.strip().lower(), "")
+            if not already_tracked_open and existing_title_bead:
+                if not dry_run:
+                    self.ledger.upsert_kube_watch_item(
+                        fingerprint=signal.fingerprint,
+                        source_type=signal.source_type,
+                        cluster=signal.cluster,
+                        repo_name=signal.repo_name,
+                        repo_root=signal.repo_root,
+                        title=signal.title,
+                        severity=signal.severity,
+                        bead_id=existing_title_bead,
+                        pr_number=signal.pr_number,
+                        head_sha=signal.head_sha,
+                        triage_action=existing.triage_action if existing is not None else signal.deterministic_action,
+                        status="open",
+                        meta={**(existing.meta if existing is not None else {}), "last_summary": signal.summary},
+                        now=now,
+                    )
+                updated.append({"fingerprint": signal.fingerprint, "bead_id": existing_title_bead, "action": "title_deduped"})
                 continue
 
             if len(created) >= cfg.max_beads_per_tick and not already_tracked_open:
@@ -1409,7 +1430,7 @@ class KubeWatcher:
                     )
                     bead_id = created_issue.id
                     repo_open_beads[bead_id] = created_issue
-                    open_titles_by_repo[signal.repo_root].add(created_issue.title.strip().lower())
+                    open_titles_by_repo[signal.repo_root][created_issue.title.strip().lower()] = bead_id
                     dirty_dolt_repos.add(signal.repo_root)
                 except Exception as exc:
                     errors.append(f"create_bead:{signal.fingerprint}:{exc}")
