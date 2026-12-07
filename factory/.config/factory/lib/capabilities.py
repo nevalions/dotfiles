@@ -1,0 +1,602 @@
+"""Host and per-repository capability probing for Master HQ fallback execution."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlparse
+
+from .beads import discover_local_bead_repos
+from .herdr_backends import _probe_hc
+from .repo_policy import RepoPolicy, effective_delivery_mode, resolve_repo_policy
+
+DEFAULT_MIN_FREE_RAM_GB = 3.0
+DEFAULT_MIN_FREE_DISK_GB = 10.0
+
+DEFAULT_PROBE_TOOLS: tuple[str, ...] = (
+    "agy",
+    "git",
+    "bd",
+    "hc",
+    "python3",
+    "node",
+    "npm",
+    "uv",
+    "stow",
+    "stylua",
+    "docker",
+    "kubectl",
+    "helm",
+    "flux",
+    "ansible-playbook",
+    "go",
+    "cargo",
+    "gh",
+)
+
+CORE_HOST_TOOLS: tuple[str, ...] = ("agy", "git", "bd")
+
+DEFAULT_REPO_REQUIREMENTS: dict[str, dict[str, Any]] = {
+    "dotfiles": {
+        "required_tools": ("python3", "stow"),
+        "optional_tools": ("stylua",),
+    },
+    "kube-lvl47": {
+        "required_tools": ("python3",),
+        "optional_tools": ("kubectl", "helm", "flux", "docker"),
+    },
+    "ci-images": {
+        "required_tools": (),
+        "optional_tools": ("docker",),
+        "require_docker_unless_ci": True,
+    },
+    "ansible": {
+        "required_tools": ("ansible-playbook",),
+        "optional_tools": (),
+    },
+}
+
+
+@dataclass(frozen=True)
+class HostCapabilities:
+    """Deterministic host-level runtime and resource readiness snapshot."""
+
+    host_name: str
+    capable: bool
+    reasons: tuple[str, ...]
+    hc_reachable: bool
+    tools: dict[str, bool]
+    free_ram_gb: float | None
+    free_disk_gb: float | None
+    cpu_count: int
+    forgejo_token_present: bool
+    kube_contexts: tuple[str, ...]
+    kube_watch_ready: dict[str, bool]
+    min_free_ram_gb: float = DEFAULT_MIN_FREE_RAM_GB
+    min_free_disk_gb: float = DEFAULT_MIN_FREE_DISK_GB
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class RepoCapability:
+    """Deterministic per-repository execution and delivery readiness verdict."""
+
+    repo_name: str
+    repo_path: str
+    capable: bool
+    reasons: tuple[str, ...]
+    delivery_style: str = ""
+    has_ci: bool = False
+    has_beads: bool = False
+    remote_url: str = ""
+    remote_host: str = ""
+    missing_tools: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def read_available_ram_gb(meminfo_path: Path = Path("/proc/meminfo")) -> float | None:
+    """Return available system memory in GiB from `/proc/meminfo`, or None if unavailable."""
+    try:
+        text = meminfo_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    avail_kb: int | None = None
+    free_kb: int | None = None
+    for line in text.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                avail_kb = int(parts[1])
+                break
+        elif line.startswith("MemFree:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                free_kb = int(parts[1])
+    chosen = avail_kb if avail_kb is not None else free_kb
+    if chosen is None:
+        return None
+    return round(chosen / (1024.0 * 1024.0), 2)
+
+
+def read_free_disk_gb(path: Path | None = None) -> float | None:
+    """Return free disk space in GiB for `path` (or `~/.herdr/worktrees` / home)."""
+    target = path or (Path.home() / ".herdr" / "worktrees")
+    probe = target
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        usage = shutil.disk_usage(probe)
+    except OSError:
+        return None
+    return round(usage.free / (1024.0 ** 3), 2)
+
+
+def has_forgejo_token(
+    *,
+    token_file: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when `FORGEJO_TOKEN` or `~/.config/forgejo/token` is present and non-empty."""
+    active_env = os.environ if env is None else env
+    if active_env.get("FORGEJO_TOKEN", "").strip():
+        return True
+    path = token_file or (Path.home() / ".config" / "forgejo" / "token")
+    try:
+        return bool(path.read_text(encoding="utf-8").strip())
+    except OSError:
+        return False
+
+
+def list_kube_contexts(
+    *,
+    kubectl_binary: str = "kubectl",
+    which_fn: Callable[[str], str | None] | None = None,
+    run_fn: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[str, ...]:
+    """List configured kubectl context names without contacting clusters."""
+    finder = which_fn or shutil.which
+    if not finder(kubectl_binary):
+        return ()
+    try:
+        if run_fn is not None:
+            proc = run_fn([kubectl_binary, "config", "get-contexts", "-o", "name"], 3.0)
+        else:
+            proc = subprocess.run(
+                [kubectl_binary, "config", "get-contexts", "-o", "name"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    if proc.returncode != 0:
+        return ()
+    return tuple(line.strip() for line in (proc.stdout or "").splitlines() if line.strip())
+
+
+def _parse_remote_host_and_scheme(remote_url: str) -> tuple[str, str]:
+    url = (remote_url or "").strip()
+    if not url:
+        return ("", "")
+    if "://" in url:
+        parsed = urlparse(url)
+        return ((parsed.scheme or "").lower(), (parsed.hostname or "").lower())
+    if ":" in url and not url.startswith("/"):
+        head = url.split(":", 1)[0]
+        host = head.split("@", 1)[-1].lower()
+        return ("ssh", host)
+    return ("local", "")
+
+
+def _check_https_git_auth(
+    remote_url: str,
+    remote_host: str,
+    *,
+    repo_path: Path,
+    forgejo_token_present: bool,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    parsed = urlparse(remote_url)
+    if parsed.username and parsed.password:
+        return True
+    if forgejo_token_present and remote_host and remote_host != "github.com":
+        return True
+    active_env = dict(os.environ if env is None else env)
+    active_env["GIT_TERMINAL_PROMPT"] = "0"
+    active_env["GCM_INTERACTIVE"] = "never"
+    fill_input = f"protocol={parsed.scheme or 'https'}\nhost={remote_host}\n"
+    if parsed.path:
+        fill_input += f"path={parsed.path.lstrip('/')}\n"
+    fill_input += "\n"
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_path), "credential", "fill"],
+            input=fill_input,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            env=active_env,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    fields: dict[str, str] = {}
+    for line in (proc.stdout or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            fields[k.strip()] = v.strip()
+    return bool(fields.get("password"))
+
+
+def _check_ssh_git_auth(
+    remote_host: str,
+    *,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    active_env = os.environ if env is None else env
+    if active_env.get("SSH_AUTH_SOCK", "").strip():
+        try:
+            proc = subprocess.run(
+                ["ssh-add", "-l"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0 and (proc.stdout or "").strip():
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    base_home = (home or Path.home()).expanduser()
+    ssh_dir = base_home / ".ssh"
+    if remote_host and shutil.which("ssh"):
+        try:
+            proc = subprocess.run(
+                ["ssh", "-G", remote_host],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in (proc.stdout or "").splitlines():
+                    if line.lower().startswith("identityfile "):
+                        raw_id = line.split(" ", 1)[1].strip()
+                        cand = Path(raw_id).expanduser()
+                        if cand.is_file():
+                            return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    for key_name in ("id_ed25519", "id_rsa", "id_ecdsa"):
+        if (ssh_dir / key_name).is_file():
+            return True
+    return False
+
+
+def check_git_push_auth(
+    repo_path: Path,
+    remote_url: str,
+    *,
+    forgejo_token_present: bool = False,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Non-interactively determine whether `repo_path` has push auth for `remote_url`."""
+    scheme, host = _parse_remote_host_and_scheme(remote_url)
+    if not scheme or scheme == "local":
+        return (True, "")
+    if scheme in ("http", "https"):
+        if _check_https_git_auth(
+            remote_url,
+            host,
+            repo_path=repo_path,
+            forgejo_token_present=forgejo_token_present,
+            env=env,
+        ):
+            return (True, "")
+        return (False, "missing_git_push_auth")
+    if scheme == "ssh":
+        if _check_ssh_git_auth(host, home=home, env=env):
+            return (True, "")
+        return (False, "missing_git_push_auth")
+    return (True, "")
+
+
+def has_remote_factory_branch(repo_path: str | Path, issue_id: str) -> bool:
+    """Return True if local git remote-tracking refs already contain `origin/factory/<slug>`."""
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in (issue_id or "").strip().lower()).strip("-")
+    if not cleaned:
+        return False
+    ref = f"refs/remotes/origin/factory/{cleaned}"
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(Path(repo_path).expanduser()), "show-ref", "--verify", "--quiet", ref],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def probe_host_capabilities(
+    *,
+    host_name: str = "",
+    hc_binary: str = "hc",
+    min_free_ram_gb: float = DEFAULT_MIN_FREE_RAM_GB,
+    min_free_disk_gb: float = DEFAULT_MIN_FREE_DISK_GB,
+    worktrees_dir: Path | None = None,
+    kube_repo: Path | None = None,
+    token_file: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    hc_probe_fn: Callable[[str], bool] | None = None,
+    ram_gb_fn: Callable[[], float | None] | None = None,
+    disk_gb_fn: Callable[[Path | None], float | None] | None = None,
+    kube_contexts_fn: Callable[[], Sequence[str]] | None = None,
+) -> HostCapabilities:
+    """Probe local host runtime, tools, resources, and credentials for Master fallback."""
+    finder = which_fn or shutil.which
+    tools: dict[str, bool] = {tool: bool(finder(tool)) for tool in DEFAULT_PROBE_TOOLS}
+    hc_ok = bool(hc_probe_fn(hc_binary)) if hc_probe_fn is not None else _probe_hc(hc_binary)
+    free_ram = ram_gb_fn() if ram_gb_fn is not None else read_available_ram_gb()
+    free_disk = disk_gb_fn(worktrees_dir) if disk_gb_fn is not None else read_free_disk_gb(worktrees_dir)
+    forgejo_ok = has_forgejo_token(token_file=token_file, env=env)
+    contexts = tuple(kube_contexts_fn()) if kube_contexts_fn is not None else list_kube_contexts(which_fn=finder)
+    cpu_count = os.cpu_count() or 1
+
+    reasons: list[str] = []
+    for tool in CORE_HOST_TOOLS:
+        if not tools.get(tool):
+            reasons.append(f"missing_tool:{tool}")
+    if not hc_ok:
+        reasons.append("hc_unreachable")
+    if free_ram is not None and min_free_ram_gb > 0 and free_ram < min_free_ram_gb:
+        reasons.append(f"low_ram:{free_ram:.1f}gb<{min_free_ram_gb:.1f}gb")
+    if free_disk is not None and min_free_disk_gb > 0 and free_disk < min_free_disk_gb:
+        reasons.append(f"low_disk:{free_disk:.1f}gb<{min_free_disk_gb:.1f}gb")
+
+    kube_root = (kube_repo or (Path.home() / "code" / "kube-lvl47")).expanduser()
+    has_cve_script = (kube_root / "scripts" / "cve-triage.py").is_file()
+    kube_watch_ready = {
+        "alerts": bool(tools.get("kubectl") and contexts),
+        "renovate": bool(forgejo_ok),
+        "cves": bool(tools.get("python3") and has_cve_script and (tools.get("kubectl") and contexts)),
+    }
+
+    return HostCapabilities(
+        host_name=host_name.strip() or socket.gethostname(),
+        capable=len(reasons) == 0,
+        reasons=tuple(reasons),
+        hc_reachable=hc_ok,
+        tools=tools,
+        free_ram_gb=free_ram,
+        free_disk_gb=free_disk,
+        cpu_count=cpu_count,
+        forgejo_token_present=forgejo_ok,
+        kube_contexts=contexts,
+        kube_watch_ready=kube_watch_ready,
+        min_free_ram_gb=min_free_ram_gb,
+        min_free_disk_gb=min_free_disk_gb,
+    )
+
+
+def _git_origin_url(repo_path: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_path), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def check_repo_capability(
+    repo_path: str | Path,
+    host_caps: HostCapabilities,
+    *,
+    requested_mode: str = "auto",
+    repo_requirements: Mapping[str, Mapping[str, Any]] | None = None,
+    policy_resolver: Callable[[str | Path], RepoPolicy] | None = None,
+    git_auth_fn: Callable[[Path, str, bool], tuple[bool, str]] | None = None,
+    require_beads: bool = True,
+) -> RepoCapability:
+    """Check whether `host_caps` can execute and deliver Factory lanes for `repo_path`."""
+    raw_path = Path(repo_path).expanduser()
+    try:
+        resolved = raw_path.resolve()
+    except OSError:
+        resolved = raw_path
+    repo_name = resolved.name or str(resolved)
+    reasons: list[str] = list(host_caps.reasons)
+
+    if not resolved.is_dir():
+        if "missing_repo" not in reasons:
+            reasons.append("missing_repo")
+        return RepoCapability(
+            repo_name=repo_name,
+            repo_path=str(resolved),
+            capable=False,
+            reasons=tuple(reasons),
+        )
+
+    beads_dir = resolved / ".beads"
+    has_beads = beads_dir.is_dir() and not (beads_dir / "redirect").is_file()
+    if require_beads and not has_beads:
+        reasons.append("missing_beads")
+
+    resolver = policy_resolver or resolve_repo_policy
+    try:
+        policy = resolver(resolved)
+    except Exception:
+        reasons.append("not_a_git_repo")
+        return RepoCapability(
+            repo_name=repo_name,
+            repo_path=str(resolved),
+            capable=False,
+            reasons=tuple(reasons),
+            has_beads=has_beads,
+        )
+
+    repo_name = policy.repo_name or repo_name
+    delivery_mode = effective_delivery_mode(policy, requested_mode)
+    remote_url = _git_origin_url(resolved)
+    _scheme, remote_host = _parse_remote_host_and_scheme(remote_url)
+
+    if delivery_mode not in ("local-only", "commit-only"):
+        if policy.delivery_style == "pr_ci":
+            if remote_host and remote_host != "github.com":
+                if not host_caps.forgejo_token_present:
+                    reasons.append("missing_forgejo_token")
+            elif remote_host == "github.com":
+                if not host_caps.tools.get("gh"):
+                    reasons.append("missing_tool:gh")
+        if remote_url:
+            if git_auth_fn is not None:
+                auth_ok, auth_reason = git_auth_fn(resolved, remote_url, host_caps.forgejo_token_present)
+            else:
+                auth_ok, auth_reason = check_git_push_auth(
+                    resolved,
+                    remote_url,
+                    forgejo_token_present=host_caps.forgejo_token_present,
+                )
+            if not auth_ok:
+                reasons.append(auth_reason or "missing_git_push_auth")
+
+    merged_reqs: dict[str, Mapping[str, Any]] = dict(DEFAULT_REPO_REQUIREMENTS)
+    if repo_requirements:
+        for k, v in repo_requirements.items():
+            if isinstance(v, Mapping):
+                merged_reqs[str(k)] = v
+
+    req = merged_reqs.get(repo_name) or {}
+    missing_tools: list[str] = []
+    for tool in req.get("required_tools") or ():
+        tool_name = str(tool).strip()
+        if tool_name and not host_caps.tools.get(tool_name, False):
+            missing_tools.append(tool_name)
+            reasons.append(f"missing_tool:{tool_name}")
+
+    if req.get("require_docker_unless_ci") and not policy.has_ci and not host_caps.tools.get("docker", False):
+        if "docker" not in missing_tools:
+            missing_tools.append("docker")
+        reasons.append("missing_tool:docker")
+
+    deduped_reasons = tuple(dict.fromkeys(reasons))
+    return RepoCapability(
+        repo_name=repo_name,
+        repo_path=str(resolved),
+        capable=len(deduped_reasons) == 0,
+        reasons=deduped_reasons,
+        delivery_style=policy.delivery_style,
+        has_ci=policy.has_ci,
+        has_beads=has_beads,
+        remote_url=remote_url,
+        remote_host=remote_host,
+        missing_tools=tuple(missing_tools),
+    )
+
+
+def _resolve_repo_hint(entry: str, home: Path | None = None) -> Path:
+    base_home = (home or Path.home()).expanduser()
+    raw = str(entry or "").strip()
+    if "/" in raw or raw.startswith("~") or raw.startswith("."):
+        return Path(raw).expanduser()
+    if raw in ("dotfiles", "ansible"):
+        return base_home / raw
+    return base_home / "code" / raw
+
+
+def evaluate_local_repo_capabilities(
+    host_caps: HostCapabilities,
+    *,
+    repos: Sequence[str | Path] | None = None,
+    extra_repos: Sequence[str | Path] = (),
+    repo_requirements: Mapping[str, Mapping[str, Any]] | None = None,
+    policy_resolver: Callable[[str | Path], RepoPolicy] | None = None,
+    git_auth_fn: Callable[[Path, str, bool], tuple[bool, str]] | None = None,
+) -> list[RepoCapability]:
+    """Evaluate capability for all discovered (or explicitly listed) local repositories."""
+    if repos is not None:
+        targets = [_resolve_repo_hint(str(p)) for p in repos]
+    else:
+        targets = discover_local_bead_repos()
+        seen = {t.resolve() for t in targets if t.exists()}
+        home_dotfiles = (Path.home() / "dotfiles").resolve()
+        if home_dotfiles.is_dir() and home_dotfiles not in seen:
+            targets = [home_dotfiles, *targets]
+            seen.add(home_dotfiles)
+        for extra in extra_repos:
+            cand = _resolve_repo_hint(str(extra))
+            norm = cand.resolve() if cand.exists() else cand
+            if norm not in seen and cand not in targets:
+                targets.append(cand)
+                seen.add(norm)
+    return [
+        check_repo_capability(
+            repo_path,
+            host_caps,
+            repo_requirements=repo_requirements,
+            policy_resolver=policy_resolver,
+            git_auth_fn=git_auth_fn,
+        )
+        for repo_path in targets
+    ]
+
+
+def format_capabilities_text(
+    host_caps: HostCapabilities,
+    repo_caps: Sequence[RepoCapability],
+) -> str:
+    """Render a compact human-readable report for `factory-ctl fleet capabilities`."""
+    status = "READY" if host_caps.capable else f"BLOCKED ({', '.join(host_caps.reasons)})"
+    ram_str = f"{host_caps.free_ram_gb:.1f} GiB" if host_caps.free_ram_gb is not None else "unknown"
+    disk_str = f"{host_caps.free_disk_gb:.1f} GiB" if host_caps.free_disk_gb is not None else "unknown"
+    present_tools = [k for k, v in sorted(host_caps.tools.items()) if v]
+    missing_tools = [k for k, v in sorted(host_caps.tools.items()) if not v]
+    kw = host_caps.kube_watch_ready
+    kw_str = ", ".join(f"{k}:{'ok' if v else 'no'}" for k, v in sorted(kw.items()))
+
+    lines = [
+        f"Host: {host_caps.host_name}  |  Status: {status}",
+        f"Resources: {host_caps.cpu_count} vCPU, RAM avail {ram_str} (min {host_caps.min_free_ram_gb:.1f}), Disk free {disk_str} (min {host_caps.min_free_disk_gb:.1f})",
+        f"Runtime: hc={'ok' if host_caps.hc_reachable else 'unreachable'}, forgejo_token={'yes' if host_caps.forgejo_token_present else 'no'}, kube_contexts={','.join(host_caps.kube_contexts) or 'none'}",
+        f"Kube-Watch readiness: {kw_str}",
+        f"Tools present: {', '.join(present_tools) or 'none'}",
+        f"Tools missing: {', '.join(missing_tools) or 'none'}",
+        "",
+        f"{'REPO':<22} {'READY':<8} {'STYLE':<20} {'BEADS':<6} DETAIL",
+        "-" * 88,
+    ]
+    if not repo_caps:
+        lines.append("(no local repositories found)")
+    else:
+        for rc in repo_caps:
+            ready = "yes" if rc.capable else "no"
+            beads_s = "yes" if rc.has_beads else "no"
+            detail = "ok" if rc.capable else ", ".join(rc.reasons)
+            lines.append(
+                f"{rc.repo_name[:22]:<22} {ready:<8} {(rc.delivery_style or '-')[:20]:<20} {beads_s:<6} {detail}"
+            )
+    return "\n".join(lines)

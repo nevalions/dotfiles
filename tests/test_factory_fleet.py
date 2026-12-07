@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -20,12 +23,19 @@ FACTORY_CTL_PATH = DOTFILES_ROOT / "factory" / ".local" / "bin" / "factory-ctl"
 if str(FACTORY_CFG_DIR) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG_DIR))
 
-from lib import dashboard, fleet, herdr_backends, proactive  # noqa: E402
+from lib import controller, dashboard, fleet, herdr_backends, proactive  # noqa: E402
 from lib.beads import (  # noqa: E402
     BeadIssue,
     canonical_repo_name,
     list_dolt_remotes,
     sync_local_repo_dolt,
+)
+from lib.capabilities import (  # noqa: E402
+    DEFAULT_PROBE_TOOLS,
+    HostCapabilities,
+    RepoCapability,
+    check_repo_capability,
+    probe_host_capabilities,
 )
 from lib.controller import FactoryController  # noqa: E402
 from lib.fleet import (  # noqa: E402
@@ -62,7 +72,8 @@ from lib.proactive import (  # noqa: E402
 )
 from lib.herdr_backends import HerdrAppBackend, HerdrError, detect_herdr_backend  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
-from lib.ledger import FactoryLedger  # noqa: E402
+from lib.ledger import FactoryLedger, LaneRecord  # noqa: E402
+from lib.repo_policy import RepoPolicy  # noqa: E402
 
 
 def _load_factory_ctl_module():
@@ -1695,6 +1706,710 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
         self.assertEqual(by_id["kube-a"]["recommended_subagent_model"], "flash_lite")
         self.assertEqual(by_id["kube-d"]["recommended_subagent_model"], "flash")
         self.assertEqual(res["proposed"][1]["recommended_subagent_model"], "flash")
+
+
+class TestMasterFallbackAndCapabilities(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp_path = Path(self._tmp.name)
+
+    def _make_git_repo(self, name: str, *, with_beads: bool = True, remote_url: str = "") -> Path:
+        repo_dir = self.tmp_path / name
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(repo_dir)], check=True)
+        if remote_url:
+            subprocess.run(["git", "-C", str(repo_dir), "remote", "add", "origin", remote_url], check=True)
+        if with_beads:
+            (repo_dir / ".beads").mkdir(parents=True, exist_ok=True)
+        return repo_dir
+
+    def _host_caps(
+        self,
+        *,
+        host_name: str = "bay-claw",
+        capable: bool = True,
+        reasons: tuple[str, ...] = (),
+        hc_reachable: bool = True,
+        forgejo_token_present: bool = True,
+        tool_overrides: dict[str, bool] | None = None,
+        free_ram_gb: float = 12.0,
+        free_disk_gb: float = 80.0,
+    ) -> HostCapabilities:
+        tools = {tool: True for tool in DEFAULT_PROBE_TOOLS}
+        if tool_overrides:
+            tools.update(tool_overrides)
+        return HostCapabilities(
+            host_name=host_name,
+            capable=capable,
+            reasons=reasons,
+            hc_reachable=hc_reachable,
+            tools=tools,
+            free_ram_gb=free_ram_gb,
+            free_disk_gb=free_disk_gb,
+            cpu_count=8,
+            forgejo_token_present=forgejo_token_present,
+            kube_contexts=("bay",),
+            kube_watch_ready={"alerts": True, "renovate": forgejo_token_present, "cves": True},
+        )
+
+    def test_probe_host_capabilities_ready_and_blocked(self) -> None:
+        kube_ready_repo = self.tmp_path / "kube-ready"
+        (kube_ready_repo / "scripts").mkdir(parents=True, exist_ok=True)
+        (kube_ready_repo / "scripts" / "cve-triage.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+        ready = probe_host_capabilities(
+            host_name="bay-claw",
+            kube_repo=kube_ready_repo,
+            token_file=self.tmp_path / "missing-token",
+            env={"FORGEJO_TOKEN": "tok-test"},
+            which_fn=lambda tool: f"/usr/bin/{tool}",
+            hc_probe_fn=lambda _bin: True,
+            ram_gb_fn=lambda: 8.5,
+            disk_gb_fn=lambda _p: 45.0,
+            kube_contexts_fn=lambda: ("bay", "vas"),
+        )
+        self.assertTrue(ready.capable)
+        self.assertEqual(ready.reasons, ())
+        self.assertTrue(ready.hc_reachable)
+        self.assertTrue(ready.forgejo_token_present)
+        self.assertEqual(ready.kube_contexts, ("bay", "vas"))
+        self.assertEqual(ready.kube_watch_ready, {"alerts": True, "renovate": True, "cves": True})
+
+        missing_tools = {"agy", "bd"}
+        blocked = probe_host_capabilities(
+            host_name="bay-claw",
+            kube_repo=self.tmp_path / "kube-missing",
+            token_file=self.tmp_path / "missing-token",
+            env={},
+            which_fn=lambda tool: None if tool in missing_tools else f"/usr/bin/{tool}",
+            hc_probe_fn=lambda _bin: False,
+            ram_gb_fn=lambda: 1.5,
+            disk_gb_fn=lambda _p: 4.0,
+            kube_contexts_fn=lambda: (),
+        )
+        self.assertFalse(blocked.capable)
+        self.assertIn("missing_tool:agy", blocked.reasons)
+        self.assertIn("missing_tool:bd", blocked.reasons)
+        self.assertIn("hc_unreachable", blocked.reasons)
+        self.assertIn("low_ram:1.5gb<3.0gb", blocked.reasons)
+        self.assertIn("low_disk:4.0gb<10.0gb", blocked.reasons)
+        self.assertFalse(blocked.forgejo_token_present)
+        self.assertEqual(blocked.kube_watch_ready, {"alerts": False, "renovate": False, "cves": False})
+
+        partial = probe_host_capabilities(
+            host_name="bay-claw",
+            kube_repo=self.tmp_path / "kube-missing",
+            token_file=self.tmp_path / "missing-token",
+            env={},
+            which_fn=lambda tool: f"/usr/bin/{tool}",
+            hc_probe_fn=lambda _bin: True,
+            ram_gb_fn=lambda: 8.0,
+            disk_gb_fn=lambda _p: 50.0,
+            kube_contexts_fn=lambda: ("bay",),
+        )
+        self.assertTrue(partial.capable)
+        self.assertEqual(partial.kube_watch_ready, {"alerts": True, "renovate": False, "cves": False})
+
+    def test_check_repo_capability_dotfiles_kube_ci_images(self) -> None:
+        dotfiles_no_beads = self._make_git_repo(
+            "dotfiles-bad",
+            with_beads=False,
+            remote_url="https://forgejo.example/linroot/dotfiles.git",
+        )
+        dotfiles_policy = lambda p: RepoPolicy(
+            repo_root=str(p),
+            repo_name="dotfiles",
+            default_branch="main",
+            delivery_style="local_squash_no_ci",
+            has_ci=False,
+            has_ship_script=False,
+        )
+        host_ok = self._host_caps(tool_overrides={"docker": False})
+
+        dot_fail = check_repo_capability(
+            dotfiles_no_beads,
+            host_ok,
+            policy_resolver=dotfiles_policy,
+            git_auth_fn=lambda _p, _u, _tok: (False, "missing_git_push_auth"),
+        )
+        self.assertFalse(dot_fail.capable)
+        self.assertFalse(dot_fail.has_beads)
+        self.assertIn("missing_beads", dot_fail.reasons)
+        self.assertIn("missing_git_push_auth", dot_fail.reasons)
+
+        dotfiles_good = self._make_git_repo(
+            "dotfiles",
+            with_beads=True,
+            remote_url="https://forgejo.example/linroot/dotfiles.git",
+        )
+        dot_pass = check_repo_capability(
+            dotfiles_good,
+            host_ok,
+            policy_resolver=dotfiles_policy,
+            git_auth_fn=lambda _p, _u, _tok: (True, ""),
+        )
+        self.assertTrue(dot_pass.capable)
+        self.assertTrue(dot_pass.has_beads)
+        self.assertEqual(dot_pass.delivery_style, "local_squash_no_ci")
+        self.assertEqual(dot_pass.reasons, ())
+
+        kube_repo = self._make_git_repo(
+            "kube-lvl47",
+            with_beads=True,
+            remote_url="https://forgejo.example/linroot/kube-lvl47.git",
+        )
+        kube_policy = lambda p: RepoPolicy(
+            repo_root=str(p),
+            repo_name="kube-lvl47",
+            default_branch="main",
+            delivery_style="pr_ci",
+            has_ci=True,
+            has_ship_script=False,
+        )
+        host_no_token = self._host_caps(forgejo_token_present=False, tool_overrides={"docker": False})
+        kube_fail = check_repo_capability(
+            kube_repo,
+            host_no_token,
+            policy_resolver=kube_policy,
+            git_auth_fn=lambda _p, _u, _tok: (True, ""),
+        )
+        self.assertFalse(kube_fail.capable)
+        self.assertIn("missing_forgejo_token", kube_fail.reasons)
+
+        kube_pass = check_repo_capability(
+            kube_repo,
+            host_ok,
+            policy_resolver=kube_policy,
+            git_auth_fn=lambda _p, _u, _tok: (True, ""),
+        )
+        self.assertTrue(kube_pass.capable)
+        self.assertEqual(kube_pass.reasons, ())
+
+        ci_repo = self._make_git_repo(
+            "ci-images",
+            with_beads=True,
+            remote_url="https://forgejo.example/linroot/ci-images.git",
+        )
+        ci_no_ci_fail = check_repo_capability(
+            ci_repo,
+            host_ok,
+            policy_resolver=lambda p: RepoPolicy(
+                repo_root=str(p),
+                repo_name="ci-images",
+                default_branch="main",
+                delivery_style="pr_ci",
+                has_ci=False,
+                has_ship_script=False,
+            ),
+            git_auth_fn=lambda _p, _u, _tok: (True, ""),
+        )
+        self.assertFalse(ci_no_ci_fail.capable)
+        self.assertIn("missing_tool:docker", ci_no_ci_fail.reasons)
+        self.assertIn("docker", ci_no_ci_fail.missing_tools)
+
+        ci_with_ci_pass = check_repo_capability(
+            ci_repo,
+            host_ok,
+            policy_resolver=lambda p: RepoPolicy(
+                repo_root=str(p),
+                repo_name="ci-images",
+                default_branch="main",
+                delivery_style="pr_ci",
+                has_ci=True,
+                has_ship_script=False,
+            ),
+            git_auth_fn=lambda _p, _u, _tok: (True, ""),
+        )
+        self.assertTrue(ci_with_ci_pass.capable)
+        self.assertTrue(ci_with_ci_pass.has_ci)
+        self.assertEqual(ci_with_ci_pass.reasons, ())
+
+    def test_worker_first_routing_prevents_master_stealing_when_worker_online(self) -> None:
+        cfg = ProactiveConfig(
+            enabled=True,
+            mode="auto_spawn",
+            allow_repos=("dotfiles",),
+            master_allow_repos=("dotfiles",),
+            master_spawn_policy="when_no_workers",
+            max_auto_lanes=3,
+            master_max_auto_lanes=1,
+        )
+        cands = [
+            ProactiveCandidate(
+                issue_id="dot-shared",
+                title="Shared bead newer on master",
+                priority=1,
+                status="open",
+                repo="dotfiles",
+                repo_path="/home/linroot/dotfiles",
+                machine="",
+                updated_at="2026-12-07T12:00:00Z",
+            ),
+            ProactiveCandidate(
+                issue_id="dot-shared",
+                title="Shared bead on worker",
+                priority=1,
+                status="open",
+                repo="archlinux/dotfiles",
+                repo_path="archlinux:/home/linroot/dotfiles",
+                machine="archlinux",
+                updated_at="2026-12-01T12:00:00Z",
+            ),
+            ProactiveCandidate(
+                issue_id="dot-local",
+                title="Master local-only bead",
+                priority=1,
+                status="open",
+                repo="dotfiles",
+                repo_path="/home/linroot/dotfiles",
+                machine="",
+                updated_at="2026-12-07T12:00:00Z",
+            ),
+        ]
+        plan = evaluate_proactive_tick(
+            cfg,
+            candidates=cands,
+            lanes=[],
+            fleet_role="master",
+            online_workers=("archlinux",),
+        )
+        self.assertEqual(plan.execution_mode, "workers")
+        self.assertEqual(plan.online_workers, ("archlinux",))
+        self.assertEqual([c.issue_id for c in plan.spawn_actions], ["dot-shared"])
+        self.assertEqual(plan.spawn_actions[0].machine, "archlinux")
+        self.assertEqual(
+            plan.skipped_incapable,
+            (
+                {
+                    "issue_id": "dot-local",
+                    "repo": "dotfiles",
+                    "repo_path": "/home/linroot/dotfiles",
+                    "reasons": ["waiting_for_worker"],
+                },
+            ),
+        )
+
+    def test_master_fallback_auto_spawn_when_no_workers_and_capable(self) -> None:
+        host_ok = self._host_caps()
+        c1 = ProactiveCandidate(
+            issue_id="dot-1",
+            title="First task",
+            priority=1,
+            status="open",
+            repo="dotfiles",
+            repo_path="/home/linroot/dotfiles",
+            machine="",
+        )
+        c2 = ProactiveCandidate(
+            issue_id="kube-1",
+            title="Second task",
+            priority=1,
+            status="open",
+            repo="kube-lvl47",
+            repo_path="/home/linroot/code/kube-lvl47",
+            machine="",
+        )
+        cfg = ProactiveConfig(
+            enabled=True,
+            mode="auto_spawn",
+            max_auto_lanes=2,
+            master_spawn_policy="when_no_workers",
+            master_max_auto_lanes=1,
+            master_allow_repos=("dotfiles", "kube-lvl47"),
+        )
+        plan = evaluate_proactive_tick(
+            cfg,
+            candidates=[c1, c2],
+            lanes=[],
+            fleet_role="master",
+            online_workers=(),
+            host_capabilities=host_ok,
+            repo_capability_fn=lambda _c: True,
+        )
+        self.assertEqual(plan.execution_mode, "master_fallback")
+        self.assertTrue(plan.host_capable)
+        self.assertEqual(plan.available_slots, 1)
+        self.assertEqual([c.issue_id for c in plan.spawn_actions], ["dot-1"])
+
+        cfg_never = ProactiveConfig(
+            enabled=True,
+            mode="auto_spawn",
+            max_auto_lanes=2,
+            master_spawn_policy="never",
+            master_max_auto_lanes=1,
+            master_allow_repos=("dotfiles", "kube-lvl47"),
+        )
+        plan_never = evaluate_proactive_tick(
+            cfg_never,
+            candidates=[c1, c2],
+            lanes=[],
+            fleet_role="master",
+            online_workers=(),
+            host_capabilities=host_ok,
+            repo_capability_fn=lambda _c: True,
+        )
+        self.assertEqual(plan_never.execution_mode, "master_fallback_disabled")
+        self.assertEqual(plan_never.spawn_actions, ())
+
+        from lib.ledger import ProactiveTriageRecord
+
+        manual_rec = ProactiveTriageRecord(
+            dedupe_key="dotfiles:dot-1",
+            issue_id="dot-1",
+            repo="dotfiles",
+            machine="",
+            verdict="manual_decision",
+            reason="deferred waiver check",
+            evidence="defer",
+            bead_updated_at="",
+            triaged_at=1000.0,
+            snooze_until=9999999999.0,
+        )
+        plan_manual = evaluate_proactive_tick(
+            cfg,
+            candidates=[c1, c2],
+            lanes=[],
+            triage_records=[manual_rec],
+            now=2000.0,
+            fleet_role="master",
+            online_workers=(),
+            host_capabilities=host_ok,
+            repo_capability_fn=lambda _c: True,
+        )
+        self.assertEqual([c.issue_id for c in plan_manual.spawn_actions], ["kube-1"])
+
+    def test_master_fallback_blocked_by_host_or_repo_capability(self) -> None:
+        cfg = ProactiveConfig(
+            enabled=True,
+            mode="auto_spawn",
+            max_auto_lanes=2,
+            max_proposals_per_tick=3,
+            master_spawn_policy="when_no_workers",
+            master_max_auto_lanes=1,
+            master_allow_repos=("dotfiles", "kube-lvl47"),
+        )
+        c_kube = ProactiveCandidate(
+            issue_id="kube-1",
+            title="Kube task",
+            priority=1,
+            status="open",
+            repo="kube-lvl47",
+            repo_path="/home/linroot/code/kube-lvl47",
+            machine="",
+        )
+        c_dot = ProactiveCandidate(
+            issue_id="dot-2",
+            title="Dotfiles task",
+            priority=2,
+            status="open",
+            repo="dotfiles",
+            repo_path="/home/linroot/dotfiles",
+            machine="",
+        )
+
+        blocked_host = self._host_caps(
+            capable=False,
+            reasons=("hc_unreachable", "low_ram:1.5gb<3.0gb"),
+            hc_reachable=False,
+            free_ram_gb=1.5,
+        )
+        blocked_plan = evaluate_proactive_tick(
+            cfg,
+            candidates=[c_kube, c_dot],
+            lanes=[],
+            fleet_role="master",
+            online_workers=(),
+            host_capabilities=blocked_host,
+        )
+        self.assertEqual(blocked_plan.execution_mode, "master_fallback_blocked")
+        self.assertFalse(blocked_plan.host_capable)
+        self.assertEqual(blocked_plan.spawn_actions, ())
+        self.assertEqual(blocked_plan.host_block_reasons, ("hc_unreachable", "low_ram:1.5gb<3.0gb"))
+        self.assertEqual([c.issue_id for c in blocked_plan.proposals], ["kube-1", "dot-2"])
+
+        host_ok = self._host_caps()
+
+        def repo_cap(cand: ProactiveCandidate) -> RepoCapability:
+            if cand.issue_id == "kube-1":
+                return RepoCapability(
+                    repo_name="kube-lvl47",
+                    repo_path=cand.repo_path,
+                    capable=False,
+                    reasons=("missing_forgejo_token",),
+                )
+            return RepoCapability(
+                repo_name="dotfiles",
+                repo_path=cand.repo_path,
+                capable=True,
+                reasons=(),
+            )
+
+        partial_plan = evaluate_proactive_tick(
+            cfg,
+            candidates=[c_kube, c_dot],
+            lanes=[],
+            fleet_role="master",
+            online_workers=(),
+            host_capabilities=host_ok,
+            repo_capability_fn=repo_cap,
+        )
+        self.assertEqual(partial_plan.execution_mode, "master_fallback")
+        self.assertEqual([c.issue_id for c in partial_plan.spawn_actions], ["dot-2"])
+        self.assertEqual(
+            partial_plan.skipped_incapable,
+            (
+                {
+                    "issue_id": "kube-1",
+                    "repo": "kube-lvl47",
+                    "repo_path": "/home/linroot/code/kube-lvl47",
+                    "reasons": ["missing_forgejo_token"],
+                },
+            ),
+        )
+
+    def test_controller_tick_proactive_master_fallback_and_remote_branch_guard(self) -> None:
+        from lib.jev_questions import FactoryJevRouter
+
+        tmp_repo = self._make_git_repo("dotfiles", with_beads=True)
+        offline_snap = RemoteHostSnapshot(
+            machine="archlinux",
+            state="disconnected",
+            ok=False,
+            role="worker",
+            error="ssh timeout",
+        )
+        issue = BeadIssue(
+            id="dot-fb-1",
+            title="Fallback task",
+            status="open",
+            priority=1,
+            repo="dotfiles",
+            repo_path=str(tmp_repo),
+            machine="",
+        )
+        local_beads_snap = {
+            "repos_scanned": 1,
+            "repos_with_beads": 1,
+            "repo_paths": [str(tmp_repo)],
+            "issues": [issue],
+            "closed_issues": {},
+            "status_counts": {"open": 1},
+            "errors": {},
+        }
+        host_ok = self._host_caps()
+        repo_ok = RepoCapability(
+            repo_name="dotfiles",
+            repo_path=str(tmp_repo),
+            capable=True,
+            reasons=(),
+            delivery_style="local_squash_no_ci",
+            has_beads=True,
+        )
+        pcfg = ProactiveConfig(
+            enabled=True,
+            mode="auto_spawn",
+            max_auto_lanes=2,
+            master_spawn_policy="when_no_workers",
+            master_max_auto_lanes=1,
+            master_allow_repos=("dotfiles",),
+        )
+        fcfg = FleetConfig(role="master", host_name="bay-claw")
+
+        ledger1 = FactoryLedger(db_path=self.tmp_path / "ctrl-fallback-1.db")
+        ctl1 = FactoryController(
+            ledger=ledger1,
+            herdr=HerdrClient(dry_run=True),
+            jev=FactoryJevRouter(active_gates={}, calibration_log=self.tmp_path / "jev1.jsonl"),
+            dry_run=False,
+            fleet_config=fcfg,
+            proactive_config=pcfg,
+        )
+        spawn_calls: list[tuple[Path, str, bool, bool]] = []
+
+        def fake_spawn(repo_path: Path, issue_id: str, *, focus: bool = True, attach_herdr_if_reachable: bool = False) -> LaneRecord:
+            spawn_calls.append((repo_path, issue_id, focus, attach_herdr_if_reachable))
+            now = time.time()
+            return LaneRecord(
+                lane_id=issue_id,
+                issue_id=issue_id,
+                repo_root=str(repo_path),
+                repo_name="dotfiles",
+                worktree_path=str(self.tmp_path / "wt" / issue_id),
+                branch=f"factory/{issue_id}",
+                base_branch="main",
+                base_sha="deadbeef",
+                delivery_mode="local_squash_no_ci",
+                delivery_style="local_squash_no_ci",
+                lane_count=1,
+                builder_model="gpt-5",
+                workspace_id="sp-fb",
+                orch_pane=None,
+                brain_pane=None,
+                build_pane="p-fb",
+                pi_run_id=None,
+                stage="BUILD",
+                status="WORKING",
+                repair_rounds=0,
+                finding_counts={},
+                ceo_wakes=0,
+                human_escalations=0,
+                jev_overrides=0,
+                first_pass_accept=None,
+                last_candidate_sha=None,
+                last_ceo_wake_key=None,
+                blocker_summary=None,
+                created_at=now,
+                updated_at=now,
+                completed_at=None,
+            )
+
+        with (
+            mock.patch.object(controller, "discover_local_bead_repos", return_value=[tmp_repo]),
+            mock.patch.object(controller, "collect_local_beads", return_value=local_beads_snap),
+            mock.patch.object(proactive, "list_labeled_ready_beads", return_value=[]),
+            mock.patch.object(controller, "collect_fleet_snapshots", return_value=[offline_snap]),
+            mock.patch.object(ctl1, "_probe_host_capabilities", return_value=host_ok),
+            mock.patch.object(controller, "check_repo_capability", return_value=repo_ok),
+            mock.patch.object(controller, "has_remote_factory_branch", return_value=False),
+            mock.patch.object(ctl1, "spawn", side_effect=fake_spawn),
+        ):
+            res1 = ctl1.tick_proactive(force=True)
+
+        self.assertEqual(res1["errors"], [])
+        self.assertEqual(res1["execution_mode"], "master_fallback")
+        self.assertEqual(len(res1["spawned"]), 1)
+        self.assertEqual(spawn_calls, [(tmp_repo, "dot-fb-1", False, True)])
+        spawn_events = [ev for ev in ledger1.list_events() if ev.kind == "proactive_spawn"]
+        self.assertEqual(len(spawn_events), 1)
+        self.assertEqual(spawn_events[0].payload["execution_mode"], "master_fallback")
+        self.assertEqual(spawn_events[0].payload["issue_id"], "dot-fb-1")
+
+        ledger2 = FactoryLedger(db_path=self.tmp_path / "ctrl-fallback-2.db")
+        ctl2 = FactoryController(
+            ledger=ledger2,
+            herdr=HerdrClient(dry_run=True),
+            jev=FactoryJevRouter(active_gates={}, calibration_log=self.tmp_path / "jev2.jsonl"),
+            dry_run=False,
+            fleet_config=fcfg,
+            proactive_config=pcfg,
+        )
+        with (
+            mock.patch.object(controller, "discover_local_bead_repos", return_value=[tmp_repo]),
+            mock.patch.object(controller, "collect_local_beads", return_value=local_beads_snap),
+            mock.patch.object(proactive, "list_labeled_ready_beads", return_value=[]),
+            mock.patch.object(controller, "collect_fleet_snapshots", return_value=[offline_snap]),
+            mock.patch.object(ctl2, "_probe_host_capabilities", return_value=host_ok),
+            mock.patch.object(controller, "check_repo_capability", return_value=repo_ok),
+            mock.patch.object(controller, "has_remote_factory_branch", return_value=True),
+            mock.patch.object(ctl2, "spawn") as spawn_mock2,
+        ):
+            res2 = ctl2.tick_proactive(force=True)
+
+        spawn_mock2.assert_not_called()
+        self.assertEqual(res2["spawned"], [])
+        self.assertEqual(
+            res2["skipped_incapable"],
+            [
+                {
+                    "issue_id": "dot-fb-1",
+                    "repo": "dotfiles",
+                    "repo_path": str(tmp_repo),
+                    "reasons": ["remote_factory_branch_exists"],
+                }
+            ],
+        )
+
+    def test_controller_headless_hc_attach_without_hc_terminal_id(self) -> None:
+        ledger = FactoryLedger(db_path=self.tmp_path / "headless-attach.db")
+        herdr = HerdrClient(dry_run=True, backend="app")
+        ctl = FactoryController(ledger=ledger, herdr=herdr, dry_run=True)
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("HC_TERMINAL_ID", "FACTORY_HERDR_ATTACH")}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            self.assertEqual(ctl.herdr.backend_name, "app")
+            self.assertFalse(ctl.herdr.is_inside_herdr())
+            with mock.patch.object(controller, "_probe_hc", return_value=True):
+                self.assertFalse(ctl._herdr_ready_for_worktree(attach_if_reachable=False))
+                self.assertTrue(ctl._herdr_ready_for_worktree(attach_if_reachable=True))
+            with mock.patch.object(controller, "_probe_hc", return_value=False):
+                self.assertFalse(ctl._herdr_ready_for_worktree(attach_if_reachable=True))
+
+    def test_cli_fleet_capabilities_and_proactive_init_master_flags(self) -> None:
+        ctl_mod = _load_factory_ctl_module()
+        tmp_repo = self._make_git_repo("dotfiles", with_beads=True)
+        fleet_cfg_path = self.tmp_path / "fleet.json"
+        fleet.save_fleet_config(FleetConfig(role="master", host_name="bay-claw"), config_path=fleet_cfg_path)
+        proactive_cfg_path = self.tmp_path / "proactive.json"
+        host_ok = self._host_caps()
+
+        cap_out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"FACTORY_PROACTIVE_CONFIG": str(proactive_cfg_path)}),
+            mock.patch.object(ctl_mod, "probe_host_capabilities", return_value=host_ok),
+            contextlib.redirect_stdout(cap_out),
+        ):
+            rc_cap = ctl_mod.main(
+                [
+                    "fleet",
+                    "capabilities",
+                    "--json",
+                    "--repo",
+                    str(tmp_repo),
+                    "--config",
+                    str(fleet_cfg_path),
+                ]
+            )
+        self.assertEqual(rc_cap, 0)
+        cap_data = json.loads(cap_out.getvalue())
+        self.assertEqual(cap_data["fleet_role"], "master")
+        self.assertTrue(cap_data["host"]["capable"])
+        self.assertEqual(len(cap_data["repos"]), 1)
+        self.assertEqual(cap_data["repos"][0]["repo_name"], "dotfiles")
+        self.assertTrue(cap_data["repos"][0]["capable"])
+
+        init_out = io.StringIO()
+        with contextlib.redirect_stdout(init_out):
+            rc_init = ctl_mod.main(
+                [
+                    "proactive",
+                    "init",
+                    "--master-spawn",
+                    "when_no_workers",
+                    "--master-max-lanes",
+                    "1",
+                    "--master-allow-repo",
+                    "dotfiles",
+                    "--master-allow-repo",
+                    "kube-lvl47",
+                    "--config",
+                    str(proactive_cfg_path),
+                ]
+            )
+        self.assertEqual(rc_init, 0)
+        init_cfg = json.loads(init_out.getvalue())["config"]
+        self.assertEqual(init_cfg["master_spawn_policy"], "when_no_workers")
+        self.assertEqual(init_cfg["master_max_auto_lanes"], 1)
+        self.assertEqual(init_cfg["master_allow_repos"], ["dotfiles", "kube-lvl47"])
+
+        pause_out = io.StringIO()
+        with contextlib.redirect_stdout(pause_out):
+            rc_pause = ctl_mod.main(["proactive", "pause", "--config", str(proactive_cfg_path)])
+        self.assertEqual(rc_pause, 0)
+        pause_data = json.loads(pause_out.getvalue())
+        self.assertTrue(pause_data["paused"])
+        self.assertEqual(pause_data["config"]["master_spawn_policy"], "when_no_workers")
+        self.assertEqual(pause_data["config"]["master_max_auto_lanes"], 1)
+        self.assertEqual(pause_data["config"]["master_allow_repos"], ["dotfiles", "kube-lvl47"])
+
+        resume_out = io.StringIO()
+        with contextlib.redirect_stdout(resume_out):
+            rc_resume = ctl_mod.main(["proactive", "resume", "--config", str(proactive_cfg_path)])
+        self.assertEqual(rc_resume, 0)
+        resume_data = json.loads(resume_out.getvalue())
+        self.assertFalse(resume_data["paused"])
+        self.assertEqual(resume_data["config"]["master_spawn_policy"], "when_no_workers")
+        self.assertEqual(resume_data["config"]["master_max_auto_lanes"], 1)
+        self.assertEqual(resume_data["config"]["master_allow_repos"], ["dotfiles", "kube-lvl47"])
 
 
 if __name__ == "__main__":

@@ -21,10 +21,17 @@ from .beads import (
     list_labeled_ready_beads,
     parse_iso_timestamp,
 )
+from .capabilities import (
+    DEFAULT_MIN_FREE_DISK_GB,
+    DEFAULT_MIN_FREE_RAM_GB,
+    HostCapabilities,
+    RepoCapability,
+)
 from .fleet import RemoteHostSnapshot, _normalize_closed_map, run_remote_factory_json, split_machine_key
 from .ledger import EventRecord, FactoryLedger, LaneRecord, ProactiveTriageRecord, ReleaseRecord
 
 VALID_PROACTIVE_MODES: frozenset[str] = frozenset({"propose", "propose_and_labeled", "auto_spawn"})
+VALID_MASTER_SPAWN_POLICIES: frozenset[str] = frozenset({"never", "when_no_workers", "always"})
 VALID_TRIAGE_VERDICTS: frozenset[str] = frozenset({"stale", "easy_fix", "manual_decision", "work"})
 DEFAULT_TRIAGE_SNOOZE_HOURS: dict[str, float] = {
     "stale": 168.0,
@@ -54,6 +61,11 @@ class ProactiveConfig:
     preferred_worker: str = ""
     quiet_hours: tuple[int, int] | None = None
     model: str = "gemini-4-hydrogen-medium"
+    master_spawn_policy: str = "when_no_workers"
+    master_max_auto_lanes: int = 1
+    master_allow_repos: tuple[str, ...] = ()
+    min_free_ram_gb: float = DEFAULT_MIN_FREE_RAM_GB
+    min_free_disk_gb: float = DEFAULT_MIN_FREE_DISK_GB
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +81,11 @@ class ProactiveConfig:
             "preferred_worker": self.preferred_worker,
             "quiet_hours": list(self.quiet_hours) if self.quiet_hours is not None else None,
             "model": self.model,
+            "master_spawn_policy": self.master_spawn_policy,
+            "master_max_auto_lanes": self.master_max_auto_lanes,
+            "master_allow_repos": list(self.master_allow_repos),
+            "min_free_ram_gb": self.min_free_ram_gb,
+            "min_free_disk_gb": self.min_free_disk_gb,
         }
 
 
@@ -132,6 +149,7 @@ def dedupe_proactive_candidates(
     *,
     closed_issues: Mapping[str, str] | None = None,
     preferred_worker: str = "",
+    prefer_remote: bool = False,
 ) -> list[ProactiveCandidate]:
     """Deduplicate proactive candidates by `(canonical_repo, issue_id)` before status/epic filtering."""
     norm_closed = _normalize_closed_map(closed_issues)
@@ -154,6 +172,7 @@ def dedupe_proactive_candidates(
                 cand,
                 preferred_machine=preferred_worker,
                 prefer_epic=True,
+                prefer_remote=prefer_remote,
             )
 
     out: list[ProactiveCandidate] = []
@@ -164,12 +183,12 @@ def dedupe_proactive_candidates(
         canon_key = f"{key[0]}:{key[1]}"
         if _candidate_superseded_by_closed(winner, norm_closed.get(canon_key)):
             continue
-        if not winner.labels:
-            merged_labels = tuple(all_labels.get(key) or ())
-            if merged_labels:
-                winner = replace(winner, labels=merged_labels)
+        merged_labels = tuple(all_labels.get(key) or ())
+        if merged_labels and set(merged_labels) != set(winner.labels):
+            winner = replace(winner, labels=merged_labels)
         out.append(winner)
     return out
+
 
 @dataclass(frozen=True)
 class ProactiveTickPlan:
@@ -182,6 +201,11 @@ class ProactiveTickPlan:
     spawn_actions: tuple[ProactiveCandidate, ...] = ()
     proposals: tuple[ProactiveCandidate, ...] = ()
     release_alerts: tuple[dict[str, Any], ...] = ()
+    execution_mode: str = "standalone"
+    online_workers: tuple[str, ...] = ()
+    host_capable: bool | None = None
+    host_block_reasons: tuple[str, ...] = ()
+    skipped_incapable: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -189,6 +213,11 @@ class ProactiveTickPlan:
             "skip_reason": self.skip_reason,
             "active_lanes": self.active_lanes,
             "available_slots": self.available_slots,
+            "execution_mode": self.execution_mode,
+            "online_workers": list(self.online_workers),
+            "host_capable": self.host_capable,
+            "host_block_reasons": list(self.host_block_reasons),
+            "skipped_incapable": list(self.skipped_incapable),
             "spawn_actions": [c.to_dict() for c in self.spawn_actions],
             "proposals": [c.to_dict() for c in self.proposals],
             "release_alerts": list(self.release_alerts),
@@ -277,6 +306,25 @@ def load_proactive_config(
     quiet_hours = _parse_quiet_hours(data.get("quiet_hours"))
     model = str(data.get("model") or "gemini-4-hydrogen-medium").strip() or "gemini-4-hydrogen-medium"
 
+    raw_master_policy = (
+        active_env.get("FACTORY_PROACTIVE_MASTER_SPAWN", "").strip().lower()
+        or str(data.get("master_spawn_policy") or "when_no_workers").strip().lower()
+    )
+    master_spawn_policy = raw_master_policy if raw_master_policy in VALID_MASTER_SPAWN_POLICIES else "when_no_workers"
+    try:
+        master_max_auto_lanes = max(0, int(data.get("master_max_auto_lanes", 1)))
+    except (TypeError, ValueError):
+        master_max_auto_lanes = 1
+    master_allow_repos = _norm_repos(data.get("master_allow_repos"))
+    try:
+        min_free_ram_gb = max(0.0, float(data.get("min_free_ram_gb", DEFAULT_MIN_FREE_RAM_GB)))
+    except (TypeError, ValueError):
+        min_free_ram_gb = DEFAULT_MIN_FREE_RAM_GB
+    try:
+        min_free_disk_gb = max(0.0, float(data.get("min_free_disk_gb", DEFAULT_MIN_FREE_DISK_GB)))
+    except (TypeError, ValueError):
+        min_free_disk_gb = DEFAULT_MIN_FREE_DISK_GB
+
     return ProactiveConfig(
         enabled=enabled,
         paused=paused,
@@ -290,6 +338,11 @@ def load_proactive_config(
         preferred_worker=preferred_worker,
         quiet_hours=quiet_hours,
         model=model,
+        master_spawn_policy=master_spawn_policy,
+        master_max_auto_lanes=master_max_auto_lanes,
+        master_allow_repos=master_allow_repos,
+        min_free_ram_gb=min_free_ram_gb,
+        min_free_disk_gb=min_free_disk_gb,
     )
 
 
@@ -333,6 +386,16 @@ def _triage_is_current(rec: ProactiveTriageRecord, cand: ProactiveCandidate) -> 
     return rec.bead_updated_at == cand.updated_at
 
 
+def _extract_capability_verdict(raw: Any) -> tuple[bool, tuple[str, ...]]:
+    if isinstance(raw, RepoCapability):
+        return (raw.capable, raw.reasons)
+    if isinstance(raw, Mapping):
+        capable = bool(raw.get("capable", True))
+        reasons = tuple(str(r).strip() for r in (raw.get("reasons") or ()) if str(r or "").strip())
+        return (capable, reasons)
+    return (bool(raw), ())
+
+
 def evaluate_proactive_tick(
     cfg: ProactiveConfig,
     *,
@@ -343,19 +406,57 @@ def evaluate_proactive_tick(
     triage_records: Sequence[ProactiveTriageRecord] = (),
     now: float | None = None,
     now_hour: int | None = None,
+    fleet_role: str = "standalone",
+    online_workers: Sequence[str] = (),
+    host_capabilities: HostCapabilities | None = None,
+    repo_capability_fn: Callable[[ProactiveCandidate], RepoCapability | Mapping[str, Any] | bool] | None = None,
 ) -> ProactiveTickPlan:
     """Pure policy evaluation selecting bounded auto-spawns and proposals."""
     ref_now = time.time() if now is None else float(now)
+    workers_tuple = tuple(dict.fromkeys(str(w).strip() for w in online_workers if str(w or "").strip()))
+    workers_set = set(workers_tuple)
+    is_master = (fleet_role or "").strip().lower() == "master"
+
     if not cfg.enabled:
-        return ProactiveTickPlan(skipped=True, skip_reason="disabled")
+        return ProactiveTickPlan(skipped=True, skip_reason="disabled", online_workers=workers_tuple)
     if cfg.paused:
-        return ProactiveTickPlan(skipped=True, skip_reason="paused")
+        return ProactiveTickPlan(skipped=True, skip_reason="paused", online_workers=workers_tuple)
     if is_in_quiet_hours(cfg.quiet_hours, now_hour=now_hour):
-        return ProactiveTickPlan(skipped=True, skip_reason="quiet_hours")
+        return ProactiveTickPlan(skipped=True, skip_reason="quiet_hours", online_workers=workers_tuple)
 
     active_lanes_list = [ln for ln in lanes if ln.status not in TERMINAL_LANE_STATUSES]
     active_count = len(active_lanes_list)
     available_slots = max(0, cfg.max_auto_lanes - active_count)
+    local_active_count = sum(1 for ln in active_lanes_list if not (ln.machine or "").strip())
+
+    host_capable: bool | None = host_capabilities.capable if host_capabilities is not None else None
+    host_block_reasons: tuple[str, ...] = tuple(host_capabilities.reasons) if host_capabilities is not None else ()
+
+    if not is_master:
+        execution_mode = "standalone"
+        allow_local_spawn = True
+        allow_remote_spawn = True
+        effective_slots = available_slots
+    elif workers_tuple:
+        execution_mode = "workers"
+        allow_remote_spawn = True
+        allow_local_spawn = cfg.master_spawn_policy == "always"
+        effective_slots = available_slots
+    else:
+        allow_remote_spawn = False
+        if cfg.master_spawn_policy == "never":
+            execution_mode = "master_fallback_disabled"
+            allow_local_spawn = False
+            effective_slots = 0
+        elif host_capabilities is not None and not host_capabilities.capable:
+            execution_mode = "master_fallback_blocked"
+            allow_local_spawn = False
+            effective_slots = 0
+        else:
+            execution_mode = "master_fallback"
+            allow_local_spawn = True
+            master_slots = max(0, cfg.master_max_auto_lanes - local_active_count)
+            effective_slots = min(available_slots, master_slots)
 
     active_issue_keys: set[tuple[str, str]] = set()
     active_issue_ids: set[str] = set()
@@ -390,7 +491,27 @@ def evaluate_proactive_tick(
         elif ev.kind == "proactive_spawn":
             recent_spawned_keys.add(key)
 
-    deduped_candidates = dedupe_proactive_candidates(candidates, preferred_worker=cfg.preferred_worker)
+    prefer_remote = is_master and bool(workers_tuple) and cfg.master_spawn_policy != "always"
+    remote_worker_copy: dict[tuple[str, str], ProactiveCandidate] = {}
+    if prefer_remote:
+        for raw_cand in candidates:
+            mach = (raw_cand.machine or "").strip()
+            if not mach or mach not in workers_set:
+                continue
+            if raw_cand.status.strip().lower() not in ("open", "ready"):
+                continue
+            rkey = (canonical_repo_name(raw_cand.repo, raw_cand.repo_path, mach), raw_cand.issue_id)
+            prev_rc = remote_worker_copy.get(rkey)
+            if prev_rc is None:
+                remote_worker_copy[rkey] = raw_cand
+            elif cfg.preferred_worker and mach == cfg.preferred_worker and prev_rc.machine != cfg.preferred_worker:
+                remote_worker_copy[rkey] = raw_cand
+
+    deduped_candidates = dedupe_proactive_candidates(
+        candidates,
+        preferred_worker=cfg.preferred_worker,
+        prefer_remote=prefer_remote,
+    )
     eligible: list[ProactiveCandidate] = []
     seen_keys: set[str] = set()
     for cand in deduped_candidates:
@@ -401,6 +522,16 @@ def evaluate_proactive_tick(
             continue
         if (cand.machine or "", cand.issue_id) in active_issue_keys or cand.issue_id in active_issue_ids:
             continue
+        if prefer_remote and not (cand.machine or "").strip():
+            rkey = (canonical_repo_name(cand.repo, cand.repo_path, ""), cand.issue_id)
+            worker_cand = remote_worker_copy.get(rkey)
+            if worker_cand is not None:
+                cand = replace(
+                    cand,
+                    machine=worker_cand.machine,
+                    repo=worker_cand.repo,
+                    repo_path=worker_cand.repo_path,
+                )
         dkey = cand.dedupe_key()
         if dkey in seen_keys:
             continue
@@ -419,6 +550,7 @@ def evaluate_proactive_tick(
 
     spawn_actions: list[ProactiveCandidate] = []
     spawned_keys: set[str] = set()
+    skipped_incapable: list[dict[str, Any]] = []
     verified_easy_fix_keys: set[str] = set()
     for cand in eligible:
         dkey = cand.dedupe_key()
@@ -431,23 +563,78 @@ def evaluate_proactive_tick(
         ):
             verified_easy_fix_keys.add(dkey)
 
-    if available_slots > 0 and cfg.mode in ("propose_and_labeled", "auto_spawn"):
+    local_spawned_count = 0
+    if effective_slots > 0 and cfg.mode in ("propose_and_labeled", "auto_spawn"):
         for cand in eligible:
-            if len(spawn_actions) >= available_slots:
+            if len(spawn_actions) >= effective_slots:
                 break
             dkey = cand.dedupe_key()
             if dkey in recent_spawned_keys:
                 continue
+            cand_is_local = not (cand.machine or "").strip()
+            if cand_is_local and not allow_local_spawn:
+                if is_master and workers_tuple:
+                    skipped_incapable.append(
+                        {
+                            "issue_id": cand.issue_id,
+                            "repo": cand.repo,
+                            "repo_path": cand.repo_path,
+                            "reasons": ["waiting_for_worker"],
+                        }
+                    )
+                continue
+            if not cand_is_local and not allow_remote_spawn:
+                continue
+
+            repo_allow = (cfg.master_allow_repos or cfg.allow_repos) if (is_master and cand_is_local) else cfg.allow_repos
             has_label = cfg.auto_spawn_label in cand.labels
             is_verified_easy_fix = dkey in verified_easy_fix_keys
             if cfg.mode == "propose_and_labeled":
                 if not (has_label or is_verified_easy_fix):
                     continue
-                if cfg.allow_repos and not _repo_matches_allowlist(cand, cfg.allow_repos):
+                if repo_allow and not _repo_matches_allowlist(cand, repo_allow):
                     continue
             elif cfg.mode == "auto_spawn":
-                if not _repo_matches_allowlist(cand, cfg.allow_repos):
+                triage = triage_by_key.get(dkey)
+                if (
+                    triage is not None
+                    and triage.verdict == "manual_decision"
+                    and _triage_is_current(triage, cand)
+                    and (triage.snooze_until <= 0 or ref_now < triage.snooze_until)
+                ):
                     continue
+                if not _repo_matches_allowlist(cand, repo_allow):
+                    continue
+
+            if is_master and cand_is_local:
+                if local_active_count + local_spawned_count >= cfg.master_max_auto_lanes:
+                    if not allow_remote_spawn:
+                        break
+                    continue
+                if host_capabilities is not None and not host_capabilities.capable:
+                    skipped_incapable.append(
+                        {
+                            "issue_id": cand.issue_id,
+                            "repo": cand.repo,
+                            "repo_path": cand.repo_path,
+                            "reasons": list(host_capabilities.reasons),
+                        }
+                    )
+                    continue
+                if repo_capability_fn is not None:
+                    cap_ok, cap_reasons = _extract_capability_verdict(repo_capability_fn(cand))
+                    if not cap_ok:
+                        skipped_incapable.append(
+                            {
+                                "issue_id": cand.issue_id,
+                                "repo": cand.repo,
+                                "repo_path": cand.repo_path,
+                                "reasons": list(cap_reasons or ("repo_incapable",)),
+                            }
+                        )
+                        continue
+                local_spawned_count += 1
+
             spawn_actions.append(cand)
             spawned_keys.add(dkey)
 
@@ -495,10 +682,15 @@ def evaluate_proactive_tick(
     return ProactiveTickPlan(
         skipped=False,
         active_lanes=active_count,
-        available_slots=available_slots,
+        available_slots=effective_slots,
         spawn_actions=tuple(spawn_actions),
         proposals=tuple(proposals),
         release_alerts=tuple(release_alerts),
+        execution_mode=execution_mode,
+        online_workers=workers_tuple,
+        host_capable=host_capable,
+        host_block_reasons=host_block_reasons,
+        skipped_incapable=tuple(skipped_incapable),
     )
 
 
@@ -508,6 +700,8 @@ def gather_proactive_candidates(
     *,
     auto_spawn_label: str = DEFAULT_AUTO_SPAWN_LABEL,
     labeled_reader: Callable[[str | Path, str], list[BeadIssue]] | None = None,
+    preferred_worker: str = "",
+    prefer_remote: bool = False,
 ) -> list[ProactiveCandidate]:
     """Build unified candidate list from local + connected fleet beads (works offline too)."""
     reader = labeled_reader or list_labeled_ready_beads
@@ -573,7 +767,12 @@ def gather_proactive_candidates(
                     issue_type=issue.issue_type,
                 )
             )
-    return dedupe_proactive_candidates(out, closed_issues=merged_closed)
+    return dedupe_proactive_candidates(
+        out,
+        closed_issues=merged_closed,
+        preferred_worker=preferred_worker,
+        prefer_remote=prefer_remote,
+    )
 
 
 _FUTURE_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
@@ -622,7 +821,14 @@ def execute_proactive_plan(
 ) -> dict[str, Any]:
     """Execute a `ProactiveTickPlan` safely, recording audit events in `ledger`."""
     if plan.skipped:
-        return {"skipped": True, "reason": plan.skip_reason, "spawned": [], "proposed": []}
+        return {
+            "skipped": True,
+            "reason": plan.skip_reason,
+            "execution_mode": plan.execution_mode,
+            "online_workers": list(plan.online_workers),
+            "spawned": [],
+            "proposed": [],
+        }
 
     spawned: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -652,10 +858,19 @@ def execute_proactive_plan(
                     "issue_id": cand.issue_id,
                     "repo": cand.repo,
                     "machine": target_machine or "local",
+                    "execution_mode": plan.execution_mode,
                     "result": res,
                 },
             )
-            spawned.append({"issue_id": cand.issue_id, "repo": cand.repo, "machine": target_machine or "local", "result": res})
+            spawned.append(
+                {
+                    "issue_id": cand.issue_id,
+                    "repo": cand.repo,
+                    "machine": target_machine or "local",
+                    "execution_mode": plan.execution_mode,
+                    "result": res,
+                }
+            )
         except Exception as exc:
             errors.append(f"spawn {cand.dedupe_key()}: {exc}")
 
@@ -679,6 +894,11 @@ def execute_proactive_plan(
             enriched_proposals.append(prop_dict)
         digest = {
             "event": "PROACTIVE_DIGEST",
+            "execution_mode": plan.execution_mode,
+            "online_workers": list(plan.online_workers),
+            "host_capable": plan.host_capable,
+            "host_block_reasons": list(plan.host_block_reasons),
+            "skipped_incapable": list(plan.skipped_incapable),
             "active_lanes": plan.active_lanes,
             "available_slots": plan.available_slots,
             "proposals": enriched_proposals,
@@ -708,6 +928,11 @@ def execute_proactive_plan(
 
     return {
         "skipped": False,
+        "execution_mode": plan.execution_mode,
+        "online_workers": list(plan.online_workers),
+        "host_capable": plan.host_capable,
+        "host_block_reasons": list(plan.host_block_reasons),
+        "skipped_incapable": list(plan.skipped_incapable),
         "active_lanes": plan.active_lanes,
         "available_slots": plan.available_slots,
         "spawned": spawned,

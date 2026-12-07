@@ -103,6 +103,7 @@ def choose_authoritative_record(
     *,
     preferred_machine: str = "",
     prefer_epic: bool = False,
+    prefer_remote: bool = False,
 ) -> Any:
     """Select the authoritative record between two copies of the same `(canonical_repo, issue_id)`."""
     ts_existing = _record_timestamp(existing)
@@ -134,6 +135,8 @@ def choose_authoritative_record(
     local_existing = not (getattr(existing, "machine", "") or "")
     local_candidate = not (getattr(candidate, "machine", "") or "")
     if local_existing != local_candidate:
+        if prefer_remote:
+            return existing if local_candidate else candidate
         return candidate if local_candidate else existing
 
     key_existing = (

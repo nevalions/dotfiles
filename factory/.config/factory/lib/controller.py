@@ -26,6 +26,13 @@ from .artifacts import (
     write_json,
 )
 from .beads import collect_local_beads, discover_local_bead_repos, format_epoch_timestamp
+from .capabilities import (
+    HostCapabilities,
+    RepoCapability,
+    check_repo_capability,
+    has_remote_factory_branch,
+    probe_host_capabilities,
+)
 from .dashboard import summarize_blocked_pane_output
 from .experiments import assign_experiments, load_experiments_config, resolve_prompt_path
 from .fleet import (
@@ -36,6 +43,7 @@ from .fleet import (
     qualify_machine_key,
     relay_ceo_packet_to_master,
 )
+from .herdr_backends import _probe_hc
 from .herdr_client import HerdrClient, HerdrError
 from .kube_watch import (
     KubeWatchConfig,
@@ -1095,6 +1103,45 @@ class FactoryController:
             sources=sources,
         )
 
+    def _herdr_ready_for_worktree(self, *, attach_if_reachable: bool = False) -> bool:
+        if self.herdr.is_inside_herdr():
+            return True
+        if attach_if_reachable and self.herdr.backend_name == "app":
+            return _probe_hc(self.herdr.hc_binary)
+        return False
+
+    def _probe_host_capabilities(self, cfg: ProactiveConfig | None = None) -> HostCapabilities:
+        active_cfg = cfg or self.proactive_config
+        return probe_host_capabilities(
+            host_name=self.fleet_config.resolved_host_name(),
+            hc_binary=self.herdr.hc_binary,
+            min_free_ram_gb=active_cfg.min_free_ram_gb,
+            min_free_disk_gb=active_cfg.min_free_disk_gb,
+        )
+
+    def _check_master_candidate_capability(
+        self,
+        cand: Any,
+        host_caps: HostCapabilities,
+    ) -> RepoCapability:
+        repo_cap = check_repo_capability(cand.repo_path, host_caps)
+        if not repo_cap.capable:
+            return repo_cap
+        if has_remote_factory_branch(cand.repo_path, cand.issue_id):
+            return RepoCapability(
+                repo_name=repo_cap.repo_name,
+                repo_path=repo_cap.repo_path,
+                capable=False,
+                reasons=(*repo_cap.reasons, "remote_factory_branch_exists"),
+                delivery_style=repo_cap.delivery_style,
+                has_ci=repo_cap.has_ci,
+                has_beads=repo_cap.has_beads,
+                remote_url=repo_cap.remote_url,
+                remote_host=repo_cap.remote_host,
+                missing_tools=repo_cap.missing_tools,
+            )
+        return repo_cap
+
     def tick_proactive(self, *, force: bool = False, dry_run: bool = False) -> dict[str, Any]:
         """Run one bounded proactive evaluation + execution tick (works standalone or Master HQ)."""
         cfg = self._explicit_proactive_config or load_proactive_config()
@@ -1126,6 +1173,9 @@ class FactoryController:
             except Exception:
                 remote_snaps = []
 
+        online_workers = tuple(
+            snap.machine for snap in remote_snaps if snap.ok and snap.role == "worker"
+        )
         all_lanes = list(local_lanes)
         all_releases = list(local_releases)
         for snap in remote_snaps:
@@ -1133,13 +1183,40 @@ class FactoryController:
                 all_lanes.extend(snap.lanes)
                 all_releases.extend(snap.releases)
 
+        prefer_remote = (
+            self.fleet_config.is_master()
+            and bool(online_workers)
+            and cfg.master_spawn_policy != "always"
+        )
         candidates = gather_proactive_candidates(
             local_beads,
             remote_snaps,
             auto_spawn_label=cfg.auto_spawn_label,
+            preferred_worker=cfg.preferred_worker,
+            prefer_remote=prefer_remote,
         )
         recent_events = self.ledger.list_events(since=time.time() - cfg.cooldown_seconds)
         triage_records = self.ledger.list_proactive_triage()
+
+        host_caps: HostCapabilities | None = None
+        repo_cap_fn: Callable[[Any], RepoCapability] | None = None
+        if self.fleet_config.is_master() and (
+            (not online_workers and cfg.master_spawn_policy in ("when_no_workers", "always"))
+            or cfg.master_spawn_policy == "always"
+        ):
+            host_caps = self._probe_host_capabilities(cfg)
+            cap_cache: dict[tuple[str, str], RepoCapability] = {}
+
+            def _repo_cap(cand: Any) -> RepoCapability:
+                ck = (str(cand.repo_path), str(cand.issue_id))
+                cached = cap_cache.get(ck)
+                if cached is None:
+                    cached = self._check_master_candidate_capability(cand, host_caps)
+                    cap_cache[ck] = cached
+                return cached
+
+            repo_cap_fn = _repo_cap
+
         plan = evaluate_proactive_tick(
             cfg,
             candidates=candidates,
@@ -1147,10 +1224,19 @@ class FactoryController:
             releases=all_releases,
             recent_events=recent_events,
             triage_records=triage_records,
+            fleet_role=self.fleet_config.role,
+            online_workers=online_workers,
+            host_capabilities=host_caps,
+            repo_capability_fn=repo_cap_fn,
         )
 
         def _spawn_local(repo_path: str, issue_id: str) -> dict[str, Any]:
-            lane = self.spawn(Path(repo_path), issue_id, focus=False)
+            lane = self.spawn(
+                Path(repo_path),
+                issue_id,
+                focus=False,
+                attach_herdr_if_reachable=True,
+            )
             return lane.to_dict()
 
         def _notify_proactive(msg: str) -> bool:
@@ -1431,6 +1517,7 @@ class FactoryController:
         use_herdr_worktree: bool = True,
         focus: bool = True,
         experiment_overrides: dict[str, str] | None = None,
+        attach_herdr_if_reachable: bool = False,
     ) -> LaneRecord:
         if self.ledger.active_lane_count() >= self.max_lanes:
             raise RuntimeError(
@@ -1515,7 +1602,8 @@ class FactoryController:
 
         ws_id: str | None = None
         root_pane: str | None = None
-        if use_herdr_worktree and not self.dry_run and self.herdr.is_inside_herdr():
+        herdr_ready = self._herdr_ready_for_worktree(attach_if_reachable=attach_herdr_if_reachable)
+        if use_herdr_worktree and not self.dry_run and herdr_ready:
             wt_res = self.herdr.worktree_create(
                 cwd=str(repo_root),
                 branch=branch,
@@ -1611,6 +1699,7 @@ class FactoryController:
                 builder_effort=builder_effort,
                 repo_name=policy.repo_name,
                 repo_root=repo_root,
+                attach_herdr_if_reachable=attach_herdr_if_reachable,
             )
 
         lane = self.ledger.create_lane(
@@ -1703,6 +1792,7 @@ class FactoryController:
         brain_effort: str | None = None,
         repo_name: str | None = None,
         repo_root: str | Path | None = None,
+        attach_herdr_if_reachable: bool = False,
     ) -> tuple[str | None, str | None, str | None, list[str]]:
         orch_pane: str | None = None
         brain_pane: str | None = None
@@ -1710,7 +1800,7 @@ class FactoryController:
         blocked: list[str] = []
 
         live_by_pane: dict[str, dict[str, Any]] = {}
-        if not self.dry_run and self.herdr.is_inside_herdr():
+        if not self.dry_run and self._herdr_ready_for_worktree(attach_if_reachable=attach_herdr_if_reachable):
             try:
                 for agent in self.herdr.agent_list():
                     if isinstance(agent, dict) and agent.get("pane_id"):

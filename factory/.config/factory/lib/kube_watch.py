@@ -394,6 +394,7 @@ def _default_cmd_runner(
     return subprocess.run(
         argv,
         cwd=str(cwd) if cwd else None,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=timeout,

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import curses
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 import shutil
@@ -62,6 +62,11 @@ from lib.beads import (  # noqa: E402
     pick_item,
     render_beads_board,
 )
+from lib.capabilities import (  # noqa: E402
+    evaluate_local_repo_capabilities,
+    format_capabilities_text,
+    probe_host_capabilities,
+)
 from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
 from lib.dashboard import summarize_blocked_pane_output  # noqa: E402
 from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
@@ -85,6 +90,7 @@ from lib.fleet import (  # noqa: E402
 from lib.proactive import (  # noqa: E402
     DEFAULT_TRIAGE_SNOOZE_HOURS,
     ProactiveConfig,
+    VALID_MASTER_SPAWN_POLICIES,
     VALID_PROACTIVE_MODES,
     VALID_TRIAGE_VERDICTS,
     canonical_dedupe_key,
@@ -785,6 +791,40 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         else None
     )
 
+    def _proactive_summary(fleet_snaps: list) -> dict:
+        pcfg = load_proactive_config()
+        online_workers = [s.machine for s in fleet_snaps if s.ok and s.role == "worker"]
+        host_caps = None
+        if fleet_cfg.is_master() and (not online_workers or pcfg.master_spawn_policy == "always"):
+            host_caps = probe_host_capabilities(
+                host_name=fleet_cfg.resolved_host_name(),
+                min_free_ram_gb=pcfg.min_free_ram_gb,
+                min_free_disk_gb=pcfg.min_free_disk_gb,
+            )
+        if not fleet_cfg.is_master():
+            exec_mode = "standalone"
+        elif online_workers:
+            exec_mode = "workers"
+        elif pcfg.master_spawn_policy == "never":
+            exec_mode = "master_fallback_disabled"
+        elif host_caps is not None and not host_caps.capable:
+            exec_mode = "master_fallback_blocked"
+        else:
+            exec_mode = "master_fallback"
+        return {
+            "enabled": pcfg.enabled,
+            "paused": pcfg.paused,
+            "mode": pcfg.mode,
+            "fleet_role": fleet_cfg.role,
+            "master_spawn_policy": pcfg.master_spawn_policy,
+            "master_max_auto_lanes": pcfg.master_max_auto_lanes,
+            "master_allow_repos": list(pcfg.master_allow_repos),
+            "online_workers": online_workers,
+            "execution_mode": exec_mode,
+            "host_capable": host_caps.capable if host_caps is not None else None,
+            "host_block_reasons": list(host_caps.reasons) if host_caps is not None else [],
+        }
+
     snapshot = collect_hq_snapshot(
         beads_fn=lambda: collect_local_beads(_resolve_beads_watch_repos(args)),
         ledger=ledger,
@@ -794,6 +834,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         gates_fn=load_gate_modes,
         agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend)),
         fleet_snapshots_fn=fleet_snaps_fn,
+        proactive_fn=_proactive_summary,
         parse_since_fn=parse_since,
         max_lanes=DEFAULT_MAX_LANES,
     )
@@ -1811,6 +1852,37 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             return 0
         return 1
 
+    if action == "capabilities":
+        pcfg = load_proactive_config()
+        min_ram = float(args.min_free_ram) if getattr(args, "min_free_ram", None) is not None else pcfg.min_free_ram_gb
+        min_disk = float(args.min_free_disk) if getattr(args, "min_free_disk", None) is not None else pcfg.min_free_disk_gb
+        host_caps = probe_host_capabilities(
+            host_name=cfg.resolved_host_name(),
+            min_free_ram_gb=min_ram,
+            min_free_disk_gb=min_disk,
+        )
+        explicit_repos = list(args.repo) if getattr(args, "repo", None) else None
+        extra_allow = pcfg.master_allow_repos or pcfg.allow_repos
+        repo_caps = evaluate_local_repo_capabilities(
+            host_caps,
+            repos=explicit_repos,
+            extra_repos=() if explicit_repos is not None else extra_allow,
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "fleet_role": cfg.role,
+                        "host": host_caps.to_dict(),
+                        "repos": [rc.to_dict() for rc in repo_caps],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(format_capabilities_text(host_caps, repo_caps))
+        return 0
+
     raise RuntimeError(f"Unknown fleet subcommand: {action}")
 
 
@@ -1829,6 +1901,14 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 raise ValueError("--quiet-hours must be START-END (e.g. 23-7)")
             quiet_hours = (int(parts[0]) % 24, int(parts[1]) % 24)
         allow_repos = tuple(args.allow_repo) if args.allow_repo is not None else existing.allow_repos
+        master_spawn = (getattr(args, "master_spawn", None) or existing.master_spawn_policy).strip().lower()
+        if master_spawn not in VALID_MASTER_SPAWN_POLICIES:
+            raise ValueError(f"Unsupported master spawn policy: {master_spawn!r}")
+        master_allow_repos = (
+            tuple(args.master_allow_repo)
+            if getattr(args, "master_allow_repo", None) is not None
+            else existing.master_allow_repos
+        )
         cfg = ProactiveConfig(
             enabled=not bool(args.disabled),
             paused=bool(args.paused),
@@ -1842,6 +1922,23 @@ def cmd_proactive(args: argparse.Namespace) -> int:
             preferred_worker=(args.preferred_worker if args.preferred_worker is not None else existing.preferred_worker).strip(),
             quiet_hours=quiet_hours,
             model=(args.model or existing.model).strip(),
+            master_spawn_policy=master_spawn,
+            master_max_auto_lanes=(
+                max(0, int(args.master_max_lanes))
+                if getattr(args, "master_max_lanes", None) is not None
+                else existing.master_max_auto_lanes
+            ),
+            master_allow_repos=master_allow_repos,
+            min_free_ram_gb=(
+                max(0.0, float(args.min_free_ram))
+                if getattr(args, "min_free_ram", None) is not None
+                else existing.min_free_ram_gb
+            ),
+            min_free_disk_gb=(
+                max(0.0, float(args.min_free_disk))
+                if getattr(args, "min_free_disk", None) is not None
+                else existing.min_free_disk_gb
+            ),
         )
         saved = save_proactive_config(cfg, config_path=cfg_path)
         print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
@@ -1849,26 +1946,19 @@ def cmd_proactive(args: argparse.Namespace) -> int:
 
     if action in ("pause", "resume"):
         existing = load_proactive_config(config_path=cfg_path)
-        cfg = ProactiveConfig(
-            enabled=existing.enabled,
-            paused=(action == "pause"),
-            mode=existing.mode,
-            auto_spawn_label=existing.auto_spawn_label,
-            allow_repos=existing.allow_repos,
-            max_auto_lanes=existing.max_auto_lanes,
-            max_proposals_per_tick=existing.max_proposals_per_tick,
-            poll_interval_s=existing.poll_interval_s,
-            cooldown_seconds=existing.cooldown_seconds,
-            preferred_worker=existing.preferred_worker,
-            quiet_hours=existing.quiet_hours,
-            model=existing.model,
-        )
+        cfg = replace(existing, paused=(action == "pause"))
         saved = save_proactive_config(cfg, config_path=cfg_path)
         print(json.dumps({"saved": str(saved), "paused": cfg.paused, "config": cfg.to_dict()}, indent=2))
         return 0
 
     if action == "status":
         cfg = load_proactive_config(config_path=cfg_path)
+        fleet_cfg = load_fleet_config()
+        host_caps = probe_host_capabilities(
+            host_name=fleet_cfg.resolved_host_name(),
+            min_free_ram_gb=cfg.min_free_ram_gb,
+            min_free_disk_gb=cfg.min_free_disk_gb,
+        )
         ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
         recent = [
             ev.to_dict()
@@ -1881,6 +1971,17 @@ def cmd_proactive(args: argparse.Namespace) -> int:
             verdict_counts[rec.verdict] = verdict_counts.get(rec.verdict, 0) + 1
         payload = {
             "config": cfg.to_dict(),
+            "fleet_role": fleet_cfg.role,
+            "host_capabilities": {
+                "host_name": host_caps.host_name,
+                "capable": host_caps.capable,
+                "reasons": list(host_caps.reasons),
+                "hc_reachable": host_caps.hc_reachable,
+                "free_ram_gb": host_caps.free_ram_gb,
+                "free_disk_gb": host_caps.free_disk_gb,
+                "forgejo_token_present": host_caps.forgejo_token_present,
+                "kube_watch_ready": host_caps.kube_watch_ready,
+            },
             "triage_counts": verdict_counts,
             "recent_events": recent,
         }
@@ -2595,6 +2696,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_sb.add_argument("--config", default=None, help="Override path to fleet.json")
     p_fl_sb.set_defaults(func=cmd_fleet)
 
+    p_fl_cap = fl_sub.add_parser("capabilities", help="Probe local host and per-repo Factory execution capabilities")
+    p_fl_cap.add_argument("--repo", action="append", default=None, help="Explicit repo path to check (repeatable)")
+    p_fl_cap.add_argument("--min-free-ram", type=float, default=None, help="Override minimum free RAM GiB threshold")
+    p_fl_cap.add_argument("--min-free-disk", type=float, default=None, help="Override minimum free disk GiB threshold")
+    p_fl_cap.add_argument("--json", action="store_true")
+    p_fl_cap.add_argument("--config", default=None, help="Override path to fleet.json")
+    p_fl_cap.set_defaults(func=cmd_fleet)
+
     p_pr = sub.add_parser("proactive", help="Manage the Herdr-orchestrated proactive triage & dispatch agent")
     pr_sub = p_pr.add_subparsers(dest="proactive_cmd", required=True)
     p_pr_init = pr_sub.add_parser("init", help="Configure proactive policy in ~/.config/factory/proactive.json")
@@ -2608,6 +2717,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_init.add_argument("--preferred-worker", default=None, help="Optional preferred worker machine name")
     p_pr_init.add_argument("--quiet-hours", default=None, help="Quiet hours range START-END (e.g. 23-7)")
     p_pr_init.add_argument("--model", default=None, help="Model for proactive coordinator pane")
+    p_pr_init.add_argument("--master-spawn", choices=("never", "when_no_workers", "always"), default=None, help="Master HQ local spawn policy (default: when_no_workers)")
+    p_pr_init.add_argument("--master-max-lanes", type=int, default=None, help="Max concurrent local lanes on Master HQ fallback (default: 1)")
+    p_pr_init.add_argument("--master-allow-repo", action="append", default=None, help="Repo name or path allowed for Master HQ fallback (repeatable)")
+    p_pr_init.add_argument("--min-free-ram", type=float, default=None, help="Min available RAM GiB required for Master fallback (default: 3.0)")
+    p_pr_init.add_argument("--min-free-disk", type=float, default=None, help="Min free disk GiB required for Master fallback (default: 10.0)")
     p_pr_init.add_argument("--paused", action="store_true", help="Initialize in paused state")
     p_pr_init.add_argument("--disabled", action="store_true", help="Initialize disabled")
     p_pr_init.add_argument("--config", default=None, help="Override path to proactive.json")

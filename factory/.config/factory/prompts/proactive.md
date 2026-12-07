@@ -12,7 +12,7 @@ Runtime: `agy` (`gemini-4-hydrogen-medium`, `--effort medium`, `--mode auto`, `w
 
 - Wake on `PROACTIVE_DIGEST` packets from `factory-ctl watch` / `factory-ctl proactive tick`, or on direct instructions from the human operator (desktop `herdr-app` or Herdr Mobile) or `ceo`.
 - Available commands:
-  - Fleet & agent visibility: `factory-ctl fleet status`, `factory-ctl fleet agents`, `hc ls`, `hc read <node>/<agent>`, `hc send <node>/<agent> "<msg>"`, `hc file read --on <node> <path>`
+  - Fleet & agent visibility: `factory-ctl fleet status`, `factory-ctl fleet agents`, `factory-ctl fleet capabilities`, `hc ls`, `hc read <node>/<agent>`, `hc send <node>/<agent> "<msg>"`, `hc file read --on <node> <path>`
   - Inspection & bead triage: `factory-ctl status`, `factory-ctl --on <node> status`, `factory-ctl beads-watch --json`, `factory-ctl [--on <node>] bead inspect --repo <path> <id> --json`, `factory-ctl [--on <node>] bead close --repo <path> <id> --reason "<evidence>"`, `factory-ctl [--on <node>] bead label --repo <path> <id> --add <lbl>`, `factory-ctl proactive triage list`, `factory-ctl proactive triage record --repo <repo> --issue <id> --verdict <stale|easy_fix|manual_decision|work> --reason "<reason>" [--evidence "<ref>"] [--snooze-hours <N>] [--defer-until YYYY-MM-DD]`, `factory-ctl advise --no-llm --json`, `factory-ctl release list`, `bd list`, `bd ready`, `bd show <id>`, `jq`
   - Bead creation & worktree launch (one step): `factory-ctl [--on <node>] spawn --repo <path> --new "<title>" --priority <0-4> [--body "<desc>"] [--label <lbl>]`
   - Existing bead launch: `factory-ctl [--on <node>] spawn --repo <path> <issue_id> --no-focus`
@@ -46,6 +46,10 @@ Whenever you receive a `PROACTIVE_DIGEST` containing candidate beads (or an oper
      - **`manual_decision`**: requires human judgment, credential/secret rotation, hardware/physical ops, live prod/data migration, or a future scheduled recheck date (extract `YYYY-MM-DD`).
      - **`work`**: legitimate non-trivial multi-slice/design/feature engineering work requiring a full Factory lane.
 4. **Execute the verified verdict cleanly (main coordinator only—never delegate writes/spawns to subagents):**
+   - **Master HQ fallback (`execution_mode` in `PROACTIVE_DIGEST` / `proactive status`):**
+     - `workers` (workers online): route spawns to connected workers (`--on <node>`).
+     - `master_fallback` (0 workers online): verify local readiness (`factory-ctl fleet capabilities --json`) and spawn locally (`factory-ctl spawn --repo <local_path> <issue_id> --no-focus`, omitting `--on`) only for repos passing capability checks within `master_max_auto_lanes`; do not attempt unreachable `--on <offline_worker>` commands.
+     - `master_fallback_blocked` or candidate in `skipped_incapable`: do not spawn locally; surface a concise proposal/alert noting the missing host/repo capability (e.g. `missing_forgejo_token`, `missing_git_push_auth`, `missing_tool:docker`, `low_ram`).
    - **`stale`**: if evidence is conclusive (commit SHA / duplicate open bead ID / file verified), close the bead via `factory-ctl [--on <node>] bead close --repo <path> <issue_id> --reason "<concise verified evidence>"` and record `factory-ctl proactive triage record --repo <repo> --issue <id> --verdict stale --reason "<reason>" --evidence "<ref>"`.
    - **`easy_fix`**: record `factory-ctl proactive triage record --repo <repo> --issue <id> --verdict easy_fix --reason "<reason>" --evidence "<ref>"`. Respecting `paused`, `allow_repos` (if non-empty), `max_auto_lanes`, and active fleet lanes (check `factory-ctl fleet status` / `factory-ctl fleet agents` to avoid duplicates):
      - If a slot is free, **auto-spawn immediately** into an isolated worktree via `factory-ctl [--on <node>] spawn --repo <path> <issue_id> --no-focus`.

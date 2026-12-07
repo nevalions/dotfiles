@@ -121,6 +121,7 @@ def build_hq_snapshot(
     wiki_lock: Mapping[str, Any] | None = None,
     gates: Mapping[str, bool] | None = None,
     fleet_hosts: Sequence[Mapping[str, Any]] | None = None,
+    proactive_summary: Mapping[str, Any] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
     max_lanes: int = 4,
@@ -187,6 +188,7 @@ def build_hq_snapshot(
         "wiki_lock": _jsonable(wiki_lock) if wiki_lock else None,
         "gates": dict(gates or {}),
         "fleet": [_jsonable(h) for h in (fleet_hosts or ())],
+        "proactive": _jsonable(proactive_summary) if proactive_summary is not None else None,
         "errors": dict(errors or {}),
     }
 
@@ -202,6 +204,7 @@ def collect_hq_snapshot(
     gates_fn: Callable[[], Mapping[str, bool]] | None = None,
     agents_fn: Callable[[], tuple[Mapping[str, str], bool, str]] | None = None,
     fleet_snapshots_fn: Callable[[], Sequence[RemoteHostSnapshot]] | None = None,
+    proactive_fn: Callable[[Sequence[RemoteHostSnapshot]], Mapping[str, Any] | None] | None = None,
     parse_since_fn: Callable[[str], float | None] | None = None,
     max_lanes: int = 4,
 ) -> dict[str, Any]:
@@ -238,6 +241,7 @@ def collect_hq_snapshot(
             progress[ln.lane_id] = prog
 
     fleet_hosts: list[dict[str, Any]] = []
+    fleet_snaps: list[RemoteHostSnapshot] = []
     remote_lanes: list[LaneRecord] = []
     if fleet_snapshots_fn is not None:
         fleet_snaps = list(_try("fleet", lambda: list(fleet_snapshots_fn() or []), []))
@@ -264,6 +268,7 @@ def collect_hq_snapshot(
     else:
         stats_report = None
     skills_report = _try("skills", lambda: skills_fn(since_ts), None) if skills_fn is not None else None
+    proactive_summary = _try("proactive", lambda: proactive_fn(fleet_snaps), None) if proactive_fn is not None else None
 
     return build_hq_snapshot(
         beads_snapshot=beads_snapshot,
@@ -278,6 +283,7 @@ def collect_hq_snapshot(
         wiki_lock=wiki_lock,
         gates=gates,
         fleet_hosts=fleet_hosts,
+        proactive_summary=proactive_summary,
         ceo_blocked=ceo_blocked,
         ceo_detail=ceo_detail,
         max_lanes=max_lanes,
