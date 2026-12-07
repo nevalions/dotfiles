@@ -1,0 +1,300 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { registerHooks } from "node:module";
+
+const STUBS = {
+  "gpui-kit": [
+    "export const div = () => globalThis.__modTest.el('div');",
+    "export const svg = () => globalThis.__modTest.el('svg');",
+    "export const image = () => globalThis.__modTest.el('image');",
+    "export class View {}",
+  ].join(" "),
+  "gpui-base": [
+    "export const v_flex = () => globalThis.__modTest.el('v_flex');",
+    "export const h_flex = () => globalThis.__modTest.el('h_flex');",
+    "export const ScrollHandle = { new: () => ({ scroll_to_item() {} }) };",
+  ].join(" "),
+  herdr: [
+    "agents", "terminals", "panes", "focused", "spaces", "machines", "run",
+    "theme", "shared", "setShared", "setAgentOrder", "openOverlay", "closeOverlay",
+    "props", "window", "layout", "exec", "hc", "watchFolder", "appHome",
+    "readTextFile", "checking", "notify", "playSound", "settings",
+  ].map((n) => `export const ${n} = (...a) => globalThis.__modTest.herdr.${n}(...a);`).join("\n"),
+};
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (Object.hasOwn(STUBS, specifier)) {
+      return { url: `data:text/javascript,${encodeURIComponent(STUBS[specifier])}`, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
+
+const ELEMENT = Symbol("element");
+
+function makeEl(kind, sink) {
+  const node = { kind, id: null, children: [], calls: [] };
+  const proxy = new Proxy(node, {
+    get(target, prop) {
+      if (prop === ELEMENT) return target;
+      if (typeof prop === "symbol") return undefined;
+      return (...args) => {
+        target.calls.push({ prop, args });
+        if (prop === "id") target.id = args[0];
+        if (prop === "child") addChild(target, args[0]);
+        if (prop === "children") for (const ch of args[0]) addChild(target, ch);
+        if (prop === "when") return args[0] ? args[1](proxy) ?? proxy : proxy;
+        if (prop === "hover" || prop === "active") {
+          args[0](makeEl("style", sink));
+          return proxy;
+        }
+        return proxy;
+      };
+    },
+  });
+  return proxy;
+}
+
+function addChild(parent, ch) {
+  if (ch == null || typeof ch === "string" || typeof ch === "number" || typeof ch === "boolean") {
+    if (ch != null) parent.children.push(String(ch));
+    return;
+  }
+  const inner = ch?.[ELEMENT];
+  if (!inner) throw new Error(`invalid child: ${typeof ch}`);
+  parent.children.push(inner);
+}
+
+function flattenText(node) {
+  if (typeof node === "string") return node;
+  return node.children.map(flattenText).join(" ");
+}
+
+function findNodes(node, pred, out = []) {
+  if (!node || typeof node === "string") return out;
+  if (pred(node)) out.push(node);
+  for (const ch of node.children) findNodes(ch, pred, out);
+  return out;
+}
+
+const THEME = Object.fromEntries(
+  [
+    "background", "surface", "canvas", "chrome", "popover", "raised", "hover",
+    "selected", "border", "input", "foreground", "muted", "dim", "accent",
+    "solid", "solid_foreground", "working", "blocked", "done", "idle", "unknown",
+  ].map((k, i) => [k, `#${(0x111111 + i * 0x050505).toString(16).slice(0, 6)}`]),
+);
+for (let i = 0; i < 16; i += 1) THEME[`ansi${i}`] = `#${(0x202020 + i * 0x080808).toString(16).slice(0, 6)}`;
+THEME.ansi6 = "#94e2d5";
+
+function setupEnv(overrides = {}) {
+  const storage = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+  const sharedState = { ...(overrides.shared ?? {}) };
+  const sink = {
+    sounds: [],
+    closedOverlays: [],
+    notifies: [],
+    agentOrders: [],
+    runs: [],
+  };
+  globalThis.__modTest = {
+    el: (kind) => makeEl(kind, sink),
+    herdr: {
+      agents: () => overrides.agents ?? [],
+      terminals: () => overrides.terminals ?? [],
+      panes: () => overrides.panes ?? [],
+      focused: () => overrides.focused ?? null,
+      spaces: () => overrides.spaces ?? [],
+      machines: () => overrides.machines ?? [],
+      run: (name, args) => sink.runs.push({ name, args }),
+      theme: () => THEME,
+      shared: (k) => sharedState[k],
+      setShared: (k, v) => { sharedState[k] = v; },
+      setAgentOrder: (ord) => sink.agentOrders.push(ord),
+      openOverlay: () => "ov-1",
+      closeOverlay: (id) => { sink.closedOverlays.push(id); return null; },
+      props: () => overrides.props ?? {},
+      window: () => ({ visible: true, active: true, platform: "linux" }),
+      layout: () => ({ id: "root", children: [{ id: "sidebar", size: { px: 288 } }] }),
+      exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+      hc: async () => ({ code: 0, stdout: JSON.stringify({ machines: [] }), stderr: "" }),
+      watchFolder: () => {
+        const p = new Promise(() => {});
+        p.cancel = () => {};
+        return p;
+      },
+      appHome: () => "/tmp/herdr-app-test",
+      readTextFile: async () => overrides.readTextFile ? overrides.readTextFile() : null,
+      checking: () => Boolean(overrides.checking),
+      notify: (n) => { sink.notifies.push(n); return "notif-1"; },
+      playSound: (s) => { sink.sounds.push(s); return null; },
+      settings: () => overrides.settings ?? { sounds: { enabled: true, done: "sounds/silent.mp3" } },
+    },
+  };
+  const cx = {
+    timer: { every() {}, after(_ms, fn) { fn(cx); } },
+    spawn() {},
+    notify() {},
+    stop_propagation() {},
+    write_to_clipboard() {},
+  };
+  return { sink, cx, sharedState };
+}
+
+const { default: AgentsPlus, isFactoryTerminal, displayStatus } = await import("../herdr-app/.config/herdr-app/mods/agents-plus/main.js");
+const { default: ToastPlus, classifyAgentDoneToast } = await import("../herdr-app/.config/herdr-app/mods/toast-plus/main.js");
+const { default: SpacesPlus, aggregateAgents } = await import("../herdr-app/.config/herdr-app/mods/spaces-plus/main.js");
+
+test("agents-plus puts factory working/done/idle under Factory work and keeps non-factory working/done separate", () => {
+  const { cx, sink } = setupEnv({
+    shared: { "agents.sort": "priority" },
+    spaces: [
+      { id: "sp-hq", name: "factory-hq", tabs: [{ id: "tb-hq", name: "1", named: false, active: true }] },
+      { id: "sp-lane", name: "ansible-m8qu", tabs: [{ id: "tb-lane", name: "1", named: false, active: true }] },
+      { id: "sp-user", name: "dotfiles", tabs: [{ id: "tb-user", name: "1", named: false, active: true }] },
+    ],
+    terminals: [
+      { address: "bay-claw/t7", state: "live", labels: { "factory.agent": "ceo" } },
+      { address: "t4v", state: "live", labels: { "factory.agent": "brain-ansible-m8qu" } },
+      { address: "t4w", state: "live", labels: { "factory.agent": "build-ansible-m8qu" } },
+      { address: "t4w-sub", state: "live", parent: "t4w", labels: {} },
+      { address: "t98", state: "live", labels: {} },
+      { address: "t99", state: "live", labels: {} },
+    ],
+    agents: [
+      { address: "bay-claw/t7", pane: "p-hq", space: "sp-hq", space_name: "factory-hq", tab: "tb-hq", status: "done", seq: 5, focused: false, pinned: false, program: { key: "agy", name: "agy" } },
+      { address: "t4v", pane: "p-brain", space: "sp-lane", space_name: "ansible-m8qu", tab: "tb-lane", status: "working", seq: 6, focused: false, pinned: false, program: { key: "agy", name: "agy" } },
+      { address: "t4w", pane: "p-build", space: "sp-lane", space_name: "ansible-m8qu", tab: "tb-lane", status: "idle", seq: 4, focused: false, pinned: false, program: { key: "agy", name: "agy" } },
+      { address: "t98", pane: "p-user-w", space: "sp-user", space_name: "dotfiles", tab: "tb-user", status: "working", seq: 8, focused: false, pinned: false, program: { key: "agy", name: "agy" } },
+      { address: "t99", pane: "p-user", space: "sp-user", space_name: "dotfiles", tab: "tb-user", status: "done", seq: 7, focused: false, pinned: false, program: { key: "agy", name: "agy" } },
+    ],
+  });
+
+  const termMap = new Map(globalThis.__modTest.herdr.terminals().map((t) => [t.address, t]));
+  assert.equal(isFactoryTerminal("t4w-sub", termMap), true);
+  assert.equal(isFactoryTerminal("t99", termMap), false);
+  assert.equal(displayStatus("working", true), "factory");
+  assert.equal(displayStatus("done", true), "factory");
+  assert.equal(displayStatus("blocked", true), "blocked");
+  assert.equal(displayStatus("working", false), "working");
+  assert.equal(displayStatus("done", false), "done");
+
+  const view = new AgentsPlus();
+  view.init({}, cx);
+  const tree = view.render(cx)[ELEMENT];
+  const secDone = findNodes(tree, (n) => n.id === "sec-4");
+  const secWorking = findNodes(tree, (n) => n.id === "sec-3");
+  const secFactory = findNodes(tree, (n) => n.id === "sec-2");
+  const secIdle = findNodes(tree, (n) => n.id === "sec-1");
+
+  assert.equal(secDone.length, 1);
+  assert.match(flattenText(secDone[0]), /Done 1/);
+  assert.equal(secWorking.length, 1);
+  assert.match(flattenText(secWorking[0]), /Working 1/);
+  assert.equal(secFactory.length, 1);
+  assert.match(flattenText(secFactory[0]), /Factory work 3/);
+  assert.equal(secIdle.length, 0);
+
+  // Order must place personal Done (t99) -> personal Working (t98) -> Factory work (t4v working, bay-claw/t7 done, t4w idle)
+  assert.deepEqual(sink.agentOrders.at(-1), ["t99", "t98", "t4v", "bay-claw/t7", "t4w"]);
+});
+
+test("agents-plus grouped view renders Factory pill instead of done dot for factory agents", () => {
+  const { cx } = setupEnv({
+    shared: { "agents.sort": "grouped" },
+    spaces: [{ id: "sp-hq", name: "factory-hq", tabs: [{ id: "tb-hq", name: "1", named: false, active: true }] }],
+    terminals: [{ address: "bay-claw/t7", state: "live", labels: { "factory.agent": "ceo" } }],
+    agents: [{ address: "bay-claw/t7", pane: "p-hq", space: "sp-hq", space_name: "factory-hq", tab: "tb-hq", status: "done", seq: 5, focused: false, pinned: false, program: { key: "agy", name: "agy" } }],
+  });
+
+  const view = new AgentsPlus();
+  view.init({}, cx);
+  const rendered = flattenText(view.render(cx)[ELEMENT]);
+  assert.ok(rendered.includes("Factory"));
+  assert.ok(!rendered.includes("Done"));
+});
+
+test("toast-plus suppresses factory finished toasts silently and plays done.mp3 for non-factory finished toasts", () => {
+  const terminals = [
+    { address: "t4v", state: "live", labels: { "factory.agent": "brain-ansible-m8qu" } },
+    { address: "t99", state: "live", labels: {} },
+  ];
+  const agents = [
+    { address: "t4v", pane: "p-brain", space_name: "ansible-m8qu", pane_name: "brain-ansible-m8qu", status: "done" },
+    { address: "t99", pane: "p-user", space_name: "dotfiles", pane_name: null, status: "done" },
+  ];
+
+  // 1. Factory pipeline finished toast -> suppressed, no sound, overlay closed
+  const factoryEnv = setupEnv({
+    terminals,
+    agents,
+    props: {
+      overlay: "ov-factory",
+      level: "success",
+      title: "ansible-m8qu finished",
+      action: { name: "pane.focus", args: { pane: "p-brain" } },
+    },
+  });
+  const factoryToast = new ToastPlus();
+  factoryToast.init({}, factoryEnv.cx);
+  assert.equal(factoryToast.suppressed, true);
+  assert.ok(factoryEnv.sink.closedOverlays.includes("ov-factory"));
+  assert.deepEqual(factoryEnv.sink.sounds, []);
+
+  // 2. Non-factory finished toast -> plays sounds/done.mp3 once, renders toast
+  const userEnv = setupEnv({
+    terminals,
+    agents,
+    props: {
+      overlay: "ov-user",
+      level: "success",
+      title: "dotfiles finished",
+      action: { name: "pane.focus", args: { pane: "p-user" } },
+    },
+  });
+  const userToast = new ToastPlus();
+  userToast.init({}, userEnv.cx);
+  assert.equal(userToast.suppressed, false);
+  assert.deepEqual(userEnv.sink.closedOverlays, []);
+  assert.deepEqual(userEnv.sink.sounds, ["sounds/done.mp3"]);
+  assert.match(flattenText(userToast.render(userEnv.cx)[ELEMENT]), /dotfiles finished/);
+
+  // 3. Blocked / Needs you toast for factory agent -> NOT suppressed
+  const blockedClass = classifyAgentDoneToast(
+    { level: "error", title: "ansible-m8qu needs you", action: { name: "pane.focus", args: { pane: "p-brain" } } },
+    { agents, terminals, panes: [] },
+  );
+  assert.deepEqual(blockedClass, { isAutoDone: false, isFactory: false });
+});
+
+test("spaces-plus aggregates factory pipeline done/idle as factory instead of done", () => {
+  const termMap = new Map([
+    ["t4v", { address: "t4v", labels: { "factory.agent": "brain-1" } }],
+    ["t99", { address: "t99", labels: {} }],
+  ]);
+
+  const factoryAgg = aggregateAgents(
+    [{ address: "t4v", status: "done", space_name: "lane-1", pane_name: "brain-1" }],
+    null,
+    termMap,
+  );
+  assert.equal(factoryAgg.status, "factory");
+  assert.equal(factoryAgg.done, 0);
+  assert.equal(factoryAgg.factory, 1);
+  assert.equal(factoryAgg.factoryDone, 1);
+
+  const userAgg = aggregateAgents(
+    [{ address: "t99", status: "done", space_name: "dotfiles", pane_name: null }],
+    null,
+    termMap,
+  );
+  assert.equal(userAgg.status, "done");
+  assert.equal(userAgg.done, 1);
+  assert.equal(userAgg.factory, 0);
+});

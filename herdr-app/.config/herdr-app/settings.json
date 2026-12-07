@@ -1,7 +1,8 @@
 {
   "zoom": 1.5,
   "sounds": {
-    "enabled": true
+    "enabled": true,
+    "done": "sounds/silent.mp3"
   },
   "font": "JetBrainsMono Nerd Font",
   "font_size": 13,

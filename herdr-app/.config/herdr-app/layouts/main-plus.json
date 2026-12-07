@@ -1,6 +1,7 @@
 {
   "id": "root",
   "type": "row",
+  "toast": "toast-plus",
   "titlebar": "none",
   "traffic_lights": [
     12,
@@ -67,7 +68,7 @@
               },
               "min": 90,
               "content": {
-                "mod": "agents"
+                "mod": "agents-plus"
               }
             }
           ]

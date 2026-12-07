@@ -5,6 +5,8 @@ import {
   machines,
   panes,
   agents,
+  terminals,
+  settings,
   run,
   openOverlay,
   exec,
@@ -153,15 +155,41 @@ function activeFactoryBadge(tokens) {
   return null;
 }
 
-function aggregateAgents(list, fallbackStatus) {
+const FACTORY_AGENT_NAME_RE = /^(?:brain|build|orch)-|^(?:ceo|proactive)$/i;
+const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker"]);
+
+export function isFactoryTerminal(addr, termMap, spaceName = null, paneName = null) {
+  let cur = addr ? termMap.get(addr) : null;
+  const seen = new Set();
+  while (cur && !seen.has(cur.address)) {
+    seen.add(cur.address);
+    const labels = cur.labels;
+    if (labels && (labels["factory.agent"] || labels["factory.pipeline"])) return true;
+    const tName = cur.name ?? "";
+    if (FACTORY_AGENT_NAME_RE.test(tName)) return true;
+    if (!cur.parent) break;
+    cur = termMap.get(cur.parent);
+  }
+  if (paneName && FACTORY_AGENT_NAME_RE.test(paneName)) return true;
+  if (spaceName && FACTORY_SPACE_NAMES.has(spaceName)) return true;
+  return false;
+}
+
+export function aggregateAgents(list, fallbackStatus, termMap = new Map()) {
   let blocked = 0;
   let working = 0;
   let done = 0;
+  let factory = 0;
+  let factoryDone = 0;
   let idle = 0;
   for (const a of list) {
+    const isFactory = isFactoryTerminal(a.address, termMap, a.space_name, a.pane_name);
     if (a.status === "blocked") blocked += 1;
-    else if (a.status === "done") done += 1;
     else if (a.status === "working") working += 1;
+    else if (isFactory && (a.status === "done" || a.status === "idle")) {
+      factory += 1;
+      if (a.status === "done") factoryDone += 1;
+    } else if (a.status === "done") done += 1;
     else idle += 1;
   }
   const total = list.length;
@@ -169,9 +197,10 @@ function aggregateAgents(list, fallbackStatus) {
   if (blocked > 0) status = "blocked";
   else if (done > 0) status = "done";
   else if (working > 0) status = "working";
+  else if (factory > 0) status = "factory";
   else if (total > 0) status = "idle";
   else if (fallbackStatus) status = fallbackStatus;
-  return { total, blocked, working, done, idle, status };
+  return { total, blocked, working, done, factory, factoryDone, idle, status };
 }
 
 export function glyph(status) {
@@ -179,6 +208,7 @@ export function glyph(status) {
 }
 
 export function tone(t, status) {
+  if (status === "factory") return t.ansi6 ?? "#94e2d5";
   return t[status] ?? t.unknown;
 }
 
@@ -350,11 +380,13 @@ export default class SpacesPlus extends View {
               typeof entry.sound === "string" &&
               entry.sound &&
               entry.sound !== "none" &&
-              entry.sound !== "off"
+              entry.sound !== "off" &&
+              settings()?.sounds?.enabled !== false
             ) {
               const mapped = entry.sound === "request" ? "blocked" : entry.sound;
+              const targetSound = mapped === "done" ? "sounds/done.mp3" : mapped;
               try {
-                playSound(mapped);
+                playSound(targetSound);
               } catch {}
             }
           }
@@ -715,8 +747,9 @@ export default class SpacesPlus extends View {
   grouped(t, collapsed) {
     const rows = this.ordered();
     const bySpace = this.agentsBySpace();
+    const termMap = new Map((terminals() ?? []).map((term) => [term.address, term]));
     const draw = (r) => {
-      const agg = aggregateAgents(bySpace.get(r.w.id) ?? [], r.w.status);
+      const agg = aggregateAgents(bySpace.get(r.w.id) ?? [], r.w.status, termMap);
       const badge = activeFactoryBadge(this.meta[r.w.id]);
       return collapsed ? this.compact(r, agg, badge, t) : this.row(r, agg, badge, t);
     };
@@ -966,6 +999,7 @@ export default class SpacesPlus extends View {
     if (badge?.key === "factory_warn") return FACTORY_COLORS.factory_warn.fg;
     if (agg.status === "done") return t.done;
     if (agg.status === "working") return t.working;
+    if (agg.status === "factory") return t.ansi6 ?? "#94e2d5";
     if (w.active) return t.accent;
     return null;
   }
@@ -989,6 +1023,12 @@ export default class SpacesPlus extends View {
     }
     if (agg.status === "done") {
       return div().size(7).rounded(3.5).flex_none().bg(t.done);
+    }
+    if (agg.status === "factory") {
+      const fc = t.ansi6 ?? "#94e2d5";
+      return agg.factoryDone > 0
+        ? div().size(7).rounded(3.5).flex_none().bg(fc)
+        : div().size(6).rounded(3).flex_none().border_1().border_color(fc);
     }
     if (agg.status === "idle" && agg.total > 0) {
       return div().size(6).rounded(3).flex_none().border_1().border_color(t.idle);
@@ -1037,7 +1077,20 @@ export default class SpacesPlus extends View {
           .child(`✓${agg.done}`),
       );
     }
-    if (agg.idle > 0 && agg.blocked === 0 && agg.working === 0 && agg.done === 0) {
+    if (agg.factory > 0) {
+      const fc = t.ansi6 ?? "#94e2d5";
+      pills.push(
+        div()
+          .px(4)
+          .py(1)
+          .rounded(4)
+          .bg("#94e2d520")
+          .text_size(10)
+          .text_color(fc)
+          .child(`F${agg.factory}`),
+      );
+    }
+    if (agg.idle > 0 && agg.blocked === 0 && agg.working === 0 && agg.done === 0 && agg.factory === 0) {
       pills.push(
         div()
           .px(4)
@@ -1121,6 +1174,7 @@ export default class SpacesPlus extends View {
       if (agg.blocked > 0) agentBits.push(`${agg.blocked} blocked`);
       if (agg.working > 0) agentBits.push(`${agg.working} working`);
       if (agg.done > 0) agentBits.push(`${agg.done} done`);
+      if (agg.factory > 0) agentBits.push(`${agg.factory} factory work`);
       if (agg.idle > 0) agentBits.push(`${agg.idle} idle`);
       parts.push(`agents: ${agentBits.join(", ")}`);
     }
@@ -1233,6 +1287,9 @@ export default class SpacesPlus extends View {
     } else if (badge?.key === "factory_warn") {
       dotColor = FACTORY_COLORS.factory_warn.fg;
       dotGlyph = "●";
+    } else if (agg.status === "factory") {
+      dotColor = t.ansi6 ?? "#94e2d5";
+      dotGlyph = agg.factoryDone > 0 ? "●" : "·";
     } else if (badge?.key === "factory_stats" && !agg.status) {
       dotColor = FACTORY_COLORS.factory_stats.fg;
       dotGlyph = "●";
