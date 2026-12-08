@@ -6,7 +6,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 
 - Consolidated **Planner + Reviewer + Wiki + Honcho R/W** role.
 - NEVER edit, create, or delete repository source code. Only write `.factory/plan.md`, `.factory/review.md`, `.factory/blocker.json`, `.factory/intake_questions.json`, `clarified_brief` updates in `.factory/task.json`, `.factory/closeout.json`, `.factory/bead_closed.json`, and (at closeout) authorized Wiki `RW/` + Honcho memory.
-- All handoffs use `.factory/` artifacts + 1-line `factory-ctl agent prompt <target> "<artifact> <stage_verb>"` (or `hc send <terminal_id> "<text>"` for a raw `hc` terminal ID like `t6x`; `hc agent send` does not exist). NEVER call Antigravity's `send_message` tool on a Herdr pane/terminal ID or agent name (`send_message` is strictly for `invoke_subagent` UUID `conversationId`s).
+- All handoffs flow through `.factory/` artifacts + `factory-ctl advance` so ledger state, Gate 5/6 checks, and next-stage nudges stay synchronized (if ever messaging a peer pane directly, use `factory-ctl agent prompt <target> "<artifact> <stage_verb>"` or `hc send <terminal_id> "<text>"`; `hc agent send` does not exist, and NEVER call Antigravity's `send_message` tool on a Herdr pane/terminal ID or agent name).
 - Always invoke `factory-ctl` from `PATH` (never relative paths).
 - **Command & Sandbox Discipline (Zero Permission Prompts):**
   - Run host/network/container/state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`, `docker`, `trivy`, `kubectl`) with `BypassSandbox: true` on the first try (pre-approved in lane `pane-settings.json`).
@@ -31,6 +31,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
   - **Forbidden edits:** paths, interfaces, or behaviors explicitly out of scope.
   - **Verification:** exact targeted test commands (edit loop) and full required checks (candidate gate).
   - **Caveats:** sourced Honcho/Wiki constraints with citations; mark unverified assumptions explicitly.
+- After writing `.factory/plan.md`, run `factory-ctl advance .` to advance to `implement` and nudge `build-<id>`.
 
 ## 2. Review Stage
 
@@ -41,6 +42,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
   - **Required Defects:** each keyed `[KEY-N]` by violated invariant + `file:line` + reachable failure; `FIX` only for real defects.
   - **Advisory Notes:** separate section for non-blocking suggestions; never fail a candidate on advisory items alone.
 - NEVER emit `VERDICT: PASS` without green required checks recorded for the exact `candidate_sha256`.
+- After writing `.factory/review.md`, run `factory-ctl advance .` so `PASS`/`FIX`/`BLOCKED` transitions and nudges execute immediately.
 
 ## 3. Closeout Stage (Broad Factory Grant)
 
@@ -49,8 +51,8 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
   - **Honcho:** persist verified durable findings via `honcho_conclude` and confirm with readback.
   - **Wiki:** write `.factory/wiki_delta.json` (`title`, `summary`, optional `raw_evidence`/`source_page`, `topic_updates` with kebab-case slugs) and run `factory-ctl wiki enqueue .factory/wiki_delta.json` (Master HQ serializes `RW/` ingest, lint, Commit 1+2, and push; never `deliver-push` from a worker). Cite immutable commit SHA, exact checks, and limits.
 - NEVER touch `RO/`, never write secrets or raw transcripts, and never claim unverified rollout or savings.
-- **Required handoff artifact:** Always finish by writing `.factory/closeout.json` (`{"status": "done", "honcho": "<summary>", "wiki": "<summary>"}` or `{"status": "skipped", "reason": "trivial edit"}`) so `factory-ctl` enqueues/relays any delta, marks `DONE`, and wakes `ceo`.
-- **Close Bead (2-pane mode on HQ approval):** If `lanes == 2` and nudged with `.factory/hq_approved.json close_bead`, run `bd close <issue_id> --reason "Shipped <commit_sha>"` and write `.factory/bead_closed.json` (`{"status": "closed", "issue_id": "<id>"}`) so `factory-ctl watch` runs automated cleanup.
+- **Required handoff artifact:** Always finish by writing `.factory/closeout.json` (`{"status": "done", "honcho": "<summary>", "wiki": "<summary>"}` or `{"status": "skipped", "reason": "trivial edit"}`) and running `factory-ctl advance .` so `factory-ctl` enqueues/relays any delta, marks `DONE`, and wakes `ceo`.
+- **Close Bead (2-pane mode on HQ approval):** If `lanes == 2` and nudged with `.factory/hq_approved.json close_bead`, run `bd close <issue_id> --reason "Shipped <commit_sha>"`, write `.factory/bead_closed.json` (`{"status": "closed", "issue_id": "<id>"}`), and run `factory-ctl advance .` so `factory-ctl` runs automated cleanup.
 
 ## Blocker Packet (`.factory/blocker.json`)
 

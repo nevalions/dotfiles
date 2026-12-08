@@ -469,42 +469,36 @@ class FactoryJevRouter:
             multi = v["needs_multi_slice_orchestration"].at(0.7)
             risky = v["touches_high_risk_area"].at(0.7)
 
+            def _decision(
+                lanes: int,
+                brain_model: str,
+                builder_model: str,
+                reason: str,
+            ) -> dict[str, Any]:
+                return {
+                    "lanes": lanes,
+                    "brain_model": brain_model,
+                    "brain_effort": model_effort_for(brain_model, default="high"),
+                    "builder_model": builder_model,
+                    "builder_effort": model_effort_for(builder_model, default="medium"),
+                    "reason": reason,
+                }
+
             if multi is True or risky is True or deep_arch is True:
-                cand = {
-                    "lanes": 3 if (multi is True or risky is True) else 2,
-                    "brain_model": MODEL_BRAIN,
-                    "brain_effort": "high",
-                    "builder_model": MODEL_BUILDER_DEFAULT,
-                    "builder_effort": "medium",
-                    "reason": "complex_or_high_risk",
-                }
+                cand = _decision(
+                    3 if (multi is True or risky is True) else 2,
+                    MODEL_BRAIN,
+                    MODEL_BUILDER_DEFAULT,
+                    "complex_or_high_risk",
+                )
             elif mech is True and deep_arch is False and multi is False and risky is False:
-                cand = {
-                    "lanes": 2,
-                    "brain_model": MODEL_BRAIN_FAST,
-                    "brain_effort": model_effort_for(MODEL_BRAIN_FAST, default="medium"),
-                    "builder_model": MODEL_BUILDER_FAST,
-                    "builder_effort": model_effort_for(MODEL_BUILDER_FAST, default="low"),
-                    "reason": "mechanical_fast_lane",
-                }
-            elif deep_arch is False and multi is False and risky is False:
-                cand = {
-                    "lanes": 2,
-                    "brain_model": MODEL_BRAIN_STANDARD,
-                    "brain_effort": model_effort_for(MODEL_BRAIN_STANDARD, default="high"),
-                    "builder_model": MODEL_BUILDER_DEFAULT,
-                    "builder_effort": model_effort_for(MODEL_BUILDER_DEFAULT, default="medium"),
-                    "reason": "standard_two_pane",
-                }
+                cand = _decision(2, MODEL_BRAIN_FAST, MODEL_BUILDER_FAST, "mechanical_fast_lane")
+            elif deep_arch is False and multi is not True and risky is False:
+                cand = _decision(2, MODEL_BRAIN_STANDARD, MODEL_BUILDER_DEFAULT, "standard_two_pane")
+            elif risky is False and multi is not True:
+                cand = _decision(2, MODEL_BRAIN, MODEL_BUILDER_DEFAULT, "unsure_arch_two_pane")
             else:
-                cand = {
-                    "lanes": 3,
-                    "brain_model": MODEL_BRAIN,
-                    "brain_effort": "high",
-                    "builder_model": MODEL_BUILDER_DEFAULT,
-                    "builder_effort": "medium",
-                    "reason": "unsure_safe_fallback",
-                }
+                cand = _decision(3, MODEL_BRAIN, MODEL_BUILDER_DEFAULT, "unsure_safe_fallback")
             return cand, unsure, probs
 
         return self._apply_mode(

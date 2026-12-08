@@ -67,7 +67,13 @@ from lib.capabilities import (  # noqa: E402
     format_capabilities_text,
     probe_host_capabilities,
 )
-from lib.controller import DEFAULT_MAX_LANES, FactoryController  # noqa: E402
+from lib.controller import (  # noqa: E402
+    DEFAULT_MAX_LANES,
+    FactoryController,
+    acquire_watch_lock,
+    is_watch_running,
+    release_watch_lock,
+)
 from lib.dashboard import summarize_blocked_pane_output  # noqa: E402
 from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
 from lib.fleet import (  # noqa: E402
@@ -520,20 +526,40 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
         signal.signal(signal.SIGWINCH, _on_sigwinch)
 
-    thread = threading.Thread(target=_sub_loop, daemon=True)
-    thread.start()
+    thread: threading.Thread | None = None
     last_process_ts: float | None = None
+    watch_fd = acquire_watch_lock(ctl.ledger.db_path)
+
+    def _ensure_sub_loop() -> None:
+        nonlocal thread
+        if thread is None and not stop.is_set():
+            thread = threading.Thread(target=_sub_loop, daemon=True)
+            thread.start()
+
+    if watch_fd is not None:
+        _ensure_sub_loop()
+
     try:
         while not stop.is_set():
             wake.clear()
             if _source_fingerprint() != initial_fp:
                 stop.set()
+                release_watch_lock(ctl.ledger.db_path, watch_fd)
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+            if watch_fd is None:
+                watch_fd = acquire_watch_lock(ctl.ledger.db_path)
+                if watch_fd is not None:
+                    _ensure_sub_loop()
+            if watch_fd is None and args.quiet:
+                wake.wait(timeout=2.0)
+                continue
             now = time.monotonic()
             resize_only = resized.is_set()
             resized.clear()
             has_event = event_pending.is_set()
-            if last_process_ts is None or has_event or not resize_only or (now - last_process_ts >= args.interval):
+            if watch_fd is not None and (
+                last_process_ts is None or has_event or not resize_only or (now - last_process_ts >= args.interval)
+            ):
                 event_pending.clear()
                 ctl.process_all()
                 last_process_ts = time.monotonic()
@@ -552,6 +578,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         stop.set()
     finally:
         stop.set()
+        release_watch_lock(ctl.ledger.db_path, watch_fd)
         if install_sigwinch and prev_sigwinch is not None:
             signal.signal(signal.SIGWINCH, prev_sigwinch)
     return 0
@@ -751,6 +778,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
         stop.set()
     finally:
         stop.set()
+        remove_watch_pid(ctl.ledger.db_path)
         if install_sigwinch and prev_sigwinch is not None:
             signal.signal(signal.SIGWINCH, prev_sigwinch)
     return 0
@@ -867,9 +895,30 @@ def cmd_policy(args: argparse.Namespace) -> int:
 
 def cmd_freeze(args: argparse.Namespace) -> int:
     checks = json.loads(args.checks_json) if args.checks_json else []
-    res = freeze_candidate(args.worktree, args.base_sha, checks=checks)
+    res = freeze_candidate(args.worktree, args.base_sha, checks=checks, summary=args.summary)
     preflight_candidate(args.worktree, expected_sha=str(res["candidate_sha256"]), write_artifact=True)
+    if not args.dry_run:
+        try:
+            ctl = _make_controller(args)
+            ctl.ensure_watch_running_best_effort()
+            if args.advance:
+                updated = ctl.advance_lane(args.worktree)
+                if updated is not None:
+                    res["lane_stage"] = updated.stage
+                    res["lane_status"] = updated.status
+        except Exception:
+            pass
     print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_advance(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    ctl.ensure_watch_running_best_effort()
+    updated = ctl.advance_lane(args.target)
+    if updated is None:
+        raise RuntimeError(f"No active factory lane found for '{args.target}'.")
+    print(json.dumps(updated.to_dict(), indent=2))
     return 0
 
 
@@ -912,6 +961,13 @@ def cmd_deliver_push(args: argparse.Namespace) -> int:
         lane_id=args.lane,
         cleanup=bool(args.cleanup),
     )
+    if not args.dry_run and res.get("status") == "delivered":
+        try:
+            ctl = _make_controller(args)
+            ctl.ensure_watch_running_best_effort()
+            ctl.advance_lane(args.worktree)
+        except Exception:
+            pass
     print(json.dumps(res, indent=2))
     return 0
 
@@ -930,6 +986,13 @@ def cmd_deliver_pr(args: argparse.Namespace) -> int:
         settle_seconds=float(args.settle_seconds),
         delete_branch_after_merge=not bool(args.keep_remote_branch),
     )
+    if not args.dry_run and res.get("status") == "delivered":
+        try:
+            ctl = _make_controller(args)
+            ctl.ensure_watch_running_best_effort()
+            ctl.advance_lane(args.worktree)
+        except Exception:
+            pass
     print(json.dumps(res, indent=2))
     return 0
 
@@ -1432,6 +1495,7 @@ def _run_report_view(
         stop.set()
     finally:
         stop.set()
+        remove_watch_pid(ctl.ledger.db_path)
         if install_sigwinch and prev_sigwinch is not None:
             signal.signal(signal.SIGWINCH, prev_sigwinch)
     return 0
@@ -1952,6 +2016,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             agent_statuses=statuses,
             pending_ceo_packets=pending_packets,
             include_beads=not bool(args.no_beads),
+            watch_running=is_watch_running(ctl.ledger.db_path),
         )
         print(json.dumps(snap, indent=2))
         return 0
@@ -2517,7 +2582,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_fr.add_argument("worktree")
     p_fr.add_argument("--base-sha", required=True)
     p_fr.add_argument("--checks-json")
+    p_fr.add_argument("--summary", help="Optional concise candidate summary to store in .factory/candidate.json")
+    p_fr.add_argument("--advance", action="store_true", help="Immediately advance the lane to review and nudge brain-<id>")
     p_fr.set_defaults(func=cmd_freeze)
+
+    p_adv = sub.add_parser("advance", help="Advance a lane through controller stage transitions after writing an artifact")
+    p_adv.add_argument("target", nargs="?", default=".", help="Lane ID, issue ID, or worktree path (default: .)")
+    p_adv.set_defaults(func=cmd_advance)
 
     p_pf = sub.add_parser("preflight", help="Run deterministic pre-review verification and write .factory/preflight.json")
     p_pf.add_argument("worktree", nargs="?", default=".")

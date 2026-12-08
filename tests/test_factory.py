@@ -402,6 +402,50 @@ class TestJevFiveGates(unittest.TestCase):
         self.assertEqual(r2.decision["builder_model"], MODEL_BUILDER_DEFAULT)
         self.assertEqual(r2.decision["brain_model"], MODEL_BRAIN)
 
+    def test_gate1_unsure_multi_low_risk_stays_two_pane(self) -> None:
+        from lib.jev_questions import MODEL_BRAIN, MODEL_BRAIN_STANDARD
+
+        jev_bump, sink_bump = _make_stub_jev({
+            "is_mechanical_edit": 0.60,
+            "needs_deep_architecture_reasoning": 0.05,
+            "needs_multi_slice_orchestration": 0.32,
+            "touches_high_risk_area": 0.04,
+        })
+        r_bump = FactoryJevRouter(jev_client=jev_bump, sink=sink_bump, active_gates={"intake": True}).gate1_intake(
+            issue_id="t-bump", title="Helm chart outdated", body="", repo_name="kube-lvl47", computed={}
+        )
+        self.assertEqual(r_bump.decision["lanes"], 2)
+        self.assertEqual(r_bump.decision["brain_model"], MODEL_BRAIN_STANDARD)
+        self.assertEqual(r_bump.decision["builder_model"], MODEL_BUILDER_DEFAULT)
+        self.assertEqual(r_bump.decision["reason"], "standard_two_pane")
+
+        jev_arch, sink_arch = _make_stub_jev({
+            "is_mechanical_edit": 0.13,
+            "needs_deep_architecture_reasoning": 0.43,
+            "needs_multi_slice_orchestration": 0.48,
+            "touches_high_risk_area": 0.15,
+        })
+        r_arch = FactoryJevRouter(jev_client=jev_arch, sink=sink_arch, active_gates={"intake": True}).gate1_intake(
+            issue_id="t-arch", title="Fix ship.sh wait", body="", repo_name="kube-lvl47", computed={}
+        )
+        self.assertEqual(r_arch.decision["lanes"], 2)
+        self.assertEqual(r_arch.decision["brain_model"], MODEL_BRAIN)
+        self.assertEqual(r_arch.decision["builder_model"], MODEL_BUILDER_DEFAULT)
+        self.assertEqual(r_arch.decision["reason"], "unsure_arch_two_pane")
+
+        jev_multi, sink_multi = _make_stub_jev({
+            "is_mechanical_edit": 0.03,
+            "needs_deep_architecture_reasoning": 0.92,
+            "needs_multi_slice_orchestration": 0.87,
+            "touches_high_risk_area": 0.79,
+        })
+        r_multi = FactoryJevRouter(jev_client=jev_multi, sink=sink_multi, active_gates={"intake": True}).gate1_intake(
+            issue_id="t-multi", title="Multi-node refactor", body="", repo_name="dotfiles", computed={}
+        )
+        self.assertEqual(r_multi.decision["lanes"], 3)
+        self.assertEqual(r_multi.decision["brain_model"], MODEL_BRAIN)
+        self.assertEqual(r_multi.decision["reason"], "complex_or_high_risk")
+
     def test_gate2_watchdog_progress_vs_loop_vs_limit(self) -> None:
         jev, sink = _make_stub_jev({"is_making_progress": 0.9, "is_repeating_same_failure": 0.05})
         router = FactoryJevRouter(jev_client=jev, sink=sink, active_gates={"watchdog": True})
@@ -9458,6 +9502,157 @@ class TestIntakeAlerting(unittest.TestCase):
             self.assertTrue(any("kubectl --context" in r and "exec" in r for r in lane_cfg["permissions"]["deny"]))
             self.assertTrue(any("kubectl --context" in r and "logs" in r for r in proactive_cfg["permissions"]["allow"]))
             self.assertTrue(any("kubectl --context" in r and "exec" in r for r in proactive_cfg["permissions"]["deny"]))
+
+
+class TestAdvanceAndWatchRevival(unittest.TestCase):
+    def _init_repo(self, repo: Path) -> None:
+        repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    def test_freeze_candidate_summary_and_advance_lane_while_builder_working(self) -> None:
+        from lib.fleet import FleetConfig
+
+        class LiveAgentHerdr(FakeHerdr):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dry_run = False
+
+            def is_inside_herdr(self) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory(prefix="factory-adv-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_repo(repo)
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = LiveAgentHerdr()
+            jev, sink = _make_stub_jev({})
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=False,
+                fleet_config=FleetConfig(role="standalone", host_name="test-host"),
+            )
+
+            lane = ctl.spawn(repo, "adv-1", title="Test advance", lanes_opt="3", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (fdir / "plan.md").write_text("Plan\n", encoding="utf-8")
+            lane = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle"})
+            self.assertEqual(lane.stage, "implement")
+
+            (wt / "README.md").write_text("changed\n", encoding="utf-8")
+            frozen = freeze_candidate(
+                wt,
+                lane.base_sha,
+                checks=[{"command": "pytest", "exit_code": 0}],
+                summary="Updated README cleanly.",
+            )
+            self.assertEqual(frozen["summary"], "Updated README cleanly.")
+            cand_doc = json.loads((fdir / "candidate.json").read_text(encoding="utf-8"))
+            self.assertEqual(cand_doc["summary"], "Updated README cleanly.")
+
+            herdr.agents = [
+                {"pane_id": lane.build_pane, "name": f"build-{lane.lane_id}", "agent_status": "working"},
+                {"pane_id": lane.brain_pane, "name": f"brain-{lane.lane_id}", "agent_status": "idle"},
+            ]
+            herdr.calls.clear()
+
+            advanced = ctl.advance_lane(str(wt))
+            self.assertIsNotNone(advanced)
+            assert advanced is not None
+            self.assertEqual(advanced.stage, "review")
+            self.assertEqual(advanced.last_candidate_sha, frozen["candidate_sha256"])
+            brain_nudges = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == f"brain-{lane.lane_id}"]
+            self.assertEqual(len(brain_nudges), 1)
+            self.assertTrue((fdir / "review_submission.json").is_file())
+
+            herdr.calls.clear()
+            again = ctl.process_lane(advanced, agent_statuses={lane.brain_pane: "idle"})
+            self.assertEqual(again.stage, "review")
+            self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+
+    def test_watch_pid_and_up_worker_revives_dead_watch(self) -> None:
+        from lib.controller import is_watch_running, remove_watch_pid, watch_pid_path, write_watch_pid
+        from lib.fleet import FleetConfig
+
+        class WorkerReviveHerdr(FakeHerdr):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dry_run = False
+
+            def is_inside_herdr(self) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory(prefix="factory-watch-revive-") as td:
+            base = Path(td)
+            db_path = base / "state.db"
+            ledger = FactoryLedger(db_path=db_path)
+
+            pid_file = watch_pid_path(db_path)
+            write_watch_pid(db_path, pid=99999999)
+            self.assertTrue(pid_file.is_file())
+            self.assertFalse(is_watch_running(db_path))
+
+            write_watch_pid(db_path, pid=os.getpid())
+            with mock.patch("lib.controller.os.kill") as mock_kill, mock.patch("pathlib.Path.is_file", return_value=True):
+                mock_kill.return_value = None
+                self.assertFalse(is_watch_running(db_path))
+            remove_watch_pid(db_path, pid=os.getpid())
+            self.assertFalse(pid_file.is_file())
+
+            herdr = WorkerReviveHerdr()
+            herdr.workspaces.append({"workspace_id": "w-worker", "label": "factory-worker"})
+            herdr.panes["w-worker"] = [
+                {
+                    "pane_id": "w-worker:p1",
+                    "terminal_title_stripped": "linroot@archlinux:~/.local/state/factory",
+                    "agent": None,
+                }
+            ]
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=PROMPTS_DIR,
+                dry_run=False,
+                fleet_config=FleetConfig(role="worker", host_name="archlinux", master="bay-claw"),
+            )
+            res = ctl.up(hq_cwd=base, worker=True)
+            self.assertEqual(res["action"], "worker_restarted")
+            self.assertTrue(res["restarted_watch"])
+            pane_runs = [c for c in herdr.calls if c[0] == "pane_run"]
+            self.assertEqual(len(pane_runs), 1)
+            self.assertEqual(pane_runs[0][1][0], "w-worker:p1")
+            self.assertIn("watch", pane_runs[0][1][1])
+
+    def test_watch_lock_mutual_exclusion_and_release(self) -> None:
+        from lib.controller import acquire_watch_lock, is_watch_running, release_watch_lock
+
+        with tempfile.TemporaryDirectory(prefix="factory-watch-lock-") as td:
+            db_path = Path(td) / "state.db"
+            self.assertFalse(is_watch_running(db_path))
+
+            fd1 = acquire_watch_lock(db_path)
+            self.assertIsNotNone(fd1)
+            try:
+                self.assertTrue(is_watch_running(db_path))
+                fd2 = acquire_watch_lock(db_path)
+                self.assertIsNone(fd2)
+            finally:
+                release_watch_lock(db_path, fd1)
+
+            self.assertFalse(is_watch_running(db_path))
+            fd3 = acquire_watch_lock(db_path)
+            self.assertIsNotNone(fd3)
+            release_watch_lock(db_path, fd3)
 
 
 if __name__ == "__main__":

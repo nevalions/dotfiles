@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -43,6 +45,7 @@ from .fleet import (
     qualify_machine_key,
     relay_ceo_packet_to_master,
     relay_wiki_delta_to_master,
+    run_remote_factory_json,
 )
 from .wiki_hub import (
     WikiValidationError,
@@ -109,7 +112,113 @@ CLEANUP_TRANSIENT_MAX_RETRIES = 2
 CLEANUP_TRANSIENT_COOLDOWN_RETRY_S = 600.0
 DEFAULT_WIKI_LOCK_STALE_SECONDS = 600.0
 INTAKE_IDLE_GRACE_SECONDS = 15.0
+FLEET_WATCH_REVIVE_COOLDOWN_S = 120.0
 _GENERIC_INTAKE_SUMMARY = "Waiting for user intake answers in task pane"
+
+
+def watch_pid_path(db_path: str | Path) -> Path:
+    return Path(db_path).expanduser().resolve().parent / "watch.pid"
+
+
+def watch_lock_path(db_path: str | Path) -> Path:
+    return Path(db_path).expanduser().resolve().parent / "watch.lock"
+
+
+def write_watch_pid(db_path: str | Path, pid: int | None = None) -> Path:
+    path = watch_pid_path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(os.getpid() if pid is None else int(pid)), encoding="utf-8")
+    return path
+
+
+def remove_watch_pid(db_path: str | Path, pid: int | None = None) -> None:
+    path = watch_pid_path(db_path)
+    expected = str(os.getpid() if pid is None else int(pid))
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8").strip() == expected:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def acquire_watch_lock(db_path: str | Path) -> int | None:
+    path = watch_lock_path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            return None
+        raise
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    except OSError:
+        pass
+    write_watch_pid(db_path)
+    return fd
+
+
+def release_watch_lock(db_path: str | Path, fd: int | None) -> None:
+    remove_watch_pid(db_path)
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def is_watch_running(db_path: str | Path) -> bool:
+    lock_file = watch_lock_path(db_path)
+    if lock_file.is_file():
+        fd: int | None = None
+        try:
+            fd = os.open(str(lock_file), os.O_RDWR)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                return True
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    path = watch_pid_path(db_path)
+    if not path.is_file():
+        return False
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if cmdline_path.is_file():
+        try:
+            cmdline = cmdline_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+            if "factory-ctl" not in cmdline or "watch" not in cmdline:
+                return False
+        except OSError:
+            pass
+    return True
 
 HERDR_APP_ALLOW_RULES: tuple[str, ...] = (
     "command(hc ls)",
@@ -531,6 +640,7 @@ class FactoryController:
         self._wiki_last_sync: float = 0.0
         self._wiki_last_relay: float = 0.0
         self._relayed_fleet_wake_keys: set[str] = set()
+        self._fleet_revive_cooldown: dict[str, float] = {}
         self._proactive_last_tick: float = 0.0
 
     def _load_permissions_template(self) -> dict[str, Any]:
@@ -1034,20 +1144,74 @@ class FactoryController:
             pass
         return None
 
-    def _up_worker(self, hq_dir: Path) -> dict[str, Any]:
+    def _revive_watch_in_workspace(self, workspace_id: str, *, exclude_panes: set[str] | None = None) -> bool:
+        try:
+            panes = self.herdr.pane_list(workspace_id)
+        except Exception:
+            panes = []
+        known_board, known_beads, known_stats = self._known_hq_panes(workspace_id)
+        excluded = exclude_panes or set()
+        target_pane: str | None = None
+        for p in panes:
+            if not isinstance(p, dict) or not p.get("pane_id"):
+                continue
+            pid = str(p["pane_id"])
+            if pid in excluded:
+                continue
+            if p.get("agent") or p.get("agent_status"):
+                continue
+            if self._pane_is_beads_tracker(p, known_beads) or self._pane_is_stats_watch(p, known_stats):
+                continue
+            if self._pane_is_watch_board(p, known_board):
+                target_pane = pid
+                break
+            if target_pane is None:
+                target_pane = pid
+        if not target_pane:
+            return False
+        self.herdr.pane_run(target_pane, self._hq_command("watch"))
+        return True
+
+    def ensure_watch_running_best_effort(self) -> bool:
+        if self.dry_run or getattr(self.herdr, "dry_run", False):
+            return False
+        if type(self.herdr) is not HerdrClient or not self.herdr.is_inside_herdr():
+            return False
+        if is_watch_running(self.ledger.db_path):
+            return True
+        try:
+            if self.fleet_config.is_worker():
+                self._up_worker(Path(self.ledger.db_path).parent, focus=False)
+                return True
+            existing_hq, _ = self._find_existing_hq()
+            if existing_hq:
+                return self._revive_watch_in_workspace(existing_hq)
+            existing_worker = self._find_existing_worker()
+            if existing_worker:
+                return self._revive_watch_in_workspace(existing_worker)
+        except Exception:
+            return False
+        return False
+
+    def _up_worker(self, hq_dir: Path, *, focus: bool = True) -> dict[str, Any]:
         cwd = str(hq_dir)
         existing_worker = self._find_existing_worker()
         if existing_worker:
             moved = self.herdr.workspace_move(existing_worker, insert_index=0)
-            self.herdr.workspace_focus(existing_worker)
+            if focus:
+                self.herdr.workspace_focus(existing_worker)
+            restarted_watch = False
+            if not self.dry_run and not getattr(self.herdr, "dry_run", False) and not is_watch_running(self.ledger.db_path):
+                restarted_watch = self._revive_watch_in_workspace(existing_worker)
             return {
-                "action": "worker_already_running",
+                "action": "worker_restarted" if restarted_watch else "worker_already_running",
                 "role": "worker",
                 "master": self.fleet_config.master,
                 "workspace_id": existing_worker,
                 "pinned_top": moved,
+                "restarted_watch": restarted_watch,
             }
-        ws = self.herdr.workspace_create("factory-worker", cwd=cwd, focus=True)
+        ws = self.herdr.workspace_create("factory-worker", cwd=cwd, focus=focus)
         ws_id = _extract_workspace_id(ws)
         pinned_top = self.herdr.workspace_move(ws_id, insert_index=0) if ws_id else False
         board_pane = _extract_pane_id(ws)
@@ -1438,10 +1602,17 @@ class FactoryController:
                     bf_payload["stats_pane"] = stats_pane
                 self.ledger.record_event("factory_up", bf_payload)
                 return dict(bf_payload)
+            restarted_watch = False
+            if not self.dry_run and not getattr(self.herdr, "dry_run", False) and not is_watch_running(self.ledger.db_path):
+                restarted_watch = self._revive_watch_in_workspace(
+                    existing_hq,
+                    exclude_panes={ceo_pane} if ceo_pane else set(),
+                )
             return {
-                "action": "already_running",
+                "action": "restarted_watch" if restarted_watch else "already_running",
                 "workspace_id": existing_hq,
                 "pinned_top": moved,
+                "restarted_watch": restarted_watch,
             }
         if existing_ceo_ws:
             raise RuntimeError(
@@ -1877,6 +2048,7 @@ class FactoryController:
             {"from_stage": None, "to_stage": "plan", "status": lane.status, "reason": "spawn"},
             lane_id=lane_id,
         )
+        self.ensure_watch_running_best_effort()
         return lane
 
     def _start_lane_panes(
@@ -1992,6 +2164,47 @@ class FactoryController:
             if ln.issue_id == target and (resolved_root is None or ln.repo_root == resolved_root):
                 return ln
         return None
+
+    def _find_lane_by_target(self, target: str) -> LaneRecord | None:
+        direct = self.find_lane(target)
+        if direct is not None:
+            return direct
+        try:
+            target_path = Path(target).expanduser().resolve()
+        except OSError:
+            return None
+        for ln in reversed(self.ledger.list_lanes(active_only=False)):
+            if ln.status == "CLEANED":
+                continue
+            try:
+                wt_path = Path(ln.worktree_path).expanduser().resolve()
+            except OSError:
+                continue
+            if target_path == wt_path or wt_path in target_path.parents:
+                return ln
+        return None
+
+    def advance_lane(self, target: str) -> LaneRecord | None:
+        lane = self._find_lane_by_target(target)
+        if lane is None:
+            return None
+        statuses, _, _ = self._collect_herdr_agent_state()
+        wt = Path(lane.worktree_path)
+        fdir = wt / FACTORY_DIR_NAME
+        if lane.stage == "implement" and (fdir / "candidate.json").is_file() and lane.build_pane:
+            statuses.pop(lane.build_pane, None)
+        elif lane.stage == "review" and parse_review(wt) is not None and lane.brain_pane:
+            statuses.pop(lane.brain_pane, None)
+        elif lane.stage == "deliver" and (fdir / "delivery.json").is_file() and lane.build_pane:
+            statuses.pop(lane.build_pane, None)
+        updated = self.process_lane(lane, agent_statuses=statuses)
+        if updated.stage == "done" and updated.status == "DONE":
+            updated = self._process_done_cleanup(updated)
+        try:
+            self._publish_sidebar_stats(agent_statuses=statuses)
+        except Exception:
+            pass
+        return updated
 
     def _resume_nudge(self, lane: LaneRecord) -> tuple[str | None, str]:
         fdir = Path(lane.worktree_path) / FACTORY_DIR_NAME
@@ -2163,6 +2376,7 @@ class FactoryController:
                 {"reopened": reopened, "nudge_target": nudge_target, "startup_blocked": startup_blocked},
                 lane_id=lane.lane_id,
             )
+            self.ensure_watch_running_best_effort()
             return {"action": "resumed_lane", "reopened": reopened, "startup_blocked": startup_blocked, "lane": lane.to_dict()}
 
         if repo_path is None:
@@ -4455,6 +4669,32 @@ class FactoryController:
         for snap in snapshots:
             if not snap.ok:
                 continue
+            has_active_worker_lanes = any(
+                ln.status not in ("DONE", "CLEANED", "CANCELLED") for ln in snap.lanes
+            )
+            if (
+                snap.role == "worker"
+                and snap.watch_running is False
+                and has_active_worker_lanes
+                and (
+                    snap.machine not in self._fleet_revive_cooldown
+                    or (mono_now - self._fleet_revive_cooldown[snap.machine]) >= FLEET_WATCH_REVIVE_COOLDOWN_S
+                )
+            ):
+                self._fleet_revive_cooldown[snap.machine] = mono_now
+                try:
+                    revive_res = run_remote_factory_json(
+                        snap.machine,
+                        ["up", "--worker"],
+                        hc_binary=self.herdr.hc_binary,
+                        timeout=min(float(self.fleet_config.poll_timeout_s), 15.0),
+                    )
+                    self.ledger.record_event(
+                        "fleet_worker_watch_revived",
+                        {"machine": snap.machine, "result": revive_res},
+                    )
+                except Exception:
+                    pass
             for pkt in snap.pending_ceo_packets:
                 lane_id = str(pkt.get("lane_id") or "")
                 event_name = str(pkt.get("event") or "")

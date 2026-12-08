@@ -118,6 +118,7 @@ class RemoteHostSnapshot:
     wiki_lock: dict[str, Any] | None = None
     pending_wiki_deltas: list[dict[str, Any]] = field(default_factory=list)
     wiki_queue: dict[str, Any] = field(default_factory=dict)
+    watch_running: bool | None = None
 
     def summary_dict(self) -> dict[str, Any]:
         active_lanes = sum(1 for ln in self.lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
@@ -142,6 +143,7 @@ class RemoteHostSnapshot:
             "open_beads": open_beads,
             "active_releases": active_releases,
             "pending_ceo_packets": len(self.pending_ceo_packets),
+            "watch_running": self.watch_running,
             "ts": self.ts,
         }
 
@@ -582,6 +584,7 @@ def build_local_snapshot(
     beads_repos: Sequence[Path] | None = None,
     auto_spawn_label: str = "auto-factory",
     labeled_reader: Callable[[str | Path, str], list[BeadIssue]] | None = None,
+    watch_running: bool | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Serialize this machine's Factory state into a compact JSON snapshot for Master HQ."""
@@ -658,6 +661,7 @@ def build_local_snapshot(
         "agent_statuses": dict(agent_statuses or {}),
         "progress": progress_out,
         "pending_ceo_packets": [dict(p) for p in pending_ceo_packets],
+        "watch_running": watch_running,
         "beads_snapshot": beads_payload,
     }
 
@@ -754,6 +758,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
             copy_pkt.setdefault("machine", machine)
             packets.append(copy_pkt)
 
+    raw_watch = payload.get("watch_running")
     return RemoteHostSnapshot(
         machine=machine,
         state=state,
@@ -774,6 +779,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
             dict(d) for d in (payload.get("pending_wiki_deltas") or []) if isinstance(d, Mapping)
         ],
         wiki_queue=dict(payload.get("wiki_queue") or {}) if isinstance(payload.get("wiki_queue"), Mapping) else {},
+        watch_running=bool(raw_watch) if isinstance(raw_watch, bool) else None,
     )
 
 

@@ -2411,6 +2411,59 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
         self.assertEqual(resume_data["config"]["master_max_auto_lanes"], 1)
         self.assertEqual(resume_data["config"]["master_allow_repos"], ["dotfiles", "kube-lvl47"])
 
+    def test_master_poll_auto_revives_dead_worker_watch_with_cooldown(self) -> None:
+        worker_ledger = FactoryLedger(db_path=self.tmp_path / "worker-dead-watch.db")
+        worker_ledger.create_lane(
+            lane_id="repo-w1",
+            issue_id="repo-w1",
+            repo_root=str(self.tmp_path),
+            repo_name="repo",
+            worktree_path=str(self.tmp_path),
+            branch="factory/repo-w1",
+            base_branch="main",
+            base_sha="abc",
+            delivery_mode="deliver",
+            delivery_style="local_squash",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+            workspace_id="w1",
+            orch_pane=None,
+            brain_pane="w1:p1",
+            build_pane="w1:p2",
+            pi_run_id=None,
+        )
+        raw_snap = build_local_snapshot(
+            worker_ledger,
+            cfg=FleetConfig(role="worker", host_name="archlinux", master="bay-claw"),
+            include_beads=False,
+            watch_running=False,
+        )
+        self.assertIs(raw_snap["watch_running"], False)
+        snap_dead = deserialize_remote_snapshot("archlinux", raw_snap)
+        self.assertIs(snap_dead.watch_running, False)
+        self.assertIs(snap_dead.summary_dict()["watch_running"], False)
+
+        master_ledger = FactoryLedger(db_path=self.tmp_path / "master-revive.db")
+        master_ctl = FactoryController(
+            ledger=master_ledger,
+            herdr=HerdrClient(dry_run=True),
+            dry_run=False,
+            fleet_config=FleetConfig(role="master", host_name="bay-claw"),
+        )
+        with (
+            mock.patch("lib.controller.collect_fleet_snapshots", return_value=[snap_dead]),
+            mock.patch("lib.controller.run_remote_factory_json", return_value={"action": "worker_restarted"}) as revive_mock,
+        ):
+            master_ctl._poll_fleet_master(force=True)
+            master_ctl._poll_fleet_master(force=True)
+
+        revive_mock.assert_called_once()
+        self.assertEqual(revive_mock.call_args[0][0], "archlinux")
+        self.assertEqual(revive_mock.call_args[0][1], ["up", "--worker"])
+        events = master_ledger.list_events(kind="fleet_worker_watch_revived")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].payload["machine"], "archlinux")
+
 
 if __name__ == "__main__":
     unittest.main()

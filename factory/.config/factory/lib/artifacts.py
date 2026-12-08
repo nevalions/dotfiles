@@ -124,6 +124,7 @@ def freeze_candidate(
     base_sha: str,
     *,
     checks: list[dict[str, Any]] | None = None,
+    summary: str | None = None,
 ) -> dict[str, Any]:
     """Freeze tracked + untracked candidate diff into .factory/diff.patch and compute exact SHA-256."""
     wt = Path(worktree)
@@ -175,6 +176,7 @@ def freeze_candidate(
     write_json(fdir / "checks.json", checks_payload)
 
     existing = read_json(fdir / "candidate.json") or {}
+    clean_summary = summary.strip() if isinstance(summary, str) and summary.strip() else existing.get("summary", "")
     candidate_payload = {
         "candidate_sha256": digest,
         "base_sha": base_sha,
@@ -185,7 +187,7 @@ def freeze_candidate(
             "removed": removed,
         },
         "checks": checks if checks is not None else existing.get("checks", []),
-        "summary": existing.get("summary", ""),
+        "summary": clean_summary,
     }
     write_json(fdir / "candidate.json", candidate_payload)
     return candidate_payload

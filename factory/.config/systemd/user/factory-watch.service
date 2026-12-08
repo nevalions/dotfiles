@@ -1,0 +1,16 @@
+[Unit]
+Description=Workday Agent Factory lane watcher
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=-%h/.local/state/factory
+Environment=PATH=%h/.local/bin:%h/.gemini/antigravity-cli/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=FACTORY_HERDR_BACKEND=app
+Environment=FACTORY_HERDR_ATTACH=1
+ExecStart=%h/.local/bin/factory-ctl watch --quiet --interval 10
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
