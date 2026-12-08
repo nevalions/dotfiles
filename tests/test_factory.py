@@ -53,7 +53,7 @@ from lib.beads import (  # noqa: E402
     pick_item,
     render_beads_board,
 )
-from lib.controller import FactoryController, _make_lane_id  # noqa: E402
+from lib.controller import FactoryController, _agent_name, _make_lane_id  # noqa: E402
 from lib.dashboard import (  # noqa: E402
     AttentionItem,
     DashboardFrame,
@@ -10614,6 +10614,203 @@ class TestPostCapReviewSyncAndParseReviewScoping(unittest.TestCase):
             self.assertTrue((fdir2 / "review.prev.md").is_file())
             brain_nudges2 = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == f"brain-{lane_fail.lane_id}"]
             self.assertEqual(len(brain_nudges2), 1)
+
+    def test_agent_name_backward_compatible_and_collision_free_truncation(self) -> None:
+        import re
+        from lib.telemetry import format_agent_name
+
+        for prefix in ("orch", "brain", "build"):
+            self.assertEqual(_agent_name(prefix, "dotfiles-64b"), f"{prefix}-dotfiles-64b")
+            self.assertEqual(_agent_name(prefix, "short-1"), f"{prefix}-short-1")
+            self.assertEqual(_agent_name(prefix, "dotfiles-64b"), format_agent_name(prefix, "dotfiles-64b"))
+
+        colliding_pairs = [
+            ("government-tenders-tenders-7sv", "government-tenders-tenders-tzg"),
+            ("linroot-wiki-code-abc", "linroot-wiki-code-xyz"),
+            ("my-very-long-repo-alpha-123", "my-very-long-repo-bravo-123"),
+            ("a" * 35 + "1", "a" * 35 + "2"),
+            ("---foo___bar---baz---qux---12345---", "---foo___bar---baz---qux---67890---"),
+        ]
+        name_re = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+        for prefix in ("orch", "brain", "build"):
+            for id_a, id_b in colliding_pairs:
+                out_a = _agent_name(prefix, id_a)
+                out_b = _agent_name(prefix, id_b)
+                self.assertEqual(out_a, _agent_name(prefix, id_a))
+                self.assertLessEqual(len(out_a), 32)
+                self.assertLessEqual(len(out_b), 32)
+                self.assertIsNotNone(name_re.fullmatch(out_a), out_a)
+                self.assertIsNotNone(name_re.fullmatch(out_b), out_b)
+                self.assertNotEqual(out_a, out_b)
+
+        self.assertTrue(_agent_name("brain", "government-tenders-tenders-7sv").endswith("-7sv"))
+        self.assertTrue(_agent_name("brain", "government-tenders-tenders-tzg").endswith("-tzg"))
+        self.assertTrue(_agent_name("build", "linroot-wiki-code-abc").endswith("-abc"))
+        self.assertTrue(_agent_name("build", "linroot-wiki-code-xyz").endswith("-xyz"))
+
+    def test_discover_agy_sessions_for_lane_long_lane_id_and_pane_priority(self) -> None:
+        import time
+        from lib.telemetry import format_agent_name
+
+        with tempfile.TemporaryDirectory(prefix="factory-disc-long-") as td:
+            base = Path(td)
+            brain_dir = base / "agy-brain"
+            sid_name = "11111111-1111-1111-1111-111111111111"
+            sid_pane = "22222222-2222-2222-2222-222222222222"
+            for sid in (sid_name, sid_pane):
+                tpath = brain_dir / sid / ".system_generated/logs/transcript.jsonl"
+                tpath.parent.mkdir(parents=True, exist_ok=True)
+                tpath.write_text("{}\n", encoding="utf-8")
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            lane = ledger.create_lane(
+                lane_id="government-tenders-tenders-7sv",
+                repo_name="government-tenders",
+                repo_root=str(base / "repo"),
+                issue_id="tenders-7sv",
+                worktree_path=str(base / "wt"),
+                branch="factory/tenders-7sv",
+                base_branch="main",
+                base_sha="a" * 40,
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+                brain_pane="w1:p1",
+                build_pane="w1:p2",
+            )
+
+            discovered_by_name = discover_agy_sessions_for_lane(
+                lane,
+                herdr_agents=[
+                    {
+                        "pane_id": "",
+                        "name": format_agent_name("brain", lane.lane_id),
+                        "agent_session": {"kind": "id", "value": sid_name},
+                    }
+                ],
+                agy_brain_dir=brain_dir,
+            )
+            self.assertEqual([s for s, _ in discovered_by_name["brain"]], [sid_name])
+
+            discovered_by_pane = discover_agy_sessions_for_lane(
+                lane,
+                herdr_agents=[
+                    {
+                        "pane_id": "w1:p1",
+                        "name": format_agent_name("build", "other-lane"),
+                        "agent_session": {"kind": "id", "value": sid_pane},
+                    }
+                ],
+                agy_brain_dir=brain_dir,
+            )
+            self.assertEqual([s for s, _ in discovered_by_pane["brain"]], [sid_pane])
+
+    def test_resume_reopens_dead_panes_despite_colliding_live_names(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-resume-collide-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_repo(repo)
+            ctl, ledger, herdr = self._make_controller(base)
+            ctl.dry_run = False
+
+            lane = ctl.spawn(repo, "government-tenders-tenders-7sv", title="Long colliding lane", worktree_base_dir=wt_dir)
+            old_brain_pane = lane.brain_pane
+            old_build_pane = lane.build_pane
+            herdr.panes[lane.workspace_id] = []
+            herdr.agents = [
+                {
+                    "pane_id": "w99:p1",
+                    "name": _agent_name("brain", lane.lane_id),
+                    "agent": "agy",
+                    "agent_status": "idle",
+                },
+                {
+                    "pane_id": "w99:p2",
+                    "name": _agent_name("build", lane.lane_id),
+                    "agent": "agy",
+                    "agent_status": "idle",
+                },
+            ]
+            herdr.calls.clear()
+
+            res = ctl.resume(lane.lane_id)
+            self.assertTrue(res["reopened"])
+            new_brain_pane = res["lane"]["brain_pane"]
+            self.assertNotEqual(new_brain_pane, old_brain_pane)
+            self.assertNotEqual(res["lane"]["build_pane"], old_build_pane)
+            prompts = [c for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(prompts[0][1][0], new_brain_pane)
+            self.assertNotIn(prompts[0][1][0], ("w99:p1", "w99:p2"))
+
+    def test_resume_live_panes_absent_panes_and_three_pane_dead_orch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-resume-panes-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_repo(repo)
+            ctl, ledger, herdr = self._make_controller(base)
+            ctl.dry_run = False
+
+            lane2 = ctl.spawn(repo, "resume-live-2p", title="Live 2-pane", worktree_base_dir=wt_dir)
+            herdr.agents = [
+                {"pane_id": lane2.brain_pane, "name": "unrelated-brain", "agent": "agy", "agent_status": "idle"},
+                {"pane_id": lane2.build_pane, "name": "unrelated-build", "agent": "agy", "agent_status": "idle"},
+            ]
+            herdr.calls.clear()
+            res_live = ctl.resume(lane2.lane_id)
+            self.assertFalse(res_live["reopened"])
+            prompts_live = [c for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertEqual(len(prompts_live), 1)
+            self.assertEqual(prompts_live[0][1][0], lane2.brain_pane)
+
+            lane_absent = ctl.spawn(repo, "resume-absent-2p", title="Absent panes 2-pane", worktree_base_dir=wt_dir)
+            lane_absent = ledger.update_lane(lane_absent.lane_id, brain_pane=None, build_pane=None)
+            herdr.agents = [
+                {"pane_id": "w88:p1", "name": _agent_name("brain", lane_absent.lane_id), "agent": "agy", "agent_status": "idle"},
+                {"pane_id": "w88:p2", "name": _agent_name("build", lane_absent.lane_id), "agent": "agy", "agent_status": "idle"},
+            ]
+            herdr.calls.clear()
+            res_absent = ctl.resume(lane_absent.lane_id)
+            self.assertFalse(res_absent["reopened"])
+
+            lane3 = ctl.spawn(repo, "resume-dead-orch-3p", title="Dead orch 3-pane", lanes_opt="3", worktree_base_dir=wt_dir)
+            herdr.agents = [
+                {"pane_id": "w77:p0", "name": _agent_name("orch", lane3.lane_id), "agent": "agy", "agent_status": "idle"},
+                {"pane_id": lane3.brain_pane, "name": _agent_name("brain", lane3.lane_id), "agent": "agy", "agent_status": "idle"},
+                {"pane_id": lane3.build_pane, "name": _agent_name("build", lane3.lane_id), "agent": "agy", "agent_status": "idle"},
+            ]
+            herdr.calls.clear()
+            res_dead_orch = ctl.resume(lane3.lane_id)
+            self.assertTrue(res_dead_orch["reopened"])
+
+    def test_approve_done_prompts_recorded_pane_id_and_returns_agent_name(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-approve-pane-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_repo(repo)
+            ctl, ledger, herdr = self._make_controller(base)
+
+            lane2 = ctl.spawn(repo, "approve-pane-2p", title="Approve 2-pane", worktree_base_dir=wt_dir)
+            lane2 = ledger.update_lane(lane2.lane_id, stage="done", status="DONE")
+            herdr.calls.clear()
+            res2 = ctl.approve_done(lane2.lane_id)
+            self.assertEqual(res2["nudged"], _agent_name("brain", lane2.lane_id))
+            prompts2 = [c for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertEqual(len(prompts2), 1)
+            self.assertEqual(prompts2[0][1][0], lane2.brain_pane)
+
+            lane3 = ctl.spawn(repo, "approve-pane-3p", title="Approve 3-pane", lanes_opt="3", worktree_base_dir=wt_dir)
+            lane3 = ledger.update_lane(lane3.lane_id, stage="done", status="DONE")
+            herdr.calls.clear()
+            res3 = ctl.approve_done(lane3.lane_id)
+            self.assertEqual(res3["nudged"], _agent_name("orch", lane3.lane_id))
+            prompts3 = [c for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertEqual(len(prompts3), 1)
+            self.assertEqual(prompts3[0][1][0], lane3.orch_pane)
 
 
 if __name__ == "__main__":

@@ -313,6 +313,50 @@ def _detect_role_from_text(text: str) -> str | None:
     return None
 
 
+def format_agent_name(prefix: str, lane_id: str) -> str:
+    base = re.sub(r"[^a-z0-9_-]+", "-", lane_id.lower()).strip("-")
+    max_len = 32 - len(prefix) - 1
+    if len(base) <= max_len:
+        return f"{prefix}-{base}"
+
+    digest = hashlib.sha256(lane_id.strip().lower().encode("utf-8")).hexdigest()[:4]
+    if max_len <= len(digest) + 2:
+        return f"{prefix}-{digest[:max(1, max_len)]}"
+
+    tail_cap = min(10, max(4, (max_len - len(digest) - 2) // 2))
+    parts = [p for p in base.split("-") if p]
+    tail = ""
+    if len(parts) > 1:
+        acc: list[str] = []
+        for part in reversed(parts[1:]):
+            candidate = "-".join([part, *acc])
+            if len(candidate) <= tail_cap:
+                acc.insert(0, part)
+            else:
+                break
+        tail = "-".join(acc)
+    if not tail:
+        tail = base[-tail_cap:].lstrip("-_")
+
+    if tail:
+        head_budget = max_len - len(digest) - len(tail) - 2
+        if head_budget >= 1:
+            head = base[:head_budget].rstrip("-_")
+            if head:
+                return f"{prefix}-{head}-{digest}-{tail}"
+
+    if not tail:
+        head_only = base[: max_len - len(digest) - 1].rstrip("-_")
+        if head_only:
+            return f"{prefix}-{head_only}-{digest}"
+    if tail:
+        rem = max_len - len(digest) - 1
+        tail_trimmed = tail[-rem:].lstrip("-_") if rem > 0 else ""
+        if tail_trimmed:
+            return f"{prefix}-{digest}-{tail_trimmed}"
+    return f"{prefix}-{digest[:max_len]}"
+
+
 def _lane_roles(lane: LaneRecord) -> tuple[str, ...]:
     if lane.lane_count == 3 or lane.orch_pane:
         return ("orch", "brain", "build")
@@ -338,7 +382,10 @@ def discover_agy_sessions_for_lane(
         pane_to_role[lane.brain_pane] = "brain"
     if lane.build_pane:
         pane_to_role[lane.build_pane] = "build"
-    name_to_role = {f"{r}-{lane.lane_id}": r for r in roles}
+    name_to_role: dict[str, str] = {}
+    for r in roles:
+        name_to_role[format_agent_name(r, lane.lane_id)] = r
+        name_to_role[f"{r}-{lane.lane_id}"] = r
 
     for agent in herdr_agents or ():
         if not isinstance(agent, Mapping):

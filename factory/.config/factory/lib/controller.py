@@ -107,6 +107,7 @@ from .telemetry import (
     collect_lane_skill_usage,
     collect_lane_token_usage,
     compute_pipeline_version,
+    format_agent_name,
     record_pipeline_version,
 )
 
@@ -409,9 +410,17 @@ def _make_lane_id(repo_name: str, issue_id: str) -> str:
 
 
 def _agent_name(prefix: str, lane_id: str) -> str:
-    base = re.sub(r"[^a-z0-9_-]+", "-", lane_id.lower()).strip("-")
-    max_len = 32 - len(prefix) - 1
-    return f"{prefix}-{base[:max_len]}"
+    return format_agent_name(prefix, lane_id)
+
+
+def _lane_prompt_target(lane: LaneRecord, role_or_name: str) -> str:
+    if role_or_name == "orch" or role_or_name.startswith("orch-"):
+        return lane.orch_pane or role_or_name
+    if role_or_name == "brain" or role_or_name.startswith("brain-"):
+        return lane.brain_pane or role_or_name
+    if role_or_name == "build" or role_or_name.startswith("build-"):
+        return lane.build_pane or role_or_name
+    return role_or_name
 
 
 def _git_output(cwd: Path, *args: str) -> str:
@@ -1041,10 +1050,16 @@ class FactoryController:
         hq_sessions: dict[str, str] | None = None
         hq_dirty = False
         pane_role_map: dict[str, tuple[LaneRecord, str]] = {}
+        name_role_map: dict[str, tuple[LaneRecord, str] | None] = {}
         for ln in self.ledger.list_lanes(active_only=True):
             for role_key, pid in (("orch", ln.orch_pane), ("brain", ln.brain_pane), ("build", ln.build_pane)):
                 if pid:
                     pane_role_map[pid] = (ln, role_key)
+                agent_nm = _agent_name(role_key, ln.lane_id)
+                if agent_nm in name_role_map:
+                    name_role_map[agent_nm] = None
+                else:
+                    name_role_map[agent_nm] = (ln, role_key)
 
         now_ts = time.time()
         for agent in agents:
@@ -1054,7 +1069,9 @@ class FactoryController:
             name = str(agent.get("name") or "")
             is_singleton = name in ("ceo", "proactive")
             lane_role = pane_role_map.get(pane_id) if pane_id else None
-            if lane_role is None and "-" in name:
+            if lane_role is None and name in name_role_map:
+                lane_role = name_role_map[name]
+            elif lane_role is None and "-" in name:
                 role_prefix, lane_suffix = name.split("-", 1)
                 if role_prefix in ("orch", "brain", "build") and lane_suffix:
                     lane_obj = self.ledger.get_lane(lane_suffix)
@@ -2583,14 +2600,15 @@ class FactoryController:
                                 live_panes.add(str(agent["pane_id"]))
                 except Exception:
                     pass
-            expected = [_agent_name("brain", lane.lane_id), _agent_name("build", lane.lane_id)]
-            expected_panes = [p for p in (lane.brain_pane, lane.build_pane) if p]
+            expected_roles: list[tuple[str, str | None]] = [
+                (_agent_name("brain", lane.lane_id), lane.brain_pane),
+                (_agent_name("build", lane.lane_id), lane.build_pane),
+            ]
             if lane.lane_count == 3:
-                expected.append(_agent_name("orch", lane.lane_id))
-                if lane.orch_pane:
-                    expected_panes.append(lane.orch_pane)
-            all_alive = (bool(live_names) and all(name in live_names for name in expected)) or (
-                bool(expected_panes) and len(expected_panes) == lane.lane_count and all(p in live_panes for p in expected_panes)
+                expected_roles.append((_agent_name("orch", lane.lane_id), lane.orch_pane))
+            all_alive = all(
+                (pane_id in live_panes) if pane_id else (name in live_names)
+                for name, pane_id in expected_roles
             )
             reopened = False
             startup_blocked: list[str] = []
@@ -2685,13 +2703,7 @@ class FactoryController:
                     lane = self.ledger.update_lane(lane.lane_id, status="RUN", blocker_summary=None)
                     self._lane_idle_since.pop(lane.lane_id, None)
                     self._lane_watchdog_extensions.pop(lane.lane_id, None)
-                target_handle = nudge_target
-                if target_handle not in live_names and lane.brain_pane and target_handle.startswith("brain-"):
-                    target_handle = lane.brain_pane
-                elif target_handle not in live_names and lane.build_pane and target_handle.startswith("build-"):
-                    target_handle = lane.build_pane
-                elif target_handle not in live_names and lane.orch_pane and target_handle.startswith("orch-"):
-                    target_handle = lane.orch_pane
+                target_handle = _lane_prompt_target(lane, nudge_target)
                 self.herdr.agent_prompt(target_handle, nudge_text, wait=False)
             if not startup_blocked:
                 (wt_path / FACTORY_DIR_NAME / "intake_questions.json").unlink(missing_ok=True)
@@ -2802,7 +2814,7 @@ class FactoryController:
             else:
                 nudge_target, nudge_text = self._resume_nudge(lane)
                 if nudge_target:
-                    self.herdr.agent_prompt(nudge_target, nudge_text, wait=False)
+                    self.herdr.agent_prompt(_lane_prompt_target(lane, nudge_target), nudge_text, wait=False)
             self.ledger.record_event("worktree_adopted", {"worktree": str(wt_path), "branch": branch, "startup_blocked": startup_blocked}, lane_id=lane_id)
             self.ledger.record_event(
                 "stage_transition",
@@ -3887,7 +3899,7 @@ class FactoryController:
             role_prompt = self.prompts_dir / "brain.md"
         if nudged and role_prompt:
             self.herdr.agent_prompt(
-                nudged,
+                _lane_prompt_target(lane, nudged),
                 f"Load {role_prompt}. Read {fdir / 'hq_approved.json'} close_bead",
                 wait=False,
             )
