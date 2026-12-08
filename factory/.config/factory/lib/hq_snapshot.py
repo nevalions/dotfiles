@@ -9,7 +9,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .beads import BeadIssue
 from .dashboard import PIPELINE_STAGES, AttentionItem, collect_attention, is_lane_active, lane_pane_statuses, summarize_event
-from .fleet import RemoteHostSnapshot, merge_beads_snapshots
+from .fleet import DEFAULT_MAX_LANES, RemoteHostSnapshot, merge_beads_snapshots, resolve_fleet_max_lanes
 from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord, TokenUsageRecord
 from .progress import ProgressSnapshot, resolve_lane_progress
 
@@ -127,7 +127,7 @@ def build_hq_snapshot(
     proactive_summary: Mapping[str, Any] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
-    max_lanes: int = 4,
+    max_lanes: int = DEFAULT_MAX_LANES,
     since: str = "all",
     errors: Mapping[str, str] | None = None,
     now: float | None = None,
@@ -226,7 +226,8 @@ def collect_hq_snapshot(
     wiki_queue_fn: Callable[[], Mapping[str, Any] | None] | None = None,
     wiki_hub_fn: Callable[[], Mapping[str, Any] | None] | None = None,
     parse_since_fn: Callable[[str], float | None] | None = None,
-    max_lanes: int = 4,
+    max_lanes: int = DEFAULT_MAX_LANES,
+    is_master: bool = False,
 ) -> dict[str, Any]:
     """Gather live sources best-effort, recording failures in `errors` instead of raising."""
     errors: dict[str, str] = {}
@@ -263,6 +264,7 @@ def collect_hq_snapshot(
         if prog is not None:
             progress[ln.lane_id] = prog
 
+    local_active_lanes = sum(1 for ln in lanes if is_lane_active(ln))
     fleet_hosts: list[dict[str, Any]] = []
     fleet_snaps: list[RemoteHostSnapshot] = []
     remote_lanes: list[LaneRecord] = []
@@ -297,6 +299,13 @@ def collect_hq_snapshot(
     skills_report = _try("skills", lambda: skills_fn(since_ts), None) if skills_fn is not None else None
     proactive_summary = _try("proactive", lambda: proactive_fn(fleet_snaps), None) if proactive_fn is not None else None
 
+    effective_max_lanes = resolve_fleet_max_lanes(
+        max_lanes,
+        fleet_snaps,
+        is_master=is_master,
+        local_active_lanes=local_active_lanes,
+    )
+
     return build_hq_snapshot(
         beads_snapshot=beads_snapshot,
         lanes=lanes,
@@ -316,7 +325,7 @@ def collect_hq_snapshot(
         proactive_summary=proactive_summary,
         ceo_blocked=ceo_blocked,
         ceo_detail=ceo_detail,
-        max_lanes=max_lanes,
+        max_lanes=effective_max_lanes,
         since=since,
         errors=errors,
     )

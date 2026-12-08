@@ -38,6 +38,7 @@ from .capabilities import (
 from .dashboard import summarize_blocked_pane_output
 from .experiments import assign_experiments, load_experiments_config, resolve_prompt_path
 from .fleet import (
+    DEFAULT_MAX_LANES,
     FleetConfig,
     RemoteHostSnapshot,
     collect_fleet_snapshots,
@@ -45,6 +46,8 @@ from .fleet import (
     qualify_machine_key,
     relay_ceo_packet_to_master,
     relay_wiki_delta_to_master,
+    resolve_fleet_max_lanes,
+    resolve_max_lanes,
     run_remote_factory_json,
 )
 from .wiki_hub import (
@@ -108,7 +111,6 @@ from .telemetry import (
 )
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
-DEFAULT_MAX_LANES = 4
 MAX_REPAIRS_PER_FINDING = 2
 MAX_TOTAL_ROUNDS = 6
 ROTATE_AFTER_ROUND = 2
@@ -590,7 +592,7 @@ class FactoryController:
         jev: FactoryJevRouter | None = None,
         pi_team: PiTeamRunAdapter | None = None,
         prompts_dir: Path | None = None,
-        max_lanes: int = DEFAULT_MAX_LANES,
+        max_lanes: int | None = None,
         dry_run: bool = False,
         cleanup_auditor: Callable[..., dict[str, Any]] | None = None,
         experiments_config_path: Path | None = None,
@@ -607,13 +609,13 @@ class FactoryController:
         self.jev = jev or FactoryJevRouter()
         self.pi_team = pi_team or PiTeamRunAdapter()
         self.prompts_dir = prompts_dir or PROMPTS_DIR
-        self.max_lanes = max_lanes
         self.dry_run = dry_run
         self.cleanup_auditor = cleanup_auditor or run_cleanup_audit
         self.experiments_config_path = experiments_config_path
         self.agy_brain_dir = agy_brain_dir
         self.ci_log_collector = ci_log_collector
         self.fleet_config = fleet_config or load_fleet_config()
+        self.max_lanes = resolve_max_lanes(max_lanes, fleet_config=self.fleet_config)
         self._explicit_proactive_config = proactive_config
         self.proactive_config = proactive_config or load_proactive_config()
         self._explicit_kube_watch_config = kube_watch_config
@@ -4762,9 +4764,15 @@ class FactoryController:
                     extra_lanes=remote_lanes or None,
                     extra_token_usage=remote_tokens or None,
                 )
+                display_max_lanes = resolve_fleet_max_lanes(
+                    self.max_lanes,
+                    self._fleet_snapshots,
+                    is_master=self.fleet_config.is_master(),
+                    local_active_lanes=self.ledger.active_lane_count(),
+                )
                 hq_tok, hq_text = format_hq_sidebar_badge(
                     report,
-                    max_lanes=self.max_lanes,
+                    max_lanes=display_max_lanes,
                     attention_count=attention_count,
                     ceo_count=ceo_count,
                     stale_count=stale_count,
@@ -5654,8 +5662,10 @@ class FactoryController:
                 remote_lanes.extend(snap.lanes)
                 remote_tokens.extend(snap.token_usage)
                 remote_progress.update(snap.progress)
+        local_lanes = self.ledger.list_lanes(active_only=False)
+        local_active = sum(1 for ln in local_lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
         lanes = sorted(
-            [*self.ledger.list_lanes(active_only=False), *remote_lanes],
+            [*local_lanes, *remote_lanes],
             key=lambda ln: (-ln.created_at, ln.lane_id),
         )
         active_count = sum(1 for ln in lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
@@ -5668,7 +5678,13 @@ class FactoryController:
                 extra_token_usage=remote_tokens or None,
             )
         )
-        header_title = f"=== WORKDAY AGENT FACTORY ({active_count}/{self.max_lanes} active) ==="
+        display_max_lanes = resolve_fleet_max_lanes(
+            self.max_lanes,
+            self._fleet_snapshots,
+            is_master=self.fleet_config.is_master(),
+            local_active_lanes=local_active,
+        )
+        header_title = f"=== WORKDAY AGENT FACTORY ({active_count}/{display_max_lanes} active) ==="
         lock_line = (
             f"Wiki Lock: {wiki_lock['holder'] if wiki_lock else 'free'} | "
             f"Jev Active: {', '.join(k for k, v in self.jev.active_gates.items() if v) or 'none'}"

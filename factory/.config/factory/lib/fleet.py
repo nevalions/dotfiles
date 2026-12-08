@@ -33,6 +33,19 @@ from .wiki_hub import encode_delta_b64
 DEFAULT_FLEET_CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "factory" / "fleet.json"
 VALID_ROLES: frozenset[str] = frozenset({"standalone", "master", "worker"})
 DEFAULT_POLL_TIMEOUT_S = 10.0
+DEFAULT_MAX_LANES = 4
+
+
+def _parse_positive_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
 
 
 @dataclass(frozen=True)
@@ -46,9 +59,14 @@ class FleetConfig:
     allow_machines: tuple[str, ...] = ()
     auto_discover_hc: bool = True
     poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S
+    max_lanes: int | None = None
 
     def resolved_host_name(self) -> str:
         return self.host_name.strip() or socket.gethostname()
+
+    def resolved_max_lanes(self) -> int:
+        parsed = _parse_positive_int(self.max_lanes)
+        return parsed if parsed is not None else DEFAULT_MAX_LANES
 
     def is_master(self) -> bool:
         return self.role == "master"
@@ -57,7 +75,7 @@ class FleetConfig:
         return self.role == "worker"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "role": self.role,
             "host_name": self.resolved_host_name(),
             "master": self.master,
@@ -66,6 +84,10 @@ class FleetConfig:
             "auto_discover_hc": self.auto_discover_hc,
             "poll_timeout_s": self.poll_timeout_s,
         }
+        parsed_max = _parse_positive_int(self.max_lanes)
+        if parsed_max is not None:
+            payload["max_lanes"] = parsed_max
+        return payload
 
 
 @dataclass(frozen=True)
@@ -119,6 +141,7 @@ class RemoteHostSnapshot:
     pending_wiki_deltas: list[dict[str, Any]] = field(default_factory=list)
     wiki_queue: dict[str, Any] = field(default_factory=dict)
     watch_running: bool | None = None
+    max_lanes: int | None = None
     token_usage: list[TokenUsageRecord] = field(default_factory=list)
 
     def summary_dict(self) -> dict[str, Any]:
@@ -143,6 +166,7 @@ class RemoteHostSnapshot:
             "ok": self.ok,
             "error": self.error,
             "active_lanes": active_lanes,
+            "max_lanes": self.max_lanes,
             "total_lanes": len(self.lanes),
             "blocked_lanes": blocked_lanes,
             "open_alerts": len(self.open_alerts),
@@ -205,6 +229,9 @@ def load_fleet_config(
         poll_timeout_s = max(1.0, float(data.get("poll_timeout_s", DEFAULT_POLL_TIMEOUT_S)))
     except (TypeError, ValueError):
         poll_timeout_s = DEFAULT_POLL_TIMEOUT_S
+    max_lanes = _parse_positive_int(active_env.get("FACTORY_MAX_LANES"))
+    if max_lanes is None:
+        max_lanes = _parse_positive_int(data.get("max_lanes"))
 
     return FleetConfig(
         role=role,
@@ -214,7 +241,51 @@ def load_fleet_config(
         allow_machines=allow_machines,
         auto_discover_hc=auto_discover,
         poll_timeout_s=poll_timeout_s,
+        max_lanes=max_lanes,
     )
+
+
+def resolve_max_lanes(
+    explicit: int | None = None,
+    *,
+    fleet_config: FleetConfig | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Resolve effective local lane cap from CLI flag, `FACTORY_MAX_LANES`, `fleet.json`, or default."""
+    if explicit is not None:
+        parsed_explicit = _parse_positive_int(explicit)
+        if parsed_explicit is None:
+            raise ValueError(f"max_lanes must be >= 1, got {explicit!r}")
+        return parsed_explicit
+    active_env = os.environ if env is None else env
+    env_max = _parse_positive_int(active_env.get("FACTORY_MAX_LANES"))
+    if env_max is not None:
+        return env_max
+    cfg = fleet_config if fleet_config is not None else load_fleet_config(env=active_env)
+    return cfg.resolved_max_lanes()
+
+
+def resolve_fleet_max_lanes(
+    local_max_lanes: int,
+    fleet_snapshots: Sequence[RemoteHostSnapshot] = (),
+    *,
+    is_master: bool = False,
+    local_active_lanes: int = 0,
+) -> int:
+    """Resolve total displayed lane capacity across Master HQ and connected reporting workers."""
+    base = max(1, int(local_max_lanes))
+    if not is_master:
+        return base
+    remote_cap = sum(
+        int(snap.max_lanes)
+        for snap in fleet_snapshots
+        if snap.ok and snap.max_lanes is not None and snap.max_lanes > 0
+    )
+    if remote_cap <= 0:
+        return base
+    if local_active_lanes > 0:
+        return base + remote_cap
+    return remote_cap
 
 
 def save_fleet_config(cfg: FleetConfig, config_path: Path | None = None) -> Path:
@@ -623,6 +694,7 @@ def build_local_snapshot(
     auto_spawn_label: str = "auto-factory",
     labeled_reader: Callable[[str | Path, str], list[BeadIssue]] | None = None,
     watch_running: bool | None = None,
+    max_lanes: int | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Serialize this machine's Factory state into a compact JSON snapshot for Master HQ."""
@@ -701,6 +773,7 @@ def build_local_snapshot(
         "progress": progress_out,
         "pending_ceo_packets": [dict(p) for p in pending_ceo_packets],
         "watch_running": watch_running,
+        "max_lanes": resolve_max_lanes(max_lanes, fleet_config=active_cfg),
         "token_usage": token_usage,
         "beads_snapshot": beads_payload,
     }
@@ -825,6 +898,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         ],
         wiki_queue=dict(payload.get("wiki_queue") or {}) if isinstance(payload.get("wiki_queue"), Mapping) else {},
         watch_running=bool(raw_watch) if isinstance(raw_watch, bool) else None,
+        max_lanes=_parse_positive_int(payload.get("max_lanes")),
         token_usage=token_usage,
     )
 
@@ -1259,21 +1333,26 @@ def format_fleet_status_text(
     local_lanes: Sequence[LaneRecord],
     local_alerts: Sequence[AlertRecord],
     remote_snapshots: Sequence[RemoteHostSnapshot],
+    *,
+    local_max_lanes: int | None = None,
 ) -> str:
     """Render a compact table summarizing local + remote fleet hosts."""
     local_active = sum(1 for ln in local_lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
     local_blocked = sum(1 for ln in local_lanes if ln.status in ("BLOCKED", "NEEDS_CEO", "ESCALATED"))
+    local_active_str = f"{local_active}/{local_max_lanes}" if local_max_lanes else str(local_active)
     rows = [
         f"HOST                 ROLE        STATE        ACTIVE  BLOCKED  ALERTS  DETAIL",
         f"{'-' * 82}",
-        f"{local_host[:20]:<20} {local_role:<11} {'local':<12} {local_active:<7} {local_blocked:<8} {len(local_alerts):<7} (this host)",
+        f"{local_host[:20]:<20} {local_role:<11} {'local':<12} {local_active_str:<7} {local_blocked:<8} {len(local_alerts):<7} (this host)",
     ]
     for snap in remote_snapshots:
         s = snap.summary_dict()
         state_str = s["state"] if s["ok"] else f"{s['state']}!"
         detail = s["error"] if not s["ok"] else f"{s['open_beads']} beads, {s['active_releases']} rel"
+        remote_max = s.get("max_lanes")
+        active_str = f"{s['active_lanes']}/{remote_max}" if remote_max else str(s["active_lanes"])
         rows.append(
-            f"{snap.machine[:20]:<20} {s['role']:<11} {state_str:<12} {s['active_lanes']:<7} {s['blocked_lanes']:<8} {s['open_alerts']:<7} {detail}"
+            f"{snap.machine[:20]:<20} {s['role']:<11} {state_str:<12} {active_str:<7} {s['blocked_lanes']:<8} {s['open_alerts']:<7} {detail}"
         )
     return "\n".join(rows)
 

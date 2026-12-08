@@ -55,6 +55,8 @@ from lib.fleet import (  # noqa: E402
     load_fleet_config,
     merge_beads_snapshots,
     relay_ceo_packet_to_master,
+    resolve_fleet_max_lanes,
+    resolve_max_lanes,
     save_fleet_config,
     sync_fleet_beads,
 )
@@ -3314,6 +3316,96 @@ class TestProactiveReleaseAlerts(unittest.TestCase):
         self.assertEqual(hq["stats"]["tokens"]["by_scope"]["lane_agent"]["by_model"][0]["total_tokens"], 850)
         self.assertEqual(hq["stats"]["tokens"]["by_scope"]["jev_gate"]["by_model"][0]["total_tokens"], 110)
         self.assertEqual(hq["stats"]["tokens"]["by_scope"]["advisor_llm"]["by_model"][0]["total_tokens"], 390)
+
+    def test_per_host_max_lanes_config_cli_and_fleet_aggregation(self) -> None:
+        from lib.hq_snapshot import collect_hq_snapshot
+
+        cfg_path = self.tmp_path / "worker-fleet.json"
+        ctl_mod = _load_factory_ctl_module()
+
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", new=buf):
+            rc = ctl_mod.main(
+                [
+                    "fleet",
+                    "init",
+                    "--role",
+                    "worker",
+                    "--host-name",
+                    "archlinux",
+                    "--master",
+                    "bay-claw",
+                    "--max-lanes",
+                    "6",
+                    "--config",
+                    str(cfg_path),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        saved_payload = json.loads(buf.getvalue())
+        self.assertEqual(saved_payload["config"]["max_lanes"], 6)
+
+        loaded = load_fleet_config(config_path=cfg_path, env={})
+        self.assertEqual(loaded.max_lanes, 6)
+        self.assertEqual(resolve_max_lanes(fleet_config=loaded, env={}), 6)
+        self.assertEqual(resolve_max_lanes(fleet_config=loaded, env={"FACTORY_MAX_LANES": "8"}), 8)
+        self.assertEqual(resolve_max_lanes(3, fleet_config=loaded, env={"FACTORY_MAX_LANES": "8"}), 3)
+
+        worker_ledger = FactoryLedger(db_path=self.tmp_path / "worker-6.db")
+        for idx in range(6):
+            worker_ledger.create_lane(
+                lane_id=f"repo-i{idx}",
+                issue_id=f"i{idx}",
+                repo_root="/tmp/repo",
+                repo_name="repo",
+                worktree_path=f"/tmp/wt-{idx}",
+                branch=f"factory/i{idx}",
+                base_branch="main",
+                base_sha="abc123",
+                delivery_mode="deliver",
+                delivery_style="direct_squash",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+                workspace_id=f"sp-{idx}",
+                orch_pane=None,
+                brain_pane=f"p{idx}a",
+                build_pane=f"p{idx}b",
+                pi_run_id=None,
+            )
+
+        with mock.patch.dict(os.environ, {"FACTORY_FLEET_CONFIG": str(cfg_path)}, clear=False):
+            parser = ctl_mod.build_parser()
+            ctl = ctl_mod._make_controller(parser.parse_args(["--db", str(worker_ledger.db_path), "status"]))
+            self.assertEqual(ctl.max_lanes, 6)
+            with self.assertRaises(RuntimeError) as ctx:
+                ctl.spawn("/tmp/repo", "i6")
+            self.assertIn("6 active lanes", str(ctx.exception))
+
+        raw_snap = build_local_snapshot(worker_ledger, cfg=loaded, include_beads=False)
+        self.assertEqual(raw_snap["max_lanes"], 6)
+        remote_snap = deserialize_remote_snapshot("archlinux", raw_snap)
+        self.assertEqual(remote_snap.max_lanes, 6)
+
+        self.assertEqual(
+            resolve_fleet_max_lanes(4, [remote_snap], is_master=True, local_active_lanes=0),
+            6,
+        )
+        self.assertEqual(
+            resolve_fleet_max_lanes(4, [remote_snap], is_master=True, local_active_lanes=1),
+            10,
+        )
+
+        master_ledger = FactoryLedger(db_path=self.tmp_path / "master-hq.db")
+        hq = collect_hq_snapshot(
+            beads_fn=lambda: {"repos_scanned": 0, "repos_with_beads": 0, "issues": [], "status_counts": {}, "errors": {}},
+            ledger=master_ledger,
+            fleet_snapshots_fn=lambda: [remote_snap],
+            max_lanes=4,
+            is_master=True,
+        )
+        self.assertEqual(hq["max_lanes"], 6)
+        self.assertEqual(hq["kpis"]["active_lanes"], 6)
+        self.assertEqual(hq["kpis"]["max_lanes"], 6)
 
 
 if __name__ == "__main__":

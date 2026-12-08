@@ -90,6 +90,7 @@ from lib.fleet import (  # noqa: E402
     list_fleet_agents,
     load_fleet_config,
     relay_wiki_delta_to_master,
+    resolve_max_lanes,
     run_remote_factory_ctl,
     run_remote_factory_json,
     save_fleet_config,
@@ -171,7 +172,7 @@ def _make_herdr_client(*, dry_run: bool = False, backend: str | None = None) -> 
 def _make_controller(args: argparse.Namespace) -> FactoryController:
     db_path = Path(args.db) if getattr(args, "db", None) else None
     dry_run = bool(getattr(args, "dry_run", False))
-    max_lanes = int(getattr(args, "max_lanes", DEFAULT_MAX_LANES))
+    max_lanes = getattr(args, "max_lanes", None)
     exp_cfg = Path(args.experiments_config) if getattr(args, "experiments_config", None) else None
     agy_dir = Path(args.agy_brain_dir) if getattr(args, "agy_brain_dir", None) else None
     backend = getattr(args, "backend", None)
@@ -646,6 +647,8 @@ def _make_hq_tui_hooks(args: argparse.Namespace) -> dict[str, object]:
         "ceo_status_fn": lambda: last_ceo_status["val"],
         "fleet_snapshots_fn": _poll_fleet if fleet_cfg.is_master() else None,
         "remote_release_action_fn": _remote_release_action if fleet_cfg.is_master() else None,
+        "max_lanes": resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
+        "is_master": fleet_cfg.is_master(),
     }
 
 
@@ -743,7 +746,8 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
                 remote_release_action_fn=hooks["remote_release_action_fn"],
-                max_lanes=DEFAULT_MAX_LANES,
+                max_lanes=hooks["max_lanes"],
+                is_master=bool(hooks["is_master"]),
             )
             if outcome == "reload":
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
@@ -916,7 +920,8 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         wiki_queue_fn=ro_ledger.wiki_queue_summary,
         wiki_hub_fn=lambda: inspect_wiki_hub(load_wiki_config()),
         parse_since_fn=parse_since,
-        max_lanes=DEFAULT_MAX_LANES,
+        max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
+        is_master=fleet_cfg.is_master() and not local_only,
     )
     print(json.dumps(snapshot, indent=2 if args.pretty else None, separators=None if args.pretty else (",", ":")))
     return 0
@@ -1482,7 +1487,8 @@ def _run_report_view(
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
                 remote_release_action_fn=hooks["remote_release_action_fn"],
-                max_lanes=DEFAULT_MAX_LANES,
+                max_lanes=hooks["max_lanes"],
+                is_master=bool(hooks["is_master"]),
             )
             if outcome == "reload":
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
@@ -2041,6 +2047,10 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             raise ValueError("--master <machine> is required when --role worker")
         machines = tuple(args.machine) if args.machine is not None else existing.machines
         allow_machines = tuple(args.allow_machine) if args.allow_machine is not None else existing.allow_machines
+        raw_max_lanes = getattr(args, "fleet_max_lanes", None)
+        if raw_max_lanes is None:
+            raw_max_lanes = getattr(args, "max_lanes", None)
+        max_lanes = resolve_max_lanes(raw_max_lanes, fleet_config=existing) if raw_max_lanes is not None else existing.max_lanes
         cfg = FleetConfig(
             role=role,
             host_name=(args.host_name or existing.host_name or "").strip(),
@@ -2049,6 +2059,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             allow_machines=allow_machines,
             auto_discover_hc=not bool(args.no_auto_discover),
             poll_timeout_s=float(args.poll_timeout or existing.poll_timeout_s),
+            max_lanes=max_lanes,
         )
         saved = save_fleet_config(cfg, config_path=cfg_path)
         print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
@@ -2078,6 +2089,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             pending_ceo_packets=pending_packets,
             include_beads=not bool(args.no_beads),
             watch_running=is_watch_running(ctl.ledger.db_path),
+            max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=cfg),
         )
         print(json.dumps(snap, indent=2))
         return 0
@@ -2086,6 +2098,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
         local_lanes = ledger.list_lanes(active_only=False)
         local_alerts = ledger.list_alerts(open_only=True)
+        local_max_lanes = resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=cfg)
         remote_snaps = collect_fleet_snapshots(cfg, include_beads=not bool(args.no_beads))
         if args.json:
             print(
@@ -2096,6 +2109,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                             "host": cfg.resolved_host_name(),
                             "role": cfg.role,
                             "active_lanes": sum(1 for ln in local_lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED")),
+                            "max_lanes": local_max_lanes,
                             "total_lanes": len(local_lanes),
                             "open_alerts": len(local_alerts),
                         },
@@ -2112,6 +2126,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                     local_lanes,
                     local_alerts,
                     remote_snaps,
+                    local_max_lanes=local_max_lanes,
                 )
             )
         return 0
@@ -2608,7 +2623,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="factory-ctl", description="Workday Herdr Agent Factory control plane.")
     p.add_argument("--db", help="Override SQLite ledger path")
     p.add_argument("--dry-run", action="store_true", help="Do not call live herdr/pi-team-run binaries")
-    p.add_argument("--max-lanes", type=int, default=DEFAULT_MAX_LANES)
+    p.add_argument(
+        "--max-lanes",
+        type=int,
+        default=None,
+        help=f"Override max concurrent active lanes (default: fleet.json/FACTORY_MAX_LANES or {DEFAULT_MAX_LANES})",
+    )
     p.add_argument(
         "--backend",
         choices=("auto", "tui", "app"),
@@ -3110,6 +3130,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_init.add_argument("--allow-machine", action="append", default=None, help="Restrict federation to listed hc machine names (repeatable)")
     p_fl_init.add_argument("--no-auto-discover", action="store_true", help="Disable auto-discovery from `hc machine ls`")
     p_fl_init.add_argument("--poll-timeout", type=float, default=None, help="Remote snapshot timeout in seconds")
+    p_fl_init.add_argument("--max-lanes", dest="fleet_max_lanes", type=int, default=None, help="Max concurrent active lanes on this host")
     p_fl_init.add_argument("--config", default=None, help="Override path to fleet.json")
     p_fl_init.set_defaults(func=cmd_fleet)
 

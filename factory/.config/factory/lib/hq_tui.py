@@ -24,7 +24,7 @@ from .beads import (
 )
 from .dashboard import AttentionItem, attention_key, clamp_segments, collect_attention, is_lane_active, render_dashboard
 from .experiments import load_experiments_config
-from .fleet import RemoteHostSnapshot, merge_beads_snapshots, split_machine_key
+from .fleet import DEFAULT_MAX_LANES, RemoteHostSnapshot, merge_beads_snapshots, resolve_fleet_max_lanes, split_machine_key
 from .graphs import render_graphs_segments
 from .jev_questions import DEFAULT_CALIBRATION_LOG
 from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord, TokenUsageRecord
@@ -138,7 +138,7 @@ class HqTuiState:
     agent_statuses: dict[str, str] = field(default_factory=dict)
     ceo_blocked: bool = False
     ceo_detail: str = ""
-    max_lanes: int = 4
+    max_lanes: int = DEFAULT_MAX_LANES
 
     skills_report: dict[str, Any] | None = None
     skills_selected_index: int = 0
@@ -1844,7 +1844,8 @@ def run_hq_tui(
     ceo_status_fn: Callable[[], tuple[bool, str]] | None = None,
     fleet_snapshots_fn: Callable[[], list[RemoteHostSnapshot]] | None = None,
     remote_release_action_fn: Callable[[str, str, str], str] | None = None,
-    max_lanes: int = 4,
+    max_lanes: int = DEFAULT_MAX_LANES,
+    is_master: bool = False,
 ) -> str:
     """Run the interactive curses HQ TUI and return `'quit'` or `'reload'`."""
     initial_fp = source_fingerprint_fn() if source_fingerprint_fn is not None else None
@@ -1863,13 +1864,14 @@ def run_hq_tui(
         stdscr.timeout(200)
         attrs = _init_color_attrs()
 
+        base_max_lanes = max(1, int(max_lanes))
         state = HqTuiState(
             active_tab=start_tab,
             since_index=start_since_idx,
             group_by_index=start_group_idx,
             skills_source_filter=start_source,
             limit=limit,
-            max_lanes=max(1, int(max_lanes)),
+            max_lanes=base_max_lanes,
         )
         state_lock = threading.Lock()
         stop_event = threading.Event()
@@ -2099,12 +2101,19 @@ def run_hq_tui(
                             [],
                             [],
                         )
+                    local_active_lanes = sum(1 for ln in lanes if is_lane_active(ln))
                     fleet_host_summaries, events, statuses = _merge_fleet_records(
                         fleet_snaps, lanes, releases, open_alerts, events, progress_map, statuses
                     )
                     with state_lock:
                         state.beads_snapshot = snap
                         state.fleet_hosts = fleet_host_summaries
+                        state.max_lanes = resolve_fleet_max_lanes(
+                            base_max_lanes,
+                            fleet_snaps,
+                            is_master=is_master,
+                            local_active_lanes=local_active_lanes,
+                        )
                         if ledger_ok:
                             state.lanes = lanes
                             state.releases = releases
@@ -2158,12 +2167,19 @@ def run_hq_tui(
                             [],
                             [],
                         )
+                    local_active_lanes = sum(1 for ln in lanes if is_lane_active(ln))
                     fleet_host_summaries, events, statuses = _merge_fleet_records(
                         last_fleet_snaps, lanes, releases, open_alerts, events, progress_map, statuses
                     )
                     if ledger_ok:
                         with state_lock:
                             state.fleet_hosts = fleet_host_summaries
+                            state.max_lanes = resolve_fleet_max_lanes(
+                                base_max_lanes,
+                                last_fleet_snaps,
+                                is_master=is_master,
+                                local_active_lanes=local_active_lanes,
+                            )
                             state.lanes = lanes
                             state.releases = releases
                             state.wiki_lock = wiki_lock
