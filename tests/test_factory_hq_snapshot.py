@@ -19,7 +19,7 @@ if str(FACTORY_CFG) not in sys.path:
 from lib.beads import BeadIssue  # noqa: E402
 from lib.fleet import RemoteHostSnapshot  # noqa: E402
 from lib.hq_snapshot import DESCRIPTION_LIMIT, build_hq_snapshot, collect_hq_snapshot  # noqa: E402
-from lib.ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord  # noqa: E402
+from lib.ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord  # noqa: E402
 from lib.progress import ProgressSnapshot  # noqa: E402
 from lib.stats import compute_stats  # noqa: E402
 
@@ -270,6 +270,52 @@ class CollectHqSnapshotTests(unittest.TestCase):
         self.assertEqual(snap["lanes"][0]["progress"]["completed"], 2)
         self.assertEqual(snap["wiki_queue"]["pending"], 1)
         self.assertEqual(snap["wiki_hub"]["mode"], "queue")
+
+    def test_proactive_proposals_surface_in_attention_unless_covered_by_alert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "snap.db")
+            ledger.upsert_proactive_proposal(
+                dedupe_key="demo:demo-9",
+                issue_id="demo-9",
+                title="Pending proposal only",
+                priority=2,
+                repo="demo",
+                repo_path="/r/demo",
+                now=NOW - 120,
+            )
+            al, _ = ledger.open_alert(
+                "[proactive] Escalated demo-10",
+                body="Bead: demo-10 (demo)\nEscalated",
+                source="proactive_timeout",
+                issue_id="demo-10",
+                repo="demo",
+                repo_path="/r/demo",
+                dedupe_key="demo:demo-10",
+                now=NOW - 60,
+            )
+            ledger.upsert_proactive_proposal(
+                dedupe_key="demo:demo-10",
+                issue_id="demo-10",
+                title="Escalated proposal",
+                priority=1,
+                repo="demo",
+                repo_path="/r/demo",
+                alert_id=al.alert_id,
+                now=NOW - 300,
+            )
+            snap = collect_hq_snapshot(
+                beads_fn=lambda: {"repos_scanned": 1, "repos_with_beads": 1, "repo_paths": ["/r/demo"], "status_counts": {}, "errors": {}, "issues": []},
+                ledger=ledger,
+                agents_fn=lambda: ({}, False, ""),
+                proactive_fn=lambda _snaps: {"enabled": True, "paused": False, "mode": "propose_and_labeled"},
+            )
+        att_by_id = {a["target_id"]: a for a in snap["attention"]}
+        self.assertIn("demo-9", att_by_id)
+        self.assertEqual(att_by_id["demo-9"]["kind"], "proactive")
+        self.assertNotIn("demo-10", att_by_id, "already surfaced via open alert")
+        self.assertIn(al.alert_id, att_by_id)
+        self.assertEqual(snap["proactive"]["pending_proposals"], 2)
+        self.assertEqual(len(snap["proactive_proposals"]), 2)
 
 
 if __name__ == "__main__":

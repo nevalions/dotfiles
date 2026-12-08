@@ -10,7 +10,7 @@ from typing import Any, Callable, Mapping, Sequence
 from .beads import BeadIssue
 from .dashboard import PIPELINE_STAGES, AttentionItem, collect_attention, is_lane_active, lane_pane_statuses, summarize_event
 from .fleet import RemoteHostSnapshot, merge_beads_snapshots
-from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
+from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord
 from .progress import ProgressSnapshot, resolve_lane_progress
 
 SCHEMA_VERSION = 1
@@ -114,6 +114,7 @@ def build_hq_snapshot(
     releases: Sequence[ReleaseRecord],
     events: Sequence[EventRecord],
     alerts: Sequence[AlertRecord],
+    proactive_proposals: Sequence[ProactiveProposalRecord] | None = None,
     stats_report: Mapping[str, Any] | None,
     skills_report: Mapping[str, Any] | None = None,
     progress: Mapping[str, ProgressSnapshot] | None = None,
@@ -138,11 +139,18 @@ def build_hq_snapshot(
     issues: list[BeadIssue] = list(beads_snapshot.get("issues") or [])
     status_counts = dict(beads_snapshot.get("status_counts") or {})
     beads_errors = dict(beads_snapshot.get("errors") or {})
+    active_lane_issues = {ln.issue_id for ln in lanes if is_lane_active(ln)}
+    active_proposals = [
+        p
+        for p in (proactive_proposals or ())
+        if p.status == "pending" and p.issue_id not in active_lane_issues
+    ]
     attention: list[AttentionItem] = collect_attention(
         lanes=lanes,
         releases=releases,
         progress=prog_map,
         alerts=alerts,
+        proactive_proposals=active_proposals,
         agent_statuses=statuses,
         beads_errors=beads_errors,
         ceo_blocked=ceo_blocked,
@@ -165,6 +173,10 @@ def build_hq_snapshot(
     release_rows = [_jsonable(r) for r in releases]
     release_rows.sort(key=lambda d: -(d.get("updated_at") or d.get("created_at") or 0.0))
 
+    proactive_out = _jsonable(proactive_summary) if proactive_summary is not None else None
+    if isinstance(proactive_out, dict):
+        proactive_out.setdefault("pending_proposals", len(active_proposals))
+
     return {
         "schema": SCHEMA_VERSION,
         "generated_at": ref_now,
@@ -185,6 +197,7 @@ def build_hq_snapshot(
         },
         "events": [_event_dict(ev) for ev in reversed(list(events))],
         "alerts": [a.to_dict() for a in alerts],
+        "proactive_proposals": [p.to_dict() for p in active_proposals],
         "stats": {k: _jsonable(stats_report.get(k)) for k in STATS_KEYS} if stats_report else None,
         "skills": _jsonable(skills_report) if skills_report is not None else None,
         "wiki_lock": _jsonable(wiki_lock) if wiki_lock else None,
@@ -192,7 +205,7 @@ def build_hq_snapshot(
         "wiki_hub": _jsonable(wiki_hub) if wiki_hub is not None else None,
         "gates": dict(gates or {}),
         "fleet": [_jsonable(h) for h in (fleet_hosts or ())],
-        "proactive": _jsonable(proactive_summary) if proactive_summary is not None else None,
+        "proactive": proactive_out,
         "errors": dict(errors or {}),
     }
 
@@ -230,6 +243,7 @@ def collect_hq_snapshot(
     releases = list(_try("releases", lambda: ledger.list_releases(active_only=False), []))
     events = list(_try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS)[-EVENT_FEED_LIMIT:], []))
     alerts = list(_try("alerts", lambda: ledger.list_alerts(open_only=True), []))
+    proactive_proposals = list(_try("proactive_proposals", lambda: ledger.list_proactive_proposals(status="pending"), []))
     wiki_lock = _try("wiki_lock", lambda: ledger.lock_status("wiki"), None)
     wiki_queue = _try("wiki_queue", wiki_queue_fn, None) if wiki_queue_fn is not None else _try("wiki_queue", ledger.wiki_queue_summary, None)
     wiki_hub = _try("wiki_hub", wiki_hub_fn, None) if wiki_hub_fn is not None else None
@@ -284,6 +298,7 @@ def collect_hq_snapshot(
         releases=releases,
         events=events,
         alerts=alerts,
+        proactive_proposals=proactive_proposals,
         stats_report=stats_report,
         skills_report=skills_report,
         progress=progress,

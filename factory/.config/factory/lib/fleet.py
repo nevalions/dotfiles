@@ -508,6 +508,10 @@ def _alert_from_dict(raw: Mapping[str, Any], *, machine: str) -> AlertRecord:
         resolved_at=float(raw["resolved_at"]) if raw.get("resolved_at") is not None else None,
         resolved_by=raw.get("resolved_by"),
         machine=machine,
+        issue_id=str(raw.get("issue_id") or ""),
+        repo=str(raw.get("repo") or ""),
+        repo_path=str(raw.get("repo_path") or ""),
+        dedupe_key=str(raw.get("dedupe_key") or ""),
     )
 
 

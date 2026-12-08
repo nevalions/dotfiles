@@ -263,6 +263,11 @@ CREATE TABLE IF NOT EXISTS alerts (
     title TEXT NOT NULL,
     body TEXT,
     sound TEXT,
+    issue_id TEXT NOT NULL DEFAULT '',
+    repo TEXT NOT NULL DEFAULT '',
+    repo_path TEXT NOT NULL DEFAULT '',
+    machine TEXT NOT NULL DEFAULT '',
+    dedupe_key TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'open',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
@@ -312,6 +317,30 @@ CREATE TABLE IF NOT EXISTS proactive_triage (
     meta_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS proactive_proposals (
+    dedupe_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'bead',
+    issue_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 2,
+    repo TEXT NOT NULL DEFAULT '',
+    repo_path TEXT NOT NULL DEFAULT '',
+    machine TEXT NOT NULL DEFAULT '',
+    recommended_model TEXT NOT NULL DEFAULT 'flash_lite',
+    tier_reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    delivered INTEGER NOT NULL DEFAULT 0,
+    fallback_target TEXT NOT NULL DEFAULT '',
+    verdict TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    alert_id TEXT NOT NULL DEFAULT '',
+    lane_id TEXT NOT NULL DEFAULT '',
+    proposed_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    resolved_at REAL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE TABLE IF NOT EXISTS wiki_queue (
     receipt_id TEXT PRIMARY KEY,
     lane_id TEXT NOT NULL DEFAULT '',
@@ -348,6 +377,8 @@ CREATE INDEX IF NOT EXISTS idx_kube_watch_status ON kube_watch_items (status, so
 CREATE INDEX IF NOT EXISTS idx_kube_watch_bead ON kube_watch_items (bead_id);
 CREATE INDEX IF NOT EXISTS idx_wiki_queue_status ON wiki_queue (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_wiki_queue_lane ON wiki_queue (lane_id);
+CREATE INDEX IF NOT EXISTS idx_proactive_proposals_status ON proactive_proposals (status, proposed_at);
+CREATE INDEX IF NOT EXISTS idx_proactive_proposals_issue ON proactive_proposals (issue_id, status);
 """
 
 _LANE_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -357,6 +388,16 @@ _LANE_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("experiment_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("prompt_variant", "TEXT"),
 )
+
+_ALERT_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("issue_id", "TEXT NOT NULL DEFAULT ''"),
+    ("repo", "TEXT NOT NULL DEFAULT ''"),
+    ("repo_path", "TEXT NOT NULL DEFAULT ''"),
+    ("machine", "TEXT NOT NULL DEFAULT ''"),
+    ("dedupe_key", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_ALERT_BEAD_RE = re.compile(r"(?m)^Bead:\s*([A-Za-z0-9_.-]+)(?:\s*\(([^)]+)\))?")
 
 
 def _ensure_private_dir(path: Path) -> None:
@@ -651,6 +692,56 @@ class ProactiveTriageRecord:
             "bead_updated_at": self.bead_updated_at,
             "triaged_at": self.triaged_at,
             "snooze_until": self.snooze_until,
+            "meta": self.meta,
+        }
+
+
+@dataclass(frozen=True)
+class ProactiveProposalRecord:
+    dedupe_key: str
+    kind: str
+    issue_id: str
+    title: str
+    priority: int
+    repo: str
+    repo_path: str
+    machine: str
+    recommended_model: str
+    tier_reason: str
+    status: str
+    delivered: bool
+    fallback_target: str
+    verdict: str
+    reason: str
+    alert_id: str
+    lane_id: str
+    proposed_at: float
+    updated_at: float
+    resolved_at: float | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dedupe_key": self.dedupe_key,
+            "kind": self.kind,
+            "issue_id": self.issue_id,
+            "title": self.title,
+            "priority": self.priority,
+            "repo": self.repo,
+            "repo_path": self.repo_path,
+            "machine": self.machine,
+            "recommended_model": self.recommended_model,
+            "tier_reason": self.tier_reason,
+            "status": self.status,
+            "delivered": self.delivered,
+            "fallback_target": self.fallback_target,
+            "verdict": self.verdict,
+            "reason": self.reason,
+            "alert_id": self.alert_id,
+            "lane_id": self.lane_id,
+            "proposed_at": self.proposed_at,
+            "updated_at": self.updated_at,
+            "resolved_at": self.resolved_at,
             "meta": self.meta,
         }
 
@@ -1081,6 +1172,10 @@ class AlertRecord:
     resolved_at: float | None = None
     resolved_by: str | None = None
     machine: str = ""
+    issue_id: str = ""
+    repo: str = ""
+    repo_path: str = ""
+    dedupe_key: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out = {
@@ -1098,6 +1193,14 @@ class AlertRecord:
         }
         if self.machine:
             out["machine"] = self.machine
+        if self.issue_id:
+            out["issue_id"] = self.issue_id
+        if self.repo:
+            out["repo"] = self.repo
+        if self.repo_path:
+            out["repo_path"] = self.repo_path
+        if self.dedupe_key:
+            out["dedupe_key"] = self.dedupe_key
         return out
 
 
@@ -1152,6 +1255,12 @@ class FactoryLedger:
         for col_name, col_def in _LANE_MIGRATIONS:
             if col_name not in existing:
                 conn.execute(f"ALTER TABLE lanes ADD COLUMN {col_name} {col_def}")
+        alert_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(alerts)").fetchall()}
+        for col_name, col_def in _ALERT_MIGRATIONS:
+            if col_name not in alert_cols:
+                conn.execute(f"ALTER TABLE alerts ADD COLUMN {col_name} {col_def}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_issue_status ON alerts (issue_id, status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_dedupe_status ON alerts (dedupe_key, status)")
 
     @staticmethod
     def _parse_json(raw: Any, default: Any) -> Any:
@@ -2533,7 +2642,17 @@ class FactoryLedger:
         return counts
 
     @staticmethod
+    def _parse_alert_bead_ref(body: str | None) -> tuple[str, str]:
+        if not body:
+            return ("", "")
+        match = _ALERT_BEAD_RE.search(body)
+        if not match:
+            return ("", "")
+        return (match.group(1).strip(), (match.group(2) or "").strip())
+
+    @staticmethod
     def _row_to_alert(row: sqlite3.Row) -> AlertRecord:
+        keys = set(row.keys())
         return AlertRecord(
             alert_id=str(row["alert_id"]),
             lane_id=row["lane_id"],
@@ -2546,6 +2665,11 @@ class FactoryLedger:
             updated_at=float(row["updated_at"]),
             resolved_at=float(row["resolved_at"]) if row["resolved_at"] is not None else None,
             resolved_by=row["resolved_by"],
+            machine=str(row["machine"] or "") if "machine" in keys else "",
+            issue_id=str(row["issue_id"] or "") if "issue_id" in keys else "",
+            repo=str(row["repo"] or "") if "repo" in keys else "",
+            repo_path=str(row["repo_path"] or "") if "repo_path" in keys else "",
+            dedupe_key=str(row["dedupe_key"] or "") if "dedupe_key" in keys else "",
         )
 
     def open_alert(
@@ -2556,15 +2680,31 @@ class FactoryLedger:
         lane_id: str | None = None,
         source: str = "notify",
         sound: str | None = None,
+        issue_id: str = "",
+        repo: str = "",
+        repo_path: str = "",
+        machine: str = "",
+        dedupe_key: str = "",
         now: float | None = None,
     ) -> tuple[AlertRecord, bool]:
         """Open or deduplicate an open human-attention alert."""
         ts = time.time() if now is None else float(now)
+        parsed_issue, parsed_repo = self._parse_alert_bead_ref(body)
+        eff_issue = (issue_id or parsed_issue).strip()
+        eff_repo = (repo or parsed_repo).strip()
+        eff_repo_path = (repo_path or "").strip()
+        eff_machine = (machine or "").strip()
+        eff_dedupe = (dedupe_key or "").strip()
         with self._connect() as conn:
             if lane_id is not None:
                 existing = conn.execute(
                     "SELECT * FROM alerts WHERE status = 'open' AND lane_id = ? ORDER BY created_at ASC, alert_id ASC LIMIT 1",
                     (lane_id,),
+                ).fetchone()
+            elif eff_dedupe:
+                existing = conn.execute(
+                    "SELECT * FROM alerts WHERE status = 'open' AND dedupe_key = ? ORDER BY created_at ASC, alert_id ASC LIMIT 1",
+                    (eff_dedupe,),
                 ).fetchone()
             else:
                 existing = conn.execute(
@@ -2574,13 +2714,32 @@ class FactoryLedger:
             if existing is not None:
                 next_body = body if body is not None else existing["body"]
                 next_sound = sound if sound is not None else existing["sound"]
+                next_issue = eff_issue or str(existing["issue_id"] or "")
+                next_repo = eff_repo or str(existing["repo"] or "")
+                next_repo_path = eff_repo_path or str(existing["repo_path"] or "")
+                next_machine = eff_machine or str(existing["machine"] or "")
+                next_dedupe = eff_dedupe or str(existing["dedupe_key"] or "")
                 conn.execute(
                     """
                     UPDATE alerts
-                    SET title = ?, body = ?, sound = ?, source = ?, updated_at = ?
+                    SET title = ?, body = ?, sound = ?, source = ?,
+                        issue_id = ?, repo = ?, repo_path = ?, machine = ?, dedupe_key = ?,
+                        updated_at = ?
                     WHERE alert_id = ?
                     """,
-                    (title, next_body, next_sound, source, ts, existing["alert_id"]),
+                    (
+                        title,
+                        next_body,
+                        next_sound,
+                        source,
+                        next_issue,
+                        next_repo,
+                        next_repo_path,
+                        next_machine,
+                        next_dedupe,
+                        ts,
+                        existing["alert_id"],
+                    ),
                 )
                 row = conn.execute("SELECT * FROM alerts WHERE alert_id = ?", (existing["alert_id"],)).fetchone()
                 assert row is not None
@@ -2590,10 +2749,26 @@ class FactoryLedger:
             conn.execute(
                 """
                 INSERT INTO alerts (
-                    alert_id, lane_id, source, title, body, sound, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                    alert_id, lane_id, source, title, body, sound,
+                    issue_id, repo, repo_path, machine, dedupe_key,
+                    status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
                 """,
-                (alert_id, lane_id, source, title, body, sound, ts, ts),
+                (
+                    alert_id,
+                    lane_id,
+                    source,
+                    title,
+                    body,
+                    sound,
+                    eff_issue,
+                    eff_repo,
+                    eff_repo_path,
+                    eff_machine,
+                    eff_dedupe,
+                    ts,
+                    ts,
+                ),
             )
             conn.execute(
                 "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
@@ -2606,6 +2781,9 @@ class FactoryLedger:
                             "source": source,
                             "title": title,
                             "sound": sound,
+                            "issue_id": eff_issue,
+                            "repo": eff_repo,
+                            "dedupe_key": eff_dedupe,
                         },
                         sort_keys=True,
                     ),
@@ -2642,13 +2820,16 @@ class FactoryLedger:
         *,
         alert_id: str | None = None,
         lane_id: str | None = None,
+        issue_id: str | None = None,
+        dedupe_key: str | None = None,
+        repo: str | None = None,
         hq_only: bool = False,
         all_open: bool = False,
         resolved_by: str = "manual",
         created_before: float | None = None,
         now: float | None = None,
     ) -> int:
-        if alert_id is None and lane_id is None and not hq_only and not all_open:
+        if alert_id is None and lane_id is None and issue_id is None and dedupe_key is None and not hq_only and not all_open:
             raise ValueError("resolve_alerts requires at least one selector")
         clauses: list[str] = ["status = 'open'"]
         params: list[Any] = []
@@ -2658,6 +2839,15 @@ class FactoryLedger:
         if lane_id is not None:
             clauses.append("lane_id = ?")
             params.append(lane_id)
+        if issue_id is not None:
+            clauses.append("issue_id = ?")
+            params.append(issue_id)
+        if dedupe_key is not None:
+            clauses.append("dedupe_key = ?")
+            params.append(dedupe_key)
+        if repo is not None:
+            clauses.append("(repo = '' OR repo = ?)")
+            params.append(repo)
         if hq_only:
             clauses.append("lane_id IS NULL")
         if created_before is not None:
@@ -3047,6 +3237,217 @@ class FactoryLedger:
                 (dedupe_key,),
             )
         return cur.rowcount > 0
+
+    def _row_to_proactive_proposal(self, row: sqlite3.Row) -> ProactiveProposalRecord:
+        meta = self._parse_json(row["meta_json"], {})
+        return ProactiveProposalRecord(
+            dedupe_key=str(row["dedupe_key"]),
+            kind=str(row["kind"] or "bead"),
+            issue_id=str(row["issue_id"]),
+            title=str(row["title"] or ""),
+            priority=int(row["priority"] if row["priority"] is not None else 2),
+            repo=str(row["repo"] or ""),
+            repo_path=str(row["repo_path"] or ""),
+            machine=str(row["machine"] or ""),
+            recommended_model=str(row["recommended_model"] or "flash_lite"),
+            tier_reason=str(row["tier_reason"] or ""),
+            status=str(row["status"] or "pending"),
+            delivered=bool(row["delivered"]),
+            fallback_target=str(row["fallback_target"] or ""),
+            verdict=str(row["verdict"] or ""),
+            reason=str(row["reason"] or ""),
+            alert_id=str(row["alert_id"] or ""),
+            lane_id=str(row["lane_id"] or ""),
+            proposed_at=float(row["proposed_at"]),
+            updated_at=float(row["updated_at"]),
+            resolved_at=float(row["resolved_at"]) if row["resolved_at"] is not None else None,
+            meta=meta,
+        )
+
+    def upsert_proactive_proposal(
+        self,
+        *,
+        dedupe_key: str,
+        issue_id: str,
+        kind: str = "bead",
+        title: str = "",
+        priority: int = 2,
+        repo: str = "",
+        repo_path: str = "",
+        machine: str = "",
+        recommended_model: str = "flash_lite",
+        tier_reason: str = "",
+        status: str = "pending",
+        delivered: bool = False,
+        fallback_target: str = "",
+        verdict: str = "",
+        reason: str = "",
+        alert_id: str = "",
+        lane_id: str = "",
+        meta: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> ProactiveProposalRecord:
+        ts = time.time() if now is None else float(now)
+        meta_json = json.dumps(dict(meta or {}), ensure_ascii=False, sort_keys=True)
+        resolved_at = ts if status != "pending" else None
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO proactive_proposals (
+                    dedupe_key, kind, issue_id, title, priority, repo, repo_path, machine,
+                    recommended_model, tier_reason, status, delivered, fallback_target,
+                    verdict, reason, alert_id, lane_id, proposed_at, updated_at, resolved_at, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(dedupe_key) DO UPDATE SET
+                    kind = excluded.kind,
+                    issue_id = excluded.issue_id,
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE proactive_proposals.title END,
+                    priority = excluded.priority,
+                    repo = CASE WHEN excluded.repo != '' THEN excluded.repo ELSE proactive_proposals.repo END,
+                    repo_path = CASE WHEN excluded.repo_path != '' THEN excluded.repo_path ELSE proactive_proposals.repo_path END,
+                    machine = CASE WHEN excluded.machine != '' THEN excluded.machine ELSE proactive_proposals.machine END,
+                    recommended_model = excluded.recommended_model,
+                    tier_reason = excluded.tier_reason,
+                    status = excluded.status,
+                    delivered = excluded.delivered,
+                    fallback_target = CASE WHEN excluded.fallback_target != '' THEN excluded.fallback_target ELSE proactive_proposals.fallback_target END,
+                    verdict = CASE WHEN excluded.verdict != '' THEN excluded.verdict ELSE proactive_proposals.verdict END,
+                    reason = CASE WHEN excluded.reason != '' THEN excluded.reason ELSE proactive_proposals.reason END,
+                    alert_id = CASE WHEN excluded.alert_id != '' THEN excluded.alert_id ELSE proactive_proposals.alert_id END,
+                    lane_id = CASE WHEN excluded.lane_id != '' THEN excluded.lane_id ELSE proactive_proposals.lane_id END,
+                    proposed_at = CASE WHEN proactive_proposals.status != 'pending' AND excluded.status = 'pending' THEN excluded.proposed_at ELSE proactive_proposals.proposed_at END,
+                    updated_at = excluded.updated_at,
+                    resolved_at = CASE WHEN excluded.status = 'pending' THEN NULL ELSE COALESCE(proactive_proposals.resolved_at, excluded.resolved_at) END,
+                    meta_json = excluded.meta_json
+                """,
+                (
+                    dedupe_key,
+                    kind,
+                    issue_id,
+                    title,
+                    int(priority),
+                    repo,
+                    repo_path,
+                    machine,
+                    recommended_model,
+                    tier_reason,
+                    status,
+                    1 if delivered else 0,
+                    fallback_target,
+                    verdict,
+                    reason,
+                    alert_id,
+                    lane_id,
+                    ts,
+                    ts,
+                    resolved_at,
+                    meta_json,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM proactive_proposals WHERE dedupe_key = ?",
+                (dedupe_key,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_proactive_proposal(row)
+
+    def get_proactive_proposal(self, dedupe_key: str) -> ProactiveProposalRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM proactive_proposals WHERE dedupe_key = ?",
+                (dedupe_key,),
+            ).fetchone()
+        return self._row_to_proactive_proposal(row) if row is not None else None
+
+    def list_proactive_proposals(
+        self,
+        *,
+        status: str | None = None,
+        issue_id: str | None = None,
+        limit: int = 500,
+    ) -> list[ProactiveProposalRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if issue_id is not None:
+            clauses.append("issue_id = ?")
+            params.append(issue_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM proactive_proposals {where} ORDER BY proposed_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_proactive_proposal(r) for r in rows]
+
+    def resolve_proactive_proposals(
+        self,
+        *,
+        dedupe_key: str | None = None,
+        issue_id: str | None = None,
+        repo: str | None = None,
+        status: str = "resolved",
+        verdict: str = "",
+        reason: str = "",
+        alert_id: str = "",
+        lane_id: str = "",
+        now: float | None = None,
+    ) -> int:
+        if dedupe_key is None and issue_id is None:
+            raise ValueError("resolve_proactive_proposals requires dedupe_key or issue_id")
+        clauses: list[str] = ["status = 'pending'"]
+        params: list[Any] = []
+        if dedupe_key is not None:
+            clauses.append("dedupe_key = ?")
+            params.append(dedupe_key)
+        if issue_id is not None:
+            clauses.append("issue_id = ?")
+            params.append(issue_id)
+        if repo is not None:
+            clauses.append("(repo = '' OR repo = ?)")
+            params.append(repo)
+        ts = time.time() if now is None else float(now)
+        where = " AND ".join(clauses)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE proactive_proposals
+                SET status = ?,
+                    verdict = CASE WHEN ? != '' THEN ? ELSE verdict END,
+                    reason = CASE WHEN ? != '' THEN ? ELSE reason END,
+                    alert_id = CASE WHEN ? != '' THEN ? ELSE alert_id END,
+                    lane_id = CASE WHEN ? != '' THEN ? ELSE lane_id END,
+                    updated_at = ?,
+                    resolved_at = ?
+                WHERE {where}
+                """,
+                [status, verdict, verdict, reason, reason, alert_id, alert_id, lane_id, lane_id, ts, ts, *params],
+            )
+            return int(cur.rowcount or 0)
+
+    def link_proactive_proposal_alert(
+        self,
+        dedupe_key: str,
+        alert_id: str,
+        *,
+        fallback_target: str = "",
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE proactive_proposals
+                SET alert_id = ?,
+                    fallback_target = CASE WHEN ? != '' THEN ? ELSE fallback_target END,
+                    updated_at = ?
+                WHERE dedupe_key = ?
+                """,
+                (alert_id, fallback_target, fallback_target, ts, dedupe_key),
+            )
 
     @staticmethod
     def _row_to_wiki_queue(row: sqlite3.Row) -> WikiQueueRecord:

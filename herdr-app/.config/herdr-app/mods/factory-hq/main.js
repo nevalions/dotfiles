@@ -743,6 +743,64 @@ export default class FactoryHq extends View {
       .child(tile(t, "Tokens", fmtTokens(k.tokens_total), { sub: fmtCost(k.cost_usd) || "cost unknown" }));
   }
 
+  splitMachineRepo(rawPath, explicitMachine) {
+    const raw = String(rawPath ?? "").trim();
+    const idx = raw.indexOf(":");
+    if (idx > 0 && raw.slice(idx + 1).startsWith("/")) {
+      return { machine: explicitMachine || raw.slice(0, idx), repoPath: raw.slice(idx + 1) };
+    }
+    return { machine: explicitMachine || "", repoPath: raw };
+  }
+
+  attentionBeadContext(a) {
+    const d = this.data ?? {};
+    let issueId = "";
+    let repo = "";
+    let repoPath = "";
+    let machine = "";
+    if (a.kind === "alert") {
+      const al = (d.alerts ?? []).find((x) => x.alert_id === a.target_id);
+      if (al) {
+        issueId = String(al.issue_id ?? "");
+        repo = String(al.repo ?? "");
+        repoPath = String(al.repo_path ?? "");
+        machine = String(al.machine ?? "");
+        if (!issueId && al.body) {
+          const m = String(al.body).match(/^Bead:\s*([A-Za-z0-9_.-]+)(?:\s*\(([^)]+)\))?/m);
+          if (m) {
+            issueId = m[1] ?? "";
+            if (!repo && m[2]) repo = m[2].trim();
+          }
+        }
+      }
+    } else if (a.kind === "proactive") {
+      const prop = (d.proactive_proposals ?? []).find((p) => p.issue_id === a.target_id);
+      if (prop) {
+        issueId = String(prop.issue_id ?? "");
+        repo = String(prop.repo ?? "");
+        repoPath = String(prop.repo_path ?? "");
+        machine = String(prop.machine ?? "");
+      } else {
+        issueId = String(a.target_id ?? "");
+      }
+    }
+    if (issueId && (!repoPath || !repo)) {
+      const hit = (d.beads?.issues ?? []).find((i) => i.id === issueId && (!repo || i.repo === repo || i.repo?.endsWith(`/${repo}`)));
+      if (hit) {
+        repo = repo || String(hit.repo ?? "");
+        repoPath = repoPath || String(hit.repo_path ?? "");
+      }
+    }
+    if (!issueId) return null;
+    const split = this.splitMachineRepo(repoPath, machine);
+    const bareRepo = repo.includes("/") && split.machine && repo.startsWith(`${split.machine}/`) ? repo.slice(split.machine.length + 1) : repo;
+    return { issueId, repo: bareRepo || repo, rawRepo: repo, repoPath: split.repoPath, machine: split.machine };
+  }
+
+  beadActionArgs(ctx, subArgs) {
+    return ctx.machine ? ["--on", ctx.machine, ...subArgs] : subArgs;
+  }
+
   attentionList(t, c) {
     const items = this.data.attention ?? [];
     if (!items.length) {
@@ -751,6 +809,7 @@ export default class FactoryHq extends View {
     return v_flex().gap(6).children(
       items.map((a, i) => {
         const tone = a.severity === "alert" ? c.alert : c.warn;
+        const ctx = this.attentionBeadContext(a);
         return h_flex()
           .id(`att-${i}`)
           .gap(10)
@@ -766,7 +825,8 @@ export default class FactoryHq extends View {
           .on_click((_e, cx) => {
             if (TAB_IDS.includes(a.tab) && a.tab !== "dash") {
               this.setTab(a.tab);
-              if (a.target_id) this.expanded.add(`${a.tab}:${a.target_id}`);
+              if (a.tab === "beads" && ctx?.rawRepo && ctx?.issueId) this.expanded.add(`beads:${ctx.rawRepo}:${ctx.issueId}`);
+              else if (a.target_id) this.expanded.add(`${a.tab}:${a.target_id}`);
             } else if (a.kind === "ceo") {
               const ceo = this.ceoState();
               if (ceo.address) run("agent.focus", { terminal: ceo.address });
@@ -783,6 +843,35 @@ export default class FactoryHq extends View {
               .when(Boolean(a.detail), (el) => el.child(div().text_size(11).text_color(t.muted).truncate().child(a.detail))),
           )
           .child(div().text_size(10).text_color(t.dim).child(fmtAgo(a.sort_ts)))
+          .when(Boolean(ctx?.issueId && ctx?.repoPath), (el) =>
+            el.child(
+              this.button(t, `spawn-${a.kind}-${a.target_id}`, "Spawn", {
+                tone: c.working,
+                confirm: true,
+                onClick: (_e, cx) =>
+                  this.action(
+                    `spawn-${a.kind}-${a.target_id}`,
+                    `Spawn ${ctx.issueId}`,
+                    this.beadActionArgs(ctx, ["spawn", "--repo", ctx.repoPath, ctx.issueId, "--no-focus"]),
+                    cx,
+                  ),
+              }),
+            ),
+          )
+          .when(Boolean(ctx?.issueId && ctx?.repo), (el) =>
+            el.child(
+              this.button(t, `snooze-${a.kind}-${a.target_id}`, "Snooze 24h", {
+                confirm: true,
+                onClick: (_e, cx) =>
+                  this.action(
+                    `snooze-${a.kind}-${a.target_id}`,
+                    `Snooze ${ctx.issueId}`,
+                    ["proactive", "triage", "record", "--repo", ctx.rawRepo || ctx.repo, "--issue", ctx.issueId, "--verdict", "manual_decision", "--reason", "Snoozed from factory-hq", "--snooze-hours", "24"],
+                    cx,
+                  ),
+              }),
+            ),
+          )
           .when(a.kind === "alert", (el) =>
             el.child(this.button(t, `ack-${a.target_id}`, "Ack", { tone, confirm: true, onClick: (_e, cx) => this.action(`ack-${a.target_id}`, "Ack alert", ["alert", "ack", "--id", a.target_id], cx) })),
           );
@@ -935,8 +1024,11 @@ export default class FactoryHq extends View {
           .child(div().w(compact ? 90 : 130).flex_none().text_size(10).text_color(t.dim).truncate().child(i.repo))
           .child(div().w(30).flex_none().text_size(10).text_color(t.dim).child(fmtIsoAgo(i.updated_at || i.created_at))),
       )
-      .when(open, (el) =>
-        el.child(
+      .when(open, (el) => {
+        const split = this.splitMachineRepo(i.repo_path, "");
+        const canAct = (i.status === "open" || i.status === "ready") && Boolean(split.repoPath);
+        const ctx = { issueId: i.id, repo: i.repo, rawRepo: i.repo, repoPath: split.repoPath, machine: split.machine };
+        return el.child(
           v_flex()
             .ml(34)
             .mb(6)
@@ -946,9 +1038,41 @@ export default class FactoryHq extends View {
             .rounded(6)
             .bg(t.raised)
             .child(div().text_size(11).text_color(t.muted).child(`${i.repo_path}${i.assignee ? ` · ${i.assignee}` : ""} · created ${fmtIsoAgo(i.created_at)} ago`))
-            .child(div().text_size(12).text_color(t.foreground).child(i.description || "No description.")),
-        ),
-      );
+            .child(div().text_size(12).text_color(t.foreground).child(i.description || "No description."))
+            .when(canAct, (el2) =>
+              el2.child(
+                h_flex()
+                  .gap(6)
+                  .pt(4)
+                  .child(
+                    this.button(t, `bead-spawn-${i.repo}-${i.id}`, "Spawn", {
+                      tone: c.working,
+                      confirm: true,
+                      onClick: (_e, cx) =>
+                        this.action(
+                          `bead-spawn-${i.repo}-${i.id}`,
+                          `Spawn ${i.id}`,
+                          this.beadActionArgs(ctx, ["spawn", "--repo", ctx.repoPath, i.id, "--no-focus"]),
+                          cx,
+                        ),
+                    }),
+                  )
+                  .child(
+                    this.button(t, `bead-snooze-${i.repo}-${i.id}`, "Snooze 24h", {
+                      confirm: true,
+                      onClick: (_e, cx) =>
+                        this.action(
+                          `bead-snooze-${i.repo}-${i.id}`,
+                          `Snooze ${i.id}`,
+                          ["proactive", "triage", "record", "--repo", i.repo, "--issue", i.id, "--verdict", "manual_decision", "--reason", "Snoozed from factory-hq", "--snooze-hours", "24"],
+                          cx,
+                        ),
+                    }),
+                  ),
+              ),
+            ),
+        );
+      });
   }
 
   beadsView(t, c) {

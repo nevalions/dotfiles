@@ -68,6 +68,7 @@ from .proactive import (
     execute_proactive_plan,
     gather_proactive_candidates,
     load_proactive_config,
+    reconcile_proactive_proposals,
 )
 from .jev_questions import (
     MODEL_BRAIN,
@@ -1458,6 +1459,19 @@ class FactoryController:
         )
         recent_events = self.ledger.list_events(since=time.time() - cfg.cooldown_seconds)
         triage_records = self.ledger.list_proactive_triage()
+        reconcile_res = reconcile_proactive_proposals(
+            ledger=self.ledger,
+            lanes=all_lanes,
+            triage_records=triage_records,
+            escalation_timeout_s=cfg.proposal_escalation_seconds,
+            dry_run=dry_run or self.dry_run,
+        )
+        if reconcile_res.get("escalated") or reconcile_res.get("resolved"):
+            try:
+                self._publish_sidebar_stats()
+            except Exception:
+                pass
+        pending_proposals = self.ledger.list_proactive_proposals(status="pending")
 
         host_caps: HostCapabilities | None = None
         repo_cap_fn: Callable[[Any], RepoCapability] | None = None
@@ -1485,6 +1499,7 @@ class FactoryController:
             releases=all_releases,
             recent_events=recent_events,
             triage_records=triage_records,
+            pending_proposals=pending_proposals,
             fleet_role=self.fleet_config.role,
             online_workers=online_workers,
             host_capabilities=host_caps,
@@ -1500,16 +1515,16 @@ class FactoryController:
             )
             return lane.to_dict()
 
-        def _notify_proactive(msg: str) -> bool:
+        def _notify_proactive(msg: str) -> dict[str, Any]:
             if self.dry_run:
-                return True
+                return {"delivered": True, "target": "proactive"}
             for target in ("proactive", "ceo"):
                 try:
                     self.herdr.agent_prompt(target, msg, wait=False)
-                    return True
+                    return {"delivered": True, "target": target}
                 except Exception:
                     continue
-            return False
+            return {"delivered": False, "target": "none"}
 
         def _subagent_tier(cand: Any) -> dict[str, Any]:
             facts = compute_candidate_tier_facts(cand, candidates)
@@ -1524,7 +1539,7 @@ class FactoryController:
             )
             return dict(res.decision)
 
-        return execute_proactive_plan(
+        exec_res = execute_proactive_plan(
             plan,
             ledger=self.ledger,
             spawn_local_fn=_spawn_local,
@@ -1532,6 +1547,11 @@ class FactoryController:
             subagent_tier_fn=_subagent_tier,
             dry_run=dry_run or self.dry_run,
         )
+        if reconcile_res.get("escalated"):
+            exec_res["escalated"] = reconcile_res["escalated"]
+        if reconcile_res.get("resolved"):
+            exec_res["reconciled_resolved"] = reconcile_res["resolved"]
+        return exec_res
 
     def up(self, hq_cwd: str | Path | None = None, *, worker: bool = False, with_proactive: bool = False) -> dict[str, Any]:
         """Initialize singleton factory-hq workspace at top of list with CEO + live boards (or headless worker)."""
@@ -2045,6 +2065,17 @@ class FactoryController:
                 pane_id=lead_pane,
             )
         self.ledger.record_event("lane_spawned", {**task_payload, "startup_blocked": startup_blocked}, lane_id=lane_id)
+        self.ledger.resolve_proactive_proposals(
+            issue_id=issue_id,
+            repo=policy.repo_name,
+            status="spawned",
+            lane_id=lane_id,
+        )
+        self.ledger.resolve_alerts(
+            issue_id=issue_id,
+            repo=policy.repo_name,
+            resolved_by="lane_spawned",
+        )
         self.ledger.record_event(
             "stage_transition",
             {"from_stage": None, "to_stage": "plan", "status": lane.status, "reason": "spawn"},
@@ -4551,6 +4582,11 @@ class FactoryController:
         sound: str | None = None,
         lane_id: str | None = None,
         source: str = "ceo_notify",
+        issue_id: str = "",
+        repo: str = "",
+        repo_path: str = "",
+        machine: str = "",
+        dedupe_key: str = "",
     ) -> dict[str, Any]:
         """Record a human-attention alert, optionally binding and escalating a matching active lane."""
         active_lanes = self.ledger.list_lanes(active_only=True)
@@ -4585,12 +4621,34 @@ class FactoryController:
                 matched_lane = candidates[0]
                 resolved_lane_id = matched_lane.lane_id
 
+        parsed_issue, parsed_repo = self.ledger._parse_alert_bead_ref(body)
+        eff_issue = (issue_id or parsed_issue or (matched_lane.issue_id if matched_lane is not None else "")).strip()
+        eff_repo = (repo or parsed_repo or (matched_lane.repo_name if matched_lane is not None else "")).strip()
+        eff_repo_path = (repo_path or (matched_lane.repo_root if matched_lane is not None else "")).strip()
+        if eff_issue and not eff_repo_path:
+            try:
+                for kw_item in self.ledger.list_kube_watch_items(status="open"):
+                    if kw_item.bead_id == eff_issue and kw_item.repo_root:
+                        eff_repo_path = kw_item.repo_root
+                        eff_repo = eff_repo or kw_item.repo_name
+                        break
+            except Exception:
+                pass
+        eff_dedupe = (dedupe_key or "").strip()
+        if not eff_dedupe and eff_repo and eff_issue:
+            eff_dedupe = f"{eff_repo}:{eff_issue}"
+
         alert, created = self.ledger.open_alert(
             title,
             body=body,
             lane_id=resolved_lane_id,
             source=source,
             sound=sound,
+            issue_id=eff_issue,
+            repo=eff_repo,
+            repo_path=eff_repo_path,
+            machine=machine,
+            dedupe_key=eff_dedupe,
         )
         if matched_lane is not None and matched_lane.status in ("NEEDS_CEO", "BLOCKED_LANE", "RUN", "AWAIT_INTAKE"):
             fdir = Path(matched_lane.worktree_path) / FACTORY_DIR_NAME
@@ -4626,6 +4684,7 @@ class FactoryController:
         *,
         alert_id: str | None = None,
         lane_id: str | None = None,
+        issue_id: str | None = None,
         all_open: bool = False,
         resolved_by: str = "manual_ack",
     ) -> dict[str, Any]:
@@ -4635,12 +4694,29 @@ class FactoryController:
             found = self.find_lane(lane_id)
             if found is not None:
                 resolved_lane_id = found.lane_id
+        open_before = self.ledger.list_alerts(open_only=True)
+        matched_keys = [
+            a.dedupe_key
+            for a in open_before
+            if (
+                all_open
+                or (alert_id is not None and a.alert_id == alert_id)
+                or (resolved_lane_id is not None and a.lane_id == resolved_lane_id)
+                or (issue_id is not None and a.issue_id == issue_id)
+            )
+            and a.dedupe_key
+        ]
         count = self.ledger.resolve_alerts(
             alert_id=alert_id,
             lane_id=resolved_lane_id,
+            issue_id=issue_id,
             all_open=all_open,
             resolved_by=resolved_by,
         )
+        for dkey in matched_keys:
+            self.ledger.resolve_proactive_proposals(dedupe_key=dkey, status="dismissed")
+        if issue_id is not None:
+            self.ledger.resolve_proactive_proposals(issue_id=issue_id, status="dismissed")
         try:
             self._publish_sidebar_stats()
         except Exception:
@@ -4649,6 +4725,7 @@ class FactoryController:
             "resolved": count,
             "alert_id": alert_id,
             "lane_id": resolved_lane_id,
+            "issue_id": issue_id,
             "all_open": all_open,
         }
 

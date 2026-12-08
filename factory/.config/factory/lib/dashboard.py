@@ -10,7 +10,7 @@ from typing import Any, Mapping, Sequence
 
 from .beads import BeadIssue, _invert_timestamp, canonical_repo_name, format_epoch_timestamp, format_iso_timestamp
 from .graphs import _fmt_cost, _fmt_dur, _fmt_tokens, _sparkline
-from .ledger import AlertRecord, EventRecord, LaneRecord, ReleaseRecord
+from .ledger import AlertRecord, EventRecord, LaneRecord, ProactiveProposalRecord, ReleaseRecord
 from .progress import ProgressSnapshot
 from .stats import format_lane_sidebar_badge, is_cleanup_hold
 from .tui_kit import DashLine, Segment, clamp_segments, kpi_tiles, line_text, merge_columns, pad_segments, section_title
@@ -127,6 +127,7 @@ def collect_attention(
     releases: Sequence[ReleaseRecord],
     progress: Mapping[str, ProgressSnapshot],
     alerts: Sequence[AlertRecord] | None = None,
+    proactive_proposals: Sequence[ProactiveProposalRecord] | None = None,
     agent_statuses: Mapping[str, str] | None = None,
     beads_errors: Mapping[str, str] | None = None,
     ceo_blocked: bool = False,
@@ -214,6 +215,29 @@ def collect_attention(
                 label=_clean(alert.title) or "HUMAN ALERT",
                 detail=_clean(alert.body),
                 sort_ts=alert.created_at,
+            )
+        )
+
+    open_alert_ids = {a.alert_id for a in (alerts or ()) if a.status == "open"}
+    open_alert_keys = {a.dedupe_key for a in (alerts or ()) if a.status == "open" and a.dedupe_key}
+    open_alert_issues = {a.issue_id for a in (alerts or ()) if a.status == "open" and a.issue_id}
+    for prop in proactive_proposals or ():
+        if prop.status != "pending":
+            continue
+        if (prop.alert_id and prop.alert_id in open_alert_ids) or (
+            prop.dedupe_key and prop.dedupe_key in open_alert_keys
+        ) or (prop.issue_id and prop.issue_id in open_alert_issues):
+            continue
+        repo_lbl = f"{prop.machine}/{prop.repo}" if prop.machine and prop.repo else (prop.repo or prop.machine or "repo")
+        items.append(
+            AttentionItem(
+                severity="warn",
+                kind="proactive",
+                target_id=prop.issue_id,
+                tab="beads",
+                label=f"PROPOSE P{prop.priority} {repo_lbl}",
+                detail=_clean(prop.title),
+                sort_ts=prop.proposed_at,
             )
         )
 
@@ -642,6 +666,14 @@ def summarize_event(ev: EventRecord) -> tuple[str, str]:
         return ("cleaned", "muted")
     if kind == "hq_approved":
         return ("hq approved", "accent")
+    if kind == "proactive_spawn":
+        return (f"proactive spawned {p.get('issue_id') or ''}".strip(), "header")
+    if kind == "proactive_triage":
+        return (f"triaged {p.get('issue_id') or ''} ({p.get('verdict') or '?'})".strip(), "accent")
+    if kind == "proactive_escalated":
+        return (f"proactive escalated {p.get('issue_id') or ''}".strip(), "error")
+    if kind == "proactive_proposal":
+        return (f"proposed {p.get('issue_id') or ''} ({p.get('repo') or ''})".strip(), "warn")
     if kind.startswith("release_"):
         rid = str(p.get("release_id") or "")
         style = "error" if "fail" in kind else "normal"
@@ -721,6 +753,7 @@ def render_dashboard(
     wiki_queue: Mapping[str, Any] | None = None,
     agent_statuses: Mapping[str, str] | None = None,
     alerts: Sequence[AlertRecord] | None = None,
+    proactive_proposals: Sequence[ProactiveProposalRecord] | None = None,
     fleet_hosts: Sequence[Mapping[str, Any]] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
@@ -744,6 +777,7 @@ def render_dashboard(
         releases=releases,
         progress=progress,
         alerts=alerts,
+        proactive_proposals=proactive_proposals,
         agent_statuses=statuses,
         beads_errors=beads_snapshot.get("errors") or None,
         ceo_blocked=ceo_blocked,

@@ -69,6 +69,7 @@ from lib.proactive import (  # noqa: E402
     is_epic_issue,
     is_in_quiet_hours,
     load_proactive_config,
+    reconcile_proactive_proposals,
     release_alert_dedupe_key,
     release_alert_triage_id,
     save_proactive_config,
@@ -3091,6 +3092,129 @@ class TestProactiveReleaseAlerts(unittest.TestCase):
             "triage_issue_id",
         ):
             self.assertIn(token, prompt_text)
+
+    def test_proactive_proposal_persistence_fallback_and_timeout_escalation(self) -> None:
+        ledger = FactoryLedger(db_path=self.tmp_path / "prop-queue.db")
+        cfg = ProactiveConfig(enabled=True, mode="propose_and_labeled", max_auto_lanes=2, proposal_escalation_seconds=600.0)
+        c1 = ProactiveCandidate(
+            issue_id="dotfiles-p1",
+            title="Need triage",
+            priority=2,
+            status="open",
+            repo="dotfiles",
+            repo_path="/home/linroot/dotfiles",
+        )
+        c2 = ProactiveCandidate(
+            issue_id="dotfiles-p2",
+            title="Second item",
+            priority=2,
+            status="open",
+            repo="dotfiles",
+            repo_path="/home/linroot/dotfiles",
+        )
+
+        # 1) Normal delivery to proactive agent saves a pending proposal without opening an alert immediately.
+        t0 = 1_700_000_000.0
+        plan1 = evaluate_proactive_tick(cfg, candidates=[c1], lanes=[], now=t0)
+        execute_proactive_plan(
+            plan1,
+            ledger=ledger,
+            spawn_local_fn=lambda _rp, iid: {"lane_id": iid},
+            notify_agent_fn=lambda _msg: {"delivered": True, "target": "proactive"},
+            now=t0,
+        )
+        pending = ledger.list_proactive_proposals(status="pending")
+        self.assertEqual([p.issue_id for p in pending], ["dotfiles-p1"])
+        self.assertEqual(pending[0].alert_id, "")
+        self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+        # 2) If proactive stays un-triaged past proposal_escalation_seconds, reconcile escalates to a Bead-linked alert.
+        rec_res = reconcile_proactive_proposals(
+            ledger=ledger,
+            lanes=[],
+            triage_records=[],
+            escalation_timeout_s=cfg.proposal_escalation_seconds,
+            now=t0 + 700.0,
+        )
+        self.assertEqual(len(rec_res["escalated"]), 1)
+        alerts = ledger.list_alerts(open_only=True)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].source, "proactive_timeout")
+        self.assertEqual(alerts[0].issue_id, "dotfiles-p1")
+        self.assertEqual(alerts[0].repo, "dotfiles")
+        self.assertEqual(alerts[0].repo_path, "/home/linroot/dotfiles")
+        prop_after = ledger.get_proactive_proposal("dotfiles:dotfiles-p1")
+        assert prop_after is not None
+        self.assertEqual(prop_after.alert_id, alerts[0].alert_id)
+
+        # Escalated proposal suppresses repeated hourly PROACTIVE_DIGEST spam for the same bead.
+        plan_repeat = evaluate_proactive_tick(
+            cfg,
+            candidates=[c1],
+            lanes=[],
+            pending_proposals=ledger.list_proactive_proposals(status="pending"),
+            now=t0 + 5000.0,
+        )
+        self.assertEqual(plan_repeat.proposals, ())
+
+        # 3) Fallback delivery to CEO (or failed delivery) immediately opens a persistent alert.
+        plan2 = evaluate_proactive_tick(cfg, candidates=[c2], lanes=[], now=t0 + 100.0)
+        execute_proactive_plan(
+            plan2,
+            ledger=ledger,
+            spawn_local_fn=lambda _rp, iid: {"lane_id": iid},
+            notify_agent_fn=lambda _msg: {"delivered": True, "target": "ceo"},
+            now=t0 + 100.0,
+        )
+        alerts_now = ledger.list_alerts(open_only=True)
+        c2_alerts = [a for a in alerts_now if a.issue_id == "dotfiles-p2"]
+        self.assertEqual(len(c2_alerts), 1)
+        self.assertEqual(c2_alerts[0].source, "proactive_fallback")
+
+        # 4) Recording a snoozed triage verdict via CLI resolves both the proposal and the timeout/fallback alert.
+        ctl_mod = _load_factory_ctl_module()
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            rc = ctl_mod.main(
+                [
+                    "--db",
+                    str(ledger.db_path),
+                    "proactive",
+                    "triage",
+                    "record",
+                    "--repo",
+                    "dotfiles",
+                    "--issue",
+                    "dotfiles-p1",
+                    "--verdict",
+                    "manual_decision",
+                    "--reason",
+                    "Snoozed by operator",
+                    "--snooze-hours",
+                    "24",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        prop_p1 = ledger.get_proactive_proposal("dotfiles:dotfiles-p1")
+        assert prop_p1 is not None
+        self.assertEqual(prop_p1.status, "triaged")
+        self.assertEqual([a.issue_id for a in ledger.list_alerts(open_only=True)], ["dotfiles-p2"])
+
+        # 5) `alert ack --issue` resolves the alert and dismisses the pending proposal.
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            rc2 = ctl_mod.main(["--db", str(ledger.db_path), "alert", "ack", "--issue", "dotfiles-p2"])
+        self.assertEqual(rc2, 0)
+        self.assertEqual(ledger.list_alerts(open_only=True), [])
+        prop_p2 = ledger.get_proactive_proposal("dotfiles:dotfiles-p2")
+        assert prop_p2 is not None
+        self.assertEqual(prop_p2.status, "dismissed")
+
+        # 6) `proactive proposals --all` lists persisted proposal history cleanly.
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", new=buf):
+            rc3 = ctl_mod.main(["--db", str(ledger.db_path), "proactive", "proposals", "--all"])
+        self.assertEqual(rc3, 0)
+        listed = json.loads(buf.getvalue())["proposals"]
+        self.assertEqual({p["issue_id"] for p in listed}, {"dotfiles-p1", "dotfiles-p2"})
 
 
 if __name__ == "__main__":

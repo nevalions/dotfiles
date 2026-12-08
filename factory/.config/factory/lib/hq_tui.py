@@ -27,7 +27,7 @@ from .experiments import load_experiments_config
 from .fleet import RemoteHostSnapshot, merge_beads_snapshots, split_machine_key
 from .graphs import render_graphs_segments
 from .jev_questions import DEFAULT_CALIBRATION_LOG
-from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
+from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord
 from .progress import ProgressSnapshot, _fmt_age, resolve_lane_progress
 from .releases import ReleaseWatcher
 from .skills_report import SORT_MODES as SKILL_SORT_MODES
@@ -132,6 +132,7 @@ class HqTuiState:
     dash_scroll: int = 0
     recent_events: list[EventRecord] = field(default_factory=list)
     open_alerts: list[AlertRecord] = field(default_factory=list)
+    proactive_proposals: list[ProactiveProposalRecord] = field(default_factory=list)
     fleet_hosts: list[dict[str, Any]] = field(default_factory=list)
     agent_statuses: dict[str, str] = field(default_factory=dict)
     ceo_blocked: bool = False
@@ -283,6 +284,7 @@ def dashboard_attention(state: HqTuiState) -> list[AttentionItem]:
         releases=state.releases,
         progress=state.lane_progress,
         alerts=state.open_alerts,
+        proactive_proposals=state.proactive_proposals,
         agent_statuses=state.agent_statuses,
         beads_errors=state.beads_snapshot.get("errors") or None,
         ceo_blocked=state.ceo_blocked,
@@ -1195,6 +1197,7 @@ def render_dash_view(
         wiki_queue=state.wiki_queue,
         agent_statuses=state.agent_statuses,
         alerts=state.open_alerts,
+        proactive_proposals=state.proactive_proposals,
         fleet_hosts=state.fleet_hosts or None,
         ceo_blocked=state.ceo_blocked,
         ceo_detail=state.ceo_detail,
@@ -1351,6 +1354,14 @@ def _jump_to_attention(state: HqTuiState, item: AttentionItem) -> set[str]:
     elif item.kind == "alert":
         state.active_tab = "dash"
         state.status_message = item.detail or item.label or "Human attention required"
+    elif item.kind == "proactive":
+        state.active_tab = "beads"
+        for issue in state.beads_snapshot.get("issues") or ():
+            if getattr(issue, "id", None) == item.target_id:
+                state.selected_key = bead_key(issue)
+                actions.add("fetch_bead_detail")
+                break
+        state.status_message = item.detail or item.label or "Proactive proposal"
     else:
         state.active_tab = item.tab if item.tab in TABS else "beads"
     return actions
@@ -1850,6 +1861,7 @@ def run_hq_tui(
         ) -> tuple[
             list[LaneRecord],
             dict[str, Any] | None,
+            dict[str, Any] | None,
             dict[str, bool],
             dict[str, Any] | None,
             list[ReleaseRecord],
@@ -1857,15 +1869,16 @@ def run_hq_tui(
             list[EventRecord],
             dict[str, Any] | None,
             list[AlertRecord],
+            list[ProactiveProposalRecord],
         ]:
             if ledger_factory is None:
-                return ([], None, {}, None, [], {}, [], None, [])
+                return ([], None, None, {}, None, [], {}, [], None, [], [])
             ledger = ledger_factory()
             since_ts = parse_since(since_spec)
             ro_ledger = ledger if ledger.read_only else FactoryLedger(db_path=ledger.db_path, read_only=True)
             skills_report = compute_skills_report(ro_ledger, since=since_ts, source=skills_source)
             if ledger.read_only:
-                return ([], None, None, {}, None, [], {}, [], skills_report, [])
+                return ([], None, None, {}, None, [], {}, [], skills_report, [], [])
             lanes = ledger.list_lanes(active_only=False)
             releases = ledger.list_releases(active_only=False)
             wiki_lock = ledger.lock_status("wiki")
@@ -1903,7 +1916,11 @@ def run_hq_tui(
                 open_alerts = ledger.list_alerts(open_only=True)
             except Exception:
                 open_alerts = []
-            return (lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts)
+            try:
+                proactive_proposals = ledger.list_proactive_proposals(status="pending")
+            except Exception:
+                proactive_proposals = []
+            return (lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts, proactive_proposals)
 
         def _load_agent_statuses() -> dict[str, str] | None:
             if agent_statuses_fn is None:
@@ -2033,12 +2050,12 @@ def run_hq_tui(
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
                     try:
-                        lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = _load_ledger_and_stats(
+                        lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts, proactive_proposals = _load_ledger_and_stats(
                             since_spec, skills_source, extra_lanes=remote_lanes or None
                         )
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = (
+                        lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts, proactive_proposals = (
                             [],
                             None,
                             None,
@@ -2048,6 +2065,7 @@ def run_hq_tui(
                             {},
                             [],
                             None,
+                            [],
                             [],
                         )
                     fleet_host_summaries, events, statuses = _merge_fleet_records(
@@ -2065,6 +2083,7 @@ def run_hq_tui(
                             state.lane_progress = progress_map
                             state.recent_events = events
                             state.open_alerts = open_alerts
+                            state.proactive_proposals = proactive_proposals
                             if stats_report is not None:
                                 state.stats_report = stats_report
                             if skills_report is not None:
@@ -2086,12 +2105,12 @@ def run_hq_tui(
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
                     try:
-                        lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = _load_ledger_and_stats(
+                        lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts, proactive_proposals = _load_ledger_and_stats(
                             since_spec, skills_source, extra_lanes=remote_lanes or None
                         )
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = (
+                        lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts, proactive_proposals = (
                             [],
                             None,
                             None,
@@ -2101,6 +2120,7 @@ def run_hq_tui(
                             {},
                             [],
                             None,
+                            [],
                             [],
                         )
                     fleet_host_summaries, events, statuses = _merge_fleet_records(
@@ -2117,6 +2137,7 @@ def run_hq_tui(
                             state.lane_progress = progress_map
                             state.recent_events = events
                             state.open_alerts = open_alerts
+                            state.proactive_proposals = proactive_proposals
                             if stats_report is not None:
                                 state.stats_report = stats_report
                             if skills_report is not None:

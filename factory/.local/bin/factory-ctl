@@ -1970,6 +1970,8 @@ def cmd_notify(args: argparse.Namespace) -> int:
             sound=args.sound,
             lane_id=args.lane,
             source="ceo_notify",
+            issue_id=(getattr(args, "issue", None) or "").strip(),
+            repo=(getattr(args, "repo", None) or "").strip(),
         )
         res["escalated"] = True
         res["alert_id"] = esc["alert_id"]
@@ -2196,9 +2198,10 @@ def cmd_proactive(args: argparse.Namespace) -> int:
         recent = [
             ev.to_dict()
             for ev in ledger.list_events(since=time.time() - 86400)
-            if ev.kind in ("proactive_spawn", "proactive_proposal", "proactive_up", "proactive_triage")
+            if ev.kind in ("proactive_spawn", "proactive_proposal", "proactive_up", "proactive_triage", "proactive_escalated")
         ][-15:]
         triaged = ledger.list_proactive_triage()
+        pending_proposals = ledger.list_proactive_proposals(status="pending")
         verdict_counts: dict[str, int] = {}
         for rec in triaged:
             verdict_counts[rec.verdict] = verdict_counts.get(rec.verdict, 0) + 1
@@ -2216,9 +2219,16 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 "kube_watch_ready": host_caps.kube_watch_ready,
             },
             "triage_counts": verdict_counts,
+            "pending_proposals": [p.to_dict() for p in pending_proposals],
             "recent_events": recent,
         }
         print(json.dumps(payload, indent=2))
+        return 0
+
+    if action == "proposals":
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        proposals = ledger.list_proactive_proposals(status=None if bool(getattr(args, "all", False)) else "pending")
+        print(json.dumps({"proposals": [p.to_dict() for p in proposals]}, indent=2))
         return 0
 
     if action == "triage":
@@ -2260,6 +2270,26 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 now=now_ts,
             )
             ledger.record_event("proactive_triage", rec.to_dict())
+            ledger.resolve_proactive_proposals(
+                dedupe_key=dkey,
+                status="triaged",
+                verdict=verdict,
+                reason=rec.reason,
+                now=now_ts,
+            )
+            if verdict in ("stale", "easy_fix") or defer_until_raw or getattr(args, "snooze_hours", None) is not None:
+                for alert in ledger.list_alerts(open_only=True):
+                    if alert.dedupe_key == dkey and alert.source in (
+                        "proactive_timeout",
+                        "proactive_fallback",
+                        "proactive_undelivered",
+                        "kube_watch",
+                    ):
+                        ledger.resolve_alerts(
+                            alert_id=alert.alert_id,
+                            resolved_by=f"triage_{verdict}",
+                            now=now_ts,
+                        )
             print(json.dumps(rec.to_dict(), indent=2))
             return 0
         if triage_cmd == "clear":
@@ -2314,6 +2344,21 @@ def cmd_bead(args: argparse.Namespace) -> int:
             reason=args.reason,
             push_dolt=not bool(getattr(args, "no_push", False)),
         )
+        try:
+            ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+            ledger.resolve_proactive_proposals(
+                issue_id=args.issue_id,
+                repo=repo_path.name,
+                status="closed",
+                reason=args.reason,
+            )
+            ledger.resolve_alerts(
+                issue_id=args.issue_id,
+                repo=repo_path.name,
+                resolved_by="bead_closed",
+            )
+        except Exception:
+            pass
         print(json.dumps(res, indent=2))
         return 0
     if action == "create":
@@ -2456,8 +2501,9 @@ def cmd_alert(args: argparse.Namespace) -> int:
         print(json.dumps({"alerts": [a.to_dict() for a in alerts]}, indent=2))
         return 0
     if action == "ack":
-        if not args.lane and not args.id and not args.all:
-            raise ValueError("alert ack requires --lane, --id, or --all")
+        issue_arg = getattr(args, "issue", None)
+        if not args.lane and not args.id and not issue_arg and not args.all:
+            raise ValueError("alert ack requires --lane, --id, --issue, or --all")
         if args.dry_run:
             print(
                 json.dumps(
@@ -2466,6 +2512,7 @@ def cmd_alert(args: argparse.Namespace) -> int:
                         "resolved": 0,
                         "alert_id": args.id,
                         "lane_id": args.lane,
+                        "issue_id": issue_arg,
                         "all_open": bool(args.all),
                     },
                     indent=2,
@@ -2473,7 +2520,7 @@ def cmd_alert(args: argparse.Namespace) -> int:
             )
             return 0
         ctl = _make_controller(args)
-        res = ctl.ack_alerts(alert_id=args.id, lane_id=args.lane, all_open=bool(args.all))
+        res = ctl.ack_alerts(alert_id=args.id, lane_id=args.lane, issue_id=issue_arg, all_open=bool(args.all))
         print(json.dumps(res, indent=2))
         return 0
     raise RuntimeError(f"Unknown alert subcommand: {action}")
@@ -2885,6 +2932,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_nt.add_argument("--body", default=None, help="Optional notification body")
     p_nt.add_argument("--sound", default=None, help="Optional notification sound")
     p_nt.add_argument("--lane", default=None, help="Optional lane_id or issue_id associated with this alert")
+    p_nt.add_argument("--issue", default="", help="Optional bead issue_id associated with this alert")
+    p_nt.add_argument("--repo", default="", help="Optional repo name associated with this alert")
     p_nt.add_argument("--escalate", action="store_true", help="Record an open human-attention alert in the ledger")
     p_nt.add_argument("--no-escalate", action="store_true", help="Do not record a ledger alert even if sound is request")
     p_nt.set_defaults(func=cmd_notify)
@@ -2961,6 +3010,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_al_ack = al_sub.add_parser("ack", help="Acknowledge and resolve open human-attention alerts")
     p_al_ack.add_argument("--lane", default=None, help="Resolve open alerts for a lane_id or issue_id")
     p_al_ack.add_argument("--id", default=None, help="Resolve a specific alert_id")
+    p_al_ack.add_argument("--issue", default=None, help="Resolve open alerts for a bead issue_id")
     p_al_ack.add_argument("--all", action="store_true", help="Resolve all open alerts")
     p_al_ack.set_defaults(func=cmd_alert)
 
@@ -3059,6 +3109,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_rs = pr_sub.add_parser("resume", help="Resume paused proactive ticks")
     p_pr_rs.add_argument("--config", default=None, help="Override path to proactive.json")
     p_pr_rs.set_defaults(func=cmd_proactive)
+
+    p_pr_prop = pr_sub.add_parser("proposals", help="List persisted proactive Bead/release proposals")
+    p_pr_prop.add_argument("--all", action="store_true", help="Include resolved proposals")
+    p_pr_prop.set_defaults(func=cmd_proactive)
 
     p_pr_tr = pr_sub.add_parser("triage", help="Manage persistent subagent bead triage dispositions")
     pr_tr_sub = p_pr_tr.add_subparsers(dest="triage_cmd", required=True)
@@ -3182,6 +3236,41 @@ def _extract_remote_machine(argv: list[str]) -> tuple[str | None, list[str]]:
     return (None, argv)
 
 
+def _sync_local_after_remote_bead_action(argv: list[str]) -> None:
+    """Resolve matching local proposals/alerts after a remote `--on` spawn or bead close succeeds."""
+    if "--dry-run" in argv:
+        return
+    try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+    except SystemExit:
+        return
+    except Exception:
+        return
+    issue_id = ""
+    status = ""
+    resolved_by = ""
+    if args.cmd == "spawn":
+        if getattr(args, "second", None):
+            issue_id = str(args.second).strip()
+        elif getattr(args, "first", None) and not Path(str(args.first)).is_dir():
+            issue_id = str(args.first).strip()
+        status = "spawned"
+        resolved_by = "remote_lane_spawned"
+    elif args.cmd == "bead" and getattr(args, "bead_cmd", None) == "close":
+        issue_id = str(getattr(args, "issue_id", "") or "").strip()
+        status = "closed"
+        resolved_by = "remote_bead_closed"
+    if not issue_id:
+        return
+    try:
+        ledger = FactoryLedger(db_path=Path(args.db) if getattr(args, "db", None) else None)
+        ledger.resolve_proactive_proposals(issue_id=issue_id, status=status)
+        ledger.resolve_alerts(issue_id=issue_id, resolved_by=resolved_by)
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     remote_machine, forwarded_argv = _extract_remote_machine(raw_argv)
@@ -3190,6 +3279,8 @@ def main(argv: list[str] | None = None) -> int:
             print("factory-ctl error: --on requires a subcommand", file=sys.stderr)
             return 2
         proc = run_remote_factory_ctl(remote_machine, forwarded_argv)
+        if proc.returncode == 0:
+            _sync_local_after_remote_bead_action(forwarded_argv)
         return int(proc.returncode)
     parser = build_parser()
     args = parser.parse_args(raw_argv)

@@ -28,7 +28,14 @@ from .capabilities import (
     RepoCapability,
 )
 from .fleet import RemoteHostSnapshot, _normalize_closed_map, run_remote_factory_json, split_machine_key
-from .ledger import EventRecord, FactoryLedger, LaneRecord, ProactiveTriageRecord, ReleaseRecord
+from .ledger import (
+    EventRecord,
+    FactoryLedger,
+    LaneRecord,
+    ProactiveProposalRecord,
+    ProactiveTriageRecord,
+    ReleaseRecord,
+)
 
 VALID_PROACTIVE_MODES: frozenset[str] = frozenset({"propose", "propose_and_labeled", "auto_spawn"})
 VALID_MASTER_SPAWN_POLICIES: frozenset[str] = frozenset({"never", "when_no_workers", "always"})
@@ -42,6 +49,7 @@ DEFAULT_TRIAGE_SNOOZE_HOURS: dict[str, float] = {
 DEFAULT_AUTO_SPAWN_LABEL = "auto-factory"
 DEFAULT_POLL_INTERVAL_S = 300.0
 DEFAULT_COOLDOWN_S = 3600.0
+DEFAULT_PROPOSAL_ESCALATION_S = 900.0
 TERMINAL_LANE_STATUSES: frozenset[str] = frozenset({"DONE", "CLEANED", "CANCELLED"})
 
 
@@ -67,6 +75,7 @@ class ProactiveConfig:
     master_allow_repos: tuple[str, ...] = ()
     min_free_ram_gb: float = DEFAULT_MIN_FREE_RAM_GB
     min_free_disk_gb: float = DEFAULT_MIN_FREE_DISK_GB
+    proposal_escalation_seconds: float = DEFAULT_PROPOSAL_ESCALATION_S
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +97,7 @@ class ProactiveConfig:
             "master_allow_repos": list(self.master_allow_repos),
             "min_free_ram_gb": self.min_free_ram_gb,
             "min_free_disk_gb": self.min_free_disk_gb,
+            "proposal_escalation_seconds": self.proposal_escalation_seconds,
         }
 
 
@@ -330,6 +340,14 @@ def load_proactive_config(
         min_free_disk_gb = max(0.0, float(data.get("min_free_disk_gb", DEFAULT_MIN_FREE_DISK_GB)))
     except (TypeError, ValueError):
         min_free_disk_gb = DEFAULT_MIN_FREE_DISK_GB
+    raw_esc = active_env.get("FACTORY_PROACTIVE_ESCALATE_SECONDS", "").strip()
+    try:
+        proposal_escalation_s = max(
+            0.0,
+            float(raw_esc if raw_esc else data.get("proposal_escalation_seconds", DEFAULT_PROPOSAL_ESCALATION_S)),
+        )
+    except (TypeError, ValueError):
+        proposal_escalation_s = DEFAULT_PROPOSAL_ESCALATION_S
 
     return ProactiveConfig(
         enabled=enabled,
@@ -350,6 +368,7 @@ def load_proactive_config(
         master_allow_repos=master_allow_repos,
         min_free_ram_gb=min_free_ram_gb,
         min_free_disk_gb=min_free_disk_gb,
+        proposal_escalation_seconds=proposal_escalation_s,
     )
 
 
@@ -589,6 +608,7 @@ def evaluate_proactive_tick(
     releases: Sequence[ReleaseRecord] = (),
     recent_events: Sequence[EventRecord] = (),
     triage_records: Sequence[ProactiveTriageRecord] = (),
+    pending_proposals: Sequence[ProactiveProposalRecord] = (),
     now: float | None = None,
     now_hour: int | None = None,
     fleet_role: str = "standalone",
@@ -661,6 +681,11 @@ def evaluate_proactive_tick(
     recent_proposed_keys: set[str] = set()
     recent_spawned_keys: set[str] = set()
     recent_release_alert_keys: set[str] = set()
+    escalated_proposal_keys: set[str] = {
+        canonical_dedupe_key(p.dedupe_key, repo=p.repo, issue_id=p.issue_id)
+        for p in pending_proposals
+        if p.status == "pending" and p.alert_id
+    }
     for ev in recent_events:
         if ref_now - ev.created_at > cfg.cooldown_seconds:
             continue
@@ -842,6 +867,7 @@ def evaluate_proactive_tick(
                     or dkey in recent_spawned_keys
                     or dkey in recent_proposed_keys
                     or dkey in verified_easy_fix_keys
+                    or dkey in escalated_proposal_keys
                 ):
                     continue
                 triage = triage_by_key.get(dkey)
@@ -874,7 +900,7 @@ def evaluate_proactive_tick(
 
         filtered_releases: list[tuple[str, ReleaseRecord]] = []
         for dkey, rel in deduped_releases.items():
-            if dkey in recent_release_alert_keys:
+            if dkey in recent_release_alert_keys or dkey in escalated_proposal_keys:
                 continue
             if _release_triage_suppressed(rel, triage_by_key.get(dkey), ref_now):
                 continue
@@ -1115,15 +1141,170 @@ def compute_candidate_tier_facts(
     }
 
 
+def _open_proposal_alert(
+    ledger: FactoryLedger,
+    *,
+    dedupe_key: str,
+    issue_id: str,
+    repo: str,
+    repo_path: str,
+    machine: str,
+    title: str,
+    priority: int,
+    source: str,
+    reason_line: str,
+    now: float,
+) -> tuple[str, bool]:
+    """Open or update a persistent human alert for an unattended proactive proposal."""
+    repo_label = f"{machine}/{repo}" if machine and repo else (repo or machine or "repo")
+    alert_title = f"[proactive] P{priority} {repo_label} {issue_id}: {title}"[:160]
+    on_part = f"--on {machine} " if machine else ""
+    target_path = repo_path or repo_label
+    body_lines = [
+        f"Bead: {issue_id} ({repo or repo_label})",
+        title,
+        "",
+        reason_line,
+        f"Spawn: factory-ctl {on_part}spawn --repo {target_path} {issue_id} --no-focus",
+    ]
+    alert, created = ledger.open_alert(
+        alert_title,
+        body="\n".join(line for line in body_lines if line is not None),
+        source=source,
+        issue_id=issue_id,
+        repo=repo,
+        repo_path=repo_path,
+        machine=machine,
+        dedupe_key=dedupe_key,
+        now=now,
+    )
+    ledger.link_proactive_proposal_alert(dedupe_key, alert.alert_id, now=now)
+    return (alert.alert_id, created)
+
+
+def reconcile_proactive_proposals(
+    *,
+    ledger: FactoryLedger,
+    lanes: Sequence[LaneRecord] = (),
+    triage_records: Sequence[ProactiveTriageRecord] = (),
+    escalation_timeout_s: float = DEFAULT_PROPOSAL_ESCALATION_S,
+    now: float | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Sync pending proactive proposals with lanes/triages and escalate unattended proposals to alerts."""
+    ref_now = time.time() if now is None else float(now)
+    pending = ledger.list_proactive_proposals(status="pending")
+    if not pending:
+        return {"checked": 0, "resolved": [], "escalated": []}
+
+    active_lanes = [ln for ln in lanes if ln.status not in TERMINAL_LANE_STATUSES]
+    lane_by_issue: dict[str, LaneRecord] = {}
+    lane_by_machine_issue: dict[tuple[str, str], LaneRecord] = {}
+    for ln in active_lanes:
+        lane_by_issue.setdefault(ln.issue_id, ln)
+        lane_by_machine_issue.setdefault((ln.machine or "", ln.issue_id), ln)
+
+    triage_by_key: dict[str, ProactiveTriageRecord] = {}
+    for rec in triage_records:
+        tkey = canonical_dedupe_key(rec.dedupe_key, repo=rec.repo, issue_id=rec.issue_id)
+        if not tkey:
+            continue
+        prev = triage_by_key.get(tkey)
+        if prev is None or rec.triaged_at >= prev.triaged_at:
+            triage_by_key[tkey] = rec
+
+    open_alert_ids = {a.alert_id for a in ledger.list_alerts(open_only=True)}
+    resolved: list[str] = []
+    escalated: list[dict[str, Any]] = []
+
+    for prop in pending:
+        dkey = canonical_dedupe_key(prop.dedupe_key, repo=prop.repo, issue_id=prop.issue_id)
+        matched_lane = lane_by_machine_issue.get((prop.machine or "", prop.issue_id)) or lane_by_issue.get(prop.issue_id)
+        if matched_lane is not None:
+            if not dry_run:
+                ledger.resolve_proactive_proposals(
+                    dedupe_key=prop.dedupe_key,
+                    status="spawned",
+                    lane_id=matched_lane.lane_id,
+                    now=ref_now,
+                )
+                ledger.resolve_alerts(dedupe_key=prop.dedupe_key, resolved_by="lane_spawned", now=ref_now)
+            resolved.append(prop.dedupe_key)
+            continue
+
+        triage = triage_by_key.get(dkey) or triage_by_key.get(prop.dedupe_key)
+        if triage is not None and triage.triaged_at >= prop.proposed_at:
+            if not dry_run:
+                ledger.resolve_proactive_proposals(
+                    dedupe_key=prop.dedupe_key,
+                    status="triaged",
+                    verdict=triage.verdict,
+                    reason=triage.reason,
+                    now=ref_now,
+                )
+                if triage.verdict in ("stale", "easy_fix"):
+                    ledger.resolve_alerts(dedupe_key=prop.dedupe_key, resolved_by=f"triage_{triage.verdict}", now=ref_now)
+            resolved.append(prop.dedupe_key)
+            continue
+
+        has_open_alert = bool(prop.alert_id and prop.alert_id in open_alert_ids)
+        if prop.alert_id and not has_open_alert:
+            if not dry_run:
+                ledger.resolve_proactive_proposals(
+                    dedupe_key=prop.dedupe_key,
+                    status="dismissed",
+                    now=ref_now,
+                )
+            resolved.append(prop.dedupe_key)
+            continue
+
+        age_s = max(0.0, ref_now - prop.proposed_at)
+        if escalation_timeout_s > 0 and age_s >= escalation_timeout_s and not has_open_alert:
+            if dry_run:
+                escalated.append({"dedupe_key": prop.dedupe_key, "issue_id": prop.issue_id, "dry_run": True})
+                continue
+            mins = max(1, int(age_s // 60))
+            target_desc = prop.fallback_target or "proactive"
+            alert_id, created = _open_proposal_alert(
+                ledger,
+                dedupe_key=prop.dedupe_key,
+                issue_id=prop.issue_id,
+                repo=prop.repo,
+                repo_path=prop.repo_path,
+                machine=prop.machine,
+                title=prop.title or prop.issue_id,
+                priority=prop.priority,
+                source="proactive_timeout",
+                reason_line=f"No triage verdict recorded after {mins}m (sent to {target_desc}).",
+                now=ref_now,
+            )
+            if created:
+                ledger.record_event(
+                    "proactive_escalated",
+                    {
+                        "dedupe_key": prop.dedupe_key,
+                        "issue_id": prop.issue_id,
+                        "repo": prop.repo,
+                        "alert_id": alert_id,
+                        "reason": "triage_timeout",
+                        "age_seconds": round(age_s, 1),
+                    },
+                )
+            escalated.append({"dedupe_key": prop.dedupe_key, "issue_id": prop.issue_id, "alert_id": alert_id})
+
+    return {"checked": len(pending), "resolved": resolved, "escalated": escalated}
+
+
 def execute_proactive_plan(
     plan: ProactiveTickPlan,
     *,
     ledger: FactoryLedger,
     spawn_local_fn: Callable[[str, str], dict[str, Any]],
     spawn_remote_fn: Callable[[str, str, str], dict[str, Any]] | None = None,
-    notify_agent_fn: Callable[[str], bool] | None = None,
+    notify_agent_fn: Callable[[str], bool | Mapping[str, Any]] | None = None,
     subagent_tier_fn: Callable[[ProactiveCandidate], Mapping[str, Any]] | None = None,
     dry_run: bool = False,
+    now: float | None = None,
 ) -> dict[str, Any]:
     """Execute a `ProactiveTickPlan` safely, recording audit events in `ledger`."""
     if plan.skipped:
@@ -1136,6 +1317,7 @@ def execute_proactive_plan(
             "proposed": [],
         }
 
+    ref_now = time.time() if now is None else float(now)
     spawned: list[dict[str, Any]] = []
     errors: list[str] = []
 
@@ -1167,6 +1349,20 @@ def execute_proactive_plan(
                     "execution_mode": plan.execution_mode,
                     "result": res,
                 },
+            )
+            lane_id = str((res or {}).get("lane_id") or "") if isinstance(res, Mapping) else ""
+            ledger.resolve_proactive_proposals(
+                dedupe_key=cand.dedupe_key(),
+                status="spawned",
+                lane_id=lane_id,
+                now=ref_now,
+            )
+            ledger.resolve_alerts(
+                dedupe_key=cand.dedupe_key(),
+                issue_id=cand.issue_id,
+                repo=cand.repo,
+                resolved_by="proactive_spawn",
+                now=ref_now,
             )
             spawned.append(
                 {
@@ -1212,39 +1408,131 @@ def execute_proactive_plan(
             "spawned": spawned,
         }
         delivered = False
+        notify_target = ""
         if not dry_run and notify_agent_fn is not None:
             try:
-                delivered = bool(notify_agent_fn(f"PROACTIVE_DIGEST {json.dumps(digest, ensure_ascii=False, sort_keys=True)}"))
+                raw_notify = notify_agent_fn(f"PROACTIVE_DIGEST {json.dumps(digest, ensure_ascii=False, sort_keys=True)}")
+                if isinstance(raw_notify, Mapping):
+                    delivered = bool(raw_notify.get("delivered"))
+                    notify_target = str(raw_notify.get("target") or "")
+                else:
+                    delivered = bool(raw_notify)
+                    notify_target = "proactive" if delivered else "none"
             except Exception as exc:
                 errors.append(f"notify proactive agent: {exc}")
+                notify_target = "none"
+        should_open_alert = (
+            not dry_run
+            and notify_agent_fn is not None
+            and (not delivered or notify_target == "ceo")
+        )
+        alert_source = "proactive_fallback" if notify_target == "ceo" else "proactive_undelivered"
+        alert_reason = (
+            "Proactive coordinator unavailable; digest fell back to CEO chat."
+            if notify_target == "ceo"
+            else "Proactive digest could not be delivered to any coordinator pane."
+        )
+
         for prop, prop_dict in zip(plan.proposals, enriched_proposals):
             proposed.append(prop_dict)
             if not dry_run:
+                dkey = prop.dedupe_key()
+                ledger.upsert_proactive_proposal(
+                    dedupe_key=dkey,
+                    kind="bead",
+                    issue_id=prop.issue_id,
+                    title=prop.title,
+                    priority=prop.priority,
+                    repo=prop.repo,
+                    repo_path=prop.repo_path,
+                    machine=prop.machine,
+                    recommended_model=prop_dict["recommended_subagent_model"],
+                    tier_reason=prop_dict["subagent_tier_reason"],
+                    status="pending",
+                    delivered=delivered,
+                    fallback_target=notify_target,
+                    meta={"labels": list(prop.labels)},
+                    now=ref_now,
+                )
+                if should_open_alert:
+                    _open_proposal_alert(
+                        ledger,
+                        dedupe_key=dkey,
+                        issue_id=prop.issue_id,
+                        repo=prop.repo,
+                        repo_path=prop.repo_path,
+                        machine=prop.machine,
+                        title=prop.title,
+                        priority=prop.priority,
+                        source=alert_source,
+                        reason_line=alert_reason,
+                        now=ref_now,
+                    )
                 ledger.record_event(
                     "proactive_proposal",
                     {
-                        "dedupe_key": prop.dedupe_key(),
+                        "dedupe_key": dkey,
                         "issue_id": prop.issue_id,
                         "repo": prop.repo,
                         "machine": prop.machine or "local",
                         "recommended_subagent_model": prop_dict["recommended_subagent_model"],
                         "delivered": delivered,
+                        "target": notify_target,
                     },
                 )
         if not dry_run:
             for alert in plan.release_alerts:
+                dkey = str(alert.get("dedupe_key") or "")
+                triage_issue_id = str(alert.get("triage_issue_id") or "")
+                repo_name = str(alert.get("repo_name") or "")
+                repo_root = str(alert.get("repo_root") or "")
+                rel_machine = str(alert.get("machine") or "")
+                rel_status = str(alert.get("status") or "")
+                sha8 = str(alert.get("commit_sha") or "")[:8]
+                rel_title = f"{rel_status}: {repo_name} ({sha8 or alert.get('raw_release_id') or 'release'})"
+                if dkey and triage_issue_id:
+                    ledger.upsert_proactive_proposal(
+                        dedupe_key=dkey,
+                        kind="release_alert",
+                        issue_id=triage_issue_id,
+                        title=rel_title,
+                        priority=1,
+                        repo=repo_name,
+                        repo_path=repo_root,
+                        machine=rel_machine,
+                        status="pending",
+                        delivered=delivered,
+                        fallback_target=notify_target,
+                        meta={"release_id": str(alert.get("raw_release_id") or alert.get("release_id") or ""), "status": rel_status},
+                        now=ref_now,
+                    )
+                    if should_open_alert:
+                        _open_proposal_alert(
+                            ledger,
+                            dedupe_key=dkey,
+                            issue_id=triage_issue_id,
+                            repo=repo_name,
+                            repo_path=repo_root,
+                            machine=rel_machine,
+                            title=rel_title,
+                            priority=1,
+                            source=alert_source,
+                            reason_line=alert_reason,
+                            now=ref_now,
+                        )
                 ledger.record_event(
                     "proactive_release_alert",
                     {
-                        "dedupe_key": str(alert.get("dedupe_key") or ""),
+                        "dedupe_key": dkey,
                         "release_id": str(alert.get("raw_release_id") or alert.get("release_id") or ""),
-                        "triage_issue_id": str(alert.get("triage_issue_id") or ""),
-                        "repo": str(alert.get("repo_name") or ""),
+                        "triage_issue_id": triage_issue_id,
+                        "repo": repo_name,
                         "repo_slug": str(alert.get("repo_slug") or ""),
                         "commit_sha": str(alert.get("commit_sha") or ""),
-                        "status": str(alert.get("status") or ""),
-                        "machine": str(alert.get("machine") or "local"),
+                        "status": rel_status,
+                        "machine": rel_machine or "local",
                         "delivered": delivered,
+                        "target": notify_target,
                     },
                 )
 

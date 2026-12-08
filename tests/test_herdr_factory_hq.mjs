@@ -316,3 +316,61 @@ test("lanesView renders wiki queue pills alongside wiki_lock pill", async () => 
   assert.ok(lanesText.includes("wiki queue: 3 pending"), "renders wiki queue pending pill");
   assert.ok(lanesText.includes("wiki queue: 1 failed"), "renders wiki queue failed pill");
 });
+
+test("attention rows render Spawn and Snooze 24h for bead alerts and proposals", async () => {
+  const beadSnap = {
+    ...SNAPSHOT,
+    attention: [
+      { severity: "alert", kind: "alert", target_id: "al-bead", tab: "dash", label: "Kube alert", detail: "Bead: demo-9 (demo)", sort_ts: NOW - 20 },
+      { severity: "warn", kind: "proactive", target_id: "other-1", tab: "beads", label: "PROPOSE P1 other", detail: "Stuck", sort_ts: NOW - 40 },
+    ],
+    alerts: [
+      {
+        alert_id: "al-bead",
+        lane_id: null,
+        source: "kube_watch",
+        title: "Kube alert",
+        body: "Bead: demo-9 (demo)\nBroken",
+        sound: "request",
+        status: "open",
+        issue_id: "demo-9",
+        repo: "demo",
+        repo_path: "/r/demo",
+        created_at: NOW - 20,
+        updated_at: NOW - 20,
+        resolved_at: null,
+        resolved_by: null,
+      },
+    ],
+    proactive_proposals: [
+      {
+        dedupe_key: "archlinux/other:other-1",
+        kind: "bead",
+        issue_id: "other-1",
+        title: "Stuck",
+        priority: 1,
+        repo: "other",
+        repo_path: "archlinux:/r/other",
+        machine: "archlinux",
+        status: "pending",
+        proposed_at: NOW - 40,
+        updated_at: NOW - 40,
+      },
+    ],
+  };
+  const { view, cx, sink, settle } = await boot(beadSnap);
+  const out = text(view.render(cx)[ELEMENT]);
+  assert.ok(out.includes("Spawn"), "renders Spawn button on attention row");
+  assert.ok(out.includes("Snooze 24h"), "renders Snooze 24h button on attention row");
+
+  const spawnBtns = sink.handlers.filter((h) => h.kind === "on_click" && text(h.node).trim() === "Spawn");
+  assert.equal(spawnBtns.length, 2);
+  // Click remote proposal Spawn twice to arm and execute with --on archlinux
+  spawnBtns[1].fn({}, cx);
+  await settle();
+  spawnBtns[1].fn({}, cx);
+  await settle();
+  const spawnCall = sink.execs.find((e) => e.args.includes("spawn"));
+  assert.ok(spawnCall, "executed factory-ctl spawn");
+  assert.deepEqual(spawnCall.args, ["--on", "archlinux", "spawn", "--repo", "/r/other", "other-1", "--no-focus"]);
+});
