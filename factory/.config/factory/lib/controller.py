@@ -61,6 +61,11 @@ from .kube_watch import (
     KubeWatcher,
     load_kube_watch_config,
 )
+from .osc7577 import (
+    agy_conversation_exists,
+    build_agy_resume_args,
+    is_valid_agy_session_id,
+)
 from .proactive import (
     ProactiveConfig,
     compute_candidate_tier_facts,
@@ -643,6 +648,10 @@ class FactoryController:
         self._relayed_fleet_wake_keys: set[str] = set()
         self._fleet_revive_cooldown: dict[str, float] = {}
         self._proactive_last_tick: float = 0.0
+        self._last_collected_agents: list[dict[str, Any]] = []
+        self._session_label_cache: dict[str, str] = {}
+        self._session_probe_ts: dict[str, float] = {}
+        self._restore_attempts: dict[str, tuple[float, int]] = {}
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -982,7 +991,167 @@ class FactoryController:
                     })
         return packets
 
-    def _launch_ceo_in_pane(self, ceo_pane: str, ceo_settings: Path) -> tuple[bool, list[str]]:
+    def _agy_home(self) -> Path | None:
+        if self.agy_brain_dir is not None:
+            return self.agy_brain_dir.parent
+        return None
+
+    def _hq_sessions_path(self) -> Path:
+        return self.ledger.db_path.parent / "hq-sessions.json"
+
+    def _read_hq_sessions(self) -> dict[str, str]:
+        raw = read_json(self._hq_sessions_path())
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, str] = {}
+        for role, sid in raw.items():
+            if isinstance(role, str) and isinstance(sid, str) and is_valid_agy_session_id(sid):
+                out[role] = sid.strip()
+        return out
+
+    def _write_hq_sessions(self, sessions: dict[str, str]) -> None:
+        write_json(self._hq_sessions_path(), dict(sessions))
+
+    @staticmethod
+    def _extract_agent_session_id(agent: dict[str, Any]) -> str | None:
+        sess = agent.get("agent_session")
+        if isinstance(sess, dict):
+            cand = sess.get("value") or sess.get("id")
+            if is_valid_agy_session_id(cand):
+                return str(cand).strip()
+        labels = agent.get("labels")
+        if isinstance(labels, dict):
+            cand = labels.get("factory.session")
+            if is_valid_agy_session_id(cand):
+                return str(cand).strip()
+        return None
+
+    def _record_agent_sessions(self, agents: list[dict[str, Any]]) -> None:
+        hq_sessions: dict[str, str] | None = None
+        hq_dirty = False
+        pane_role_map: dict[str, tuple[LaneRecord, str]] = {}
+        for ln in self.ledger.list_lanes(active_only=True):
+            for role_key, pid in (("orch", ln.orch_pane), ("brain", ln.brain_pane), ("build", ln.build_pane)):
+                if pid:
+                    pane_role_map[pid] = (ln, role_key)
+
+        now_ts = time.time()
+        for agent in agents:
+            if not isinstance(agent, dict):
+                continue
+            pane_id = str(agent.get("pane_id") or "")
+            name = str(agent.get("name") or "")
+            is_singleton = name in ("ceo", "proactive")
+            lane_role = pane_role_map.get(pane_id) if pane_id else None
+            if lane_role is None and "-" in name:
+                role_prefix, lane_suffix = name.split("-", 1)
+                if role_prefix in ("orch", "brain", "build") and lane_suffix:
+                    lane_obj = self.ledger.get_lane(lane_suffix)
+                    if lane_obj is not None:
+                        lane_role = (lane_obj, role_prefix)
+            if not is_singleton and lane_role is None:
+                continue
+
+            sid = self._extract_agent_session_id(agent)
+            if not sid and pane_id and not self.dry_run:
+                has_recorded = False
+                if is_singleton:
+                    if hq_sessions is None:
+                        hq_sessions = self._read_hq_sessions()
+                    has_recorded = bool(hq_sessions.get(name))
+                elif lane_role is not None:
+                    lane_obj, role_key = lane_role
+                    sessions_meta = (lane_obj.pipeline_meta or {}).get("sessions")
+                    has_recorded = isinstance(sessions_meta, dict) and bool(sessions_meta.get(role_key))
+                last_probe = self._session_probe_ts.get(pane_id, 0.0)
+                if not has_recorded or (now_ts - last_probe) >= 60.0:
+                    self._session_probe_ts[pane_id] = now_ts
+                    try:
+                        probed = self.herdr.agent_get(pane_id)
+                        if isinstance(probed, dict):
+                            sid = self._extract_agent_session_id(probed)
+                    except Exception:
+                        pass
+
+            if not sid:
+                continue
+            if pane_id and self._session_label_cache.get(pane_id) != sid:
+                try:
+                    self.herdr.pane_set_label(pane_id, "factory.session", sid)
+                except Exception:
+                    pass
+                self._session_label_cache[pane_id] = sid
+            if is_singleton:
+                if hq_sessions is None:
+                    hq_sessions = self._read_hq_sessions()
+                if hq_sessions.get(name) != sid:
+                    hq_sessions[name] = sid
+                    hq_dirty = True
+            elif lane_role is not None:
+                lane_obj, role_key = lane_role
+                fresh_lane = self.ledger.get_lane(lane_obj.lane_id) or lane_obj
+                meta = dict(fresh_lane.pipeline_meta or {})
+                sessions = dict(meta.get("sessions") or {})
+                if sessions.get(role_key) != sid:
+                    sessions[role_key] = sid
+                    meta["sessions"] = sessions
+                    self.ledger.update_lane(fresh_lane.lane_id, pipeline_meta=meta)
+        if hq_dirty and hq_sessions is not None:
+            self._write_hq_sessions(hq_sessions)
+
+    def _pane_session_label(self, pane_id: str | None) -> str | None:
+        if not pane_id or self.dry_run:
+            return None
+        try:
+            info = self.herdr.agent_get(pane_id)
+        except Exception:
+            return None
+        if not isinstance(info, dict):
+            return None
+        labels = info.get("labels")
+        if isinstance(labels, dict):
+            cand = labels.get("factory.session")
+            if is_valid_agy_session_id(cand):
+                return str(cand).strip()
+        return None
+
+    def _resolve_singleton_resume_session(self, role: str, pane_id: str | None = None) -> str | None:
+        agy_home = self._agy_home()
+        candidates = [
+            self._read_hq_sessions().get(role),
+            self._pane_session_label(pane_id),
+        ]
+        for cand in candidates:
+            if is_valid_agy_session_id(cand) and agy_conversation_exists(str(cand), agy_home=agy_home):
+                return str(cand).strip()
+        return None
+
+    def _resolve_lane_resume_session(self, lane: LaneRecord, role: str, pane_id: str | None = None) -> str | None:
+        agy_home = self._agy_home()
+        saved = (lane.pipeline_meta or {}).get("sessions")
+        saved_sid = saved.get(role) if isinstance(saved, dict) else None
+        candidates: list[str | None] = [
+            saved_sid,
+            self._pane_session_label(pane_id),
+        ]
+        try:
+            discovered = discover_agy_sessions_for_lane(lane, agy_brain_dir=self.agy_brain_dir).get(role, [])
+            if discovered:
+                candidates.append(discovered[-1][0])
+        except Exception:
+            pass
+        for cand in candidates:
+            if is_valid_agy_session_id(cand) and agy_conversation_exists(str(cand), agy_home=agy_home):
+                return str(cand).strip()
+        return None
+
+    def _launch_ceo_in_pane(
+        self,
+        ceo_pane: str,
+        ceo_settings: Path,
+        *,
+        resume_session_id: str | None = None,
+    ) -> tuple[bool, list[str]]:
         ceo_prompt = self.prompts_dir / "ceo.md"
         worktrees_dir = Path.home() / ".herdr/worktrees"
         try:
@@ -998,6 +1167,8 @@ class FactoryController:
         ]
         if worktrees_dir.exists():
             ceo_args.extend(["--add-dir", str(worktrees_dir)])
+        ceo_args = build_agy_resume_args(ceo_args, resume_session_id, agy_home=self._agy_home())
+        resumed = "--resume" in ceo_args
         ceo_blocked = False
         try:
             self.herdr.agent_start("ceo", kind="agy", pane_id=ceo_pane, args=ceo_args)
@@ -1020,12 +1191,13 @@ class FactoryController:
                     f"Load role instructions from {ceo_prompt}. "
                     f"Process these pending factory events immediately:\n{events_blob}"
                 )
-            else:
+                self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
+            elif not resumed:
                 startup_prompt = (
                     f"Load role instructions from {ceo_prompt}. "
                     "Stay idle until factory-ctl sends a BLOCKED, STALE, CONFLICT, or DONE packet."
                 )
-            self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
+                self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
         return ceo_blocked, replayed_lanes
 
     def _hq_command(self, subcmd: str) -> str:
@@ -1257,7 +1429,13 @@ class FactoryController:
             pass
         return ws_id, agent_ws
 
-    def _launch_proactive_in_pane(self, pane_id: str, settings_path: Path) -> bool:
+    def _launch_proactive_in_pane(
+        self,
+        pane_id: str,
+        settings_path: Path,
+        *,
+        resume_session_id: str | None = None,
+    ) -> bool:
         cfg = self._explicit_proactive_config or load_proactive_config()
         prompt_path = self.prompts_dir / "proactive.md"
         kind = os.environ.get("FACTORY_PROACTIVE_KIND", "").strip() or "agy"
@@ -1276,6 +1454,9 @@ class FactoryController:
             "--add-dir",
             str(Path.home() / ".herdr/worktrees"),
         ] if kind == "agy" else []
+        if kind == "agy":
+            args = build_agy_resume_args(args, resume_session_id, agy_home=self._agy_home())
+        resumed = "--resume" in args
         blocked = False
         try:
             self.herdr.agent_start("proactive", kind=kind, pane_id=pane_id, args=args or None)
@@ -1285,7 +1466,7 @@ class FactoryController:
                 blocked = True
             else:
                 raise
-        if not blocked:
+        if not blocked and not resumed:
             startup_prompt = (
                 f"Load role instructions from {prompt_path}. "
                 f"Standing policy mode={cfg.mode}, auto_spawn_label={cfg.auto_spawn_label}, max_auto_lanes={cfg.max_auto_lanes}. "
@@ -1309,7 +1490,8 @@ class FactoryController:
                     panes = []
                 if panes and isinstance(panes[0], dict) and panes[0].get("pane_id"):
                     pane_id = str(panes[0]["pane_id"])
-                    blocked = self._launch_proactive_in_pane(pane_id, settings_path)
+                    resume_sid = self._resolve_singleton_resume_session("proactive", pane_id=pane_id)
+                    blocked = self._launch_proactive_in_pane(pane_id, settings_path, resume_session_id=resume_sid)
                     payload = {
                         "action": "recovered_proactive",
                         "workspace_id": existing_ws,
@@ -1573,7 +1755,12 @@ class FactoryController:
                 if panes and isinstance(panes[0], dict) and panes[0].get("pane_id"):
                     ceo_pane = str(panes[0]["pane_id"])
                     ceo_settings = self._write_ceo_settings(hq_dir)
-                    ceo_blocked, replayed_lanes = self._launch_ceo_in_pane(ceo_pane, ceo_settings)
+                    resume_sid = self._resolve_singleton_resume_session("ceo", pane_id=ceo_pane)
+                    ceo_blocked, replayed_lanes = self._launch_ceo_in_pane(
+                        ceo_pane,
+                        ceo_settings,
+                        resume_session_id=resume_sid,
+                    )
                     board_pane, beads_pane = self._ensure_beads_pane(existing_hq, panes, cwd, ceo_pane=ceo_pane)
                     if beads_pane:
                         panes = [*panes, {"pane_id": beads_pane, "terminal_title_stripped": self._hq_command("beads-watch")}]
@@ -2102,10 +2289,12 @@ class FactoryController:
         existing_orch_pane: str | None = None,
         existing_brain_pane: str | None = None,
         existing_build_pane: str | None = None,
+        existing_panes: dict[str, str] | None = None,
+        resume_sessions: dict[str, str | None] | None = None,
     ) -> tuple[str | None, str | None, str | None, list[str]]:
-        orch_pane: str | None = None
-        brain_pane: str | None = None
-        build_pane: str | None = None
+        orch_pane: str | None = existing_panes.get("orch") if existing_panes else None
+        brain_pane: str | None = existing_panes.get("brain") if existing_panes else None
+        build_pane: str | None = existing_panes.get("build") if existing_panes else None
         blocked: list[str] = []
 
         live_by_pane: dict[str, dict[str, Any]] = {}
@@ -2134,26 +2323,43 @@ class FactoryController:
 
         used_panes: set[str] = set()
         if lane_count == 3:
-            orch_pane = _reusable_pane(existing_orch_pane, used_panes) or root_pane
+            orch_pane = (
+                (existing_panes.get("orch") if existing_panes else None)
+                or _reusable_pane(existing_orch_pane, used_panes)
+                or root_pane
+            )
             if orch_pane:
                 used_panes.add(orch_pane)
-            brain_pane = _reusable_pane(existing_brain_pane, used_panes)
+            brain_pane = (
+                (existing_panes.get("brain") if existing_panes else None)
+                or _reusable_pane(existing_brain_pane, used_panes)
+            )
             if not brain_pane and orch_pane:
                 split_brain = self.herdr.pane_split(orch_pane, direction="right", cwd=str(wt_path), focus=False)
                 brain_pane = _extract_pane_id(split_brain)
             if brain_pane:
                 used_panes.add(brain_pane)
-            build_pane = _reusable_pane(existing_build_pane, used_panes)
+            build_pane = (
+                (existing_panes.get("build") if existing_panes else None)
+                or _reusable_pane(existing_build_pane, used_panes)
+            )
             if not build_pane and orch_pane:
                 split_build = self.herdr.pane_split(orch_pane, direction="down", cwd=str(wt_path), focus=False)
                 build_pane = _extract_pane_id(split_build)
             if build_pane:
                 used_panes.add(build_pane)
         else:
-            brain_pane = _reusable_pane(existing_brain_pane, used_panes) or root_pane
+            brain_pane = (
+                (existing_panes.get("brain") if existing_panes else None)
+                or _reusable_pane(existing_brain_pane, used_panes)
+                or root_pane
+            )
             if brain_pane:
                 used_panes.add(brain_pane)
-            build_pane = _reusable_pane(existing_build_pane, used_panes)
+            build_pane = (
+                (existing_panes.get("build") if existing_panes else None)
+                or _reusable_pane(existing_build_pane, used_panes)
+            )
             if not build_pane and brain_pane:
                 split_build = self.herdr.pane_split(brain_pane, direction="right", cwd=str(wt_path), focus=False)
                 build_pane = _extract_pane_id(split_build)
@@ -2163,10 +2369,36 @@ class FactoryController:
         lane_settings = self._write_lane_settings(wt_path, repo_name=repo_name, repo_root=repo_root)
         add_dir_args = _lane_add_dir_args(repo_root)
         eff_brain = brain_effort or model_effort_for(brain_model, default="high")
+        agy_home = self._agy_home()
+        sessions_map = resume_sessions or {}
         specs: list[tuple[str | None, str, list[str]]] = [
-            (orch_pane, _agent_name("orch", lane_id), ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings), *add_dir_args]),
-            (brain_pane, _agent_name("brain", lane_id), ["--model", brain_model, "--effort", eff_brain, "--mode", "auto", "--settings", str(lane_settings), *add_dir_args]),
-            (build_pane, _agent_name("build", lane_id), ["--model", builder_model, "--effort", builder_effort, "--mode", "auto", "--settings", str(lane_settings), *add_dir_args]),
+            (
+                orch_pane,
+                _agent_name("orch", lane_id),
+                build_agy_resume_args(
+                    ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings), *add_dir_args],
+                    sessions_map.get("orch"),
+                    agy_home=agy_home,
+                ),
+            ),
+            (
+                brain_pane,
+                _agent_name("brain", lane_id),
+                build_agy_resume_args(
+                    ["--model", brain_model, "--effort", eff_brain, "--mode", "auto", "--settings", str(lane_settings), *add_dir_args],
+                    sessions_map.get("brain"),
+                    agy_home=agy_home,
+                ),
+            ),
+            (
+                build_pane,
+                _agent_name("build", lane_id),
+                build_agy_resume_args(
+                    ["--model", builder_model, "--effort", builder_effort, "--mode", "auto", "--settings", str(lane_settings), *add_dir_args],
+                    sessions_map.get("build"),
+                    agy_home=agy_home,
+                ),
+            ),
         ]
         for pane_id, name, args in specs:
             if not pane_id:
@@ -2338,14 +2570,52 @@ class FactoryController:
             reopened = False
             startup_blocked: list[str] = []
             if not all_alive and (self.dry_run or self.herdr.is_inside_herdr()):
-                wt_res = self.herdr.worktree_open(
-                    cwd=lane.repo_root,
-                    path=str(wt_path),
-                    label=lane.lane_id,
-                    focus=focus,
-                )
-                ws_id = _extract_workspace_id(wt_res) or lane.workspace_id
-                root_pane = _extract_pane_id(wt_res)
+                resume_sessions: dict[str, str | None] = {
+                    "orch": self._resolve_lane_resume_session(lane, "orch", pane_id=lane.orch_pane) if lane.lane_count == 3 else None,
+                    "brain": self._resolve_lane_resume_session(lane, "brain", pane_id=lane.brain_pane),
+                    "build": self._resolve_lane_resume_session(lane, "build", pane_id=lane.build_pane),
+                }
+                existing_panes: dict[str, str] = {}
+                if not self.dry_run and lane.workspace_id:
+                    try:
+                        ws_panes = self.herdr.pane_list(lane.workspace_id)
+                        ws_pane_ids = {
+                            str(p["pane_id"])
+                            for p in ws_panes
+                            if isinstance(p, dict) and p.get("pane_id")
+                        }
+                        for role_key, tracked_pane in (
+                            ("orch", lane.orch_pane),
+                            ("brain", lane.brain_pane),
+                            ("build", lane.build_pane),
+                        ):
+                            if tracked_pane and tracked_pane in ws_pane_ids:
+                                existing_panes[role_key] = tracked_pane
+                    except Exception:
+                        existing_panes = {}
+
+                if existing_panes:
+                    ws_id = lane.workspace_id
+                    if focus and ws_id:
+                        try:
+                            self.herdr.workspace_focus(ws_id)
+                        except Exception:
+                            pass
+                    root_pane = (
+                        existing_panes.get("orch")
+                        or existing_panes.get("brain")
+                        or existing_panes.get("build")
+                    )
+                else:
+                    wt_res = self.herdr.worktree_open(
+                        cwd=lane.repo_root,
+                        path=str(wt_path),
+                        label=lane.lane_id,
+                        focus=focus,
+                    )
+                    ws_id = _extract_workspace_id(wt_res) or lane.workspace_id
+                    root_pane = _extract_pane_id(wt_res)
+
                 if root_pane:
                     effort = model_effort_for(lane.builder_model, default="medium")
                     lane_brain_model = self._lane_brain_model(lane)
@@ -2364,6 +2634,8 @@ class FactoryController:
                         existing_orch_pane=lane.orch_pane,
                         existing_brain_pane=lane.brain_pane,
                         existing_build_pane=lane.build_pane,
+                        existing_panes=existing_panes or None,
+                        resume_sessions=resume_sessions,
                     )
                     next_status = "NEEDS_USER" if startup_blocked else ("RUN" if lane.status not in ("DONE", "CLEANED") else lane.status)
                     blocker_msg = (
@@ -4500,17 +4772,24 @@ class FactoryController:
         blocked_details: dict[str, tuple[str | None, str | None]] = {}
         ceo_pane: str | None = None
         ceo_status: str | None = None
+        self._last_collected_agents = []
         if self.dry_run or not self.herdr.is_inside_herdr():
             self._pane_blocked_details = blocked_details
             return statuses, ceo_pane, ceo_status
+
         try:
             agents = self.herdr.agent_list()
         except Exception:
             self._pane_blocked_details = blocked_details
             return statuses, ceo_pane, ceo_status
-        for agent in agents or ():
-            if not isinstance(agent, dict):
-                continue
+
+        agent_dicts = [a for a in (agents or ()) if isinstance(a, dict)]
+        self._last_collected_agents = agent_dicts
+        try:
+            self._record_agent_sessions(agent_dicts)
+        except Exception:
+            pass
+        for agent in agent_dicts:
             pid = str(agent.get("pane_id") or "")
             st = agent.get("agent_status") or agent.get("status")
             st_str = str(st) if st else ""
@@ -4530,6 +4809,281 @@ class FactoryController:
                     ceo_status = norm
         self._pane_blocked_details = blocked_details
         return statuses, ceo_pane, ceo_status
+
+    @staticmethod
+    def _auto_restore_enabled() -> bool:
+        raw = os.environ.get("FACTORY_AUTO_RESTORE_AGENTS", "1").strip().lower()
+        return raw not in {"0", "false", "no", "off"}
+
+    @staticmethod
+    def _restore_cooldown_seconds() -> float:
+        raw = os.environ.get("FACTORY_RESTORE_COOLDOWN_SECONDS", "").strip()
+        if not raw:
+            return 60.0
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 60.0
+
+    def _find_hq_ceo_pane(self, workspace_id: str, all_panes: dict[str, dict[str, Any]]) -> str | None:
+        board_panes, beads_panes, stats_panes = self._known_hq_panes(workspace_id)
+        excluded = board_panes | beads_panes | stats_panes
+        for ev in reversed(self.ledger.list_events(kind="factory_up")):
+            if str(ev.payload.get("workspace_id") or "") != workspace_id:
+                continue
+            cp = ev.payload.get("ceo_pane")
+            if cp and str(cp) in all_panes and str(cp) not in excluded:
+                return str(cp)
+        for pane in all_panes.values():
+            if str(pane.get("workspace_id") or "") != workspace_id or not pane.get("pane_id"):
+                continue
+            pid = str(pane["pane_id"])
+            if pid in excluded:
+                continue
+            if (
+                self._pane_is_watch_board(pane, board_panes)
+                or self._pane_is_beads_tracker(pane, beads_panes)
+                or self._pane_is_stats_watch(pane, stats_panes)
+            ):
+                continue
+            return pid
+        return None
+
+    def restore_agents(
+        self,
+        *,
+        lane_id: str | None = None,
+        include_hq: bool = True,
+        dry_run: bool = False,
+        _enforce_limits: bool = False,
+        _live_agents: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Restore dead agent panes in place when their underlying pane is an interactive shell."""
+        restored: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+
+        if _live_agents is not None:
+            live_agents = _live_agents
+        elif self.dry_run:
+            live_agents = []
+        else:
+            try:
+                live_agents = [a for a in self.herdr.agent_list() if isinstance(a, dict)]
+            except Exception:
+                live_agents = []
+
+        live_names = {str(a["name"]) for a in live_agents if a.get("name")}
+        live_panes = {str(a["pane_id"]) for a in live_agents if a.get("pane_id")}
+        for pid in live_panes:
+            self._restore_attempts.pop(pid, None)
+
+        all_panes: dict[str, dict[str, Any]] = {}
+        if not self.dry_run:
+            try:
+                for p in self.herdr.pane_list():
+                    if isinstance(p, dict) and p.get("pane_id"):
+                        all_panes[str(p["pane_id"])] = p
+            except Exception:
+                all_panes = {}
+
+        cooldown = self._restore_cooldown_seconds()
+        agy_home = self._agy_home()
+
+        def _attempt_restore(
+            *,
+            pane_id: str,
+            name: str,
+            role: str,
+            lane_obj: LaneRecord | None,
+            resume_sid: str | None,
+            launch_fn: Callable[[str | None], None],
+        ) -> None:
+            if pane_id in live_panes or name in live_names:
+                return
+            if not self.dry_run and pane_id not in all_panes:
+                skipped.append({"name": name, "pane_id": pane_id, "reason": "pane_missing"})
+                return
+            now_ts = time.time()
+            last_ts, attempts = self._restore_attempts.get(pane_id, (0.0, 0))
+            if _enforce_limits:
+                if attempts >= 3:
+                    skipped.append({"name": name, "pane_id": pane_id, "reason": "max_attempts"})
+                    return
+                if last_ts > 0.0 and (now_ts - last_ts) < cooldown:
+                    skipped.append({"name": name, "pane_id": pane_id, "reason": "cooldown"})
+                    return
+            if not self.dry_run and not self.herdr.pane_is_shell(pane_id):
+                skipped.append({"name": name, "pane_id": pane_id, "reason": "not_shell"})
+                return
+
+            has_valid_resume = bool(
+                resume_sid
+                and is_valid_agy_session_id(resume_sid)
+                and agy_conversation_exists(resume_sid, agy_home=agy_home)
+            )
+            effective_sid = resume_sid if has_valid_resume else None
+            entry = {
+                "name": name,
+                "pane_id": pane_id,
+                "role": role,
+                "lane_id": lane_obj.lane_id if lane_obj else None,
+                "session_id": effective_sid,
+                "resumed_session": has_valid_resume,
+            }
+            if dry_run or self.dry_run:
+                entry["dry_run"] = True
+                restored.append(entry)
+                return
+
+            self._restore_attempts[pane_id] = (now_ts, attempts + 1)
+            try:
+                launch_fn(effective_sid)
+            except HerdrError as exc:
+                err_text = f"{exc} {exc.stderr}".lower()
+                if "agent_not_ready" in err_text or "blocked during startup" in err_text:
+                    entry["blocked"] = True
+                else:
+                    skipped.append({"name": name, "pane_id": pane_id, "reason": f"error: {exc}"})
+                    return
+            except Exception as exc:
+                skipped.append({"name": name, "pane_id": pane_id, "reason": f"error: {exc}"})
+                return
+
+            self.ledger.record_event(
+                "pane_session_restored",
+                entry,
+                lane_id=lane_obj.lane_id if lane_obj else None,
+            )
+            restored.append(entry)
+
+        if include_hq and lane_id is None and not self.dry_run and not self.fleet_config.is_worker():
+            hq_dir = self.ledger.db_path.parent
+            ws_by_name: dict[str, str] = {}
+            try:
+                for ws in self.herdr.workspace_list():
+                    if isinstance(ws, dict) and ws.get("name") and ws.get("workspace_id"):
+                        ws_by_name[str(ws["name"])] = str(ws["workspace_id"])
+            except Exception:
+                ws_by_name = {}
+            existing_hq = ws_by_name.get("factory-hq")
+            if existing_hq and "ceo" not in live_names:
+                ceo_pane = self._find_hq_ceo_pane(existing_hq, all_panes)
+                if ceo_pane:
+                    ceo_settings = self._write_ceo_settings(hq_dir)
+                    ceo_sid = self._resolve_singleton_resume_session("ceo", pane_id=ceo_pane)
+                    _attempt_restore(
+                        pane_id=ceo_pane,
+                        name="ceo",
+                        role="ceo",
+                        lane_obj=None,
+                        resume_sid=ceo_sid,
+                        launch_fn=lambda sid: self._launch_ceo_in_pane(ceo_pane, ceo_settings, resume_session_id=sid),
+                    )
+            proactive_cfg = self._explicit_proactive_config or load_proactive_config()
+            existing_pro = ws_by_name.get("factory-proactive")
+            if proactive_cfg.enabled and existing_pro and "proactive" not in live_names:
+                pro_pane = next(
+                    (
+                        str(p["pane_id"])
+                        for p in all_panes.values()
+                        if str(p.get("workspace_id") or "") == existing_pro and p.get("pane_id")
+                    ),
+                    None,
+                )
+                if pro_pane:
+                    pro_settings = self._write_proactive_settings(hq_dir)
+                    pro_sid = self._resolve_singleton_resume_session("proactive", pane_id=pro_pane)
+                    _attempt_restore(
+                        pane_id=pro_pane,
+                        name="proactive",
+                        role="proactive",
+                        lane_obj=None,
+                        resume_sid=pro_sid,
+                        launch_fn=lambda sid: self._launch_proactive_in_pane(
+                            pro_pane,
+                            pro_settings,
+                            resume_session_id=sid,
+                        ),
+                    )
+
+        lanes = self.ledger.list_lanes(active_only=True)
+        for lane in lanes:
+            if lane_id is not None and lane.lane_id != lane_id:
+                continue
+            wt_path = Path(lane.worktree_path)
+            if not wt_path.exists():
+                continue
+            lane_settings = self._write_lane_settings(wt_path, repo_name=lane.repo_name, repo_root=lane.repo_root)
+            add_dir_args = _lane_add_dir_args(lane.repo_root)
+            lane_brain_model = self._lane_brain_model(lane)
+            role_specs: list[tuple[str, str | None, list[str]]] = [
+                (
+                    "orch",
+                    lane.orch_pane,
+                    ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings), *add_dir_args],
+                ),
+                (
+                    "brain",
+                    lane.brain_pane,
+                    [
+                        "--model",
+                        lane_brain_model,
+                        "--effort",
+                        model_effort_for(lane_brain_model, default="high"),
+                        "--mode",
+                        "auto",
+                        "--settings",
+                        str(lane_settings),
+                        *add_dir_args,
+                    ],
+                ),
+                (
+                    "build",
+                    lane.build_pane,
+                    [
+                        "--model",
+                        lane.builder_model,
+                        "--effort",
+                        model_effort_for(lane.builder_model, default="medium"),
+                        "--mode",
+                        "auto",
+                        "--settings",
+                        str(lane_settings),
+                        *add_dir_args,
+                    ],
+                ),
+            ]
+            for role, pid, base_args in role_specs:
+                if not pid:
+                    continue
+                agent_name = _agent_name(role, lane.lane_id)
+                sid = self._resolve_lane_resume_session(lane, role, pane_id=pid)
+
+                def _launch_role(
+                    resolved_sid: str | None,
+                    *,
+                    _name: str = agent_name,
+                    _pid: str = pid,
+                    _base_args: list[str] = base_args,
+                ) -> None:
+                    args = build_agy_resume_args(_base_args, resolved_sid, agy_home=agy_home)
+                    self.herdr.agent_start(_name, kind="agy", pane_id=_pid, args=args)
+
+                _attempt_restore(
+                    pane_id=pid,
+                    name=agent_name,
+                    role=role,
+                    lane_obj=lane,
+                    resume_sid=sid,
+                    launch_fn=_launch_role,
+                )
+
+        return {"restored": restored, "skipped": skipped}
+
+    def _maybe_restore_dead_agent_panes(self, live_agents: list[dict[str, Any]]) -> dict[str, Any]:
+        if self.dry_run or not self.herdr.is_inside_herdr() or not self._auto_restore_enabled():
+            return {"restored": [], "skipped": []}
+        return self.restore_agents(include_hq=True, dry_run=False, _enforce_limits=True, _live_agents=live_agents)
 
     def _handle_ceo_blocked_transition(self, ceo_pane: str | None, ceo_blocked: bool) -> None:
         if ceo_blocked and not self._ceo_blocked_notified:
@@ -4914,6 +5468,10 @@ class FactoryController:
 
     def process_all(self) -> list[LaneRecord]:
         statuses, ceo_pane, ceo_status = self._collect_herdr_agent_state()
+        try:
+            self._maybe_restore_dead_agent_panes(self._last_collected_agents)
+        except Exception:
+            pass
         ceo_blocked = ceo_status == "blocked"
         self._handle_ceo_state_transitions(ceo_pane, ceo_status)
         updated: list[LaneRecord] = []

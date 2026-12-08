@@ -19,6 +19,11 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Callable, Mapping, TypeVar
 
+try:
+    from .osc7577 import discover_agy_session_for_pid
+except ImportError:
+    from osc7577 import discover_agy_session_for_pid
+
 T = TypeVar("T")
 
 USER_LOCAL_PATH_EXPORT = 'export PATH="$HOME/.local/bin:$HOME/.gemini/antigravity-cli/bin:$PATH"'
@@ -29,6 +34,25 @@ def with_user_local_path(command: str) -> str:
     if command.lstrip().startswith(USER_LOCAL_PATH_EXPORT):
         return command
     return f"{USER_LOCAL_PATH_EXPORT}; {command}"
+
+
+_SHELL_PROCESS_NAMES = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "nu",
+        "dash",
+        "ksh",
+        "csh",
+        "tcsh",
+        "pwsh",
+        "powershell",
+        "cmd",
+    }
+)
+_AGY_PROCESS_NAMES = frozenset({"agy", "antigravity"})
 
 
 class HerdrError(RuntimeError):
@@ -200,6 +224,25 @@ def _extract_hc_status_details(raw_status: Any) -> tuple[str | None, str | None,
 def _extract_hc_status(raw_status: Any) -> str | None:
     state, _, _ = _extract_hc_status_details(raw_status)
     return state
+
+
+def _foreground_process_name(raw: Mapping[str, Any]) -> str | None:
+    fg = raw.get("foreground")
+    if isinstance(fg, Mapping):
+        name = fg.get("name")
+        if isinstance(name, str) and name.strip():
+            return Path(name.strip()).name.lower()
+        argv = fg.get("argv")
+        if isinstance(argv, list) and argv and isinstance(argv[0], str) and argv[0].strip():
+            return Path(argv[0].strip()).name.lower()
+    elif isinstance(fg, str) and fg.strip():
+        return Path(fg.strip()).name.lower()
+    return None
+
+
+def _is_shell_foreground(raw: Mapping[str, Any]) -> bool:
+    fg_name = _foreground_process_name(raw)
+    return fg_name in _SHELL_PROCESS_NAMES if fg_name else False
 
 
 def _is_app_transient_error(exc: HerdrError) -> bool:
@@ -530,6 +573,14 @@ class HerdrBackend(ABC):
     @abstractmethod
     def pane_close(self, pane_id: str) -> dict[str, Any]:
         ...
+
+    def pane_is_shell(self, pane_id: str) -> bool:
+        """Return True if the pane currently hosts an interactive shell rather than an agent."""
+        return False
+
+    def pane_set_label(self, pane_id: str, key: str, value: str) -> bool:
+        """Set a metadata label on a pane's underlying terminal."""
+        return False
 
     @abstractmethod
     def agent_list(self) -> list[dict[str, Any]]:
@@ -1208,7 +1259,13 @@ class HerdrAppBackend(HerdrBackend):
                     labels = t_info.get("labels") if isinstance(t_info.get("labels"), dict) else {}
                     status, status_kind, status_msg = _extract_hc_status_details(t_info.get("status"))
                     name = block.get("name") or labels.get("factory.agent") or t_info.get("name")
-                    app_kind = labels.get("factory.kind") or t_info.get("agent")
+                    raw_agent = t_info.get("agent")
+                    is_bare_shell = (
+                        status is None
+                        and isinstance(raw_agent, str)
+                        and raw_agent.strip().lower() in _SHELL_PROCESS_NAMES
+                    )
+                    app_kind = None if is_bare_shell else (labels.get("factory.kind") or raw_agent)
                     if t_info.get("state") == "finished":
                         app_kind = None
                         status = None
@@ -1949,9 +2006,79 @@ class HerdrAppBackend(HerdrBackend):
                     pass
             return {"type": "pane_closed", "pane_id": pane_id, "headless": True}
 
-    def _enrich_agent_pane(self, pane: dict[str, Any]) -> dict[str, Any]:
+    def pane_is_shell(self, pane_id: str) -> bool:
+        term_id = self._resolve_terminal(pane_id)
+        if not term_id:
+            return False
+        try:
+            raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
+        except HerdrError:
+            return False
+        if not isinstance(raw, dict):
+            return False
+        if raw.get("state") == "finished":
+            return False
+        if _extract_hc_status(raw.get("status")) is not None:
+            return False
+        if raw.get("foreground") is not None:
+            return _is_shell_foreground(raw)
+        agent_name = raw.get("agent")
+        if isinstance(agent_name, str) and agent_name.strip():
+            if Path(agent_name.strip()).name.lower() in _SHELL_PROCESS_NAMES:
+                return True
+        argv = raw.get("argv")
+        if isinstance(argv, list) and argv and isinstance(argv[0], str) and argv[0].strip():
+            return Path(argv[0].strip()).name.lower() in _SHELL_PROCESS_NAMES
+        return False
+
+    def pane_set_label(self, pane_id: str, key: str, value: str) -> bool:
+        term_id = self._resolve_terminal(pane_id)
+        if not term_id or not key:
+            return False
+        try:
+            self._hc(["label", term_id, f"{key}={value}"], parse_json=False, timeout=5.0)
+            return True
+        except HerdrError:
+            return False
+
+    def _apply_hc_terminal_details(self, target: dict[str, Any], raw: Mapping[str, Any]) -> None:
+        labels = raw.get("labels") if isinstance(raw.get("labels"), dict) else {}
+        if labels:
+            target["labels"] = dict(labels)
+        if "foreground" in raw:
+            target["foreground"] = raw.get("foreground")
+        if not target.get("name"):
+            label_name = labels.get("factory.agent") or raw.get("name")
+            if isinstance(label_name, str) and label_name:
+                target["name"] = label_name
+        if not target.get("agent"):
+            kind = labels.get("factory.kind") or raw.get("agent")
+            if isinstance(kind, str) and kind:
+                target["agent"] = kind
+        if not target.get("agent_status"):
+            st = _extract_hc_status(raw.get("status"))
+            if st:
+                target["agent_status"] = st
+                target["status"] = st
+        if self.machine is None and _foreground_process_name(raw) in _AGY_PROCESS_NAMES:
+            fg = raw.get("foreground")
+            fg_pid = fg.get("pid") if isinstance(fg, Mapping) else None
+            if isinstance(fg_pid, int) and fg_pid > 0:
+                sid = discover_agy_session_for_pid(fg_pid)
+                if sid:
+                    target["agent_session"] = {"kind": "id", "value": sid}
+
+    def _enrich_agent_pane(self, pane: dict[str, Any], raw: Mapping[str, Any] | None = None) -> dict[str, Any]:
         enriched = dict(pane)
         term_id = enriched.get("terminal_id")
+        if raw is not None:
+            self._apply_hc_terminal_details(enriched, raw)
+            st, st_kind, st_msg = _extract_hc_status_details(raw.get("status"))
+            if st_kind and not enriched.get("status_kind"):
+                enriched["status_kind"] = st_kind
+            if st_msg and not enriched.get("status_msg"):
+                enriched["status_msg"] = st_msg
+            return enriched
         needs_name = not enriched.get("name")
         needs_blocked_detail = (
             str(enriched.get("agent_status") or "").strip().lower() == "blocked"
@@ -1959,24 +2086,14 @@ class HerdrAppBackend(HerdrBackend):
         )
         if (needs_name or needs_blocked_detail) and isinstance(term_id, str) and term_id:
             try:
-                raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
-                labels = raw.get("labels") if isinstance(raw.get("labels"), dict) else {}
-                if needs_name:
-                    label_name = labels.get("factory.agent") or raw.get("name")
-                    if isinstance(label_name, str) and label_name:
-                        enriched["name"] = label_name
-                if not enriched.get("agent"):
-                    kind = labels.get("factory.kind") or raw.get("agent")
-                    if isinstance(kind, str) and kind:
-                        enriched["agent"] = kind
-                st, st_kind, st_msg = _extract_hc_status_details(raw.get("status"))
-                if not enriched.get("agent_status") and st:
-                    enriched["agent_status"] = st
-                    enriched["status"] = st
-                if st_kind and not enriched.get("status_kind"):
-                    enriched["status_kind"] = st_kind
-                if st_msg and not enriched.get("status_msg"):
-                    enriched["status_msg"] = st_msg
+                hc_raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
+                if isinstance(hc_raw, dict):
+                    self._apply_hc_terminal_details(enriched, hc_raw)
+                    st, st_kind, st_msg = _extract_hc_status_details(hc_raw.get("status"))
+                    if st_kind and not enriched.get("status_kind"):
+                        enriched["status_kind"] = st_kind
+                    if st_msg and not enriched.get("status_msg"):
+                        enriched["status_msg"] = st_msg
             except HerdrError:
                 pass
         return enriched
@@ -1984,7 +2101,8 @@ class HerdrAppBackend(HerdrBackend):
     def agent_list(self) -> list[dict[str, Any]]:
         agents: list[dict[str, Any]] = []
         for pane in self._flatten_panes():
-            if not pane.get("terminal_id"):
+            term_id = pane.get("terminal_id")
+            if not term_id:
                 continue
             app = pane.get("agent")
             status = pane.get("agent_status")
@@ -1994,7 +2112,21 @@ class HerdrAppBackend(HerdrBackend):
                 continue
             if not (app or status or name):
                 continue
-            enriched = self._enrich_agent_pane(pane)
+            if not status:
+                try:
+                    raw = unwrap_result(self._hc(["get", "--json", str(term_id)], timeout=5.0))
+                except HerdrError:
+                    continue
+                if not isinstance(raw, dict):
+                    continue
+                if raw.get("state") == "finished":
+                    continue
+                hc_status = _extract_hc_status(raw.get("status"))
+                if hc_status is None and (not raw.get("foreground") or _is_shell_foreground(raw)):
+                    continue
+                enriched = self._enrich_agent_pane(pane, raw=raw)
+            else:
+                enriched = self._enrich_agent_pane(pane)
             enriched_status = str(enriched.get("agent_status") or "").strip().lower()
             if _is_shell_app(enriched.get("agent")) and enriched_status not in _ACTIVE_AGENT_STATUSES:
                 continue
@@ -2016,12 +2148,21 @@ class HerdrAppBackend(HerdrBackend):
                 "agent": agent_kind,
                 "agent_status": status,
                 "status": status,
+                "labels": dict(labels),
+                "foreground": raw.get("foreground"),
             }
         )
         if status_kind:
             normalized["status_kind"] = status_kind
         if status_msg:
             normalized["status_msg"] = status_msg
+        if self.machine is None and _foreground_process_name(raw) in _AGY_PROCESS_NAMES:
+            fg = raw.get("foreground")
+            fg_pid = fg.get("pid") if isinstance(fg, Mapping) else None
+            if isinstance(fg_pid, int) and fg_pid > 0:
+                sid = discover_agy_session_for_pid(fg_pid)
+                if sid:
+                    normalized["agent_session"] = {"kind": "id", "value": sid}
         return normalized
 
     def _wait_for_agent_ready(self, name: str, term_id: str, timeout_ms: int) -> None:

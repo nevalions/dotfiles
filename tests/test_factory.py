@@ -9655,5 +9655,359 @@ class TestAdvanceAndWatchRevival(unittest.TestCase):
             release_watch_lock(db_path, fd3)
 
 
+class TestSessionRestoreAndOsc7577(unittest.TestCase):
+    def test_factory_osc7577_helpers_and_resume_args(self):
+        import io
+        from lib import osc7577 as fac_osc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agy_home = root / "agy_home"
+            (agy_home / "conversations").mkdir(parents=True)
+            (agy_home / "conversations" / "sess-valid-1.db").write_text("", encoding="utf-8")
+
+            self.assertTrue(fac_osc.agy_conversation_exists("sess-valid-1", agy_home=agy_home))
+            self.assertFalse(fac_osc.agy_conversation_exists("sess-missing", agy_home=agy_home))
+            self.assertFalse(fac_osc.is_valid_agy_session_id("../bad"))
+
+            args = fac_osc.build_agy_resume_args(
+                ["--model", "m1", "-c", "-i", "init", "--prompt-interactive=go", "--new-project", "--resume", "old-id", "--mode", "auto"],
+                "sess-valid-1",
+                agy_home=agy_home,
+            )
+            self.assertEqual(args, ["--model", "m1", "--mode", "auto", "--resume", "sess-valid-1"])
+
+            cold_args = fac_osc.build_agy_resume_args(
+                ["--model", "m1", "--resume", "old-id"],
+                "sess-missing",
+                agy_home=agy_home,
+            )
+            self.assertEqual(cold_args, ["--model", "m1"])
+
+            non_tty = io.StringIO()
+            with mock.patch("sys.stdout", new=non_tty):
+                self.assertFalse(
+                    fac_osc.emit_self_resume(
+                        ["python3", "factory-ctl", "watch"],
+                        cwd="/tmp/hq",
+                        env={"OSC7577_TOKEN": "tok-1"},
+                    )
+                )
+                self.assertFalse(fac_osc.clear_self_resume(env={"OSC7577_TOKEN": "tok-1"}))
+            self.assertEqual(non_tty.getvalue(), "")
+
+            stream = io.StringIO()
+            self.assertTrue(
+                fac_osc.emit_self_resume(
+                    ["python3", "factory-ctl", "watch"],
+                    cwd="/tmp/hq",
+                    env={"OSC7577_TOKEN": "tok-1"},
+                    stream=stream,
+                )
+            )
+            self.assertIn("\x1b]7577;pid=", stream.getvalue())
+
+            clear_stream = io.StringIO()
+            self.assertTrue(fac_osc.clear_self_resume(env={"OSC7577_TOKEN": "tok-1"}, stream=clear_stream))
+            self.assertIn(":clear:mac=", clear_stream.getvalue())
+
+    def test_session_tracking_inplace_resume_and_restore_agents(self):
+        class RestoreHerdr(FakeHerdr):
+            def __init__(self) -> None:
+                super().__init__()
+                self.live_agents: list[dict[str, Any]] = []
+                self.panes_by_ws: dict[str, list[dict[str, Any]]] = {}
+                self.shell_panes: set[str] = set()
+                self.labels: dict[tuple[str, str], str] = {}
+
+            def is_inside_herdr(self) -> bool:
+                return True
+
+            def agent_list(self) -> list[dict[str, Any]]:
+                self.calls.append(("agent_list", (), {}))
+                return list(self.live_agents)
+
+            def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
+                self.calls.append(("pane_list", (workspace_id,), {}))
+                if workspace_id is not None:
+                    return list(self.panes_by_ws.get(workspace_id, []))
+                out: list[dict[str, Any]] = []
+                for items in self.panes_by_ws.values():
+                    out.extend(items)
+                return out
+
+            def pane_is_shell(self, pane_id: str) -> bool:
+                self.calls.append(("pane_is_shell", (pane_id,), {}))
+                return pane_id in self.shell_panes
+
+            def pane_set_label(self, pane_id: str, key: str, value: str) -> bool:
+                self.calls.append(("pane_set_label", (pane_id, key, value), {}))
+                self.labels[(pane_id, key)] = value
+                return True
+
+            def workspace_list(self) -> list[dict[str, Any]]:
+                return [
+                    {"workspace_id": ws_id, "name": "factory-hq" if ws_id == "ws-hq" else ws_id}
+                    for ws_id in self.panes_by_ws
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "hq" / "state.db"
+            agy_home = root / "agy"
+            brain_dir = agy_home / "brain"
+            (agy_home / "conversations").mkdir(parents=True)
+            brain_dir.mkdir(parents=True)
+            for sid in ("sess-ceo-1", "sess-brain-1", "sess-build-1"):
+                (agy_home / "conversations" / f"{sid}.db").write_text("", encoding="utf-8")
+
+            repo = root / "repo"
+            repo.mkdir()
+            wt = root / "wt"
+            (wt / ".factory").mkdir(parents=True)
+            (wt / ".factory" / "plan.md").write_text("# plan\n", encoding="utf-8")
+
+            ledger = FactoryLedger(db_path=db_path)
+            lane = ledger.create_lane(
+                lane_id="lane-rst",
+                issue_id="iss-rst",
+                repo_name="repo",
+                repo_root=str(repo),
+                worktree_path=str(wt),
+                branch="factory/iss-rst",
+                base_branch="main",
+                base_sha="deadbeef",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model=MODEL_BUILDER_DEFAULT,
+                workspace_id="ws-lane",
+                brain_pane="p-brain",
+                build_pane="p-build",
+            )
+            lane = ledger.update_lane(lane.lane_id, stage="implement", status="RUN")
+            herdr = RestoreHerdr()
+            herdr.panes_by_ws["ws-hq"] = [{"pane_id": "p-ceo", "workspace_id": "ws-hq"}]
+            herdr.panes_by_ws["ws-lane"] = [
+                {"pane_id": "p-brain", "workspace_id": "ws-lane"},
+                {"pane_id": "p-build", "workspace_id": "ws-lane"},
+            ]
+            herdr.live_agents = [
+                {
+                    "name": "ceo",
+                    "pane_id": "p-ceo",
+                    "agent_status": "idle",
+                    "agent_session": {"kind": "id", "value": "sess-ceo-1"},
+                },
+                {
+                    "name": f"brain-{lane.lane_id}",
+                    "pane_id": "p-brain",
+                    "agent_status": "idle",
+                    "agent_session": {"kind": "id", "value": "sess-brain-1"},
+                },
+                {
+                    "name": f"build-{lane.lane_id}",
+                    "pane_id": "p-build",
+                    "agent_status": "working",
+                    "agent_session": {"kind": "id", "value": "sess-build-1"},
+                },
+            ]
+            ctl = FactoryController(ledger=ledger, herdr=herdr, agy_brain_dir=brain_dir)
+            ctl.ledger.record_event("factory_up", {"workspace_id": "ws-hq", "ceo_pane": "p-ceo"})
+
+            ctl.process_all()
+            updated_lane = ledger.get_lane(lane.lane_id)
+            assert updated_lane is not None
+            self.assertEqual(
+                updated_lane.pipeline_meta.get("sessions"),
+                {"brain": "sess-brain-1", "build": "sess-build-1"},
+            )
+            self.assertEqual(ctl._read_hq_sessions(), {"ceo": "sess-ceo-1"})
+            self.assertEqual(herdr.labels[("p-build", "factory.session")], "sess-build-1")
+
+            herdr.live_agents = []
+            herdr.shell_panes = {"p-ceo", "p-brain", "p-build"}
+            herdr.calls.clear()
+
+            resumed = ctl.resume(lane.lane_id)
+            self.assertTrue(resumed["reopened"])
+            self.assertFalse(any(c[0] == "worktree_open" for c in herdr.calls))
+            self.assertFalse(any(c[0] == "pane_split" for c in herdr.calls))
+            starts = [c for c in herdr.calls if c[0] == "agent_start"]
+            self.assertEqual(len(starts), 2)
+            build_start = next(c for c in starts if c[1][0] == f"build-{lane.lane_id}")
+            self.assertIn("--resume", build_start[2]["args"])
+            self.assertIn("sess-build-1", build_start[2]["args"])
+
+            herdr.calls.clear()
+            herdr.shell_panes = {"p-ceo"}
+            res = ctl.restore_agents(include_hq=True)
+            restored_names = [r["name"] for r in res["restored"]]
+            self.assertIn("ceo", restored_names)
+            self.assertNotIn(f"brain-{lane.lane_id}", restored_names)
+            ceo_start = next(c for c in herdr.calls if c[0] == "agent_start" and c[1][0] == "ceo")
+            self.assertIn("sess-ceo-1", ceo_start[2]["args"])
+            self.assertFalse(any(c[0] == "agent_prompt" and c[1][0] == "ceo" for c in herdr.calls))
+
+            herdr.shell_panes = {"p-build"}
+            with mock.patch.dict(os.environ, {"FACTORY_AUTO_RESTORE_AGENTS": "0"}):
+                opt_out = ctl._maybe_restore_dead_agent_panes([])
+            self.assertEqual(opt_out["restored"], [])
+
+            ctl._restore_attempts.clear()
+            with mock.patch.dict(os.environ, {"FACTORY_RESTORE_COOLDOWN_SECONDS": "60"}):
+                first = ctl._maybe_restore_dead_agent_panes([])
+                self.assertEqual(len(first["restored"]), 1)
+                second = ctl._maybe_restore_dead_agent_panes([])
+                self.assertEqual(second["restored"], [])
+                self.assertTrue(any(s["reason"] == "cooldown" for s in second["skipped"]))
+
+            ctl._restore_attempts["p-build"] = (0.0, 3)
+            with mock.patch.dict(os.environ, {"FACTORY_RESTORE_COOLDOWN_SECONDS": "0"}):
+                capped = ctl._maybe_restore_dead_agent_panes([])
+                self.assertEqual(capped["restored"], [])
+                self.assertTrue(any(s["reason"] == "max_attempts" for s in capped["skipped"]))
+
+            ctl._maybe_restore_dead_agent_panes([{"name": f"build-{lane.lane_id}", "pane_id": "p-build"}])
+            self.assertNotIn("p-build", ctl._restore_attempts)
+
+    def test_record_sessions_probes_fast_path_and_long_lane_ids_and_hq_guards(self):
+        from lib.fleet import FleetConfig
+        from lib.proactive import ProactiveConfig
+
+        class ProbeHerdr(FakeHerdr):
+            def __init__(self) -> None:
+                super().__init__()
+                self.live_agents: list[dict[str, Any]] = []
+                self.agent_details: dict[str, dict[str, Any]] = {}
+                self.panes_by_ws: dict[str, list[dict[str, Any]]] = {}
+                self.shell_panes: set[str] = set()
+
+            def is_inside_herdr(self) -> bool:
+                return True
+
+            def agent_list(self) -> list[dict[str, Any]]:
+                return list(self.live_agents)
+
+            def agent_get(self, target: str) -> dict[str, Any]:
+                self.calls.append(("agent_get", (target,), {}))
+                return dict(self.agent_details.get(target, {}))
+
+            def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
+                if workspace_id is not None:
+                    return list(self.panes_by_ws.get(workspace_id, []))
+                out: list[dict[str, Any]] = []
+                for items in self.panes_by_ws.values():
+                    out.extend(items)
+                return out
+
+            def pane_is_shell(self, pane_id: str) -> bool:
+                return pane_id in self.shell_panes
+
+            def pane_set_label(self, pane_id: str, key: str, value: str) -> bool:
+                return True
+
+            def workspace_list(self) -> list[dict[str, Any]]:
+                return [{"workspace_id": ws_id, "name": ws_id} for ws_id in self.panes_by_ws]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "hq" / "state.db"
+            repo = root / "repo"
+            repo.mkdir()
+            wt = root / "wt"
+            (wt / ".factory").mkdir(parents=True)
+            ledger = FactoryLedger(db_path=db_path)
+            long_lane_id = "government-tenders-tenders-01k-very-long"
+            lane = ledger.create_lane(
+                lane_id=long_lane_id,
+                issue_id="iss-long",
+                repo_name="repo",
+                repo_root=str(repo),
+                worktree_path=str(wt),
+                branch="factory/iss-long",
+                base_branch="main",
+                base_sha="deadbeef",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model=MODEL_BUILDER_DEFAULT,
+                workspace_id="ws-long",
+                brain_pane="p-long-brain",
+                build_pane="p-long-build",
+            )
+            ledger.update_lane(lane.lane_id, stage="implement", status="RUN")
+
+            herdr = ProbeHerdr()
+            herdr.live_agents = [
+                {"name": "ceo", "pane_id": "p-ceo", "agent_status": "idle"},
+                {"name": "brain-government-tenders-tenders", "pane_id": "p-long-brain", "agent_status": "working"},
+            ]
+            herdr.agent_details = {
+                "p-ceo": {"agent_session": {"kind": "id", "value": "sess-probed-ceo"}},
+                "p-long-brain": {"agent_session": {"kind": "id", "value": "sess-probed-long"}},
+            }
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                fleet_config=FleetConfig(role="worker", host_name="worker-1"),
+                proactive_config=ProactiveConfig(enabled=False),
+            )
+            ctl._record_agent_sessions(herdr.live_agents)
+            self.assertEqual(ctl._read_hq_sessions(), {"ceo": "sess-probed-ceo"})
+            reloaded = ledger.get_lane(long_lane_id)
+            assert reloaded is not None
+            self.assertEqual(reloaded.pipeline_meta.get("sessions"), {"brain": "sess-probed-long"})
+
+            herdr.panes_by_ws = {
+                "factory-hq": [
+                    {"pane_id": "p-watch", "workspace_id": "factory-hq", "terminal_title_stripped": "factory-ctl watch"},
+                    {"pane_id": "p-beads", "workspace_id": "factory-hq", "terminal_title_stripped": "factory-ctl beads-watch"},
+                    {"pane_id": "p-ceo", "workspace_id": "factory-hq", "terminal_title_stripped": "zsh"},
+                ],
+                "factory-proactive": [
+                    {"pane_id": "p-pro", "workspace_id": "factory-proactive", "terminal_title_stripped": "zsh"},
+                ],
+            }
+            all_panes = {p["pane_id"]: p for p in herdr.pane_list()}
+            self.assertEqual(ctl._find_hq_ceo_pane("factory-hq", all_panes), "p-ceo")
+
+            herdr.live_agents = []
+            herdr.shell_panes = {"p-ceo", "p-pro"}
+            worker_res = ctl.restore_agents(include_hq=True)
+            self.assertEqual(worker_res["restored"], [])
+
+            ctl_master = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                fleet_config=FleetConfig(role="master", host_name="master-1"),
+                proactive_config=ProactiveConfig(enabled=False),
+            )
+            master_res = ctl_master.restore_agents(include_hq=True)
+            self.assertEqual([r["name"] for r in master_res["restored"]], ["ceo"])
+
+    def test_factory_ctl_restore_cli(self):
+        import importlib.machinery
+        import importlib.util
+        import io
+
+        ctl_path = Path(__file__).resolve().parents[1] / "factory/.local/bin/factory-ctl"
+        loader = importlib.machinery.SourceFileLoader("factory_ctl_cli_restore", str(ctl_path))
+        spec = importlib.util.spec_from_loader("factory_ctl_cli_restore", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "state.db"
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", new=buf):
+                rc = mod.main(["--db", str(db_path), "restore", "--dry-run", "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertIn("restored", payload)
+            self.assertIn("skipped", payload)
+
+
 if __name__ == "__main__":
     unittest.main()

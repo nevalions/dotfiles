@@ -51,3 +51,9 @@ dotfiles (main*) | Gemini 4 Hydrogen (High) | [▓▓░░░░░░░░] 1
 - **Context window**: 10-cell bar (`▓`/`░`) with `used/window` (`k`), turning yellow at 50% and red at 75%.
 - **Current session usage**: cumulative tokens (`Σ`) and estimated USD spend when reported.
 - **Limits**: active 5-hour (`5h`) and weekly (`7d`) quota bars (`used %` + `↻` reset countdown), turning yellow at 70% and red at 90%, plus positive AI credit balances when present.
+
+## Session Resume (`herdr-core` / `herdr-app`)
+
+`statusline.py` invokes sibling `osc7577.py` on every render to emit an OSC 7577 resume report directly to the ancestor `agy` process's controlling PTY when `OSC7577_TOKEN` is present. This allows `herdr-core` (`hc`) and `herdr-app` to automatically relaunch active `agy` sessions with `--resume <session_id>` in their original workspace panes after a server or desktop restart.
+
+For hosts where `statusLine` is disabled, you can optionally register `osc7577.py --hook` in `~/.gemini/config/hooks.json` (the script reads hook JSON from stdin, emits OSC 7577 best-effort, and writes `{}` to stdout).

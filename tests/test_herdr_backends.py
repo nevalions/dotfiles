@@ -1254,7 +1254,7 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
             }
         ]
 
-        def fake_cli(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+        def fake_cli_head(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
             if argv == ["herdr-app", "ls"]:
                 return {"spaces": spaces}
             if argv == ["hc", "get", "--json", "t1q"]:
@@ -1270,12 +1270,148 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
                 }
             raise AssertionError(f"Unexpected argv: {argv}")
 
-        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_cli):
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_cli_head):
             agents = backend.agent_list()
 
         self.assertEqual([a["pane_id"] for a in agents], ["p-brain"])
         self.assertEqual(agents[0]["status_kind"], "permission")
         self.assertIn("kubectl --context vas", agents[0]["status_msg"])
+
+    def test_agent_list_filters_stale_bare_shells_and_preserves_fast_path(self) -> None:
+        spaces = [
+            {
+                "id": "sp1",
+                "name": "factory-hq",
+                "active": True,
+                "folder": "/tmp/hq",
+                "tabs": [
+                    {
+                        "id": "tab1",
+                        "active": True,
+                        "terminals": [
+                            {"pane": "p1", "terminal": "t1", "name": "ceo", "app": "antigravity", "status": "idle"},
+                            {"pane": "p2", "terminal": "t2", "name": "build-1", "app": "antigravity", "status": None},
+                            {"pane": "p3", "terminal": "t3", "name": "brain-1", "app": "agy", "status": None},
+                            {"pane": "p4", "terminal": "t4", "name": "live-2", "app": "agy", "status": None},
+                        ],
+                    }
+                ],
+            }
+        ]
+        hc_calls: list[list[str]] = []
+
+        def fake_cli(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": spaces}
+            hc_calls.append(argv)
+            if argv == ["hc", "get", "--json", "t2"]:
+                return {
+                    "address": "t2",
+                    "state": "live",
+                    "status": None,
+                    "foreground": {"name": "zsh", "pid": 2001},
+                    "labels": {"factory.agent": "build-1", "factory.kind": "agy"},
+                }
+            if argv == ["hc", "get", "--json", "t3"]:
+                return {
+                    "address": "t3",
+                    "state": "finished",
+                    "status": None,
+                    "foreground": None,
+                }
+            if argv == ["hc", "get", "--json", "t4"]:
+                return {
+                    "address": "t4",
+                    "state": "live",
+                    "status": None,
+                    "foreground": {"name": "agy", "pid": 4004},
+                    "labels": {"factory.agent": "live-2", "factory.kind": "agy"},
+                }
+            raise AssertionError(f"Unexpected argv: {argv}")
+
+        backend = herdr_backends.HerdrAppBackend()
+        with (
+            mock.patch.object(herdr_backends, "run_cli", side_effect=fake_cli),
+            mock.patch.object(herdr_backends, "discover_agy_session_for_pid", return_value="sess-4004"),
+        ):
+            agents = backend.agent_list()
+
+        self.assertEqual([a["terminal_id"] for a in agents], ["t1", "t4"])
+        self.assertNotIn(["hc", "get", "--json", "t1"], hc_calls)
+        self.assertEqual(agents[1]["agent_session"], {"kind": "id", "value": "sess-4004"})
+
+    def test_hc_ls_spaces_clears_app_kind_for_bare_shell(self) -> None:
+        doc = {
+            "spaces": [
+                {
+                    "id": "sp1",
+                    "name": "lane-1",
+                    "folder": "/tmp/lane",
+                    "tabs": [
+                        {
+                            "id": "tab1",
+                            "name": "1",
+                            "root": {"type": "block", "id": "p1", "content": {"terminal": "t1"}},
+                        }
+                    ],
+                }
+            ]
+        }
+        ls_json = {
+            "terminals": [
+                {
+                    "address": "t1",
+                    "agent": "zsh",
+                    "status": None,
+                    "labels": {"factory.agent": "build-1", "factory.kind": "agy"},
+                }
+            ]
+        }
+        backend = herdr_backends.HerdrAppBackend()
+        with (
+            mock.patch.object(backend, "_hc_doc_get", return_value=(doc, 1)),
+            mock.patch.object(backend, "_hc", return_value=ls_json),
+        ):
+            spaces = backend._hc_ls_spaces()
+        term = spaces[0]["tabs"][0]["terminals"][0]
+        self.assertIsNone(term["app"])
+        self.assertIsNone(term["status"])
+
+    def test_pane_is_shell_pane_set_label_and_agent_get_session(self) -> None:
+        def fake_cli(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": _sample_spaces()}
+            if argv == ["hc", "get", "--json", "t2"]:
+                return {"address": "t2", "state": "live", "status": None, "foreground": {"name": "zsh", "pid": 11}}
+            if argv == ["hc", "get", "--json", "t3"]:
+                return {"address": "t3", "state": "live", "status": None, "foreground": None, "argv": ["/usr/bin/zsh"]}
+            if argv == ["hc", "get", "--json", "t1"]:
+                return {"address": "t1", "state": "live", "status": None, "foreground": None, "argv": ["agy"]}
+            if argv == ["hc", "get", "--json", "t4"]:
+                return {
+                    "address": "t4",
+                    "state": "live",
+                    "status": {"app": "antigravity", "state": "working"},
+                    "foreground": {"name": "agy", "pid": 9999},
+                    "labels": {"factory.agent": "build-1", "factory.kind": "agy"},
+                }
+            if argv == ["hc", "label", "t4", "factory.session=sess-9999"]:
+                return ""
+            raise AssertionError(f"Unexpected argv: {argv}")
+
+        backend = herdr_backends.HerdrAppBackend()
+        with (
+            mock.patch.object(herdr_backends, "run_cli", side_effect=fake_cli),
+            mock.patch.object(herdr_backends, "discover_agy_session_for_pid", return_value="sess-9999"),
+        ):
+            self.assertTrue(backend.pane_is_shell("p2"))
+            self.assertTrue(backend.pane_is_shell("p3"))
+            self.assertFalse(backend.pane_is_shell("p1"))
+            self.assertFalse(backend.pane_is_shell("p4"))
+            self.assertTrue(backend.pane_set_label("p4", "factory.session", "sess-9999"))
+            info = backend.agent_get("build-1")
+        self.assertEqual(info["agent_session"], {"kind": "id", "value": "sess-9999"})
+        self.assertEqual(info["labels"]["factory.agent"], "build-1")
 
 
 if __name__ == "__main__":

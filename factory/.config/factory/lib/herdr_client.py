@@ -586,6 +586,18 @@ class HerdrClient:
             return unwrap_result(self._dry_run_response(["pane", "close", pane_id]))
         return self._backend.pane_close(pane_id)
 
+    def pane_is_shell(self, pane_id: str) -> bool:
+        """Return True if the pane currently hosts an interactive shell."""
+        if self.dry_run:
+            return False
+        return self._backend.pane_is_shell(pane_id)
+
+    def pane_set_label(self, pane_id: str, key: str, value: str) -> bool:
+        """Set a metadata label on a pane's underlying terminal."""
+        if self.dry_run:
+            return False
+        return self._backend.pane_set_label(pane_id, key, value)
+
     def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
         """List Herdr panes, optionally filtered by workspace ID."""
         if self.dry_run:

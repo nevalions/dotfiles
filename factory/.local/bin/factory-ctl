@@ -34,6 +34,7 @@ _bootstrap_lib()
 
 from lib.advisor import render_advisor_report, run_advisor  # noqa: E402
 from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate, read_json  # noqa: E402
+from lib.osc7577 import clear_self_resume, emit_self_resume  # noqa: E402
 from lib.forgejo_logs import (  # noqa: E402
     DEFAULT_TAIL_LINES,
     collect_ci_failure_report,
@@ -540,6 +541,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
     if watch_fd is not None:
         _ensure_sub_loop()
 
+    emit_self_resume([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], cwd=os.getcwd())
+    clean_exit = False
     try:
         while not stop.is_set():
             wake.clear()
@@ -575,11 +578,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 else:
                     print(ctl.render_board(), flush=True)
             wake.wait(timeout=args.interval)
+        clean_exit = True
     except KeyboardInterrupt:
         stop.set()
+        clean_exit = True
     finally:
         stop.set()
         release_watch_lock(ctl.ledger.db_path, watch_fd)
+        if clean_exit:
+            clear_self_resume()
         if install_sigwinch and prev_sigwinch is not None:
             signal.signal(signal.SIGWINCH, prev_sigwinch)
     return 0
@@ -712,6 +719,9 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
         print(render_beads_board(snapshot, max_rows=max_rows, width=width))
         return 0
 
+    if not getattr(args, "plain", False):
+        emit_self_resume([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], cwd=os.getcwd())
+
     if sys.stdout.isatty() and sys.stdin.isatty() and not getattr(args, "plain", False):
         db_path = Path(args.db) if getattr(args, "db", None) else None
         hooks = _make_hq_tui_hooks(args)
@@ -733,6 +743,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
             )
             if outcome == "reload":
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+            clear_self_resume()
             return 0
         except curses.error:
             pass
@@ -755,6 +766,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
     last_snapshot: dict | None = None
     last_collect_ts: float | None = None
     refresh_period = max(0.5, args.interval)
+    clean_exit = False
     try:
         while not stop.is_set():
             wake.clear()
@@ -775,11 +787,15 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
             else:
                 print(rendered, flush=True)
             wake.wait(timeout=refresh_period)
+        clean_exit = True
     except KeyboardInterrupt:
         stop.set()
+        clean_exit = True
     finally:
         stop.set()
         remove_watch_pid(ctl.ledger.db_path)
+        if clean_exit and not getattr(args, "plain", False):
+            clear_self_resume()
         if install_sigwinch and prev_sigwinch is not None:
             signal.signal(signal.SIGWINCH, prev_sigwinch)
     return 0
@@ -1420,6 +1436,8 @@ def _run_report_view(
             print(render_text_fn(report, _resolve_width(default_width)))
         return 0
 
+    emit_self_resume([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], cwd=os.getcwd())
+
     if sys.stdout.isatty() and sys.stdin.isatty() and not getattr(args, "plain", False) and not args.json:
         hooks = _make_hq_tui_hooks(args)
         try:
@@ -1446,6 +1464,7 @@ def _run_report_view(
             )
             if outcome == "reload":
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+            clear_self_resume()
             return 0
         except curses.error:
             pass
@@ -1468,6 +1487,7 @@ def _run_report_view(
     last_report: dict | None = None
     last_ts: float | None = None
     refresh_period = max(0.5, float(args.interval))
+    clean_exit = False
     try:
         while not stop.is_set():
             wake.clear()
@@ -1492,11 +1512,15 @@ def _run_report_view(
             else:
                 print(rendered, flush=True)
             wake.wait(timeout=refresh_period)
+        clean_exit = True
     except KeyboardInterrupt:
         stop.set()
+        clean_exit = True
     finally:
         stop.set()
         remove_watch_pid(ctl.ledger.db_path)
+        if clean_exit:
+            clear_self_resume()
         if install_sigwinch and prev_sigwinch is not None:
             signal.signal(signal.SIGWINCH, prev_sigwinch)
     return 0
@@ -2526,6 +2550,26 @@ def cmd_alert(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unknown alert subcommand: {action}")
 
 
+def cmd_restore(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    result = ctl.restore_agents(
+        lane_id=args.lane,
+        include_hq=not args.no_hq,
+        dry_run=bool(args.dry_run),
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        restored = result.get("restored") or []
+        skipped = result.get("skipped") or []
+        print(f"Restored {len(restored)} agent pane(s), skipped {len(skipped)}")
+        for item in restored:
+            print(f"  + {item.get('name')} ({item.get('pane_id')}) session={item.get('session_id') or 'cold'}")
+        for item in skipped:
+            print(f"  - {item.get('name')} ({item.get('pane_id')}): {item.get('reason')}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="factory-ctl", description="Workday Herdr Agent Factory control plane.")
     p.add_argument("--db", help="Override SQLite ledger path")
@@ -2637,6 +2681,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_po = sub.add_parser("policy", help="Inspect resolved delivery policy for a repo")
     p_po.add_argument("repo", nargs="?", default=".")
     p_po.set_defaults(func=cmd_policy)
+
+    p_rst = sub.add_parser("restore", help="Restore dead agent panes in place when they are bare shells")
+    p_rst.add_argument("--lane", help="Optional lane ID to restore")
+    p_rst.add_argument("--no-hq", action="store_true", help="Skip HQ singleton panes (ceo, proactive)")
+    p_rst.add_argument("--dry-run", action="store_true", help="Report what would be restored without launching")
+    p_rst.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_rst.set_defaults(func=cmd_restore)
 
     p_fr = sub.add_parser("freeze-candidate", help="Freeze .factory/diff.patch, checks.json, and preflight.json")
     p_fr.add_argument("worktree")

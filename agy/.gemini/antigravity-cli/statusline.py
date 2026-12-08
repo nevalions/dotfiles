@@ -301,6 +301,15 @@ def main() -> int:
         payload = json.loads(raw)
     except json.JSONDecodeError:
         return 0
+    try:
+        sibling_dir = str(Path(__file__).resolve().parent)
+        if sibling_dir not in sys.path:
+            sys.path.insert(0, sibling_dir)
+        import osc7577
+
+        osc7577.emit_for_agy(payload)
+    except Exception:
+        pass
     color = not bool(os.environ.get("NO_COLOR"))
     line = format_statusline(payload, color=color)
     if line:
