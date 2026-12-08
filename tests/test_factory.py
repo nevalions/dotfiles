@@ -10300,5 +10300,321 @@ class TestSessionRestoreAndOsc7577(unittest.TestCase):
             self.assertIn("skipped", payload)
 
 
+class TestPostCapReviewSyncAndParseReviewScoping(unittest.TestCase):
+    def _init_repo(self, repo: Path) -> None:
+        repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    def _make_controller(self, base: Path):
+        from lib.fleet import FleetConfig
+
+        class LiveAgentHerdr(FakeHerdr):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dry_run = False
+
+            def is_inside_herdr(self) -> bool:
+                return True
+
+        ledger = FactoryLedger(db_path=base / "state.db")
+        herdr = LiveAgentHerdr()
+        jev, sink = _make_stub_jev({})
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            jev=FactoryJevRouter(jev_client=jev, sink=sink),
+            prompts_dir=PROMPTS_DIR,
+            dry_run=True,
+            fleet_config=FleetConfig(role="standalone", host_name="test-host"),
+        )
+        return ctl, ledger, herdr
+
+    def test_parse_review_section_scoping_variants(self) -> None:
+        sha = "a" * 64
+        with tempfile.TemporaryDirectory(prefix="factory-parse-rev-") as td:
+            wt = Path(td)
+            fdir = factory_dir(wt)
+
+            (fdir / "review.md").write_text(
+                f"VERDICT: FIX\nCandidate: {sha}\n\n"
+                "Summary: previous [KEY-1] verified fixed.\n\n"
+                "## Required Defects (1)\n\n"
+                "### [KEY-2] Missing check\n"
+                "```markdown\n"
+                "# Not a heading\n"
+                "```\n"
+                "~~~\n"
+                "## Still inside fence\n"
+                "~~~\n"
+                "  - **Summary:** indented detail mentioning [KEY-2]\n"
+                "Details for [KEY-3].\n\n"
+                "## Verification Summary\n"
+                "- [KEY-1] verified fixed.\n\n"
+                "## Advisory Notes\n"
+                "- [KEY-4] optional cleanup.\n",
+                encoding="utf-8",
+            )
+            v1 = parse_review(wt)
+            self.assertIsNotNone(v1)
+            assert v1 is not None
+            self.assertEqual(v1.finding_keys, ("KEY-2", "KEY-3"))
+
+            (fdir / "review.md").write_text(
+                f"VERDICT: FIX\nCandidate: {sha}\n"
+                "- **Required Defects:** [KEY-5]\n"
+                "- **[KEY-6] Another defect:** details\n"
+                "- **Advisory Notes:** [KEY-1]\n",
+                encoding="utf-8",
+            )
+            v2 = parse_review(wt)
+            self.assertIsNotNone(v2)
+            assert v2 is not None
+            self.assertEqual(v2.finding_keys, ("KEY-5", "KEY-6"))
+
+            (fdir / "review.md").write_text(
+                f"VERDICT: FIX\nCandidate: {sha}\n"
+                "**Required Defects:**\n"
+                "None.\n"
+                "Advisory Notes: [KEY-1] was fixed.\n",
+                encoding="utf-8",
+            )
+            v3 = parse_review(wt)
+            self.assertIsNotNone(v3)
+            assert v3 is not None
+            self.assertEqual(v3.finding_keys, ())
+
+            (fdir / "review.md").write_text(
+                f"VERDICT: FIX\nCandidate: {sha}\n"
+                "Required defects from [KEY-1] are now fixed.\n",
+                encoding="utf-8",
+            )
+            v4 = parse_review(wt)
+            self.assertIsNotNone(v4)
+            assert v4 is not None
+            self.assertEqual(v4.finding_keys, ("KEY-1",))
+
+            (fdir / "review.md").write_text(
+                f"VERDICT: FIX\nCandidate: {sha}\n\n"
+                "## Required Defects\n"
+                "- **Missing validation** [KEY-1] in foo.py:10\n"
+                "**Invariant:** must validate input\n"
+                "**Failure:** crashes on None\n"
+                "Location:\n"
+                "  foo.py:10\n"
+                "Evidence:\n"
+                "  traceback\n"
+                "### [KEY-2] Second defect\n"
+                "## Resolved Findings\n"
+                "- [KEY-9] already fixed.\n",
+                encoding="utf-8",
+            )
+            v5 = parse_review(wt)
+            self.assertIsNotNone(v5)
+            assert v5 is not None
+            self.assertEqual(v5.finding_keys, ("KEY-1", "KEY-2"))
+
+            (fdir / "review.md").write_text(
+                f"VERDICT: FIX\nCandidate: {sha}\n"
+                "**Required Defects (2):**\n"
+                "- [KEY-7] First\n"
+                "- [KEY-8] Second\n"
+                "Summary: [KEY-1] was resolved.\n",
+                encoding="utf-8",
+            )
+            v6 = parse_review(wt)
+            self.assertIsNotNone(v6)
+            assert v6 is not None
+            self.assertEqual(v6.finding_keys, ("KEY-7", "KEY-8"))
+
+    def test_repair_cap_not_triggered_by_resolved_keys_in_summary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-cap-scope-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_repo(repo)
+            ctl, ledger, _ = self._make_controller(base)
+
+            lane = ctl.spawn(repo, "cap-scope-1", title="Cap scope", lanes_opt="3", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (fdir / "plan.md").write_text("Plan\n", encoding="utf-8")
+            lane = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle"})
+            (wt / "README.md").write_text("v1\n", encoding="utf-8")
+            frozen = freeze_candidate(wt, lane.base_sha, checks=[{"command": "pytest", "exit_code": 0}])
+            sha = frozen["candidate_sha256"]
+            lane = ledger.update_lane(
+                lane.lane_id,
+                stage="review",
+                status="RUN",
+                last_candidate_sha=sha,
+                repair_rounds=2,
+                finding_counts={"KEY-1": 2},
+            )
+            (fdir / "review.md").write_text(
+                f"VERDICT: FIX\nCandidate: {sha}\n\n"
+                "Summary: previous [KEY-1] verified fixed.\n\n"
+                "## Required Defects\n"
+                "- [KEY-2] New edge case\n\n"
+                "## Verification Summary\n"
+                "- [KEY-1] verified fixed.\n",
+                encoding="utf-8",
+            )
+
+            updated = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+            self.assertEqual(updated.stage, "implement")
+            self.assertEqual(updated.status, "RUN")
+            self.assertEqual(updated.finding_counts, {"KEY-1": 2, "KEY-2": 1})
+            self.assertFalse((fdir / "blocker.json").exists())
+
+    def test_post_cap_refreeze_in_review_submits_and_advances_to_deliver(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-post-cap-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_repo(repo)
+            ctl, ledger, herdr = self._make_controller(base)
+
+            lane = ctl.spawn(repo, "post-cap-1", title="Post cap refreeze", lanes_opt="3", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (fdir / "plan.md").write_text("Plan\n", encoding="utf-8")
+            lane = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle"})
+            (wt / "README.md").write_text("v1\n", encoding="utf-8")
+            old_frozen = freeze_candidate(wt, lane.base_sha, checks=[{"command": "pytest", "exit_code": 0}])
+            old_sha = old_frozen["candidate_sha256"]
+            lane = ctl.process_lane(lane, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+            self.assertEqual(lane.stage, "review")
+
+            (fdir / "review.md").write_text(
+                f"VERDICT: FIX\nCandidate: {old_sha}\n\n## Required Defects\n- [KEY-1] Still broken\n",
+                encoding="utf-8",
+            )
+            lane = ledger.update_lane(lane.lane_id, repair_rounds=2, finding_counts={"KEY-1": 2})
+            lane = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+            self.assertEqual(lane.stage, "review")
+            self.assertEqual(lane.status, "NEEDS_CEO")
+            self.assertEqual(lane.failure_category, "repair_cap_exceeded")
+            self.assertTrue((lane.last_ceo_wake_key or "").startswith("cap:"))
+
+            (fdir / "blocker.json").unlink()
+            (wt / "README.md").write_text("v2-fixed\n", encoding="utf-8")
+            herdr.calls.clear()
+            guarded = ctl.process_lane(lane, agent_statuses={lane.build_pane: "working", lane.brain_pane: "idle"})
+            self.assertEqual(guarded.stage, "review")
+            self.assertEqual(guarded.status, "RUN")
+            self.assertEqual(guarded.last_candidate_sha, old_sha)
+            self.assertIsNone(guarded.last_ceo_wake_key)
+
+            new_frozen = freeze_candidate(wt, lane.base_sha, checks=[{"command": "pytest", "exit_code": 0}])
+            new_sha = new_frozen["candidate_sha256"]
+            self.assertNotEqual(new_sha, old_sha)
+
+            herdr.agents = [
+                {"pane_id": lane.build_pane, "name": f"build-{lane.lane_id}", "agent_status": "working"},
+                {"pane_id": lane.brain_pane, "name": f"brain-{lane.lane_id}", "agent_status": "idle"},
+            ]
+            herdr.calls.clear()
+            submitted = ctl.advance_lane(str(wt))
+            self.assertIsNotNone(submitted)
+            assert submitted is not None
+            self.assertEqual(submitted.stage, "review")
+            self.assertEqual(submitted.status, "RUN")
+            self.assertEqual(submitted.last_candidate_sha, new_sha)
+            self.assertIsNone(submitted.last_ceo_wake_key)
+            self.assertTrue((fdir / "review.prev.md").is_file())
+            self.assertFalse((fdir / "review.md").is_file())
+            sub_doc = json.loads((fdir / "review_submission.json").read_text(encoding="utf-8"))
+            self.assertEqual(sub_doc["candidate_sha256"], new_sha)
+            preflight_doc = json.loads((fdir / "preflight.json").read_text(encoding="utf-8"))
+            self.assertEqual(preflight_doc["candidate_sha256"], new_sha)
+            self.assertEqual(ledger.list_alerts(lane_id=lane.lane_id, open_only=True), [])
+            brain_nudges = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == f"brain-{lane.lane_id}"]
+            self.assertEqual(len(brain_nudges), 1)
+
+            (fdir / "review.md").write_text(f"VERDICT: PASS\nCandidate: {new_sha}\n", encoding="utf-8")
+            delivered = ctl.process_lane(submitted, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+            self.assertEqual(delivered.stage, "deliver")
+            self.assertEqual(delivered.status, "RUN")
+
+    def test_post_cap_refreeze_in_review_with_matching_pass_and_preflight(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-post-cap-pass-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_repo(repo)
+            ctl, ledger, herdr = self._make_controller(base)
+
+            lane = ctl.spawn(repo, "post-cap-pass-1", title="Post cap matching pass", lanes_opt="3", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (fdir / "plan.md").write_text("Plan\n", encoding="utf-8")
+            lane = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle"})
+            (wt / "README.md").write_text("v1\n", encoding="utf-8")
+            old_frozen = freeze_candidate(wt, lane.base_sha, checks=[{"command": "pytest", "exit_code": 0}])
+            old_sha = old_frozen["candidate_sha256"]
+            lane = ledger.update_lane(
+                lane.lane_id,
+                stage="review",
+                status="NEEDS_CEO",
+                last_candidate_sha=old_sha,
+                repair_rounds=2,
+                last_ceo_wake_key=f"cap:3:{old_sha}",
+            )
+
+            (wt / "README.md").write_text("v2-pass\n", encoding="utf-8")
+            new_frozen = freeze_candidate(wt, lane.base_sha, checks=[{"command": "pytest", "exit_code": 0}])
+            new_sha = new_frozen["candidate_sha256"]
+            (fdir / "review.md").write_text(f"VERDICT: PASS\nCandidate: {new_sha}\n", encoding="utf-8")
+            herdr.agents = [
+                {"pane_id": lane.brain_pane, "name": f"brain-{lane.lane_id}", "agent_status": "working"},
+                {"pane_id": lane.build_pane, "name": f"build-{lane.lane_id}", "agent_status": "idle"},
+            ]
+            herdr.calls.clear()
+
+            advanced = ctl.advance_lane(str(wt))
+            self.assertIsNotNone(advanced)
+            assert advanced is not None
+            self.assertEqual(advanced.stage, "deliver")
+            self.assertEqual(advanced.status, "RUN")
+            self.assertEqual(advanced.last_candidate_sha, new_sha)
+            self.assertTrue((fdir / "review.md").is_file())
+            self.assertFalse((fdir / "review.prev.md").is_file())
+            sub_doc = json.loads((fdir / "review_submission.json").read_text(encoding="utf-8"))
+            self.assertEqual(sub_doc["candidate_sha256"], new_sha)
+            build_nudges = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == f"build-{lane.lane_id}"]
+            self.assertEqual(len(build_nudges), 1)
+
+            lane_fail = ctl.spawn(repo, "post-cap-fail-1", title="Post cap failing checks", lanes_opt="3", worktree_base_dir=wt_dir)
+            wt2 = Path(lane_fail.worktree_path)
+            fdir2 = factory_dir(wt2)
+            (fdir2 / "plan.md").write_text("Plan\n", encoding="utf-8")
+            lane_fail = ctl.process_lane(lane_fail, agent_statuses={lane_fail.brain_pane: "idle"})
+            (wt2 / "README.md").write_text("v1\n", encoding="utf-8")
+            old2 = freeze_candidate(wt2, lane_fail.base_sha, checks=[{"command": "pytest", "exit_code": 0}])["candidate_sha256"]
+            lane_fail = ledger.update_lane(
+                lane_fail.lane_id,
+                stage="review",
+                status="NEEDS_CEO",
+                last_candidate_sha=old2,
+                repair_rounds=2,
+            )
+            (wt2 / "README.md").write_text("v2-bad-checks\n", encoding="utf-8")
+            bad2 = freeze_candidate(wt2, lane_fail.base_sha, checks=[{"command": "pytest", "exit_code": 1}])["candidate_sha256"]
+            (fdir2 / "review.md").write_text(f"VERDICT: PASS\nCandidate: {bad2}\n", encoding="utf-8")
+            herdr.calls.clear()
+
+            res2 = ctl.process_lane(lane_fail, agent_statuses={lane_fail.brain_pane: "idle", lane_fail.build_pane: "idle"})
+            self.assertEqual(res2.stage, "review")
+            self.assertEqual(res2.last_candidate_sha, bad2)
+            self.assertTrue((fdir2 / "review.prev.md").is_file())
+            brain_nudges2 = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == f"brain-{lane_fail.lane_id}"]
+            self.assertEqual(len(brain_nudges2), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

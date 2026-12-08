@@ -31,6 +31,36 @@ CLEANUP_AUDIT_NETWORK_ENV_KEYS: tuple[str, ...] = (
 )
 SHA_RE = re.compile(r"\b([0-9a-f]{64})\b", re.IGNORECASE)
 FINDING_KEY_RE = re.compile(r"\[(KEY-[A-Za-z0-9_-]+)\]")
+_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
+_ATX_HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*$")
+_REQ_DEFECTS_ATX_RE = re.compile(
+    r"^\s{0,3}(#{1,6})\s+(?:\*\*)?Required\s+Defects(?:\s*:)?(?:\*\*)?(?:\s*\([^)]*\))?\s*:?\s*(.*)$",
+    re.IGNORECASE,
+)
+_REQ_DEFECTS_LABEL_RE = re.compile(
+    r"^(?:[-*]\s+)?(?:\*\*Required\s+Defects(?:\s*\([^)]*\))?(?:\s*:)?\*\*\s*:?|Required\s+Defects(?:\s*\([^)]*\))?\s*:)\s*(.*)$",
+    re.IGNORECASE,
+)
+_SIBLING_ALWAYS_NAMES = (
+    r"Advisory(?:\s+Notes?)?"
+    r"|Verification(?:\s+Summary)?"
+    r"|Non[- ]Blocking(?:\s+Notes?)?"
+    r"|Resolved(?:\s+(?:Defects?|Findings?|Issues?))?"
+    r"|Previously\s+Resolved"
+    r"|Follow[- ]?ups?"
+)
+_SIBLING_LABEL_ONLY_NAMES = rf"(?:{_SIBLING_ALWAYS_NAMES}|Summary|Checks(?:\s+Summary)?)"
+
+
+def _compile_sibling_header_re(names: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"^(?:[-*]\s+)?(?:\*\*(?:{names})(?:\s*\([^)]*\))?(?:\s*:)?\*\*\s*:?(?:\s|$)|(?:{names})(?:\s*\([^)]*\))?\s*:)",
+        re.IGNORECASE,
+    )
+
+
+_SIBLING_ALWAYS_RE = _compile_sibling_header_re(_SIBLING_ALWAYS_NAMES)
+_SIBLING_LABEL_ONLY_RE = _compile_sibling_header_re(_SIBLING_LABEL_ONLY_NAMES)
 _NON_FAST_FORWARD_RE = re.compile(r"non-fast-forward", re.IGNORECASE)
 
 
@@ -300,6 +330,78 @@ class ReviewVerdict:
     raw_text: str
 
 
+def _extract_required_defects_section(text: str) -> str | None:
+    found = False
+    in_section = False
+    section_level: int | None = None
+    fence_char: str | None = None
+    fence_len = 0
+    collected: list[str] = []
+
+    for line in text.splitlines():
+        if fence_char is not None:
+            m_close = _FENCE_RE.match(line)
+            if (
+                m_close
+                and m_close.group(1)[0] == fence_char
+                and len(m_close.group(1)) >= fence_len
+                and not m_close.group(2).strip()
+            ):
+                fence_char = None
+                fence_len = 0
+            if in_section:
+                collected.append(line)
+            continue
+
+        m_fence = _FENCE_RE.match(line)
+        if m_fence:
+            fence_char = m_fence.group(1)[0]
+            fence_len = len(m_fence.group(1))
+            if in_section:
+                collected.append(line)
+            continue
+
+        m_req_atx = _REQ_DEFECTS_ATX_RE.match(line)
+        if m_req_atx:
+            found = True
+            in_section = True
+            section_level = len(m_req_atx.group(1))
+            if m_req_atx.group(2):
+                collected.append(m_req_atx.group(2))
+            continue
+
+        m_req_label = _REQ_DEFECTS_LABEL_RE.match(line)
+        if m_req_label:
+            found = True
+            in_section = True
+            section_level = None
+            if m_req_label.group(1):
+                collected.append(m_req_label.group(1))
+            continue
+
+        if not in_section:
+            continue
+
+        m_atx = _ATX_HEADING_RE.match(line)
+        if m_atx:
+            if section_level is None or len(m_atx.group(1)) <= section_level:
+                in_section = False
+                continue
+            collected.append(line)
+            continue
+
+        sibling_re = _SIBLING_LABEL_ONLY_RE if section_level is None else _SIBLING_ALWAYS_RE
+        if sibling_re.match(line):
+            in_section = False
+            continue
+
+        collected.append(line)
+
+    if not found:
+        return None
+    return "\n".join(collected)
+
+
 def parse_review(worktree: str | Path) -> ReviewVerdict | None:
     review_path = Path(worktree) / FACTORY_DIR_NAME / "review.md"
     if not review_path.exists():
@@ -311,7 +413,9 @@ def parse_review(worktree: str | Path) -> ReviewVerdict | None:
     verdict = m.group(1).upper()
     sha_match = SHA_RE.search(text)
     sha = sha_match.group(1).lower() if sha_match else None
-    keys = tuple(dict.fromkeys(FINDING_KEY_RE.findall(text)))
+    section = _extract_required_defects_section(text)
+    target = text if section is None else section
+    keys = tuple(dict.fromkeys(FINDING_KEY_RE.findall(target)))
     return ReviewVerdict(verdict=verdict, candidate_sha256=sha, finding_keys=keys, raw_text=text)
 
 

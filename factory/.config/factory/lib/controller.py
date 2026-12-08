@@ -2469,8 +2469,22 @@ class FactoryController:
         fdir = wt / FACTORY_DIR_NAME
         if lane.stage == "implement" and (fdir / "candidate.json").is_file() and lane.build_pane:
             statuses.pop(lane.build_pane, None)
-        elif lane.stage == "review" and parse_review(wt) is not None and lane.brain_pane:
-            statuses.pop(lane.brain_pane, None)
+        elif lane.stage == "review":
+            cand_raw = read_json(fdir / "candidate.json") or {}
+            cand_sha = str(cand_raw.get("candidate_sha256") or "").strip().lower()
+            last_sha = (lane.last_candidate_sha or "").strip().lower()
+            verdict = parse_review(wt)
+            already_passed = (
+                bool(cand_sha)
+                and verdict is not None
+                and verdict.verdict == "PASS"
+                and (verdict.candidate_sha256 or "").strip().lower() == cand_sha
+            )
+            if cand_sha and cand_sha != last_sha and not already_passed:
+                if lane.build_pane:
+                    statuses.pop(lane.build_pane, None)
+            elif verdict is not None and lane.brain_pane:
+                statuses.pop(lane.brain_pane, None)
         elif lane.stage == "deliver" and (fdir / "delivery.json").is_file() and lane.build_pane:
             statuses.pop(lane.build_pane, None)
         updated = self.process_lane(lane, agent_statuses=statuses)
@@ -3092,7 +3106,7 @@ class FactoryController:
                 if not still_progress_stalled:
                     prev_status = lane.status
                     updates: dict[str, Any] = {"status": "RUN", "blocker_summary": None}
-                    if prev_wake.startswith(("block:", "stale:", "progress_stall:")):
+                    if prev_wake.startswith(("block:", "stale:", "progress_stall:", "cap:")):
                         updates["last_ceo_wake_key"] = None
                     lane = self.ledger.update_lane(lane.lane_id, **updates)
                     self._lane_idle_since.pop(lane.lane_id, None)
@@ -3159,10 +3173,81 @@ class FactoryController:
         if lane.stage == "review":
             if lane.brain_pane and statuses.get(lane.brain_pane) == "working":
                 return lane
+            if lane.build_pane and statuses.get(lane.build_pane) == "working":
+                return lane
+            cand_raw = read_json(fdir / "candidate.json") or {}
+            cand_sha = str(cand_raw.get("candidate_sha256") or "").strip().lower()
+            last_sha = (lane.last_candidate_sha or "").strip().lower()
             verdict = parse_review(wt)
+            if cand_sha and cand_sha != last_sha:
+                checks = cand_raw.get("checks") if isinstance(cand_raw.get("checks"), list) else []
+                already_passed = (
+                    verdict is not None
+                    and verdict.verdict == "PASS"
+                    and (verdict.candidate_sha256 or "").strip().lower() == cand_sha
+                )
+                synced_pass = False
+                if already_passed:
+                    preflight = preflight_candidate(
+                        wt,
+                        expected_sha=cand_sha,
+                        base_branch=lane.base_branch,
+                        write_artifact=True,
+                    )
+                    if preflight.get("ready_for_review"):
+                        effective_checks = checks or ((read_json(fdir / "checks.json") or {}).get("checks") or [])
+                        if not isinstance(effective_checks, list):
+                            effective_checks = []
+                        checks_sha = str(cand_raw.get("checks_sha256") or "") or _checks_digest(effective_checks)
+                        write_json(
+                            fdir / "review_submission.json",
+                            {
+                                "candidate_sha256": cand_sha,
+                                "checks_sha256": checks_sha,
+                                "submitted_at": time.time(),
+                            },
+                        )
+                        delivery_path = fdir / "delivery.json"
+                        if delivery_path.is_file():
+                            prev_delivery = read_json(delivery_path) or {}
+                            if prev_delivery.get("status") != "delivered":
+                                delivery_path.replace(fdir / "delivery.prev.json")
+                        ci_failure_path = fdir / "ci_failure.json"
+                        if ci_failure_path.is_file():
+                            ci_failure_path.replace(fdir / "ci_failure.prev.json")
+                        prev_status = lane.status
+                        updates: dict[str, Any] = {
+                            "last_candidate_sha": cand_sha,
+                            "status": "RUN",
+                            "blocker_summary": None,
+                        }
+                        if (lane.last_ceo_wake_key or "").startswith(("cap:", "block:")):
+                            updates["last_ceo_wake_key"] = None
+                        lane = self.ledger.update_lane(lane.lane_id, **updates)
+                        self._lane_idle_since.pop(lane.lane_id, None)
+                        self._lane_watchdog_extensions.pop(lane.lane_id, None)
+                        if prev_status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE"):
+                            self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="blocker_cleared")
+                        synced_pass = True
+                if not synced_pass:
+                    prev_status = lane.status
+                    lane, transitioned = self._submit_candidate_for_review(
+                        lane,
+                        fdir=fdir,
+                        wt=wt,
+                        checks=checks,
+                        from_stage="review",
+                        allow_checks_only=False,
+                    )
+                    if transitioned:
+                        if (lane.last_ceo_wake_key or "").startswith(("cap:", "block:")):
+                            lane = self.ledger.update_lane(lane.lane_id, last_ceo_wake_key=None)
+                        if prev_status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE"):
+                            self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="blocker_cleared")
+                    return lane
             if verdict is None:
                 return lane
-            if verdict.candidate_sha256 and lane.last_candidate_sha and verdict.candidate_sha256 != lane.last_candidate_sha:
+            if verdict.candidate_sha256 and lane.last_candidate_sha and verdict.candidate_sha256.lower() != lane.last_candidate_sha.lower():
                 return lane
             if verdict.verdict == "PASS":
                 first_pass = 1 if lane.repair_rounds == 0 else 0
