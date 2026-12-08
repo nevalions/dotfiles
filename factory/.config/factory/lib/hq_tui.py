@@ -27,14 +27,25 @@ from .experiments import load_experiments_config
 from .fleet import DEFAULT_MAX_LANES, RemoteHostSnapshot, merge_beads_snapshots, resolve_fleet_max_lanes, split_machine_key
 from .graphs import render_graphs_segments
 from .jev_questions import DEFAULT_CALIBRATION_LOG
-from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord, TokenUsageRecord
+from .ledger import (
+    AlertRecord,
+    EventRecord,
+    FactoryLedger,
+    LaneRecord,
+    ProactiveProposalRecord,
+    ReleaseRecord,
+    SkillAttemptTotalRecord,
+    SkillEvaluationRecord,
+    SkillObservationRecord,
+    TokenUsageRecord,
+)
 from .progress import ProgressSnapshot, _fmt_age, resolve_lane_progress
 from .releases import ReleaseWatcher
 from .skills_report import SORT_MODES as SKILL_SORT_MODES
 from .skills_report import compute_skills_report, render_skills_segments
 from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_compact_kpis
 from .stats_view import render_stats_segments
-from .telemetry import DEFAULT_AGY_BRAIN_DIR
+from .telemetry import DEFAULT_AGY_BRAIN_DIR, sync_incremental_skills
 
 TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills")
 TAB_KEYS: dict[str, str] = {
@@ -1880,12 +1891,39 @@ def run_hq_tui(
         force_stats = threading.Event()
         force_refresh.set()
 
+        def _extract_remote_fleet_records(
+            snaps: Sequence[RemoteHostSnapshot],
+        ) -> tuple[
+            list[LaneRecord],
+            list[TokenUsageRecord],
+            list[SkillObservationRecord],
+            list[SkillAttemptTotalRecord],
+            list[SkillEvaluationRecord],
+        ]:
+            r_lanes: list[LaneRecord] = []
+            r_tokens: list[TokenUsageRecord] = []
+            r_obs: list[SkillObservationRecord] = []
+            r_totals: list[SkillAttemptTotalRecord] = []
+            r_evals: list[SkillEvaluationRecord] = []
+            for rsnap in snaps:
+                if not rsnap.ok:
+                    continue
+                r_lanes.extend(rsnap.lanes)
+                r_tokens.extend(rsnap.token_usage)
+                r_obs.extend(rsnap.skill_observations)
+                r_totals.extend(rsnap.skill_attempt_totals)
+                r_evals.extend(rsnap.skill_evaluations)
+            return r_lanes, r_tokens, r_obs, r_totals, r_evals
+
         def _load_ledger_and_stats(
             since_spec: str,
             skills_source: str,
             *,
             extra_lanes: Sequence[LaneRecord] | None = None,
             extra_token_usage: Sequence[TokenUsageRecord] | None = None,
+            extra_skill_observations: Sequence[SkillObservationRecord] | None = None,
+            extra_skill_attempt_totals: Sequence[SkillAttemptTotalRecord] | None = None,
+            extra_skill_evaluations: Sequence[SkillEvaluationRecord] | None = None,
         ) -> tuple[
             list[LaneRecord],
             dict[str, Any] | None,
@@ -1903,8 +1941,18 @@ def run_hq_tui(
                 return ([], None, None, {}, None, [], {}, [], None, [], [])
             ledger = ledger_factory()
             since_ts = parse_since(since_spec)
+            brain_dir = agy_brain_dir if agy_brain_dir is not None else DEFAULT_AGY_BRAIN_DIR
+            if sync_tokens and not ledger.read_only:
+                sync_incremental_skills(ledger, agy_brain_dir=brain_dir)
             ro_ledger = ledger if ledger.read_only else FactoryLedger(db_path=ledger.db_path, read_only=True)
-            skills_report = compute_skills_report(ro_ledger, since=since_ts, source=skills_source)
+            skills_report = compute_skills_report(
+                ro_ledger,
+                since=since_ts,
+                source=skills_source,
+                extra_skill_observations=extra_skill_observations,
+                extra_skill_attempt_totals=extra_skill_attempt_totals,
+                extra_skill_evaluations=extra_skill_evaluations,
+            )
             if ledger.read_only:
                 return ([], None, None, {}, None, [], {}, [], skills_report, [], [])
             lanes = ledger.list_lanes(active_only=False)
@@ -2074,8 +2122,9 @@ def run_hq_tui(
                     last_fleet_snaps = fleet_snaps
                     if fleet_snaps:
                         snap = merge_beads_snapshots(snap, fleet_snaps)
-                    remote_lanes = [ln for rsnap in fleet_snaps if rsnap.ok for ln in rsnap.lanes]
-                    remote_tokens = [tok for rsnap in fleet_snaps if rsnap.ok for tok in rsnap.token_usage]
+                    remote_lanes, remote_tokens, remote_sk_obs, remote_sk_totals, remote_sk_evals = _extract_remote_fleet_records(
+                        fleet_snaps
+                    )
                     ledger_ok = True
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
@@ -2085,6 +2134,9 @@ def run_hq_tui(
                             skills_source,
                             extra_lanes=remote_lanes or None,
                             extra_token_usage=remote_tokens or None,
+                            extra_skill_observations=remote_sk_obs or None,
+                            extra_skill_attempt_totals=remote_sk_totals or None,
+                            extra_skill_evaluations=remote_sk_evals or None,
                         )
                     except Exception:
                         ledger_ok = False
@@ -2140,8 +2192,9 @@ def run_hq_tui(
                     last_full_refresh = time.monotonic()
                 elif do_stats:
                     force_stats.clear()
-                    remote_lanes = [ln for rsnap in last_fleet_snaps if rsnap.ok for ln in rsnap.lanes]
-                    remote_tokens = [tok for rsnap in last_fleet_snaps if rsnap.ok for tok in rsnap.token_usage]
+                    remote_lanes, remote_tokens, remote_sk_obs, remote_sk_totals, remote_sk_evals = _extract_remote_fleet_records(
+                        last_fleet_snaps
+                    )
                     ledger_ok = True
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
@@ -2151,6 +2204,9 @@ def run_hq_tui(
                             skills_source,
                             extra_lanes=remote_lanes or None,
                             extra_token_usage=remote_tokens or None,
+                            extra_skill_observations=remote_sk_obs or None,
+                            extra_skill_attempt_totals=remote_sk_totals or None,
+                            extra_skill_evaluations=remote_sk_evals or None,
                         )
                     except Exception:
                         ledger_ok = False
@@ -2300,6 +2356,7 @@ def run_skills_tui(
     initial_since: str | None = None,
     initial_source: str | None = None,
     source_fingerprint_fn: Callable[[], Any] | None = None,
+    fleet_snapshots_fn: Callable[[], Sequence[RemoteHostSnapshot]] | None = None,
 ) -> str:
     """Run the strictly read-only Skills TUI reusing HQ TUI."""
     return run_hq_tui(
@@ -2310,4 +2367,5 @@ def run_skills_tui(
         initial_tab="skills",
         initial_since=initial_since,
         initial_source=initial_source,
+        fleet_snapshots_fn=fleet_snapshots_fn,
     )

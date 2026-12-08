@@ -10,7 +10,18 @@ from typing import Any, Callable, Mapping, Sequence
 from .beads import BeadIssue
 from .dashboard import PIPELINE_STAGES, AttentionItem, collect_attention, is_lane_active, lane_pane_statuses, summarize_event
 from .fleet import DEFAULT_MAX_LANES, RemoteHostSnapshot, merge_beads_snapshots, resolve_fleet_max_lanes
-from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord, TokenUsageRecord
+from .ledger import (
+    AlertRecord,
+    EventRecord,
+    FactoryLedger,
+    LaneRecord,
+    ProactiveProposalRecord,
+    ReleaseRecord,
+    SkillAttemptTotalRecord,
+    SkillEvaluationRecord,
+    SkillObservationRecord,
+    TokenUsageRecord,
+)
 from .progress import ProgressSnapshot, resolve_lane_progress
 
 SCHEMA_VERSION = 1
@@ -219,6 +230,16 @@ def collect_hq_snapshot(
     stats_with_lanes_fn: Callable[[float | None, Sequence[LaneRecord]], Mapping[str, Any] | None] | None = None,
     stats_with_fleet_fn: Callable[[float | None, Sequence[LaneRecord], Sequence[TokenUsageRecord]], Mapping[str, Any] | None] | None = None,
     skills_fn: Callable[[float | None], Mapping[str, Any] | None] | None = None,
+    skills_with_fleet_fn: Callable[
+        [
+            float | None,
+            Sequence[SkillObservationRecord],
+            Sequence[SkillAttemptTotalRecord],
+            Sequence[SkillEvaluationRecord],
+        ],
+        Mapping[str, Any] | None,
+    ]
+    | None = None,
     gates_fn: Callable[[], Mapping[str, bool]] | None = None,
     agents_fn: Callable[[], tuple[Mapping[str, str], bool, str]] | None = None,
     fleet_snapshots_fn: Callable[[], Sequence[RemoteHostSnapshot]] | None = None,
@@ -269,6 +290,9 @@ def collect_hq_snapshot(
     fleet_snaps: list[RemoteHostSnapshot] = []
     remote_lanes: list[LaneRecord] = []
     remote_token_usage: list[TokenUsageRecord] = []
+    remote_skill_observations: list[SkillObservationRecord] = []
+    remote_skill_attempt_totals: list[SkillAttemptTotalRecord] = []
+    remote_skill_evaluations: list[SkillEvaluationRecord] = []
     if fleet_snapshots_fn is not None:
         fleet_snaps = list(_try("fleet", lambda: list(fleet_snapshots_fn() or []), []))
         if fleet_snaps:
@@ -279,6 +303,9 @@ def collect_hq_snapshot(
                     continue
                 remote_lanes.extend(rsnap.lanes)
                 remote_token_usage.extend(rsnap.token_usage)
+                remote_skill_observations.extend(rsnap.skill_observations)
+                remote_skill_attempt_totals.extend(rsnap.skill_attempt_totals)
+                remote_skill_evaluations.extend(rsnap.skill_evaluations)
                 lanes.extend(rsnap.lanes)
                 releases.extend(rsnap.releases)
                 alerts.extend(rsnap.open_alerts)
@@ -296,7 +323,19 @@ def collect_hq_snapshot(
         stats_report = _try("stats", lambda: stats_fn(since_ts), None)
     else:
         stats_report = None
-    skills_report = _try("skills", lambda: skills_fn(since_ts), None) if skills_fn is not None else None
+    if skills_with_fleet_fn is not None:
+        skills_report = _try(
+            "skills",
+            lambda: skills_with_fleet_fn(
+                since_ts,
+                remote_skill_observations,
+                remote_skill_attempt_totals,
+                remote_skill_evaluations,
+            ),
+            None,
+        )
+    else:
+        skills_report = _try("skills", lambda: skills_fn(since_ts), None) if skills_fn is not None else None
     proactive_summary = _try("proactive", lambda: proactive_fn(fleet_snaps), None) if proactive_fn is not None else None
 
     effective_max_lanes = resolve_fleet_max_lanes(

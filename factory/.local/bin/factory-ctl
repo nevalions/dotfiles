@@ -119,7 +119,14 @@ from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.hq_snapshot import collect_hq_snapshot  # noqa: E402
 from lib.hq_tui import TABS as HQ_TABS, _live_terminal_size, run_hq_tui, run_skills_tui  # noqa: E402
 from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
-from lib.ledger import FactoryLedger, LaneRecord, TokenUsageRecord  # noqa: E402
+from lib.ledger import (  # noqa: E402
+    FactoryLedger,
+    LaneRecord,
+    SkillAttemptTotalRecord,
+    SkillEvaluationRecord,
+    SkillObservationRecord,
+    TokenUsageRecord,
+)
 from lib.progress import (  # noqa: E402
     DEFAULT_HEARTBEAT_TTL_SECONDS,
     parse_ansible_rolling_log,
@@ -144,7 +151,12 @@ from lib.skills_inventory import (  # noqa: E402
 )
 from lib.skills_report import compute_skills_report, render_skills_table  # noqa: E402
 from lib.stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_stats  # noqa: E402
-from lib.telemetry import DEFAULT_AGY_BRAIN_DIR, collect_lane_skill_usage, sync_incremental_tokens  # noqa: E402
+from lib.telemetry import (  # noqa: E402
+    DEFAULT_AGY_BRAIN_DIR,
+    collect_lane_skill_usage,
+    sync_incremental_skills,
+    sync_incremental_tokens,
+)
 from lib.wiki_hub import (  # noqa: E402
     VALID_WIKI_MODES,
     WikiHubConfig,
@@ -868,6 +880,25 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
             extra_token_usage=extra_token_usage or None,
         )
 
+    def _skills_with_fleet(
+        since_ts: float | None,
+        extra_skill_observations: Sequence[SkillObservationRecord],
+        extra_skill_attempt_totals: Sequence[SkillAttemptTotalRecord],
+        extra_skill_evaluations: Sequence[SkillEvaluationRecord],
+    ) -> dict:
+        if sync_mode:
+            sync_incremental_skills(
+                ledger,
+                agy_brain_dir=DEFAULT_AGY_BRAIN_DIR,
+            )
+        return compute_skills_report(
+            ro_ledger,
+            since=since_ts,
+            extra_skill_observations=extra_skill_observations or None,
+            extra_skill_attempt_totals=extra_skill_attempt_totals or None,
+            extra_skill_evaluations=extra_skill_evaluations or None,
+        )
+
     fleet_snaps_fn = (
         (lambda: collect_fleet_snapshots(fleet_cfg, include_beads=True))
         if (fleet_cfg.is_master() and not local_only)
@@ -913,7 +944,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         ledger=ledger,
         since=args.since,
         stats_with_fleet_fn=None if args.no_stats else _stats_with_fleet,
-        skills_fn=None if args.no_skills else (lambda since_ts: compute_skills_report(ro_ledger, since=since_ts)),
+        skills_with_fleet_fn=None if args.no_skills else _skills_with_fleet,
         gates_fn=load_gate_modes,
         agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend)),
         fleet_snapshots_fn=fleet_snaps_fn,
@@ -1578,12 +1609,33 @@ def cmd_graphs(args: argparse.Namespace) -> int:
     )
 
 
+def _collect_remote_skill_records(
+    fleet_cfg: Any,
+) -> tuple[list[SkillObservationRecord], list[SkillAttemptTotalRecord], list[SkillEvaluationRecord]]:
+    extra_obs: list[SkillObservationRecord] = []
+    extra_totals: list[SkillAttemptTotalRecord] = []
+    extra_evals: list[SkillEvaluationRecord] = []
+    if fleet_cfg.is_master():
+        try:
+            for snap in collect_fleet_snapshots(fleet_cfg, include_beads=False):
+                if snap.ok:
+                    extra_obs.extend(snap.skill_observations)
+                    extra_totals.extend(snap.skill_attempt_totals)
+                    extra_evals.extend(snap.skill_evaluations)
+        except Exception:
+            return ([], [], [])
+    return (extra_obs, extra_totals, extra_evals)
+
+
 def cmd_skills(args: argparse.Namespace) -> int:
     db_path = Path(args.db) if getattr(args, "db", None) else None
     sub = args.skills_cmd
+    fleet_cfg = load_fleet_config()
+    use_fleet = fleet_cfg.is_master() and not bool(getattr(args, "local", False))
 
     if sub == "report":
         ro_ledger = FactoryLedger(db_path=db_path, read_only=True)
+        extra_obs, extra_totals, extra_evals = _collect_remote_skill_records(fleet_cfg) if use_fleet else ([], [], [])
         report = compute_skills_report(
             ro_ledger,
             since=args.since,
@@ -1593,6 +1645,9 @@ def cmd_skills(args: argparse.Namespace) -> int:
             model=args.model,
             role=args.role,
             source=args.source,
+            extra_skill_observations=extra_obs or None,
+            extra_skill_attempt_totals=extra_totals or None,
+            extra_skill_evaluations=extra_evals or None,
         )
         if args.json:
             print(json.dumps(report, indent=2))
@@ -1602,6 +1657,11 @@ def cmd_skills(args: argparse.Namespace) -> int:
         return 0
 
     if sub == "tui":
+        fleet_snaps_fn = (
+            (lambda: collect_fleet_snapshots(fleet_cfg, include_beads=False))
+            if use_fleet
+            else None
+        )
         if not args.plain and sys.stdin.isatty() and sys.stdout.isatty():
             try:
                 outcome = run_skills_tui(
@@ -1610,6 +1670,7 @@ def cmd_skills(args: argparse.Namespace) -> int:
                     initial_since=args.since,
                     initial_source=args.source,
                     source_fingerprint_fn=_source_fingerprint,
+                    fleet_snapshots_fn=fleet_snaps_fn,
                 )
                 if outcome == "reload":
                     os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
@@ -1617,7 +1678,15 @@ def cmd_skills(args: argparse.Namespace) -> int:
             except curses.error:
                 pass
         ro_ledger = FactoryLedger(db_path=db_path, read_only=True)
-        report = compute_skills_report(ro_ledger, since=args.since, source=args.source)
+        extra_obs, extra_totals, extra_evals = _collect_remote_skill_records(fleet_cfg) if use_fleet else ([], [], [])
+        report = compute_skills_report(
+            ro_ledger,
+            since=args.since,
+            source=args.source,
+            extra_skill_observations=extra_obs or None,
+            extra_skill_attempt_totals=extra_totals or None,
+            extra_skill_evaluations=extra_evals or None,
+        )
         width = _live_terminal_size((100, 24)).columns if sys.stdout.isatty() else 100
         print(render_skills_table(report, width=max(40, width)))
         return 0
@@ -2082,6 +2151,12 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             agy_brain_dir=ctl.agy_brain_dir,
             herdr_agents=herdr_agents,
         )
+        if not bool(getattr(args, "no_skills", False)):
+            sync_incremental_skills(
+                ctl.ledger,
+                agy_brain_dir=ctl.agy_brain_dir,
+                herdr_agents=herdr_agents,
+            )
         pending_packets = ctl._collect_pending_ceo_packets()
         snap = build_local_snapshot(
             ctl.ledger,
@@ -2089,6 +2164,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             agent_statuses=statuses,
             pending_ceo_packets=pending_packets,
             include_beads=not bool(args.no_beads),
+            include_skills=not bool(getattr(args, "no_skills", False)),
             watch_running=is_watch_running(ctl.ledger.db_path),
             max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=cfg),
         )
@@ -3056,6 +3132,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk_rep.add_argument("--model", help="Filter by model")
     p_sk_rep.add_argument("--role", help="Filter by role")
     p_sk_rep.add_argument("--source", choices=("all", "live", "eval", "fixture"), default="all")
+    p_sk_rep.add_argument("--local", action="store_true", help="Ignore remote fleet workers on Master HQ")
     p_sk_rep.add_argument("--width", type=int, default=None)
     p_sk_rep.add_argument("--json", action="store_true")
     p_sk_rep.set_defaults(func=cmd_skills)
@@ -3063,6 +3140,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk_tui = sk_sub.add_parser("tui", help="Launch strictly read-only Skills TUI")
     p_sk_tui.add_argument("--since", help="Initial time window")
     p_sk_tui.add_argument("--source", choices=("all", "live", "eval", "fixture"), default="all")
+    p_sk_tui.add_argument("--local", action="store_true", help="Ignore remote fleet workers on Master HQ")
     p_sk_tui.add_argument("--interval", type=float, default=15.0)
     p_sk_tui.add_argument("--plain", action="store_true")
     p_sk_tui.set_defaults(func=cmd_skills)
@@ -3144,6 +3222,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_sn = fl_sub.add_parser("snapshot", help="Emit JSON snapshot of this host for Master HQ federation")
     p_fl_sn.add_argument("--json", action="store_true", default=True)
     p_fl_sn.add_argument("--no-beads", action="store_true", help="Omit local beads scan")
+    p_fl_sn.add_argument("--no-skills", action="store_true", help="Omit local skill telemetry")
     p_fl_sn.add_argument("--config", default=None, help="Override path to fleet.json")
     p_fl_sn.set_defaults(func=cmd_fleet)
 

@@ -8050,9 +8050,130 @@ class TestSkillTranscriptObserverAndPrivacy(unittest.TestCase):
                 ledger.update_lane(lane.lane_id, status=st)
                 self.assertEqual(_lane_skill_outcome(ledger.get_lane(lane.lane_id)), expected)
 
-            ctl = FactoryController(ledger=ledger, herdr=FakeHerdr(), dry_run=True)
-            ctl._collect_lane_tokens_best_effort(ledger.get_lane(lane.lane_id))
+            import lib.skills_inventory as skills_inv_mod
+
+            missing_cfg = root / "missing-skills.json"
+            clean_env = {k: v for k, v in os.environ.items() if k != "FACTORY_SKILL_TELEMETRY"}
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                skills_inv_mod, "DEFAULT_SKILLS_CONFIG_PATH", missing_cfg
+            ):
+                ctl = FactoryController(ledger=ledger, herdr=FakeHerdr(), dry_run=True)
+                ctl._collect_lane_tokens_best_effort(ledger.get_lane(lane.lane_id))
             self.assertEqual(ledger.list_skill_observations(), [])
+
+    def test_sync_incremental_skills_scans_unrecorded_and_active_only(self) -> None:
+        from lib.telemetry import sync_incremental_skills
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "repo"
+            ws1 = root / "wt1"
+            ws2 = root / "wt2"
+            brain = root / "brain"
+            cfg_off = root / "skills-off.json"
+            cfg_on = root / "skills-on.json"
+            cfg_off.write_text(json.dumps({"schema_version": 1, "enabled": False}), encoding="utf-8")
+            cfg_on.write_text(json.dumps({"schema_version": 1, "enabled": True}), encoding="utf-8")
+            for d in (home, repo, ws1, ws2, brain):
+                d.mkdir(parents=True, exist_ok=True)
+            (repo / ".git").mkdir()
+
+            sk_dir = ws2 / ".agents" / "skills" / "demo-skill"
+            sk_dir.mkdir(parents=True)
+            sk_md = sk_dir / "SKILL.md"
+            sk_md.write_text("---\nname: demo-skill\ndescription: Demo.\n---\n", encoding="utf-8")
+
+            sid_active = "conv-active-1"
+            log_active = brain / sid_active / ".system_generated" / "logs" / "transcript.jsonl"
+            log_active.parent.mkdir(parents=True)
+            log_active.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium", "tool_calls": [{"name": "read_file", "args": {"Path": str(sk_md)}}]}),
+                        json.dumps({"type": "GENERIC", "status": "DONE", "content": "ok"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            ledger = FactoryLedger(db_path=root / "state.db")
+            ln_done = ledger.create_lane(
+                lane_id="lane-done-1",
+                issue_id="demo-1",
+                repo_root=str(repo),
+                repo_name="repo",
+                worktree_path=str(ws1),
+                branch="task/1",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=1,
+                builder_model="gemini-4-hydrogen-medium",
+                build_pane="p1",
+            )
+            ledger.update_lane(ln_done.lane_id, status="CLEANED")
+            ln_active = ledger.create_lane(
+                lane_id="lane-active-1",
+                issue_id="demo-2",
+                repo_root=str(repo),
+                repo_name="repo",
+                worktree_path=str(ws2),
+                branch="task/2",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=1,
+                builder_model="gemini-4-hydrogen-medium",
+                build_pane="p2",
+            )
+            agents = [{"name": "build-lane-active-1", "pane_id": "p2", "agent_session": {"kind": "id", "value": sid_active}}]
+
+            clean_env = {k: v for k, v in os.environ.items() if k != "FACTORY_SKILL_TELEMETRY"}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                self.assertEqual(
+                    sync_incremental_skills(ledger, agy_brain_dir=brain, herdr_agents=agents, skills_config_path=cfg_off, home_dir=home),
+                    0,
+                )
+                written = sync_incremental_skills(
+                    ledger,
+                    agy_brain_dir=brain,
+                    herdr_agents=agents,
+                    skills_config_path=cfg_on,
+                    home_dir=home,
+                )
+                self.assertGreater(written, 0)
+                self.assertEqual(len(ledger.list_skill_attempt_totals()), 2)
+
+                with mock.patch("lib.telemetry.collect_lane_skill_usage", return_value=0) as m_col:
+                    sync_incremental_skills(
+                        ledger,
+                        agy_brain_dir=brain,
+                        herdr_agents=agents,
+                        skills_config_path=cfg_on,
+                        home_dir=home,
+                    )
+                called_lanes = [call.args[1].lane_id for call in m_col.call_args_list]
+                self.assertIn(ln_active.lane_id, called_lanes)
+                self.assertIn(ln_done.lane_id, called_lanes, "old unobserved done lane within window is rechecked")
+
+                with ledger._connect() as conn:
+                    conn.execute("UPDATE lanes SET updated_at = 0.0 WHERE lane_id = ?", (ln_done.lane_id,))
+                ln_done = ledger.get_lane(ln_done.lane_id)
+                with mock.patch("lib.telemetry.collect_lane_skill_usage", return_value=0) as m_col2:
+                    sync_incremental_skills(
+                        ledger,
+                        lanes=[ln_done, ln_active],
+                        agy_brain_dir=brain,
+                        herdr_agents=agents,
+                        skills_config_path=cfg_on,
+                        home_dir=home,
+                    )
+                called_lanes2 = [call.args[1].lane_id for call in m_col2.call_args_list]
+                self.assertEqual(called_lanes2, [ln_active.lane_id])
 
 
 class TestSkillReportMultiSkillAndTuiPty(unittest.TestCase):

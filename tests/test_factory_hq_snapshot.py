@@ -19,8 +19,20 @@ if str(FACTORY_CFG) not in sys.path:
 from lib.beads import BeadIssue  # noqa: E402
 from lib.fleet import RemoteHostSnapshot  # noqa: E402
 from lib.hq_snapshot import DESCRIPTION_LIMIT, build_hq_snapshot, collect_hq_snapshot  # noqa: E402
-from lib.ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord, TokenUsageRecord  # noqa: E402
+from lib.ledger import (  # noqa: E402
+    AlertRecord,
+    EventRecord,
+    FactoryLedger,
+    LaneRecord,
+    ProactiveProposalRecord,
+    ReleaseRecord,
+    SkillAttemptTotalRecord,
+    SkillEvaluationRecord,
+    SkillObservationRecord,
+    TokenUsageRecord,
+)
 from lib.progress import ProgressSnapshot  # noqa: E402
+from lib.skills_report import compute_skills_report  # noqa: E402
 from lib.stats import compute_stats  # noqa: E402
 
 NOW = 10_000.0
@@ -368,6 +380,119 @@ class CollectHqSnapshotTests(unittest.TestCase):
         self.assertIn(al.alert_id, att_by_id)
         self.assertEqual(snap["proactive"]["pending_proposals"], 2)
         self.assertEqual(len(snap["proactive_proposals"]), 2)
+
+    def test_collect_hq_snapshot_merges_fleet_skills_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "skills-master.db")
+            remote_snap = RemoteHostSnapshot(
+                machine="archlinux",
+                state="connected",
+                ok=True,
+                role="worker",
+                host_name="archlinux",
+                ts=NOW,
+                skill_observations=[
+                    SkillObservationRecord(
+                        id=1,
+                        task_hash="archlinux:t1",
+                        run_id="archlinux:r1",
+                        attempt_id="archlinux:a1",
+                        retry_round=0,
+                        source="live",
+                        runtime="agy",
+                        role="build",
+                        model="gemini-4-hydrogen-medium",
+                        effort="",
+                        session_hash="s1",
+                        parent_session_hash="",
+                        skill_id="beads",
+                        skill_revision="rev1",
+                        skill_tier="global",
+                        evidence_kind="loaded",
+                        measurement_status="observed",
+                        read_count=2,
+                        outcome="pass",
+                        elapsed_ms=1000,
+                        tool_calls=4,
+                        input_tokens=150,
+                        cache_read_tokens=50,
+                        cache_write_tokens=0,
+                        output_tokens=40,
+                        reasoning_tokens=0,
+                        recorded_at=NOW - 10,
+                    )
+                ],
+                skill_attempt_totals=[
+                    SkillAttemptTotalRecord(
+                        attempt_id="archlinux:a1",
+                        task_hash="archlinux:t1",
+                        run_id="archlinux:r1",
+                        retry_round=0,
+                        source="live",
+                        runtime="agy",
+                        role="build",
+                        model="gemini-4-hydrogen-medium",
+                        effort="",
+                        measurement_status="observed",
+                        outcome="pass",
+                        elapsed_ms=1000,
+                        tool_calls=4,
+                        input_tokens=150,
+                        cache_read_tokens=50,
+                        cache_write_tokens=0,
+                        output_tokens=40,
+                        reasoning_tokens=0,
+                        recorded_at=NOW - 10,
+                    )
+                ],
+                skill_evaluations=[
+                    SkillEvaluationRecord(
+                        eval_id="archlinux:e1",
+                        tier=1,
+                        source="eval",
+                        skill_id="beads",
+                        skill_revision="rev1",
+                        peer_skill_id="",
+                        peer_skill_revision="",
+                        runtime="offline",
+                        model="",
+                        effort="",
+                        method="static",
+                        status="ok",
+                        blocked_reason="",
+                        verdict="pass",
+                        sample_size=1,
+                        pass_delta_pp=None,
+                        median_elapsed_delta_ms=None,
+                        median_token_delta=None,
+                        disagreement_count=0,
+                        expected_loads=0,
+                        missed_loads=0,
+                        unexpected_loads=0,
+                        explicit_loads=0,
+                        deterministic_pass=True,
+                        rubric_verdict="",
+                        metrics={"finding_codes": []},
+                        recorded_at=NOW - 5,
+                    )
+                ],
+            )
+            snap = collect_hq_snapshot(
+                beads_fn=lambda: {"repos_scanned": 0, "repos_with_beads": 0, "repo_paths": [], "status_counts": {}, "errors": {}, "issues": []},
+                ledger=ledger,
+                skills_with_fleet_fn=lambda since_ts, ex_obs, ex_tot, ex_ev: compute_skills_report(
+                    ledger,
+                    since=since_ts,
+                    extra_skill_observations=ex_obs,
+                    extra_skill_attempt_totals=ex_tot,
+                    extra_skill_evaluations=ex_ev,
+                ),
+                fleet_snapshots_fn=lambda: [remote_snap],
+            )
+        self.assertEqual(snap["skills"]["totals"]["distinct_attempts"], 1)
+        self.assertEqual(snap["skills"]["skills"][0]["skill_id"], "beads")
+        self.assertEqual(snap["skills"]["skills"][0]["observed_loads"], 1)
+        self.assertEqual(snap["skills"]["skills"][0]["tier1"]["status"], "ok")
 
 
 if __name__ == "__main__":

@@ -26,7 +26,17 @@ from .beads import (
     sync_local_beads_repos,
 )
 from .herdr_backends import HerdrError, run_cli
-from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord, TokenUsageRecord
+from .ledger import (
+    AlertRecord,
+    EventRecord,
+    FactoryLedger,
+    LaneRecord,
+    ReleaseRecord,
+    SkillAttemptTotalRecord,
+    SkillEvaluationRecord,
+    SkillObservationRecord,
+    TokenUsageRecord,
+)
 from .progress import ProgressSnapshot, resolve_lane_progress
 from .wiki_hub import encode_delta_b64
 
@@ -143,6 +153,9 @@ class RemoteHostSnapshot:
     watch_running: bool | None = None
     max_lanes: int | None = None
     token_usage: list[TokenUsageRecord] = field(default_factory=list)
+    skill_observations: list[SkillObservationRecord] = field(default_factory=list)
+    skill_attempt_totals: list[SkillAttemptTotalRecord] = field(default_factory=list)
+    skill_evaluations: list[SkillEvaluationRecord] = field(default_factory=list)
 
     def summary_dict(self) -> dict[str, Any]:
         active_lanes = sum(1 for ln in self.lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
@@ -631,6 +644,110 @@ def _token_usage_from_dict(raw: Mapping[str, Any], *, machine: str) -> TokenUsag
     )
 
 
+def _opt_int(raw: Any) -> int | None:
+    return int(raw) if raw is not None else None
+
+
+def _opt_float(raw: Any) -> float | None:
+    return float(raw) if raw is not None else None
+
+
+def _skill_observation_from_dict(raw: Mapping[str, Any], *, machine: str) -> SkillObservationRecord:
+    raw_attempt = str(raw.get("attempt_id") or "")
+    raw_task = str(raw.get("task_hash") or "")
+    raw_run = str(raw.get("run_id") or "")
+    return SkillObservationRecord(
+        id=int(raw.get("id") or 0),
+        task_hash=qualify_machine_key(machine, raw_task) if raw_task else "",
+        run_id=qualify_machine_key(machine, raw_run) if raw_run else "",
+        attempt_id=qualify_machine_key(machine, raw_attempt) if raw_attempt else "",
+        retry_round=int(raw.get("retry_round") or 0),
+        source=str(raw.get("source") or "live"),
+        runtime=str(raw.get("runtime") or "unknown"),
+        role=str(raw.get("role") or "unknown"),
+        model=str(raw.get("model") or "unknown"),
+        effort=str(raw.get("effort") or ""),
+        session_hash=str(raw.get("session_hash") or ""),
+        parent_session_hash=str(raw.get("parent_session_hash") or ""),
+        skill_id=str(raw.get("skill_id") or ""),
+        skill_revision=str(raw.get("skill_revision") or ""),
+        skill_tier=str(raw.get("skill_tier") or ""),
+        evidence_kind=str(raw.get("evidence_kind") or "loaded"),
+        measurement_status=str(raw.get("measurement_status") or "observed"),
+        read_count=int(raw.get("read_count") or 0),
+        outcome=str(raw.get("outcome") or "unknown"),
+        elapsed_ms=_opt_int(raw.get("elapsed_ms")),
+        tool_calls=_opt_int(raw.get("tool_calls")),
+        input_tokens=_opt_int(raw.get("input_tokens")),
+        cache_read_tokens=_opt_int(raw.get("cache_read_tokens")),
+        cache_write_tokens=_opt_int(raw.get("cache_write_tokens")),
+        output_tokens=_opt_int(raw.get("output_tokens")),
+        reasoning_tokens=_opt_int(raw.get("reasoning_tokens")),
+        recorded_at=float(raw.get("recorded_at") or 0.0),
+    )
+
+
+def _skill_attempt_total_from_dict(raw: Mapping[str, Any], *, machine: str) -> SkillAttemptTotalRecord:
+    raw_attempt = str(raw.get("attempt_id") or "")
+    raw_task = str(raw.get("task_hash") or "")
+    raw_run = str(raw.get("run_id") or "")
+    return SkillAttemptTotalRecord(
+        attempt_id=qualify_machine_key(machine, raw_attempt) if raw_attempt else "",
+        task_hash=qualify_machine_key(machine, raw_task) if raw_task else "",
+        run_id=qualify_machine_key(machine, raw_run) if raw_run else "",
+        retry_round=int(raw.get("retry_round") or 0),
+        source=str(raw.get("source") or "live"),
+        runtime=str(raw.get("runtime") or "unknown"),
+        role=str(raw.get("role") or "unknown"),
+        model=str(raw.get("model") or "unknown"),
+        effort=str(raw.get("effort") or ""),
+        measurement_status=str(raw.get("measurement_status") or "observed"),
+        outcome=str(raw.get("outcome") or "unknown"),
+        elapsed_ms=_opt_int(raw.get("elapsed_ms")),
+        tool_calls=_opt_int(raw.get("tool_calls")),
+        input_tokens=_opt_int(raw.get("input_tokens")),
+        cache_read_tokens=_opt_int(raw.get("cache_read_tokens")),
+        cache_write_tokens=_opt_int(raw.get("cache_write_tokens")),
+        output_tokens=_opt_int(raw.get("output_tokens")),
+        reasoning_tokens=_opt_int(raw.get("reasoning_tokens")),
+        recorded_at=float(raw.get("recorded_at") or 0.0),
+    )
+
+
+def _skill_evaluation_from_dict(raw: Mapping[str, Any], *, machine: str) -> SkillEvaluationRecord:
+    raw_id = str(raw.get("eval_id") or "")
+    det_raw = raw.get("deterministic_pass")
+    return SkillEvaluationRecord(
+        eval_id=qualify_machine_key(machine, raw_id) if raw_id else "",
+        tier=int(raw.get("tier") or 1),
+        source=str(raw.get("source") or "eval"),
+        skill_id=str(raw.get("skill_id") or ""),
+        skill_revision=str(raw.get("skill_revision") or ""),
+        peer_skill_id=str(raw.get("peer_skill_id") or ""),
+        peer_skill_revision=str(raw.get("peer_skill_revision") or ""),
+        runtime=str(raw.get("runtime") or "agy"),
+        model=str(raw.get("model") or ""),
+        effort=str(raw.get("effort") or ""),
+        method=str(raw.get("method") or ""),
+        status=str(raw.get("status") or "ok"),
+        blocked_reason=str(raw.get("blocked_reason") or ""),
+        verdict=str(raw.get("verdict") or ""),
+        sample_size=int(raw.get("sample_size") or 0),
+        pass_delta_pp=_opt_float(raw.get("pass_delta_pp")),
+        median_elapsed_delta_ms=_opt_float(raw.get("median_elapsed_delta_ms")),
+        median_token_delta=_opt_float(raw.get("median_token_delta")),
+        disagreement_count=int(raw.get("disagreement_count") or 0),
+        expected_loads=int(raw.get("expected_loads") or 0),
+        missed_loads=int(raw.get("missed_loads") or 0),
+        unexpected_loads=int(raw.get("unexpected_loads") or 0),
+        explicit_loads=int(raw.get("explicit_loads") or 0),
+        deterministic_pass=None if det_raw is None else bool(det_raw),
+        rubric_verdict=str(raw.get("rubric_verdict") or ""),
+        metrics=dict(raw.get("metrics") or {}) if isinstance(raw.get("metrics"), Mapping) else {},
+        recorded_at=float(raw.get("recorded_at") or 0.0),
+    )
+
+
 def _bead_from_dict(raw: Mapping[str, Any], *, machine: str) -> BeadIssue:
     repo = str(raw.get("repo") or "")
     repo_path = str(raw.get("repo_path") or "")
@@ -690,6 +807,7 @@ def build_local_snapshot(
     pending_ceo_packets: Sequence[Mapping[str, Any]] = (),
     include_beads: bool = True,
     include_tokens: bool = True,
+    include_skills: bool = True,
     beads_repos: Sequence[Path] | None = None,
     auto_spawn_label: str = "auto-factory",
     labeled_reader: Callable[[str | Path, str], list[BeadIssue]] | None = None,
@@ -710,6 +828,9 @@ def build_local_snapshot(
     ]
     wiki_queue = ledger.wiki_queue_summary()
     token_usage = [t.to_dict() for t in ledger.list_token_usage()] if include_tokens else []
+    skill_observations = [r.to_dict() for r in ledger.list_skill_observations()] if include_skills else []
+    skill_attempt_totals = [r.to_dict() for r in ledger.list_skill_attempt_totals()] if include_skills else []
+    skill_evaluations = [r.to_dict() for r in ledger.list_skill_evaluations()] if include_skills else []
 
     progress_out: dict[str, dict[str, Any]] = {}
     for ln in lanes:
@@ -775,6 +896,9 @@ def build_local_snapshot(
         "watch_running": watch_running,
         "max_lanes": resolve_max_lanes(max_lanes, fleet_config=active_cfg),
         "token_usage": token_usage,
+        "skill_observations": skill_observations,
+        "skill_attempt_totals": skill_attempt_totals,
+        "skill_evaluations": skill_evaluations,
         "beads_snapshot": beads_payload,
     }
 
@@ -804,6 +928,21 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
     token_usage = [
         _token_usage_from_dict(item, machine=machine)
         for item in (payload.get("token_usage") or [])
+        if isinstance(item, Mapping)
+    ]
+    skill_observations = [
+        _skill_observation_from_dict(item, machine=machine)
+        for item in (payload.get("skill_observations") or [])
+        if isinstance(item, Mapping)
+    ]
+    skill_attempt_totals = [
+        _skill_attempt_total_from_dict(item, machine=machine)
+        for item in (payload.get("skill_attempt_totals") or [])
+        if isinstance(item, Mapping)
+    ]
+    skill_evaluations = [
+        _skill_evaluation_from_dict(item, machine=machine)
+        for item in (payload.get("skill_evaluations") or [])
         if isinstance(item, Mapping)
     ]
 
@@ -900,6 +1039,9 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         watch_running=bool(raw_watch) if isinstance(raw_watch, bool) else None,
         max_lanes=_parse_positive_int(payload.get("max_lanes")),
         token_usage=token_usage,
+        skill_observations=skill_observations,
+        skill_attempt_totals=skill_attempt_totals,
+        skill_evaluations=skill_evaluations,
     )
 
 
@@ -907,6 +1049,7 @@ def collect_fleet_snapshots(
     cfg: FleetConfig,
     *,
     include_beads: bool = True,
+    include_skills: bool = True,
     hc_binary: str = "hc",
     remote_factory_bin: str = "factory-ctl",
     machines_override: Sequence[FleetMachine] | None = None,
@@ -925,6 +1068,8 @@ def collect_fleet_snapshots(
     snapshot_argv = ["fleet", "snapshot", "--json"]
     if not include_beads:
         snapshot_argv.append("--no-beads")
+    if not include_skills:
+        snapshot_argv.append("--no-skills")
 
     def _poll_one(m: FleetMachine) -> RemoteHostSnapshot:
         if not m.connected:

@@ -240,6 +240,37 @@ def _summarize_tier(evals: Sequence[SkillEvaluationRecord], *, tier: int = 0) ->
     return summary
 
 
+def _filter_extra_skill_records(
+    rows: Sequence[Any],
+    *,
+    since_ts: float | None = None,
+    skill: str | None = None,
+    revision: str | None = None,
+    runtime: str | None = None,
+    model: str | None = None,
+    role: str | None = None,
+    source: str | None = None,
+) -> list[Any]:
+    out: list[Any] = []
+    for r in rows:
+        if since_ts is not None and r.recorded_at < since_ts:
+            continue
+        if skill is not None and getattr(r, "skill_id", None) != skill:
+            continue
+        if revision is not None and getattr(r, "skill_revision", None) != revision:
+            continue
+        if runtime is not None and r.runtime != runtime:
+            continue
+        if model is not None and r.model != model:
+            continue
+        if role is not None and getattr(r, "role", None) != role:
+            continue
+        if source is not None and source != "all" and r.source != source:
+            continue
+        out.append(r)
+    return out
+
+
 def compute_skills_report(
     ledger: FactoryLedger,
     *,
@@ -252,37 +283,84 @@ def compute_skills_report(
     source: str | None = None,
     config_path: Path | str | None = None,
     now: float | None = None,
+    extra_skill_observations: Sequence[SkillObservationRecord] | None = None,
+    extra_skill_attempt_totals: Sequence[SkillAttemptTotalRecord] | None = None,
+    extra_skill_evaluations: Sequence[SkillEvaluationRecord] | None = None,
 ) -> dict[str, Any]:
-    """Build a strictly read-only skills report from state.db."""
+    """Build a strictly read-only skills report from state.db plus optional fleet records."""
     now_ts = float(now if now is not None else time.time())
     since_ts = float(since) if isinstance(since, (int, float)) else parse_since(since, now=now_ts)
     cfg = load_skills_config(config_path)
     thresholds = cfg.get("thresholds") or {}
 
-    obs_rows = ledger.list_skill_observations(
-        since=since_ts,
-        skill_id=skill,
-        skill_revision=revision,
-        runtime=runtime,
-        model=model,
-        role=role,
-        source=source,
+    obs_rows = list(
+        ledger.list_skill_observations(
+            since=since_ts,
+            skill_id=skill,
+            skill_revision=revision,
+            runtime=runtime,
+            model=model,
+            role=role,
+            source=source,
+        )
     )
-    total_rows = ledger.list_skill_attempt_totals(
-        since=since_ts,
-        runtime=runtime,
-        model=model,
-        role=role,
-        source=source,
+    total_rows = list(
+        ledger.list_skill_attempt_totals(
+            since=since_ts,
+            runtime=runtime,
+            model=model,
+            role=role,
+            source=source,
+        )
     )
-    eval_rows = ledger.list_skill_evaluations(
-        since=since_ts,
-        skill_id=skill,
-        skill_revision=revision,
-        runtime=runtime,
-        model=model,
-        source=source,
+    eval_rows = list(
+        ledger.list_skill_evaluations(
+            since=since_ts,
+            skill_id=skill,
+            skill_revision=revision,
+            runtime=runtime,
+            model=model,
+            source=source,
+        )
     )
+
+    if extra_skill_observations:
+        obs_rows.extend(
+            _filter_extra_skill_records(
+                extra_skill_observations,
+                since_ts=since_ts,
+                skill=skill,
+                revision=revision,
+                runtime=runtime,
+                model=model,
+                role=role,
+                source=source,
+            )
+        )
+    if extra_skill_attempt_totals:
+        total_rows.extend(
+            _filter_extra_skill_records(
+                extra_skill_attempt_totals,
+                since_ts=since_ts,
+                runtime=runtime,
+                model=model,
+                role=role,
+                source=source,
+            )
+        )
+    if extra_skill_evaluations:
+        eval_rows.extend(
+            _filter_extra_skill_records(
+                extra_skill_evaluations,
+                since_ts=since_ts,
+                skill=skill,
+                revision=revision,
+                runtime=runtime,
+                model=model,
+                source=source,
+            )
+        )
+        eval_rows.sort(key=lambda r: (r.recorded_at, r.eval_id))
 
     if skill is not None or revision is not None:
         matching_attempts = {r.attempt_id for r in obs_rows}

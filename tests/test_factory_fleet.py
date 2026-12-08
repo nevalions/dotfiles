@@ -3420,6 +3420,140 @@ class TestProactiveReleaseAlerts(unittest.TestCase):
         self.assertEqual(hq["kpis"]["active_lanes"], 6)
         self.assertEqual(hq["kpis"]["max_lanes"], 6)
 
+    def test_build_and_deserialize_federated_skills_snapshot(self) -> None:
+        from lib.hq_snapshot import collect_hq_snapshot
+        from lib.skills_report import compute_skills_report
+
+        worker_ledger = FactoryLedger(db_path=self.tmp_path / "sk-worker.db")
+        worker_ledger.upsert_skill_attempt_total(
+            attempt_id="att-shared-1",
+            task_hash="task-w-1",
+            run_id="run-w-1",
+            retry_round=0,
+            source="live",
+            runtime="agy",
+            role="build",
+            model="gemini-4-hydrogen-medium",
+            measurement_status="observed",
+            outcome="pass",
+            elapsed_ms=2000,
+            tool_calls=5,
+            input_tokens=400,
+            output_tokens=100,
+        )
+        worker_ledger.upsert_skill_observation(
+            task_hash="task-w-1",
+            attempt_id="att-shared-1",
+            run_id="run-w-1",
+            source="live",
+            runtime="agy",
+            role="build",
+            model="gemini-4-hydrogen-medium",
+            session_hash="sess-w-1",
+            skill_id="check-agents",
+            skill_revision="revw1",
+            skill_tier="global",
+            evidence_kind="loaded",
+            read_count=2,
+            outcome="pass",
+            elapsed_ms=2000,
+            tool_calls=5,
+            input_tokens=400,
+            output_tokens=100,
+        )
+        worker_ledger.upsert_skill_evaluation(
+            eval_id="eval-shared-1",
+            tier=1,
+            source="eval",
+            skill_id="check-agents",
+            skill_revision="revw1",
+            runtime="agy",
+            model="gemini-4-hydrogen-medium",
+            status="ok",
+            verdict="pass",
+        )
+
+        raw_no_skills = build_local_snapshot(
+            worker_ledger,
+            cfg=FleetConfig(role="worker", host_name="archlinux", master="bay-claw"),
+            include_beads=False,
+            include_skills=False,
+        )
+        self.assertEqual(raw_no_skills["skill_observations"], [])
+        self.assertEqual(raw_no_skills["skill_attempt_totals"], [])
+        self.assertEqual(raw_no_skills["skill_evaluations"], [])
+
+        raw_snap = build_local_snapshot(
+            worker_ledger,
+            cfg=FleetConfig(role="worker", host_name="archlinux", master="bay-claw"),
+            include_beads=False,
+        )
+        self.assertEqual(len(raw_snap["skill_observations"]), 1)
+        self.assertEqual(len(raw_snap["skill_attempt_totals"]), 1)
+        self.assertEqual(len(raw_snap["skill_evaluations"]), 1)
+
+        remote_snap = deserialize_remote_snapshot("archlinux", raw_snap)
+        self.assertEqual(remote_snap.skill_observations[0].attempt_id, "archlinux:att-shared-1")
+        self.assertEqual(remote_snap.skill_attempt_totals[0].attempt_id, "archlinux:att-shared-1")
+        self.assertEqual(remote_snap.skill_evaluations[0].eval_id, "archlinux:eval-shared-1")
+
+        master_ledger = FactoryLedger(db_path=self.tmp_path / "sk-master.db")
+        master_ledger.upsert_skill_attempt_total(
+            attempt_id="att-shared-1",
+            task_hash="task-m-1",
+            run_id="run-m-1",
+            retry_round=0,
+            source="live",
+            runtime="agy",
+            role="build",
+            model="gemini-4-neon-high",
+            measurement_status="observed",
+            outcome="pass",
+            input_tokens=200,
+            output_tokens=50,
+        )
+        master_ledger.upsert_skill_observation(
+            task_hash="task-m-1",
+            attempt_id="att-shared-1",
+            run_id="run-m-1",
+            source="live",
+            runtime="agy",
+            role="build",
+            model="gemini-4-neon-high",
+            session_hash="sess-m-1",
+            skill_id="check-agents",
+            skill_revision="revw1",
+            skill_tier="global",
+            evidence_kind="loaded",
+            read_count=1,
+            outcome="pass",
+            input_tokens=200,
+            output_tokens=50,
+        )
+
+        hq = collect_hq_snapshot(
+            beads_fn=lambda: {"repos_scanned": 0, "repos_with_beads": 0, "issues": [], "status_counts": {}, "errors": {}},
+            ledger=master_ledger,
+            skills_with_fleet_fn=lambda since_ts, ex_obs, ex_tot, ex_ev: compute_skills_report(
+                master_ledger,
+                since=since_ts,
+                extra_skill_observations=ex_obs,
+                extra_skill_attempt_totals=ex_tot,
+                extra_skill_evaluations=ex_ev,
+            ),
+            fleet_snapshots_fn=lambda: [remote_snap],
+        )
+        sk_tot = hq["skills"]["totals"]
+        self.assertEqual(sk_tot["distinct_tasks"], 2)
+        self.assertEqual(sk_tot["distinct_attempts"], 2)
+        self.assertEqual(sk_tot["input_tokens"], 600)
+        self.assertEqual(sk_tot["output_tokens"], 150)
+        row = hq["skills"]["skills"][0]
+        self.assertEqual(row["skill_id"], "check-agents")
+        self.assertEqual(row["observed_loads"], 2)
+        self.assertEqual(row["total_reads"], 3)
+        self.assertEqual(row["tier1"]["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

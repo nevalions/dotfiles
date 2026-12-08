@@ -1338,3 +1338,72 @@ def collect_lane_skill_usage(
     except Exception:
         return written
     return written
+
+
+def sync_incremental_skills(
+    ledger: FactoryLedger,
+    *,
+    lanes: Sequence[LaneRecord] | None = None,
+    agy_brain_dir: Path | None = None,
+    herdr_agents: Sequence[Mapping[str, Any]] | None = None,
+    skills_config_path: Path | str | None = None,
+    home_dir: Path | str | None = None,
+    force: bool = False,
+    recent_unobserved_window_s: float = 86400.0,
+) -> int:
+    """Best-effort incremental skill sync for active, unsynced, or changed local lanes."""
+    if not force and not is_skill_telemetry_enabled(skills_config_path):
+        return 0
+    if ledger.read_only:
+        return 0
+    if agy_brain_dir is None or not Path(agy_brain_dir).is_dir():
+        return 0
+    try:
+        all_lanes = list(lanes) if lanes is not None else ledger.list_lanes(active_only=False)
+        existing_rows = ledger.list_skill_attempt_totals(source="live")
+    except Exception:
+        return 0
+
+    existing_by_attempt = {r.attempt_id: r for r in existing_rows if r.attempt_id}
+    skill_index_cache: dict[tuple[str, str], dict[str, Mapping[str, Any]]] = {}
+    now = time.time()
+    written = 0
+
+    for ln in all_lanes:
+        if getattr(ln, "machine", None):
+            continue
+        retry_round = max(0, int(ln.repair_rounds or 0))
+        attempt_id = _sha256_text(f"{ln.lane_id}:{retry_round}")[:16]
+        existing = existing_by_attempt.get(attempt_id)
+        is_active = ln.status not in ("DONE", "CLEANED", "CANCELLED")
+        recently_updated = (now - float(ln.updated_at or 0.0)) <= recent_unobserved_window_s
+        needs_sync = (
+            force
+            or is_active
+            or existing is None
+            or existing.outcome != _lane_skill_outcome(ln)
+            or (existing.measurement_status == "unobserved" and recently_updated)
+        )
+        if not needs_sync:
+            continue
+        try:
+            ws_dir = Path(ln.worktree_path) if ln.worktree_path and Path(ln.worktree_path).exists() else Path(ln.repo_root)
+            cache_key = (str(ws_dir), str(ln.repo_root or ""))
+            by_realpath = skill_index_cache.get(cache_key)
+            if by_realpath is None:
+                inv = discover_agy_skills(ws_dir, home_dir=home_dir, repo_root=ln.repo_root)
+                by_realpath = dict(inv["by_realpath"])
+                skill_index_cache[cache_key] = by_realpath
+            written += collect_lane_skill_usage(
+                ledger,
+                ln,
+                herdr_agents=herdr_agents,
+                agy_brain_dir=agy_brain_dir,
+                skills_config_path=skills_config_path,
+                force=force,
+                home_dir=home_dir,
+                skill_index_by_realpath=by_realpath,
+            )
+        except Exception:
+            pass
+    return written
