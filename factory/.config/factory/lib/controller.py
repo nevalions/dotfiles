@@ -122,6 +122,58 @@ HERDR_APP_DENY_RULES: tuple[str, ...] = (
     "command(herdr-app do window.close)",
 )
 
+KUBECTL_READONLY_ALLOW_RULES: tuple[str, ...] = (
+    "command(kubectl kustomize)",
+    "command(kubectl get)",
+    "command(kubectl describe)",
+    "command(kubectl logs)",
+    "command(kubectl explain)",
+    "command(kubectl diff)",
+    "command(kubectl top)",
+    "command(kubectl version)",
+    "command(kubectl api-resources)",
+    "command(kubectl cluster-info)",
+    "command(kubectl events)",
+    "command(kubectl config get-contexts)",
+    "command(kubectl config current-context)",
+    "command(regex:kubectl --context [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events))",
+    "command(regex:kubectl --context [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events) .*)",
+    "command(regex:kubectl --context=[A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events))",
+    "command(regex:kubectl --context=[A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events) .*)",
+    "command(regex:kubectl --context [A-Za-z0-9._-]+ (-n|--namespace) [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|events))",
+    "command(regex:kubectl --context [A-Za-z0-9._-]+ (-n|--namespace) [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|events) .*)",
+    "command(regex:kubectl --context=[A-Za-z0-9._-]+ (-n|--namespace) [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|events))",
+    "command(regex:kubectl --context=[A-Za-z0-9._-]+ (-n|--namespace) [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|events) .*)",
+    "command(regex:kubectl (-n|--namespace) [A-Za-z0-9._-]+ --context [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|events))",
+    "command(regex:kubectl (-n|--namespace) [A-Za-z0-9._-]+ --context [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|events) .*)",
+    "command(regex:kubectl (-n|--namespace) [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|events))",
+    "command(regex:kubectl (-n|--namespace) [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|events) .*)",
+)
+
+KUBECTL_MUTATING_DENY_RULES: tuple[str, ...] = (
+    "command(kubectl apply)",
+    "command(kubectl delete)",
+    "command(kubectl patch)",
+    "command(kubectl replace)",
+    "command(kubectl edit)",
+    "command(kubectl scale)",
+    "command(kubectl exec)",
+    "command(kubectl rollout)",
+    "command(regex:kubectl --context [A-Za-z0-9._-]+ (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy))",
+    "command(regex:kubectl --context [A-Za-z0-9._-]+ (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy) .*)",
+    "command(regex:kubectl --context=[A-Za-z0-9._-]+ (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy))",
+    "command(regex:kubectl --context=[A-Za-z0-9._-]+ (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy) .*)",
+    "command(regex:kubectl --context [A-Za-z0-9._-]+ (-n|--namespace) [A-Za-z0-9._-]+ (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy))",
+    "command(regex:kubectl --context [A-Za-z0-9._-]+ (-n|--namespace) [A-Za-z0-9._-]+ (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy) .*)",
+    "command(regex:kubectl --context=[A-Za-z0-9._-]+ (-n|--namespace) [A-Za-z0-9._-]+ (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy))",
+    "command(regex:kubectl --context=[A-Za-z0-9._-]+ (-n|--namespace) [A-Za-z0-9._-]+ (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy) .*)",
+    "command(regex:kubectl (-n|--namespace) [A-Za-z0-9._-]+ --context [A-Za-z0-9._-]+ (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy))",
+    "command(regex:kubectl (-n|--namespace) [A-Za-z0-9._-]+ --context [A-Za-z0-9._-]+ (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy) .*)",
+    "command(regex:kubectl (-n|--namespace) [A-Za-z0-9._-]+ (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy))",
+    "command(regex:kubectl (-n|--namespace) [A-Za-z0-9._-]+ (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy) .*)",
+    "command(regex:kubectl .* (apply|delete|patch|replace|edit|scale|exec|rollout|cordon|drain|taint|label|annotate|create|set|cp|port-forward|proxy) .*)",
+)
+
 CEO_HARD_DENY: tuple[str, ...] = (
     "write_file(*)",
     "command(ssh)",
@@ -140,9 +192,7 @@ CEO_HARD_DENY: tuple[str, ...] = (
     "command(mv)",
     "command(cp)",
     "command(chmod)",
-    "command(kubectl apply)",
-    "command(kubectl delete)",
-    "command(kubectl patch)",
+    *KUBECTL_MUTATING_DENY_RULES,
     "command(herdr server stop)",
     "command(hc exec)",
     "command(hc run)",
@@ -158,16 +208,42 @@ LANE_HARD_DENY: tuple[str, ...] = (
     "command(git push -f)",
     "command(git reset --hard)",
     "command(git worktree remove)",
-    "command(kubectl apply)",
-    "command(kubectl delete)",
-    "command(kubectl patch)",
-    "command(kubectl replace)",
-    "command(kubectl edit)",
-    "command(kubectl scale)",
-    "command(kubectl exec)",
-    "command(kubectl rollout)",
+    *KUBECTL_MUTATING_DENY_RULES,
     "write_file({wiki_dir}/RO)",
 )
+
+_SHELL_APPS = frozenset(
+    {"sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ash", "nu", "nushell", "pwsh"}
+)
+_ACTIVE_AGENT_STATUSES = frozenset({"idle", "working", "blocked", "done"})
+
+
+def _is_live_coding_agent(agent: Any) -> bool:
+    if not isinstance(agent, dict):
+        return False
+    app = agent.get("agent")
+    status = str(agent.get("agent_status") or agent.get("status") or "").strip().lower()
+    if isinstance(app, str) and app.strip():
+        if Path(app.strip()).name.lower() in _SHELL_APPS and status not in _ACTIVE_AGENT_STATUSES:
+            return False
+        return True
+    return status in _ACTIVE_AGENT_STATUSES or bool(agent.get("name"))
+
+
+def _looks_like_permission_prompt(text: str) -> bool:
+    if not text:
+        return False
+    lowered = text.lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "requesting permission for:",
+            "run this command?",
+            "approve bash:",
+            "always allow in this conversation",
+            "persist to settings.json",
+        )
+    )
 
 
 def _expand_rules(rules: list[str], mapping: dict[str, str]) -> list[str]:
@@ -435,6 +511,7 @@ class FactoryController:
         self._lane_plan_brain_seen_working: set[str] = set()
         self._lane_intake_idle_since: dict[str, tuple[float, float]] = {}
         self._lane_last_intake_status: dict[str, str] = {}
+        self._pane_blocked_details: dict[str, tuple[str | None, str | None]] = {}
         self._lane_watchdog_extensions: dict[str, tuple[float, int]] = {}
         self._lane_progress_extensions: dict[str, tuple[float, int, float]] = {}
         self._ceo_blocked_notified: bool = False
@@ -580,9 +657,7 @@ class FactoryController:
             "command(bd comments)",
             "command(bd dolt pull)",
             "command(bd dolt push)",
-            "command(kubectl get)",
-            "command(kubectl describe)",
-            "command(kubectl logs)",
+            *KUBECTL_READONLY_ALLOW_RULES,
         ]
         perms: dict[str, list[str]] = {
             "deny": _expand_rules([*tpl["deny"], *CEO_HARD_DENY], mapping),
@@ -1793,6 +1868,10 @@ class FactoryController:
         repo_name: str | None = None,
         repo_root: str | Path | None = None,
         attach_herdr_if_reachable: bool = False,
+        workspace_id: str | None = None,
+        existing_orch_pane: str | None = None,
+        existing_brain_pane: str | None = None,
+        existing_build_pane: str | None = None,
     ) -> tuple[str | None, str | None, str | None, list[str]]:
         orch_pane: str | None = None
         brain_pane: str | None = None
@@ -1800,24 +1879,56 @@ class FactoryController:
         blocked: list[str] = []
 
         live_by_pane: dict[str, dict[str, Any]] = {}
+        open_workspace_panes: set[str] = set()
         if not self.dry_run and self._herdr_ready_for_worktree(attach_if_reachable=attach_herdr_if_reachable):
             try:
                 for agent in self.herdr.agent_list():
-                    if isinstance(agent, dict) and agent.get("pane_id"):
+                    if _is_live_coding_agent(agent) and agent.get("pane_id"):
                         live_by_pane[str(agent["pane_id"])] = agent
             except Exception:
                 pass
+            if workspace_id:
+                try:
+                    for pane in self.herdr.pane_list(workspace_id):
+                        if isinstance(pane, dict) and pane.get("pane_id"):
+                            open_workspace_panes.add(str(pane["pane_id"]))
+                except Exception:
+                    pass
 
+        def _reusable_pane(candidate: str | None, used: set[str]) -> str | None:
+            if not candidate or candidate in used:
+                return None
+            if candidate in live_by_pane or candidate in open_workspace_panes:
+                return candidate
+            return None
+
+        used_panes: set[str] = set()
         if lane_count == 3:
-            orch_pane = root_pane
-            split_brain = self.herdr.pane_split(orch_pane, direction="right", cwd=str(wt_path), focus=False)
-            brain_pane = _extract_pane_id(split_brain)
-            split_build = self.herdr.pane_split(orch_pane, direction="down", cwd=str(wt_path), focus=False)
-            build_pane = _extract_pane_id(split_build)
+            orch_pane = _reusable_pane(existing_orch_pane, used_panes) or root_pane
+            if orch_pane:
+                used_panes.add(orch_pane)
+            brain_pane = _reusable_pane(existing_brain_pane, used_panes)
+            if not brain_pane and orch_pane:
+                split_brain = self.herdr.pane_split(orch_pane, direction="right", cwd=str(wt_path), focus=False)
+                brain_pane = _extract_pane_id(split_brain)
+            if brain_pane:
+                used_panes.add(brain_pane)
+            build_pane = _reusable_pane(existing_build_pane, used_panes)
+            if not build_pane and orch_pane:
+                split_build = self.herdr.pane_split(orch_pane, direction="down", cwd=str(wt_path), focus=False)
+                build_pane = _extract_pane_id(split_build)
+            if build_pane:
+                used_panes.add(build_pane)
         else:
-            brain_pane = root_pane
-            split_build = self.herdr.pane_split(brain_pane, direction="right", cwd=str(wt_path), focus=False)
-            build_pane = _extract_pane_id(split_build)
+            brain_pane = _reusable_pane(existing_brain_pane, used_panes) or root_pane
+            if brain_pane:
+                used_panes.add(brain_pane)
+            build_pane = _reusable_pane(existing_build_pane, used_panes)
+            if not build_pane and brain_pane:
+                split_build = self.herdr.pane_split(brain_pane, direction="right", cwd=str(wt_path), focus=False)
+                build_pane = _extract_pane_id(split_build)
+            if build_pane:
+                used_panes.add(build_pane)
 
         lane_settings = self._write_lane_settings(wt_path, repo_name=repo_name, repo_root=repo_root)
         add_dir_args = _lane_add_dir_args(repo_root)
@@ -1937,7 +2048,7 @@ class FactoryController:
             if not self.dry_run and self.herdr.is_inside_herdr():
                 try:
                     for agent in self.herdr.agent_list():
-                        if isinstance(agent, dict):
+                        if _is_live_coding_agent(agent):
                             if agent.get("name"):
                                 live_names.add(str(agent["name"]))
                             if agent.get("pane_id"):
@@ -1978,6 +2089,10 @@ class FactoryController:
                         builder_effort=effort,
                         repo_name=lane.repo_name,
                         repo_root=lane.repo_root,
+                        workspace_id=ws_id,
+                        existing_orch_pane=lane.orch_pane,
+                        existing_brain_pane=lane.brain_pane,
+                        existing_build_pane=lane.build_pane,
                     )
                     next_status = "NEEDS_USER" if startup_blocked else ("RUN" if lane.status not in ("DONE", "CLEANED") else lane.status)
                     blocker_msg = (
@@ -2289,6 +2404,13 @@ class FactoryController:
         if blocker is None and lane.stage == "plan" and not has_plan_md:
             if blocked_pane:
                 self._lane_intake_idle_since.pop(lane.lane_id, None)
+                is_perm_block, perm_detail = self._detect_permission_block(lane, statuses)
+                if is_perm_block:
+                    return self._enter_permission_blocked(
+                        lane,
+                        detail=perm_detail or "Command permission approval required in lane pane",
+                        statuses=statuses,
+                    )
                 return self._enter_await_intake(lane, summary=intake_summary, statuses=statuses)
             if intake_questions is not None and intake_status != "working" and not any_working_pane:
                 self._lane_intake_idle_since.pop(lane.lane_id, None)
@@ -3819,6 +3941,87 @@ class FactoryController:
                 pass
         return updated
 
+    def _detect_permission_block(
+        self,
+        lane: LaneRecord,
+        statuses: dict[str, str],
+        blocked_details: dict[str, tuple[str | None, str | None]] | None = None,
+    ) -> tuple[bool, str | None]:
+        details_map = blocked_details if blocked_details is not None else self._pane_blocked_details
+        blocked_pids = [
+            pid
+            for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
+            if pid and statuses.get(pid) == "blocked"
+        ]
+        for pid in blocked_pids:
+            kind, msg = details_map.get(pid, (None, None))
+            if str(kind or "").strip().lower() == "permission":
+                return True, (msg or "Command permission approval required in lane pane")
+        if not self.dry_run:
+            for pid in blocked_pids:
+                try:
+                    recent = self.herdr.agent_read(pid, lines=25)
+                except Exception:
+                    recent = ""
+                if _looks_like_permission_prompt(recent):
+                    return True, summarize_blocked_pane_output(recent, fallback="Command permission approval required")
+        return False, None
+
+    def _enter_permission_blocked(
+        self,
+        lane: LaneRecord,
+        *,
+        detail: str,
+        statuses: dict[str, str],
+    ) -> LaneRecord:
+        clean_detail = detail.strip() or "Command permission approval required in lane pane"
+        summary = (
+            clean_detail
+            if clean_detail.lower().startswith("permission ")
+            else f"Permission required: {clean_detail}"
+        )[:240]
+        was_same = (
+            lane.status == "NEEDS_USER"
+            and lane.failure_category == "permission_blocked"
+            and lane.blocker_summary == summary
+        )
+        if was_same:
+            return lane
+        updates: dict[str, Any] = {
+            "status": "NEEDS_USER",
+            "blocker_summary": summary,
+            "failure_category": "permission_blocked",
+        }
+        open_alerts = self.ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+        for alert in open_alerts:
+            if alert.source == "await_intake":
+                self.ledger.resolve_alerts(alert_id=alert.alert_id, resolved_by="permission_blocked")
+        has_perm_alert = any(a.source == "permission_blocked" for a in open_alerts)
+        if not has_perm_alert:
+            _, created = self.ledger.open_alert(
+                f"Permission needed: {lane.lane_id}",
+                body=summary,
+                lane_id=lane.lane_id,
+                source="permission_blocked",
+                sound="request",
+            )
+            if created:
+                try:
+                    self.herdr.notification_show(
+                        f"Permission needed: {lane.lane_id}",
+                        body=summary,
+                        sound="request",
+                    )
+                except Exception:
+                    pass
+                updates["human_escalations"] = int(lane.human_escalations or 0) + 1
+        updated = self.ledger.update_lane(lane.lane_id, **updates)
+        try:
+            self._publish_sidebar_stats(agent_statuses=statuses)
+        except Exception:
+            pass
+        return updated
+
     @staticmethod
     def _stale_idle_threshold() -> float:
         raw = os.environ.get("FACTORY_STALE_IDLE_SECONDS", "").strip()
@@ -4005,13 +4208,16 @@ class FactoryController:
 
     def _collect_herdr_agent_state(self) -> tuple[dict[str, str], str | None, str | None]:
         statuses: dict[str, str] = {}
+        blocked_details: dict[str, tuple[str | None, str | None]] = {}
         ceo_pane: str | None = None
         ceo_status: str | None = None
         if self.dry_run or not self.herdr.is_inside_herdr():
+            self._pane_blocked_details = blocked_details
             return statuses, ceo_pane, ceo_status
         try:
             agents = self.herdr.agent_list()
         except Exception:
+            self._pane_blocked_details = blocked_details
             return statuses, ceo_pane, ceo_status
         for agent in agents or ():
             if not isinstance(agent, dict):
@@ -4021,11 +4227,19 @@ class FactoryController:
             st_str = str(st) if st else ""
             if pid and st_str:
                 statuses[pid] = st_str
+                st_kind = agent.get("status_kind")
+                st_msg = agent.get("status_msg")
+                if st_kind or st_msg:
+                    blocked_details[pid] = (
+                        str(st_kind) if st_kind else None,
+                        str(st_msg) if st_msg else None,
+                    )
             if str(agent.get("name") or "").strip().lower() == "ceo":
                 ceo_pane = pid or ceo_pane
                 norm = st_str.strip().lower()
                 if norm:
                     ceo_status = norm
+        self._pane_blocked_details = blocked_details
         return statuses, ceo_pane, ceo_status
 
     def _handle_ceo_blocked_transition(self, ceo_pane: str | None, ceo_blocked: bool) -> None:

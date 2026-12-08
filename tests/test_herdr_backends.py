@@ -1202,6 +1202,57 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(json.loads(buf_list2.getvalue())["alerts"], [])
 
+    def test_agent_list_skips_bare_shells_and_enriches_permission_blocked_details(self) -> None:
+        backend = HerdrAppBackend(app_binary="herdr-app", hc_binary="hc")
+        spaces = [
+            {
+                "id": "sp-lane",
+                "name": "kube-lvl47-kube-e3kx",
+                "active": False,
+                "folder": "/tmp/wt-e3kx",
+                "tabs": [
+                    {
+                        "id": "tab-lane",
+                        "active": True,
+                        "terminals": [
+                            {"pane": "p-orch", "terminal": "t1p", "name": None, "app": "zsh", "status": None},
+                            {"pane": "p-watch", "terminal": "t8", "name": "watch", "app": "bash", "status": "running"},
+                            {
+                                "pane": "p-brain",
+                                "terminal": "t1q",
+                                "name": "brain-kube-lvl47-kube-e3kx",
+                                "app": "antigravity",
+                                "status": "blocked",
+                            },
+                        ],
+                    }
+                ],
+            }
+        ]
+
+        def fake_cli(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": spaces}
+            if argv == ["hc", "get", "--json", "t1q"]:
+                return {
+                    "address": "t1q",
+                    "status": {
+                        "app": "antigravity",
+                        "kind": "permission",
+                        "msg": "Approve Bash: kubectl --context vas -n monitoring logs version-checker",
+                        "state": "blocked",
+                    },
+                    "labels": {"factory.agent": "brain-kube-lvl47-kube-e3kx", "factory.kind": "agy"},
+                }
+            raise AssertionError(f"Unexpected argv: {argv}")
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_cli):
+            agents = backend.agent_list()
+
+        self.assertEqual([a["pane_id"] for a in agents], ["p-brain"])
+        self.assertEqual(agents[0]["status_kind"], "permission")
+        self.assertIn("kubectl --context vas", agents[0]["status_msg"])
+
 
 if __name__ == "__main__":
     unittest.main()

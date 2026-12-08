@@ -9240,6 +9240,160 @@ class TestIntakeAlerting(unittest.TestCase):
             self.assertEqual(task_doc["builder_model"], MODEL_BUILDER_DEFAULT)
             self.assertEqual(task_doc["brain_model"], MODEL_BRAIN_STANDARD)
 
+    def test_three_pane_spawn_and_resume_ignore_bare_zsh_and_reuse_live_panes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-bare-shell-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ledger = FactoryLedger(db_path=base / "state.db")
+
+            class BareShellHerdr(FakeHerdr):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.live_agents: list[dict[str, Any]] = []
+                    self.open_panes: list[dict[str, Any]] = []
+                    self.started_panes: list[tuple[str, str]] = []
+
+                def is_inside_herdr(self) -> bool:
+                    return True
+
+                def worktree_create(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                    res = super().worktree_create(*args, **kwargs)
+                    wt_target = kwargs.get("path")
+                    if wt_target:
+                        Path(wt_target).mkdir(parents=True, exist_ok=True)
+                    inner = res["result"]
+                    root = inner["root_pane"]["pane_id"]
+                    ws = inner["workspace"]["workspace_id"]
+                    self.open_panes = [{"pane_id": root, "workspace_id": ws}]
+                    self.live_agents = [
+                        {"pane_id": root, "name": None, "agent": "zsh", "agent_status": None, "status": None, "workspace_id": ws}
+                    ]
+                    return res
+
+                def worktree_open(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                    self.calls.append(("worktree_open", args, kwargs))
+                    ws = self.open_panes[0]["workspace_id"]
+                    root = self.open_panes[0]["pane_id"]
+                    return {"result": {"workspace": {"workspace_id": ws}, "root_pane": {"pane_id": root}}}
+
+                def pane_split(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                    res = super().pane_split(*args, **kwargs)
+                    ws = self.open_panes[0]["workspace_id"] if self.open_panes else "ws-1"
+                    new_pid = res["result"]["pane"]["pane_id"]
+                    self.open_panes.append({"pane_id": new_pid, "workspace_id": ws})
+                    return res
+
+                def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
+                    return [p for p in self.open_panes if not workspace_id or p.get("workspace_id") == workspace_id]
+
+                def agent_list(self) -> list[dict[str, Any]]:
+                    return list(self.live_agents)
+
+                def agent_start(self, name: str, *args: Any, pane_id: str | None = None, **kwargs: Any) -> dict[str, Any]:
+                    res = super().agent_start(name, *args, pane_id=pane_id, **kwargs)
+                    assert pane_id is not None
+                    self.started_panes.append((name, pane_id))
+                    self.live_agents = [a for a in self.live_agents if a.get("pane_id") != pane_id]
+                    self.live_agents.append(
+                        {"pane_id": pane_id, "name": name, "agent": "antigravity", "agent_status": "idle", "status": "idle"}
+                    )
+                    return res
+
+            herdr = BareShellHerdr()
+            jev, sink = _make_stub_jev({})
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=False,
+            )
+
+            lane = ctl.spawn(repo, "e3kx-test", title="Bare shell test", lanes_opt="3", worktree_base_dir=wt_dir)
+            started_names = [nm for nm, _ in herdr.started_panes]
+            self.assertIn(f"orch-{lane.lane_id}", started_names)
+            self.assertIn(f"brain-{lane.lane_id}", started_names)
+            self.assertIn(f"build-{lane.lane_id}", started_names)
+
+            # Simulate broken e3kx state: orch fell back to bare zsh, brain is alive, build pane was killed
+            herdr.started_panes.clear()
+            herdr.calls.clear()
+            herdr.open_panes = [p for p in herdr.open_panes if p["pane_id"] != lane.build_pane]
+            herdr.live_agents = [
+                {"pane_id": lane.orch_pane, "name": None, "agent": "zsh", "agent_status": None, "status": None},
+                {"pane_id": lane.brain_pane, "name": f"brain-{lane.lane_id}", "agent": "antigravity", "agent_status": "working", "status": "working"},
+            ]
+
+            resumed = ctl.resume(lane.lane_id, focus=False)
+            self.assertTrue(resumed["reopened"])
+            resumed_names = [nm for nm, _ in herdr.started_panes]
+            self.assertIn(f"orch-{lane.lane_id}", resumed_names)
+            self.assertIn(f"build-{lane.lane_id}", resumed_names)
+            self.assertNotIn(f"brain-{lane.lane_id}", resumed_names)
+            # Reused orch pane in-place, reused brain pane without splitting, only split once for dead build pane
+            split_calls = [c for c in herdr.calls if c[0] == "pane_split"]
+            self.assertEqual(len(split_calls), 1)
+            self.assertEqual(resumed["lane"]["orch_pane"], lane.orch_pane)
+            self.assertEqual(resumed["lane"]["brain_pane"], lane.brain_pane)
+            self.assertNotEqual(resumed["lane"]["build_pane"], lane.build_pane)
+
+    def test_permission_blocked_in_plan_not_mislabeled_as_await_intake(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-perm-block-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+
+            lane = ctl.spawn(repo, "perm-1", title="Kube alert", lanes_opt="3", worktree_base_dir=wt_dir)
+            ctl._pane_blocked_details = {
+                lane.brain_pane: (
+                    "permission",
+                    "Approve Bash: kubectl --context vas -n monitoring logs version-checker --tail=30",
+                )
+            }
+            updated = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "blocked"})
+            self.assertEqual(updated.status, "NEEDS_USER")
+            self.assertEqual(updated.failure_category, "permission_blocked")
+            self.assertIn("kubectl --context vas", updated.blocker_summary or "")
+            alerts = ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0].source, "permission_blocked")
+            self.assertIn("Permission needed:", alerts[0].title)
+
+            # Idempotent while still blocked on the same command
+            again = ctl.process_lane(updated, agent_statuses={lane.brain_pane: "blocked"})
+            self.assertEqual(again.human_escalations, updated.human_escalations)
+            self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=lane.lane_id)), 1)
+
+            # Clears cleanly when user approves and pane resumes working
+            ctl._pane_blocked_details = {}
+            resumed = ctl.process_lane(again, agent_statuses={lane.brain_pane: "working"})
+            self.assertEqual(resumed.status, "RUN")
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane.lane_id), [])
+
+    def test_permissions_include_flag_aware_kubectl_allow_and_deny_rules(self) -> None:
+        perms = json.loads((PROMPTS_DIR.parent / "permissions.json").read_text(encoding="utf-8"))
+        lane_allow = perms["lane"]["allow"]
+        lane_deny = perms["lane"]["deny"]
+        self.assertIn("command(kubectl config get-contexts)", lane_allow)
+        self.assertTrue(any("kubectl --context" in r and "logs" in r for r in lane_allow))
+        self.assertTrue(any("kubectl --context" in r and "exec" in r for r in lane_deny))
+
+        with tempfile.TemporaryDirectory(prefix="factory-kube-perms-") as td:
+            base = Path(td)
+            ctl, _ledger, _herdr = self._make_ctl(base)
+            wt = base / "wt"
+            wt.mkdir()
+            lane_cfg = json.loads(ctl._write_lane_settings(wt, repo_name="kube-lvl47").read_text(encoding="utf-8"))
+            proactive_cfg = json.loads(ctl._write_proactive_settings(base).read_text(encoding="utf-8"))
+            self.assertTrue(any("kubectl --context" in r and "logs" in r for r in lane_cfg["permissions"]["allow"]))
+            self.assertTrue(any("kubectl --context" in r and "exec" in r for r in lane_cfg["permissions"]["deny"]))
+            self.assertTrue(any("kubectl --context" in r and "logs" in r for r in proactive_cfg["permissions"]["allow"]))
+            self.assertTrue(any("kubectl --context" in r and "exec" in r for r in proactive_cfg["permissions"]["deny"]))
+
 
 if __name__ == "__main__":
     unittest.main()

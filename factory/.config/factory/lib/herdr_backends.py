@@ -162,13 +162,35 @@ def _is_tui_pane_busy(exc: HerdrError) -> bool:
     return "agent_pane_busy" in err_text or "not an available shell" in err_text
 
 
-def _extract_hc_status(raw_status: Any) -> str | None:
+_SHELL_APPS = frozenset(
+    {"sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ash", "nu", "nushell", "pwsh"}
+)
+_ACTIVE_AGENT_STATUSES = frozenset({"idle", "working", "blocked", "done"})
+
+
+def _is_shell_app(app: Any) -> bool:
+    if not isinstance(app, str) or not app.strip():
+        return False
+    return Path(app.strip()).name.lower() in _SHELL_APPS
+
+
+def _extract_hc_status_details(raw_status: Any) -> tuple[str | None, str | None, str | None]:
     if isinstance(raw_status, dict):
-        state = raw_status.get("state")
-        return str(state) if isinstance(state, str) and state else None
+        raw_state = raw_status.get("state")
+        raw_kind = raw_status.get("kind")
+        raw_msg = raw_status.get("msg")
+        state = str(raw_state) if isinstance(raw_state, str) and raw_state else None
+        kind = str(raw_kind) if isinstance(raw_kind, str) and raw_kind else None
+        msg = str(raw_msg) if isinstance(raw_msg, str) and raw_msg else None
+        return state, kind, msg
     if isinstance(raw_status, str) and raw_status:
-        return raw_status
-    return None
+        return raw_status, None, None
+    return None, None, None
+
+
+def _extract_hc_status(raw_status: Any) -> str | None:
+    state, _, _ = _extract_hc_status_details(raw_status)
+    return state
 
 
 def _is_app_transient_error(exc: HerdrError) -> bool:
@@ -1175,14 +1197,21 @@ class HerdrAppBackend(HerdrBackend):
                     q_term = _qualify_machine_id(raw_term, self.machine)
                     t_info = term_meta.get(q_term) or term_meta.get(raw_term) or {}
                     labels = t_info.get("labels") if isinstance(t_info.get("labels"), dict) else {}
-                    status = _extract_hc_status(t_info.get("status"))
+                    status, status_kind, status_msg = _extract_hc_status_details(t_info.get("status"))
                     name = block.get("name") or labels.get("factory.agent") or t_info.get("name")
                     app_kind = labels.get("factory.kind") or t_info.get("agent")
+                    if t_info.get("state") == "finished":
+                        app_kind = None
+                        status = None
+                        status_kind = None
+                        status_msg = None
                     terms_out.append(
                         {
                             "terminal": q_term,
                             "pane": q_pane,
                             "status": status,
+                            "status_kind": status_kind,
+                            "status_msg": status_msg,
                             "app": app_kind,
                             "name": name,
                             "sub_agents": [],
@@ -1258,21 +1287,26 @@ class HerdrAppBackend(HerdrBackend):
                     name = term.get("name")
                     app = term.get("app")
                     status = term.get("status")
+                    status_kind = term.get("status_kind")
+                    status_msg = term.get("status_msg")
                     title = name if isinstance(name, str) and name else (app if isinstance(app, str) else "")
-                    panes.append(
-                        {
-                            "pane_id": pane_id,
-                            "terminal_id": term_id,
-                            "workspace_id": sp_id,
-                            "tab_id": tab_id,
-                            "name": name,
-                            "agent": app,
-                            "agent_status": status,
-                            "status": status,
-                            "terminal_title": title,
-                            "terminal_title_stripped": title.strip(),
-                        }
-                    )
+                    pane_entry: dict[str, Any] = {
+                        "pane_id": pane_id,
+                        "terminal_id": term_id,
+                        "workspace_id": sp_id,
+                        "tab_id": tab_id,
+                        "name": name,
+                        "agent": app,
+                        "agent_status": status,
+                        "status": status,
+                        "terminal_title": title,
+                        "terminal_title_stripped": title.strip(),
+                    }
+                    if status_kind:
+                        pane_entry["status_kind"] = status_kind
+                    if status_msg:
+                        pane_entry["status_msg"] = status_msg
+                    panes.append(pane_entry)
         return panes
 
     def _resolve_terminal(self, target: str) -> str:
@@ -1909,22 +1943,31 @@ class HerdrAppBackend(HerdrBackend):
     def _enrich_agent_pane(self, pane: dict[str, Any]) -> dict[str, Any]:
         enriched = dict(pane)
         term_id = enriched.get("terminal_id")
-        if not enriched.get("name") and isinstance(term_id, str) and term_id:
+        needs_name = not enriched.get("name")
+        needs_blocked_detail = (
+            str(enriched.get("agent_status") or "").strip().lower() == "blocked"
+            and not enriched.get("status_kind")
+        )
+        if (needs_name or needs_blocked_detail) and isinstance(term_id, str) and term_id:
             try:
                 raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
                 labels = raw.get("labels") if isinstance(raw.get("labels"), dict) else {}
-                label_name = labels.get("factory.agent") or raw.get("name")
-                if isinstance(label_name, str) and label_name:
-                    enriched["name"] = label_name
+                if needs_name:
+                    label_name = labels.get("factory.agent") or raw.get("name")
+                    if isinstance(label_name, str) and label_name:
+                        enriched["name"] = label_name
                 if not enriched.get("agent"):
                     kind = labels.get("factory.kind") or raw.get("agent")
                     if isinstance(kind, str) and kind:
                         enriched["agent"] = kind
-                if not enriched.get("agent_status"):
-                    st = _extract_hc_status(raw.get("status"))
-                    if st:
-                        enriched["agent_status"] = st
-                        enriched["status"] = st
+                st, st_kind, st_msg = _extract_hc_status_details(raw.get("status"))
+                if not enriched.get("agent_status") and st:
+                    enriched["agent_status"] = st
+                    enriched["status"] = st
+                if st_kind and not enriched.get("status_kind"):
+                    enriched["status_kind"] = st_kind
+                if st_msg and not enriched.get("status_msg"):
+                    enriched["status_msg"] = st_msg
             except HerdrError:
                 pass
         return enriched
@@ -1934,9 +1977,19 @@ class HerdrAppBackend(HerdrBackend):
         for pane in self._flatten_panes():
             if not pane.get("terminal_id"):
                 continue
-            if not (pane.get("agent") or pane.get("agent_status") or pane.get("name")):
+            app = pane.get("agent")
+            status = pane.get("agent_status")
+            norm_status = str(status or "").strip().lower()
+            name = pane.get("name")
+            if _is_shell_app(app) and norm_status not in _ACTIVE_AGENT_STATUSES:
                 continue
-            agents.append(self._enrich_agent_pane(pane))
+            if not (app or status or name):
+                continue
+            enriched = self._enrich_agent_pane(pane)
+            enriched_status = str(enriched.get("agent_status") or "").strip().lower()
+            if _is_shell_app(enriched.get("agent")) and enriched_status not in _ACTIVE_AGENT_STATUSES:
+                continue
+            agents.append(enriched)
         return agents
 
     def agent_get(self, target: str) -> dict[str, Any]:
@@ -1945,7 +1998,7 @@ class HerdrAppBackend(HerdrBackend):
         labels = raw.get("labels") if isinstance(raw.get("labels"), dict) else {}
         name = raw.get("name") or labels.get("factory.agent") or target
         agent_kind = labels.get("factory.kind") or raw.get("agent")
-        status = _extract_hc_status(raw.get("status"))
+        status, status_kind, status_msg = _extract_hc_status_details(raw.get("status"))
         normalized = dict(raw)
         normalized.update(
             {
@@ -1956,6 +2009,10 @@ class HerdrAppBackend(HerdrBackend):
                 "status": status,
             }
         )
+        if status_kind:
+            normalized["status_kind"] = status_kind
+        if status_msg:
+            normalized["status_msg"] = status_msg
         return normalized
 
     def _wait_for_agent_ready(self, name: str, term_id: str, timeout_ms: int) -> None:
