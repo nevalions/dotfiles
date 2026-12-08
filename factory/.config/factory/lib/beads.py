@@ -1510,3 +1510,44 @@ def label_bead(
         "removed": removed,
         "dolt_pushed": dolt_pushed,
     }
+
+
+def file_bead(
+    repo_path: str | Path,
+    title: str,
+    *,
+    description: str = "",
+    priority: int = 2,
+    issue_type: str = "bug",
+    labels: Iterable[str] = (),
+    push_dolt: bool = True,
+) -> dict[str, Any]:
+    """Create a bead via `create_bead` with best-effort Dolt push."""
+    root = Path(repo_path).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Repository path not found: {root}")
+    cleaned_title = (title or "").strip()
+    if not cleaned_title:
+        raise ValueError("file_bead requires a non-empty --title")
+    cleaned_labels = [str(lbl or "").strip() for lbl in labels if str(lbl or "").strip()]
+    created = create_bead(
+        root,
+        cleaned_title,
+        description=description,
+        priority=int(priority),
+        issue_type=(issue_type or "bug").strip() or "bug",
+        labels=cleaned_labels,
+    )
+    dolt_pushed = _best_effort_bd_dolt_push(root) if push_dolt else False
+    return {
+        "ok": True,
+        "repo": root.name,
+        "repo_path": str(root),
+        "issue_id": created.id,
+        "title": created.title,
+        "status": created.status,
+        "priority": created.priority,
+        "issue_type": created.issue_type,
+        "labels": cleaned_labels,
+        "dolt_pushed": dolt_pushed,
+    }

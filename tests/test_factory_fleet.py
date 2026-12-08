@@ -27,6 +27,7 @@ from lib import controller, dashboard, fleet, herdr_backends, proactive  # noqa:
 from lib.beads import (  # noqa: E402
     BeadIssue,
     canonical_repo_name,
+    file_bead,
     list_dolt_remotes,
     sync_local_repo_dolt,
 )
@@ -68,11 +69,13 @@ from lib.proactive import (  # noqa: E402
     is_epic_issue,
     is_in_quiet_hours,
     load_proactive_config,
+    release_alert_dedupe_key,
+    release_alert_triage_id,
     save_proactive_config,
 )
 from lib.herdr_backends import HerdrAppBackend, HerdrError, detect_herdr_backend  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
-from lib.ledger import FactoryLedger, LaneRecord  # noqa: E402
+from lib.ledger import EventRecord, FactoryLedger, LaneRecord, ProactiveTriageRecord, ReleaseRecord  # noqa: E402
 from lib.repo_policy import RepoPolicy  # noqa: E402
 
 
@@ -2463,6 +2466,631 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
         events = master_ledger.list_events(kind="fleet_worker_watch_revived")
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].payload["machine"], "archlinux")
+
+
+class TestProactiveReleaseAlerts(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _make_release(
+        *,
+        release_id: str = "rel-1",
+        repo_name: str = "myrepo",
+        repo_slug: str = "linroot/myrepo",
+        repo_root: str = "/tmp/myrepo",
+        base_branch: str = "main",
+        commit_sha: str = "abcdef1234567890abcdef1234567890abcdef12",
+        status: str = "ci_failed",
+        machine: str = "",
+        issue_id: str | None = "myrepo-1",
+        lane_id: str | None = "lane-orig",
+        failed_checks: list[str] | None = None,
+        error_summary: str | None = "CI failed: pytest",
+        rollout_detail: str | None = "CI logs: /tmp/ci-report.json",
+        updated_at: float = 1000.0,
+    ) -> ReleaseRecord:
+        return ReleaseRecord(
+            release_id=release_id,
+            lane_id=lane_id,
+            issue_id=issue_id,
+            repo_root=repo_root,
+            repo_name=repo_name,
+            repo_slug=repo_slug,
+            base_branch=base_branch,
+            commit_sha=commit_sha,
+            pr_number=42,
+            pr_url="https://git.example/linroot/myrepo/pulls/42",
+            tag=None,
+            status=status,
+            ci_state="failure" if status == "ci_failed" else "success",
+            ci_checks={"pytest": "failure"} if status == "ci_failed" else {},
+            failed_checks=failed_checks if failed_checks is not None else (["pytest"] if status == "ci_failed" else []),
+            risk_flags=[],
+            stages=[],
+            current_stage_idx=0,
+            deploy_mode="none",
+            deploy_pid=None,
+            deploy_log_path=None,
+            kube_pr_number=None,
+            kube_pr_url=None,
+            kube_merge_sha=None,
+            previous_pins={},
+            rollback_cmd=None,
+            rollout_detail=rollout_detail,
+            last_notified_key=None,
+            error_summary=error_summary,
+            created_at=900.0,
+            updated_at=updated_at,
+            completed_at=None,
+            machine=machine,
+        )
+
+    def test_enriched_ci_failed_payload_preserves_legacy_and_rollout_detail(self) -> None:
+        rel = self._make_release(machine="bay-claw")
+        cfg = ProactiveConfig(enabled=True, mode="propose_and_labeled", allow_repos=("myrepo",))
+        plan = evaluate_proactive_tick(
+            cfg,
+            candidates=[],
+            lanes=[],
+            releases=[rel],
+            now=1200.0,
+            fleet_role="master",
+            online_workers=("bay-claw",),
+        )
+        self.assertEqual(len(plan.release_alerts), 1)
+        alert = plan.release_alerts[0]
+        for key in ("release_id", "repo_name", "status", "machine", "error_summary"):
+            self.assertIn(key, alert)
+        self.assertEqual(alert["release_id"], "rel-1")
+        self.assertEqual(alert["raw_release_id"], "rel-1")
+        self.assertEqual(alert["repo_name"], "myrepo")
+        self.assertEqual(alert["repo_slug"], "linroot/myrepo")
+        self.assertEqual(alert["repo_root"], "/tmp/myrepo")
+        self.assertEqual(alert["base_branch"], "main")
+        self.assertEqual(alert["commit_sha"], rel.commit_sha)
+        self.assertEqual(alert["failed_checks"], ["pytest"])
+        self.assertEqual(alert["error_summary"], "CI failed: pytest")
+        self.assertEqual(alert["rollout_detail"], "CI logs: /tmp/ci-report.json")
+        self.assertEqual(alert["ci_log_report_path"], "/tmp/ci-report.json")
+        self.assertEqual(alert["triage_issue_id"], "release-ci_failed-abcdef123456")
+        self.assertNotIn(":", alert["triage_issue_id"])
+        self.assertEqual(alert["dedupe_key"], "myrepo:release-ci_failed-abcdef123456")
+        self.assertEqual(
+            alert["ci_logs_cmd"],
+            f"factory-ctl --on bay-claw ci-logs --repo linroot/myrepo --sha {rel.commit_sha} --json",
+        )
+        self.assertTrue(alert["can_auto_spawn"])
+        self.assertTrue(alert["can_label_auto_factory"])
+        self.assertEqual(alert["auto_spawn_block_reason"], "")
+
+    def test_release_dedupe_cooldown_and_triage_snooze(self) -> None:
+        local_rel = self._make_release(
+            release_id="rel-local",
+            machine="",
+            repo_slug="",
+            rollout_detail="",
+            updated_at=1000.0,
+        )
+        remote_rel = self._make_release(
+            release_id="bay-claw:rel-remote",
+            machine="bay-claw",
+            repo_slug="linroot/myrepo",
+            rollout_detail="CI logs: /tmp/remote.json",
+            updated_at=1005.0,
+        )
+        cfg = ProactiveConfig(enabled=True, mode="propose_and_labeled", allow_repos=("myrepo",), cooldown_seconds=3600.0)
+        plan1 = evaluate_proactive_tick(
+            cfg,
+            candidates=[],
+            lanes=[],
+            releases=[local_rel, remote_rel],
+            now=1200.0,
+            fleet_role="master",
+            online_workers=("bay-claw",),
+        )
+        self.assertEqual(len(plan1.release_alerts), 1)
+        self.assertEqual(plan1.release_alerts[0]["machine"], "bay-claw")
+        self.assertEqual(plan1.release_alerts[0]["release_id"], "bay-claw:rel-remote")
+        self.assertEqual(plan1.release_alerts[0]["raw_release_id"], "rel-remote")
+        self.assertEqual(plan1.release_alerts[0]["ci_log_report_path"], "/tmp/remote.json")
+
+        remote_label_cand = ProactiveCandidate(
+            issue_id="myrepo-fix-remote",
+            title="Fix remote CI",
+            priority=1,
+            status="open",
+            repo="myrepo",
+            repo_path="bay-claw:/tmp/myrepo",
+            machine="bay-claw",
+            labels=("release:rel-remote",),
+        )
+        plan_remote_suppressed = evaluate_proactive_tick(
+            cfg,
+            candidates=[remote_label_cand],
+            lanes=[],
+            releases=[remote_rel],
+            now=1200.0,
+            fleet_role="master",
+            online_workers=("bay-claw",),
+        )
+        self.assertEqual(len(plan_remote_suppressed.release_alerts), 0)
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "proactive-rel.db")
+        res = execute_proactive_plan(
+            plan1,
+            ledger=ledger,
+            spawn_local_fn=lambda _r, _i: {"ok": True},
+            notify_agent_fn=lambda _msg: True,
+        )
+        self.assertEqual(len(res["release_alerts"]), 1)
+        events = ledger.list_events(kind="proactive_release_alert")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].payload["dedupe_key"], plan1.release_alerts[0]["dedupe_key"])
+
+        plan2 = evaluate_proactive_tick(
+            cfg,
+            candidates=[],
+            lanes=[],
+            releases=[remote_rel],
+            recent_events=events,
+            now=1500.0,
+            fleet_role="master",
+            online_workers=("bay-claw",),
+        )
+        self.assertEqual(len(plan2.release_alerts), 0)
+
+        deploy_rel = self._make_release(
+            release_id="bay-claw:rel-deploy",
+            status="deploy_failed",
+            machine="bay-claw",
+            updated_at=1510.0,
+        )
+        plan_status_scoped = evaluate_proactive_tick(
+            cfg,
+            candidates=[],
+            lanes=[],
+            releases=[remote_rel, deploy_rel],
+            recent_events=events,
+            now=1520.0,
+            fleet_role="master",
+            online_workers=("bay-claw",),
+        )
+        self.assertEqual([a["status"] for a in plan_status_scoped.release_alerts], ["deploy_failed"])
+        self.assertFalse(plan_status_scoped.release_alerts[0]["can_auto_spawn"])
+        self.assertFalse(plan_status_scoped.release_alerts[0]["can_label_auto_factory"])
+
+        triage_id = release_alert_triage_id(remote_rel)
+        self.assertEqual(
+            canonical_dedupe_key("", repo="myrepo", issue_id=triage_id),
+            release_alert_dedupe_key(remote_rel),
+        )
+        self.assertEqual(canonical_dedupe_key(release_alert_dedupe_key(remote_rel)), release_alert_dedupe_key(remote_rel))
+        triage_rec = ProactiveTriageRecord(
+            dedupe_key=canonical_dedupe_key("", repo="myrepo", issue_id=triage_id),
+            repo="myrepo",
+            issue_id=triage_id,
+            machine="",
+            bead_updated_at="",
+            verdict="stale",
+            reason="runner flake",
+            evidence="CI logs",
+            triaged_at=1100.0,
+            snooze_until=5000.0,
+        )
+        plan_snoozed = evaluate_proactive_tick(
+            cfg,
+            candidates=[],
+            lanes=[],
+            releases=[remote_rel],
+            triage_records=[triage_rec],
+            now=2000.0,
+            fleet_role="master",
+            online_workers=("bay-claw",),
+        )
+        self.assertEqual(len(plan_snoozed.release_alerts), 0)
+
+    def test_existing_fix_bead_and_lane_suppression_ignores_originating_closeout(self) -> None:
+        rel = self._make_release(release_id="rel-99", issue_id="myrepo-orig", lane_id="lane-orig")
+        cfg = ProactiveConfig(enabled=True, mode="propose_and_labeled", allow_repos=("myrepo",))
+
+        closeout_lane = LaneRecord(
+            lane_id="lane-orig",
+            issue_id="myrepo-orig",
+            repo_root="/tmp/myrepo",
+            repo_name="myrepo",
+            worktree_path="/tmp/wt-orig",
+            branch="factory/myrepo-orig",
+            base_branch="main",
+            base_sha="1111111111111111",
+            delivery_mode="pr_ci",
+            delivery_style="squash",
+            lane_count=1,
+            builder_model="sonnet",
+            workspace_id=None,
+            orch_pane=None,
+            brain_pane=None,
+            build_pane=None,
+            pi_run_id=None,
+            stage="CLOSEOUT",
+            status="RUNNING",
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha=None,
+            last_ceo_wake_key=None,
+            blocker_summary=None,
+            created_at=800.0,
+            updated_at=900.0,
+            completed_at=None,
+        )
+        unrelated_hex_cand = ProactiveCandidate(
+            issue_id="myrepo-2",
+            title="Investigate hash 012345abcdef123456 in other module",
+            priority=2,
+            status="open",
+            repo="myrepo",
+            repo_path="/tmp/myrepo",
+        )
+        other_repo_cand = ProactiveCandidate(
+            issue_id="other-1",
+            title="Fix post-merge CI (pytest) on otherrepo (abcdef12)",
+            priority=1,
+            status="open",
+            repo="otherrepo",
+            repo_path="/tmp/otherrepo",
+        )
+        plan_not_suppressed = evaluate_proactive_tick(
+            cfg,
+            candidates=[unrelated_hex_cand, other_repo_cand],
+            lanes=[closeout_lane],
+            releases=[rel],
+            now=1200.0,
+        )
+        self.assertEqual(len(plan_not_suppressed.release_alerts), 1)
+
+        fix_cand = ProactiveCandidate(
+            issue_id="myrepo-fix1",
+            title="Fix post-merge CI (pytest) on myrepo (abcdef12)",
+            priority=1,
+            status="open",
+            repo="myrepo",
+            repo_path="/tmp/myrepo",
+            labels=("ci-fix",),
+        )
+        plan_suppressed_by_bead = evaluate_proactive_tick(
+            cfg,
+            candidates=[fix_cand],
+            lanes=[closeout_lane],
+            releases=[rel],
+            now=1200.0,
+        )
+        self.assertEqual(len(plan_suppressed_by_bead.release_alerts), 0)
+
+        label_cand = ProactiveCandidate(
+            issue_id="myrepo-fix2",
+            title="Unrelated title",
+            priority=1,
+            status="open",
+            repo="myrepo",
+            repo_path="/tmp/myrepo",
+            labels=("release:rel-99",),
+        )
+        plan_suppressed_by_label = evaluate_proactive_tick(
+            cfg,
+            candidates=[label_cand],
+            lanes=[],
+            releases=[rel],
+            now=1200.0,
+        )
+        self.assertEqual(len(plan_suppressed_by_label.release_alerts), 0)
+
+        unrelated_lane = LaneRecord(
+            lane_id="lane-feat-1",
+            issue_id="myrepo-feat1",
+            repo_root="/tmp/myrepo",
+            repo_name="myrepo",
+            worktree_path="/tmp/wt-feat",
+            branch="factory/myrepo-feat1",
+            base_branch="main",
+            base_sha=rel.commit_sha,
+            delivery_mode="pr_ci",
+            delivery_style="squash",
+            lane_count=1,
+            builder_model="sonnet",
+            workspace_id=None,
+            orch_pane=None,
+            brain_pane=None,
+            build_pane=None,
+            pi_run_id=None,
+            stage="BUILD",
+            status="RUNNING",
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha=None,
+            last_ceo_wake_key=None,
+            blocker_summary=None,
+            created_at=1050.0,
+            updated_at=1100.0,
+            completed_at=None,
+        )
+        plan_not_suppressed_by_unrelated_lane = evaluate_proactive_tick(
+            cfg,
+            candidates=[],
+            lanes=[closeout_lane, unrelated_lane],
+            releases=[rel],
+            now=1200.0,
+        )
+        self.assertEqual(len(plan_not_suppressed_by_unrelated_lane.release_alerts), 1)
+
+        fix_lane = LaneRecord(
+            lane_id="lane-fix-1",
+            issue_id="myrepo-fix3",
+            repo_root="/tmp/myrepo",
+            repo_name="myrepo",
+            worktree_path="/tmp/wt-fix",
+            branch="factory/ci-fix-abcdef12",
+            base_branch="main",
+            base_sha=rel.commit_sha,
+            delivery_mode="pr_ci",
+            delivery_style="squash",
+            lane_count=1,
+            builder_model="sonnet",
+            workspace_id=None,
+            orch_pane=None,
+            brain_pane=None,
+            build_pane=None,
+            pi_run_id=None,
+            stage="BUILD",
+            status="RUNNING",
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha=None,
+            last_ceo_wake_key=None,
+            blocker_summary=None,
+            created_at=1050.0,
+            updated_at=1100.0,
+            completed_at=None,
+        )
+        plan_suppressed_by_lane = evaluate_proactive_tick(
+            cfg,
+            candidates=[],
+            lanes=[closeout_lane, fix_lane],
+            releases=[rel],
+            now=1200.0,
+        )
+        self.assertEqual(len(plan_suppressed_by_lane.release_alerts), 0)
+
+    def test_release_alert_bounding_ordering_and_policy_flags(self) -> None:
+        r_wait = self._make_release(release_id="r1", commit_sha="11111111aaaa", status="await_deploy_approval", updated_at=1050.0)
+        r_dep = self._make_release(release_id="r2", commit_sha="22222222bbbb", status="deploy_failed", updated_at=1040.0)
+        r_roll = self._make_release(release_id="r3", commit_sha="33333333cccc", status="rollout_failed", updated_at=1030.0)
+        r_ci = self._make_release(release_id="r4", commit_sha="44444444dddd", status="ci_failed", updated_at=1020.0)
+
+        cfg_capped = ProactiveConfig(
+            enabled=True,
+            mode="propose_and_labeled",
+            allow_repos=("myrepo",),
+            max_release_alerts_per_tick=3,
+        )
+        plan_capped = evaluate_proactive_tick(
+            cfg_capped,
+            candidates=[],
+            lanes=[],
+            releases=[r_wait, r_dep, r_roll, r_ci],
+            now=1200.0,
+        )
+        self.assertEqual([a["status"] for a in plan_capped.release_alerts], ["ci_failed", "rollout_failed", "deploy_failed"])
+
+        plan_propose = evaluate_proactive_tick(
+            ProactiveConfig(enabled=True, mode="propose", allow_repos=("myrepo",)),
+            candidates=[],
+            lanes=[],
+            releases=[r_ci],
+            now=1200.0,
+        )
+        self.assertFalse(plan_propose.release_alerts[0]["can_auto_spawn"])
+        self.assertFalse(plan_propose.release_alerts[0]["can_label_auto_factory"])
+        self.assertEqual(plan_propose.release_alerts[0]["auto_spawn_block_reason"], "mode_propose")
+
+        plan_disallowed = evaluate_proactive_tick(
+            ProactiveConfig(enabled=True, mode="propose_and_labeled", allow_repos=("otherrepo",)),
+            candidates=[],
+            lanes=[],
+            releases=[r_ci],
+            now=1200.0,
+        )
+        self.assertFalse(plan_disallowed.release_alerts[0]["can_auto_spawn"])
+        self.assertFalse(plan_disallowed.release_alerts[0]["can_label_auto_factory"])
+        self.assertEqual(plan_disallowed.release_alerts[0]["auto_spawn_block_reason"], "repo_not_allowed")
+
+        spawn_cand = ProactiveCandidate(
+            issue_id="myrepo-9",
+            title="Existing labeled task",
+            priority=1,
+            status="open",
+            repo="myrepo",
+            repo_path="/tmp/myrepo",
+            labels=("auto-factory",),
+        )
+        plan_full_slots = evaluate_proactive_tick(
+            ProactiveConfig(enabled=True, mode="propose_and_labeled", allow_repos=("myrepo",), max_auto_lanes=1),
+            candidates=[spawn_cand],
+            lanes=[],
+            releases=[r_ci],
+            now=1200.0,
+        )
+        self.assertEqual(len(plan_full_slots.spawn_actions), 1)
+        self.assertFalse(plan_full_slots.release_alerts[0]["can_auto_spawn"])
+        self.assertTrue(plan_full_slots.release_alerts[0]["can_label_auto_factory"])
+        self.assertEqual(plan_full_slots.release_alerts[0]["auto_spawn_block_reason"], "no_available_slots")
+
+        plan_master_blocked = evaluate_proactive_tick(
+            ProactiveConfig(enabled=True, mode="propose_and_labeled", master_allow_repos=("myrepo",)),
+            candidates=[],
+            lanes=[],
+            releases=[r_ci],
+            now=1200.0,
+            fleet_role="master",
+            online_workers=(),
+            host_capabilities=HostCapabilities(
+                host_name="bay-claw",
+                hc_reachable=True,
+                tools={},
+                free_ram_gb=1.0,
+                free_disk_gb=50.0,
+                cpu_count=8,
+                forgejo_token_present=True,
+                kube_contexts=(),
+                kube_watch_ready=True,
+                capable=False,
+                reasons=("low_ram",),
+            ),
+        )
+        self.assertEqual(plan_master_blocked.execution_mode, "master_fallback_blocked")
+        self.assertFalse(plan_master_blocked.release_alerts[0]["can_auto_spawn"])
+        self.assertFalse(plan_master_blocked.release_alerts[0]["can_label_auto_factory"])
+        self.assertEqual(plan_master_blocked.release_alerts[0]["auto_spawn_block_reason"], "master_fallback_blocked")
+
+        plan_master_ok = evaluate_proactive_tick(
+            ProactiveConfig(enabled=True, mode="propose_and_labeled", master_allow_repos=("myrepo",)),
+            candidates=[],
+            lanes=[],
+            releases=[r_ci],
+            now=1200.0,
+            fleet_role="master",
+            online_workers=(),
+            host_capabilities=HostCapabilities(
+                host_name="bay-claw",
+                hc_reachable=True,
+                tools={},
+                free_ram_gb=16.0,
+                free_disk_gb=50.0,
+                cpu_count=8,
+                forgejo_token_present=True,
+                kube_contexts=(),
+                kube_watch_ready=True,
+                capable=True,
+                reasons=(),
+            ),
+            repo_capability_fn=lambda _c: RepoCapability(repo_name="myrepo", repo_path="/tmp/myrepo", capable=True, reasons=()),
+        )
+        self.assertEqual(plan_master_ok.execution_mode, "master_fallback")
+        self.assertTrue(plan_master_ok.release_alerts[0]["can_auto_spawn"])
+        self.assertTrue(plan_master_ok.release_alerts[0]["can_label_auto_factory"])
+
+        r_no_root = self._make_release(release_id="r5", commit_sha="55555555eeee", status="ci_failed", repo_root="", updated_at=1060.0)
+        plan_missing_root = evaluate_proactive_tick(
+            ProactiveConfig(enabled=True, mode="propose_and_labeled", allow_repos=("myrepo",)),
+            candidates=[],
+            lanes=[],
+            releases=[r_no_root],
+            now=1200.0,
+        )
+        self.assertFalse(plan_missing_root.release_alerts[0]["can_auto_spawn"])
+        self.assertFalse(plan_missing_root.release_alerts[0]["can_label_auto_factory"])
+        self.assertEqual(plan_missing_root.release_alerts[0]["auto_spawn_block_reason"], "missing_repo_root")
+
+    def test_file_bead_and_cli_bead_create(self) -> None:
+        repo = self.tmp_path / "repo"
+        repo.mkdir()
+        captured_cmds: list[list[str]] = []
+
+        def fake_run(cmd, cwd=None, **_kwargs):
+            captured_cmds.append(list(cmd))
+            if cmd[:2] == ["bd", "create"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"id": "repo-42", "title": "Fix CI", "status": "open", "priority": 1, "issue_type": "bug"}),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch("lib.beads.subprocess.run", side_effect=fake_run):
+            res = file_bead(
+                repo,
+                "Fix CI",
+                description="Details",
+                priority=1,
+                issue_type="bug",
+                labels=("auto-factory", "ci-fix"),
+                push_dolt=False,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["issue_id"], "repo-42")
+        self.assertFalse(res["dolt_pushed"])
+        self.assertEqual(len(captured_cmds), 1)
+        self.assertIn("-l", captured_cmds[0])
+        self.assertIn("auto-factory", captured_cmds[0])
+        self.assertIn("ci-fix", captured_cmds[0])
+
+        ctl_mod = _load_factory_ctl_module()
+        out = io.StringIO()
+        captured_cmds.clear()
+        with (
+            mock.patch("lib.beads.subprocess.run", side_effect=fake_run),
+            contextlib.redirect_stdout(out),
+        ):
+            rc = ctl_mod.main(
+                [
+                    "bead",
+                    "create",
+                    "--repo",
+                    str(repo),
+                    "--title",
+                    "Fix CI via CLI",
+                    "--priority",
+                    "1",
+                    "--type",
+                    "bug",
+                    "--label",
+                    "ci-fix",
+                    "--no-push",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        cli_data = json.loads(out.getvalue())
+        self.assertEqual(cli_data["issue_id"], "repo-42")
+        self.assertEqual(cli_data["labels"], ["ci-fix"])
+
+    def test_proactive_settings_and_prompt_release_alert_contract(self) -> None:
+        ledger = FactoryLedger(db_path=self.tmp_path / "settings.db")
+        ctl = FactoryController(ledger=ledger, herdr=HerdrClient(dry_run=True), dry_run=True)
+        hq_dir = self.tmp_path / "hq"
+        hq_dir.mkdir()
+        settings_path = ctl._write_proactive_settings(hq_dir)
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        allow = settings["permissions"]["allow"]
+        self.assertIn("command(factory-ctl ci-logs)", allow)
+        self.assertIn("command(factory-ctl release)", allow)
+        self.assertIn("command(factory-ctl bead)", allow)
+
+        prompt_text = (FACTORY_CFG_DIR / "prompts" / "proactive.md").read_text(encoding="utf-8")
+        for token in (
+            "release_alerts",
+            "ci_failed",
+            "factory-ctl [--on <node>] ci-logs",
+            "factory-ctl --on <node> ci-logs --repo <owner/repo> --sha <sha> --json",
+            "bead create",
+            "triage_issue_id",
+        ):
+            self.assertIn(token, prompt_text)
 
 
 if __name__ == "__main__":

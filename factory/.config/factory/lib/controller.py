@@ -769,6 +769,8 @@ class FactoryController:
             "command(factory-ctl advise)",
             "command(factory-ctl beads-watch)",
             "command(factory-ctl bead)",
+            "command(factory-ctl ci-logs)",
+            "command(factory-ctl release)",
             "command(factory-ctl kube-watch)",
             "command(factory-ctl --help)",
             "command(bd create)",

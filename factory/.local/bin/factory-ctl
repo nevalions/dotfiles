@@ -54,6 +54,7 @@ from lib.beads import (  # noqa: E402
     collect_local_beads,
     create_bead,
     discover_local_bead_repos,
+    file_bead,
     get_bead_detail,
     inspect_bead_context,
     label_bead,
@@ -2315,6 +2316,18 @@ def cmd_bead(args: argparse.Namespace) -> int:
         )
         print(json.dumps(res, indent=2))
         return 0
+    if action == "create":
+        res = file_bead(
+            repo_path,
+            args.title,
+            description=getattr(args, "body", "") or "",
+            priority=int(getattr(args, "priority", 2)),
+            issue_type=getattr(args, "type", "bug") or "bug",
+            labels=args.label or (),
+            push_dolt=not bool(getattr(args, "no_push", False)),
+        )
+        print(json.dumps(res, indent=2))
+        return 0
     if action == "label":
         res = label_bead(
             repo_path,
@@ -3091,6 +3104,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_bd_lbl.add_argument("--remove", action="append", default=None, help="Label to remove (repeatable)")
     p_bd_lbl.add_argument("--no-push", action="store_true", help="Skip best-effort bd dolt push")
     p_bd_lbl.set_defaults(func=cmd_bead)
+    p_bd_crt = bd_sub.add_parser("create", help="Create a new Beads issue")
+    p_bd_crt.add_argument("--repo", required=True, help="Local repository path")
+    p_bd_crt.add_argument("--title", required=True, help="Bead title")
+    p_bd_crt.add_argument("--body", default="", help="Optional bead description")
+    p_bd_crt.add_argument("--priority", type=int, choices=(0, 1, 2, 3, 4), default=2, help="Issue priority (0-4)")
+    p_bd_crt.add_argument("--type", choices=("bug", "task"), default="bug", help="Issue type")
+    p_bd_crt.add_argument("--label", action="append", default=None, help="Label to add (repeatable)")
+    p_bd_crt.add_argument("--no-push", action="store_true", help="Skip best-effort bd dolt push")
+    p_bd_crt.set_defaults(func=cmd_bead)
 
     p_kw = sub.add_parser("kube-watch", help="Watch Kubernetes alerts, CVE triage levers, and Forgejo Renovate PRs")
     kw_sub = p_kw.add_subparsers(dest="kube_watch_cmd", required=True)

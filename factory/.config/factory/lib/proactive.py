@@ -56,6 +56,7 @@ class ProactiveConfig:
     allow_repos: tuple[str, ...] = ()
     max_auto_lanes: int = 2
     max_proposals_per_tick: int = 3
+    max_release_alerts_per_tick: int = 3
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S
     cooldown_seconds: float = DEFAULT_COOLDOWN_S
     preferred_worker: str = ""
@@ -76,6 +77,7 @@ class ProactiveConfig:
             "allow_repos": list(self.allow_repos),
             "max_auto_lanes": self.max_auto_lanes,
             "max_proposals_per_tick": self.max_proposals_per_tick,
+            "max_release_alerts_per_tick": self.max_release_alerts_per_tick,
             "poll_interval_s": self.poll_interval_s,
             "cooldown_seconds": self.cooldown_seconds,
             "preferred_worker": self.preferred_worker,
@@ -294,6 +296,10 @@ def load_proactive_config(
     except (TypeError, ValueError):
         max_proposals = 3
     try:
+        max_release_alerts = max(0, int(data.get("max_release_alerts_per_tick", 3)))
+    except (TypeError, ValueError):
+        max_release_alerts = 3
+    try:
         poll_interval_s = max(30.0, float(data.get("poll_interval_s", DEFAULT_POLL_INTERVAL_S)))
     except (TypeError, ValueError):
         poll_interval_s = DEFAULT_POLL_INTERVAL_S
@@ -333,6 +339,7 @@ def load_proactive_config(
         allow_repos=allow_repos,
         max_auto_lanes=max_auto_lanes,
         max_proposals_per_tick=max_proposals,
+        max_release_alerts_per_tick=max_release_alerts,
         poll_interval_s=poll_interval_s,
         cooldown_seconds=cooldown_s,
         preferred_worker=preferred_worker,
@@ -394,6 +401,184 @@ def _extract_capability_verdict(raw: Any) -> tuple[bool, tuple[str, ...]]:
         reasons = tuple(str(r).strip() for r in (raw.get("reasons") or ()) if str(r or "").strip())
         return (capable, reasons)
     return (bool(raw), ())
+
+
+_RELEASE_ALERT_STATUSES: frozenset[str] = frozenset(
+    {"ci_failed", "deploy_failed", "rollout_failed", "await_deploy_approval"}
+)
+_RELEASE_ALERT_PRIORITY: dict[str, int] = {
+    "ci_failed": 0,
+    "rollout_failed": 1,
+    "deploy_failed": 2,
+    "await_deploy_approval": 3,
+}
+_HEX_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{7,64}(?![0-9a-fA-F])")
+
+
+def _raw_release_id(rel: ReleaseRecord) -> str:
+    raw = (rel.release_id or "").strip()
+    _, unqualified = split_machine_key(raw)
+    return unqualified.strip() or raw
+
+
+def release_alert_triage_id(rel: ReleaseRecord) -> str:
+    """Return a colon-free synthetic issue ID for triaging a release alert."""
+    status = (rel.status or "").strip() or "unknown"
+    sha = (rel.commit_sha or "").strip().lower()
+    if sha:
+        return f"release-{status}-{sha[:12]}"
+    raw_id = _raw_release_id(rel).replace(":", "-") or "unknown"
+    return f"release-{status}-{raw_id}"
+
+
+def release_alert_dedupe_key(rel: ReleaseRecord) -> str:
+    """Return the canonical `canonical_repo:triage_issue_id` dedupe key for a release alert."""
+    canon_repo = canonical_repo_name(rel.repo_name, rel.repo_root, rel.machine)
+    return f"{canon_repo}:{release_alert_triage_id(rel)}"
+
+
+def _extract_ci_log_report_path(rollout_detail: str | None) -> str:
+    text = (rollout_detail or "").strip()
+    marker = "CI logs: "
+    if marker not in text:
+        return ""
+    after = text.split(marker, 1)[1].strip()
+    if not after:
+        return ""
+    return after.splitlines()[0].split(" | ", 1)[0].strip()
+
+
+def _build_ci_logs_cmd(rel: ReleaseRecord) -> str:
+    if (rel.status or "").strip() != "ci_failed":
+        return ""
+    slug = (rel.repo_slug or "").strip()
+    sha = (rel.commit_sha or "").strip()
+    if not slug or not sha:
+        return ""
+    machine = (rel.machine or "").strip()
+    on_part = f"--on {machine} " if machine else ""
+    return f"factory-ctl {on_part}ci-logs --repo {slug} --sha {sha} --json"
+
+
+def _release_matches_allowlist(rel: ReleaseRecord, allow_repos: tuple[str, ...]) -> bool:
+    if not allow_repos:
+        return False
+    canon = canonical_repo_name(rel.repo_name, rel.repo_root, rel.machine)
+    _, raw_root = split_machine_key(rel.repo_root or "")
+    candidates = {
+        v
+        for v in (
+            (rel.repo_name or "").strip(),
+            canon,
+            (rel.repo_slug or "").strip(),
+            (rel.repo_root or "").strip(),
+            raw_root.strip(),
+        )
+        if v
+    }
+    return any(allowed in candidates for allowed in allow_repos)
+
+
+def _text_mentions_commit_sha(text: str, commit_sha: str) -> bool:
+    sha = (commit_sha or "").strip().lower()
+    if len(sha) < 7 or not text:
+        return False
+    for match in _HEX_TOKEN_RE.finditer(text.lower()):
+        if sha.startswith(match.group(0)):
+            return True
+    return False
+
+
+def _has_existing_ci_fix_bead_or_lane(
+    rel: ReleaseRecord,
+    *,
+    candidates: Sequence[ProactiveCandidate],
+    active_lanes: Sequence[LaneRecord],
+) -> bool:
+    rel_canon = canonical_repo_name(rel.repo_name, rel.repo_root, rel.machine)
+    raw_release_id = _raw_release_id(rel)
+    triage_id = release_alert_triage_id(rel)
+    sha = (rel.commit_sha or "").strip().lower()
+    sha8 = sha[:8]
+    release_label = f"release:{raw_release_id}" if raw_release_id else ""
+    ci_fix_label = f"ci-fix:{sha8}" if len(sha8) >= 7 else ""
+    _, raw_rel_lane_id = split_machine_key((rel.lane_id or "").strip())
+
+    for cand in candidates:
+        if cand.status.strip().lower() in EXCLUDED_STATUSES:
+            continue
+        if canonical_repo_name(cand.repo, cand.repo_path, cand.machine) != rel_canon:
+            continue
+        title = cand.title or ""
+        labels = set(cand.labels or ())
+        matched = (
+            (sha and _text_mentions_commit_sha(title, sha))
+            or (raw_release_id and raw_release_id in title)
+            or (triage_id and triage_id in title)
+            or (release_label and release_label in labels)
+            or (ci_fix_label and ci_fix_label in labels)
+        )
+        if matched:
+            return True
+
+    for ln in active_lanes:
+        if ln.status in TERMINAL_LANE_STATUSES:
+            continue
+        if canonical_repo_name(ln.repo_name, ln.repo_root, ln.machine) != rel_canon:
+            continue
+        _, raw_ln_lane_id = split_machine_key((ln.lane_id or "").strip())
+        is_originating_closeout = (ln.stage or "").strip().upper() == "CLOSEOUT" and (
+            (raw_rel_lane_id and raw_ln_lane_id == raw_rel_lane_id)
+            or (rel.issue_id and ln.issue_id == rel.issue_id)
+        )
+        if is_originating_closeout:
+            continue
+        if sha and any(
+            _text_mentions_commit_sha(field or "", sha)
+            for field in (ln.lane_id, ln.issue_id, ln.branch)
+        ):
+            return True
+        if raw_release_id and any(
+            raw_release_id in (field or "") for field in (ln.lane_id, ln.issue_id, ln.branch)
+        ):
+            return True
+        if triage_id and any(
+            triage_id in (field or "") for field in (ln.lane_id, ln.issue_id, ln.branch)
+        ):
+            return True
+    return False
+
+
+def _release_triage_suppressed(
+    rel: ReleaseRecord,
+    triage: ProactiveTriageRecord | None,
+    ref_now: float,
+) -> bool:
+    if triage is None:
+        return False
+    if triage.bead_updated_at and rel.updated_at and triage.bead_updated_at != str(rel.updated_at):
+        return False
+    return triage.snooze_until <= 0 or ref_now < triage.snooze_until
+
+
+def _choose_release_alert(
+    existing: ReleaseRecord,
+    candidate: ReleaseRecord,
+    *,
+    prefer_remote: bool,
+    preferred_worker: str,
+) -> ReleaseRecord:
+    def _rank(rel: ReleaseRecord) -> tuple[int, int, int, int, float]:
+        mach = (rel.machine or "").strip()
+        return (
+            1 if (prefer_remote and mach) else 0,
+            1 if (preferred_worker and mach == preferred_worker) else 0,
+            1 if (rel.repo_slug or "").strip() else 0,
+            1 if (rel.rollout_detail or "").strip() else 0,
+            float(rel.updated_at or 0.0),
+        )
+
+    return candidate if _rank(candidate) > _rank(existing) else existing
 
 
 def evaluate_proactive_tick(
@@ -475,6 +660,7 @@ def evaluate_proactive_tick(
 
     recent_proposed_keys: set[str] = set()
     recent_spawned_keys: set[str] = set()
+    recent_release_alert_keys: set[str] = set()
     for ev in recent_events:
         if ref_now - ev.created_at > cfg.cooldown_seconds:
             continue
@@ -482,7 +668,7 @@ def evaluate_proactive_tick(
         key = canonical_dedupe_key(
             raw_key,
             repo=str(ev.payload.get("repo") or ""),
-            issue_id=str(ev.payload.get("issue_id") or ""),
+            issue_id=str(ev.payload.get("issue_id") or ev.payload.get("triage_issue_id") or ""),
         )
         if not key:
             continue
@@ -490,6 +676,8 @@ def evaluate_proactive_tick(
             recent_proposed_keys.add(key)
         elif ev.kind == "proactive_spawn":
             recent_spawned_keys.add(key)
+        elif ev.kind == "proactive_release_alert":
+            recent_release_alert_keys.add(key)
 
     prefer_remote = is_master and bool(workers_tuple) and cfg.master_spawn_policy != "always"
     remote_worker_copy: dict[tuple[str, str], ProactiveCandidate] = {}
@@ -667,15 +855,133 @@ def evaluate_proactive_tick(
                 proposals.append(cand)
 
     release_alerts: list[dict[str, Any]] = []
-    for rel in releases:
-        if rel.status in ("ci_failed", "deploy_failed", "rollout_failed", "await_deploy_approval"):
+    if cfg.max_release_alerts_per_tick > 0:
+        deduped_releases: dict[str, ReleaseRecord] = {}
+        for rel in releases:
+            if rel.status not in _RELEASE_ALERT_STATUSES:
+                continue
+            dkey = release_alert_dedupe_key(rel)
+            existing_rel = deduped_releases.get(dkey)
+            if existing_rel is None:
+                deduped_releases[dkey] = rel
+            else:
+                deduped_releases[dkey] = _choose_release_alert(
+                    existing_rel,
+                    rel,
+                    prefer_remote=prefer_remote,
+                    preferred_worker=cfg.preferred_worker,
+                )
+
+        filtered_releases: list[tuple[str, ReleaseRecord]] = []
+        for dkey, rel in deduped_releases.items():
+            if dkey in recent_release_alert_keys:
+                continue
+            if _release_triage_suppressed(rel, triage_by_key.get(dkey), ref_now):
+                continue
+            if rel.status == "ci_failed" and _has_existing_ci_fix_bead_or_lane(
+                rel,
+                candidates=deduped_candidates,
+                active_lanes=active_lanes_list,
+            ):
+                continue
+            filtered_releases.append((dkey, rel))
+
+        filtered_releases.sort(
+            key=lambda item: (
+                _RELEASE_ALERT_PRIORITY.get(item[1].status, 99),
+                -float(item[1].updated_at or 0.0),
+                item[0],
+            )
+        )
+
+        remaining_slots = max(0, effective_slots - len(spawn_actions))
+        remaining_local_slots = (
+            max(0, cfg.master_max_auto_lanes - (local_active_count + local_spawned_count))
+            if is_master
+            else remaining_slots
+        )
+
+        for dkey, rel in filtered_releases[: cfg.max_release_alerts_per_tick]:
+            triage_id = release_alert_triage_id(rel)
+            can_auto_spawn = False
+            can_label_auto_factory = False
+            block_reason = ""
+
+            if rel.status != "ci_failed":
+                block_reason = "non_ci_failed_status"
+            elif cfg.mode == "propose":
+                block_reason = "mode_propose"
+            else:
+                rel_is_local = not (rel.machine or "").strip()
+                repo_allow = (cfg.master_allow_repos or cfg.allow_repos) if (is_master and rel_is_local) else cfg.allow_repos
+                if rel_is_local and not allow_local_spawn:
+                    if is_master and workers_tuple:
+                        block_reason = "waiting_for_worker"
+                    else:
+                        block_reason = execution_mode
+                elif not rel_is_local and not allow_remote_spawn:
+                    block_reason = "remote_spawn_disabled"
+                elif cfg.mode == "propose_and_labeled" and repo_allow and not _release_matches_allowlist(rel, repo_allow):
+                    block_reason = "repo_not_allowed"
+                elif cfg.mode == "auto_spawn" and not _release_matches_allowlist(rel, repo_allow):
+                    block_reason = "repo_not_allowed"
+                elif is_master and rel_is_local and host_capabilities is not None and not host_capabilities.capable:
+                    block_reason = "host_incapable"
+                elif not (rel.repo_root or "").strip():
+                    block_reason = "missing_repo_root"
+                else:
+                    if is_master and rel_is_local and repo_capability_fn is not None:
+                        probe_cand = ProactiveCandidate(
+                            issue_id=triage_id,
+                            title=rel.repo_name,
+                            priority=1,
+                            status="open",
+                            repo=rel.repo_name,
+                            repo_path=rel.repo_root,
+                            machine=rel.machine,
+                        )
+                        cap_ok, cap_reasons = _extract_capability_verdict(repo_capability_fn(probe_cand))
+                        if not cap_ok:
+                            block_reason = cap_reasons[0] if cap_reasons else "repo_incapable"
+
+                    if not block_reason:
+                        can_label_auto_factory = True
+                        avail = min(remaining_slots, remaining_local_slots) if (is_master and rel_is_local) else remaining_slots
+                        if avail > 0:
+                            can_auto_spawn = True
+                            remaining_slots -= 1
+                            if is_master and rel_is_local:
+                                remaining_local_slots -= 1
+                        else:
+                            block_reason = "no_available_slots"
+
             release_alerts.append(
                 {
                     "release_id": rel.release_id,
+                    "raw_release_id": _raw_release_id(rel),
+                    "dedupe_key": dkey,
+                    "triage_issue_id": triage_id,
                     "repo_name": rel.repo_name,
+                    "repo_slug": rel.repo_slug or "",
+                    "repo_root": rel.repo_root,
+                    "base_branch": rel.base_branch,
+                    "commit_sha": rel.commit_sha,
+                    "issue_id": rel.issue_id or "",
+                    "lane_id": rel.lane_id or "",
+                    "pr_number": rel.pr_number,
+                    "pr_url": rel.pr_url or "",
                     "status": rel.status,
                     "machine": rel.machine,
+                    "failed_checks": list(rel.failed_checks),
                     "error_summary": rel.error_summary or rel.rollout_detail or "",
+                    "rollout_detail": rel.rollout_detail or "",
+                    "ci_log_report_path": _extract_ci_log_report_path(rel.rollout_detail),
+                    "deploy_log_path": rel.deploy_log_path or "",
+                    "ci_logs_cmd": _build_ci_logs_cmd(rel),
+                    "updated_at": rel.updated_at,
+                    "can_auto_spawn": can_auto_spawn,
+                    "can_label_auto_factory": can_label_auto_factory,
+                    "auto_spawn_block_reason": block_reason,
                 }
             )
 
@@ -922,6 +1228,22 @@ def execute_proactive_plan(
                         "repo": prop.repo,
                         "machine": prop.machine or "local",
                         "recommended_subagent_model": prop_dict["recommended_subagent_model"],
+                        "delivered": delivered,
+                    },
+                )
+        if not dry_run:
+            for alert in plan.release_alerts:
+                ledger.record_event(
+                    "proactive_release_alert",
+                    {
+                        "dedupe_key": str(alert.get("dedupe_key") or ""),
+                        "release_id": str(alert.get("raw_release_id") or alert.get("release_id") or ""),
+                        "triage_issue_id": str(alert.get("triage_issue_id") or ""),
+                        "repo": str(alert.get("repo_name") or ""),
+                        "repo_slug": str(alert.get("repo_slug") or ""),
+                        "commit_sha": str(alert.get("commit_sha") or ""),
+                        "status": str(alert.get("status") or ""),
+                        "machine": str(alert.get("machine") or "local"),
                         "delivered": delivered,
                     },
                 )
