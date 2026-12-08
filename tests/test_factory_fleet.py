@@ -1488,13 +1488,22 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
                 [
                     "command(docker push)",
                     "command(docker build)",
+                    "command(docker logs)",
                     "command(trivy)",
                     "command(yamllint)",
                     "command(kubeconform)",
                     "command(kubectl kustomize)",
+                    "command(kubectl rollout status)",
+                    "command(kubectl rollout history)",
+                    "command(flux logs)",
                     "command(bash captcha/image/)",
                     "command(python3 .forgejo/)",
                     "command(scripts/ship.sh)",
+                    "command(bash ./scripts/)",
+                    "command(n8n/)",
+                    "command(bash n8n/)",
+                    "command(./n8n/)",
+                    "command(bash ./n8n/)",
                 ],
             ),
             (
@@ -1529,10 +1538,14 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
                 "command(kubectl edit)",
                 "command(kubectl scale)",
                 "command(kubectl exec)",
-                "command(kubectl rollout)",
+                "command(kubectl rollout restart)",
+                "command(kubectl rollout undo)",
+                "command(kubectl rollout pause)",
+                "command(kubectl rollout resume)",
                 "command(git push --force)",
             ):
                 self.assertIn(forbidden, deny)
+            self.assertNotIn("command(kubectl rollout)", deny)
             self.assertNotIn(str(repo_dir.resolve()), cfg["trustedWorkspaces"])
             self.assertIn(str(wt_dir.resolve()), cfg["trustedWorkspaces"])
             self.assertIn(str(wt_dir.parent), cfg["trustedWorkspaces"])

@@ -9495,12 +9495,59 @@ class TestIntakeAlerting(unittest.TestCase):
             self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane.lane_id), [])
 
     def test_permissions_include_flag_aware_kubectl_allow_and_deny_rules(self) -> None:
+        import re
+
+        from lib.controller import KUBECTL_MUTATING_DENY_RULES, KUBECTL_READONLY_ALLOW_RULES
+
         perms = json.loads((PROMPTS_DIR.parent / "permissions.json").read_text(encoding="utf-8"))
         lane_allow = perms["lane"]["allow"]
         lane_deny = perms["lane"]["deny"]
+        ceo_deny = perms["ceo"]["deny"]
         self.assertIn("command(kubectl config get-contexts)", lane_allow)
         self.assertTrue(any("kubectl --context" in r and "logs" in r for r in lane_allow))
         self.assertTrue(any("kubectl --context" in r and "exec" in r for r in lane_deny))
+
+        for rule in KUBECTL_READONLY_ALLOW_RULES:
+            self.assertIn(rule, lane_allow)
+        for rule in KUBECTL_MUTATING_DENY_RULES:
+            self.assertIn(rule, lane_deny)
+            self.assertIn(rule, ceo_deny)
+
+        all_rules = (
+            list(KUBECTL_READONLY_ALLOW_RULES)
+            + list(KUBECTL_MUTATING_DENY_RULES)
+            + perms["ceo"]["allow"]
+            + ceo_deny
+            + lane_allow
+            + lane_deny
+        )
+        for repo_cfg in perms.get("repos", {}).values():
+            all_rules.extend(repo_cfg.get("allow", []))
+            all_rules.extend(repo_cfg.get("deny", []))
+
+        for rule in all_rules:
+            self.assertNotEqual(rule, "command(kubectl rollout)")
+            self.assertNotIn("|rollout|", rule)
+            if rule.startswith("command(regex:") and rule.endswith(")"):
+                re.compile(rule[len("command(regex:") : -1])
+
+        def _matches_rule(rule: str, cmd: str) -> bool:
+            if rule.startswith("command(regex:") and rule.endswith(")"):
+                return re.fullmatch(rule[len("command(regex:") : -1], cmd) is not None
+            if rule.startswith("command(") and rule.endswith(")"):
+                prefix = rule[len("command(") : -1]
+                if prefix.endswith("/"):
+                    return cmd.startswith(prefix) and ".." not in cmd[len(prefix) :].split(" ")[0]
+                return cmd == prefix or cmd.startswith(prefix + " ")
+            return False
+
+        def _eval_cmd(cfg: dict, cmd: str) -> str:
+            perms_cfg = cfg["permissions"]
+            if any(_matches_rule(r, cmd) for r in perms_cfg.get("deny", [])):
+                return "deny"
+            if any(_matches_rule(r, cmd) for r in perms_cfg.get("allow", [])):
+                return "allow"
+            return "ask"
 
         with tempfile.TemporaryDirectory(prefix="factory-kube-perms-") as td:
             base = Path(td)
@@ -9508,11 +9555,123 @@ class TestIntakeAlerting(unittest.TestCase):
             wt = base / "wt"
             wt.mkdir()
             lane_cfg = json.loads(ctl._write_lane_settings(wt, repo_name="kube-lvl47").read_text(encoding="utf-8"))
+            dotfiles_cfg = json.loads(ctl._write_lane_settings(wt, repo_name="dotfiles").read_text(encoding="utf-8"))
             proactive_cfg = json.loads(ctl._write_proactive_settings(base).read_text(encoding="utf-8"))
+            ceo_cfg = json.loads(ctl._write_ceo_settings(base).read_text(encoding="utf-8"))
+
             self.assertTrue(any("kubectl --context" in r and "logs" in r for r in lane_cfg["permissions"]["allow"]))
             self.assertTrue(any("kubectl --context" in r and "exec" in r for r in lane_cfg["permissions"]["deny"]))
             self.assertTrue(any("kubectl --context" in r and "logs" in r for r in proactive_cfg["permissions"]["allow"]))
             self.assertTrue(any("kubectl --context" in r and "exec" in r for r in proactive_cfg["permissions"]["deny"]))
+
+            for cfg in (lane_cfg, proactive_cfg, ceo_cfg):
+                for rule in cfg["permissions"].get("deny", []):
+                    self.assertNotEqual(rule, "command(kubectl rollout)")
+                    self.assertNotIn("|rollout|", rule)
+
+            kube_allowed = [
+                "kubectl rollout status deploy/n8n",
+                "kubectl rollout history deploy/n8n",
+                "kubectl --context bay rollout status deploy/n8n --timeout=5m",
+                "kubectl --context=bay rollout status deploy/n8n",
+                "kubectl -n n8n rollout status deploy/n8n",
+                "kubectl --namespace n8n rollout history deploy/n8n",
+                "kubectl --namespace=n8n rollout status deploy/n8n --timeout=5m",
+                "kubectl --context bay -n n8n rollout status deploy/n8n",
+                "kubectl --context=bay --namespace=n8n rollout history deploy/n8n",
+                "kubectl -n n8n --context bay rollout status deploy/n8n",
+                "kubectl -n n8n --context=bay rollout history deploy/n8n",
+                "kubectl --namespace=n8n --context=bay rollout status deploy/n8n",
+                "n8n/build.sh",
+                "n8n/build.sh --push",
+                "bash n8n/build.sh --push",
+                "./n8n/build.sh --push",
+                "bash ./n8n/build.sh",
+                "n8n/runners/build.sh --push",
+                "bash n8n/runners/build.sh --push",
+                "./n8n/runners/build.sh --push",
+                "n8n/init/env-setup.sh build",
+                "env IMAGE_TAG=1.0.0 bash n8n/build.sh --push",
+                "env IMAGE_TAG=1.0.0 N8N_BUILD_NO_CACHE=1 ./n8n/runners/build.sh --push",
+                "env COMMUNITY_PACKAGES=\"\" REPORT_PATH=/tmp/n8n-trivy.json EXTRA_BUILD_ARGS=\"--no-cache --build-arg GO_IMAGE=golang:1.26.10-alpine\" bash ./n8n/build.sh --push",
+                "IMAGE_TAG=1.0.0 bash n8n/build.sh --push",
+                "RUNNERS_VERSION=1.0.0 SEC_REV=2 HARBOR_HOST=harbor.example.com n8n/runners/build.sh --push",
+                "COMMUNITY_PACKAGES=\"\" EXTRA_BUILD_ARGS=\"--no-cache --build-arg GO_IMAGE=golang:1.26.10-alpine\" ./n8n/build.sh",
+                "docker build -t n8n:test .",
+                "docker push harbor.example.com/n8n:test",
+                "docker manifest inspect harbor.example.com/n8n:test",
+                "docker buildx imagetools inspect harbor.example.com/n8n:test",
+                "docker logs n8n-smoke",
+                "trivy image harbor.example.com/n8n:test",
+                "bash scripts/bump-image.sh",
+                "bash scripts/ship.sh",
+                "bash ./scripts/ship.sh",
+                "scripts/ship.sh --publish-only",
+                "./scripts/ship.sh",
+                "bash scripts/harbor-login.sh",
+                "flux get kustomizations",
+                "flux logs --kind=Kustomization",
+                "flux tree kustomization n8n",
+                "flux events --for Kustomization/n8n",
+                "flux --context bay get kustomizations",
+                "flux --context=bay logs",
+                "flux -n flux-system tree kustomization n8n",
+                "flux --namespace=flux-system events",
+                "flux --context bay -n flux-system get kustomizations",
+                "flux -n flux-system --context=bay logs",
+            ]
+            for cmd in kube_allowed:
+                self.assertEqual(_eval_cmd(lane_cfg, cmd), "allow", f"expected allow in kube-lvl47 lane: {cmd}")
+
+            for cmd in (
+                "kubectl rollout status deploy/n8n",
+                "kubectl rollout history deploy/n8n",
+                "kubectl --context bay -n n8n rollout status deploy/n8n",
+                "kubectl --namespace=n8n --context=bay rollout history deploy/n8n",
+            ):
+                self.assertEqual(_eval_cmd(proactive_cfg, cmd), "allow", f"expected allow in proactive: {cmd}")
+
+            denied_cmds = [
+                "kubectl rollout restart deploy/n8n",
+                "kubectl rollout undo deploy/n8n",
+                "kubectl rollout pause deploy/n8n",
+                "kubectl rollout resume deploy/n8n",
+                "kubectl --context bay rollout restart deploy/n8n",
+                "kubectl --context=bay rollout undo deploy/n8n",
+                "kubectl -n n8n rollout pause deploy/n8n",
+                "kubectl --namespace n8n rollout resume deploy/n8n",
+                "kubectl --namespace=n8n rollout restart deploy/n8n",
+                "kubectl --context bay -n n8n rollout restart deploy/n8n",
+                "kubectl -n n8n --context=bay rollout undo deploy/n8n",
+                "kubectl rollout -n n8n restart deploy/n8n",
+                "kubectl --context bay rollout -n n8n undo deploy/n8n",
+                "kubectl apply -f deploy.yaml",
+                "kubectl --context bay exec deploy/n8n -- id",
+            ]
+            for cfg_name, cfg in (("lane", lane_cfg), ("proactive", proactive_cfg), ("ceo", ceo_cfg)):
+                for cmd in denied_cmds:
+                    self.assertEqual(_eval_cmd(cfg, cmd), "deny", f"expected deny in {cfg_name}: {cmd}")
+
+            rejected_cmds = [
+                "env IMAGE_TAG=1 bash n8n/build.sh; rm -rf /",
+                "IMAGE_TAG=$(id) bash n8n/build.sh",
+                "IMAGE_TAG=\"a$(id)\" bash n8n/build.sh",
+                "IMAGE_TAG=1 bash n8n/../scripts/evil.sh",
+                "env FOO=1 bash -c id",
+                "env IMAGE_TAG=1 bash harbor/build.sh",
+                "flux --context bay reconcile kustomization n8n",
+                "flux suspend kustomization n8n",
+            ]
+            for cmd in rejected_cmds:
+                self.assertNotEqual(_eval_cmd(lane_cfg, cmd), "allow", f"expected non-allow in kube-lvl47 lane: {cmd}")
+
+            for cmd in (
+                "n8n/build.sh",
+                "bash n8n/build.sh",
+                "env IMAGE_TAG=1 bash n8n/build.sh",
+                "IMAGE_TAG=1 bash n8n/build.sh",
+            ):
+                self.assertNotEqual(_eval_cmd(dotfiles_cfg, cmd), "allow", f"expected non-allow in dotfiles lane: {cmd}")
 
 
 class TestAdvanceAndWatchRevival(unittest.TestCase):
