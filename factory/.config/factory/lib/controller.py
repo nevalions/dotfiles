@@ -51,7 +51,7 @@ from .wiki_hub import (
     process_next_wiki_delta,
     validate_wiki_delta,
 )
-from .herdr_backends import _probe_hc
+from .herdr_backends import _probe_hc, with_user_local_path
 from .herdr_client import HerdrClient, HerdrError
 from .kube_watch import (
     KubeWatchConfig,
@@ -918,8 +918,10 @@ class FactoryController:
     def _hq_command(self, subcmd: str) -> str:
         default_db = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "factory/state.db"
         if self.ledger.db_path != default_db:
-            return f"factory-ctl --db {shlex.quote(str(self.ledger.db_path))} {subcmd}"
-        return f"factory-ctl {subcmd}"
+            cmd = f"factory-ctl --db {shlex.quote(str(self.ledger.db_path))} {subcmd}"
+        else:
+            cmd = f"factory-ctl {subcmd}"
+        return with_user_local_path(cmd)
 
     def _known_hq_panes(self, workspace_id: str) -> tuple[set[str], set[str], set[str]]:
         board_panes: set[str] = set()

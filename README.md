@@ -46,7 +46,7 @@ git clone --depth=1 https://github.com/romkatv/powerlevel10k.git ${ZSH_CUSTOM:-$
 #### Shell Environment (Zsh + Oh My Zsh)
 - **Framework**: Oh My Zsh with Powerlevel10k prompt
 - **Features**: Extensive aliases, git workflow shortcuts, Kubernetes tools
-- **Key Files**: `zshrc/.zshrc`, `p10k/.p10k.zsh`
+- **Key Files**: `zshrc/.zshrc`, `zshrc/.zshenv`, `p10k/.p10k.zsh`
 
 #### Text Editor (Neovim)
 - **Configuration**: Lua-based modular setup with Lazy.nvim plugin manager
@@ -159,7 +159,7 @@ reloading services. Run a subset with `python3 validate.py stow herdr`.
 
 | Check | Requires | Validates |
 |-------|----------|-----------|
-| `stow` | GNU Stow | Dry-runs `openclaude`, `claude-skills`, and `git` together against a temporary target. This does not check for conflicts in your home directory. |
+| `stow` | GNU Stow | Dry-runs `openclaude`, `claude-skills`, `git`, and `zshrc` together against a temporary target. This does not check for conflicts in your home directory. |
 | `lua` | StyLua | Checks Lua formatting in the checkout. |
 | `claude` | Claude Code | Validates each Claude mod and runs its tests. |
 | `herdr` | Herdr | Checks the checkout’s `herdr/.config/herdr/config.toml`, not the installed config. |

@@ -6,7 +6,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 
 - Consolidated **Planner + Reviewer + Wiki + Honcho R/W** role.
 - NEVER edit, create, or delete repository source code. Only write `.factory/plan.md`, `.factory/review.md`, `.factory/blocker.json`, `.factory/intake_questions.json`, `clarified_brief` updates in `.factory/task.json`, `.factory/closeout.json`, `.factory/bead_closed.json`, and (at closeout) authorized Wiki `RW/` + Honcho memory.
-- All handoffs use `.factory/` artifacts + 1-line `factory-ctl agent prompt` nudges (path + stage verb only; zero prose relay).
+- All handoffs use `.factory/` artifacts + 1-line `factory-ctl agent prompt <target> "<artifact> <stage_verb>"` (or `hc send <terminal_id> "<text>"` for a raw `hc` terminal ID like `t6x`; `hc agent send` does not exist). NEVER call Antigravity's `send_message` tool on a Herdr pane/terminal ID or agent name (`send_message` is strictly for `invoke_subagent` UUID `conversationId`s).
 - Always invoke `factory-ctl` from `PATH` (never relative paths).
 - **Command & Sandbox Discipline (Zero Permission Prompts):**
   - Run host/network/container/state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`, `docker`, `trivy`, `kubectl`) with `BypassSandbox: true` on the first try (pre-approved in lane `pane-settings.json`).

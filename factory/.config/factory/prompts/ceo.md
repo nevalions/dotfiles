@@ -44,3 +44,4 @@ MUST escalate immediately via `factory-ctl notify "<title>" --body "<card>" --so
 
 - All state flows through `.factory/` artifacts (`task.json`, `plan.md`, `candidate.json`, `diff.patch`, `checks.json`, `preflight.json`, `adversarial.md`, `review.md`, `blocker.json`).
 - Issue nudges as 1-line `factory-ctl agent prompt <target>` calls naming the artifact path and stage verb only. Never relay file contents or diffs as prose.
+- For a raw `hc` terminal ID (e.g. `t6x`), use `hc send <terminal_id> "<text>"` (never `hc agent send`, which does not exist). NEVER call Antigravity's `send_message` tool on Herdr pane/terminal IDs or agent names (`send_message` is only for `invoke_subagent` UUID `conversationId`s).

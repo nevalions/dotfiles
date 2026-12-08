@@ -54,4 +54,5 @@ When blocked or at cap, write a compact JSON file with exact keys:
 ## Handoff Protocol
 
 - Nudge `brain-<id>` and `build-<id>` ONLY with 1-line `factory-ctl agent prompt <target> "<.factory/artifact> <stage_verb>"`.
+- For a raw `hc` terminal ID (e.g. `t6x`), use `hc send <terminal_id> "<text>"` (never `hc agent send`, which does not exist). NEVER call Antigravity's `send_message` tool on Herdr pane/terminal IDs or agent names (`send_message` is only for `invoke_subagent` UUID `conversationId`s).
 - NEVER summarize files, diffs, or test logs into prose prompts.

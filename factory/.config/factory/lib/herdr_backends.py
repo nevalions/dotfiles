@@ -21,6 +21,15 @@ from typing import Any, Callable, Mapping, TypeVar
 
 T = TypeVar("T")
 
+USER_LOCAL_PATH_EXPORT = 'export PATH="$HOME/.local/bin:$HOME/.gemini/antigravity-cli/bin:$PATH"'
+
+
+def with_user_local_path(command: str) -> str:
+    """Prepend an exported user-local PATH prefix if not already present."""
+    if command.lstrip().startswith(USER_LOCAL_PATH_EXPORT):
+        return command
+    return f"{USER_LOCAL_PATH_EXPORT}; {command}"
+
 
 class HerdrError(RuntimeError):
     """Raised when a Herdr CLI invocation fails or cannot be executed."""
@@ -2068,7 +2077,7 @@ class HerdrAppBackend(HerdrBackend):
                     pass
 
         argv = [kind, *(args or [])]
-        cmd_str = shlex.join(argv)
+        cmd_str = with_user_local_path(shlex.join(argv))
         subprocess_timeout = max(30.0, timeout_ms / 1000.0 + 5.0)
         retry_on_transient(
             lambda: self._hc(["send", "--json", term_id, cmd_str], timeout=subprocess_timeout),

@@ -590,7 +590,10 @@ class TestHerdrAppBackend(unittest.TestCase):
         self.assertEqual(len(rename_calls), 1)
         self.assertEqual(json.loads(rename_calls[0][3]), {"pane": "p4", "name": "build-1"})
         send_calls = [c for c in start_calls if c[:2] == ["hc", "send"]]
-        self.assertEqual(send_calls, [["hc", "send", "--json", "t4", "agy --settings '/tmp/my settings.json'"]])
+        self.assertEqual(
+            send_calls,
+            [["hc", "send", "--json", "t4", f"{herdr_backends.USER_LOCAL_PATH_EXPORT}; agy --settings '/tmp/my settings.json'"]],
+        )
 
         def fake_blocked_start(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
             if argv == ["herdr-app", "ls"]:
@@ -644,6 +647,27 @@ class TestHerdrAppBackend(unittest.TestCase):
         with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_read):
             text = self.backend.agent_read("build-1", lines=25)
         self.assertEqual(text, "line1\nline2\n")
+
+    def test_with_user_local_path_idempotent_and_preserves_home_var(self) -> None:
+        cmd = herdr_backends.with_user_local_path("agy --mode auto")
+        self.assertEqual(cmd, f"{herdr_backends.USER_LOCAL_PATH_EXPORT}; agy --mode auto")
+        self.assertIn("$HOME/.local/bin", cmd)
+        self.assertIn("$HOME/.gemini/antigravity-cli/bin", cmd)
+        self.assertIn("$PATH", cmd)
+        self.assertEqual(herdr_backends.with_user_local_path(cmd), cmd)
+
+    def test_pane_run_leaves_arbitrary_command_verbatim(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": _sample_spaces()}
+            calls.append(argv)
+            return {"ok": True}
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_run):
+            self.backend.pane_run("p4", "echo hello")
+        self.assertEqual(calls, [["hc", "send", "--json", "t4", "echo hello"]])
 
     def test_worktree_create_and_open_with_real_temp_git_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

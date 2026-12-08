@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -281,6 +282,67 @@ class TestRolePrompts(unittest.TestCase):
         self.assertIn("origin/<base_branch>", builder_text)
         self.assertIn("git merge origin/<base_branch>", builder_text)
         self.assertIn("--base-sha", builder_text)
+        for name in ("ceo.md", "orchestrator.md", "brain.md", "builder.md"):
+            lower = (PROMPTS_DIR / name).read_text(encoding="utf-8").lower()
+            self.assertIn("factory-ctl agent prompt", lower, f"{name} should document factory-ctl agent prompt")
+            self.assertIn("hc send", lower, f"{name} should document hc send")
+            self.assertIn("send_message", lower, f"{name} should forbid send_message on Herdr IDs")
+
+
+class TestUserLocalPathAndZshenv(unittest.TestCase):
+    def test_hq_command_exports_user_local_path(self) -> None:
+        from lib.herdr_backends import USER_LOCAL_PATH_EXPORT
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ledger = FactoryLedger(db_path=base / "custom.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=FakeHerdr(),
+                jev=mock.MagicMock(),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            cmd = ctl._hq_command("watch")
+            self.assertTrue(cmd.startswith(f"{USER_LOCAL_PATH_EXPORT}; factory-ctl --db "))
+            self.assertTrue(cmd.endswith(" watch"))
+
+            default_db = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "factory/state.db"
+            with mock.patch.object(ledger, "db_path", default_db):
+                default_cmd = ctl._hq_command("stats --watch")
+            self.assertEqual(default_cmd, f"{USER_LOCAL_PATH_EXPORT}; factory-ctl stats --watch")
+
+    def test_zshenv_prepends_user_local_bins_silently_and_deduplicates(self) -> None:
+        zshenv = WORKTREE_ROOT / "zshrc/.zshenv"
+        self.assertTrue(zshenv.exists(), "zshrc/.zshenv must exist")
+        zsh_bin = shutil.which("zsh")
+        if zsh_bin is None:
+            self.skipTest("zsh not installed")
+
+        syntax = subprocess.run([zsh_bin, "-n", str(zshenv)], capture_output=True, text=True, check=False)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            agy_bin = home / ".gemini/antigravity-cli/bin"
+            agy_bin.mkdir(parents=True)
+            local_bin = home / ".local/bin"
+            local_bin.mkdir(parents=True)
+            (home / ".zshenv").write_text(zshenv.read_text(encoding="utf-8"), encoding="utf-8")
+
+            proc = subprocess.run(
+                [zsh_bin, "-c", 'source "$HOME/.zshenv"; printf "%s" "$PATH"'],
+                env={"HOME": str(home), "PATH": "/usr/bin"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stderr, "")
+            parts = proc.stdout.split(":")
+            self.assertEqual(parts[:3], [str(local_bin), str(agy_bin), "/usr/bin"])
+            self.assertEqual(parts.count(str(local_bin)), 1)
+            self.assertEqual(parts.count(str(agy_bin)), 1)
 
 
 class TestJevFiveGates(unittest.TestCase):

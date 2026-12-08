@@ -25,7 +25,7 @@ def validate(check):
             env = {**os.environ, "HOME": target}
             return run(
                 ["stow", "--simulate", "--dir", str(ROOT), "--target", target,
-                 "openclaude", "claude-skills", "git"],
+                 "openclaude", "claude-skills", "git", "zshrc"],
                 cwd=target,
                 env=env,
             ) and run(
