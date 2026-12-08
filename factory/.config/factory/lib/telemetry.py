@@ -522,6 +522,48 @@ def sync_jev_token_usage(ledger: FactoryLedger, calibration_log: Path | None = N
     return count
 
 
+def sync_incremental_tokens(
+    ledger: FactoryLedger,
+    *,
+    lanes: Sequence[LaneRecord] | None = None,
+    calibration_log: Path | None = None,
+    agy_brain_dir: Path | None = None,
+    herdr_agents: Sequence[Mapping[str, Any]] | None = None,
+    recent_unobserved_window_s: float = 86400.0,
+) -> None:
+    """Best-effort incremental token sync for Jev logs plus active or unsynced local lanes."""
+    if calibration_log is not None:
+        try:
+            sync_jev_token_usage(ledger, calibration_log)
+        except Exception:
+            pass
+    if agy_brain_dir is None or not Path(agy_brain_dir).is_dir():
+        return
+    try:
+        all_lanes = list(lanes) if lanes is not None else ledger.list_lanes(active_only=False)
+        existing_rows = ledger.list_token_usage(scope="lane_agent")
+    except Exception:
+        return
+    recorded_lanes = {r.lane_id for r in existing_rows if r.lane_id}
+    observed_lanes = {r.lane_id for r in existing_rows if r.lane_id and r.status == "observed"}
+    now = time.time()
+    for ln in all_lanes:
+        if getattr(ln, "machine", None):
+            continue
+        is_active = ln.status not in ("DONE", "CLEANED", "CANCELLED")
+        recently_updated = (now - float(ln.updated_at or 0.0)) <= recent_unobserved_window_s
+        if is_active or (ln.lane_id not in recorded_lanes) or (ln.lane_id not in observed_lanes and recently_updated):
+            try:
+                collect_lane_token_usage(
+                    ledger,
+                    ln,
+                    herdr_agents=herdr_agents,
+                    agy_brain_dir=agy_brain_dir,
+                )
+            except Exception:
+                pass
+
+
 def record_llm_usage(
     ledger: FactoryLedger,
     *,

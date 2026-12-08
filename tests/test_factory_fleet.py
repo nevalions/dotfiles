@@ -3216,6 +3216,105 @@ class TestProactiveReleaseAlerts(unittest.TestCase):
         listed = json.loads(buf.getvalue())["proposals"]
         self.assertEqual({p["issue_id"] for p in listed}, {"dotfiles-p1", "dotfiles-p2"})
 
+    def test_fleet_snapshot_ships_and_aggregates_remote_token_usage(self) -> None:
+        from lib.hq_snapshot import collect_hq_snapshot
+        from lib.stats import compute_stats
+        from lib.telemetry import sync_incremental_tokens
+
+        worker_ledger = FactoryLedger(db_path=self.tmp_path / "tok-worker.db")
+        wt = self.tmp_path / "wt-tok-1"
+        wt.mkdir()
+        lane = worker_ledger.create_lane(
+            lane_id="repo-tok1",
+            issue_id="tok1",
+            repo_root="/tmp/repo",
+            repo_name="repo",
+            worktree_path=str(wt),
+            branch="factory/tok1",
+            base_branch="main",
+            base_sha="abc123",
+            delivery_mode="deliver",
+            delivery_style="direct_squash",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+            workspace_id="sp-tok",
+            orch_pane=None,
+            brain_pane="p1",
+            build_pane="p2",
+            pi_run_id=None,
+        )
+        cal_log = self.tmp_path / "jev.jsonl"
+        cal_log.write_text(
+            json.dumps({"gate": "intake", "lane_id": lane.lane_id, "model": "jev-1", "input_tokens": 110, "cost_usd": 0.002})
+            + "\n",
+            encoding="utf-8",
+        )
+        brain_dir = self.tmp_path / "brain"
+        sess_dir = brain_dir / "sess-tok-1" / ".system_generated" / "logs"
+        sess_dir.mkdir(parents=True)
+        (sess_dir / "transcript.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "USER", "content": f"cwd={wt} builder.md"}),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "model": "gemini-4-hydrogen-medium",
+                            "usage": {"input_tokens": 500, "cache_read_tokens": 200, "output_tokens": 150},
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        sync_incremental_tokens(worker_ledger, calibration_log=cal_log, agy_brain_dir=brain_dir)
+        worker_ledger.upsert_token_usage(
+            lane_id="",
+            scope="advisor_llm",
+            runtime="opencode_go",
+            role="kube_watch",
+            model="deepseek-v4.1-flash",
+            session_id="kw-1",
+            status="observed",
+            input_tokens=300,
+            output_tokens=90,
+            api_calls=1,
+            source="opencode_api",
+        )
+
+        raw_snap = build_local_snapshot(
+            worker_ledger,
+            cfg=FleetConfig(role="worker", host_name="archlinux", master="bay-claw"),
+            include_beads=False,
+        )
+        self.assertGreaterEqual(len(raw_snap["token_usage"]), 3)
+        remote_snap = deserialize_remote_snapshot("archlinux", raw_snap)
+        by_scope = {r.scope: r for r in remote_snap.token_usage}
+        self.assertEqual(by_scope["lane_agent"].lane_id, "archlinux:repo-tok1")
+        self.assertEqual(by_scope["jev_gate"].lane_id, "archlinux:repo-tok1")
+        self.assertEqual(by_scope["advisor_llm"].lane_id, "")
+        self.assertEqual(remote_snap.summary_dict()["tokens_total"], 1350)
+
+        master_ledger = FactoryLedger(db_path=self.tmp_path / "tok-master.db")
+        hq = collect_hq_snapshot(
+            beads_fn=lambda: {"repos_scanned": 0, "repos_with_beads": 0, "issues": [], "status_counts": {}, "errors": {}},
+            ledger=master_ledger,
+            stats_with_fleet_fn=lambda since_ts, extra_lanes, extra_tokens: compute_stats(
+                master_ledger,
+                since=since_ts,
+                include_jev=False,
+                extra_lanes=extra_lanes,
+                extra_token_usage=extra_tokens,
+            ),
+            fleet_snapshots_fn=lambda: [remote_snap],
+        )
+        self.assertEqual(hq["kpis"]["tokens_total"], 1350)
+        self.assertAlmostEqual(hq["kpis"]["cost_usd"], 0.002)
+        self.assertEqual(hq["stats"]["tokens"]["by_scope"]["lane_agent"]["by_model"][0]["total_tokens"], 850)
+        self.assertEqual(hq["stats"]["tokens"]["by_scope"]["jev_gate"]["by_model"][0]["total_tokens"], 110)
+        self.assertEqual(hq["stats"]["tokens"]["by_scope"]["advisor_llm"]["by_model"][0]["total_tokens"], 390)
+
 
 if __name__ == "__main__":
     unittest.main()

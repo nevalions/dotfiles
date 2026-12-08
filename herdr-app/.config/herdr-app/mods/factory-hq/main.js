@@ -752,6 +752,38 @@ export default class FactoryHq extends View {
     return { machine: explicitMachine || "", repoPath: raw };
   }
 
+  splitMachineRepo(rawPath, explicitMachine) {
+    const raw = String(rawPath ?? "").trim();
+    const idx = raw.indexOf(":");
+    if (idx > 0 && raw.slice(idx + 1).startsWith("/")) {
+      return { machine: explicitMachine || raw.slice(0, idx), repoPath: raw.slice(idx + 1) };
+    }
+    return { machine: explicitMachine || "", repoPath: raw };
+  }
+
+  splitMachineId(rawId, explicitMachine) {
+    const id = String(rawId ?? "").trim();
+    const mach = String(explicitMachine ?? "").trim();
+    if (mach && id.startsWith(`${mach}:`)) {
+      return { machine: mach, rawId: id.slice(mach.length + 1) };
+    }
+    const idx = id.indexOf(":");
+    if (idx > 0 && idx < id.length - 1) {
+      return { machine: mach || id.slice(0, idx), rawId: id.slice(idx + 1) };
+    }
+    return { machine: mach, rawId: id };
+  }
+
+  ackAlertArgs(al, targetId) {
+    const { machine, rawId } = this.splitMachineId(al?.alert_id ?? targetId, al?.machine);
+    return machine ? ["--on", machine, "alert", "ack", "--id", rawId] : ["alert", "ack", "--id", rawId];
+  }
+
+  ackLaneArgs(lane) {
+    const { machine, rawId } = this.splitMachineId(lane?.lane_id, lane?.machine);
+    return machine ? ["--on", machine, "alert", "ack", "--lane", rawId] : ["alert", "ack", "--lane", rawId];
+  }
+
   attentionBeadContext(a) {
     const d = this.data ?? {};
     let issueId = "";
@@ -784,21 +816,171 @@ export default class FactoryHq extends View {
         issueId = String(a.target_id ?? "");
       }
     }
-    if (issueId && (!repoPath || !repo)) {
-      const hit = (d.beads?.issues ?? []).find((i) => i.id === issueId && (!repo || i.repo === repo || i.repo?.endsWith(`/${repo}`)));
+    let beadRepo = "";
+    const splitPre = this.splitMachineRepo(repoPath, machine);
+    const barePre = repo.includes("/") && splitPre.machine && repo.startsWith(`${splitPre.machine}/`) ? repo.slice(splitPre.machine.length + 1) : repo;
+    if (issueId) {
+      const issues = d.beads?.issues ?? [];
+      const hit =
+        (splitPre.machine && barePre
+          ? issues.find((i) => i.id === issueId && (i.repo === `${splitPre.machine}/${barePre}` || String(i.repo_path ?? "").startsWith(`${splitPre.machine}:`)))
+          : null) ??
+        issues.find((i) => i.id === issueId && (!repo || i.repo === repo || i.repo?.endsWith(`/${repo}`)));
       if (hit) {
-        repo = repo || String(hit.repo ?? "");
+        beadRepo = String(hit.repo ?? "");
+        repo = repo || beadRepo;
         repoPath = repoPath || String(hit.repo_path ?? "");
       }
     }
     if (!issueId) return null;
     const split = this.splitMachineRepo(repoPath, machine);
     const bareRepo = repo.includes("/") && split.machine && repo.startsWith(`${split.machine}/`) ? repo.slice(split.machine.length + 1) : repo;
-    return { issueId, repo: bareRepo || repo, rawRepo: repo, repoPath: split.repoPath, machine: split.machine };
+    return { issueId, repo: bareRepo || repo, rawRepo: repo, beadRepo: beadRepo || repo, repoPath: split.repoPath, machine: split.machine };
   }
 
   beadActionArgs(ctx, subArgs) {
     return ctx.machine ? ["--on", ctx.machine, ...subArgs] : subArgs;
+  }
+
+  openBeadInTab(ctx) {
+    const issues = this.data?.beads?.issues ?? [];
+    const hit =
+      (ctx.machine && ctx.repo
+        ? issues.find((i) => i.id === ctx.issueId && (i.repo === `${ctx.machine}/${ctx.repo}` || String(i.repo_path ?? "").startsWith(`${ctx.machine}:`)))
+        : null) ??
+      issues.find((i) => i.id === ctx.issueId && (!ctx.beadRepo || i.repo === ctx.beadRepo || i.repo === ctx.rawRepo || i.repo?.endsWith(`/${ctx.repo}`)));
+    const targetRepo = hit?.repo || ctx.beadRepo || ctx.rawRepo || ctx.repo;
+    if (hit && this.beadStatus !== "all" && this.beadStatus !== hit.status) this.beadStatus = "all";
+    if (this.beadRepo && targetRepo && this.beadRepo !== targetRepo) this.beadRepo = null;
+    this.setTab("beads");
+    if (targetRepo && ctx.issueId) this.expanded.add(`beads:${targetRepo}:${ctx.issueId}`);
+  }
+
+  attentionDetails(a, ctx) {
+    const d = this.data ?? {};
+    const splitLines = (raw) =>
+      String(raw ?? "")
+        .split(/\r?\n/)
+        .map((s) => s.trimEnd())
+        .filter((s) => s.trim().length > 0);
+    const pushUnique = (out, text) => {
+      for (const ln of splitLines(text)) if (!out.includes(ln)) out.push(ln);
+    };
+    const cleanFacts = (pairs) => pairs.filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "");
+
+    if (a.kind === "alert") {
+      const al = (d.alerts ?? []).find((x) => x.alert_id === a.target_id);
+      const lines = [];
+      pushUnique(lines, al?.body || a.detail || "");
+      return {
+        al,
+        title: al?.title || a.label,
+        lines,
+        facts: cleanFacts([
+          ["alert", al?.alert_id ?? a.target_id],
+          ["source", al?.source],
+          ["machine", al?.machine],
+          ["repo", al?.repo_path || al?.repo],
+          ["issue", al?.issue_id || ctx?.issueId],
+          ["lane", al?.lane_id],
+          ["dedupe", al?.dedupe_key],
+          ["created", al?.created_at ? `${fmtAgo(al.created_at)} ago` : ""],
+        ]),
+        laneId: al?.lane_id ?? "",
+      };
+    }
+    if (a.kind === "ceo") {
+      const ceo = this.ceoState();
+      const lines = [];
+      pushUnique(lines, ceo.detail || a.detail || "");
+      return {
+        ceo,
+        title: a.label,
+        lines,
+        facts: cleanFacts([
+          ["status", ceo.blocked ? "blocked" : ceo.status || "ok"],
+          ["pane", ceo.address],
+        ]),
+      };
+    }
+    if (a.kind === "lane") {
+      const lane = (d.lanes ?? []).find((x) => x.lane_id === a.target_id);
+      const lines = [];
+      pushUnique(lines, lane?.blocker_summary);
+      pushUnique(lines, lane?.progress?.detail);
+      if (!lines.length) pushUnique(lines, a.detail);
+      return {
+        lane,
+        title: `${a.target_id} · ${a.label}`,
+        lines,
+        facts: cleanFacts([
+          ["lane", a.target_id],
+          ["stage / status", lane ? `${lane.stage} · ${lane.status}` : ""],
+          ["machine", lane?.machine],
+          ["repo", lane?.repo_name],
+          ["branch", lane?.branch],
+          ["updated", lane?.updated_at ? `${fmtAgo(lane.updated_at)} ago` : ""],
+        ]),
+        laneId: a.target_id,
+      };
+    }
+    if (a.kind === "release") {
+      const rel = (d.releases ?? []).find((x) => x.release_id === a.target_id);
+      const lines = [];
+      pushUnique(lines, rel?.error_summary);
+      pushUnique(lines, rel?.rollout_detail);
+      if (!lines.length) pushUnique(lines, a.detail);
+      return {
+        rel,
+        title: `${a.target_id} · ${a.label}`,
+        lines,
+        facts: cleanFacts([
+          ["release", a.target_id],
+          ["repo", rel?.repo_slug || rel?.repo_name || rel?.repo_root],
+          ["status", rel?.status],
+          ["ci", rel?.ci_state],
+          ["failed checks", (rel?.failed_checks ?? []).join(", ")],
+          ["risk flags", (rel?.risk_flags ?? []).join(", ")],
+          ["pr", rel?.pr_url || rel?.kube_pr_url],
+        ]),
+        releaseId: a.target_id,
+      };
+    }
+    if (a.kind === "proactive") {
+      const prop = (d.proactive_proposals ?? []).find((p) => p.issue_id === a.target_id);
+      const lines = [];
+      pushUnique(lines, prop?.title);
+      pushUnique(lines, prop?.reason);
+      pushUnique(lines, prop?.tier_reason);
+      if (!lines.length) pushUnique(lines, a.detail);
+      return {
+        prop,
+        title: prop?.title ? `${a.target_id} · ${prop.title}` : a.label,
+        lines,
+        facts: cleanFacts([
+          ["issue", prop?.issue_id ?? a.target_id],
+          ["priority", prop ? `P${prop.priority}` : ""],
+          ["machine", prop?.machine],
+          ["repo", prop?.repo_path || prop?.repo],
+          ["model", prop?.recommended_model],
+          ["proposed", prop?.proposed_at ? `${fmtAgo(prop.proposed_at)} ago` : ""],
+        ]),
+      };
+    }
+    if (a.kind === "beads") {
+      const errs = Object.entries(d.beads?.errors ?? {});
+      const lines = errs.length ? errs.map(([r, e]) => `${r}: ${e}`) : splitLines(a.detail);
+      return {
+        title: a.label,
+        lines,
+        facts: cleanFacts([["repos with errors", errs.length ? String(errs.length) : ""]]),
+      };
+    }
+    return {
+      title: a.label,
+      lines: splitLines(a.detail),
+      facts: cleanFacts([["kind", a.kind], ["target", a.target_id]]),
+    };
   }
 
   attentionList(t, c) {
@@ -810,30 +992,28 @@ export default class FactoryHq extends View {
       items.map((a, i) => {
         const tone = a.severity === "alert" ? c.alert : c.warn;
         const ctx = this.attentionBeadContext(a);
-        return h_flex()
+        const key = `attention:${a.kind}:${a.target_id || i}`;
+        const open = this.expanded.has(key);
+        const info = open ? this.attentionDetails(a, ctx) : null;
+        const al = info?.al ?? (a.kind === "alert" ? (this.data.alerts ?? []).find((x) => x.alert_id === a.target_id) : null);
+        const row = h_flex()
           .id(`att-${i}`)
           .gap(10)
           .px(10)
           .py(8)
           .items_center()
           .rounded(8)
-          .bg(alpha(tone, 0.08))
+          .bg(alpha(tone, open ? 0.14 : 0.08))
           .border_1()
-          .border_color(alpha(tone, 0.3))
+          .border_color(alpha(tone, open ? 0.55 : 0.3))
           .cursor_pointer()
           .hover((s) => s.bg(alpha(tone, 0.16)))
           .on_click((_e, cx) => {
-            if (TAB_IDS.includes(a.tab) && a.tab !== "dash") {
-              this.setTab(a.tab);
-              if (a.tab === "beads" && ctx?.rawRepo && ctx?.issueId) this.expanded.add(`beads:${ctx.rawRepo}:${ctx.issueId}`);
-              else if (a.target_id) this.expanded.add(`${a.tab}:${a.target_id}`);
-            } else if (a.kind === "ceo") {
-              const ceo = this.ceoState();
-              if (ceo.address) run("agent.focus", { terminal: ceo.address });
-            }
+            this.toggle(key);
             cx.notify();
           })
           .child(div().w(3).h(26).rounded(2).bg(tone))
+          .child(div().text_size(10).text_color(t.dim).child(open ? "▾" : "▸"))
           .child(pill(words(a.kind).toUpperCase(), tone))
           .child(
             v_flex()
@@ -848,13 +1028,15 @@ export default class FactoryHq extends View {
               this.button(t, `spawn-${a.kind}-${a.target_id}`, "Spawn", {
                 tone: c.working,
                 confirm: true,
-                onClick: (_e, cx) =>
+                onClick: (_e, cx) => {
+                  cx.stop_propagation();
                   this.action(
                     `spawn-${a.kind}-${a.target_id}`,
                     `Spawn ${ctx.issueId}`,
                     this.beadActionArgs(ctx, ["spawn", "--repo", ctx.repoPath, ctx.issueId, "--no-focus"]),
                     cx,
-                  ),
+                  );
+                },
               }),
             ),
           )
@@ -862,18 +1044,129 @@ export default class FactoryHq extends View {
             el.child(
               this.button(t, `snooze-${a.kind}-${a.target_id}`, "Snooze 24h", {
                 confirm: true,
-                onClick: (_e, cx) =>
+                onClick: (_e, cx) => {
+                  cx.stop_propagation();
                   this.action(
                     `snooze-${a.kind}-${a.target_id}`,
                     `Snooze ${ctx.issueId}`,
                     ["proactive", "triage", "record", "--repo", ctx.rawRepo || ctx.repo, "--issue", ctx.issueId, "--verdict", "manual_decision", "--reason", "Snoozed from factory-hq", "--snooze-hours", "24"],
                     cx,
-                  ),
+                  );
+                },
               }),
             ),
           )
           .when(a.kind === "alert", (el) =>
-            el.child(this.button(t, `ack-${a.target_id}`, "Ack", { tone, confirm: true, onClick: (_e, cx) => this.action(`ack-${a.target_id}`, "Ack alert", ["alert", "ack", "--id", a.target_id], cx) })),
+            el.child(
+              this.button(t, `ack-${a.target_id}`, "Ack", {
+                tone,
+                confirm: true,
+                onClick: (_e, cx) => {
+                  cx.stop_propagation();
+                  this.action(`ack-${a.target_id}`, "Ack alert", this.ackAlertArgs(al, a.target_id), cx);
+                },
+              }),
+            ),
+          );
+        if (!open || !info) return row;
+        return v_flex()
+          .gap(0)
+          .child(row)
+          .child(
+            v_flex()
+              .ml(14)
+              .mt(4)
+              .mb(4)
+              .p(12)
+              .gap(6)
+              .rounded(8)
+              .bg(t.raised)
+              .border_1()
+              .border_color(alpha(tone, 0.25))
+              .when(Boolean(info.title), (el) => el.child(div().text_size(12).font_semibold().text_color(t.foreground).child(info.title)))
+              .when(info.lines.length > 0, (el) =>
+                el.child(v_flex().gap(3).children(info.lines.map((ln) => div().text_size(12).text_color(t.foreground).child(ln)))),
+              )
+              .when(info.lines.length === 0, (el) => el.child(div().text_size(11).text_color(t.dim).child("No additional details.")))
+              .when(info.facts.length > 0, (el) =>
+                el.child(
+                  v_flex()
+                    .gap(3)
+                    .pt(2)
+                    .children(info.facts.map(([k, v]) => h_flex().gap(10).child(div().w(110).flex_none().text_size(11).text_color(t.dim).child(k)).child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).child(String(v))))),
+                ),
+              )
+              .when(Boolean(info.ceo?.address || info.laneId || info.releaseId || ctx?.issueId || a.kind === "beads"), (el) =>
+                el.child(
+                  h_flex()
+                    .gap(6)
+                    .pt(4)
+                    .when(Boolean(info.ceo?.address), (el2) =>
+                      el2.child(
+                        this.button(t, `att-focus-ceo-${i}`, "Focus CEO", {
+                          tone: c.alert,
+                          onClick: (_e, cx) => {
+                            cx.stop_propagation();
+                            run("agent.focus", { terminal: info.ceo.address });
+                          },
+                        }),
+                      ),
+                    )
+                    .when(Boolean(info.laneId), (el2) =>
+                      el2.child(
+                        this.button(t, `att-open-lane-${i}`, "Open lane", {
+                          tone: c.info,
+                          onClick: (_e, cx) => {
+                            cx.stop_propagation();
+                            const ln = (this.data?.lanes ?? []).find((x) => x.lane_id === info.laneId);
+                            if (ln && !ln.active) this.lanesAll = true;
+                            this.setTab("lanes");
+                            this.expanded.add(`lanes:${info.laneId}`);
+                            cx.notify();
+                          },
+                        }),
+                      ),
+                    )
+                    .when(Boolean(info.releaseId), (el2) =>
+                      el2.child(
+                        this.button(t, `att-open-rel-${i}`, "Open release", {
+                          tone: c.info,
+                          onClick: (_e, cx) => {
+                            cx.stop_propagation();
+                            if (info.rel && RELEASE_SETTLED.has(info.rel.status)) this.releasesAll = true;
+                            this.setTab("releases");
+                            this.expanded.add(`releases:${info.releaseId}`);
+                            cx.notify();
+                          },
+                        }),
+                      ),
+                    )
+                    .when(Boolean(ctx?.issueId), (el2) =>
+                      el2.child(
+                        this.button(t, `att-open-bead-${i}`, "Open bead", {
+                          tone: c.info,
+                          onClick: (_e, cx) => {
+                            cx.stop_propagation();
+                            this.openBeadInTab(ctx);
+                            cx.notify();
+                          },
+                        }),
+                      ),
+                    )
+                    .when(a.kind === "beads", (el2) =>
+                      el2.child(
+                        this.button(t, `att-open-beads-${i}`, "Open beads", {
+                          tone: c.info,
+                          onClick: (_e, cx) => {
+                            cx.stop_propagation();
+                            this.setTab("beads");
+                            cx.notify();
+                          },
+                        }),
+                      ),
+                    ),
+                ),
+              ),
           );
       }),
     );
@@ -1099,7 +1392,7 @@ export default class FactoryHq extends View {
           .child(tile(t, "Closed", num(counts.closed)))
           .child(tile(t, "Repos", `${num(b.repos_with_beads)}/${num(b.repos_scanned)}`, { sub: "with beads / scanned" })),
       )
-      .when(errs.length > 0, (el) => el.child(card(t, { title: "Scan errors", accent: c.warn, body: v_flex().gap(2).children(errs.map(([r, e]) => div().text_size(11).text_color(c.warn).truncate().child(`${r}: ${e}`))) })))
+      .when(errs.length > 0, (el) => el.child(card(t, { title: "Scan errors", accent: c.warn, body: v_flex().gap(4).children(errs.map(([r, e]) => div().text_size(11).text_color(c.warn).child(`${r}: ${e}`))) })))
       .child(
         card(t, {
           title: "Beads",
@@ -1362,7 +1655,7 @@ export default class FactoryHq extends View {
             h_flex()
               .gap(6)
               .pt(4)
-              .child(this.button(t, `ack-lane-${l.lane_id}`, "Ack alerts", { tone: c.warn, confirm: true, onClick: (_e, cx) => this.action(`ack-lane-${l.lane_id}`, `Ack ${l.lane_id}`, ["alert", "ack", "--lane", l.lane_id], cx) }))
+              .child(this.button(t, `ack-lane-${l.lane_id}`, "Ack alerts", { tone: c.warn, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`ack-lane-${l.lane_id}`, `Ack ${l.lane_id}`, this.ackLaneArgs(l), cx); } }))
               .when(l.stage === "closeout" || l.status === "DONE", (el) =>
                 el.child(this.button(t, `approve-${l.lane_id}`, "Approve done", { tone: c.ok, confirm: true, onClick: (_e, cx) => this.action(`approve-${l.lane_id}`, `Approve ${l.lane_id}`, ["approve-done", l.lane_id], cx) })),
               ),

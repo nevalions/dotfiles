@@ -22,12 +22,12 @@ from .beads import (
     format_updated_date,
     get_bead_detail,
 )
-from .dashboard import AttentionItem, clamp_segments, collect_attention, render_dashboard
+from .dashboard import AttentionItem, attention_key, clamp_segments, collect_attention, is_lane_active, render_dashboard
 from .experiments import load_experiments_config
 from .fleet import RemoteHostSnapshot, merge_beads_snapshots, split_machine_key
 from .graphs import render_graphs_segments
 from .jev_questions import DEFAULT_CALIBRATION_LOG
-from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord
+from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord, TokenUsageRecord
 from .progress import ProgressSnapshot, _fmt_age, resolve_lane_progress
 from .releases import ReleaseWatcher
 from .skills_report import SORT_MODES as SKILL_SORT_MODES
@@ -130,6 +130,7 @@ class HqTuiState:
 
     dash_selected: int = 0
     dash_scroll: int = 0
+    expanded_attention: set[str] = field(default_factory=set)
     recent_events: list[EventRecord] = field(default_factory=list)
     open_alerts: list[AlertRecord] = field(default_factory=list)
     proactive_proposals: list[ProactiveProposalRecord] = field(default_factory=list)
@@ -1203,6 +1204,7 @@ def render_dash_view(
         ceo_detail=state.ceo_detail,
         since_label=since_label,
         selected_attention=state.dash_selected,
+        expanded_attention=frozenset(state.expanded_attention),
         max_lanes=state.max_lanes,
         tz=tz,
     )
@@ -1334,6 +1336,14 @@ def _move_lanes_cursor(state: HqTuiState, delta: int | None, *, to_end: bool = F
     state.selected_lane_id = ids[nxt]
 
 
+def _toggle_attention_expand(state: HqTuiState, item: AttentionItem) -> None:
+    key = attention_key(item)
+    if key in state.expanded_attention:
+        state.expanded_attention.remove(key)
+    else:
+        state.expanded_attention.add(key)
+
+
 def _jump_to_attention(state: HqTuiState, item: AttentionItem) -> set[str]:
     """Switch to the tab owning `item`, select and expand it, and return follow-up actions."""
     actions: set[str] = set()
@@ -1350,18 +1360,30 @@ def _jump_to_attention(state: HqTuiState, item: AttentionItem) -> set[str]:
         state.expanded_releases.add(item.target_id)
     elif item.kind == "ceo":
         state.active_tab = "dash"
+        _toggle_attention_expand(state, item)
         state.status_message = item.detail or "Switch to the ceo pane in factory-hq to respond"
     elif item.kind == "alert":
         state.active_tab = "dash"
+        _toggle_attention_expand(state, item)
         state.status_message = item.detail or item.label or "Human attention required"
     elif item.kind == "proactive":
-        state.active_tab = "beads"
+        matched = False
         for issue in state.beads_snapshot.get("issues") or ():
             if getattr(issue, "id", None) == item.target_id:
+                state.active_tab = "beads"
                 state.selected_key = bead_key(issue)
+                state.expanded_keys.add(state.selected_key)
                 actions.add("fetch_bead_detail")
+                matched = True
                 break
+        if not matched:
+            state.active_tab = "dash"
+            _toggle_attention_expand(state, item)
         state.status_message = item.detail or item.label or "Proactive proposal"
+    elif item.kind == "beads":
+        state.active_tab = "dash"
+        _toggle_attention_expand(state, item)
+        state.status_message = item.detail or item.label or "Beads scan error"
     else:
         state.active_tab = item.tab if item.tab in TABS else "beads"
     return actions
@@ -1552,6 +1574,9 @@ def handle_key(
         elif k in ("\n", "\r", "KEY_ENTER", " ") and attention:
             item = attention[max(0, min(state.dash_selected, len(attention) - 1))]
             actions |= _jump_to_attention(state, item)
+        elif k == "e" and attention:
+            item = attention[max(0, min(state.dash_selected, len(attention) - 1))]
+            _toggle_attention_expand(state, item)
         return (False, actions)
 
     if state.active_tab == "stats":
@@ -1814,7 +1839,7 @@ def run_hq_tui(
     calibration_log: Path | None = None,
     experiments_config_path: Path | None = None,
     agy_brain_dir: Path | None = None,
-    sync_tokens: bool = False,
+    sync_tokens: bool | str = False,
     agent_statuses_fn: Callable[[], dict[str, str]] | None = None,
     ceo_status_fn: Callable[[], tuple[bool, str]] | None = None,
     fleet_snapshots_fn: Callable[[], list[RemoteHostSnapshot]] | None = None,
@@ -1858,6 +1883,7 @@ def run_hq_tui(
             skills_source: str,
             *,
             extra_lanes: Sequence[LaneRecord] | None = None,
+            extra_token_usage: Sequence[TokenUsageRecord] | None = None,
         ) -> tuple[
             list[LaneRecord],
             dict[str, Any] | None,
@@ -1898,6 +1924,7 @@ def run_hq_tui(
                 agy_brain_dir=brain_dir,
                 sync_tokens=sync_tokens,
                 extra_lanes=extra_lanes,
+                extra_token_usage=extra_token_usage,
             )
             progress_map: dict[str, ProgressSnapshot] = {}
             for ln in lanes:
@@ -2046,12 +2073,16 @@ def run_hq_tui(
                     if fleet_snaps:
                         snap = merge_beads_snapshots(snap, fleet_snaps)
                     remote_lanes = [ln for rsnap in fleet_snaps if rsnap.ok for ln in rsnap.lanes]
+                    remote_tokens = [tok for rsnap in fleet_snaps if rsnap.ok for tok in rsnap.token_usage]
                     ledger_ok = True
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
                     try:
                         lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts, proactive_proposals = _load_ledger_and_stats(
-                            since_spec, skills_source, extra_lanes=remote_lanes or None
+                            since_spec,
+                            skills_source,
+                            extra_lanes=remote_lanes or None,
+                            extra_token_usage=remote_tokens or None,
                         )
                     except Exception:
                         ledger_ok = False
@@ -2101,12 +2132,16 @@ def run_hq_tui(
                 elif do_stats:
                     force_stats.clear()
                     remote_lanes = [ln for rsnap in last_fleet_snaps if rsnap.ok for ln in rsnap.lanes]
+                    remote_tokens = [tok for rsnap in last_fleet_snaps if rsnap.ok for tok in rsnap.token_usage]
                     ledger_ok = True
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
                     try:
                         lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts, proactive_proposals = _load_ledger_and_stats(
-                            since_spec, skills_source, extra_lanes=remote_lanes or None
+                            since_spec,
+                            skills_source,
+                            extra_lanes=remote_lanes or None,
+                            extra_token_usage=remote_tokens or None,
                         )
                     except Exception:
                         ledger_ok = False

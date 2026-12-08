@@ -15,7 +15,7 @@ from .experiments import compute_experiment_stats, load_experiments_config
 from .jev_questions import DEFAULT_CALIBRATION_LOG, load_gate_modes
 from .ledger import AgentTaskRecord, FactoryLedger, LaneRecord, TokenUsageRecord
 from .progress import ProgressSnapshot
-from .telemetry import classify_failure_category, collect_lane_token_usage, sync_jev_token_usage
+from .telemetry import classify_failure_category, collect_lane_token_usage, sync_incremental_tokens, sync_jev_token_usage
 
 CANONICAL_STAGES = ("plan", "implement", "review", "deliver", "closeout")
 JEV_GATES = ("intake", "watchdog", "escalation", "diff_risk", "ci_failure", "cleanup_ready", "pipeline_advisor")
@@ -516,15 +516,27 @@ def _compute_token_stats(
     since: float | None,
     calibration_log: Path | None,
     agy_brain_dir: Path | None,
-    sync_tokens: bool,
+    sync_tokens: bool | str,
+    extra_token_usage: Sequence[TokenUsageRecord] | None = None,
 ) -> tuple[dict[str, Any], list[TokenUsageRecord]]:
-    if sync_tokens:
+    if sync_tokens == "incremental":
+        sync_incremental_tokens(
+            ledger,
+            lanes=lanes,
+            calibration_log=calibration_log,
+            agy_brain_dir=agy_brain_dir,
+        )
+    elif sync_tokens:
         sync_jev_token_usage(ledger, calibration_log)
         for ln in lanes:
             if not getattr(ln, "machine", None):
                 collect_lane_token_usage(ledger, ln, agy_brain_dir=agy_brain_dir)
 
-    all_rows = ledger.list_token_usage(since=since)
+    all_rows = list(ledger.list_token_usage(since=since))
+    if extra_token_usage:
+        for r in extra_token_usage:
+            if since is None or r.recorded_at >= since:
+                all_rows.append(r)
     rows = [
         r for r in all_rows
         if (r.lane_id in lane_ids) or (r.lane_id == "" and repo is None)
@@ -859,8 +871,9 @@ def compute_stats(
     now: float | None = None,
     experiments_config: Mapping[str, Any] | None = None,
     agy_brain_dir: Path | None = None,
-    sync_tokens: bool = False,
+    sync_tokens: bool | str = False,
     extra_lanes: Sequence[LaneRecord] | None = None,
+    extra_token_usage: Sequence[TokenUsageRecord] | None = None,
 ) -> dict[str, Any]:
     """Compute pipeline KPIs, stage timings, breakdowns, and optional Jev gate telemetry."""
     ref_now = now if now is not None else time.time()
@@ -940,6 +953,7 @@ def compute_stats(
         calibration_log=calibration_log,
         agy_brain_dir=agy_brain_dir,
         sync_tokens=sync_tokens,
+        extra_token_usage=extra_token_usage,
     )
     exp_cfg = dict(experiments_config) if experiments_config is not None else load_experiments_config()
     advisor_runs = ledger.list_advisor_runs(limit=1)

@@ -799,9 +799,10 @@ class TokenUsageRecord:
     cost_usd: float | None
     source: str
     recorded_at: float
+    machine: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "id": self.id,
             "lane_id": self.lane_id,
             "scope": self.scope,
@@ -820,6 +821,9 @@ class TokenUsageRecord:
             "source": self.source,
             "recorded_at": self.recorded_at,
         }
+        if self.machine:
+            out["machine"] = self.machine
+        return out
 
 
 @dataclass(frozen=True)

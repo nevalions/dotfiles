@@ -10,7 +10,7 @@ from typing import Any, Callable, Mapping, Sequence
 from .beads import BeadIssue
 from .dashboard import PIPELINE_STAGES, AttentionItem, collect_attention, is_lane_active, lane_pane_statuses, summarize_event
 from .fleet import RemoteHostSnapshot, merge_beads_snapshots
-from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord
+from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord, TokenUsageRecord
 from .progress import ProgressSnapshot, resolve_lane_progress
 
 SCHEMA_VERSION = 1
@@ -217,6 +217,7 @@ def collect_hq_snapshot(
     since: str = "all",
     stats_fn: Callable[[float | None], Mapping[str, Any] | None] | None = None,
     stats_with_lanes_fn: Callable[[float | None, Sequence[LaneRecord]], Mapping[str, Any] | None] | None = None,
+    stats_with_fleet_fn: Callable[[float | None, Sequence[LaneRecord], Sequence[TokenUsageRecord]], Mapping[str, Any] | None] | None = None,
     skills_fn: Callable[[float | None], Mapping[str, Any] | None] | None = None,
     gates_fn: Callable[[], Mapping[str, bool]] | None = None,
     agents_fn: Callable[[], tuple[Mapping[str, str], bool, str]] | None = None,
@@ -265,6 +266,7 @@ def collect_hq_snapshot(
     fleet_hosts: list[dict[str, Any]] = []
     fleet_snaps: list[RemoteHostSnapshot] = []
     remote_lanes: list[LaneRecord] = []
+    remote_token_usage: list[TokenUsageRecord] = []
     if fleet_snapshots_fn is not None:
         fleet_snaps = list(_try("fleet", lambda: list(fleet_snapshots_fn() or []), []))
         if fleet_snaps:
@@ -274,6 +276,7 @@ def collect_hq_snapshot(
                 if not rsnap.ok:
                     continue
                 remote_lanes.extend(rsnap.lanes)
+                remote_token_usage.extend(rsnap.token_usage)
                 lanes.extend(rsnap.lanes)
                 releases.extend(rsnap.releases)
                 alerts.extend(rsnap.open_alerts)
@@ -283,7 +286,9 @@ def collect_hq_snapshot(
             events.sort(key=lambda ev: ev.created_at)
             events = events[-EVENT_FEED_LIMIT:]
 
-    if stats_with_lanes_fn is not None:
+    if stats_with_fleet_fn is not None:
+        stats_report = _try("stats", lambda: stats_with_fleet_fn(since_ts, remote_lanes, remote_token_usage), None)
+    elif stats_with_lanes_fn is not None:
         stats_report = _try("stats", lambda: stats_with_lanes_fn(since_ts, remote_lanes), None)
     elif stats_fn is not None:
         stats_report = _try("stats", lambda: stats_fn(since_ts), None)

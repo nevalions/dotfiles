@@ -19,7 +19,7 @@ if str(FACTORY_CFG) not in sys.path:
 from lib.beads import BeadIssue  # noqa: E402
 from lib.fleet import RemoteHostSnapshot  # noqa: E402
 from lib.hq_snapshot import DESCRIPTION_LIMIT, build_hq_snapshot, collect_hq_snapshot  # noqa: E402
-from lib.ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord  # noqa: E402
+from lib.ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ProactiveProposalRecord, ReleaseRecord, TokenUsageRecord  # noqa: E402
 from lib.progress import ProgressSnapshot  # noqa: E402
 from lib.stats import compute_stats  # noqa: E402
 
@@ -226,6 +226,46 @@ class CollectHqSnapshotTests(unittest.TestCase):
             ledger = FactoryLedger(db_path=Path(tmp) / "master.db")
             remote_active = _lane("archlinux:ansible-bfrp", stage="deliver", status="RUN", updated_at=NOW - 30)
             remote_done = _lane("archlinux:kube-8gdo", stage="done", status="CLEANED", updated_at=NOW - 90)
+            remote_tok = TokenUsageRecord(
+                id=7,
+                lane_id="archlinux:ansible-bfrp",
+                scope="lane_agent",
+                runtime="agy",
+                role="build",
+                model="gemini-4-hydrogen-medium",
+                session_id="sess-remote-1",
+                status="observed",
+                input_tokens=1200,
+                cache_read_tokens=300,
+                cache_write_tokens=0,
+                output_tokens=450,
+                reasoning_tokens=100,
+                api_calls=3,
+                cost_usd=0.05,
+                source="agy_transcript",
+                recorded_at=NOW - 20,
+                machine="archlinux",
+            )
+            remote_jev = TokenUsageRecord(
+                id=8,
+                lane_id="",
+                scope="jev_gate",
+                runtime="jev",
+                role="jev:intake",
+                model="jev-1",
+                session_id="",
+                status="observed",
+                input_tokens=80,
+                cache_read_tokens=0,
+                cache_write_tokens=0,
+                output_tokens=0,
+                reasoning_tokens=0,
+                api_calls=1,
+                cost_usd=0.01,
+                source="jev_jsonl",
+                recorded_at=NOW - 15,
+                machine="archlinux",
+            )
             remote_snap = RemoteHostSnapshot(
                 machine="archlinux",
                 state="connected",
@@ -236,6 +276,7 @@ class CollectHqSnapshotTests(unittest.TestCase):
                 lanes=[remote_active, remote_done],
                 releases=[_release("archlinux:rel-1", "await_deploy_approval")],
                 open_alerts=[AlertRecord(alert_id="archlinux:al-1", lane_id=None, source="remote", title="[archlinux] Need check", body="", sound=None, status="open", created_at=NOW - 10, updated_at=NOW - 10, machine="archlinux")],
+                token_usage=[remote_tok, remote_jev],
                 beads_snapshot={
                     "repos_scanned": 2,
                     "repos_with_beads": 1,
@@ -255,7 +296,13 @@ class CollectHqSnapshotTests(unittest.TestCase):
             snap = collect_hq_snapshot(
                 beads_fn=lambda: {"repos_scanned": 0, "repos_with_beads": 0, "repo_paths": [], "status_counts": {}, "errors": {}, "issues": []},
                 ledger=ledger,
-                stats_with_lanes_fn=lambda since_ts, extra: compute_stats(ledger, since=since_ts, include_jev=False, extra_lanes=extra),
+                stats_with_fleet_fn=lambda since_ts, extra_lanes, extra_tokens: compute_stats(
+                    ledger,
+                    since=since_ts,
+                    include_jev=False,
+                    extra_lanes=extra_lanes,
+                    extra_token_usage=extra_tokens,
+                ),
                 agents_fn=lambda: ({}, False, ""),
                 fleet_snapshots_fn=lambda: [remote_snap],
                 wiki_hub_fn=lambda: {"exists": True, "is_git_repo": True, "mode": "queue"},
@@ -264,6 +311,11 @@ class CollectHqSnapshotTests(unittest.TestCase):
         self.assertEqual(snap["kpis"]["total_lanes"], 2)
         self.assertEqual(snap["kpis"]["completed_lanes"], 1)
         self.assertEqual(snap["kpis"]["open_beads"], 3)
+        self.assertEqual(snap["kpis"]["tokens_total"], 2030)
+        self.assertAlmostEqual(snap["kpis"]["cost_usd"], 0.06)
+        self.assertEqual(snap["fleet"][0]["tokens_total"], 2030)
+        self.assertEqual(len(snap["stats"]["tokens"]["by_scope"]["lane_agent"]["by_model"]), 1)
+        self.assertEqual(len(snap["stats"]["tokens"]["by_scope"]["jev_gate"]["by_model"]), 1)
         self.assertEqual(len(snap["lanes"]), 2)
         self.assertEqual(len(snap["fleet"]), 1)
         self.assertEqual(snap["fleet"][0]["machine"], "archlinux")

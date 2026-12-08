@@ -85,7 +85,7 @@ from .jev_questions import (
     model_effort_for,
     promote_model_tier,
 )
-from .ledger import FactoryLedger, LaneRecord, PiTeamRunAdapter
+from .ledger import FactoryLedger, LaneRecord, PiTeamRunAdapter, TokenUsageRecord
 from .progress import ProgressSnapshot, resolve_lane_progress
 from .releases import ReleaseWatcher
 from .repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy
@@ -4643,6 +4643,7 @@ class FactoryController:
         stale_count = 0
         alert_lane_ids: set[str] = set()
         remote_lanes: list[LaneRecord] = []
+        remote_tokens: list[TokenUsageRecord] = []
         try:
             wall_now = time.time()
             token_totals: dict[str, int] = {}
@@ -4693,6 +4694,7 @@ class FactoryController:
             for snap in self._fleet_snapshots:
                 if not snap.ok:
                     continue
+                remote_tokens.extend(snap.token_usage)
                 remote_alert_lane_ids: set[str] = set()
                 remote_ceo_lane_ids: set[str] = set()
                 for rlane in snap.lanes:
@@ -4754,7 +4756,12 @@ class FactoryController:
             if not hq_ws and self.fleet_config.is_worker():
                 hq_ws = self._find_existing_worker()
             if hq_ws:
-                report = compute_stats(self.ledger, include_jev=False, extra_lanes=remote_lanes or None)
+                report = compute_stats(
+                    self.ledger,
+                    include_jev=False,
+                    extra_lanes=remote_lanes or None,
+                    extra_token_usage=remote_tokens or None,
+                )
                 hq_tok, hq_text = format_hq_sidebar_badge(
                     report,
                     max_lanes=self.max_lanes,
@@ -5640,10 +5647,12 @@ class FactoryController:
 
     def render_board(self, *, width: int | None = None, max_rows: int | None = None, tz: tzinfo | None = None) -> str:
         remote_lanes: list[LaneRecord] = []
+        remote_tokens: list[TokenUsageRecord] = []
         remote_progress: dict[str, ProgressSnapshot] = {}
         for snap in self._fleet_snapshots:
             if snap.ok:
                 remote_lanes.extend(snap.lanes)
+                remote_tokens.extend(snap.token_usage)
                 remote_progress.update(snap.progress)
         lanes = sorted(
             [*self.ledger.list_lanes(active_only=False), *remote_lanes],
@@ -5652,7 +5661,12 @@ class FactoryController:
         active_count = sum(1 for ln in lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
         wiki_lock = self.ledger.lock_status("wiki")
         kpis_line = render_compact_kpis(
-            compute_stats(self.ledger, include_jev=False, extra_lanes=remote_lanes or None)
+            compute_stats(
+                self.ledger,
+                include_jev=False,
+                extra_lanes=remote_lanes or None,
+                extra_token_usage=remote_tokens or None,
+            )
         )
         header_title = f"=== WORKDAY AGENT FACTORY ({active_count}/{self.max_lanes} active) ==="
         lock_line = (

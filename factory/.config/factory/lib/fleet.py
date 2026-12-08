@@ -26,7 +26,7 @@ from .beads import (
     sync_local_beads_repos,
 )
 from .herdr_backends import HerdrError, run_cli
-from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
+from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord, TokenUsageRecord
 from .progress import ProgressSnapshot, resolve_lane_progress
 from .wiki_hub import encode_delta_b64
 
@@ -119,6 +119,7 @@ class RemoteHostSnapshot:
     pending_wiki_deltas: list[dict[str, Any]] = field(default_factory=list)
     wiki_queue: dict[str, Any] = field(default_factory=dict)
     watch_running: bool | None = None
+    token_usage: list[TokenUsageRecord] = field(default_factory=list)
 
     def summary_dict(self) -> dict[str, Any]:
         active_lanes = sum(1 for ln in self.lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
@@ -129,6 +130,11 @@ class RemoteHostSnapshot:
         )
         open_beads = len(self.beads_snapshot.get("issues") or [])
         active_releases = sum(1 for r in self.releases if r.status not in ("ci_green", "deployed", "skipped"))
+        tokens_total = sum(
+            int(r.input_tokens) + int(r.cache_read_tokens) + int(r.cache_write_tokens) + int(r.output_tokens)
+            for r in self.token_usage
+            if r.status == "observed"
+        )
         return {
             "machine": self.machine,
             "host_name": self.host_name or self.machine,
@@ -144,6 +150,7 @@ class RemoteHostSnapshot:
             "active_releases": active_releases,
             "pending_ceo_packets": len(self.pending_ceo_packets),
             "watch_running": self.watch_running,
+            "tokens_total": tokens_total,
             "ts": self.ts,
         }
 
@@ -527,6 +534,32 @@ def _event_from_dict(raw: Mapping[str, Any], *, machine: str) -> EventRecord:
     )
 
 
+def _token_usage_from_dict(raw: Mapping[str, Any], *, machine: str) -> TokenUsageRecord:
+    raw_lane = str(raw.get("lane_id") or "")
+    q_lane = qualify_machine_key(machine, raw_lane) if raw_lane else ""
+    cost_raw = raw.get("cost_usd")
+    return TokenUsageRecord(
+        id=int(raw.get("id") or 0),
+        lane_id=q_lane,
+        scope=str(raw.get("scope") or "lane_agent"),
+        runtime=str(raw.get("runtime") or "unknown"),
+        role=str(raw.get("role") or "unknown"),
+        model=str(raw.get("model") or "unknown"),
+        session_id=str(raw.get("session_id") or ""),
+        status=str(raw.get("status") or "unobserved"),
+        input_tokens=int(raw.get("input_tokens") or 0),
+        cache_read_tokens=int(raw.get("cache_read_tokens") or 0),
+        cache_write_tokens=int(raw.get("cache_write_tokens") or 0),
+        output_tokens=int(raw.get("output_tokens") or 0),
+        reasoning_tokens=int(raw.get("reasoning_tokens") or 0),
+        api_calls=int(raw.get("api_calls") or 0),
+        cost_usd=float(cost_raw) if cost_raw is not None else None,
+        source=str(raw.get("source") or "none"),
+        recorded_at=float(raw.get("recorded_at") or 0.0),
+        machine=machine,
+    )
+
+
 def _bead_from_dict(raw: Mapping[str, Any], *, machine: str) -> BeadIssue:
     repo = str(raw.get("repo") or "")
     repo_path = str(raw.get("repo_path") or "")
@@ -585,6 +618,7 @@ def build_local_snapshot(
     agent_statuses: Mapping[str, str] | None = None,
     pending_ceo_packets: Sequence[Mapping[str, Any]] = (),
     include_beads: bool = True,
+    include_tokens: bool = True,
     beads_repos: Sequence[Path] | None = None,
     auto_spawn_label: str = "auto-factory",
     labeled_reader: Callable[[str | Path, str], list[BeadIssue]] | None = None,
@@ -603,6 +637,7 @@ def build_local_snapshot(
         item.to_dict() for item in ledger.list_wiki_queue(status="pending_relay", limit=100)
     ]
     wiki_queue = ledger.wiki_queue_summary()
+    token_usage = [t.to_dict() for t in ledger.list_token_usage()] if include_tokens else []
 
     progress_out: dict[str, dict[str, Any]] = {}
     for ln in lanes:
@@ -666,6 +701,7 @@ def build_local_snapshot(
         "progress": progress_out,
         "pending_ceo_packets": [dict(p) for p in pending_ceo_packets],
         "watch_running": watch_running,
+        "token_usage": token_usage,
         "beads_snapshot": beads_payload,
     }
 
@@ -690,6 +726,11 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
     recent_events = [
         _event_from_dict(item, machine=machine)
         for item in (payload.get("recent_events") or [])
+        if isinstance(item, Mapping)
+    ]
+    token_usage = [
+        _token_usage_from_dict(item, machine=machine)
+        for item in (payload.get("token_usage") or [])
         if isinstance(item, Mapping)
     ]
 
@@ -784,6 +825,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         ],
         wiki_queue=dict(payload.get("wiki_queue") or {}) if isinstance(payload.get("wiki_queue"), Mapping) else {},
         watch_running=bool(raw_watch) if isinstance(raw_watch, bool) else None,
+        token_usage=token_usage,
     )
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import tzinfo
 import re
+import textwrap
 import time
 from typing import Any, Mapping, Sequence
 
@@ -18,6 +19,7 @@ from .tui_kit import DashLine, Segment, clamp_segments, kpi_tiles, line_text, me
 __all__ = [
     "AttentionItem",
     "DashboardFrame",
+    "attention_key",
     "clamp_segments",
     "collect_attention",
     "line_text",
@@ -55,6 +57,11 @@ class AttentionItem:
     label: str
     detail: str = ""
     sort_ts: float = 0.0
+
+
+def attention_key(item: AttentionItem) -> str:
+    """Stable expansion key for an AttentionItem."""
+    return f"{item.kind}:{item.target_id}"
 
 
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -286,6 +293,68 @@ def collect_attention(
     return items
 
 
+def _attention_detail_lines(
+    item: AttentionItem,
+    width: int,
+    *,
+    alerts: Sequence[AlertRecord] | None = None,
+    proactive_proposals: Sequence[ProactiveProposalRecord] | None = None,
+    beads_errors: Mapping[str, str] | None = None,
+    ceo_detail: str = "",
+) -> list[DashLine]:
+    raw_lines: list[str] = []
+    meta_bits: list[str] = []
+    if item.kind == "alert":
+        al = next((a for a in (alerts or ()) if a.alert_id == item.target_id), None)
+        if al is not None:
+            if al.title:
+                raw_lines.append(al.title)
+            if al.body:
+                raw_lines.extend(ln for ln in str(al.body).splitlines() if ln.strip())
+            if al.source:
+                meta_bits.append(f"source={al.source}")
+            if al.machine:
+                meta_bits.append(f"machine={al.machine}")
+            if al.repo_path or al.repo:
+                meta_bits.append(f"repo={al.repo_path or al.repo}")
+            if al.issue_id:
+                meta_bits.append(f"issue={al.issue_id}")
+            if al.lane_id:
+                meta_bits.append(f"lane={al.lane_id}")
+    elif item.kind == "ceo":
+        raw_lines.extend(ln for ln in str(ceo_detail or item.detail).splitlines() if ln.strip())
+    elif item.kind == "proactive":
+        prop = next((p for p in (proactive_proposals or ()) if p.issue_id == item.target_id), None)
+        if prop is not None:
+            if prop.title:
+                raw_lines.append(prop.title)
+            if prop.reason:
+                raw_lines.append(prop.reason)
+            if prop.tier_reason:
+                raw_lines.append(prop.tier_reason)
+            if prop.machine:
+                meta_bits.append(f"machine={prop.machine}")
+            if prop.repo_path or prop.repo:
+                meta_bits.append(f"repo={prop.repo_path or prop.repo}")
+            if prop.recommended_model:
+                meta_bits.append(f"model={prop.recommended_model}")
+    elif item.kind == "beads":
+        for repo_key, err_msg in sorted((beads_errors or {}).items()):
+            raw_lines.append(f"{repo_key}: {err_msg}")
+    if not raw_lines:
+        raw_lines.append(item.detail or item.label)
+
+    out: list[DashLine] = []
+    wrap_w = max(20, width - 6)
+    if meta_bits:
+        out.append(clamp_segments((("     " + "  ".join(meta_bits), "muted"),), width))
+    for text in raw_lines:
+        wrapped = textwrap.wrap(text.strip(), width=wrap_w) or [text.strip()]
+        for chunk in wrapped:
+            out.append(clamp_segments((("     " + chunk, "detail"),), width))
+    return out
+
+
 def _attention_section(
     items: Sequence[AttentionItem],
     width: int,
@@ -294,11 +363,16 @@ def _attention_section(
     active_lanes: int,
     pending_releases: int,
     open_beads: int,
+    expanded_attention: frozenset[str] = frozenset(),
+    alerts: Sequence[AlertRecord] | None = None,
+    proactive_proposals: Sequence[ProactiveProposalRecord] | None = None,
+    beads_errors: Mapping[str, str] | None = None,
+    ceo_detail: str = "",
 ) -> tuple[list[DashLine], int | None]:
     lines: list[DashLine] = []
-    alerts = sum(1 for it in items if it.severity == "alert")
-    warns = len(items) - alerts
-    right = f"▲{alerts} alert  ⏱{warns} warn" if items else "all clear"
+    alerts_count = sum(1 for it in items if it.severity == "alert")
+    warns = len(items) - alerts_count
+    right = f"▲{alerts_count} alert  ⏱{warns} warn" if items else "all clear"
     lines.append(section_title("NEEDS YOU", width, right))
     if not items:
         msg = f"✓ Nothing needs you — {active_lanes} lane(s) running, {pending_releases} release(s) in flight, {open_beads} open bead(s)"
@@ -317,12 +391,14 @@ def _attention_section(
     for offset, it in enumerate(shown):
         idx = start + offset
         is_sel = idx == sel_idx
+        is_exp = attention_key(it) in expanded_attention
         icon = "▲" if it.severity == "alert" else "⏱"
         sev_style = "error" if it.severity == "alert" else "warn"
         cursor = "›" if is_sel else " "
+        exp_mark = "v" if is_exp else " "
         jump = f"[{'3' if it.tab == 'lanes' else '5' if it.tab == 'releases' else '1'}]"
         segs: list[Segment] = [
-            (f"{cursor}{icon} ", sev_style),
+            (f"{cursor}{exp_mark}{icon} ", sev_style),
             (f"{it.label[:label_w]:<{label_w}} ", sev_style),
         ]
         if id_w:
@@ -335,6 +411,17 @@ def _attention_section(
             line = tuple((text, "selected") for text, _ in line)
             selected_line = len(lines)
         lines.append(line)
+        if is_exp:
+            lines.extend(
+                _attention_detail_lines(
+                    it,
+                    width,
+                    alerts=alerts,
+                    proactive_proposals=proactive_proposals,
+                    beads_errors=beads_errors,
+                    ceo_detail=ceo_detail,
+                )
+            )
     hidden = len(items) - len(shown)
     if hidden > 0:
         lines.append(clamp_segments(((f"  +{hidden} more (j/k to scroll)", "muted"),), width))
@@ -759,6 +846,7 @@ def render_dashboard(
     ceo_detail: str = "",
     since_label: str = "all",
     selected_attention: int = 0,
+    expanded_attention: frozenset[str] = frozenset(),
     max_lanes: int = 4,
     now: float | None = None,
     tz: tzinfo | None = None,
@@ -796,6 +884,11 @@ def render_dashboard(
         active_lanes=active_lanes,
         pending_releases=pending_releases,
         open_beads=len(issues),
+        expanded_attention=expanded_attention,
+        alerts=alerts,
+        proactive_proposals=proactive_proposals,
+        beads_errors=beads_snapshot.get("errors") or None,
+        ceo_detail=ceo_detail,
     )
     offset = len(lines)
     lines.extend(att_lines)

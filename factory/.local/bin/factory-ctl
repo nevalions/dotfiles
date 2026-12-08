@@ -118,7 +118,7 @@ from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.hq_snapshot import collect_hq_snapshot  # noqa: E402
 from lib.hq_tui import TABS as HQ_TABS, _live_terminal_size, run_hq_tui, run_skills_tui  # noqa: E402
 from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
-from lib.ledger import FactoryLedger, LaneRecord  # noqa: E402
+from lib.ledger import FactoryLedger, LaneRecord, TokenUsageRecord  # noqa: E402
 from lib.progress import (  # noqa: E402
     DEFAULT_HEARTBEAT_TTL_SECONDS,
     parse_ansible_rolling_log,
@@ -143,7 +143,7 @@ from lib.skills_inventory import (  # noqa: E402
 )
 from lib.skills_report import compute_skills_report, render_skills_table  # noqa: E402
 from lib.stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_stats  # noqa: E402
-from lib.telemetry import DEFAULT_AGY_BRAIN_DIR, collect_lane_skill_usage  # noqa: E402
+from lib.telemetry import DEFAULT_AGY_BRAIN_DIR, collect_lane_skill_usage, sync_incremental_tokens  # noqa: E402
 from lib.wiki_hub import (  # noqa: E402
     VALID_WIKI_MODES,
     WikiHubConfig,
@@ -726,6 +726,9 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
         db_path = Path(args.db) if getattr(args, "db", None) else None
         hooks = _make_hq_tui_hooks(args)
         try:
+            sync_tokens_mode = (
+                "incremental" if (DEFAULT_AGY_BRAIN_DIR.is_dir() or DEFAULT_CALIBRATION_LOG.is_file()) else False
+            )
             outcome = run_hq_tui(
                 _collect,
                 fetch_bead_detail_fn=hooks["fetch_bead_detail_fn"],
@@ -735,6 +738,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 limit=args.limit,
                 source_fingerprint_fn=_source_fingerprint,
                 initial_tab=getattr(args, "tab", "dash"),
+                sync_tokens=sync_tokens_mode,
                 agent_statuses_fn=hooks["agent_statuses_fn"],
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
@@ -812,8 +816,10 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
             remote_argv.append("--no-skills")
         if args.no_agents:
             remote_argv.append("--no-agents")
-        if args.sync_tokens:
+        if args.sync_tokens is True:
             remote_argv.append("--sync-tokens")
+        elif args.sync_tokens is False:
+            remote_argv.append("--no-sync-tokens")
         try:
             remote_snap = run_remote_factory_json(
                 fleet_cfg.master,
@@ -831,7 +837,18 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
     ro_ledger = ledger if ledger.read_only else FactoryLedger(db_path=ledger.db_path, read_only=True)
     backend = getattr(args, "backend", None)
 
-    def _stats_with_lanes(since_ts: float | None, extra_lanes: list[LaneRecord]) -> dict:
+    if args.sync_tokens is True:
+        sync_mode: bool | str = True
+    elif args.sync_tokens is False:
+        sync_mode = False
+    else:
+        sync_mode = "incremental" if (DEFAULT_AGY_BRAIN_DIR.is_dir() or DEFAULT_CALIBRATION_LOG.is_file()) else False
+
+    def _stats_with_fleet(
+        since_ts: float | None,
+        extra_lanes: list[LaneRecord],
+        extra_token_usage: list[TokenUsageRecord],
+    ) -> dict:
         return compute_stats(
             ledger,
             since=since_ts,
@@ -841,8 +858,9 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
             include_jev=True,
             experiments_config=load_experiments_config(None),
             agy_brain_dir=DEFAULT_AGY_BRAIN_DIR,
-            sync_tokens=bool(args.sync_tokens),
+            sync_tokens=sync_mode,
             extra_lanes=extra_lanes or None,
+            extra_token_usage=extra_token_usage or None,
         )
 
     fleet_snaps_fn = (
@@ -889,7 +907,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         beads_fn=lambda: collect_local_beads(_resolve_beads_watch_repos(args)),
         ledger=ledger,
         since=args.since,
-        stats_with_lanes_fn=None if args.no_stats else _stats_with_lanes,
+        stats_with_fleet_fn=None if args.no_stats else _stats_with_fleet,
         skills_fn=None if args.no_skills else (lambda since_ts: compute_skills_report(ro_ledger, since=since_ts)),
         gates_fn=load_gate_modes,
         agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend)),
@@ -1400,13 +1418,16 @@ def _run_report_view(
                 collect_lane_skill_usage(ledger, ln, agy_brain_dir=agy_dir, force=True)
         exp_cfg = load_experiments_config(exp_cfg_path)
         remote_lanes: list[LaneRecord] = []
+        remote_tokens: list[TokenUsageRecord] = []
         if fleet_cfg.is_master() and not getattr(args, "local", False):
             try:
                 for snap in collect_fleet_snapshots(fleet_cfg, include_beads=False):
                     if snap.ok:
                         remote_lanes.extend(snap.lanes)
+                        remote_tokens.extend(snap.token_usage)
             except Exception:
                 remote_lanes = []
+                remote_tokens = []
         return compute_stats(
             ledger,
             since=since_ts,
@@ -1418,6 +1439,7 @@ def _run_report_view(
             agy_brain_dir=agy_dir,
             sync_tokens=sync_tokens,
             extra_lanes=remote_lanes or None,
+            extra_token_usage=remote_tokens or None,
         )
 
     def _resolve_width(tty_fallback: int) -> int:
@@ -2035,7 +2057,19 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     cfg = load_fleet_config(config_path=cfg_path)
     if action == "snapshot":
         ctl = _make_controller(args)
+        herdr_agents: list[dict] | None = None
+        if ctl.herdr.is_inside_herdr():
+            try:
+                herdr_agents = ctl.herdr.agent_list()
+            except Exception:
+                herdr_agents = None
         statuses, _ceo_blocked, _ceo_detail = _herdr_agent_snapshot(backend=getattr(args, "backend", None))
+        sync_incremental_tokens(
+            ctl.ledger,
+            calibration_log=DEFAULT_CALIBRATION_LOG,
+            agy_brain_dir=ctl.agy_brain_dir,
+            herdr_agents=herdr_agents,
+        )
         pending_packets = ctl._collect_pending_ceo_packets()
         snap = build_local_snapshot(
             ctl.ledger,
@@ -2673,7 +2707,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hs.add_argument("--no-stats", action="store_true", help="Skip the Stats/Graphs report")
     p_hs.add_argument("--no-skills", action="store_true", help="Skip the Skills report")
     p_hs.add_argument("--no-agents", action="store_true", help="Skip Herdr agent status polling")
-    p_hs.add_argument("--sync-tokens", action="store_true", help="Sync AGY/Jev tokens before reporting (slower)")
+    p_hs.add_argument("--sync-tokens", dest="sync_tokens", action="store_true", default=None, help="Sync all AGY/Jev tokens before reporting (slower)")
+    p_hs.add_argument("--no-sync-tokens", dest="sync_tokens", action="store_false", help="Skip syncing AGY/Jev tokens")
     p_hs.add_argument("--local", action="store_true", help="Build snapshot strictly from this host (skip fleet federation/master proxy)")
     p_hs.add_argument("--pretty", action="store_true", help="Indent JSON output")
     p_hs.set_defaults(func=cmd_hq_snapshot)

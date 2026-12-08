@@ -197,6 +197,7 @@ for (const [name, snap] of Object.entries(snapshots)) {
       view.expanded = new Set();
       view.render(cx);
       const keys = new Set();
+      for (const a of snap.attention ?? []) keys.add(`attention:${a.kind}:${a.target_id}`);
       for (const l of snap.lanes ?? []) keys.add(`lanes:${l.lane_id}`);
       for (const r of snap.releases ?? []) keys.add(`releases:${r.release_id}`);
       for (const i of snap.beads?.issues ?? []) keys.add(`beads:${i.repo}:${i.id}`);
@@ -373,4 +374,109 @@ test("attention rows render Spawn and Snooze 24h for bead alerts and proposals",
   const spawnCall = sink.execs.find((e) => e.args.includes("spawn"));
   assert.ok(spawnCall, "executed factory-ctl spawn");
   assert.deepEqual(spawnCall.args, ["--on", "archlinux", "spawn", "--repo", "/r/other", "other-1", "--no-focus"]);
+});
+
+test("attention alerts and warnings expand inline with full info and remote ack routing", async () => {
+  const alertSnap = {
+    ...SNAPSHOT,
+    attention: [
+      { severity: "alert", kind: "alert", target_id: "archlinux:al-2", tab: "dash", label: "[archlinux] Kube alert", detail: "Pod crashlooping...", sort_ts: NOW - 20 },
+      { severity: "warn", kind: "proactive", target_id: "other-1", tab: "beads", label: "PROPOSE P1 archlinux/other", detail: "Stuck", sort_ts: NOW - 40 },
+      { severity: "warn", kind: "beads", target_id: "", tab: "beads", label: "BEADS SCAN 1 repo error(s)", detail: "/r/broken", sort_ts: NOW - 50 },
+    ],
+    alerts: [
+      {
+        alert_id: "archlinux:al-2",
+        lane_id: null,
+        source: "kube_watch",
+        title: "[archlinux] Kube alert",
+        body: "Line one: pod crashlooping\nLine two: check logs in namespace prod",
+        sound: "request",
+        status: "open",
+        issue_id: "other-1",
+        repo: "other",
+        repo_path: "archlinux:/r/other",
+        machine: "archlinux",
+        dedupe_key: "kube:other-1",
+        created_at: NOW - 20,
+        updated_at: NOW - 20,
+        resolved_at: null,
+        resolved_by: null,
+      },
+    ],
+    beads: {
+      ...SNAPSHOT.beads,
+      issues: [
+        ...SNAPSHOT.beads.issues,
+        { id: "other-1", title: "Remote stuck", status: "open", priority: 1, updated_at: "", created_at: "", description: "Remote desc", issue_type: "bug", assignee: "", repo: "archlinux/other", repo_path: "archlinux:/r/other" },
+      ],
+    },
+    proactive_proposals: [
+      {
+        dedupe_key: "archlinux/other:other-1",
+        kind: "bead",
+        issue_id: "other-1",
+        title: "Remote stuck",
+        priority: 1,
+        repo: "other",
+        repo_path: "archlinux:/r/other",
+        machine: "archlinux",
+        recommended_model: "gemini-4-hydrogen-medium",
+        tier_reason: "complex bug",
+        status: "pending",
+        proposed_at: NOW - 40,
+        updated_at: NOW - 40,
+      },
+    ],
+  };
+  const { view, cx, sink, settle } = await boot(alertSnap);
+
+  // Clicking alert row expands it inline on Dash with full multiline body and metadata.
+  view.render(cx);
+  const att0 = sink.handlers.findLast((h) => h.kind === "on_click" && text(h.node).includes("[archlinux] Kube alert"));
+  assert.ok(att0, "rendered alert attention row");
+  att0.fn({}, cx);
+  assert.ok(view.expanded.has("attention:alert:archlinux:al-2"));
+  const expandedOut = text(view.render(cx)[ELEMENT]);
+  assert.ok(expandedOut.includes("Line one: pod crashlooping"), "shows full body line 1");
+  assert.ok(expandedOut.includes("Line two: check logs in namespace prod"), "shows full body line 2");
+  assert.ok(expandedOut.includes("kube_watch"), "shows alert source");
+  assert.ok(expandedOut.includes("Open bead"), "renders Open bead button inside expanded alert");
+
+  // Clicking Ack on remote alert stops propagation and runs --on archlinux alert ack --id al-2.
+  const ackBtn = sink.handlers.findLast((h) => h.kind === "on_click" && text(h.node).trim() === "Ack");
+  assert.ok(ackBtn, "rendered Ack button");
+  let stopped = 0;
+  const fakeCx = { ...cx, stop_propagation: () => { stopped += 1; } };
+  ackBtn.fn({}, fakeCx);
+  await settle();
+  assert.equal(stopped, 1, "Ack button stops click propagation");
+  assert.ok(view.expanded.has("attention:alert:archlinux:al-2"), "Ack does not collapse alert row");
+  ackBtn.fn({}, fakeCx);
+  await settle();
+  const ackCall = sink.execs.find((e) => e.args.includes("ack"));
+  assert.deepEqual(ackCall.args, ["--on", "archlinux", "alert", "ack", "--id", "al-2"]);
+
+  // Clicking proactive warning expands inline, then clicking Open bead jumps to Beads with remote bead expanded.
+  view.render(cx);
+  const att1 = sink.handlers.findLast((h) => h.kind === "on_click" && text(h.node).includes("PROPOSE P1 archlinux/other"));
+  assert.ok(att1, "rendered proactive warning row");
+  att1.fn({}, cx);
+  assert.ok(view.expanded.has("attention:proactive:other-1"));
+  const propOut = text(view.render(cx)[ELEMENT]);
+  assert.ok(propOut.includes("complex bug"), "shows tier_reason when proactive warning expanded");
+  const openBeadBtns = sink.handlers.filter((h) => h.kind === "on_click" && text(h.node).trim() === "Open bead");
+  assert.ok(openBeadBtns.length >= 2);
+  openBeadBtns.at(-1).fn({}, fakeCx);
+  assert.equal(view.tab, "beads");
+  assert.ok(view.expanded.has("beads:archlinux/other:other-1"), "expands matching machine-qualified bead");
+
+  // Clicking beads scan error warning on Dash expands full repo scan error.
+  view.setTab("dash");
+  view.render(cx);
+  const att2 = sink.handlers.findLast((h) => h.kind === "on_click" && text(h.node).includes("BEADS SCAN 1 repo error(s)"));
+  assert.ok(att2, "rendered beads scan error row");
+  att2.fn({}, cx);
+  const scanOut = text(view.render(cx)[ELEMENT]);
+  assert.ok(scanOut.includes("/r/broken: bd failed"), "shows full scan error detail when expanded");
 });

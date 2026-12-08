@@ -7662,6 +7662,17 @@ class TestCeoBlockedMonitoring(unittest.TestCase):
             quit_flag, _ = handle_key(state, "\n")
             self.assertFalse(quit_flag)
             self.assertEqual(state.status_message, "Pick region")
+            self.assertIn(f"alert:{open_alerts[0].alert_id}", state.expanded_attention)
+
+            from lib.hq_tui import render_hq_tui_frame
+
+            frame_lines = render_hq_tui_frame(state, width=100, height=30)
+            rendered_dash = "\n".join(ln.text for ln in frame_lines)
+            self.assertIn("Pick region", rendered_dash)
+
+            quit_flag2, _ = handle_key(state, "e")
+            self.assertFalse(quit_flag2)
+            self.assertNotIn(f"alert:{open_alerts[0].alert_id}", state.expanded_attention)
 
             opened_ev = ledger.list_events(kind="human_alert_opened")[-1]
             self.assertEqual(summarize_event(opened_ev)[1], "error")
