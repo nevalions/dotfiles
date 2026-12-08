@@ -113,6 +113,7 @@ class HqTuiState:
 
     lanes: list[LaneRecord] = field(default_factory=list)
     wiki_lock: dict[str, Any] | None = None
+    wiki_queue: dict[str, Any] | None = None
     active_gates: dict[str, bool] = field(default_factory=dict)
     selected_lane_id: str | None = None
     expanded_lanes: set[str] = field(default_factory=set)
@@ -929,12 +930,18 @@ def render_lanes_view(
     lanes = sync_lanes_selection(state)
     active_count = sum(1 for ln in lanes if _is_lane_active(ln))
     wiki_holder = state.wiki_lock["holder"] if state.wiki_lock else "free"
+    wiki_q_str = ""
+    if state.wiki_queue:
+        q_pend = int(state.wiki_queue.get("pending") or 0) + int(state.wiki_queue.get("pending_relay") or 0)
+        q_fail = int(state.wiki_queue.get("failed") or 0)
+        if q_pend > 0 or q_fail > 0:
+            wiki_q_str = f" | Wiki Queue: {q_pend}p/{q_fail}f"
     active_gates = ", ".join(k for k, v in sorted(state.active_gates.items()) if v) or "none"
 
     lines: list[RenderedLine] = [
         RenderedLine(
             clamp_text(
-                f"Factory Lanes: {active_count}/{len(lanes)} active | Wiki Lock: {wiki_holder} | Jev: {active_gates}",
+                f"Factory Lanes: {active_count}/{len(lanes)} active | Wiki Lock: {wiki_holder}{wiki_q_str} | Jev: {active_gates}",
                 w,
             ),
             "header",
@@ -1185,6 +1192,7 @@ def render_dash_view(
         events=state.recent_events,
         active_gates=state.active_gates,
         wiki_lock=state.wiki_lock,
+        wiki_queue=state.wiki_queue,
         agent_statuses=state.agent_statuses,
         alerts=state.open_alerts,
         fleet_hosts=state.fleet_hosts or None,
@@ -1857,10 +1865,11 @@ def run_hq_tui(
             ro_ledger = ledger if ledger.read_only else FactoryLedger(db_path=ledger.db_path, read_only=True)
             skills_report = compute_skills_report(ro_ledger, since=since_ts, source=skills_source)
             if ledger.read_only:
-                return ([], None, {}, None, [], {}, [], skills_report, [])
+                return ([], None, None, {}, None, [], {}, [], skills_report, [])
             lanes = ledger.list_lanes(active_only=False)
             releases = ledger.list_releases(active_only=False)
             wiki_lock = ledger.lock_status("wiki")
+            wiki_queue = ledger.wiki_queue_summary()
             gates = active_gates_fn() if active_gates_fn is not None else {}
             exp_cfg = load_experiments_config(experiments_config_path)
             cal_log = calibration_log if calibration_log is not None else DEFAULT_CALIBRATION_LOG
@@ -1894,7 +1903,7 @@ def run_hq_tui(
                 open_alerts = ledger.list_alerts(open_only=True)
             except Exception:
                 open_alerts = []
-            return (lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report, open_alerts)
+            return (lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts)
 
         def _load_agent_statuses() -> dict[str, str] | None:
             if agent_statuses_fn is None:
@@ -2024,13 +2033,14 @@ def run_hq_tui(
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
                     try:
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = _load_ledger_and_stats(
+                        lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = _load_ledger_and_stats(
                             since_spec, skills_source, extra_lanes=remote_lanes or None
                         )
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = (
+                        lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = (
                             [],
+                            None,
                             None,
                             {},
                             None,
@@ -2050,6 +2060,7 @@ def run_hq_tui(
                             state.lanes = lanes
                             state.releases = releases
                             state.wiki_lock = wiki_lock
+                            state.wiki_queue = wiki_queue
                             state.active_gates = gates
                             state.lane_progress = progress_map
                             state.recent_events = events
@@ -2075,13 +2086,14 @@ def run_hq_tui(
                     statuses = _load_agent_statuses()
                     ceo_status = _load_ceo_status()
                     try:
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = _load_ledger_and_stats(
+                        lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = _load_ledger_and_stats(
                             since_spec, skills_source, extra_lanes=remote_lanes or None
                         )
                     except Exception:
                         ledger_ok = False
-                        lanes, wiki_lock, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = (
+                        lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts = (
                             [],
+                            None,
                             None,
                             {},
                             None,
@@ -2100,6 +2112,7 @@ def run_hq_tui(
                             state.lanes = lanes
                             state.releases = releases
                             state.wiki_lock = wiki_lock
+                            state.wiki_queue = wiki_queue
                             state.active_gates = gates
                             state.lane_progress = progress_map
                             state.recent_events = events

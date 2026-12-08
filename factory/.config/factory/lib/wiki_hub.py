@@ -1,0 +1,1367 @@
+"""Managed Wiki Hub, delta receipt validation, and serialized Master HQ writer queue."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from typing import Any, Callable, Mapping, Sequence
+import zlib
+
+from .ledger import FactoryLedger
+
+SCHEMA_VERSION = 1
+DEFAULT_WIKI_DIR = Path.home() / "vault" / "linroot-wiki-code"
+DEFAULT_WIKI_REMOTE_URL = "ssh://git@git.butakov.su:2222/nevalions/linroot-wiki-code.git"
+DEFAULT_WIKI_REMOTE = "origin"
+DEFAULT_WIKI_BRANCH = "main"
+VALID_WIKI_MODES = frozenset({"queue", "direct"})
+VALID_TOPIC_CATEGORIES = frozenset({"topics", "entities", "synthesis"})
+CATEGORY_TO_TYPE = {
+    "topics": "topic",
+    "entities": "entity",
+    "synthesis": "synthesis",
+}
+CATEGORY_TO_HEADING = {
+    "sources": "Sources",
+    "topics": "Topics",
+    "entities": "Entities",
+    "synthesis": "Synthesis",
+}
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,119}$")
+SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bghp_[A-Za-z0-9]{12,}\b"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"Authorization:\s*Bearer\s+[A-Za-z0-9._-]{12,}", re.IGNORECASE),
+)
+WIKILINK_RE = re.compile(r"\[\[([^\[\]]+)\]\]")
+FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+
+
+class WikiValidationError(ValueError):
+    """Non-retryable validation or schema/lint failure."""
+
+
+class WikiTransientError(RuntimeError):
+    """Retryable git/network/push failure."""
+
+
+@dataclass(frozen=True)
+class WikiHubConfig:
+    wiki_dir: Path = DEFAULT_WIKI_DIR
+    remote_url: str = DEFAULT_WIKI_REMOTE_URL
+    remote: str = DEFAULT_WIKI_REMOTE
+    branch: str = DEFAULT_WIKI_BRANCH
+    mode: str = "queue"
+    sync_interval_s: float = 300.0
+    max_attempts: int = 3
+    writer_lock_stale_s: float = 300.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "wiki_dir": str(self.wiki_dir),
+            "remote_url": self.remote_url,
+            "remote": self.remote,
+            "branch": self.branch,
+            "mode": self.mode,
+            "sync_interval_s": self.sync_interval_s,
+            "max_attempts": self.max_attempts,
+            "writer_lock_stale_s": self.writer_lock_stale_s,
+        }
+
+
+def default_wiki_config_path() -> Path:
+    env_path = os.environ.get("FACTORY_WIKI_CONFIG", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg_config).expanduser() if xdg_config else (Path.home() / ".config")
+    return base / "factory" / "wiki.json"
+
+
+def _read_config_file(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_wiki_config(path: Path | None = None) -> WikiHubConfig:
+    cfg_path = path or default_wiki_config_path()
+    raw = _read_config_file(cfg_path)
+
+    wiki_dir_raw = os.environ.get("FACTORY_WIKI_DIR", "").strip() or str(raw.get("wiki_dir") or DEFAULT_WIKI_DIR)
+    remote_url = os.environ.get("FACTORY_WIKI_REMOTE_URL", "").strip() or str(
+        raw.get("remote_url") or DEFAULT_WIKI_REMOTE_URL
+    )
+    remote = str(raw.get("remote") or DEFAULT_WIKI_REMOTE).strip() or DEFAULT_WIKI_REMOTE
+    branch = str(raw.get("branch") or DEFAULT_WIKI_BRANCH).strip() or DEFAULT_WIKI_BRANCH
+    mode_raw = (os.environ.get("FACTORY_WIKI_MODE", "").strip() or str(raw.get("mode") or "queue")).lower()
+    mode = mode_raw if mode_raw in VALID_WIKI_MODES else "queue"
+
+    def _pos_float(val: Any, default: float) -> float:
+        try:
+            f = float(val)
+            return f if f > 0 else default
+        except (TypeError, ValueError):
+            return default
+
+    def _pos_int(val: Any, default: int) -> int:
+        try:
+            i = int(val)
+            return i if i > 0 else default
+        except (TypeError, ValueError):
+            return default
+
+    return WikiHubConfig(
+        wiki_dir=Path(wiki_dir_raw).expanduser(),
+        remote_url=remote_url,
+        remote=remote,
+        branch=branch,
+        mode=mode,
+        sync_interval_s=_pos_float(raw.get("sync_interval_s"), 300.0),
+        max_attempts=_pos_int(raw.get("max_attempts"), 3),
+        writer_lock_stale_s=_pos_float(raw.get("writer_lock_stale_s"), 300.0),
+    )
+
+
+def save_wiki_config(cfg: WikiHubConfig, path: Path | None = None) -> Path:
+    cfg_path = path or default_wiki_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg.to_dict(), indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, cfg_path)
+    return cfg_path
+
+
+def resolve_wiki_dir(cfg: WikiHubConfig | None = None) -> Path:
+    return (cfg or load_wiki_config()).wiki_dir
+
+
+def _git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _run_git(
+    args: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    timeout_s: float = 30.0,
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["git"]
+    if cwd is not None:
+        cmd.extend(["-C", str(cwd)])
+    cmd.extend(args)
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        env=_git_env(),
+        timeout=timeout_s,
+        check=False,
+    )
+
+
+def find_markdownlint() -> str | None:
+    found = shutil.which("markdownlint-cli2")
+    if found:
+        return found
+    local_bin = Path.home() / ".local" / "bin" / "markdownlint-cli2"
+    if local_bin.exists() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    return None
+
+
+def inspect_wiki_hub(cfg: WikiHubConfig | None = None) -> dict[str, Any]:
+    conf = cfg or load_wiki_config()
+    wiki_dir = conf.wiki_dir
+    exists = wiki_dir.exists()
+    is_git_repo = False
+    head_sha = ""
+    dirty = False
+    branch = conf.branch
+    if exists:
+        rev = _run_git(["rev-parse", "--is-inside-work-tree"], cwd=wiki_dir, timeout_s=10.0)
+        is_git_repo = rev.returncode == 0 and rev.stdout.strip() == "true"
+        if is_git_repo:
+            sha_proc = _run_git(["rev-parse", "HEAD"], cwd=wiki_dir, timeout_s=10.0)
+            if sha_proc.returncode == 0:
+                head_sha = sha_proc.stdout.strip()
+            br_proc = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=wiki_dir, timeout_s=10.0)
+            if br_proc.returncode == 0 and br_proc.stdout.strip():
+                branch = br_proc.stdout.strip()
+            st_proc = _run_git(["status", "--porcelain"], cwd=wiki_dir, timeout_s=10.0)
+            if st_proc.returncode == 0:
+                dirty = bool(st_proc.stdout.strip())
+    ml_path = find_markdownlint()
+    return {
+        "exists": exists,
+        "is_git_repo": is_git_repo,
+        "wiki_dir": str(wiki_dir),
+        "remote_url": conf.remote_url,
+        "remote": conf.remote,
+        "branch": branch,
+        "configured_branch": conf.branch,
+        "mode": conf.mode,
+        "head_sha": head_sha,
+        "dirty": dirty,
+        "rw_index_exists": (wiki_dir / "RW" / "index.md").exists(),
+        "schema_exists": (wiki_dir / "SCHEMA.md").exists(),
+        "markdownlint_available": ml_path is not None,
+        "markdownlint_path": ml_path,
+    }
+
+
+def ensure_wiki_hub_synced(
+    cfg: WikiHubConfig | None = None,
+    *,
+    auto_clone: bool = False,
+) -> dict[str, Any]:
+    conf = cfg or load_wiki_config()
+    wiki_dir = conf.wiki_dir
+    if not wiki_dir.exists():
+        if not auto_clone:
+            return {
+                "ok": False,
+                "action": "missing",
+                "wiki_dir": str(wiki_dir),
+                "error": "wiki_dir does not exist",
+            }
+        wiki_dir.parent.mkdir(parents=True, exist_ok=True)
+        clone_proc = _run_git(
+            ["clone", "--branch", conf.branch, conf.remote_url, str(wiki_dir)],
+            timeout_s=60.0,
+        )
+        if clone_proc.returncode != 0:
+            return {
+                "ok": False,
+                "action": "clone_failed",
+                "wiki_dir": str(wiki_dir),
+                "error": (clone_proc.stderr or clone_proc.stdout).strip()[:400],
+            }
+        sha_proc = _run_git(["rev-parse", "HEAD"], cwd=wiki_dir, timeout_s=10.0)
+        return {
+            "ok": True,
+            "action": "cloned",
+            "wiki_dir": str(wiki_dir),
+            "head_sha": sha_proc.stdout.strip() if sha_proc.returncode == 0 else "",
+        }
+
+    rev = _run_git(["rev-parse", "--is-inside-work-tree"], cwd=wiki_dir, timeout_s=10.0)
+    if rev.returncode != 0 or rev.stdout.strip() != "true":
+        return {
+            "ok": False,
+            "action": "not_git_repo",
+            "wiki_dir": str(wiki_dir),
+            "error": f"{wiki_dir} exists but is not a git repository",
+        }
+
+    br_proc = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=wiki_dir, timeout_s=10.0)
+    current_branch = br_proc.stdout.strip() if br_proc.returncode == 0 else ""
+    st_proc = _run_git(["status", "--porcelain"], cwd=wiki_dir, timeout_s=10.0)
+    dirty = st_proc.returncode != 0 or bool(st_proc.stdout.strip())
+    if dirty or current_branch != conf.branch:
+        return {
+            "ok": True,
+            "action": "dirty_skipped",
+            "wiki_dir": str(wiki_dir),
+            "branch": current_branch,
+            "dirty": dirty,
+        }
+
+    before_proc = _run_git(["rev-parse", "HEAD"], cwd=wiki_dir, timeout_s=10.0)
+    before_sha = before_proc.stdout.strip() if before_proc.returncode == 0 else ""
+
+    fetch_proc = _run_git(["fetch", conf.remote, conf.branch], cwd=wiki_dir, timeout_s=30.0)
+    if fetch_proc.returncode != 0:
+        return {
+            "ok": False,
+            "action": "fetch_failed",
+            "wiki_dir": str(wiki_dir),
+            "error": (fetch_proc.stderr or fetch_proc.stdout).strip()[:400],
+        }
+
+    ff_proc = _run_git(
+        ["merge", "--ff-only", f"{conf.remote}/{conf.branch}"],
+        cwd=wiki_dir,
+        timeout_s=20.0,
+    )
+    if ff_proc.returncode != 0:
+        return {
+            "ok": False,
+            "action": "ff_failed",
+            "wiki_dir": str(wiki_dir),
+            "error": (ff_proc.stderr or ff_proc.stdout).strip()[:400],
+        }
+
+    after_proc = _run_git(["rev-parse", "HEAD"], cwd=wiki_dir, timeout_s=10.0)
+    after_sha = after_proc.stdout.strip() if after_proc.returncode == 0 else ""
+    action = "up_to_date" if before_sha == after_sha else "synced"
+    return {
+        "ok": True,
+        "action": action,
+        "wiki_dir": str(wiki_dir),
+        "head_sha": after_sha,
+    }
+
+
+def init_wiki_hub(
+    cfg: WikiHubConfig | None = None,
+    *,
+    clone: bool = True,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    conf = cfg or load_wiki_config(config_path)
+    saved_path = save_wiki_config(conf, config_path)
+    sync_result = ensure_wiki_hub_synced(conf, auto_clone=clone)
+    status = inspect_wiki_hub(conf)
+    return {
+        "ok": bool(sync_result.get("ok")),
+        "config_path": str(saved_path),
+        "sync": sync_result,
+        "hub": status,
+    }
+
+
+def _check_no_secrets(value: Any, path: str = "payload") -> None:
+    if isinstance(value, str):
+        for pat in SECRET_PATTERNS:
+            if pat.search(value):
+                raise WikiValidationError(f"Secret-like pattern rejected in {path}")
+        return
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            _check_no_secrets(v, f"{path}.{k}")
+        return
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        for idx, item in enumerate(value):
+            _check_no_secrets(item, f"{path}[{idx}]")
+
+
+def _validate_slug(slug: Any, field_name: str) -> str:
+    if not isinstance(slug, str) or not SLUG_RE.match(slug.strip()):
+        raise WikiValidationError(
+            f"Invalid {field_name} slug {slug!r}: must match ^[a-z0-9][a-z0-9-]{{0,119}}$"
+        )
+    return slug.strip()
+
+
+def _clean_str_list(items: Any, field_name: str) -> list[str]:
+    if items is None:
+        return []
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+        raise WikiValidationError(f"{field_name} must be a list of strings")
+    out: list[str] = []
+    for item in items:
+        s = str(item).strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _validate_rel_wiki_path(raw_path: str, field_name: str) -> str:
+    norm = raw_path.strip().replace("\\", "/")
+    if not norm or norm.startswith("/") or ".." in norm.split("/"):
+        raise WikiValidationError(f"Invalid path traversal in {field_name}: {raw_path!r}")
+    if not norm.startswith("RW/"):
+        raise WikiValidationError(f"{field_name} must stay within RW/: {raw_path!r}")
+    return norm
+
+
+def validate_wiki_delta(
+    raw: Mapping[str, Any],
+    *,
+    defaults: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise WikiValidationError("Delta payload must be a JSON object")
+
+    _check_no_secrets(raw)
+    defs = dict(defaults or {})
+
+    schema_ver = raw.get("schema_version", SCHEMA_VERSION)
+    if schema_ver != SCHEMA_VERSION:
+        raise WikiValidationError(f"Unsupported schema_version: {schema_ver!r}")
+
+    title = str(raw.get("title") or "").strip()
+    summary = str(raw.get("summary") or "").strip()
+    if not title:
+        raise WikiValidationError("Delta requires non-empty 'title'")
+    if not summary:
+        raise WikiValidationError("Delta requires non-empty 'summary'")
+
+    lane_id = str(raw.get("lane_id") or defs.get("lane_id") or "").strip()
+    repo_name = str(raw.get("repo_name") or defs.get("repo_name") or "").strip()
+    commit_sha = str(raw.get("commit_sha") or defs.get("commit_sha") or "").strip()
+    source_machine = str(raw.get("source_machine") or defs.get("source_machine") or "").strip()
+
+    raw_evidence = raw.get("raw_evidence")
+    norm_evidence: dict[str, Any] | None = None
+    if raw_evidence is not None:
+        if not isinstance(raw_evidence, Mapping):
+            raise WikiValidationError("raw_evidence must be an object")
+        ev_slug = _validate_slug(raw_evidence.get("slug"), "raw_evidence.slug")
+        ev_content = str(raw_evidence.get("content") or "").strip()
+        if not ev_content:
+            raise WikiValidationError("raw_evidence.content must be non-empty")
+        norm_evidence = {
+            "slug": ev_slug,
+            "content": ev_content,
+        }
+
+    source_page = raw.get("source_page")
+    norm_source: dict[str, Any] | None = None
+    if source_page is not None:
+        if not isinstance(source_page, Mapping):
+            raise WikiValidationError("source_page must be an object")
+        sp_slug = _validate_slug(source_page.get("slug"), "source_page.slug")
+        sp_title = str(source_page.get("title") or title).strip()
+        sp_status = str(source_page.get("status") or "stable").strip()
+        if sp_status not in ("stub", "growing", "stable"):
+            raise WikiValidationError(f"Invalid source_page.status: {sp_status!r}")
+        sp_tags = _clean_str_list(source_page.get("tags"), "source_page.tags")
+        sp_summary = _clean_str_list(source_page.get("summary_bullets"), "source_page.summary_bullets")
+        if not sp_summary:
+            sp_summary = [summary]
+        sp_claims = _clean_str_list(source_page.get("key_claims"), "source_page.key_claims")
+        sp_quotes = _clean_str_list(source_page.get("quotes"), "source_page.quotes")
+        sp_questions = _clean_str_list(source_page.get("open_questions"), "source_page.open_questions")
+        sp_related = [_validate_slug(r, "source_page.related") for r in (source_page.get("related") or [])]
+        sp_index_summary = str(source_page.get("index_summary") or summary).strip()
+        sp_source_path = str(source_page.get("source_path") or "").strip()
+        if not sp_source_path and norm_evidence is not None:
+            sp_source_path = f"RW/raw-evidence/{norm_evidence['slug']}.md"
+        if sp_source_path:
+            sp_source_path = _validate_rel_wiki_path(sp_source_path, "source_page.source_path")
+        norm_source = {
+            "slug": sp_slug,
+            "title": sp_title,
+            "status": sp_status,
+            "tags": sp_tags,
+            "summary_bullets": sp_summary,
+            "key_claims": sp_claims,
+            "quotes": sp_quotes,
+            "open_questions": sp_questions,
+            "related": sp_related,
+            "index_summary": sp_index_summary,
+            "source_path": sp_source_path,
+        }
+
+    raw_topics = raw.get("topic_updates") or []
+    if not isinstance(raw_topics, Sequence) or isinstance(raw_topics, (str, bytes)):
+        raise WikiValidationError("topic_updates must be a list")
+
+    norm_topics: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_topics):
+        if not isinstance(entry, Mapping):
+            raise WikiValidationError(f"topic_updates[{idx}] must be an object")
+        cat = str(entry.get("category") or "topics").strip()
+        if cat not in VALID_TOPIC_CATEGORIES:
+            raise WikiValidationError(f"Invalid topic_updates[{idx}].category: {cat!r}")
+        t_slug = _validate_slug(entry.get("slug"), f"topic_updates[{idx}].slug")
+        t_title = str(entry.get("title") or t_slug.replace("-", " ").title()).strip()
+        t_section = str(entry.get("section") or "Updates").strip() or "Updates"
+        t_bullets = _clean_str_list(entry.get("bullets"), f"topic_updates[{idx}].bullets")
+        if not t_bullets:
+            raise WikiValidationError(f"topic_updates[{idx}].bullets must be non-empty")
+        t_tags = _clean_str_list(entry.get("tags"), f"topic_updates[{idx}].tags")
+        t_related = [_validate_slug(r, f"topic_updates[{idx}].related") for r in (entry.get("related") or [])]
+        t_conflict = _clean_str_list(entry.get("conflict_notes"), f"topic_updates[{idx}].conflict_notes")
+        t_status = str(entry.get("status") or "growing").strip()
+        if t_status not in ("stub", "growing", "stable"):
+            raise WikiValidationError(f"Invalid topic_updates[{idx}].status: {t_status!r}")
+        t_index_summary = str(entry.get("index_summary") or summary).strip()
+        norm_topics.append(
+            {
+                "category": cat,
+                "slug": t_slug,
+                "title": t_title,
+                "section": t_section,
+                "bullets": t_bullets,
+                "tags": t_tags,
+                "related": t_related,
+                "conflict_notes": t_conflict,
+                "status": t_status,
+                "index_summary": t_index_summary,
+                "update_index_summary": bool(entry.get("update_index_summary", False)),
+            }
+        )
+
+    if norm_source is None and not norm_topics:
+        raise WikiValidationError("Delta must include 'source_page' or non-empty 'topic_updates'")
+
+    normalized: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "lane_id": lane_id,
+        "source_machine": source_machine,
+        "repo_name": repo_name,
+        "commit_sha": commit_sha,
+        "title": title,
+        "summary": summary,
+        "raw_evidence": norm_evidence,
+        "source_page": norm_source,
+        "topic_updates": norm_topics,
+    }
+
+    receipt_id = str(raw.get("receipt_id") or "").strip()
+    if not receipt_id:
+        if lane_id and commit_sha:
+            receipt_id = f"{lane_id}:{commit_sha[:12]}"
+        else:
+            canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            receipt_id = "sha256:" + hashlib.sha256(canonical).hexdigest()[:16]
+    normalized["receipt_id"] = receipt_id
+    return normalized
+
+
+def encode_delta_b64(payload: Mapping[str, Any]) -> str:
+    raw_bytes = json.dumps(dict(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    compressed = zlib.compress(raw_bytes, level=9)
+    return base64.urlsafe_b64encode(compressed).decode("ascii")
+
+
+def decode_delta_b64(b64_text: str) -> dict[str, Any]:
+    try:
+        compressed = base64.urlsafe_b64decode(b64_text.encode("ascii"))
+        raw_bytes = zlib.decompress(compressed)
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise WikiValidationError(f"Invalid payload-b64: {exc}") from exc
+    if not isinstance(data, dict):
+        raise WikiValidationError("Decoded payload-b64 must be a JSON object")
+    return data
+
+
+def _format_yaml_scalar(value: str) -> str:
+    text = str(value).strip()
+    if any(tok in text for tok in (": ", " #", "{", "}", "[", "]")) or text.startswith(("'", '"', "-", ">", "|")):
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return text
+
+
+def _format_yaml_list(items: Sequence[str]) -> str:
+    if not items:
+        return "[]"
+    return "[" + ", ".join(items) + "]"
+
+
+def _parse_yaml_list(raw: str) -> list[str]:
+    text = raw.strip()
+    if not text or text == "[]":
+        return []
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return []
+        return [part.strip().strip("'\"") for part in inner.split(",") if part.strip()]
+    return [text.strip("'\"")]
+
+
+def _split_frontmatter(text: str) -> tuple[dict[str, str], list[str], str]:
+    lines = text.splitlines()
+    if len(lines) < 3 or lines[0].strip() != "---":
+        return {}, [], text
+    end_idx = -1
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx == -1:
+        return {}, [], text
+    fm: dict[str, str] = {}
+    order: list[str] = []
+    for line in lines[1:end_idx]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            key = k.strip()
+            fm[key] = v.strip()
+            order.append(key)
+    body = "\n".join(lines[end_idx + 1 :]).lstrip("\n")
+    return fm, order, body
+
+
+def _render_frontmatter(fm: Mapping[str, str], order: Sequence[str]) -> str:
+    seen: set[str] = set()
+    lines = ["---"]
+    for key in order:
+        if key in fm and key not in seen:
+            lines.append(f"{key}: {fm[key]}")
+            seen.add(key)
+    for key, val in fm.items():
+        if key not in seen:
+            lines.append(f"{key}: {val}")
+    lines.append("---")
+    return "\n".join(lines)
+
+
+def _normalize_markdown(text: str) -> str:
+    out_lines: list[str] = []
+    prev_blank = False
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        is_blank = line == ""
+        if is_blank and prev_blank:
+            continue
+        out_lines.append(line)
+        prev_blank = is_blank
+    while out_lines and out_lines[-1] == "":
+        out_lines.pop()
+    return "\n".join(out_lines) + "\n"
+
+
+def _ensure_section_bullets(body: str, section: str, bullets: Sequence[str]) -> str:
+    heading = f"## {section}"
+    lines = body.splitlines()
+    sec_idx = -1
+    for i, line in enumerate(lines):
+        if line.strip() == heading:
+            sec_idx = i
+            break
+
+    formatted_bullets = [b if b.startswith("- ") else f"- {b}" for b in bullets]
+
+    if sec_idx != -1:
+        end_idx = len(lines)
+        for i in range(sec_idx + 1, len(lines)):
+            if lines[i].startswith("## "):
+                end_idx = i
+                break
+        sec_lines = lines[sec_idx + 1 : end_idx]
+        non_empty = [ln.strip() for ln in sec_lines if ln.strip()]
+        if non_empty in (["None."], ["- None."]):
+            lines = lines[: sec_idx + 1] + [""] + lines[end_idx:]
+            end_idx = sec_idx + 2
+        existing = {line.strip() for line in lines[sec_idx + 1 : end_idx] if line.strip()}
+        to_add = [b for b in formatted_bullets if b.strip() not in existing]
+        if not to_add:
+            return "\n".join(lines)
+        insert_at = end_idx
+        while insert_at > sec_idx + 1 and lines[insert_at - 1].strip() == "":
+            insert_at -= 1
+        prefix = lines[:insert_at]
+        if insert_at == sec_idx + 1:
+            prefix.append("")
+        elif not prefix[-1].lstrip().startswith(("- ", "* ")):
+            prefix.append("")
+        suffix = lines[insert_at:]
+        if suffix and suffix[0].strip() != "":
+            suffix = [""] + suffix
+        return "\n".join(prefix + to_add + suffix)
+
+    anchor_names = ("## Conflict", "## Open questions", "## Related", "## Sources")
+    insert_at = len(lines)
+    for i, line in enumerate(lines):
+        if line.strip() in anchor_names:
+            insert_at = i
+            break
+    new_block = ["", heading, ""] + formatted_bullets
+    if insert_at < len(lines):
+        new_block.append("")
+    return "\n".join(lines[:insert_at] + new_block + lines[insert_at:])
+
+
+def _bullet_line(text: str) -> str:
+    s = str(text).strip()
+    return s if s.startswith("- ") else f"- {s}"
+
+
+def _render_source_page(sp: Mapping[str, Any], today: str) -> str:
+    fm: dict[str, str] = {
+        "type": "source",
+        "title": _format_yaml_scalar(sp["title"]),
+        "created": today,
+        "updated": today,
+        "status": sp["status"],
+        "sources": "[]",
+        "tags": _format_yaml_list(sp["tags"]),
+    }
+    if sp.get("source_path"):
+        fm["source_path"] = sp["source_path"]
+    order = ["type", "title", "created", "updated", "status", "sources", "tags", "source_path"]
+
+    parts: list[str] = [_render_frontmatter(fm, order), "", f"# {sp['title']}", "", "## Summary", ""]
+    parts.extend(_bullet_line(b) for b in sp["summary_bullets"])
+    parts.extend(["", "## Key claims", ""])
+    if sp["key_claims"]:
+        parts.extend(_bullet_line(c) for c in sp["key_claims"])
+    else:
+        parts.append(_bullet_line(sp["summary_bullets"][0]))
+    parts.extend(["", "## Quotes", ""])
+    if sp["quotes"]:
+        parts.extend(f"> {q}" for q in sp["quotes"])
+    else:
+        parts.append("None.")
+    parts.extend(["", "## Open questions", ""])
+    if sp["open_questions"]:
+        parts.extend(_bullet_line(q) for q in sp["open_questions"])
+    else:
+        parts.append("None.")
+    parts.extend(["", "## Related", ""])
+    if sp["related"]:
+        parts.extend(f"- [[{r}]]" for r in sp["related"])
+    else:
+        parts.append("None.")
+    parts.extend(["", "## Sources", ""])
+    if sp.get("source_path"):
+        raw_ref = sp["source_path"][:-3] if sp["source_path"].endswith(".md") else sp["source_path"]
+        parts.append(f"- [[{raw_ref}]] — archived raw evidence for this source.")
+    else:
+        parts.append("- Recorded from verified Factory closeout delta.")
+    return _normalize_markdown("\n".join(parts))
+
+
+def _update_or_create_topic_page(
+    page_path: Path,
+    entry: Mapping[str, Any],
+    *,
+    source_slug: str | None,
+    today: str,
+) -> str:
+    page_type = CATEGORY_TO_TYPE[entry["category"]]
+    if page_path.exists():
+        raw_text = page_path.read_text(encoding="utf-8")
+        fm, order, body = _split_frontmatter(raw_text)
+        if not fm:
+            fm = {
+                "type": page_type,
+                "title": entry["title"],
+                "created": today,
+                "updated": today,
+                "status": entry["status"],
+                "sources": "[]",
+                "tags": "[]",
+            }
+            order = ["type", "title", "created", "updated", "status", "sources", "tags"]
+        fm["updated"] = today
+        sources = _parse_yaml_list(fm.get("sources", "[]"))
+        if source_slug and source_slug not in sources:
+            sources.append(source_slug)
+        fm["sources"] = _format_yaml_list(sources)
+        tags = _parse_yaml_list(fm.get("tags", "[]"))
+        for t in entry["tags"]:
+            if t not in tags:
+                tags.append(t)
+        fm["tags"] = _format_yaml_list(tags)
+
+        body = _ensure_section_bullets(body, entry["section"], entry["bullets"])
+        if entry["conflict_notes"]:
+            body = _ensure_section_bullets(body, "Conflict", entry["conflict_notes"])
+        rel_bullets = [f"[[{r}]]" for r in entry["related"]]
+        if rel_bullets:
+            body = _ensure_section_bullets(body, "Related", rel_bullets)
+        return _normalize_markdown(_render_frontmatter(fm, order) + "\n\n" + body)
+
+    sources = [source_slug] if source_slug else []
+    fm = {
+        "type": page_type,
+        "title": _format_yaml_scalar(entry["title"]),
+        "created": today,
+        "updated": today,
+        "status": entry["status"],
+        "sources": _format_yaml_list(sources),
+        "tags": _format_yaml_list(entry["tags"]),
+    }
+    order = ["type", "title", "created", "updated", "status", "sources", "tags"]
+    parts = [
+        _render_frontmatter(fm, order),
+        "",
+        f"# {entry['title']}",
+        "",
+        f"## {entry['section']}",
+        "",
+    ]
+    parts.extend(b if b.startswith("- ") else f"- {b}" for b in entry["bullets"])
+    if entry["conflict_notes"]:
+        parts.extend(["", "## Conflict", ""])
+        parts.extend(c if c.startswith("- ") else f"- {c}" for c in entry["conflict_notes"])
+    parts.extend(["", "## Open questions", "", "None.", "", "## Related", ""])
+    if entry["related"]:
+        parts.extend(f"- [[{r}]]" for r in entry["related"])
+    else:
+        parts.append("None.")
+    if source_slug:
+        parts.extend(["", "## Sources", "", f"- [[{source_slug}]]"])
+    return _normalize_markdown("\n".join(parts))
+
+
+def _count_category_pages(rw_dir: Path) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for cat in ("sources", "topics", "entities", "synthesis"):
+        cat_dir = rw_dir / cat
+        if cat_dir.is_dir():
+            counts[cat] = sum(1 for p in cat_dir.iterdir() if p.is_file() and p.suffix == ".md")
+        else:
+            counts[cat] = 0
+    return counts
+
+
+def _update_index_md(
+    rw_dir: Path,
+    entries: Sequence[tuple[str, str, str, bool]],
+) -> None:
+    index_path = rw_dir / "index.md"
+    if index_path.exists():
+        text = index_path.read_text(encoding="utf-8")
+    else:
+        text = (
+            "# Wiki index\n\n"
+            "**Status: 0 sources ingested.**\n\n"
+            "## Sources (0)\n\n"
+            "## Topics (0)\n\n"
+            "## Entities (0)\n\n"
+            "## Synthesis (0)\n"
+        )
+
+    counts = _count_category_pages(rw_dir)
+    lines = text.splitlines()
+
+    for cat, slug, summary, force_update in entries:
+        heading_prefix = f"## {CATEGORY_TO_HEADING[cat]}"
+        bullet_prefix = f"- [[{slug}]]"
+        bullet_line = f"- [[{slug}]] — {summary}"
+
+        sec_idx = -1
+        for i, line in enumerate(lines):
+            if line.startswith(heading_prefix):
+                sec_idx = i
+                break
+        if sec_idx == -1:
+            lines.extend(["", f"{heading_prefix} ({counts[cat]})", "", bullet_line])
+            continue
+
+        end_idx = len(lines)
+        for i in range(sec_idx + 1, len(lines)):
+            if lines[i].startswith("## "):
+                end_idx = i
+                break
+
+        found_idx = -1
+        for i in range(sec_idx + 1, end_idx):
+            if lines[i].strip().startswith(bullet_prefix):
+                found_idx = i
+                break
+
+        if found_idx != -1:
+            if force_update:
+                lines[found_idx] = bullet_line
+        else:
+            insert_at = end_idx
+            while insert_at > sec_idx + 1 and lines[insert_at - 1].strip() == "":
+                insert_at -= 1
+            if insert_at == sec_idx + 1:
+                lines.insert(insert_at, "")
+                insert_at += 1
+            elif not lines[insert_at - 1].lstrip().startswith(("- ", "* ")):
+                lines.insert(insert_at, "")
+                insert_at += 1
+            lines.insert(insert_at, bullet_line)
+
+    updated_lines: list[str] = []
+    heading_map = {f"## {CATEGORY_TO_HEADING[c]}": c for c in counts}
+    for line in lines:
+        replaced = False
+        if line.startswith("**Status: ") and "sources ingested.**" in line:
+            rest = line.split("sources ingested.**", 1)[1]
+            updated_lines.append(f"**Status: {counts['sources']} sources ingested.**{rest}")
+            replaced = True
+        else:
+            for h_prefix, cat in heading_map.items():
+                if re.match(rf"^{re.escape(h_prefix)}\s*\(\d+\)\s*$", line.strip()):
+                    updated_lines.append(f"{h_prefix} ({counts[cat]})")
+                    replaced = True
+                    break
+        if not replaced:
+            updated_lines.append(line)
+
+    index_path.write_text(_normalize_markdown("\n".join(updated_lines)), encoding="utf-8")
+
+
+def _append_log_entry(log_path: Path, entry_lines: Sequence[str]) -> None:
+    existing = log_path.read_text(encoding="utf-8") if log_path.exists() else "# Wiki log\n"
+    block = "\n".join(entry_lines)
+    combined = existing.rstrip() + "\n\n" + block
+    log_path.write_text(_normalize_markdown(combined), encoding="utf-8")
+
+
+def apply_delta_to_worktree(
+    wt: Path,
+    delta: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+) -> list[str]:
+    ts = now or datetime.now(timezone.utc)
+    today = ts.strftime("%Y-%m-%d")
+    stamp = ts.strftime("%Y-%m-%d %H:%M")
+
+    rw_dir = wt / "RW"
+    rw_dir.mkdir(parents=True, exist_ok=True)
+    touched: list[str] = []
+    index_entries: list[tuple[str, str, str, bool]] = []
+
+    raw_ev = delta.get("raw_evidence")
+    if isinstance(raw_ev, Mapping):
+        ev_dir = rw_dir / "raw-evidence"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        ev_rel = f"RW/raw-evidence/{raw_ev['slug']}.md"
+        (wt / ev_rel).write_text(_normalize_markdown(str(raw_ev["content"])), encoding="utf-8")
+        touched.append(ev_rel)
+
+    sp = delta.get("source_page")
+    source_slug: str | None = None
+    if isinstance(sp, Mapping):
+        source_slug = str(sp["slug"])
+        src_dir = rw_dir / "sources"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        src_rel = f"RW/sources/{source_slug}.md"
+        (wt / src_rel).write_text(_render_source_page(sp, today), encoding="utf-8")
+        touched.append(src_rel)
+        index_entries.append(("sources", source_slug, str(sp["index_summary"]), True))
+
+    for topic in delta.get("topic_updates") or []:
+        cat = str(topic["category"])
+        t_slug = str(topic["slug"])
+        cat_dir = rw_dir / cat
+        cat_dir.mkdir(parents=True, exist_ok=True)
+        t_rel = f"RW/{cat}/{t_slug}.md"
+        page_path = wt / t_rel
+        rendered = _update_or_create_topic_page(
+            page_path,
+            topic,
+            source_slug=source_slug,
+            today=today,
+        )
+        page_path.write_text(rendered, encoding="utf-8")
+        if t_rel not in touched:
+            touched.append(t_rel)
+        index_entries.append(
+            (cat, t_slug, str(topic["index_summary"]), bool(topic.get("update_index_summary", False)))
+        )
+
+    _update_index_md(rw_dir, index_entries)
+    touched.append("RW/index.md")
+
+    log_path = rw_dir / "log.md"
+    touched_csv = ", ".join(touched + ["RW/log.md"])
+    _append_log_entry(
+        log_path,
+        [
+            f"## [{stamp}] ingest | {delta['title']}",
+            "",
+            f"- touched: {touched_csv}",
+            f"- notes: {delta['summary']}",
+        ],
+    )
+    touched.append("RW/log.md")
+    return touched
+
+
+def _strip_code_from_markdown(text: str) -> str:
+    without_fenced = FENCED_CODE_RE.sub("", text)
+    return INLINE_CODE_RE.sub("", without_fenced)
+
+
+def _resolve_wikilink_target(wt: Path, target: str) -> bool:
+    clean = target.split("|", 1)[0].split("#", 1)[0].strip()
+    if not clean:
+        return True
+    if clean in ("SCHEMA", "AGENTS"):
+        return (wt / f"{clean}.md").exists()
+    rel = clean if clean.endswith(".md") else f"{clean}.md"
+    if (wt / rel).exists():
+        return True
+    if "/" not in clean:
+        rw_dir = wt / "RW"
+        for sub in ("sources", "topics", "entities", "synthesis", "raw-evidence"):
+            if (rw_dir / sub / f"{clean}.md").exists():
+                return True
+        if (rw_dir / f"{clean}.md").exists():
+            return True
+    return False
+
+
+def _default_markdownlint_runner(wt: Path, files: Sequence[str]) -> tuple[bool, str]:
+    ml_bin = find_markdownlint()
+    if ml_bin is None or not files:
+        return True, ""
+    cmd = [ml_bin, *files]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(wt),
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=30.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip()[:800]
+        return False, msg or f"markdownlint-cli2 exited {proc.returncode}"
+    return True, ""
+
+
+def verify_wiki_worktree(
+    wt: Path,
+    *,
+    changed_files: Sequence[str],
+    run_markdownlint: Callable[[Path, Sequence[str]], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    if not changed_files:
+        raise WikiValidationError("No changed files produced by delta")
+    for rel in changed_files:
+        norm = rel.replace("\\", "/")
+        if not norm.startswith("RW/") or ".." in norm.split("/"):
+            raise WikiValidationError(f"Disallowed wiki path outside RW/: {rel}")
+
+    rw_dir = wt / "RW"
+    required_fm_keys = ("type", "title", "created", "updated", "status", "sources", "tags")
+    lint_targets: list[str] = []
+
+    for rel in changed_files:
+        if not rel.endswith(".md"):
+            continue
+        if rel.startswith("RW/raw-evidence/"):
+            continue
+        lint_targets.append(rel)
+        full = wt / rel
+        if not full.exists():
+            raise WikiValidationError(f"Expected changed file missing: {rel}")
+        text = full.read_text(encoding="utf-8")
+        parts = rel.split("/")
+        if len(parts) == 3 and parts[1] in ("sources", "topics", "entities", "synthesis"):
+            fm, _, _ = _split_frontmatter(text)
+            for key in required_fm_keys:
+                if key not in fm:
+                    raise WikiValidationError(f"Missing frontmatter key {key!r} in {rel}")
+        stripped = _strip_code_from_markdown(text)
+        for match in WIKILINK_RE.finditer(stripped):
+            target = match.group(1)
+            if not _resolve_wikilink_target(wt, target):
+                raise WikiValidationError(f"Broken wikilink [[{target}]] in {rel}")
+
+    index_path = rw_dir / "index.md"
+    if index_path.exists():
+        disk_counts = _count_category_pages(rw_dir)
+        idx_text = index_path.read_text(encoding="utf-8")
+        status_m = re.search(r"\*\*Status:\s*(\d+)\s+sources ingested\.\*\*", idx_text)
+        if status_m and int(status_m.group(1)) != disk_counts["sources"]:
+            raise WikiValidationError(
+                f"index.md status count {status_m.group(1)} != disk {disk_counts['sources']}"
+            )
+        for cat, heading in CATEGORY_TO_HEADING.items():
+            h_m = re.search(rf"^## {heading}\s*\((\d+)\)\s*$", idx_text, re.MULTILINE)
+            if h_m and int(h_m.group(1)) != disk_counts[cat]:
+                raise WikiValidationError(
+                    f"index.md {heading} count {h_m.group(1)} != disk {disk_counts[cat]}"
+                )
+
+    linter = run_markdownlint or _default_markdownlint_runner
+    lint_ok, lint_err = linter(wt, lint_targets)
+    if not lint_ok:
+        raise WikiValidationError(f"markdownlint-cli2 failed: {lint_err}")
+
+    return {
+        "ok": True,
+        "checked_files": list(changed_files),
+        "lint_targets": lint_targets,
+    }
+
+
+def _run_commit_cycle_in_worktree(
+    wt: Path,
+    cfg: WikiHubConfig,
+    delta: Mapping[str, Any],
+    *,
+    run_markdownlint: Callable[[Path, Sequence[str]], tuple[bool, str]] | None = None,
+) -> str:
+    touched = apply_delta_to_worktree(wt, delta)
+    verify_wiki_worktree(wt, changed_files=touched, run_markdownlint=run_markdownlint)
+
+    add1 = _run_git(["add", "--", *touched], cwd=wt, timeout_s=15.0)
+    if add1.returncode != 0:
+        raise WikiTransientError(f"git add failed: {(add1.stderr or add1.stdout).strip()}")
+
+    commit1 = _run_git(["commit", "-m", f"docs: ingest {delta['title']}"], cwd=wt, timeout_s=20.0)
+    if commit1.returncode != 0:
+        raise WikiTransientError(f"git commit 1 failed: {(commit1.stderr or commit1.stdout).strip()}")
+
+    sha1_proc = _run_git(["rev-parse", "--short", "HEAD"], cwd=wt, timeout_s=10.0)
+    if sha1_proc.returncode != 0:
+        raise WikiTransientError("git rev-parse HEAD failed after commit 1")
+    short_sha = sha1_proc.stdout.strip()
+
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    files_md = ", ".join(f"`{p}`" for p in touched)
+    _append_log_entry(
+        wt / "RW" / "log.md",
+        [
+            f"## [{stamp}] cleanup | commit {short_sha}",
+            "",
+            f"- branch: `{cfg.branch}`",
+            f"- files: {files_md}",
+        ],
+    )
+    linter = run_markdownlint or _default_markdownlint_runner
+    lint_ok, lint_err = linter(wt, ["RW/log.md"])
+    if not lint_ok:
+        raise WikiValidationError(f"markdownlint-cli2 failed on cleanup log: {lint_err}")
+
+    add2 = _run_git(["add", "--", "RW/log.md"], cwd=wt, timeout_s=15.0)
+    if add2.returncode != 0:
+        raise WikiTransientError(f"git add log.md failed: {(add2.stderr or add2.stdout).strip()}")
+    commit2 = _run_git(["commit", "-m", f"docs: record commit {short_sha}"], cwd=wt, timeout_s=20.0)
+    if commit2.returncode != 0:
+        raise WikiTransientError(f"git commit 2 failed: {(commit2.stderr or commit2.stdout).strip()}")
+
+    head_proc = _run_git(["rev-parse", "HEAD"], cwd=wt, timeout_s=10.0)
+    if head_proc.returncode != 0:
+        raise WikiTransientError("git rev-parse HEAD failed after commit 2")
+    return head_proc.stdout.strip()
+
+
+def _create_temp_wiki_worktree(cfg: WikiHubConfig) -> Path:
+    wiki_dir = cfg.wiki_dir
+    if not wiki_dir.exists():
+        raise WikiTransientError(f"wiki_dir missing: {wiki_dir}")
+
+    fetch = _run_git(["fetch", cfg.remote, cfg.branch], cwd=wiki_dir, timeout_s=30.0)
+    if fetch.returncode != 0:
+        raise WikiTransientError(f"git fetch failed: {(fetch.stderr or fetch.stdout).strip()}")
+
+    wt_path = Path(tempfile.mkdtemp(prefix="factory-wiki-wt-"))
+    os.rmdir(wt_path)
+    add_wt = _run_git(
+        ["worktree", "add", "--detach", str(wt_path), f"{cfg.remote}/{cfg.branch}"],
+        cwd=wiki_dir,
+        timeout_s=20.0,
+    )
+    if add_wt.returncode != 0:
+        raise WikiTransientError(f"git worktree add failed: {(add_wt.stderr or add_wt.stdout).strip()}")
+    return wt_path
+
+
+def _remove_temp_wiki_worktree(cfg: WikiHubConfig, wt: Path | None) -> None:
+    if wt is None:
+        return
+    if cfg.wiki_dir.exists():
+        _run_git(["worktree", "remove", "--force", str(wt)], cwd=cfg.wiki_dir, timeout_s=15.0)
+    if wt.exists():
+        shutil.rmtree(wt, ignore_errors=True)
+
+
+def _acquire_writer_lock(ledger: FactoryLedger, cfg: WikiHubConfig) -> tuple[bool, str, bool]:
+    holder = f"writer:{os.getpid()}"
+    acquired, current = ledger.acquire_lock("wiki_writer", holder)
+    if acquired:
+        return True, holder, False
+    info = ledger.lock_status("wiki_writer")
+    if info is not None:
+        age = time.time() - float(info.get("acquired_at") or 0.0)
+        if age >= cfg.writer_lock_stale_s:
+            ledger.release_lock("wiki_writer", str(info["holder"]))
+            acquired, current = ledger.acquire_lock("wiki_writer", holder)
+            if acquired:
+                return True, holder, True
+    return False, current, False
+
+
+def _is_non_fast_forward(stderr: str) -> bool:
+    low = stderr.lower()
+    return "non-fast-forward" in low or "[rejected]" in low or "fetch first" in low
+
+
+def process_next_wiki_delta(
+    ledger: FactoryLedger,
+    cfg: WikiHubConfig | None = None,
+    *,
+    push: bool = True,
+    run_markdownlint: Callable[[Path, Sequence[str]], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    conf = cfg or load_wiki_config()
+    acquired, holder, recovered_stale = _acquire_writer_lock(ledger, conf)
+    if not acquired:
+        return {"ok": True, "action": "lock_busy", "holder": holder}
+
+    item = None
+    try:
+        reclaimed = ledger.reclaim_stale_wiki_processing(
+            stale_after_s=conf.writer_lock_stale_s,
+            max_attempts=conf.max_attempts,
+            force=recovered_stale,
+        )
+        for rec in reclaimed:
+            if rec.status == "failed":
+                ledger.open_alert(
+                    f"Wiki delta failed: {rec.title or rec.receipt_id}",
+                    source="wiki_queue_failed",
+                    lane_id=rec.lane_id or None,
+                    body=rec.last_error,
+                )
+        item = ledger.claim_next_wiki_queue_item()
+        if item is None:
+            return {"ok": True, "action": "idle"}
+
+        delta = validate_wiki_delta(item.payload)
+        applied_sha = ""
+        for attempt in range(2):
+            wt: Path | None = None
+            try:
+                wt = _create_temp_wiki_worktree(conf)
+                applied_sha = _run_commit_cycle_in_worktree(
+                    wt,
+                    conf,
+                    delta,
+                    run_markdownlint=run_markdownlint,
+                )
+                if push:
+                    push_proc = _run_git(
+                        ["push", conf.remote, f"HEAD:refs/heads/{conf.branch}"],
+                        cwd=wt,
+                        timeout_s=30.0,
+                    )
+                    if push_proc.returncode != 0:
+                        err_text = (push_proc.stderr or push_proc.stdout).strip()
+                        if attempt == 0 and _is_non_fast_forward(err_text):
+                            continue
+                        raise WikiTransientError(f"git push failed: {err_text}")
+
+                    ls_proc = _run_git(
+                        ["ls-remote", conf.remote, f"refs/heads/{conf.branch}"],
+                        cwd=wt,
+                        timeout_s=20.0,
+                    )
+                    if ls_proc.returncode != 0 or not ls_proc.stdout.strip():
+                        raise WikiTransientError("git ls-remote verification failed")
+                    remote_sha = ls_proc.stdout.strip().split()[0]
+                    if remote_sha != applied_sha:
+                        raise WikiTransientError(
+                            f"ls-remote SHA mismatch: expected {applied_sha}, got {remote_sha}"
+                        )
+                break
+            finally:
+                _remove_temp_wiki_worktree(conf, wt)
+
+        sync_res = ensure_wiki_hub_synced(conf)
+        ledger.complete_wiki_queue_item(item.receipt_id, applied_sha=applied_sha)
+        ledger.record_event(
+            "wiki_delta_applied",
+            {
+                "receipt_id": item.receipt_id,
+                "applied_sha": applied_sha,
+                "title": item.title,
+                "hub_sync": sync_res.get("action"),
+            },
+            lane_id=item.lane_id or None,
+        )
+        return {
+            "ok": True,
+            "action": "applied",
+            "receipt_id": item.receipt_id,
+            "applied_sha": applied_sha,
+            "hub_sync": sync_res,
+        }
+    except WikiValidationError as exc:
+        err = str(exc)
+        if item is not None:
+            updated = ledger.fail_wiki_queue_item(
+                item.receipt_id,
+                err,
+                retryable=False,
+                max_attempts=conf.max_attempts,
+            )
+            ledger.record_event(
+                "wiki_delta_failed",
+                {"receipt_id": item.receipt_id, "error": err, "retryable": False},
+                lane_id=item.lane_id or None,
+            )
+            if updated is not None and updated.status == "failed":
+                ledger.open_alert(
+                    f"Wiki delta failed: {item.title or item.receipt_id}",
+                    source="wiki_queue_failed",
+                    lane_id=item.lane_id or None,
+                    body=err,
+                )
+        return {
+            "ok": False,
+            "action": "failed",
+            "receipt_id": item.receipt_id if item else None,
+            "error": err,
+            "retryable": False,
+        }
+    except Exception as exc:
+        err = str(exc)
+        retryable = isinstance(exc, WikiTransientError)
+        if item is not None:
+            updated = ledger.fail_wiki_queue_item(
+                item.receipt_id,
+                err,
+                retryable=retryable,
+                max_attempts=conf.max_attempts,
+            )
+            ledger.record_event(
+                "wiki_delta_failed",
+                {"receipt_id": item.receipt_id, "error": err, "retryable": retryable},
+                lane_id=item.lane_id or None,
+            )
+            if updated is not None and updated.status == "failed":
+                ledger.open_alert(
+                    f"Wiki delta failed: {item.title or item.receipt_id}",
+                    source="wiki_queue_failed",
+                    lane_id=item.lane_id or None,
+                    body=err,
+                )
+        return {
+            "ok": False,
+            "action": "failed",
+            "receipt_id": item.receipt_id if item else None,
+            "error": err,
+            "retryable": retryable,
+        }
+    finally:
+        ledger.release_lock("wiki_writer", holder)
+
+
+def drain_wiki_queue(
+    ledger: FactoryLedger,
+    cfg: WikiHubConfig | None = None,
+    *,
+    max_items: int = 20,
+    push: bool = True,
+    run_markdownlint: Callable[[Path, Sequence[str]], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    conf = cfg or load_wiki_config()
+    processed: list[dict[str, Any]] = []
+    for _ in range(max(1, int(max_items))):
+        res = process_next_wiki_delta(
+            ledger,
+            conf,
+            push=push,
+            run_markdownlint=run_markdownlint,
+        )
+        if res.get("action") in ("idle", "lock_busy"):
+            break
+        processed.append(res)
+    return {
+        "ok": all(r.get("ok") for r in processed),
+        "processed_count": len(processed),
+        "results": processed,
+        "summary": ledger.wiki_queue_summary(),
+    }

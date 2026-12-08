@@ -312,6 +312,23 @@ CREATE TABLE IF NOT EXISTS proactive_triage (
     meta_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS wiki_queue (
+    receipt_id TEXT PRIMARY KEY,
+    lane_id TEXT NOT NULL DEFAULT '',
+    source_machine TEXT NOT NULL DEFAULT '',
+    repo_name TEXT NOT NULL DEFAULT '',
+    commit_sha TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    applied_sha TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    applied_at REAL
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_lane_created ON events (lane_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events (kind, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_lane ON agent_tasks (lane_id, started_at, id);
@@ -329,6 +346,8 @@ CREATE INDEX IF NOT EXISTS idx_alerts_status_created ON alerts (status, created_
 CREATE INDEX IF NOT EXISTS idx_alerts_lane_status ON alerts (lane_id, status);
 CREATE INDEX IF NOT EXISTS idx_kube_watch_status ON kube_watch_items (status, source_type, last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_kube_watch_bead ON kube_watch_items (bead_id);
+CREATE INDEX IF NOT EXISTS idx_wiki_queue_status ON wiki_queue (status, created_at);
+CREATE INDEX IF NOT EXISTS idx_wiki_queue_lane ON wiki_queue (lane_id);
 """
 
 _LANE_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -567,6 +586,42 @@ class KubeWatchItem:
             "last_seen_at": self.last_seen_at,
             "resolved_at": self.resolved_at,
             "meta": self.meta,
+        }
+
+
+@dataclass(frozen=True)
+class WikiQueueRecord:
+    receipt_id: str
+    lane_id: str
+    source_machine: str
+    repo_name: str
+    commit_sha: str
+    title: str
+    payload: dict[str, Any]
+    status: str
+    attempts: int
+    last_error: str
+    applied_sha: str
+    created_at: float
+    updated_at: float
+    applied_at: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "receipt_id": self.receipt_id,
+            "lane_id": self.lane_id,
+            "source_machine": self.source_machine,
+            "repo_name": self.repo_name,
+            "commit_sha": self.commit_sha,
+            "title": self.title,
+            "payload": self.payload,
+            "status": self.status,
+            "attempts": self.attempts,
+            "last_error": self.last_error,
+            "applied_sha": self.applied_sha,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "applied_at": self.applied_at,
         }
 
 
@@ -2992,6 +3047,290 @@ class FactoryLedger:
                 (dedupe_key,),
             )
         return cur.rowcount > 0
+
+    @staticmethod
+    def _row_to_wiki_queue(row: sqlite3.Row) -> WikiQueueRecord:
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+        except ValueError:
+            payload = {}
+        return WikiQueueRecord(
+            receipt_id=str(row["receipt_id"]),
+            lane_id=str(row["lane_id"] or ""),
+            source_machine=str(row["source_machine"] or ""),
+            repo_name=str(row["repo_name"] or ""),
+            commit_sha=str(row["commit_sha"] or ""),
+            title=str(row["title"] or ""),
+            payload=payload,
+            status=str(row["status"]),
+            attempts=int(row["attempts"]),
+            last_error=str(row["last_error"] or ""),
+            applied_sha=str(row["applied_sha"] or ""),
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+            applied_at=float(row["applied_at"]) if row["applied_at"] is not None else None,
+        )
+
+    def enqueue_wiki_delta(
+        self,
+        receipt_id: str,
+        payload: Mapping[str, Any],
+        *,
+        lane_id: str = "",
+        source_machine: str = "",
+        repo_name: str = "",
+        commit_sha: str = "",
+        title: str = "",
+        status: str = "pending",
+    ) -> tuple[WikiQueueRecord, bool]:
+        now = time.time()
+        payload_text = json.dumps(dict(payload), sort_keys=True)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM wiki_queue WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+            if existing is not None:
+                return self._row_to_wiki_queue(existing), False
+            conn.execute(
+                """
+                INSERT INTO wiki_queue (
+                    receipt_id, lane_id, source_machine, repo_name, commit_sha,
+                    title, payload_json, status, attempts, last_error,
+                    applied_sha, created_at, updated_at, applied_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', ?, ?, NULL)
+                """,
+                (
+                    receipt_id,
+                    lane_id,
+                    source_machine,
+                    repo_name,
+                    commit_sha,
+                    title,
+                    payload_text,
+                    status,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM wiki_queue WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_wiki_queue(row), True
+
+    def get_wiki_queue_item(self, receipt_id: str) -> WikiQueueRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM wiki_queue WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+        return self._row_to_wiki_queue(row) if row is not None else None
+
+    def list_wiki_queue(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[WikiQueueRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM wiki_queue {where} ORDER BY created_at DESC, receipt_id ASC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_wiki_queue(r) for r in rows]
+
+    def claim_next_wiki_queue_item(self) -> WikiQueueRecord | None:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM wiki_queue WHERE status = 'pending' ORDER BY created_at ASC, receipt_id ASC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            receipt_id = str(row["receipt_id"])
+            conn.execute(
+                "UPDATE wiki_queue SET status = 'processing', attempts = attempts + 1, updated_at = ? WHERE receipt_id = ?",
+                (now, receipt_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM wiki_queue WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+        assert updated is not None
+        return self._row_to_wiki_queue(updated)
+
+    def reclaim_stale_wiki_processing(
+        self,
+        *,
+        stale_after_s: float = 300.0,
+        max_attempts: int = 3,
+        force: bool = False,
+    ) -> list[WikiQueueRecord]:
+        now = time.time()
+        cutoff = now - max(0.0, float(stale_after_s))
+        reclaimed: list[WikiQueueRecord] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if force:
+                rows = conn.execute(
+                    "SELECT * FROM wiki_queue WHERE status = 'processing' ORDER BY created_at ASC, receipt_id ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM wiki_queue WHERE status = 'processing' AND updated_at <= ? ORDER BY created_at ASC, receipt_id ASC",
+                    (cutoff,),
+                ).fetchall()
+            for row in rows:
+                receipt_id = str(row["receipt_id"])
+                attempts = int(row["attempts"])
+                if attempts < max(1, int(max_attempts)):
+                    new_status = "pending"
+                    err = "reclaimed stale processing lock"
+                else:
+                    new_status = "failed"
+                    err = "reclaimed stale processing lock (max attempts exceeded)"
+                conn.execute(
+                    "UPDATE wiki_queue SET status = ?, last_error = ?, updated_at = ? WHERE receipt_id = ?",
+                    (new_status, err, now, receipt_id),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM wiki_queue WHERE receipt_id = ?",
+                    (receipt_id,),
+                ).fetchone()
+                if updated is not None:
+                    reclaimed.append(self._row_to_wiki_queue(updated))
+        return reclaimed
+
+    def mark_wiki_queue_relayed(self, receipt_id: str) -> WikiQueueRecord | None:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE wiki_queue
+                SET status = 'relayed', updated_at = ?
+                WHERE receipt_id = ? AND status IN ('pending', 'pending_relay')
+                """,
+                (now, receipt_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM wiki_queue WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+        return self._row_to_wiki_queue(row) if row is not None else None
+
+    def complete_wiki_queue_item(
+        self,
+        receipt_id: str,
+        *,
+        applied_sha: str = "",
+    ) -> WikiQueueRecord | None:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE wiki_queue
+                SET status = 'applied', applied_sha = ?, last_error = '', updated_at = ?, applied_at = ?
+                WHERE receipt_id = ?
+                """,
+                (applied_sha, now, now, receipt_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM wiki_queue WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+        return self._row_to_wiki_queue(row) if row is not None else None
+
+    def fail_wiki_queue_item(
+        self,
+        receipt_id: str,
+        error: str,
+        *,
+        retryable: bool = True,
+        max_attempts: int = 3,
+    ) -> WikiQueueRecord | None:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM wiki_queue WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            attempts = int(row["attempts"])
+            new_status = "pending" if (retryable and attempts < max(1, int(max_attempts))) else "failed"
+            conn.execute(
+                "UPDATE wiki_queue SET status = ?, last_error = ?, updated_at = ? WHERE receipt_id = ?",
+                (new_status, error[:2000], now, receipt_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM wiki_queue WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+        return self._row_to_wiki_queue(updated) if updated is not None else None
+
+    def retry_wiki_queue_item(self, receipt_id: str) -> WikiQueueRecord | None:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE wiki_queue
+                SET status = 'pending', attempts = 0, last_error = '', updated_at = ?
+                WHERE receipt_id = ?
+                """,
+                (now, receipt_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM wiki_queue WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+        return self._row_to_wiki_queue(row) if row is not None else None
+
+    def wiki_queue_summary(self) -> dict[str, Any]:
+        counts: dict[str, int] = {
+            "pending": 0,
+            "pending_relay": 0,
+            "relayed": 0,
+            "processing": 0,
+            "applied": 0,
+            "failed": 0,
+        }
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM wiki_queue GROUP BY status"
+            ).fetchall()
+            oldest_row = conn.execute(
+                "SELECT MIN(created_at) AS oldest FROM wiki_queue WHERE status = 'pending'"
+            ).fetchone()
+        total = 0
+        for r in rows:
+            st = str(r["status"])
+            cnt = int(r["cnt"])
+            total += cnt
+            counts[st] = cnt
+        oldest_pending_at = (
+            float(oldest_row["oldest"])
+            if oldest_row is not None and oldest_row["oldest"] is not None
+            else None
+        )
+        return {
+            **counts,
+            "total": total,
+            "oldest_pending_at": oldest_pending_at,
+        }
 
 
 class PiTeamRunAdapter:

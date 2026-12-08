@@ -645,12 +645,15 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             ok, _ = ledger.acquire_lock("wiki", lane1.lane_id)
             self.assertTrue(ok)
             write_json(fdir2 / "delivery.json", {"status": "delivered"})
-            ctl.process_all()
-            self.assertEqual(ledger.get_lane(lane2.lane_id).status, "WAIT_WIKI_LOCK")
+            with mock.patch.dict(os.environ, {"FACTORY_WIKI_MODE": "direct"}):
+                ctl.process_all()
+                self.assertEqual(ledger.get_lane(lane2.lane_id).status, "WAIT_WIKI_LOCK")
 
-            ledger.release_lock("wiki", lane1.lane_id)
+            ledger.update_lane(lane2.lane_id, stage="deliver", status="RUN", blocker_summary=None)
             ctl.process_all()
             self.assertEqual(ledger.get_lane(lane2.lane_id).stage, "closeout")
+            self.assertEqual(ledger.get_lane(lane2.lane_id).status, "RUN")
+            ledger.release_lock("wiki", lane1.lane_id)
 
             write_json(fdir2 / "closeout.json", {"status": "done", "honcho": "ok", "wiki": "ok"})
             ctl.process_all()
@@ -6441,7 +6444,7 @@ class TestStaleIdleAndDeliverDeadEnds(unittest.TestCase):
             write_json(fdir / "delivery.json", {"status": "delivered", "candidate_sha256": "sha-wl"})
 
             ledger.acquire_lock("wiki", "external-job")
-            with mock.patch.dict(os.environ, {"FACTORY_WIKI_LOCK_STALE_SECONDS": "600"}):
+            with mock.patch.dict(os.environ, {"FACTORY_WIKI_MODE": "direct", "FACTORY_WIKI_LOCK_STALE_SECONDS": "600"}):
                 cur = ctl.process_lane(lane, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
                 self.assertEqual(cur.status, "WAIT_WIKI_LOCK")
                 self.assertFalse(any(c[0] == "agent_prompt" and c[1][0] == "ceo" for c in herdr.calls))
@@ -6450,7 +6453,7 @@ class TestStaleIdleAndDeliverDeadEnds(unittest.TestCase):
                 self.assertEqual(cur2.updated_at, prev_updated)
 
             lock_acquired = float(ledger.lock_status("wiki")["acquired_at"])
-            with mock.patch.dict(os.environ, {"FACTORY_WIKI_LOCK_STALE_SECONDS": "0.001"}):
+            with mock.patch.dict(os.environ, {"FACTORY_WIKI_MODE": "direct", "FACTORY_WIKI_LOCK_STALE_SECONDS": "0.001"}):
                 with mock.patch("lib.controller.time.time", return_value=lock_acquired + 10.0):
                     cur3 = ctl.process_lane(cur2, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
                     replayed = [p for p in ctl._collect_pending_ceo_packets() if p["lane_id"] == lane.lane_id]

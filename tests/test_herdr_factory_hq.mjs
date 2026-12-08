@@ -302,3 +302,17 @@ test("dash renders fleet strip and laneSpace resolves machine-qualified workspac
   open[0].fn({}, cx);
   assert.deepEqual(sink.runs.at(-1), { name: "space.select", args: { id: "archlinux/sp-remote-1" } });
 });
+
+test("lanesView renders wiki queue pills alongside wiki_lock pill", async () => {
+  const wqSnap = {
+    ...SNAPSHOT,
+    wiki_lock: { holder: "legacy-lane" },
+    wiki_queue: { pending: 2, pending_relay: 1, failed: 1, applied: 4 },
+  };
+  const { view, cx } = await boot(wqSnap);
+  view.tab = "lanes";
+  const lanesText = text(view.render(cx)[ELEMENT]);
+  assert.ok(lanesText.includes("wiki lock: legacy-lane"), "renders wiki_lock pill");
+  assert.ok(lanesText.includes("wiki queue: 3 pending"), "renders wiki queue pending pill");
+  assert.ok(lanesText.includes("wiki queue: 1 failed"), "renders wiki queue failed pill");
+});

@@ -1251,6 +1251,9 @@ export default class FactoryHq extends View {
     const shown = this.lanesAll ? lanes : lanes.filter((l) => l.active);
     const gates = Object.entries(this.data.gates ?? {});
     const lock = this.data.wiki_lock;
+    const wq = this.data.wiki_queue;
+    const wqPending = Number(wq?.pending ?? 0) + Number(wq?.pending_relay ?? 0);
+    const wqFailed = Number(wq?.failed ?? 0);
     return v_flex()
       .gap(12)
       .child(
@@ -1261,6 +1264,8 @@ export default class FactoryHq extends View {
           .child(this.chip(t, "lanes-all", `all ${lanes.length}`, this.lanesAll, () => (this.lanesAll = true)))
           .child(div().flex_1())
           .when(Boolean(lock?.holder ?? lock?.owner ?? lock?.held), (el) => el.child(pill(`wiki lock: ${lock.holder ?? lock.owner ?? "held"}`, c.warn)))
+          .when(wqPending > 0, (el) => el.child(pill(`wiki queue: ${wqPending} pending`, c.warn)))
+          .when(wqFailed > 0, (el) => el.child(pill(`wiki queue: ${wqFailed} failed`, c.err)))
           .children(gates.map(([g, on]) => pill(`${words(g)} ${on ? "on" : "off"}`, on ? c.ok : t.dim))),
       )
       .child(shown.length ? v_flex().gap(6).children(shown.map((l) => this.laneRow(t, c, l))) : empty(t, this.lanesAll ? "No lanes recorded." : "No active lanes. Toggle “all” for history."));

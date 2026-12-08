@@ -246,12 +246,19 @@ class CollectHqSnapshotTests(unittest.TestCase):
                 },
                 progress={"archlinux:ansible-bfrp": ProgressSnapshot(source="file", kind="ansible", updated_at=NOW, completed=2, total=4)},
             )
+            ledger.enqueue_wiki_delta(
+                "demo-1:abcdef",
+                {"title": "Demo", "summary": "Summary"},
+                lane_id="demo-1",
+                status="pending",
+            )
             snap = collect_hq_snapshot(
                 beads_fn=lambda: {"repos_scanned": 0, "repos_with_beads": 0, "repo_paths": [], "status_counts": {}, "errors": {}, "issues": []},
                 ledger=ledger,
                 stats_with_lanes_fn=lambda since_ts, extra: compute_stats(ledger, since=since_ts, include_jev=False, extra_lanes=extra),
                 agents_fn=lambda: ({}, False, ""),
                 fleet_snapshots_fn=lambda: [remote_snap],
+                wiki_hub_fn=lambda: {"exists": True, "is_git_repo": True, "mode": "queue"},
             )
         self.assertEqual(snap["kpis"]["active_lanes"], 1)
         self.assertEqual(snap["kpis"]["total_lanes"], 2)
@@ -261,6 +268,8 @@ class CollectHqSnapshotTests(unittest.TestCase):
         self.assertEqual(len(snap["fleet"]), 1)
         self.assertEqual(snap["fleet"][0]["machine"], "archlinux")
         self.assertEqual(snap["lanes"][0]["progress"]["completed"], 2)
+        self.assertEqual(snap["wiki_queue"]["pending"], 1)
+        self.assertEqual(snap["wiki_hub"]["mode"], "queue")
 
 
 if __name__ == "__main__":

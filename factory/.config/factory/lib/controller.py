@@ -42,6 +42,14 @@ from .fleet import (
     load_fleet_config,
     qualify_machine_key,
     relay_ceo_packet_to_master,
+    relay_wiki_delta_to_master,
+)
+from .wiki_hub import (
+    WikiValidationError,
+    ensure_wiki_hub_synced,
+    load_wiki_config,
+    process_next_wiki_delta,
+    validate_wiki_delta,
 )
 from .herdr_backends import _probe_hc
 from .herdr_client import HerdrClient, HerdrError
@@ -520,6 +528,8 @@ class FactoryController:
         self._ignore_next_ceo_reply_clear: bool = False
         self._fleet_last_poll: float = 0.0
         self._fleet_snapshots: list[RemoteHostSnapshot] = []
+        self._wiki_last_sync: float = 0.0
+        self._wiki_last_relay: float = 0.0
         self._relayed_fleet_wake_keys: set[str] = set()
         self._proactive_last_tick: float = 0.0
 
@@ -557,7 +567,7 @@ class FactoryController:
         home = Path.home()
         worktrees_dir = home / ".herdr/worktrees"
         config_dir = self.prompts_dir.parent
-        wiki_dir = home / "vault/linroot-wiki-code"
+        wiki_dir = load_wiki_config().wiki_dir
         mapping = {
             "home": str(home),
             "hq_dir": str(hq_dir),
@@ -588,6 +598,7 @@ class FactoryController:
             "command(factory-ctl preflight)",
             "command(factory-ctl ci-logs)",
             "command(factory-ctl approve-done)",
+            "command(factory-ctl wiki)",
             "command(factory-ctl wiki-lock)",
             "command(factory-ctl drain)",
             "command(factory-ctl resume)",
@@ -621,7 +632,7 @@ class FactoryController:
         if ask_rules:
             perms["ask"] = ask_rules
         settings = {
-            "trustedWorkspaces": [str(hq_dir), str(worktrees_dir), str(config_dir)],
+            "trustedWorkspaces": [str(hq_dir), str(worktrees_dir), str(config_dir), str(wiki_dir)],
             "allowNonWorkspaceAccess": True,
             "permissions": perms,
         }
@@ -633,7 +644,7 @@ class FactoryController:
         home = Path.home()
         worktrees_dir = home / ".herdr/worktrees"
         config_dir = self.prompts_dir.parent
-        wiki_dir = home / "vault/linroot-wiki-code"
+        wiki_dir = load_wiki_config().wiki_dir
         mapping = {
             "home": str(home),
             "hq_dir": str(hq_dir),
@@ -667,7 +678,7 @@ class FactoryController:
         if ask_rules:
             perms["ask"] = ask_rules
         settings = {
-            "trustedWorkspaces": [str(hq_dir), str(worktrees_dir), str(config_dir)],
+            "trustedWorkspaces": [str(hq_dir), str(worktrees_dir), str(config_dir), str(wiki_dir)],
             "allowNonWorkspaceAccess": True,
             "permissions": perms,
         }
@@ -684,7 +695,8 @@ class FactoryController:
     ) -> Path:
         home = Path.home()
         config_dir = self.prompts_dir.parent
-        wiki_dir = home / "vault/linroot-wiki-code"
+        wiki_cfg = load_wiki_config()
+        wiki_dir = wiki_cfg.wiki_dir
         fdir = factory_dir(wt_path)
         mapping = {
             "home": str(home),
@@ -701,7 +713,7 @@ class FactoryController:
             "read_file({config_dir})",
             "read_file({wiki_dir})",
             "write_file({factory_dir})",
-            "write_file({wiki_dir}/RW)",
+            *(["write_file({wiki_dir}/RW)"] if wiki_cfg.mode == "direct" else []),
             "command(factory-ctl)",
             "command({home}/.local/bin/factory-ctl)",
             "command(factory/.local/bin/factory-ctl)",
@@ -717,7 +729,13 @@ class FactoryController:
             "command(pi-team-run)",
             "mcp(honcho_honcho/*)",
         ]
-        allow_src = [*(tpl["allow"] or default_allow), *repo_cfg["allow"]]
+        base_allow = list(tpl["allow"] or default_allow)
+        if wiki_cfg.mode == "direct":
+            if "write_file({wiki_dir}/RW)" not in base_allow:
+                base_allow.append("write_file({wiki_dir}/RW)")
+        else:
+            base_allow = [r for r in base_allow if r != "write_file({wiki_dir}/RW)"]
+        allow_src = [*base_allow, *repo_cfg["allow"]]
         deny_src = [*tpl["deny"], *repo_cfg["deny"], *LANE_HARD_DENY]
         ask_src = [*tpl["ask"], *repo_cfg["ask"]]
         perms: dict[str, list[str]] = {
@@ -1480,6 +1498,11 @@ class FactoryController:
             "pinned_top": pinned_top,
             "replayed_lanes": replayed_lanes,
         }
+        if not self.dry_run:
+            try:
+                result["wiki_hub"] = ensure_wiki_hub_synced(load_wiki_config(), auto_clone=True)
+            except Exception:
+                pass
         if with_proactive or self.proactive_config.enabled:
             result["proactive"] = self.up_proactive(hq_dir)
         return result
@@ -2825,43 +2848,45 @@ class FactoryController:
                 or str(delivery.get("candidate_sha256")) == str(lane.last_candidate_sha)
             )
             if delivery_matches_candidate and delivery.get("status") == "delivered":
-                acquired, holder = self.ledger.acquire_lock("wiki", lane.lane_id)
-                if not acquired:
-                    info = self._inspect_wiki_lock()
-                    if info and info["state"] in ("orphaned", "stale", "stale_external"):
-                        summary = f"wiki lock {info['state']}: held by {holder}"
-                    else:
-                        summary = f"wiki lock held by {holder}"
-                    if (
-                        lane.status != "WAIT_WIKI_LOCK"
-                        or lane.blocker_summary != summary
-                        or lane.failure_category != "wiki_lock_timeout"
-                    ):
-                        lane = self.ledger.update_lane(
-                            lane.lane_id,
-                            status="WAIT_WIKI_LOCK",
-                            blocker_summary=summary,
-                            failure_category="wiki_lock_timeout",
-                        )
-                    if info and info["state"] in ("orphaned", "stale", "stale_external"):
-                        wake_key = f"wiki_lock:{holder}:{int(info['acquired_at'])}:{info['state']}"
-                        packet = {
-                            "event": "CONFLICT",
-                            "reason": f"wiki_lock_{info['state']}",
-                            "lane_id": lane.lane_id,
-                            "stage": "deliver",
-                            "holder": holder,
-                            "lock_state": info["state"],
-                            "lock_age_seconds": int(info["age_seconds"]),
-                            "failure": info["reason"],
-                            "recommended": (
-                                f"Run factory-ctl wiki-lock status; if {holder} is no longer active, "
-                                f"run factory-ctl wiki-lock release --lane {holder}"
-                            ),
-                            "needs_human": False,
-                        }
-                        self._wake_ceo(lane, wake_key, packet, notify_user=False)
-                    return self.ledger.get_lane(lane.lane_id) or lane
+                wiki_cfg = load_wiki_config()
+                if wiki_cfg.mode == "direct":
+                    acquired, holder = self.ledger.acquire_lock("wiki", lane.lane_id)
+                    if not acquired:
+                        info = self._inspect_wiki_lock()
+                        if info and info["state"] in ("orphaned", "stale", "stale_external"):
+                            summary = f"wiki lock {info['state']}: held by {holder}"
+                        else:
+                            summary = f"wiki lock held by {holder}"
+                        if (
+                            lane.status != "WAIT_WIKI_LOCK"
+                            or lane.blocker_summary != summary
+                            or lane.failure_category != "wiki_lock_timeout"
+                        ):
+                            lane = self.ledger.update_lane(
+                                lane.lane_id,
+                                status="WAIT_WIKI_LOCK",
+                                blocker_summary=summary,
+                                failure_category="wiki_lock_timeout",
+                            )
+                        if info and info["state"] in ("orphaned", "stale", "stale_external"):
+                            wake_key = f"wiki_lock:{holder}:{int(info['acquired_at'])}:{info['state']}"
+                            packet = {
+                                "event": "CONFLICT",
+                                "reason": f"wiki_lock_{info['state']}",
+                                "lane_id": lane.lane_id,
+                                "stage": "deliver",
+                                "holder": holder,
+                                "lock_state": info["state"],
+                                "lock_age_seconds": int(info["age_seconds"]),
+                                "failure": info["reason"],
+                                "recommended": (
+                                    f"Run factory-ctl wiki-lock status; if {holder} is no longer active, "
+                                    f"run factory-ctl wiki-lock release --lane {holder}"
+                                ),
+                                "needs_human": False,
+                            }
+                            self._wake_ceo(lane, wake_key, packet, notify_user=False)
+                        return self.ledger.get_lane(lane.lane_id) or lane
                 self.ledger.finish_open_agent_tasks(lane.lane_id, stage="deliver", status="completed", outcome="delivered")
                 if lane.delivery_mode == "deliver":
                     merged_sha = str(delivery.get("merge_commit_sha") or delivery.get("commit_sha") or "").strip()
@@ -3146,6 +3171,11 @@ class FactoryController:
         if lane.stage == "closeout":
             closeout = read_json(fdir / "closeout.json")
             if closeout and closeout.get("status") in ("done", "skipped"):
+                self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_done")
+                wiki_enqueue_info: dict[str, Any] = {}
+                if closeout.get("status") == "done" and (fdir / "wiki_delta.json").is_file():
+                    delivery = read_json(fdir / "delivery.json")
+                    wiki_enqueue_info = self._enqueue_lane_wiki_delta(lane, fdir, delivery)
                 self.ledger.release_lock("wiki", lane.lane_id)
                 self.ledger.finish_open_agent_tasks(
                     lane.lane_id,
@@ -3170,21 +3200,31 @@ class FactoryController:
                         "status": "DONE",
                         "closeout_status": closeout.get("status"),
                         "reason": "closeout_complete",
+                        **({
+                            "wiki_receipt_id": wiki_enqueue_info["receipt_id"],
+                            "wiki_queue_status": wiki_enqueue_info["queue_status"],
+                        } if wiki_enqueue_info.get("receipt_id") else {}),
+                        **({"wiki_delta_error": wiki_enqueue_info["error"]} if wiki_enqueue_info.get("error") else {}),
                     },
                     lane_id=lane.lane_id,
                 )
-                self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_done")
+                done_packet: dict[str, Any] = {
+                    "event": "DONE",
+                    "lane_id": lane.lane_id,
+                    "issue_id": lane.issue_id,
+                    "delivery_mode": lane.delivery_mode,
+                    "closeout": closeout,
+                    "repair_rounds": lane.repair_rounds,
+                }
+                if wiki_enqueue_info.get("receipt_id"):
+                    done_packet["wiki_receipt_id"] = wiki_enqueue_info["receipt_id"]
+                    done_packet["wiki_queue_status"] = wiki_enqueue_info["queue_status"]
+                if wiki_enqueue_info.get("error"):
+                    done_packet["wiki_delta_error"] = wiki_enqueue_info["error"]
                 self._wake_ceo(
                     lane,
                     f"done:{lane.last_candidate_sha or lane.lane_id}",
-                    {
-                        "event": "DONE",
-                        "lane_id": lane.lane_id,
-                        "issue_id": lane.issue_id,
-                        "delivery_mode": lane.delivery_mode,
-                        "closeout": closeout,
-                        "repair_rounds": lane.repair_rounds,
-                    },
+                    done_packet,
                 )
                 return self.ledger.get_lane(lane.lane_id) or lane
 
@@ -4436,7 +4476,120 @@ class FactoryController:
                     )
                 except Exception:
                     pass
+            for raw_delta in snap.pending_wiki_deltas:
+                try:
+                    payload = raw_delta.get("payload") if isinstance(raw_delta.get("payload"), dict) else raw_delta
+                    normalized = validate_wiki_delta(
+                        payload,
+                        defaults={
+                            "lane_id": str(raw_delta.get("lane_id") or ""),
+                            "repo_name": str(raw_delta.get("repo_name") or ""),
+                            "commit_sha": str(raw_delta.get("commit_sha") or ""),
+                            "source_machine": snap.machine,
+                        },
+                    )
+                    self.ledger.enqueue_wiki_delta(
+                        normalized["receipt_id"],
+                        normalized,
+                        lane_id=normalized["lane_id"],
+                        source_machine=normalized["source_machine"] or snap.machine,
+                        repo_name=normalized["repo_name"],
+                        commit_sha=normalized["commit_sha"],
+                        title=normalized["title"],
+                        status="pending",
+                    )
+                except Exception:
+                    pass
         return snapshots
+
+    def _enqueue_lane_wiki_delta(
+        self,
+        lane: LaneRecord,
+        fdir: Path,
+        delivery: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        delta_path = fdir / "wiki_delta.json"
+        raw = read_json(delta_path)
+        if not isinstance(raw, dict):
+            err = f"Invalid JSON in {delta_path}"
+            self.ledger.open_alert(
+                f"Invalid wiki delta in {lane.lane_id}",
+                source="wiki_delta_invalid",
+                lane_id=lane.lane_id,
+                body=err,
+            )
+            return {"error": err}
+        commit_sha = str((delivery or {}).get("merge_commit_sha") or (delivery or {}).get("commit_sha") or "")
+        try:
+            normalized = validate_wiki_delta(
+                raw,
+                defaults={
+                    "lane_id": lane.lane_id,
+                    "repo_name": lane.repo_name,
+                    "commit_sha": commit_sha,
+                    "source_machine": self.fleet_config.resolved_host_name(),
+                },
+            )
+        except WikiValidationError as exc:
+            err = str(exc)
+            self.ledger.open_alert(
+                f"Invalid wiki delta in {lane.lane_id}",
+                source="wiki_delta_invalid",
+                lane_id=lane.lane_id,
+                body=err,
+            )
+            return {"error": err}
+
+        is_worker = self.fleet_config.is_worker() and bool(self.fleet_config.master)
+        initial_status = "pending_relay" if is_worker else "pending"
+        rec, _ = self.ledger.enqueue_wiki_delta(
+            normalized["receipt_id"],
+            normalized,
+            lane_id=normalized["lane_id"],
+            source_machine=normalized["source_machine"],
+            repo_name=normalized["repo_name"],
+            commit_sha=normalized["commit_sha"],
+            title=normalized["title"],
+            status=initial_status,
+        )
+        if is_worker and rec.status == "pending_relay" and self.fleet_config.master:
+            ok, _ = relay_wiki_delta_to_master(
+                self.fleet_config.master,
+                normalized,
+                hc_binary=self.herdr.hc_binary,
+            )
+            if ok:
+                updated = self.ledger.mark_wiki_queue_relayed(rec.receipt_id)
+                if updated is not None:
+                    rec = updated
+        return {"receipt_id": rec.receipt_id, "queue_status": rec.status}
+
+    def tick_wiki_hub(self, *, force: bool = False) -> dict[str, Any]:
+        cfg = load_wiki_config()
+        mono_now = time.monotonic()
+        if self.fleet_config.is_worker() and self.fleet_config.master:
+            if not force and self._wiki_last_relay > 0.0 and (mono_now - self._wiki_last_relay) < 30.0:
+                return {"ok": True, "action": "relay_throttled"}
+            self._wiki_last_relay = mono_now
+            relayed = 0
+            pending = self.ledger.list_wiki_queue(status="pending_relay", limit=20)
+            for item in pending:
+                ok, _ = relay_wiki_delta_to_master(
+                    self.fleet_config.master,
+                    item.payload,
+                    hc_binary=self.herdr.hc_binary,
+                )
+                if ok:
+                    self.ledger.mark_wiki_queue_relayed(item.receipt_id)
+                    relayed += 1
+            return {"ok": True, "action": "worker_relay", "relayed": relayed, "pending": len(pending) - relayed}
+
+        sync_res: dict[str, Any] | None = None
+        if force or self._wiki_last_sync == 0.0 or (mono_now - self._wiki_last_sync) >= cfg.sync_interval_s:
+            self._wiki_last_sync = mono_now
+            sync_res = ensure_wiki_hub_synced(cfg)
+        proc_res = process_next_wiki_delta(self.ledger, cfg)
+        return {"ok": bool(proc_res.get("ok")), "sync": sync_res, "process": proc_res}
 
     def process_all(self) -> list[LaneRecord]:
         statuses, ceo_pane, ceo_status = self._collect_herdr_agent_state()
@@ -4454,6 +4607,11 @@ class FactoryController:
             pass
         if self.fleet_config.is_master():
             self._poll_fleet_master()
+        if not self.dry_run:
+            try:
+                self.tick_wiki_hub()
+            except Exception:
+                pass
         if not self.dry_run and (self._explicit_kube_watch_config or load_kube_watch_config()).enabled:
             try:
                 self.tick_kube_watch()

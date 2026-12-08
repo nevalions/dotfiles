@@ -28,6 +28,7 @@ from .beads import (
 from .herdr_backends import HerdrError, run_cli
 from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot, resolve_lane_progress
+from .wiki_hub import encode_delta_b64
 
 DEFAULT_FLEET_CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "factory" / "fleet.json"
 VALID_ROLES: frozenset[str] = frozenset({"standalone", "master", "worker"})
@@ -115,6 +116,8 @@ class RemoteHostSnapshot:
     progress: dict[str, ProgressSnapshot] = field(default_factory=dict)
     pending_ceo_packets: list[dict[str, Any]] = field(default_factory=list)
     wiki_lock: dict[str, Any] | None = None
+    pending_wiki_deltas: list[dict[str, Any]] = field(default_factory=list)
+    wiki_queue: dict[str, Any] = field(default_factory=dict)
 
     def summary_dict(self) -> dict[str, Any]:
         active_lanes = sum(1 for ln in self.lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
@@ -589,6 +592,10 @@ def build_local_snapshot(
     open_alerts = ledger.list_alerts(open_only=True)
     recent_events = ledger.list_events(since=ref_now - 7 * 86400)[-40:]
     wiki_lock = ledger.lock_status("wiki")
+    pending_wiki_deltas = [
+        item.to_dict() for item in ledger.list_wiki_queue(status="pending_relay", limit=100)
+    ]
+    wiki_queue = ledger.wiki_queue_summary()
 
     progress_out: dict[str, dict[str, Any]] = {}
     for ln in lanes:
@@ -646,6 +653,8 @@ def build_local_snapshot(
         "open_alerts": [a.to_dict() for a in open_alerts],
         "recent_events": [ev.to_dict() for ev in recent_events],
         "wiki_lock": wiki_lock,
+        "pending_wiki_deltas": pending_wiki_deltas,
+        "wiki_queue": wiki_queue,
         "agent_statuses": dict(agent_statuses or {}),
         "progress": progress_out,
         "pending_ceo_packets": [dict(p) for p in pending_ceo_packets],
@@ -761,6 +770,10 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         progress=progress,
         pending_ceo_packets=packets,
         wiki_lock=payload.get("wiki_lock") if isinstance(payload.get("wiki_lock"), dict) else None,
+        pending_wiki_deltas=[
+            dict(d) for d in (payload.get("pending_wiki_deltas") or []) if isinstance(d, Mapping)
+        ],
+        wiki_queue=dict(payload.get("wiki_queue") or {}) if isinstance(payload.get("wiki_queue"), Mapping) else {},
     )
 
 
@@ -1071,6 +1084,34 @@ def relay_ceo_packet_to_master(
         return (True, target_addr)
     except Exception as exc:
         return (False, f"hc send to {target_addr} failed: {exc}")
+
+
+def relay_wiki_delta_to_master(
+    master_machine: str,
+    delta_payload: Mapping[str, Any],
+    *,
+    hc_binary: str = "hc",
+    timeout_s: float = 20.0,
+    run_fn: Callable[[str, Sequence[str], float], dict[str, Any]] | None = None,
+) -> tuple[bool, dict[str, Any] | str]:
+    """Push-relay a validated wiki delta receipt to Master HQ over `hc exec`."""
+    if not master_machine:
+        return False, "master_machine is not configured"
+    try:
+        b64 = encode_delta_b64(delta_payload)
+        argv = ["wiki", "enqueue", "--payload-b64", b64, "--no-relay", "--json"]
+        if run_fn is not None:
+            res = run_fn(master_machine, argv, timeout_s)
+        else:
+            res = run_remote_factory_json(
+                master_machine,
+                argv,
+                hc_binary=hc_binary,
+                timeout_s=timeout_s,
+            )
+        return True, res if isinstance(res, dict) else {"result": res}
+    except Exception as exc:
+        return False, str(exc)
 
 
 def list_fleet_agents(

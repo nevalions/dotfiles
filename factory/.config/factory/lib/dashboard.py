@@ -547,6 +547,7 @@ def _releases_section(
     wiki_lock: Mapping[str, Any] | None,
     stats_report: Mapping[str, Any] | None,
     limit: int,
+    wiki_queue: Mapping[str, Any] | None = None,
 ) -> list[DashLine]:
     in_flight = sum(1 for r in releases if r.status not in RELEASE_SETTLED)
     lines: list[DashLine] = [section_title("RELEASES & GATES", width, f"{in_flight} in flight")]
@@ -580,12 +581,27 @@ def _releases_section(
         gate_segs.append((f" asks {int(jev.get('total_ask_calls') or 0)}", "muted"))
     lines.append(clamp_segments(tuple(gate_segs), width))
     holder = (wiki_lock or {}).get("holder")
-    lines.append(
-        clamp_segments(
-            ((" wiki lock ", "muted"), (str(holder) if holder else "free", "warn" if holder else "muted")),
-            width,
+    if holder:
+        lines.append(
+            clamp_segments(
+                ((" wiki lock ", "muted"), (str(holder), "warn")),
+                width,
+            )
         )
-    )
+    if wiki_queue is not None:
+        pending = int(wiki_queue.get("pending") or 0) + int(wiki_queue.get("pending_relay") or 0)
+        applied = int(wiki_queue.get("applied") or 0)
+        failed = int(wiki_queue.get("failed") or 0)
+        q_segs: list[Segment] = [
+            (" wiki queue ", "muted"),
+            (f"{pending} pending", "warn" if pending > 0 else "muted"),
+            (f" · {applied} applied", "muted"),
+        ]
+        if failed > 0:
+            q_segs.append((f" · {failed} failed", "alert"))
+        lines.append(clamp_segments(tuple(q_segs), width))
+    elif not holder:
+        lines.append(clamp_segments(((" wiki lock ", "muted"), ("free", "muted")), width))
     return lines
 
 
@@ -702,6 +718,7 @@ def render_dashboard(
     events: Sequence[EventRecord],
     active_gates: Mapping[str, bool] | None = None,
     wiki_lock: Mapping[str, Any] | None = None,
+    wiki_queue: Mapping[str, Any] | None = None,
     agent_statuses: Mapping[str, str] | None = None,
     alerts: Sequence[AlertRecord] | None = None,
     fleet_hosts: Sequence[Mapping[str, Any]] | None = None,
@@ -793,6 +810,7 @@ def render_dashboard(
             wiki_lock=wiki_lock,
             stats_report=stats_report,
             limit=4,
+            wiki_queue=wiki_queue,
         )
         right.append(())
         act_limit = max(5, remaining - len(right) - 1)
@@ -821,6 +839,7 @@ def render_dashboard(
                 wiki_lock=wiki_lock,
                 stats_report=stats_report,
                 limit=3,
+                wiki_queue=wiki_queue,
             )
         )
         lines.append(())

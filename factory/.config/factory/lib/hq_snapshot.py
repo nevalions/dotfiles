@@ -119,6 +119,8 @@ def build_hq_snapshot(
     progress: Mapping[str, ProgressSnapshot] | None = None,
     agent_statuses: Mapping[str, str] | None = None,
     wiki_lock: Mapping[str, Any] | None = None,
+    wiki_queue: Mapping[str, Any] | None = None,
+    wiki_hub: Mapping[str, Any] | None = None,
     gates: Mapping[str, bool] | None = None,
     fleet_hosts: Sequence[Mapping[str, Any]] | None = None,
     proactive_summary: Mapping[str, Any] | None = None,
@@ -186,6 +188,8 @@ def build_hq_snapshot(
         "stats": {k: _jsonable(stats_report.get(k)) for k in STATS_KEYS} if stats_report else None,
         "skills": _jsonable(skills_report) if skills_report is not None else None,
         "wiki_lock": _jsonable(wiki_lock) if wiki_lock else None,
+        "wiki_queue": _jsonable(wiki_queue) if wiki_queue is not None else None,
+        "wiki_hub": _jsonable(wiki_hub) if wiki_hub is not None else None,
         "gates": dict(gates or {}),
         "fleet": [_jsonable(h) for h in (fleet_hosts or ())],
         "proactive": _jsonable(proactive_summary) if proactive_summary is not None else None,
@@ -205,6 +209,8 @@ def collect_hq_snapshot(
     agents_fn: Callable[[], tuple[Mapping[str, str], bool, str]] | None = None,
     fleet_snapshots_fn: Callable[[], Sequence[RemoteHostSnapshot]] | None = None,
     proactive_fn: Callable[[Sequence[RemoteHostSnapshot]], Mapping[str, Any] | None] | None = None,
+    wiki_queue_fn: Callable[[], Mapping[str, Any] | None] | None = None,
+    wiki_hub_fn: Callable[[], Mapping[str, Any] | None] | None = None,
     parse_since_fn: Callable[[str], float | None] | None = None,
     max_lanes: int = 4,
 ) -> dict[str, Any]:
@@ -225,6 +231,8 @@ def collect_hq_snapshot(
     events = list(_try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS)[-EVENT_FEED_LIMIT:], []))
     alerts = list(_try("alerts", lambda: ledger.list_alerts(open_only=True), []))
     wiki_lock = _try("wiki_lock", lambda: ledger.lock_status("wiki"), None)
+    wiki_queue = _try("wiki_queue", wiki_queue_fn, None) if wiki_queue_fn is not None else _try("wiki_queue", ledger.wiki_queue_summary, None)
+    wiki_hub = _try("wiki_hub", wiki_hub_fn, None) if wiki_hub_fn is not None else None
     gates = _try("gates", gates_fn, {}) if gates_fn is not None else {}
     statuses_raw, ceo_blocked, ceo_detail = _try("agents", agents_fn, ({}, False, "")) if agents_fn is not None else ({}, False, "")
     statuses = dict(statuses_raw)
@@ -281,6 +289,8 @@ def collect_hq_snapshot(
         progress=progress,
         agent_statuses=statuses,
         wiki_lock=wiki_lock,
+        wiki_queue=wiki_queue,
+        wiki_hub=wiki_hub,
         gates=gates,
         fleet_hosts=fleet_hosts,
         proactive_summary=proactive_summary,

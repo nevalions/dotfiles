@@ -37,6 +37,7 @@ DEFAULT_PROBE_TOOLS: tuple[str, ...] = (
     "go",
     "cargo",
     "gh",
+    "markdownlint-cli2",
 )
 
 CORE_HOST_TOOLS: tuple[str, ...] = ("agy", "git", "bd")

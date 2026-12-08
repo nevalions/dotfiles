@@ -22,7 +22,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 ## 1. Plan Stage
 
 - Read `.factory/task.json` (goal, issue ID, base revision, repo policy, spawn mode).
-- **Intake check (autonomous-first, HQ before human):** Query Honcho (`honcho_context` / `honcho_search`), `/home/linroot/vault/linroot-wiki-code/RW/index.md`, and repo docs (`AGENTS.md` / `CLAUDE.md`) FIRST. If `.factory/task.json` + Bead details + repo docs/Honcho/Wiki already provide concrete scope (including Renovate, CVE, bugfix, `auto-factory`, or routine maintenance tasks), proceed directly to planning WITHOUT pausing for user intake.
+- **Intake check (autonomous-first, HQ before human):** Query Honcho (`honcho_context` / `honcho_search`), `/home/linroot/vault/linroot-wiki-code/RW/index.md` (or `hc file read --on bay-claw /home/linroot/vault/linroot-wiki-code/RW/index.md` if absent locally), and repo docs (`AGENTS.md` / `CLAUDE.md`) FIRST. If `.factory/task.json` + Bead details + repo docs/Honcho/Wiki already provide concrete scope (including Renovate, CVE, bugfix, `auto-factory`, or routine maintenance tasks), proceed directly to planning WITHOUT pausing for user intake.
   - For cross-repo prerequisites (e.g., needing a `ci-images` base rebuild before `kube-lvl47`), policy questions, or recoverable blockers, ask **Factory HQ (`ceo`) FIRST** by writing `.factory/blocker.json` with `"needs_human": false` (do NOT notify the user directly).
   - Pause for human input ONLY on real human-only blockers: truly placeholder/vague product requirements unsettled by Honcho/Wiki/repo docs (`lanes == 2` without `clarified_brief` -> write `.factory/intake_questions.json` with `{"stage": "plan", "summary": "<1-line summary>", "questions": ["..."]}` and run `factory-ctl notify "Intake questions: <lane_id>" --body "<1-line summary>" --lane <lane_id> --escalate --sound request`), or hard unrecoverable external blockers (`blocker.json` with `"needs_human": true`). Record any user answers under `clarified_brief` in `.factory/task.json` and append to Beads (`bd update <id> --append-notes`) before planning.
 - Write exact file-level `.factory/plan.md` containing:
@@ -44,12 +44,12 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 
 ## 3. Closeout Stage (Broad Factory Grant)
 
-- Triggered when `.factory/delivery.json` records `status: "delivered"`; `factory-ctl` acquires the global `wiki` lock before nudging you.
+- Triggered when `.factory/delivery.json` records `status: "delivered"`; default queue mode requires no `WAIT_WIKI_LOCK` or temp wiki worktree.
 - For non-trivial factory-completed repos:
   - **Honcho:** persist verified durable findings via `honcho_conclude` and confirm with readback.
-  - **Wiki:** update `/home/linroot/vault/linroot-wiki-code/RW/` in a linked temp worktree following `wiki-skill` (lint + commit-record), then push and clean up via `factory-ctl deliver-push <wiki_worktree> --cleanup` (never raw `git -C ... push`). Cite immutable commit SHA, exact checks, and limits.
+  - **Wiki:** write `.factory/wiki_delta.json` (`title`, `summary`, optional `raw_evidence`/`source_page`, `topic_updates` with kebab-case slugs) and run `factory-ctl wiki enqueue .factory/wiki_delta.json` (Master HQ serializes `RW/` ingest, lint, Commit 1+2, and push; never `deliver-push` from a worker). Cite immutable commit SHA, exact checks, and limits.
 - NEVER touch `RO/`, never write secrets or raw transcripts, and never claim unverified rollout or savings.
-- **Required handoff artifact:** Always finish by writing `.factory/closeout.json` (`{"status": "done", "honcho": "<summary>", "wiki": "<summary>"}` or `{"status": "skipped", "reason": "trivial edit"}`) so `factory-ctl` releases the `wiki` lock, marks `DONE`, and wakes `ceo`.
+- **Required handoff artifact:** Always finish by writing `.factory/closeout.json` (`{"status": "done", "honcho": "<summary>", "wiki": "<summary>"}` or `{"status": "skipped", "reason": "trivial edit"}`) so `factory-ctl` enqueues/relays any delta, marks `DONE`, and wakes `ceo`.
 - **Close Bead (2-pane mode on HQ approval):** If `lanes == 2` and nudged with `.factory/hq_approved.json close_bead`, run `bd close <issue_id> --reason "Shipped <commit_sha>"` and write `.factory/bead_closed.json` (`{"status": "closed", "issue_id": "<id>"}`) so `factory-ctl watch` runs automated cleanup.
 
 ## Blocker Packet (`.factory/blocker.json`)

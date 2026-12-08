@@ -33,7 +33,7 @@ def _bootstrap_lib() -> None:
 _bootstrap_lib()
 
 from lib.advisor import render_advisor_report, run_advisor  # noqa: E402
-from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate  # noqa: E402
+from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate, read_json  # noqa: E402
 from lib.forgejo_logs import (  # noqa: E402
     DEFAULT_TAIL_LINES,
     collect_ci_failure_report,
@@ -81,6 +81,7 @@ from lib.fleet import (  # noqa: E402
     format_fleet_sync_beads_text,
     list_fleet_agents,
     load_fleet_config,
+    relay_wiki_delta_to_master,
     run_remote_factory_ctl,
     run_remote_factory_json,
     save_fleet_config,
@@ -135,6 +136,19 @@ from lib.skills_inventory import (  # noqa: E402
 from lib.skills_report import compute_skills_report, render_skills_table  # noqa: E402
 from lib.stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_stats  # noqa: E402
 from lib.telemetry import DEFAULT_AGY_BRAIN_DIR, collect_lane_skill_usage  # noqa: E402
+from lib.wiki_hub import (  # noqa: E402
+    VALID_WIKI_MODES,
+    WikiHubConfig,
+    WikiValidationError,
+    decode_delta_b64,
+    drain_wiki_queue,
+    ensure_wiki_hub_synced,
+    init_wiki_hub,
+    inspect_wiki_hub,
+    load_wiki_config,
+    process_next_wiki_delta,
+    validate_wiki_delta,
+)
 
 STATUS_ICON = {"in_progress": "◐", "open": "○", "blocked": "●"}
 NEW_BEAD_KEY = "__new__"
@@ -420,6 +434,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         payload: dict[str, object] = {
             "lanes": [ln.to_dict() for ln in all_lanes],
             "wiki_lock": ctl.ledger.lock_status("wiki"),
+            "wiki_queue": ctl.ledger.wiki_queue_summary(),
         }
         if ctl._fleet_snapshots:
             payload["fleet"] = [snap.summary_dict() for snap in ctl._fleet_snapshots]
@@ -835,6 +850,8 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend)),
         fleet_snapshots_fn=fleet_snaps_fn,
         proactive_fn=_proactive_summary,
+        wiki_queue_fn=ro_ledger.wiki_queue_summary,
+        wiki_hub_fn=lambda: inspect_wiki_hub(load_wiki_config()),
         parse_since_fn=parse_since,
         max_lanes=DEFAULT_MAX_LANES,
     )
@@ -1090,6 +1107,156 @@ def cmd_wiki_lock(args: argparse.Namespace) -> int:
     released = ledger.release_lock("wiki", args.lane)
     print(json.dumps({"released": released, "lane": args.lane}, indent=2))
     return 0 if released else 1
+
+
+def cmd_wiki(args: argparse.Namespace) -> int:
+    action = args.wiki_cmd
+    cfg = load_wiki_config()
+    db_path = Path(args.db) if getattr(args, "db", None) else None
+
+    if action == "init":
+        new_cfg = WikiHubConfig(
+            wiki_dir=Path(args.dir).expanduser() if args.dir else cfg.wiki_dir,
+            remote_url=args.remote_url or cfg.remote_url,
+            remote=args.remote or cfg.remote,
+            branch=args.branch or cfg.branch,
+            mode=args.mode or cfg.mode,
+            sync_interval_s=cfg.sync_interval_s,
+            max_attempts=cfg.max_attempts,
+            writer_lock_stale_s=cfg.writer_lock_stale_s,
+        )
+        res = init_wiki_hub(new_cfg, clone=not bool(args.no_clone))
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if action == "status":
+        ledger = FactoryLedger(db_path=db_path)
+        payload = {
+            "hub": inspect_wiki_hub(cfg),
+            "queue": ledger.wiki_queue_summary(),
+            "writer_lock": ledger.lock_status("wiki_writer"),
+            "legacy_wiki_lock": ledger.lock_status("wiki"),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if action == "sync":
+        res = ensure_wiki_hub_synced(cfg, auto_clone=bool(args.auto_clone))
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if action == "validate":
+        try:
+            raw = json.loads(Path(args.path).read_text(encoding="utf-8"))
+            normalized = validate_wiki_delta(raw)
+        except (OSError, ValueError, WikiValidationError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 1
+        print(json.dumps({"ok": True, "delta": normalized}, indent=2))
+        return 0
+
+    ledger = FactoryLedger(db_path=db_path)
+    if action == "enqueue":
+        try:
+            lane_default = args.lane or ""
+            repo_default = args.repo or ""
+            commit_default = args.commit or ""
+            if args.payload_b64:
+                raw = decode_delta_b64(args.payload_b64)
+            elif args.path:
+                delta_path = Path(args.path).resolve()
+                raw = json.loads(delta_path.read_text(encoding="utf-8"))
+                sibling_dir = delta_path.parent
+                if not lane_default or not repo_default:
+                    task_doc = read_json(sibling_dir / "task.json") or {}
+                    lane_default = lane_default or str(task_doc.get("lane_id") or "")
+                    repo_default = repo_default or str(task_doc.get("repo_name") or "")
+                if not commit_default:
+                    deliv_doc = read_json(sibling_dir / "delivery.json") or {}
+                    commit_default = str(deliv_doc.get("merge_commit_sha") or deliv_doc.get("commit_sha") or "")
+            else:
+                raise WikiValidationError("Provide <path> or --payload-b64")
+            fleet_cfg = load_fleet_config()
+            normalized = validate_wiki_delta(
+                raw,
+                defaults={
+                    "lane_id": lane_default,
+                    "repo_name": repo_default,
+                    "commit_sha": commit_default,
+                    "source_machine": fleet_cfg.resolved_host_name(),
+                },
+            )
+        except (OSError, ValueError, WikiValidationError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 1
+
+        is_worker = not bool(args.no_relay) and fleet_cfg.is_worker() and bool(fleet_cfg.master)
+        initial_status = "pending_relay" if is_worker else "pending"
+        rec, created = ledger.enqueue_wiki_delta(
+            normalized["receipt_id"],
+            normalized,
+            lane_id=normalized["lane_id"],
+            source_machine=normalized["source_machine"],
+            repo_name=normalized["repo_name"],
+            commit_sha=normalized["commit_sha"],
+            title=normalized["title"],
+            status=initial_status,
+        )
+        relayed = False
+        if is_worker and rec.status == "pending_relay" and fleet_cfg.master:
+            ok, _ = relay_wiki_delta_to_master(fleet_cfg.master, normalized)
+            if ok:
+                updated = ledger.mark_wiki_queue_relayed(rec.receipt_id)
+                if updated is not None:
+                    rec = updated
+                relayed = True
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "created": created,
+                    "receipt_id": rec.receipt_id,
+                    "status": rec.status,
+                    "relayed": relayed,
+                    "title": rec.title,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if action == "queue":
+        items = ledger.list_wiki_queue(status=args.status, limit=args.limit)
+        print(
+            json.dumps(
+                {
+                    "summary": ledger.wiki_queue_summary(),
+                    "items": [item.to_dict() for item in items],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if action == "tick":
+        res = process_next_wiki_delta(ledger, cfg, push=not bool(args.no_push))
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if action == "drain":
+        res = drain_wiki_queue(ledger, cfg, max_items=args.max_items, push=not bool(args.no_push))
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if action == "retry":
+        rec = ledger.retry_wiki_queue_item(args.receipt_id)
+        if rec is None:
+            print(json.dumps({"ok": False, "error": f"Unknown receipt_id: {args.receipt_id}"}, indent=2))
+            return 1
+        print(json.dumps({"ok": True, "item": rec.to_dict()}, indent=2))
+        return 0
+
+    raise RuntimeError(f"Unknown wiki subcommand: {action}")
 
 
 def cmd_drain(args: argparse.Namespace) -> int:
@@ -2455,6 +2622,65 @@ def build_parser() -> argparse.ArgumentParser:
     p_wl.add_argument("action", choices=("acquire", "release", "status"))
     p_wl.add_argument("--lane")
     p_wl.set_defaults(func=cmd_wiki_lock)
+
+    p_wk = sub.add_parser("wiki", help="Manage managed wiki hub and serialized writer queue")
+    wk_sub = p_wk.add_subparsers(dest="wiki_cmd", required=True)
+
+    p_wk_init = wk_sub.add_parser("init", help="Configure and clone/sync the managed wiki hub")
+    p_wk_init.add_argument("--dir", help="Override wiki hub directory")
+    p_wk_init.add_argument("--remote-url", help="Override wiki git remote URL")
+    p_wk_init.add_argument("--remote", help="Git remote name (default: origin)")
+    p_wk_init.add_argument("--branch", help="Git branch name (default: main)")
+    p_wk_init.add_argument("--mode", choices=sorted(VALID_WIKI_MODES), help="Wiki write mode (queue or direct)")
+    p_wk_init.add_argument("--no-clone", action="store_true", help="Save config without cloning if missing")
+    p_wk_init.add_argument("--json", action="store_true")
+    p_wk_init.set_defaults(func=cmd_wiki)
+
+    p_wk_status = wk_sub.add_parser("status", help="Inspect wiki hub checkout and queue state")
+    p_wk_status.add_argument("--json", action="store_true")
+    p_wk_status.set_defaults(func=cmd_wiki)
+
+    p_wk_sync = wk_sub.add_parser("sync", help="Non-destructively fast-forward clean wiki hub")
+    p_wk_sync.add_argument("--auto-clone", action="store_true", help="Clone if wiki directory is missing")
+    p_wk_sync.add_argument("--json", action="store_true")
+    p_wk_sync.set_defaults(func=cmd_wiki)
+
+    p_wk_val = wk_sub.add_parser("validate", help="Validate a .factory/wiki_delta.json file")
+    p_wk_val.add_argument("path")
+    p_wk_val.add_argument("--json", action="store_true")
+    p_wk_val.set_defaults(func=cmd_wiki)
+
+    p_wk_enq = wk_sub.add_parser("enqueue", help="Validate and enqueue a wiki delta receipt")
+    p_wk_enq.add_argument("path", nargs="?")
+    p_wk_enq.add_argument("--payload-b64", help="Compressed base64 delta payload")
+    p_wk_enq.add_argument("--lane", help="Override lane_id")
+    p_wk_enq.add_argument("--repo", help="Override repo_name")
+    p_wk_enq.add_argument("--commit", help="Override commit_sha")
+    p_wk_enq.add_argument("--no-relay", action="store_true", help="Do not relay to Master HQ")
+    p_wk_enq.add_argument("--json", action="store_true")
+    p_wk_enq.set_defaults(func=cmd_wiki)
+
+    p_wk_q = wk_sub.add_parser("queue", help="List wiki queue items")
+    p_wk_q.add_argument("--status", help="Filter by queue status")
+    p_wk_q.add_argument("--limit", type=int, default=100)
+    p_wk_q.add_argument("--json", action="store_true")
+    p_wk_q.set_defaults(func=cmd_wiki)
+
+    p_wk_tick = wk_sub.add_parser("tick", help="Process one pending wiki delta item")
+    p_wk_tick.add_argument("--no-push", action="store_true", help="Commit locally without pushing")
+    p_wk_tick.add_argument("--json", action="store_true")
+    p_wk_tick.set_defaults(func=cmd_wiki)
+
+    p_wk_drain = wk_sub.add_parser("drain", help="Drain pending wiki queue items sequentially")
+    p_wk_drain.add_argument("--max-items", type=int, default=20)
+    p_wk_drain.add_argument("--no-push", action="store_true", help="Commit locally without pushing")
+    p_wk_drain.add_argument("--json", action="store_true")
+    p_wk_drain.set_defaults(func=cmd_wiki)
+
+    p_wk_retry = wk_sub.add_parser("retry", help="Re-queue a failed wiki delta receipt")
+    p_wk_retry.add_argument("receipt_id")
+    p_wk_retry.add_argument("--json", action="store_true")
+    p_wk_retry.set_defaults(func=cmd_wiki)
 
     p_dr = sub.add_parser("drain", help="Summarize active lanes for workday end")
     p_dr.set_defaults(func=cmd_drain)

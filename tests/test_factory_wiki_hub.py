@@ -1,0 +1,647 @@
+"""Tests for the Managed Wiki Hub, delta receipts, and serialized Master HQ writer queue."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+WORKTREE_ROOT = Path(__file__).resolve().parents[1]
+FACTORY_CFG = WORKTREE_ROOT / "factory/.config/factory"
+FACTORY_CTL = WORKTREE_ROOT / "factory/.local/bin/factory-ctl"
+if str(FACTORY_CFG) not in sys.path:
+    sys.path.insert(0, str(FACTORY_CFG))
+
+from lib.artifacts import factory_dir, write_json  # noqa: E402
+from lib.controller import FactoryController  # noqa: E402
+from lib.fleet import FleetConfig, FleetMachine, RemoteHostSnapshot, build_local_snapshot, deserialize_remote_snapshot  # noqa: E402
+from lib.herdr_client import HerdrClient  # noqa: E402
+from lib.ledger import FactoryLedger  # noqa: E402
+from lib.wiki_hub import (  # noqa: E402
+    WikiHubConfig,
+    WikiValidationError,
+    decode_delta_b64,
+    drain_wiki_queue,
+    encode_delta_b64,
+    ensure_wiki_hub_synced,
+    init_wiki_hub,
+    inspect_wiki_hub,
+    process_next_wiki_delta,
+    validate_wiki_delta,
+)
+
+
+def _git(args: list[str], cwd: Path | None = None) -> str:
+    cmd = ["git"]
+    if cwd is not None:
+        cmd.extend(["-C", str(cwd)])
+    cmd.extend(args)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return proc.stdout.strip()
+
+
+def _create_wiki_origin(base: Path) -> tuple[Path, Path]:
+    bare = base / "origin.git"
+    _git(["init", "--bare", "--initial-branch=main", str(bare)])
+
+    seed = base / "seed"
+    _git(["clone", str(bare), str(seed)])
+    _git(["config", "user.email", "wiki@example.com"], cwd=seed)
+    _git(["config", "user.name", "Wiki Bot"], cwd=seed)
+
+    (seed / "SCHEMA.md").write_text("# Schema\n", encoding="utf-8")
+    (seed / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    (seed / ".markdownlint-cli2.jsonc").write_text(
+        '{\n'
+        '  "ignores": ["RW/raw-evidence/**"],\n'
+        '  "config": {\n'
+        '    "MD013": false,\n'
+        '    "MD060": false,\n'
+        '    "MD025": false\n'
+        '  }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    (seed / "RO").mkdir()
+    (seed / "RO" / "note.md").write_text("# Read only\n", encoding="utf-8")
+    for sub in ("sources", "topics", "entities", "synthesis", "raw-evidence"):
+        (seed / "RW" / sub).mkdir(parents=True, exist_ok=True)
+
+    (seed / "RW" / "topics" / "factory-topic.md").write_text(
+        "---\n"
+        "type: topic\n"
+        "title: Factory Topic\n"
+        "created: 2026-12-01\n"
+        "updated: 2026-12-01\n"
+        "status: growing\n"
+        "sources: [initial-source]\n"
+        "tags: [factory]\n"
+        "---\n\n"
+        "# Factory Topic\n\n"
+        "## Overview\n\n"
+        "- Prior fact that must be preserved.\n\n"
+        "## Related\n\n"
+        "- [[initial-source]]\n",
+        encoding="utf-8",
+    )
+    (seed / "RW" / "sources" / "initial-source.md").write_text(
+        "---\n"
+        "type: source\n"
+        "title: Initial Source\n"
+        "created: 2026-12-01\n"
+        "updated: 2026-12-01\n"
+        "status: stable\n"
+        "sources: []\n"
+        "tags: [factory]\n"
+        "---\n\n"
+        "# Initial Source\n\n"
+        "## Summary\n\n"
+        "- Initial summary.\n",
+        encoding="utf-8",
+    )
+    (seed / "RW" / "index.md").write_text(
+        "# Wiki index\n\n"
+        "**Status: 1 sources ingested.**\n\n"
+        "## Sources (1)\n\n"
+        "- [[initial-source]] — initial baseline\n\n"
+        "## Topics (1)\n\n"
+        "- [[factory-topic]] — existing rich topic summary\n\n"
+        "## Entities (0)\n\n"
+        "## Synthesis (0)\n",
+        encoding="utf-8",
+    )
+    (seed / "RW" / "log.md").write_text("# Wiki log\n", encoding="utf-8")
+
+    _git(["add", "."], cwd=seed)
+    _git(["commit", "-m", "init wiki"], cwd=seed)
+    _git(["push", "origin", "main"], cwd=seed)
+    return bare, seed
+
+
+def _sample_delta(idx: int = 1, *, lane_id: str = "", commit_sha: str = "") -> dict[str, object]:
+    slug = f"lane-{idx}-delivery"
+    return {
+        "schema_version": 1,
+        "lane_id": lane_id or f"lane-{idx}",
+        "commit_sha": commit_sha or f"{idx:012x}",
+        "title": f"Lane {idx} delivery",
+        "summary": f"Delivered verified change {idx}.",
+        "raw_evidence": {
+            "slug": f"{slug}-ev",
+            "content": f"# Raw Evidence {idx}\n\n- Commit: {idx:012x}\n",
+        },
+        "source_page": {
+            "slug": slug,
+            "tags": ["factory", f"tag-{idx}"],
+            "key_claims": [f"Claim {idx} verified."],
+            "related": ["factory-topic"],
+        },
+        "topic_updates": [
+            {
+                "category": "topics",
+                "slug": "factory-topic",
+                "section": "Updates",
+                "bullets": [f"Change {idx} recorded (see [[{slug}]])."],
+                "tags": [f"tag-{idx}"],
+            }
+        ],
+    }
+
+
+class TestFactoryWikiHub(unittest.TestCase):
+    def test_hub_init_and_non_destructive_sync(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-hub-") as td:
+            base = Path(td)
+            bare, seed = _create_wiki_origin(base)
+            hub = base / "hub"
+            cfg_path = base / "wiki.json"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+
+            res1 = init_wiki_hub(cfg, clone=True, config_path=cfg_path)
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["sync"]["action"], "cloned")
+            self.assertTrue(res1["hub"]["rw_index_exists"])
+            self.assertTrue(res1["hub"]["schema_exists"])
+
+            res2 = init_wiki_hub(cfg, clone=True, config_path=cfg_path)
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["sync"]["action"], "up_to_date")
+
+            _git(["config", "user.email", "hub@example.com"], cwd=hub)
+            _git(["config", "user.name", "Hub"], cwd=hub)
+            (seed / "RW" / "log.md").write_text("# Wiki log\n\n## [2026-12-08 00:00] lint | test\n", encoding="utf-8")
+            _git(["add", "RW/log.md"], cwd=seed)
+            _git(["commit", "-m", "upstream update"], cwd=seed)
+            _git(["push", "origin", "main"], cwd=seed)
+
+            sync_ok = ensure_wiki_hub_synced(cfg)
+            self.assertTrue(sync_ok["ok"])
+            self.assertEqual(sync_ok["action"], "synced")
+
+            (hub / "RW" / "dirty.md").write_text("uncommitted local edit\n", encoding="utf-8")
+            dirty_sync = ensure_wiki_hub_synced(cfg)
+            self.assertTrue(dirty_sync["ok"])
+            self.assertEqual(dirty_sync["action"], "dirty_skipped")
+            self.assertTrue((hub / "RW" / "dirty.md").exists())
+            self.assertTrue(inspect_wiki_hub(cfg)["dirty"])
+
+    def test_delta_validation_and_b64_roundtrip(self) -> None:
+        valid = validate_wiki_delta(_sample_delta(1, lane_id="dotfiles-pkk", commit_sha="abcdef1234567890"))
+        self.assertEqual(valid["receipt_id"], "dotfiles-pkk:abcdef123456")
+
+        b64 = encode_delta_b64(valid)
+        self.assertEqual(decode_delta_b64(b64), valid)
+
+        with self.assertRaises(WikiValidationError):
+            validate_wiki_delta({"title": "Missing summary"})
+        with self.assertRaises(WikiValidationError):
+            validate_wiki_delta({"title": "Empty", "summary": "No pages"})
+        with self.assertRaises(WikiValidationError):
+            bad_slug = _sample_delta(1)
+            bad_slug["source_page"]["slug"] = "../RO/evil"  # type: ignore[index]
+            validate_wiki_delta(bad_slug)
+        with self.assertRaises(WikiValidationError):
+            bad_cat = _sample_delta(1)
+            bad_cat["topic_updates"][0]["category"] = "RO"  # type: ignore[index]
+            validate_wiki_delta(bad_cat)
+        with self.assertRaises(WikiValidationError):
+            secret_delta = _sample_delta(1)
+            secret_delta["summary"] = "leaked ghp_1234567890abcdef token"
+            validate_wiki_delta(secret_delta)
+        with self.assertRaises(WikiValidationError):
+            ro_src = _sample_delta(1)
+            ro_src["source_page"]["source_path"] = "RO/secret.md"  # type: ignore[index]
+            validate_wiki_delta(ro_src)
+
+    def test_apply_lint_commit_push_and_concurrent_obsidian_retry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-apply-") as td:
+            base = Path(td)
+            bare, seed = _create_wiki_origin(base)
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "writer@example.com"], cwd=hub)
+            _git(["config", "user.name", "Writer"], cwd=hub)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            delta = validate_wiki_delta(_sample_delta(1))
+            ledger.enqueue_wiki_delta(delta["receipt_id"], delta, lane_id="lane-1", title=delta["title"])
+
+            lint_calls: list[list[str]] = []
+
+            def _fake_lint_ok(wt: Path, files: list[str]) -> tuple[bool, str]:
+                lint_calls.append(list(files))
+                self.assertFalse(any(f.startswith("RW/raw-evidence/") for f in files))
+                return True, ""
+
+            obsidian_pushed = {"done": False}
+            orig_run_git = __import__("lib.wiki_hub", fromlist=["_run_git"])._run_git
+
+            def _interleaving_run_git(args, *, cwd=None, timeout_s=30.0):
+                if args and args[0] == "push" and not obsidian_pushed["done"]:
+                    obsidian_pushed["done"] = True
+                    (seed / "RW" / "entities").mkdir(exist_ok=True)
+                    (seed / "RW" / "entities" / "obsidian-note.md").write_text(
+                        "---\n"
+                        "type: entity\n"
+                        "title: Obsidian Note\n"
+                        "created: 2026-12-08\n"
+                        "updated: 2026-12-08\n"
+                        "status: stub\n"
+                        "sources: []\n"
+                        "tags: []\n"
+                        "---\n\n"
+                        "# Obsidian Note\n",
+                        encoding="utf-8",
+                    )
+                    _git(["add", "RW/entities/obsidian-note.md"], cwd=seed)
+                    _git(["commit", "-m", "obsidian concurrent push"], cwd=seed)
+                    _git(["push", "origin", "main"], cwd=seed)
+                return orig_run_git(args, cwd=cwd, timeout_s=timeout_s)
+
+            with mock.patch("lib.wiki_hub._run_git", side_effect=_interleaving_run_git):
+                res = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=_fake_lint_ok)
+
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["action"], "applied")
+            self.assertTrue(obsidian_pushed["done"])
+            self.assertTrue(lint_calls)
+
+            remote_sha = _git(["ls-remote", str(bare), "refs/heads/main"]).split()[0]
+            self.assertEqual(res["applied_sha"], remote_sha)
+            self.assertEqual(_git(["rev-parse", "HEAD"], cwd=hub), remote_sha)
+
+            topic_text = (hub / "RW" / "topics" / "factory-topic.md").read_text(encoding="utf-8")
+            self.assertIn("Prior fact that must be preserved.", topic_text)
+            self.assertIn("Change 1 recorded (see [[lane-1-delivery]]).", topic_text)
+            self.assertIn("sources: [initial-source, lane-1-delivery]", topic_text)
+
+            index_text = (hub / "RW" / "index.md").read_text(encoding="utf-8")
+            self.assertIn("**Status: 2 sources ingested.**", index_text)
+            self.assertIn("## Sources (2)", index_text)
+            self.assertIn("- [[factory-topic]] — existing rich topic summary", index_text)
+
+            log_text = (hub / "RW" / "log.md").read_text(encoding="utf-8")
+            self.assertIn("ingest | Lane 1 delivery", log_text)
+            self.assertIn("cleanup | commit ", log_text)
+
+    def test_lint_fail_closed_and_retry_recovery(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-fail-") as td:
+            base = Path(td)
+            bare, _ = _create_wiki_origin(base)
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "writer@example.com"], cwd=hub)
+            _git(["config", "user.name", "Writer"], cwd=hub)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            delta = validate_wiki_delta(_sample_delta(9))
+            ledger.enqueue_wiki_delta(delta["receipt_id"], delta, lane_id="lane-9", title=delta["title"])
+
+            res = process_next_wiki_delta(
+                ledger,
+                cfg,
+                push=True,
+                run_markdownlint=lambda _wt, _files: (False, "MD022 heading blank line"),
+            )
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["retryable"])
+            item = ledger.get_wiki_queue_item(delta["receipt_id"])
+            self.assertIsNotNone(item)
+            self.assertEqual(item.status, "failed")
+            alerts = ledger.list_alerts(open_only=True)
+            self.assertTrue(any(a.source == "wiki_queue_failed" for a in alerts))
+
+            retried = ledger.retry_wiki_queue_item(delta["receipt_id"])
+            self.assertIsNotNone(retried)
+            self.assertEqual(retried.status, "pending")
+            ok_res = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertTrue(ok_res["ok"])
+
+    def test_drain_three_concurrent_deltas_sequentially(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-drain-") as td:
+            base = Path(td)
+            bare, _ = _create_wiki_origin(base)
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "writer@example.com"], cwd=hub)
+            _git(["config", "user.name", "Writer"], cwd=hub)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            for idx in (1, 2, 3):
+                d = validate_wiki_delta(_sample_delta(idx))
+                _, created = ledger.enqueue_wiki_delta(d["receipt_id"], d, lane_id=f"lane-{idx}", title=d["title"])
+                self.assertTrue(created)
+                _, dup = ledger.enqueue_wiki_delta(d["receipt_id"], d, lane_id=f"lane-{idx}", title=d["title"])
+                self.assertFalse(dup)
+
+            drained = drain_wiki_queue(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertTrue(drained["ok"])
+            self.assertEqual(drained["processed_count"], 3)
+            self.assertEqual(drained["summary"]["applied"], 3)
+            self.assertEqual(drained["summary"]["pending"], 0)
+
+            index_text = (hub / "RW" / "index.md").read_text(encoding="utf-8")
+            self.assertIn("**Status: 4 sources ingested.**", index_text)
+            self.assertIn("## Sources (4)", index_text)
+
+    def test_controller_queue_closeout_and_worker_relay(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-ctl-") as td:
+            base = Path(td)
+            repo = base / "demo-repo"
+            repo.mkdir()
+            _git(["init", "-b", "main"], cwd=repo)
+            _git(["config", "user.email", "t@example.com"], cwd=repo)
+            _git(["config", "user.name", "T"], cwd=repo)
+            (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+            _git(["add", "README.md"], cwd=repo)
+            _git(["commit", "-m", "init"], cwd=repo)
+
+            worker_ledger = FactoryLedger(db_path=base / "worker.db")
+            worker_cfg = FleetConfig(
+                role="worker",
+                host_name="archlinux",
+                master="bay-claw",
+                machines=("bay-claw",),
+            )
+            ctl = FactoryController(
+                ledger=worker_ledger,
+                herdr=HerdrClient(dry_run=True),
+                fleet_config=worker_cfg,
+                dry_run=True,
+            )
+            lane1 = ctl.spawn(repo, "w-1", title="W1", worktree_base_dir=base / "wt1")
+            lane2 = ctl.spawn(repo, "w-2", title="W2", worktree_base_dir=base / "wt2")
+            worker_ledger.acquire_lock("wiki", "legacy-holder")
+
+            for ln in (lane1, lane2):
+                worker_ledger.update_lane(ln.lane_id, stage="deliver", status="RUN", last_candidate_sha="sha-1")
+                write_json(factory_dir(ln.worktree_path) / "delivery.json", {"status": "delivered", "candidate_sha256": "sha-1"})
+            ctl.process_all()
+            self.assertEqual(worker_ledger.get_lane(lane1.lane_id).stage, "closeout")
+            self.assertEqual(worker_ledger.get_lane(lane2.lane_id).stage, "closeout")
+            self.assertNotEqual(worker_ledger.get_lane(lane1.lane_id).status, "WAIT_WIKI_LOCK")
+            self.assertNotEqual(worker_ledger.get_lane(lane2.lane_id).status, "WAIT_WIKI_LOCK")
+
+            write_json(factory_dir(lane1.worktree_path) / "wiki_delta.json", _sample_delta(1, lane_id=lane1.lane_id))
+            write_json(factory_dir(lane1.worktree_path) / "closeout.json", {"status": "done", "honcho": "ok", "wiki": "delta"})
+            with mock.patch("lib.controller.relay_wiki_delta_to_master", return_value=(False, "offline")):
+                ctl.process_all()
+
+            self.assertEqual(worker_ledger.get_lane(lane1.lane_id).status, "DONE")
+            snap_dict = build_local_snapshot(worker_ledger, cfg=worker_cfg, include_beads=False)
+            self.assertEqual(len(snap_dict["pending_wiki_deltas"]), 1)
+
+            master_ledger = FactoryLedger(db_path=base / "master.db")
+            master_cfg = FleetConfig(
+                role="master",
+                host_name="bay-claw",
+                machines=("archlinux",),
+            )
+            master_ctl = FactoryController(
+                ledger=master_ledger,
+                herdr=HerdrClient(dry_run=True),
+                fleet_config=master_cfg,
+                dry_run=False,
+            )
+            remote_snap: RemoteHostSnapshot = deserialize_remote_snapshot("archlinux", snap_dict)
+            with mock.patch("lib.controller.collect_fleet_snapshots", return_value=[remote_snap]):
+                master_ctl._poll_fleet_master(force=True)
+            self.assertEqual(master_ledger.wiki_queue_summary()["pending"], 1)
+
+    def test_cli_wiki_subcommands(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-cli-") as td:
+            base = Path(td)
+            bare, _ = _create_wiki_origin(base)
+            hub = base / "hub"
+            db = base / "state.db"
+            cfg_path = base / "wiki.json"
+            delta_file = base / "delta.json"
+            delta_file.write_text(json.dumps(_sample_delta(4)), encoding="utf-8")
+
+            env = dict(os.environ)
+            env["FACTORY_WIKI_CONFIG"] = str(cfg_path)
+            env["FACTORY_WIKI_DIR"] = str(hub)
+            env["FACTORY_WIKI_REMOTE_URL"] = str(bare)
+            env["FACTORY_FLEET_CONFIG"] = str(base / "no-fleet.json")
+
+            def _run(*argv: str) -> dict:
+                proc = subprocess.run(
+                    [sys.executable, str(FACTORY_CTL), "--db", str(db), *argv],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=True,
+                )
+                return json.loads(proc.stdout)
+
+            init_res = _run("wiki", "init", "--json")
+            self.assertTrue(init_res["ok"])
+            _git(["config", "user.email", "cli@example.com"], cwd=hub)
+            _git(["config", "user.name", "CLI"], cwd=hub)
+
+            val_res = _run("wiki", "validate", str(delta_file), "--json")
+            self.assertTrue(val_res["ok"])
+
+            enq_res = _run("wiki", "enqueue", str(delta_file), "--no-relay", "--json")
+            self.assertTrue(enq_res["ok"])
+            self.assertEqual(enq_res["status"], "pending")
+
+            q_res = _run("wiki", "queue", "--json")
+            self.assertEqual(q_res["summary"]["pending"], 1)
+
+            tick_res = _run("wiki", "tick", "--json")
+            self.assertTrue(tick_res["ok"])
+            self.assertEqual(tick_res["action"], "applied")
+
+            status_res = _run("wiki", "status", "--json")
+            self.assertEqual(status_res["queue"]["applied"], 1)
+
+    def test_cli_enqueue_and_controller_closeout_dedup_by_receipt_id(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-dedup-") as td:
+            base = Path(td)
+            repo = base / "demo-repo"
+            repo.mkdir()
+            _git(["init", "-b", "main"], cwd=repo)
+            _git(["config", "user.email", "t@example.com"], cwd=repo)
+            _git(["config", "user.name", "T"], cwd=repo)
+            (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+            _git(["add", "README.md"], cwd=repo)
+            _git(["commit", "-m", "init"], cwd=repo)
+
+            db = base / "state.db"
+            ledger = FactoryLedger(db_path=db)
+            ctl = FactoryController(ledger=ledger, herdr=HerdrClient(dry_run=True), dry_run=True)
+            lane = ctl.spawn(repo, "dedup-1", title="Dedup", worktree_base_dir=base / "wt")
+            fdir = factory_dir(lane.worktree_path)
+            ledger.update_lane(lane.lane_id, stage="closeout", status="RUN", last_candidate_sha="sha-d")
+            write_json(fdir / "delivery.json", {"status": "delivered", "commit_sha": "deadbeef12345678"})
+            delta_no_meta = {
+                "schema_version": 1,
+                "title": "Dedup feature",
+                "summary": "Delivered dedup feature.",
+                "source_page": {"slug": "dedup-feature", "tags": ["factory"]},
+            }
+            write_json(fdir / "wiki_delta.json", delta_no_meta)
+
+            env = dict(os.environ)
+            env["FACTORY_FLEET_CONFIG"] = str(base / "no-fleet.json")
+            proc = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "--db", str(db), "wiki", "enqueue", str(fdir / "wiki_delta.json"), "--no-relay", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            cli_res = json.loads(proc.stdout)
+            self.assertEqual(cli_res["receipt_id"], f"{lane.lane_id}:deadbeef1234")
+
+            write_json(fdir / "closeout.json", {"status": "done", "honcho": "ok", "wiki": "delta"})
+            ctl.process_all()
+            items = ledger.list_wiki_queue()
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].receipt_id, f"{lane.lane_id}:deadbeef1234")
+
+    def test_invalid_wiki_delta_keeps_alert_open_and_annotates_done_packet(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-invalid-") as td:
+            base = Path(td)
+            repo = base / "demo-repo"
+            repo.mkdir()
+            _git(["init", "-b", "main"], cwd=repo)
+            _git(["config", "user.email", "t@example.com"], cwd=repo)
+            _git(["config", "user.name", "T"], cwd=repo)
+            (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+            _git(["add", "README.md"], cwd=repo)
+            _git(["commit", "-m", "init"], cwd=repo)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = HerdrClient(dry_run=True)
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                fleet_config=FleetConfig(role="standalone"),
+                dry_run=True,
+            )
+            lane = ctl.spawn(repo, "inv-1", title="Invalid", worktree_base_dir=base / "wt")
+            fdir = factory_dir(lane.worktree_path)
+            ledger.update_lane(lane.lane_id, stage="closeout", status="RUN", last_candidate_sha="sha-inv")
+            write_json(fdir / "delivery.json", {"status": "delivered", "commit_sha": "abc123def456"})
+            write_json(fdir / "wiki_delta.json", {"schema_version": 1, "title": "Bad", "summary": "ghp_1234567890abcdef", "source_page": {"slug": "bad-slug"}})
+            write_json(fdir / "closeout.json", {"status": "done", "honcho": "ok", "wiki": "bad"})
+            with mock.patch.object(herdr, "agent_prompt") as spy_prompt:
+                ctl.process_all()
+
+            self.assertEqual(ledger.get_lane(lane.lane_id).status, "DONE")
+            open_alerts = ledger.list_alerts(open_only=True)
+            self.assertTrue(any(a.source == "wiki_delta_invalid" and a.lane_id == lane.lane_id for a in open_alerts))
+            ceo_calls = [c for c in spy_prompt.call_args_list if c.args and c.args[0] == "ceo"]
+            self.assertTrue(ceo_calls)
+            self.assertIn("wiki_delta_error", ceo_calls[-1].args[1])
+
+    def test_markdownlint_compliance_on_none_related_prose_and_empty_index(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-md32-") as td:
+            base = Path(td)
+            bare, seed = _create_wiki_origin(base)
+            (seed / "RW" / "topics" / "prose-topic.md").write_text(
+                "---\n"
+                "type: topic\n"
+                "title: Prose Topic\n"
+                "created: 2026-12-01\n"
+                "updated: 2026-12-01\n"
+                "status: growing\n"
+                "sources: [initial-source]\n"
+                "tags: [factory]\n"
+                "---\n\n"
+                "# Prose Topic\n\n"
+                "## Notes\n\n"
+                "This section ends with prose.\n",
+                encoding="utf-8",
+            )
+            (seed / "RW" / "index.md").write_text(
+                "# Wiki index\n\n"
+                "**Status: 1 sources ingested.**\n\n"
+                "## Sources (1)\n\n"
+                "- [[initial-source]] — initial baseline\n\n"
+                "## Topics (2)\n\n"
+                "- [[factory-topic]] — existing rich topic summary\n"
+                "- [[prose-topic]] — prose topic\n\n"
+                "## Entities (0)\n\n"
+                "People, organisations, products, projects, machines, in `entities/`.\n\n"
+                "## Synthesis (0)\n",
+                encoding="utf-8",
+            )
+            _git(["add", "RW/topics/prose-topic.md", "RW/index.md"], cwd=seed)
+            _git(["commit", "-m", "add prose topic and index desc"], cwd=seed)
+            _git(["push", "origin", "main"], cwd=seed)
+
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            d1 = validate_wiki_delta({
+                "title": "Create topic with None related",
+                "summary": "Creates fresh topic and entity.",
+                "topic_updates": [
+                    {"category": "topics", "slug": "fresh-topic", "section": "Overview", "bullets": ["Initial fact."]},
+                    {"category": "entities", "slug": "fresh-entity", "section": "Overview", "bullets": ["Entity fact."]},
+                ],
+            })
+            d2 = validate_wiki_delta({
+                "title": "Update fresh topic related and prose section",
+                "summary": "Updates fresh-topic and prose-topic.",
+                "topic_updates": [
+                    {"category": "topics", "slug": "fresh-topic", "section": "Overview", "bullets": ["Second fact."], "related": ["initial-source"]},
+                    {"category": "topics", "slug": "prose-topic", "section": "Notes", "bullets": ["Appended bullet after prose."]},
+                ],
+            })
+            ledger.enqueue_wiki_delta(d1["receipt_id"], d1, title=d1["title"])
+            ledger.enqueue_wiki_delta(d2["receipt_id"], d2, title=d2["title"])
+
+            res = drain_wiki_queue(ledger, cfg, push=True)
+            self.assertTrue(res["ok"], res)
+            fresh_text = (hub / "RW" / "topics" / "fresh-topic.md").read_text(encoding="utf-8")
+            self.assertNotIn("None.\n- [[initial-source]]", fresh_text)
+            self.assertIn("## Related\n\n- [[initial-source]]", fresh_text)
+            prose_text = (hub / "RW" / "topics" / "prose-topic.md").read_text(encoding="utf-8")
+            self.assertIn("This section ends with prose.\n\n- Appended bullet after prose.", prose_text)
+            idx_text = (hub / "RW" / "index.md").read_text(encoding="utf-8")
+            self.assertIn("in `entities/`.\n\n- [[fresh-entity]]", idx_text)
+
+    def test_stale_writer_lock_reclaims_processing_item(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-reclaim-") as td:
+            base = Path(td)
+            bare, _ = _create_wiki_origin(base)
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main", writer_lock_stale_s=0.001, max_attempts=3)
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            delta = validate_wiki_delta(_sample_delta(7))
+            ledger.enqueue_wiki_delta(delta["receipt_id"], delta, lane_id="lane-7", title=delta["title"])
+            claimed = ledger.claim_next_wiki_queue_item()
+            self.assertIsNotNone(claimed)
+            self.assertEqual(claimed.status, "processing")
+            ledger.acquire_lock("wiki_writer", "writer:999999")
+            time.sleep(0.01)
+
+            res = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["action"], "applied")
+            self.assertEqual(res["receipt_id"], delta["receipt_id"])
+
+
+if __name__ == "__main__":
+    unittest.main()

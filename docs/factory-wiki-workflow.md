@@ -1,0 +1,70 @@
+# Multi-Node Factory Wiki Hub & Serialized Writer Queue
+
+This document describes the Workday Herdr Agent Factory wiki workflow for `linroot-wiki-code` across `bay-claw` (Master HQ), worker nodes (`archlinux`, `asus-nix`), and Obsidian.
+
+## Topology (1A / 2A / 3A)
+
+- **Canonical remote (1A):** Forgejo (`ssh://git@git.butakov.su:2222/nevalions/linroot-wiki-code.git`, branch `main`) remains the single source of truth.
+- **Managed Master HQ Hub (`bay-claw`):** `bay-claw` maintains a managed `/home/linroot/vault/linroot-wiki-code` checkout for read-only `ceo` / `proactive` `read_file` access and runs the single serialized writer queue (`wiki_queue` in SQLite `state.db`).
+- **Serialized `SCHEMA.md`-conformant writer (2A):** `linroot-wiki-code/SCHEMA.md` is unchanged. Every queued delta is applied sequentially on Master HQ inside an isolated temporary linked git worktree based on freshly fetched `origin/main`, validated against `RW/`-only, frontmatter, disk-count `RW/index.md`, wikilink, and `markdownlint-cli2` checks, shipped as Commit 1 (ingest) + Commit 2 (`cleanup | commit <short_sha>` in `RW/log.md`), pushed non-force with `ls-remote` SHA verification, and fast-forwarded into the local hub checkout.
+- **Git-native workstations & Obsidian (3A):** `archlinux`, `asus-nix`, and Obsidian use git-native pull/commit/push + Obsidian Git against `git.butakov.su` rather than Syncthing over `.git` working trees. Concurrent workstation/Obsidian pushes that cause a `non-fast-forward` rejection trigger a clean re-fetch and re-apply retry without force-pushing.
+
+## Worker Closeout Delta Receipt (`.factory/wiki_delta.json`)
+
+In default `queue` mode, worker lanes never hold `WAIT_WIKI_LOCK` and never push directly to `git.butakov.su`. At closeout, `brain-<id>` writes `.factory/wiki_delta.json`, runs `factory-ctl wiki enqueue .factory/wiki_delta.json`, and writes `.factory/closeout.json`:
+
+```json
+{
+  "schema_version": 1,
+  "title": "Example feature delivery",
+  "summary": "Delivered verified change X with 12/12 tests passing.",
+  "raw_evidence": {
+    "slug": "example-feature-2026-12-08",
+    "content": "# Raw Evidence\n\n- Commit: abcdef123456\n"
+  },
+  "source_page": {
+    "slug": "example-feature-2026-12-08",
+    "tags": ["factory", "example"],
+    "key_claims": ["Claim verified by unit tests."],
+    "related": ["workday-herdr-agent-factory"]
+  },
+  "topic_updates": [
+    {
+      "category": "topics",
+      "slug": "workday-herdr-agent-factory",
+      "section": "Updates",
+      "bullets": ["Added feature X (see [[example-feature-2026-12-08]])."],
+      "tags": ["factory"]
+    }
+  ]
+}
+```
+
+- Slugs must match `^[a-z0-9][a-z0-9-]{0,119}$`.
+- Categories are restricted to `topics`, `entities`, `synthesis`.
+- Paths outside `RW/` (`RO/`, `SCHEMA.md`, `AGENTS.md`, `.obsidian/`) and secret-like token patterns are rejected.
+- If Master HQ is offline when a worker finishes closeout, the receipt is persisted locally as `pending_relay` in `state.db`, retried on worker ticks, and pulled idempotently by Master HQ `_poll_fleet_master()` once back online.
+
+## Provisioning & Operations Runbook (`bay-claw`)
+
+```bash
+# 1. Stow updated factory package on bay-claw
+stow -R --no-folding factory
+
+# 2. Initialize config (~/.config/factory/wiki.json) and clone/sync hub
+factory-ctl wiki init
+
+# 3. Inspect hub checkout, markdownlint-cli2 availability, and queue
+factory-ctl wiki status --json
+
+# 4. Manual hub refresh, queue inspection, tick, drain, or retry
+factory-ctl wiki sync
+factory-ctl wiki queue
+factory-ctl wiki tick
+factory-ctl wiki drain
+factory-ctl wiki retry <receipt_id>
+```
+
+## Legacy Direct Mode Fallback
+
+To opt back into per-lane `WAIT_WIKI_LOCK` + direct `deliver-push` writes, set `"mode": "direct"` in `~/.config/factory/wiki.json` or export `FACTORY_WIKI_MODE=direct`.
