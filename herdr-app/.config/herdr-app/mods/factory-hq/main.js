@@ -774,14 +774,23 @@ export default class FactoryHq extends View {
     return { machine: mach, rawId: id };
   }
 
+  hqActionArgs(subArgs) {
+    const hq = !this.machine() ? this.data?.hq_machine : "";
+    return hq ? ["--on", hq, ...subArgs] : subArgs;
+  }
+
+  machineActionArgs(rawId, explicitMachine, buildSubArgs) {
+    const { machine, rawId: id } = this.splitMachineId(rawId, explicitMachine);
+    const subArgs = buildSubArgs(id);
+    return machine ? ["--on", machine, ...subArgs] : this.hqActionArgs(subArgs);
+  }
+
   ackAlertArgs(al, targetId) {
-    const { machine, rawId } = this.splitMachineId(al?.alert_id ?? targetId, al?.machine);
-    return machine ? ["--on", machine, "alert", "ack", "--id", rawId] : ["alert", "ack", "--id", rawId];
+    return this.machineActionArgs(al?.alert_id ?? targetId, al?.machine, (id) => ["alert", "ack", "--id", id]);
   }
 
   ackLaneArgs(lane) {
-    const { machine, rawId } = this.splitMachineId(lane?.lane_id, lane?.machine);
-    return machine ? ["--on", machine, "alert", "ack", "--lane", rawId] : ["alert", "ack", "--lane", rawId];
+    return this.machineActionArgs(lane?.lane_id, lane?.machine, (id) => ["alert", "ack", "--lane", id]);
   }
 
   attentionBeadContext(a) {
@@ -1049,7 +1058,7 @@ export default class FactoryHq extends View {
                   this.action(
                     `snooze-${a.kind}-${a.target_id}`,
                     `Snooze ${ctx.issueId}`,
-                    ["proactive", "triage", "record", "--repo", ctx.rawRepo || ctx.repo, "--issue", ctx.issueId, "--verdict", "manual_decision", "--reason", "Snoozed from factory-hq", "--snooze-hours", "24"],
+                    this.hqActionArgs(["proactive", "triage", "record", "--repo", ctx.rawRepo || ctx.repo, "--issue", ctx.issueId, "--verdict", "manual_decision", "--reason", "Snoozed from factory-hq", "--snooze-hours", "24"]),
                     cx,
                   );
                 },
@@ -1357,7 +1366,7 @@ export default class FactoryHq extends View {
                         this.action(
                           `bead-snooze-${i.repo}-${i.id}`,
                           `Snooze ${i.id}`,
-                          ["proactive", "triage", "record", "--repo", i.repo, "--issue", i.id, "--verdict", "manual_decision", "--reason", "Snoozed from factory-hq", "--snooze-hours", "24"],
+                          this.hqActionArgs(["proactive", "triage", "record", "--repo", i.repo, "--issue", i.id, "--verdict", "manual_decision", "--reason", "Snoozed from factory-hq", "--snooze-hours", "24"]),
                           cx,
                         ),
                     }),
@@ -1657,7 +1666,7 @@ export default class FactoryHq extends View {
               .pt(4)
               .child(this.button(t, `ack-lane-${l.lane_id}`, "Ack alerts", { tone: c.warn, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`ack-lane-${l.lane_id}`, `Ack ${l.lane_id}`, this.ackLaneArgs(l), cx); } }))
               .when(l.stage === "closeout" || l.status === "DONE", (el) =>
-                el.child(this.button(t, `approve-${l.lane_id}`, "Approve done", { tone: c.ok, confirm: true, onClick: (_e, cx) => this.action(`approve-${l.lane_id}`, `Approve ${l.lane_id}`, ["approve-done", l.lane_id], cx) })),
+                el.child(this.button(t, `approve-${l.lane_id}`, "Approve done", { tone: c.ok, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`approve-${l.lane_id}`, `Approve ${l.lane_id}`, this.machineActionArgs(l.lane_id, l.machine, (id) => ["approve-done", id]), cx); } })),
               ),
           ),
       );
@@ -1797,10 +1806,10 @@ export default class FactoryHq extends View {
       .child(div().flex_none().text_size(10).text_color(t.dim).child(fmtAgo(r.updated_at || r.created_at)))
       .when(!compact && r.status === "await_deploy_approval", (el) =>
         el
-          .child(this.button(t, `deploy-${r.release_id}`, "Deploy", { tone: c.ok, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`deploy-${r.release_id}`, `Deploy ${label}`, ["release", "deploy", r.release_id], cx); } }))
-          .child(this.button(t, `skip-${r.release_id}`, "Skip", { tone: t.muted, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`skip-${r.release_id}`, `Skip ${label}`, ["release", "skip", r.release_id], cx); } })),
+          .child(this.button(t, `deploy-${r.release_id}`, "Deploy", { tone: c.ok, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`deploy-${r.release_id}`, `Deploy ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "deploy", id]), cx); } }))
+          .child(this.button(t, `skip-${r.release_id}`, "Skip", { tone: t.muted, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`skip-${r.release_id}`, `Skip ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "skip", id]), cx); } })),
       )
-      .when(!compact && failed, (el) => el.child(this.button(t, `recheck-${r.release_id}`, "Recheck", { tone: c.warn, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`recheck-${r.release_id}`, `Recheck ${label}`, ["release", "recheck", r.release_id, "--tick"], cx); } })));
+      .when(!compact && failed, (el) => el.child(this.button(t, `recheck-${r.release_id}`, "Recheck", { tone: c.warn, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`recheck-${r.release_id}`, `Recheck ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "recheck", id, "--tick"]), cx); } })));
     if (!open) return row;
     const checks = Object.entries(r.ci_checks ?? {});
     return v_flex()

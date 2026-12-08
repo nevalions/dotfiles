@@ -831,6 +831,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
                 timeout_s=max(30.0, fleet_cfg.poll_timeout_s * 3.0),
             )
             if isinstance(remote_snap, dict) and "schema" in remote_snap:
+                remote_snap.setdefault("hq_machine", fleet_cfg.master)
                 print(json.dumps(remote_snap, indent=2 if args.pretty else None, separators=None if args.pretty else (",", ":")))
                 return 0
         except Exception:

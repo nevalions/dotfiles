@@ -480,3 +480,52 @@ test("attention alerts and warnings expand inline with full info and remote ack 
   const scanOut = text(view.render(cx)[ELEMENT]);
   assert.ok(scanOut.includes("/r/broken: bd failed"), "shows full scan error detail when expanded");
 });
+
+test("proxied hq_machine routes master alerts, snooze, and releases to Master HQ and worker items to worker", async () => {
+  const proxiedSnap = {
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    attention: [
+      { severity: "alert", kind: "alert", target_id: "al-1", tab: "dash", label: "Master alert", detail: "check", sort_ts: NOW - 10 },
+      { severity: "warn", kind: "proactive", target_id: "demo-9", tab: "beads", label: "PROPOSE P0 demo", detail: "Ready work", sort_ts: NOW - 20 },
+    ],
+    releases: [
+      ...SNAPSHOT.releases,
+      { ...SNAPSHOT.releases[0], release_id: "archlinux:rel-9", machine: "archlinux", status: "await_deploy_approval" },
+    ],
+  };
+  const { view, cx, sink, settle } = await boot(proxiedSnap);
+  view.render(cx);
+
+  const ackBtn = sink.handlers.findLast((h) => h.kind === "on_click" && text(h.node).trim() === "Ack");
+  ackBtn.fn({}, cx);
+  await settle();
+  ackBtn.fn({}, cx);
+  await settle();
+  const ackCall = sink.execs.find((e) => e.args.includes("ack"));
+  assert.deepEqual(ackCall.args, ["--on", "bay-claw", "alert", "ack", "--id", "al-1"]);
+
+  const snoozeBtn = sink.handlers.findLast((h) => h.kind === "on_click" && text(h.node).trim() === "Snooze 24h");
+  snoozeBtn.fn({}, cx);
+  await settle();
+  snoozeBtn.fn({}, cx);
+  await settle();
+  const snoozeCall = sink.execs.find((e) => e.args.includes("proactive"));
+  assert.deepEqual(snoozeCall.args.slice(0, 4), ["--on", "bay-claw", "proactive", "triage"]);
+
+  view.setTab("releases");
+  view.render(cx);
+  const deployBtns = sink.handlers.filter((h) => h.kind === "on_click" && text(h.node).trim() === "Deploy");
+  // First deploy is master rel-1 -> --on bay-claw; last deploy is worker archlinux:rel-9 -> --on archlinux.
+  deployBtns[0].fn({}, cx);
+  await settle();
+  deployBtns[0].fn({}, cx);
+  await settle();
+  deployBtns.at(-1).fn({}, cx);
+  await settle();
+  deployBtns.at(-1).fn({}, cx);
+  await settle();
+  const deployCalls = sink.execs.filter((e) => e.args.includes("deploy"));
+  assert.deepEqual(deployCalls[0].args, ["--on", "bay-claw", "release", "deploy", "rel-1"]);
+  assert.deepEqual(deployCalls[1].args, ["--on", "archlinux", "release", "deploy", "rel-9"]);
+});
