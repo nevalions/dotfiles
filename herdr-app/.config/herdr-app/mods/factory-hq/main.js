@@ -516,7 +516,7 @@ export default class FactoryHq extends View {
     });
   }
 
-  action(key, label, args, cx) {
+  action(key, label, args, cx, { followUpArgs = null } = {}) {
     const now = Date.now();
     if (!this.pending || this.pending.key !== key || now - this.pending.at > CONFIRM_MS) {
       this.pending = { key, at: now };
@@ -529,9 +529,17 @@ export default class FactoryHq extends View {
     cx.spawn(async (cx) => {
       try {
         const r = await exec(this.command(), args, { on: this.machine(), timeout: 120000 });
-        const out = String(r.code === 0 ? r.stdout : r.stderr || r.stdout).trim().split("\n").slice(-1)[0] ?? "";
-        this.flash = { ok: r.code === 0, text: `${label}: ${r.code === 0 ? "done" : "failed"}${out ? ` · ${clip(out, 140)}` : ""}`, at: Date.now() };
-        notify({ title: `Factory HQ · ${label}`, body: clip(out, 200) || undefined, level: r.code === 0 ? "success" : "error" });
+        let ok = r.code === 0;
+        let out = String(ok ? r.stdout : r.stderr || r.stdout).trim().split("\n").slice(-1)[0] ?? "";
+        if (ok && Array.isArray(followUpArgs) && followUpArgs.length > 0) {
+          const r2 = await exec(this.command(), followUpArgs, { on: this.machine(), timeout: 120000 });
+          if (r2.code !== 0) {
+            ok = false;
+            out = String(r2.stderr || r2.stdout || `exit ${r2.code}`).trim().split("\n").slice(-1)[0] ?? "";
+          }
+        }
+        this.flash = { ok, text: `${label}: ${ok ? "done" : "failed"}${out ? ` · ${clip(out, 140)}` : ""}`, at: Date.now() };
+        notify({ title: `Factory HQ · ${label}`, body: clip(out, 200) || undefined, level: ok ? "success" : "error" });
       } catch (e) {
         this.flash = { ok: false, text: `${label}: ${String(e?.message ?? e)}`, at: Date.now() };
       } finally {
@@ -1184,11 +1192,14 @@ export default class FactoryHq extends View {
                 confirm: true,
                 onClick: (_e, cx) => {
                   cx.stop_propagation();
+                  const alertTarget = a.kind === "alert" ? this.splitMachineId(al?.alert_id ?? a.target_id, al?.machine) : null;
+                  const followUpArgs = alertTarget?.machine ? this.ackAlertArgs(al, a.target_id) : null;
                   this.action(
                     `snooze-${a.kind}-${a.target_id}`,
                     `Snooze ${ctx.issueId}`,
                     this.hqActionArgs(["proactive", "triage", "record", "--repo", ctx.rawRepo || ctx.repo, "--issue", ctx.issueId, "--verdict", "manual_decision", "--reason", "Snoozed from factory-hq", "--snooze-hours", "24"]),
                     cx,
+                    { followUpArgs },
                   );
                 },
               }),

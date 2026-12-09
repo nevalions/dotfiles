@@ -1285,6 +1285,7 @@ class KubeWatcher:
 
         open_beads_by_repo: dict[str, dict[str, BeadIssue]] = {}
         open_titles_by_repo: dict[str, dict[str, str]] = {}
+        open_beads_ok_repos: set[str] = set()
         pulled_repos: set[str] = set()
         dirty_dolt_repos: set[str] = set()
 
@@ -1294,7 +1295,9 @@ class KubeWatcher:
             if not dry_run and cfg.sync_dolt and repo_root not in pulled_repos:
                 pulled_repos.add(repo_root)
                 _best_effort_dolt_sync(Path(repo_root), "pull")
-            issues, _err = self._list_open_beads(repo_root)
+            issues, err = self._list_open_beads(repo_root)
+            if not err:
+                open_beads_ok_repos.add(repo_root)
             open_beads_by_repo[repo_root] = {b.id: b for b in issues}
             open_titles_by_repo[repo_root] = {b.title.strip().lower(): b.id for b in issues}
 
@@ -1497,12 +1500,15 @@ class KubeWatcher:
                 _best_effort_dolt_sync(Path(rpath), "push")
 
         resolved: list[dict[str, Any]] = []
+        alerts_resolved: list[dict[str, Any]] = []
         if not dry_run:
             for item in self.ledger.list_kube_watch_items(status="open"):
                 if item.fingerprint in seen_fingerprints:
                     continue
                 can_resolve = False
                 if item.source_type in ("alertmanager", "version_freshness") and item.cluster in ok_alert_clusters:
+                    can_resolve = True
+                elif item.source_type == "cve_lever" and item.fingerprint.startswith("kube-alert:") and item.cluster in ok_alert_clusters:
                     can_resolve = True
                 elif item.source_type == "renovate_pr":
                     pr_repo = item.fingerprint.removeprefix("renovate:").split("#", 1)[0]
@@ -1516,6 +1522,62 @@ class KubeWatcher:
                     if marked is not None:
                         resolved.append({"fingerprint": item.fingerprint, "bead_id": item.bead_id})
 
+            open_kube_alerts = [
+                a for a in self.ledger.list_alerts(open_only=True) if a.source == "kube_watch"
+            ]
+            if open_kube_alerts:
+                all_watch_items = self.ledger.list_kube_watch_items(status=None, limit=500)
+                items_by_bead: dict[str, list[KubeWatchItem]] = {}
+                items_by_title: dict[str, list[KubeWatchItem]] = {}
+                for wi in all_watch_items:
+                    if wi.bead_id:
+                        items_by_bead.setdefault(wi.bead_id, []).append(wi)
+                    if wi.title:
+                        items_by_title.setdefault(wi.title.strip().lower(), []).append(wi)
+
+                default_kube_root = str(Path(cfg.kube_repo).expanduser().resolve())
+                default_kube_name = Path(default_kube_root).name
+
+                for alert in open_kube_alerts:
+                    matched_items: list[KubeWatchItem] = []
+                    if alert.issue_id and alert.issue_id in items_by_bead:
+                        matched_items = items_by_bead[alert.issue_id]
+                    elif alert.title and alert.title.strip().lower() in items_by_title:
+                        matched_items = items_by_title[alert.title.strip().lower()]
+
+                    resolved_by = ""
+                    if matched_items and all(wi.status == "resolved" for wi in matched_items):
+                        resolved_by = "kube_watch_resolved"
+                    elif alert.issue_id and alert.issue_id not in active_issue_ids:
+                        repo_root = (alert.repo_path or "").strip()
+                        if not repo_root:
+                            for wi in matched_items:
+                                if wi.repo_root:
+                                    repo_root = wi.repo_root
+                                    break
+                        if not repo_root and (not alert.repo or alert.repo == default_kube_name):
+                            repo_root = default_kube_root
+                        if repo_root:
+                            _ensure_repo_beads(repo_root)
+                            if repo_root in open_beads_ok_repos and alert.issue_id not in open_beads_by_repo.get(repo_root, {}):
+                                resolved_by = "bead_closed"
+
+                    if resolved_by:
+                        cnt = self.ledger.resolve_alerts(
+                            alert_id=alert.alert_id,
+                            source="kube_watch",
+                            resolved_by=resolved_by,
+                            now=now,
+                        )
+                        if cnt:
+                            alerts_resolved.append(
+                                {
+                                    "alert_id": alert.alert_id,
+                                    "issue_id": alert.issue_id,
+                                    "resolved_by": resolved_by,
+                                }
+                            )
+
         return {
             "skipped": False,
             "mode": cfg.mode,
@@ -1525,5 +1587,6 @@ class KubeWatcher:
             "updated": updated,
             "escalated": escalated,
             "resolved": resolved,
+            "alerts_resolved": alerts_resolved,
             "errors": errors,
         }

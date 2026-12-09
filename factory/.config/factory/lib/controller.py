@@ -1482,12 +1482,18 @@ class FactoryController:
         """Run one bounded Kubernetes alert / CVE / Renovate PR watch tick."""
         cfg = self._explicit_kube_watch_config or load_kube_watch_config()
         self.kube_watch_config = cfg
-        return self.kube_watcher.tick(
+        res = self.kube_watcher.tick(
             cfg_override=cfg,
             force=force,
             dry_run=dry_run or self.dry_run,
             sources=sources,
         )
+        if res.get("alerts_resolved") and not self.dry_run and not dry_run:
+            try:
+                self._publish_sidebar_stats()
+            except Exception:
+                pass
+        return res
 
     def _herdr_ready_for_worktree(self, *, attach_if_reachable: bool = False) -> bool:
         if self.herdr.is_inside_herdr():

@@ -17,7 +17,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import zlib
 
-from .ledger import FactoryLedger
+from .ledger import FactoryLedger, WikiQueueRecord
 
 SCHEMA_VERSION = 1
 DEFAULT_WIKI_DIR = Path.home() / "vault" / "linroot-wiki-code"
@@ -1188,6 +1188,55 @@ def _is_non_fast_forward(stderr: str) -> bool:
     return "non-fast-forward" in low or "[rejected]" in low or "fetch first" in low
 
 
+def _reconcile_wiki_queue_alerts(
+    ledger: FactoryLedger,
+    *,
+    applied_item: WikiQueueRecord | None = None,
+) -> int:
+    open_alerts = [a for a in ledger.list_alerts(open_only=True) if a.source == "wiki_queue_failed"]
+    if not open_alerts:
+        return 0
+    failed_items = ledger.list_wiki_queue(status="failed", limit=500)
+    applied_items = ledger.list_wiki_queue(status="applied", limit=500)
+    if applied_item is not None and all(r.receipt_id != applied_item.receipt_id for r in applied_items):
+        applied_items.append(applied_item)
+
+    failed_receipt_ids = {r.receipt_id for r in failed_items}
+    failed_lane_ids = {r.lane_id for r in failed_items if r.lane_id}
+    failed_titles = {
+        t
+        for r in failed_items
+        for t in (f"Wiki delta failed: {r.title or r.receipt_id}", f"Wiki delta failed: {r.receipt_id}")
+    }
+
+    applied_receipt_ids = {r.receipt_id for r in applied_items}
+    applied_lane_ids = {r.lane_id for r in applied_items if r.lane_id}
+    applied_titles = {
+        t
+        for r in applied_items
+        for t in (f"Wiki delta failed: {r.title or r.receipt_id}", f"Wiki delta failed: {r.receipt_id}")
+    }
+
+    resolved = 0
+    for alert in open_alerts:
+        matched_applied = False
+        if alert.dedupe_key.startswith("wiki_queue:"):
+            rid = alert.dedupe_key.removeprefix("wiki_queue:")
+            matched_applied = rid in applied_receipt_ids and rid not in failed_receipt_ids
+        else:
+            if alert.title in applied_titles and alert.title not in failed_titles:
+                matched_applied = True
+            elif alert.lane_id and alert.lane_id in applied_lane_ids and alert.lane_id not in failed_lane_ids:
+                matched_applied = True
+        if matched_applied:
+            resolved += ledger.resolve_alerts(
+                alert_id=alert.alert_id,
+                source="wiki_queue_failed",
+                resolved_by="wiki_delta_applied",
+            )
+    return resolved
+
+
 def process_next_wiki_delta(
     ledger: FactoryLedger,
     cfg: WikiHubConfig | None = None,
@@ -1213,11 +1262,14 @@ def process_next_wiki_delta(
                     f"Wiki delta failed: {rec.title or rec.receipt_id}",
                     source="wiki_queue_failed",
                     lane_id=rec.lane_id or None,
+                    repo=rec.repo_name or "",
+                    dedupe_key=f"wiki_queue:{rec.receipt_id}",
                     body=rec.last_error,
                 )
         item = ledger.claim_next_wiki_queue_item()
         if item is None:
-            return {"ok": True, "action": "idle"}
+            alerts_resolved = _reconcile_wiki_queue_alerts(ledger)
+            return {"ok": True, "action": "idle", "alerts_resolved": alerts_resolved}
 
         delta = validate_wiki_delta(item.payload)
         applied_sha = ""
@@ -1260,7 +1312,8 @@ def process_next_wiki_delta(
                 _remove_temp_wiki_worktree(conf, wt)
 
         sync_res = ensure_wiki_hub_synced(conf)
-        ledger.complete_wiki_queue_item(item.receipt_id, applied_sha=applied_sha)
+        completed = ledger.complete_wiki_queue_item(item.receipt_id, applied_sha=applied_sha)
+        alerts_resolved = _reconcile_wiki_queue_alerts(ledger, applied_item=completed or item)
         ledger.record_event(
             "wiki_delta_applied",
             {
@@ -1268,6 +1321,7 @@ def process_next_wiki_delta(
                 "applied_sha": applied_sha,
                 "title": item.title,
                 "hub_sync": sync_res.get("action"),
+                "alerts_resolved": alerts_resolved,
             },
             lane_id=item.lane_id or None,
         )
@@ -1277,6 +1331,7 @@ def process_next_wiki_delta(
             "receipt_id": item.receipt_id,
             "applied_sha": applied_sha,
             "hub_sync": sync_res,
+            "alerts_resolved": alerts_resolved,
         }
     except WikiValidationError as exc:
         err = str(exc)
@@ -1297,6 +1352,8 @@ def process_next_wiki_delta(
                     f"Wiki delta failed: {item.title or item.receipt_id}",
                     source="wiki_queue_failed",
                     lane_id=item.lane_id or None,
+                    repo=item.repo_name or "",
+                    dedupe_key=f"wiki_queue:{item.receipt_id}",
                     body=err,
                 )
         return {
@@ -1326,6 +1383,8 @@ def process_next_wiki_delta(
                     f"Wiki delta failed: {item.title or item.receipt_id}",
                     source="wiki_queue_failed",
                     lane_id=item.lane_id or None,
+                    repo=item.repo_name or "",
+                    dedupe_key=f"wiki_queue:{item.receipt_id}",
                     body=err,
                 )
         return {

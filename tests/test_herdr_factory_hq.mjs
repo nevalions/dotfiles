@@ -457,6 +457,22 @@ test("attention alerts and warnings expand inline with full info and remote ack 
   const ackCall = sink.execs.find((e) => e.args.includes("ack"));
   assert.deepEqual(ackCall.args, ["--on", "archlinux", "alert", "ack", "--id", "al-2"]);
 
+  // Clicking Snooze 24h on a federated alert records triage on HQ AND follows up with --on archlinux alert ack.
+  sink.execs.length = 0;
+  view.render(cx);
+  const snoozeBtns = sink.handlers.filter((h) => h.kind === "on_click" && text(h.node).trim() === "Snooze 24h");
+  assert.ok(snoozeBtns.length >= 1, "rendered Snooze 24h button on federated alert");
+  snoozeBtns[0].fn({}, fakeCx);
+  await settle();
+  snoozeBtns[0].fn({}, fakeCx);
+  await settle();
+  const snoozeTriageCall = sink.execs.find((e) => e.args.includes("proactive"));
+  const snoozeAckCall = sink.execs.find((e) => e.args.includes("ack"));
+  assert.ok(snoozeTriageCall, "ran proactive triage record on HQ");
+  assert.deepEqual(snoozeTriageCall.args.slice(0, 3), ["proactive", "triage", "record"]);
+  assert.ok(snoozeAckCall, "followed up with remote worker alert ack");
+  assert.deepEqual(snoozeAckCall.args, ["--on", "archlinux", "alert", "ack", "--id", "al-2"]);
+
   // Clicking proactive warning expands inline, then clicking Open bead jumps to Beads with remote bead expanded.
   view.render(cx);
   const att1 = sink.handlers.findLast((h) => h.kind === "on_click" && text(h.node).includes("PROPOSE P1 archlinux/other"));

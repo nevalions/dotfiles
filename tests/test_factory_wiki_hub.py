@@ -642,6 +642,68 @@ class TestFactoryWikiHub(unittest.TestCase):
             self.assertEqual(res["action"], "applied")
             self.assertEqual(res["receipt_id"], delta["receipt_id"])
 
+    def test_wiki_delta_apply_and_idle_reconcile_resolve_failed_alerts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-alert-auto-") as td:
+            base = Path(td)
+            bare, _ = _create_wiki_origin(base)
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main", max_attempts=1)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            delta = validate_wiki_delta(_sample_delta(9))
+            ledger.enqueue_wiki_delta(
+                delta["receipt_id"],
+                delta,
+                lane_id="lane-9",
+                repo_name="dotfiles",
+                title=delta["title"],
+            )
+
+            # First tick fails because hub dir does not exist -> opens wiki_queue_failed alert with dedupe_key.
+            res_fail = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertFalse(res_fail["ok"])
+            self.assertEqual(res_fail["action"], "failed")
+
+            # Also add an unrelated open alert that must NOT be cleared.
+            keep_alert, _ = ledger.open_alert(
+                "Unrelated HQ escalation",
+                source="ceo_notify",
+                lane_id="lane-other",
+                dedupe_key="lane:lane-other:manual",
+                body="keep me",
+            )
+            open_before = ledger.list_alerts(open_only=True)
+            wiki_alerts = [a for a in open_before if a.source == "wiki_queue_failed"]
+            self.assertEqual(len(wiki_alerts), 1)
+            self.assertEqual(wiki_alerts[0].dedupe_key, f"wiki_queue:{delta['receipt_id']}")
+
+            # Fix the wiki checkout, retry the receipt, and process -> wiki_queue_failed alert auto-resolves!
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+            ledger.retry_wiki_queue_item(delta["receipt_id"])
+
+            res_ok = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertTrue(res_ok["ok"], res_ok)
+            self.assertEqual(res_ok["action"], "applied")
+            self.assertEqual(res_ok["alerts_resolved"], 1)
+            self.assertEqual([a.alert_id for a in ledger.list_alerts(open_only=True)], [keep_alert.alert_id])
+
+            # Legacy alert (no dedupe_key) for an already-applied receipt auto-resolves on an idle tick.
+            ledger.open_alert(
+                f"Wiki delta failed: {delta['title']}",
+                source="wiki_queue_failed",
+                lane_id=None,
+                dedupe_key="",
+                body="wiki_dir missing",
+            )
+            self.assertEqual(len(ledger.list_alerts(open_only=True)), 2)
+            res_idle = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertTrue(res_idle["ok"])
+            self.assertEqual(res_idle["action"], "idle")
+            self.assertEqual(res_idle["alerts_resolved"], 1)
+            self.assertEqual([a.alert_id for a in ledger.list_alerts(open_only=True)], [keep_alert.alert_id])
+
 
 if __name__ == "__main__":
     unittest.main()

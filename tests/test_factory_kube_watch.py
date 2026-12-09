@@ -702,6 +702,200 @@ class TestKubeWatcher(unittest.TestCase):
         self.assertEqual(len(created_beads), 1)
         self.assertEqual(r3["updated"][0]["bead_id"], "kube-flap-1")
 
+    def test_kube_watch_auto_resolves_alerts_when_alertmanager_clears_including_cve_alert(self) -> None:
+        cfg = KubeWatchConfig(
+            enabled=True,
+            paused=False,
+            mode="propose",
+            kube_repo=str(self.kube_repo),
+            clusters=("bay",),
+            watch_renovate=False,
+            watch_cves=False,
+            use_jev=False,
+            use_flash=False,
+            sync_dolt=False,
+        )
+        created_beads: dict[str, BeadIssue] = {}
+        seq = [0]
+
+        def fake_create(repo_root: str, title: str, **kwargs) -> BeadIssue:
+            seq[0] += 1
+            bid = f"kube-clr-{seq[0]}"
+            issue = BeadIssue(
+                id=bid,
+                title=title,
+                status="open",
+                priority=int(kwargs.get("priority", 1)),
+                repo="kube-lvl47",
+                repo_path=str(repo_root),
+            )
+            created_beads[bid] = issue
+            return issue
+
+        alerts_payload = [
+            {
+                "labels": {"alertname": "NodeDown", "severity": "critical", "node": "bay-w1"},
+                "annotations": {"summary": "NodeDown bay-w1"},
+            },
+            {
+                "labels": {
+                    "alertname": "HarborCriticalVulnerabilities",
+                    "severity": "critical",
+                    "namespace": "harbor",
+                    "app": "harbor",
+                },
+                "annotations": {"summary": "Harbor reports 62 critical CVEs"},
+            },
+        ]
+
+        def fake_notify(title: str, body: str) -> None:
+            self.ledger.open_alert(
+                title,
+                body=body,
+                source="kube_watch",
+                repo="kube-lvl47",
+                repo_path=str(self.kube_repo),
+            )
+
+        watcher = KubeWatcher(
+            self.ledger,
+            kubectl_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=json.dumps(alerts_payload), stderr=""),
+            list_open_beads_fn=lambda _r: (list(created_beads.values()), None),
+            create_bead_fn=fake_create,
+            notify_human_fn=fake_notify,
+        )
+
+        r1 = watcher.tick(cfg_override=cfg, force=True, sources=("alerts",))
+        self.assertEqual(len(r1["created"]), 2)
+        by_fp = {c["fingerprint"]: c for c in r1["created"]}
+        harbor_fp = "kube-alert:bay:HarborCriticalVulnerabilities:harbor:harbor"
+        self.assertIn(harbor_fp, by_fp)
+        harbor_bead = by_fp[harbor_fp]["bead_id"]
+        self.ledger.open_alert(
+            f"[kube/bay] HarborCriticalVulnerabilities (harbor)",
+            body=f"Bead: {harbor_bead} (kube-lvl47)\nHarbor reports 62 critical CVEs",
+            source="kube_watch",
+            issue_id=harbor_bead,
+            repo="kube-lvl47",
+            repo_path=str(self.kube_repo),
+        )
+        unrelated, _ = self.ledger.open_alert("Manual CEO alert", source="ceo_notify", body="keep open")
+        self.assertEqual(len(self.ledger.list_alerts(open_only=True)), 3)
+
+        alerts_payload.clear()
+        r2 = watcher.tick(cfg_override=cfg, force=True, sources=("alerts",))
+        resolved_fps = {item["fingerprint"] for item in r2["resolved"]}
+        self.assertIn("kube-alert:bay:NodeDown:cluster:bay-w1", resolved_fps)
+        self.assertIn(harbor_fp, resolved_fps)
+        self.assertEqual(len(r2["alerts_resolved"]), 2)
+        self.assertTrue(all(a["resolved_by"] == "kube_watch_resolved" for a in r2["alerts_resolved"]))
+
+        still_open = self.ledger.list_alerts(open_only=True)
+        self.assertEqual([a.alert_id for a in still_open], [unrelated.alert_id])
+
+    def test_kube_watch_resolves_preexisting_resolved_item_and_externally_closed_bead(self) -> None:
+        cfg = KubeWatchConfig(
+            enabled=True,
+            paused=False,
+            mode="propose",
+            kube_repo=str(self.kube_repo),
+            clusters=("bay",),
+            watch_renovate=False,
+            watch_cves=False,
+            use_jev=False,
+            use_flash=False,
+            sync_dolt=False,
+        )
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-alert:bay:OldCleared:ns:pod",
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] OldCleared (ns/pod)",
+            severity="critical",
+            bead_id="kube-old1",
+            triage_action="escalate_human",
+            status="open",
+        )
+        self.ledger.mark_kube_watch_resolved("kube-alert:bay:OldCleared:ns:pod")
+        al_old, _ = self.ledger.open_alert(
+            "[kube/bay] OldCleared (ns/pod)",
+            body="Bead: kube-old1 (kube-lvl47)\nAlready cleared earlier",
+            source="kube_watch",
+            issue_id="kube-old1",
+            repo="kube-lvl47",
+            repo_path=str(self.kube_repo),
+        )
+
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-alert:bay:ClosedBead:ns:pod",
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] ClosedBead (ns/pod)",
+            severity="critical",
+            bead_id="kube-ext1",
+            triage_action="escalate_human",
+            status="open",
+        )
+        al_ext, _ = self.ledger.open_alert(
+            "[kube/bay] ClosedBead (ns/pod)",
+            body="Bead: kube-ext1 (kube-lvl47)\nStill firing until closed",
+            source="kube_watch",
+            issue_id="kube-ext1",
+            repo="kube-lvl47",
+            repo_path=str(self.kube_repo),
+        )
+
+        still_firing = json.dumps([
+            {
+                "labels": {"alertname": "ClosedBead", "severity": "critical", "namespace": "ns", "pod": "pod"},
+                "annotations": {"summary": "Still firing"},
+            }
+        ])
+
+        beads_err = ["bd unavailable"]
+        open_beads = [
+            BeadIssue(
+                id="kube-old1",
+                title="[kube/bay] OldCleared (ns/pod)",
+                status="open",
+                priority=1,
+                repo="kube-lvl47",
+                repo_path=str(self.kube_repo),
+            )
+        ]
+
+        watcher = KubeWatcher(
+            self.ledger,
+            kubectl_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=still_firing, stderr=""),
+            list_open_beads_fn=lambda _r: (list(open_beads), beads_err[0]),
+            create_bead_fn=lambda repo_root, title, **kw: BeadIssue(
+                id="kube-new",
+                title=title,
+                status="open",
+                priority=1,
+                repo="kube-lvl47",
+                repo_path=str(repo_root),
+            ),
+        )
+
+        # First tick: bd fails -> al_old resolves via preexisting resolved watch item, al_ext must NOT falsely resolve!
+        r1 = watcher.tick(cfg_override=cfg, force=True, sources=("alerts",))
+        resolved_map1 = {a["alert_id"]: a["resolved_by"] for a in r1["alerts_resolved"]}
+        self.assertEqual(resolved_map1.get(al_old.alert_id), "kube_watch_resolved")
+        self.assertNotIn(al_ext.alert_id, resolved_map1)
+        self.assertEqual([a.alert_id for a in self.ledger.list_alerts(open_only=True)], [al_ext.alert_id])
+
+        # Second tick: bd succeeds and kube-ext1 is absent (closed externally) -> al_ext resolves via bead_closed!
+        beads_err[0] = None
+        r2 = watcher.tick(cfg_override=cfg, force=True, sources=("alerts",))
+        resolved_map2 = {a["alert_id"]: a["resolved_by"] for a in r2["alerts_resolved"]}
+        self.assertEqual(resolved_map2.get(al_ext.alert_id), "bead_closed")
+        self.assertEqual(self.ledger.list_alerts(open_only=True), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2829,6 +2829,7 @@ class FactoryLedger:
         issue_id: str | None = None,
         dedupe_key: str | None = None,
         repo: str | None = None,
+        source: str | None = None,
         hq_only: bool = False,
         all_open: bool = False,
         resolved_by: str = "manual",
@@ -2854,6 +2855,9 @@ class FactoryLedger:
         if repo is not None:
             clauses.append("(repo = '' OR repo = ?)")
             params.append(repo)
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(source)
         if hq_only:
             clauses.append("lane_id IS NULL")
         if created_before is not None:

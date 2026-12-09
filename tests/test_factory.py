@@ -3444,6 +3444,81 @@ class TestHqDashboard(unittest.TestCase):
         self.assertIn("reload_stats", actions_w)
         self.assertNotEqual(state.since_index, prev_since)
 
+    def test_dash_tui_ack_alert_key_and_execution_local_and_remote(self) -> None:
+        from lib.hq_tui import execute_alert_action
+        from lib.ledger import AlertRecord
+
+        with tempfile.TemporaryDirectory(prefix="tui-ack-") as td:
+            ledger = FactoryLedger(db_path=Path(td) / "state.db")
+            local_al, _ = ledger.open_alert(
+                "Wiki delta failed: demo",
+                source="wiki_queue_failed",
+                dedupe_key="wiki_queue:rec-1",
+                body="wiki_dir missing",
+            )
+            remote_al = AlertRecord(
+                alert_id="archlinux:alert-1234567890ab",
+                lane_id=None,
+                source="kube_watch",
+                title="[archlinux] [kube/bay] NodeDown",
+                body="Bead: kube-1 (kube-lvl47)",
+                sound="request",
+                status="open",
+                created_at=1000.0,
+                updated_at=1000.0,
+                resolved_at=None,
+                resolved_by=None,
+                machine="archlinux",
+                issue_id="kube-1",
+                repo="kube-lvl47",
+            )
+            lane_alert = self._make_lane("dotfiles-user1", status="NEEDS_USER", updated_at=2000.0)
+            state = HqTuiState(
+                active_tab="dash",
+                lanes=[lane_alert],
+                open_alerts=[local_al, remote_al],
+            )
+
+            # Index 0 is remote_al (oldest sort_ts=1000.0)
+            _quit, actions_remote = handle_key(state, "a")
+            self.assertIn("alert_action", actions_remote)
+            self.assertEqual(state.pending_alert_action, ("ack", remote_al.alert_id))
+
+            remote_calls: list[tuple[str, str, str]] = []
+            changed_r, msg_r = execute_alert_action(
+                "ack",
+                remote_al.alert_id,
+                ledger_factory=lambda: ledger,
+                remote_alert_action_fn=lambda m, v, aid: (remote_calls.append((m, v, aid)) or f"[{m}] acked {aid}"),
+            )
+            self.assertTrue(changed_r)
+            self.assertEqual(remote_calls, [("archlinux", "ack", "alert-1234567890ab")])
+            self.assertIn("archlinux", msg_r)
+
+            # Local alert ack resolves it in SQLite
+            changed_l, msg_l = execute_alert_action(
+                "ack",
+                local_al.alert_id,
+                ledger_factory=lambda: ledger,
+            )
+            self.assertTrue(changed_l)
+            self.assertIn(local_al.alert_id, msg_l)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            # Pressing 'a' on a lane item gives a helpful status and does not queue alert_action
+            state.open_alerts = []
+            state.dash_selected = 0
+            state.pending_alert_action = None
+            _quit, actions_lane = handle_key(state, "a")
+            self.assertNotIn("alert_action", actions_lane)
+            self.assertIsNone(state.pending_alert_action)
+            self.assertIn("Cannot ack", state.status_message)
+
+            # Footer advertises a:ack on Dash tab
+            state.status_message = ""
+            frame = render_hq_tui_frame(state, 100, 20, tz=timezone.utc)
+            self.assertIn("a:ack", frame[-1].text)
+
     def test_summarize_event(self) -> None:
         ev_stage = EventRecord(
             id=1,

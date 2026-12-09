@@ -598,6 +598,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
                 remote_release_action_fn=hooks["remote_release_action_fn"],
+                remote_alert_action_fn=hooks["remote_alert_action_fn"],
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 watch_tick_fn=_watch_tick,
@@ -735,6 +736,12 @@ def _make_hq_tui_hooks(args: argparse.Namespace) -> dict[str, object]:
         run_remote_factory_json(machine, ["release", verb, raw_release_id], timeout_s=30.0)
         return f"[{machine}] {verb} {raw_release_id} completed"
 
+    def _remote_alert_action(machine: str, verb: str, raw_alert_id: str) -> str:
+        if verb == "ack":
+            run_remote_factory_json(machine, ["alert", "ack", "--id", raw_alert_id], timeout_s=30.0)
+            return f"[{machine}] acked {raw_alert_id}"
+        raise RuntimeError(f"Unsupported remote alert action: {verb}")
+
     return {
         "collect_beads_fn": _collect_beads,
         "fetch_bead_detail_fn": _fetch_bead_detail,
@@ -742,6 +749,7 @@ def _make_hq_tui_hooks(args: argparse.Namespace) -> dict[str, object]:
         "ceo_status_fn": lambda: last_ceo_status["val"],
         "fleet_snapshots_fn": _poll_fleet if fleet_cfg.is_master() else None,
         "remote_release_action_fn": _remote_release_action if fleet_cfg.is_master() else None,
+        "remote_alert_action_fn": _remote_alert_action if fleet_cfg.is_master() else None,
         "max_lanes": resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
         "is_master": fleet_cfg.is_master(),
     }
@@ -841,6 +849,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
                 remote_release_action_fn=hooks["remote_release_action_fn"],
+                remote_alert_action_fn=hooks["remote_alert_action_fn"],
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
             )
@@ -1602,6 +1611,7 @@ def _run_report_view(
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
                 remote_release_action_fn=hooks["remote_release_action_fn"],
+                remote_alert_action_fn=hooks["remote_alert_action_fn"],
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
             )
@@ -2512,7 +2522,8 @@ def cmd_proactive(args: argparse.Namespace) -> int:
             )
             if verdict in ("stale", "easy_fix") or defer_until_raw or getattr(args, "snooze_hours", None) is not None:
                 for alert in ledger.list_alerts(open_only=True):
-                    if alert.dedupe_key == dkey and alert.source in (
+                    alert_dkey = canonical_dedupe_key(alert.dedupe_key, repo=alert.repo, issue_id=alert.issue_id)
+                    if alert_dkey == dkey and alert.source in (
                         "proactive_timeout",
                         "proactive_fallback",
                         "proactive_undelivered",

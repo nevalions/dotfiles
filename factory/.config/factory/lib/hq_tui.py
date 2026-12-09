@@ -163,6 +163,7 @@ class HqTuiState:
     dash_selected: int = 0
     dash_scroll: int = 0
     expanded_attention: set[str] = field(default_factory=set)
+    pending_alert_action: tuple[str, str] | None = None
     recent_events: list[EventRecord] = field(default_factory=list)
     open_alerts: list[AlertRecord] = field(default_factory=list)
     proactive_proposals: list[ProactiveProposalRecord] = field(default_factory=list)
@@ -406,11 +407,11 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
 
     if state.active_tab == "dash":
         if width >= 96:
-            hint = "j/k:attention  Enter:jump  PgUp/PgDn:scroll  w:window  r:refresh  0-6/Tab:view  q:quit"
+            hint = "j/k:attention  Enter:jump  a:ack  PgUp/PgDn:scroll  w:window  r:refresh  0-6/Tab:view  q:quit"
         elif width >= 58:
-            hint = "j/k:attn Enter:jump PgDn:scroll w:win r:ref 0-6:tab q:quit"
+            hint = "j/k:attn Enter:jump a:ack PgDn:scroll w:win r:ref 0-6:tab q:quit"
         else:
-            hint = "j/k Enter PgDn w r 0-6 q"
+            hint = "j/k Enter a w r 0-6 q"
     elif state.active_tab == "beads":
         if width >= 96:
             hint = "j/k:nav  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  0-6/Tab:view  q:quit"
@@ -1714,6 +1715,14 @@ def handle_key(
         elif k == "e" and attention:
             item = attention[max(0, min(state.dash_selected, len(attention) - 1))]
             _toggle_attention_expand(state, item)
+        elif k == "a" and attention:
+            item = attention[max(0, min(state.dash_selected, len(attention) - 1))]
+            if item.kind == "alert":
+                state.pending_alert_action = ("ack", item.target_id)
+                state.status_message = f"Queued ack for {item.target_id}..."
+                actions.add("alert_action")
+            else:
+                state.status_message = f"Cannot ack {item.kind} item (select an alert)"
         return (False, actions)
 
     if state.active_tab == "stats":
@@ -1991,6 +2000,37 @@ def _sync_terminal_size(
     return (cur_h, cur_w)
 
 
+def execute_alert_action(
+    verb: str,
+    alert_id: str,
+    *,
+    ledger_factory: Callable[[], FactoryLedger] | None,
+    remote_alert_action_fn: Callable[[str, str, str], str] | None = None,
+) -> tuple[bool, str]:
+    """Execute a local or remote alert action (currently `ack`) and return `(changed, status_message)`."""
+    if verb != "ack":
+        return (False, f"Unsupported alert action: {verb}")
+    remote_machine, raw_alert_id = split_machine_key(alert_id)
+    if remote_machine:
+        if remote_alert_action_fn is None:
+            return (False, f"Remote ack unavailable for {alert_id}")
+        msg = remote_alert_action_fn(remote_machine, verb, raw_alert_id)
+        return (True, msg)
+    if ledger_factory is None:
+        return (False, "ack unavailable (no ledger)")
+    ledger = ledger_factory()
+    if ledger.read_only:
+        return (False, "ack unavailable (read-only mode)")
+    open_before = ledger.list_alerts(open_only=True)
+    matched_keys = [a.dedupe_key for a in open_before if a.alert_id == raw_alert_id and a.dedupe_key]
+    count = ledger.resolve_alerts(alert_id=raw_alert_id, resolved_by="manual_ack")
+    for dkey in matched_keys:
+        ledger.resolve_proactive_proposals(dedupe_key=dkey, status="dismissed")
+    if count:
+        return (True, f"Acked {raw_alert_id}")
+    return (False, f"Alert {raw_alert_id} already resolved")
+
+
 def run_hq_tui(
     collect_beads_fn: Callable[[], dict[str, Any]] | None,
     *,
@@ -2013,6 +2053,7 @@ def run_hq_tui(
     ceo_status_fn: Callable[[], tuple[bool, str]] | None = None,
     fleet_snapshots_fn: Callable[[], list[RemoteHostSnapshot]] | None = None,
     remote_release_action_fn: Callable[[str, str, str], str] | None = None,
+    remote_alert_action_fn: Callable[[str, str, str], str] | None = None,
     max_lanes: int = DEFAULT_MAX_LANES,
     is_master: bool = False,
     watch_tick_fn: Callable[[], dict[str, Any] | None] | None = None,
@@ -2235,8 +2276,30 @@ def run_hq_tui(
                     ]
                     pending_rel_act = state.pending_release_action
                     state.pending_release_action = None
+                    pending_alert_act = state.pending_alert_action
+                    state.pending_alert_action = None
                     since_spec = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
                     skills_source = state.skills_source_filter
+
+                if pending_alert_act is not None:
+                    verb, alert_id = pending_alert_act
+                    try:
+                        changed, msg = execute_alert_action(
+                            verb,
+                            alert_id,
+                            ledger_factory=ledger_factory,
+                            remote_alert_action_fn=remote_alert_action_fn,
+                        )
+                        with state_lock:
+                            if changed:
+                                state.open_alerts = [a for a in state.open_alerts if a.alert_id != alert_id]
+                                state.expanded_attention.discard(f"alert:{alert_id}")
+                            state.status_message = msg
+                        if changed:
+                            force_refresh.set()
+                    except Exception as exc:
+                        with state_lock:
+                            state.status_message = f"{verb} failed: {exc}"
 
                 if pending_rel_act is not None and ledger_factory is not None:
                     verb, rel_id = pending_rel_act
