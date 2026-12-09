@@ -2964,6 +2964,137 @@ class TestHqTui(unittest.TestCase):
             for title in ("PIPELINE STATS", "STAGE TIMINGS", "BREAKDOWN · PIPELINE_VERSION", "FAILED & BLOCKED", "AGENT TASKS", "TOKEN USAGE BY MODEL", "PIPELINE VERSIONS", "A/B EXPERIMENTS", "ADVISOR"):
                 self.assertIn(title, seg_text)
 
+    def test_lanes_tab_sort_filter_repo_search_and_scroll(self) -> None:
+        from dataclasses import replace
+
+        state = self._sample_state()
+        base_lane = state.lanes[0]
+        now = 1_700_000_200.0
+        extra_lanes = []
+        for idx in range(10):
+            st = "NEEDS_USER" if idx == 0 else ("DONE" if idx == 9 else "RUNNING")
+            repo = "dotfiles" if idx % 2 == 0 else "infra"
+            extra_lanes.append(
+                replace(
+                    base_lane,
+                    lane_id=f"lane-{idx:02d}",
+                    issue_id=f"iss-{idx:02d}",
+                    repo_name=repo,
+                    repo_root=f"/tmp/{repo}",
+                    worktree_path=f"/tmp/wt-{idx:02d}",
+                    branch=f"factory/iss-{idx:02d}",
+                    stage="implement" if st != "DONE" else "done",
+                    status=st,
+                    repair_rounds=idx % 3,
+                    created_at=now - (idx * 60),
+                    updated_at=now - (idx * 10),
+                    orch_pane=f"p-orch-{idx}" if idx == 1 else "",
+                )
+            )
+        state.lanes = extra_lanes
+        state.agent_statuses = {"p-orch-1": "working"}
+        state.active_tab = "lanes"
+        frame = render_hq_tui_frame(state, 120, 12)
+        body_txt = "\n".join(ln.text for ln in frame)
+        self.assertIn(f"WORKDAY AGENT FACTORY (9/{state.max_lanes} active)", body_txt)
+        self.assertIn("▲ Needs you", body_txt)
+        self.assertIn("● Working", body_txt)
+        self.assertIn("Filter:all [f]", body_txt)
+        self.assertIn("Sort:urgency [s]", body_txt)
+
+        for _ in range(8):
+            handle_key(state, "j")
+        scrolled_frame = render_hq_tui_frame(state, 120, 12)
+        self.assertGreater(state.lanes_scroll, 0)
+        self.assertIn("/10", scrolled_frame[2].text)
+
+        handle_key(state, "f")
+        self.assertEqual(state.lanes_filter, "active")
+        handle_key(state, "f")
+        self.assertEqual(state.lanes_filter, "attention")
+        attn_frame = render_hq_tui_frame(state, 120, 12)
+        self.assertIn("lane-00", "\n".join(ln.text for ln in attn_frame))
+        self.assertNotIn("lane-09", "\n".join(ln.text for ln in attn_frame))
+
+        handle_key(state, "c")
+        self.assertEqual(state.lanes_filter, "all")
+        handle_key(state, "s")
+        self.assertEqual(state.lanes_sort_index, 1)
+        handle_key(state, "R")
+        self.assertEqual(state.lanes_repo_filter, "dotfiles")
+        handle_key(state, "/")
+        self.assertTrue(state.lanes_search_mode)
+        for ch in "lane-04":
+            handle_key(state, ch)
+        handle_key(state, "\n")
+        self.assertFalse(state.lanes_search_mode)
+        search_frame = render_hq_tui_frame(state, 120, 12)
+        self.assertIn("lane-04", "\n".join(ln.text for ln in search_frame))
+        handle_key(state, "\x1b")
+        self.assertEqual(state.lanes_search_query, "")
+        self.assertIsNone(state.lanes_repo_filter)
+
+    def test_run_hq_tui_watch_ctx_propagates_ceo_status(self) -> None:
+        from unittest.mock import patch
+        from lib import hq_tui
+
+        captured_frames: list[str] = []
+
+        class FakeScreen:
+            def __init__(self) -> None:
+                self._polls = 0
+
+            def keypad(self, _flag: bool) -> None:
+                pass
+
+            def timeout(self, _ms: int) -> None:
+                pass
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return (24, 120)
+
+            def erase(self) -> None:
+                captured_frames.append("")
+
+            def clear(self) -> None:
+                pass
+
+            def addnstr(self, _row: int, _col: int, text: str, _n: int, _attr: int = 0) -> None:
+                if captured_frames:
+                    captured_frames[-1] += text + "\n"
+
+            def refresh(self) -> None:
+                pass
+
+            def getch(self) -> int:
+                self._polls += 1
+                if self._polls >= 5:
+                    return ord("q")
+                time.sleep(0.05)
+                return -1
+
+        import time
+
+        def _fake_wrapper(fn: Any) -> None:
+            fn(FakeScreen())
+
+        with patch.object(hq_tui.curses, "wrapper", side_effect=_fake_wrapper), patch.object(
+            hq_tui.curses, "curs_set", side_effect=hq_tui.curses.error()
+        ), patch.object(hq_tui, "_init_color_attrs", return_value={}):
+            outcome = hq_tui.run_hq_tui(
+                None,
+                initial_tab="dash",
+                interval=0.1,
+                ceo_status_fn=lambda: (False, "stale fallback"),
+                watch_tick_fn=lambda: {
+                    "agent_statuses": {"p-ceo": "blocked"},
+                    "ceo_status": (True, "CEO awaiting approval"),
+                },
+            )
+        self.assertEqual(outcome, "quit")
+        combined = "\n".join(captured_frames)
+        self.assertIn("CEO awaiting approval", combined)
+
 
 class TestHqDashboard(unittest.TestCase):
     def _make_lane(
@@ -3402,6 +3533,73 @@ class TestResponsiveBoard(unittest.TestCase):
                 clamped = board.splitlines()[: max(1, term_lines)]
                 self.assertLessEqual(len(clamped), term_lines)
                 self.assertTrue(clamped[0].startswith("=== WORKDAY AGENT FACTORY"))
+
+    def test_render_board_intuitive_statuses_sort_filter_and_offset(self) -> None:
+        import time
+        from lib.dashboard import describe_lane_status, filter_and_sort_lanes, summarize_lane_statuses
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            ctl = FactoryController(ledger=ledger, herdr=FakeHerdr(), dry_run=True)
+            now = time.time()
+            for idx, (st, stage, blocker) in enumerate(
+                [
+                    ("RUN", "implement", ""),
+                    ("NEEDS_USER", "review", "confirm merge"),
+                    ("DONE", "done", "cleanup_hold: dirty"),
+                    ("DONE", "done", ""),
+                    ("CLEANED", "done", ""),
+                ]
+            ):
+                lane_id = f"lane-{idx}"
+                ledger.create_lane(
+                    lane_id=lane_id,
+                    issue_id=f"iss-{idx}",
+                    repo_root=tmp,
+                    repo_name="dotfiles",
+                    worktree_path=tmp,
+                    branch=f"factory/iss-{idx}",
+                    base_branch="main",
+                    base_sha="abc1234",
+                    delivery_mode="deliver",
+                    delivery_style="local_squash_no_ci",
+                    lane_count=2,
+                    builder_model="gemini-4-hydrogen-medium",
+                )
+                ledger.update_lane(
+                    lane_id,
+                    stage=stage,
+                    status=st,
+                    blocker_summary=blocker,
+                    orch_pane="p-orch-0" if idx == 0 else "",
+                    build_pane="p-build-0" if idx == 0 else "",
+                )
+
+            statuses = {"p-orch-0": "working", "p-build-0": "idle"}
+            board = ctl.render_board(width=120, agent_statuses=statuses)
+            self.assertIn("▲ Needs you", board)
+            self.assertIn("▲ Cleanup hold", board)
+            self.assertIn("● Working", board)
+            self.assertIn("✓ Ready", board)
+            self.assertIn("●○", board)
+
+            offset_board = ctl.render_board(width=120, max_rows=2, offset=1, agent_statuses=statuses)
+            self.assertIn("... +2 more (offset 1/5)", offset_board)
+
+            attn_board = ctl.render_board(width=120, filter_mode="attention", agent_statuses=statuses)
+            self.assertIn("lane-1", attn_board)
+            self.assertIn("lane-2", attn_board)
+            self.assertNotIn("lane-4", attn_board)
+
+            all_lanes = ctl.ledger.list_lanes(active_only=False)
+            summary = summarize_lane_statuses(all_lanes, agent_statuses=statuses, now=now)
+            self.assertEqual(summary["attention"], 2)
+            self.assertEqual(summary["working"], 1)
+            self.assertEqual(summary["ready"], 1)
+            self.assertEqual(summary["done"], 2)
+            sorted_lanes = filter_and_sort_lanes(all_lanes, sort_by="lane", agent_statuses=statuses, now=now)
+            self.assertEqual([ln.lane_id for ln in sorted_lanes], [f"lane-{i}" for i in range(5)])
+            self.assertEqual(describe_lane_status(all_lanes[0], agent_statuses=statuses, now=now).code, "working")
 
 
 class TestLedgerMigrationsAndTelemetry(unittest.TestCase):

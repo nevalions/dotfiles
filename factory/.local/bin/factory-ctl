@@ -76,7 +76,7 @@ from lib.controller import (  # noqa: E402
     is_watch_running,
     release_watch_lock,
 )
-from lib.dashboard import summarize_blocked_pane_output  # noqa: E402
+from lib.dashboard import LANE_FILTER_MODES, LANE_SORT_MODES, summarize_blocked_pane_output  # noqa: E402
 from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
 from lib.fleet import (  # noqa: E402
     FleetConfig,
@@ -461,7 +461,13 @@ def cmd_status(args: argparse.Namespace) -> int:
             payload["fleet"] = [snap.summary_dict() for snap in ctl._fleet_snapshots]
         print(json.dumps(payload, indent=2))
     else:
-        print(ctl.render_board())
+        print(
+            ctl.render_board(
+                sort_by=getattr(args, "sort", "urgency"),
+                filter_mode=getattr(args, "filter", "all"),
+                agent_statuses=_herdr_agent_statuses(backend=getattr(args, "backend", None)),
+            )
+        )
     return 0
 
 
@@ -482,10 +488,13 @@ def _source_fingerprint() -> tuple[tuple[str, int], ...]:
 
 def cmd_watch(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
+    sort_by = getattr(args, "sort", "urgency")
+    filter_mode = getattr(args, "filter", "all")
+    backend = getattr(args, "backend", None)
     if args.once:
         ctl.process_all()
         if not args.quiet:
-            print(ctl.render_board())
+            print(ctl.render_board(sort_by=sort_by, filter_mode=filter_mode, agent_statuses=_herdr_agent_statuses(backend=backend)))
         return 0
 
     initial_fp = _source_fingerprint()
@@ -530,19 +539,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             else:
                 stop.wait(args.interval)
 
-    prev_sigwinch = None
-    install_sigwinch = hasattr(signal, "SIGWINCH") and threading.current_thread() is threading.main_thread()
-    if install_sigwinch:
-        prev_sigwinch = signal.getsignal(signal.SIGWINCH)
-
-        def _on_sigwinch(_signum: int, _frame: object) -> None:
-            resized.set()
-            wake.set()
-
-        signal.signal(signal.SIGWINCH, _on_sigwinch)
-
     thread: threading.Thread | None = None
-    last_process_ts: float | None = None
     watch_fd = acquire_watch_lock(ctl.ledger.db_path)
 
     def _ensure_sub_loop() -> None:
@@ -555,6 +552,85 @@ def cmd_watch(args: argparse.Namespace) -> int:
         _ensure_sub_loop()
 
     emit_self_resume([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], cwd=os.getcwd())
+
+    interactive_tui = sys.stdout.isatty() and sys.stdin.isatty() and not args.quiet and not getattr(args, "plain", False)
+    if interactive_tui:
+        db_path = Path(args.db) if getattr(args, "db", None) else None
+        hooks = _make_hq_tui_hooks(args)
+
+        def _collect_beads() -> dict:
+            return collect_local_beads(_resolve_beads_watch_repos(args))
+
+        def _watch_tick() -> dict[str, Any]:
+            nonlocal watch_fd
+            if watch_fd is None:
+                watch_fd = acquire_watch_lock(ctl.ledger.db_path)
+                if watch_fd is not None:
+                    _ensure_sub_loop()
+            if watch_fd is not None:
+                ctl.process_all()
+            try:
+                statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend)
+                ceo_status = (ceo_blocked, ceo_detail)
+            except Exception:
+                statuses = None
+                ceo_status = None
+            return {
+                "agent_statuses": statuses,
+                "ceo_status": ceo_status,
+                "fleet_snapshots": list(ctl._fleet_snapshots) if ctl._fleet_snapshots else None,
+            }
+
+        entered_plain = False
+        try:
+            outcome = run_hq_tui(
+                _collect_beads,
+                fetch_bead_detail_fn=hooks["fetch_bead_detail_fn"],
+                ledger_factory=lambda: FactoryLedger(db_path=db_path),
+                active_gates_fn=load_gate_modes,
+                interval=args.interval,
+                limit=getattr(args, "limit", None),
+                source_fingerprint_fn=_source_fingerprint,
+                initial_tab=getattr(args, "tab", "lanes"),
+                initial_lanes_filter=filter_mode,
+                initial_lanes_sort=sort_by,
+                agent_statuses_fn=hooks["agent_statuses_fn"],
+                ceo_status_fn=hooks["ceo_status_fn"],
+                fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
+                remote_release_action_fn=hooks["remote_release_action_fn"],
+                max_lanes=hooks["max_lanes"],
+                is_master=bool(hooks["is_master"]),
+                watch_tick_fn=_watch_tick,
+                watch_wake_event=wake,
+                beads_interval=max(30.0, float(args.interval) * 6.0),
+            )
+            stop.set()
+            release_watch_lock(ctl.ledger.db_path, watch_fd)
+            watch_fd = None
+            if outcome == "reload":
+                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+            clear_self_resume()
+            return 0
+        except curses.error:
+            entered_plain = True
+        finally:
+            if not entered_plain and watch_fd is not None:
+                stop.set()
+                release_watch_lock(ctl.ledger.db_path, watch_fd)
+                watch_fd = None
+
+    prev_sigwinch = None
+    install_sigwinch = hasattr(signal, "SIGWINCH") and threading.current_thread() is threading.main_thread()
+    if install_sigwinch:
+        prev_sigwinch = signal.getsignal(signal.SIGWINCH)
+
+        def _on_sigwinch(_signum: int, _frame: object) -> None:
+            resized.set()
+            wake.set()
+
+        signal.signal(signal.SIGWINCH, _on_sigwinch)
+
+    last_process_ts: float | None = None
     clean_exit = False
     try:
         while not stop.is_set():
@@ -581,15 +657,22 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 ctl.process_all()
                 last_process_ts = time.monotonic()
             if not args.quiet:
+                statuses = _herdr_agent_statuses(backend=backend)
                 if sys.stdout.isatty():
                     term = _live_terminal_size((120, 24))
                     header_lines = 8 if ctl._fleet_snapshots else 7
-                    board = ctl.render_board(width=term.columns, max_rows=max(1, term.lines - header_lines))
+                    board = ctl.render_board(
+                        width=term.columns,
+                        max_rows=max(1, term.lines - header_lines),
+                        sort_by=sort_by,
+                        filter_mode=filter_mode,
+                        agent_statuses=statuses,
+                    )
                     clamped_board = "\n".join(board.splitlines()[: max(1, term.lines)])
                     sys.stdout.write("\033[2J\033[H" + clamped_board)
                     sys.stdout.flush()
                 else:
-                    print(ctl.render_board(), flush=True)
+                    print(ctl.render_board(sort_by=sort_by, filter_mode=filter_mode, agent_statuses=statuses), flush=True)
             wake.wait(timeout=args.interval)
         clean_exit = True
     except KeyboardInterrupt:
@@ -2761,6 +2844,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true")
     p_st.add_argument("--active-only", action="store_true")
     p_st.add_argument("--local", action="store_true", help="Only show local host lanes (skip fleet polling on Master HQ)")
+    p_st.add_argument("--sort", choices=LANE_SORT_MODES, default="urgency", help="Sort order for lanes")
+    p_st.add_argument("--filter", choices=LANE_FILTER_MODES, default="all", help="Filter lanes by status bucket")
     p_st.set_defaults(func=cmd_status)
 
     p_prog = sub.add_parser(
@@ -2786,6 +2871,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wa.add_argument("--once", action="store_true", help="Process one tick and exit")
     p_wa.add_argument("--interval", type=float, default=5.0)
     p_wa.add_argument("--quiet", action="store_true")
+    p_wa.add_argument("--plain", action="store_true", help="Force legacy plain ANSI loop instead of interactive curses TUI")
+    p_wa.add_argument("--sort", choices=LANE_SORT_MODES, default="urgency", help="Sort order for lanes")
+    p_wa.add_argument("--filter", choices=LANE_FILTER_MODES, default="all", help="Filter lanes by status bucket")
+    p_wa.add_argument("--tab", choices=HQ_TABS, default="lanes", help="Initial interactive tab (default: lanes)")
+    p_wa.add_argument("--limit", type=int, default=None, help="Maximum rows to display (0 for unlimited)")
     p_wa.set_defaults(func=cmd_watch)
 
     p_bw = sub.add_parser("beads-watch", help="Interactive HQ TUI (Dash / Beads / Stats / Lanes / Graphs / Releases) and read-only beads tracker")

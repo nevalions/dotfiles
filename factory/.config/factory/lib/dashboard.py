@@ -19,14 +19,20 @@ from .tui_kit import DashLine, Segment, clamp_segments, kpi_tiles, line_text, me
 __all__ = [
     "AttentionItem",
     "DashboardFrame",
+    "LANE_FILTER_MODES",
+    "LANE_SORT_MODES",
+    "LaneStatusMeta",
     "attention_key",
     "clamp_segments",
     "collect_attention",
+    "describe_lane_status",
+    "filter_and_sort_lanes",
     "line_text",
     "pad_segments",
     "render_dashboard",
     "summarize_blocked_pane_output",
     "summarize_event",
+    "summarize_lane_statuses",
 ]
 
 PIPELINE_STAGES: tuple[str, ...] = ("plan", "implement", "review", "deliver", "closeout")
@@ -44,6 +50,185 @@ RELEASE_SETTLED: frozenset[str] = frozenset({"ci_green", "deployed", "skipped"})
 TWO_COLUMN_MIN_WIDTH = 120
 MAX_ATTENTION_ROWS = 6
 _PANE_GLYPHS: dict[str, str] = {"working": "●", "idle": "○", "blocked": "!", "done": "✓"}
+LANE_SORT_MODES: tuple[str, ...] = ("urgency", "updated", "created", "stage", "elapsed", "lane")
+LANE_FILTER_MODES: tuple[str, ...] = ("all", "active", "attention", "running", "done")
+
+
+@dataclass(frozen=True)
+class LaneStatusMeta:
+    """Human-readable status metadata for a factory lane."""
+
+    code: str
+    label: str
+    short: str
+    icon: str
+    tone: str
+    tui_style: str
+    urgency: int
+    bucket: str
+
+
+def describe_lane_status(
+    lane: LaneRecord,
+    *,
+    progress: ProgressSnapshot | None = None,
+    agent_statuses: Mapping[str, str] | None = None,
+    panes: Sequence[tuple[str, str]] | None = None,
+    now: float | None = None,
+) -> LaneStatusMeta:
+    """Map raw lane status, live pane states, and progress into an intuitive status."""
+    ref_now = time.time() if now is None else now
+    raw = str(lane.status or "").strip().upper()
+    pane_list = list(panes) if panes is not None else (lane_pane_statuses(lane, agent_statuses) if agent_statuses is not None else [])
+    pane_states = [st for _role, st in pane_list]
+
+    if raw == "AWAIT_INTAKE":
+        return LaneStatusMeta("needs_intake", "Needs intake", "intake", "▲", "alert", "error", 0, "attention")
+    if raw == "NEEDS_USER":
+        return LaneStatusMeta("needs_user", "Needs you", "user", "▲", "alert", "error", 0, "attention")
+    if raw in ("RUN", "RUNNING") and "blocked" in pane_states:
+        return LaneStatusMeta("pane_blocked", "Pane blocked", "blocked", "▲", "alert", "error", 0, "attention")
+    if raw == "BLOCKED_LANE" or "BLOCK" in raw or "FAIL" in raw:
+        return LaneStatusMeta("blocked", "Blocked", "blocked", "▲", "alert", "error", 0, "attention")
+    if raw == "DONE" and is_cleanup_hold(lane):
+        return LaneStatusMeta("cleanup_hold", "Cleanup hold", "hold", "▲", "alert", "error", 0, "attention")
+    if raw in ("RUN", "RUNNING") and progress is not None and progress.is_failed:
+        return LaneStatusMeta("failed", "Failed", "failed", "▲", "alert", "error", 0, "attention")
+    if raw == "NEEDS_CEO":
+        return LaneStatusMeta("needs_ceo", "Needs CEO", "ceo", "▲", "warn", "warn", 1, "waiting")
+    if raw == "WAIT_WIKI_LOCK":
+        return LaneStatusMeta("wiki_wait", "Wiki wait", "wiki", "⏱", "warn", "warn", 1, "waiting")
+    if raw in ("RUN", "RUNNING") and progress is not None and progress.is_stalled(now=ref_now):
+        return LaneStatusMeta("stalled", "Stalled", "stalled", "⏱", "warn", "warn", 1, "waiting")
+    if raw == "DONE":
+        return LaneStatusMeta("ready", "Ready", "ready", "✓", "ok", "accent", 3, "done")
+    if raw == "CLEANED":
+        return LaneStatusMeta("cleaned", "Cleaned", "cleaned", "·", "idle", "muted", 4, "done")
+    if raw == "CANCELLED":
+        return LaneStatusMeta("cancelled", "Cancelled", "cancel", "×", "idle", "muted", 4, "done")
+    if raw in ("RUN", "RUNNING"):
+        if "working" in pane_states:
+            return LaneStatusMeta("working", "Working", "working", "●", "working", "accent", 2, "running")
+        if pane_states:
+            return LaneStatusMeta("idle", "Idle", "idle", "○", "info", "header", 2, "running")
+        return LaneStatusMeta("running", "Running", "running", "●", "working", "accent", 2, "running")
+    if is_lane_active(lane):
+        return LaneStatusMeta("running", raw.title() or "Running", "running", "●", "info", "normal", 2, "running")
+    return LaneStatusMeta("done", raw.title() or "Done", "done", "·", "idle", "muted", 4, "done")
+
+
+def summarize_lane_statuses(
+    lanes: Sequence[LaneRecord],
+    *,
+    progress: Mapping[str, ProgressSnapshot] | None = None,
+    agent_statuses: Mapping[str, str] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Summarize intuitive lane status counts and active stage occupancy."""
+    ref_now = time.time() if now is None else now
+    prog_map = progress or {}
+    counts: dict[str, Any] = {
+        "total": len(lanes),
+        "active": 0,
+        "attention": 0,
+        "waiting": 0,
+        "working": 0,
+        "idle": 0,
+        "ready": 0,
+        "done": 0,
+        "stage_occupancy": {st: 0 for st in PIPELINE_STAGES},
+    }
+    for ln in lanes:
+        if is_lane_active(ln):
+            counts["active"] += 1
+            if ln.stage in counts["stage_occupancy"]:
+                counts["stage_occupancy"][ln.stage] += 1
+        meta = describe_lane_status(ln, progress=prog_map.get(ln.lane_id), agent_statuses=agent_statuses, now=ref_now)
+        if meta.bucket == "attention":
+            counts["attention"] += 1
+        elif meta.bucket == "waiting":
+            counts["waiting"] += 1
+        elif meta.bucket == "running":
+            if meta.code == "idle":
+                counts["idle"] += 1
+            else:
+                counts["working"] += 1
+        elif meta.bucket == "done":
+            counts["done"] += 1
+            if meta.code == "ready":
+                counts["ready"] += 1
+    return counts
+
+
+def filter_and_sort_lanes(
+    lanes: Sequence[LaneRecord],
+    *,
+    filter_mode: str = "all",
+    sort_by: str = "urgency",
+    search_query: str = "",
+    repo_filter: str | None = None,
+    progress: Mapping[str, ProgressSnapshot] | None = None,
+    agent_statuses: Mapping[str, str] | None = None,
+    now: float | None = None,
+) -> list[LaneRecord]:
+    """Filter and sort lanes using shared watcher filter/sort semantics."""
+    ref_now = time.time() if now is None else now
+    prog_map = progress or {}
+    mode = filter_mode if filter_mode in LANE_FILTER_MODES else "all"
+    sort_key_name = sort_by if sort_by in LANE_SORT_MODES else "urgency"
+    q = search_query.strip().lower()
+
+    meta_cache: dict[str, LaneStatusMeta] = {}
+    filtered: list[LaneRecord] = []
+    for ln in lanes:
+        if repo_filter and ln.repo_name != repo_filter:
+            continue
+        meta = describe_lane_status(ln, progress=prog_map.get(ln.lane_id), agent_statuses=agent_statuses, now=ref_now)
+        if mode == "active" and not is_lane_active(ln):
+            continue
+        if mode == "attention" and meta.bucket != "attention":
+            continue
+        if mode == "running" and meta.bucket != "running":
+            continue
+        if mode == "done" and meta.bucket != "done":
+            continue
+        if q:
+            haystack = " ".join(
+                str(part or "")
+                for part in (
+                    ln.lane_id,
+                    ln.issue_id,
+                    ln.repo_name,
+                    ln.stage,
+                    ln.status,
+                    meta.label,
+                    ln.builder_model,
+                    ln.blocker_summary,
+                    ln.branch,
+                )
+            ).lower()
+            if q not in haystack:
+                continue
+        meta_cache[ln.lane_id] = meta
+        filtered.append(ln)
+
+    def _key(ln: LaneRecord) -> tuple[Any, ...]:
+        meta = meta_cache[ln.lane_id]
+        if sort_key_name == "updated":
+            return (not is_lane_active(ln), -ln.updated_at, ln.lane_id)
+        if sort_key_name == "created":
+            return (-ln.created_at, ln.lane_id)
+        if sort_key_name == "stage":
+            st_idx = PIPELINE_STAGES.index(ln.stage) if ln.stage in PIPELINE_STAGES else 99
+            return (st_idx, meta.urgency, -ln.created_at, ln.lane_id)
+        if sort_key_name == "elapsed":
+            elapsed = (ln.completed_at or ref_now) - ln.created_at
+            return (not is_lane_active(ln), -elapsed, ln.lane_id)
+        if sort_key_name == "lane":
+            return (ln.lane_id.lower(), -ln.created_at)
+        return (meta.urgency, -ln.created_at, ln.lane_id)
+
+    return sorted(filtered, key=_key)
 
 
 @dataclass(frozen=True)
@@ -540,8 +725,9 @@ def _pipeline_section(
         segs: list[Segment] = [(f" {ln.lane_id[:id_w]:<{id_w}} ", row_style)]
         segs.extend(_stage_track(ln.stage))
         segs.append((f" {STAGE_SHORT.get(ln.stage, ln.stage[:5]):<5} ", "header"))
-        status_style = "normal" if ln.status == "RUN" else row_style if row_style != "normal" else "warn"
-        segs.append((f"{ln.status[:12]:<12} ", status_style))
+        meta = describe_lane_status(ln, progress=progress.get(ln.lane_id), agent_statuses=agent_statuses, now=now)
+        status_text = f"{meta.icon} {meta.label}"
+        segs.append((f"{status_text[:14]:<14} ", meta.tui_style))
         segs.append((f"R{ln.repair_rounds} {elapsed:>4} ", "muted"))
         if width >= 66:
             segs.append((f"{format_epoch_timestamp(ln.created_at, tz=tz, compact=True)} ", "muted"))

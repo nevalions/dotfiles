@@ -529,3 +529,73 @@ test("proxied hq_machine routes master alerts, snooze, and releases to Master HQ
   assert.deepEqual(deployCalls[0].args, ["--on", "bay-claw", "release", "deploy", "rel-1"]);
   assert.deepEqual(deployCalls[1].args, ["--on", "archlinux", "release", "deploy", "rel-9"]);
 });
+
+test("laneStatusMeta and lanesView provide intuitive statuses, summary pills, filters, and sorts", async () => {
+  const { laneStatusMeta, sortAndFilterLanes, summarizeLanes } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
+  const c = { alert: "#f38ba8", warn: "#f9e2af", ok: "#a6e3a1", info: "#89b4fa", working: "#89b4fa", idle: "#6c7086" };
+  const nowSec = 1700000500;
+  const lanes = [
+    { lane_id: "l-user", repo_name: "dotfiles", branch: "b1", stage: "review", status: "NEEDS_USER", active: true, created_at: nowSec - 100, updated_at: nowSec - 20, panes: [] },
+    { lane_id: "l-work", repo_name: "dotfiles", branch: "b2", stage: "implement", status: "RUN", active: true, created_at: nowSec - 50, updated_at: nowSec - 5, panes: [{ role: "orch", status: "working" }] },
+    { lane_id: "l-idle", repo_name: "infra", branch: "b3", stage: "plan", status: "RUNNING", active: true, created_at: nowSec - 200, updated_at: nowSec - 30, panes: [{ role: "orch", status: "idle" }] },
+    { lane_id: "l-stall", repo_name: "infra", branch: "b4", stage: "deliver", status: "RUN", active: true, created_at: nowSec - 400, updated_at: nowSec - 300, panes: [], progress: { is_stalled: true, is_failed: false } },
+    { lane_id: "l-hold", repo_name: "dotfiles", branch: "b5", stage: "done", status: "DONE", active: false, blocker_summary: "cleanup_hold: dirty", created_at: nowSec - 500, updated_at: nowSec - 400, panes: [] },
+    { lane_id: "l-ready", repo_name: "dotfiles", branch: "b6", stage: "done", status: "DONE", active: false, created_at: nowSec - 600, updated_at: nowSec - 500, panes: [] },
+    { lane_id: "l-clean", repo_name: "infra", branch: "b7", stage: "done", status: "CLEANED", active: false, created_at: nowSec - 700, updated_at: nowSec - 600, panes: [] },
+  ];
+
+  assert.equal(laneStatusMeta(lanes[0], c, nowSec).label, "Needs you");
+  assert.equal(laneStatusMeta(lanes[1], c, nowSec).label, "Working");
+  assert.equal(laneStatusMeta(lanes[2], c, nowSec).label, "Idle");
+  assert.equal(laneStatusMeta(lanes[3], c, nowSec).label, "Stalled");
+  assert.equal(laneStatusMeta(lanes[4], c, nowSec).label, "Cleanup hold");
+  assert.equal(laneStatusMeta(lanes[5], c, nowSec).label, "Ready");
+  assert.equal(laneStatusMeta(lanes[6], c, nowSec).label, "Cleaned");
+
+  const summary = summarizeLanes(lanes, c, nowSec);
+  assert.equal(summary.active, 4);
+  assert.equal(summary.attention, 2);
+  assert.equal(summary.waiting, 1);
+  assert.equal(summary.working, 1);
+  assert.equal(summary.idle, 1);
+  assert.equal(summary.ready, 1);
+
+  const attnOnly = sortAndFilterLanes(lanes, { filter: "attention", sort: "lane", c, nowSec });
+  assert.deepEqual(attnOnly.map((l) => l.lane_id), ["l-hold", "l-user"]);
+
+  const watcherSnap = {
+    schema: 1,
+    generated_at: nowSec,
+    max_lanes: 6,
+    ceo: { blocked: false, detail: "" },
+    kpis: { active_lanes: 4, max_lanes: 6 },
+    attention: [],
+    pipeline: { stages: ["plan", "implement", "review", "deliver", "closeout"], occupancy: { plan: 1, implement: 1, review: 1, deliver: 1, closeout: 0 } },
+    lanes,
+    releases: [],
+    beads: { issues: [], status_counts: {}, errors: {} },
+    events: [],
+    alerts: [],
+    wiki_lock: null,
+    wiki_queue: { pending: 0, pending_relay: 0, failed: 2 },
+    gates: {},
+    fleet: [],
+    errors: {},
+  };
+  const { view, cx } = await boot(watcherSnap);
+  view.setTab("lanes");
+  const out = text(view.render(cx)[ELEMENT]);
+  assert.match(out, /4\/6 active/);
+  assert.match(out, /▲ 2 attention/);
+  assert.match(out, /⏱ 1 waiting/);
+  assert.match(out, /● 1 working/);
+  assert.match(out, /○ 1 idle/);
+  assert.match(out, /✓ 1 ready/);
+  assert.match(out, /wiki queue: 2 failed/);
+  assert.equal(view.lanesAll, false);
+  view.lanesAll = true;
+  assert.equal(view.lanesFilter, "all");
+  const allOut = text(view.render(cx)[ELEMENT]);
+  assert.match(allOut, /✓ Ready/);
+  assert.match(allOut, /· Cleaned/);
+});

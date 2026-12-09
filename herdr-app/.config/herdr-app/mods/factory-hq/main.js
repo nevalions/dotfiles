@@ -18,6 +18,8 @@ const STAGE_SHORT = { plan: "plan", implement: "impl", review: "rev", deliver: "
 const RELEASE_FAILED = new Set(["ci_failed", "deploy_failed", "rollout_failed"]);
 const RELEASE_SETTLED = new Set(["ci_green", "deployed", "skipped"]);
 const LANE_TERMINAL = new Set(["DONE", "CLEANED", "CANCELLED"]);
+const LANE_FILTERS = ["active", "attention", "running", "done", "all"];
+const LANE_SORTS = ["urgency", "updated", "created", "stage", "elapsed", "lane"];
 const BEAD_STATUSES = ["all", "open", "in_progress", "blocked", "closed"];
 
 function palette(t) {
@@ -112,14 +114,134 @@ function releaseTone(status, c) {
   return c.info;
 }
 
+function isCleanupHold(blocker) {
+  return String(blocker ?? "").toLowerCase().includes("cleanup_hold:");
+}
+
+function isProgressStalled(prog, nowSec = Date.now() / 1000) {
+  if (!prog) return false;
+  if (prog.is_stalled !== undefined && prog.is_stalled !== null) return Boolean(prog.is_stalled);
+  const updated = num(prog.updated_at, 0);
+  const ttl = num(prog.heartbeat_ttl_s, 0);
+  return updated > 0 && ttl > 0 && nowSec - updated > ttl;
+}
+
+export function laneStatusMeta(lane, c, nowSec = Date.now() / 1000) {
+  const raw = String(lane?.status ?? "").trim().toUpperCase();
+  const paneList = Array.isArray(lane?.panes) ? lane.panes : [];
+  const paneStates = paneList.map((p) => String(p?.status ?? "").trim().toLowerCase()).filter(Boolean);
+  const prog = lane?.progress ?? null;
+  const toneColor = (tone) => c?.[tone] ?? c?.info ?? "#89b4fa";
+  const make = (code, label, short, icon, tone, urgency, bucket) => ({
+    code,
+    label,
+    short,
+    icon,
+    tone,
+    color: toneColor(tone),
+    urgency,
+    bucket,
+  });
+
+  if (raw === "AWAIT_INTAKE") return make("needs_intake", "Needs intake", "intake", "▲", "alert", 0, "attention");
+  if (raw === "NEEDS_USER") return make("needs_user", "Needs you", "user", "▲", "alert", 0, "attention");
+  if ((raw === "RUN" || raw === "RUNNING") && paneStates.includes("blocked")) {
+    return make("pane_blocked", "Pane blocked", "blocked", "▲", "alert", 0, "attention");
+  }
+  if (raw === "BLOCKED_LANE" || raw.includes("BLOCK") || raw.includes("FAIL")) {
+    return make("blocked", "Blocked", "blocked", "▲", "alert", 0, "attention");
+  }
+  if (raw === "DONE" && isCleanupHold(lane?.blocker_summary)) {
+    return make("cleanup_hold", "Cleanup hold", "hold", "▲", "alert", 0, "attention");
+  }
+  if ((raw === "RUN" || raw === "RUNNING") && prog?.is_failed) {
+    return make("failed", "Failed", "failed", "▲", "alert", 0, "attention");
+  }
+  if (raw === "NEEDS_CEO") return make("needs_ceo", "Needs CEO", "ceo", "▲", "warn", 1, "waiting");
+  if (raw === "WAIT_WIKI_LOCK") return make("wiki_wait", "Wiki wait", "wiki", "⏱", "warn", 1, "waiting");
+  if ((raw === "RUN" || raw === "RUNNING") && isProgressStalled(prog, nowSec)) {
+    return make("stalled", "Stalled", "stalled", "⏱", "warn", 1, "waiting");
+  }
+  if (raw === "DONE") return make("ready", "Ready", "ready", "✓", "ok", 3, "done");
+  if (raw === "CLEANED") return make("cleaned", "Cleaned", "cleaned", "·", "idle", 4, "done");
+  if (raw === "CANCELLED") return make("cancelled", "Cancelled", "cancel", "×", "idle", 4, "done");
+  if (raw === "RUN" || raw === "RUNNING") {
+    if (paneStates.includes("working")) return make("working", "Working", "working", "●", "working", 2, "running");
+    if (paneStates.length > 0) return make("idle", "Idle", "idle", "○", "info", 2, "running");
+    return make("running", "Running", "running", "●", "working", 2, "running");
+  }
+  if (lane?.active ?? !LANE_TERMINAL.has(raw)) {
+    return make("running", words(raw) || "Running", "running", "●", "info", 2, "running");
+  }
+  return make("done", words(raw) || "Done", "done", "·", "idle", 4, "done");
+}
+
+export function summarizeLanes(lanes, c, nowSec = Date.now() / 1000) {
+  const stage_occupancy = Object.fromEntries(STAGES.map((st) => [st, 0]));
+  const out = { total: lanes.length, active: 0, attention: 0, waiting: 0, working: 0, idle: 0, ready: 0, done: 0, stage_occupancy };
+  for (const l of lanes) {
+    const active = Boolean(l?.active ?? !LANE_TERMINAL.has(String(l?.status ?? "").toUpperCase()));
+    if (active) {
+      out.active += 1;
+      if (l?.stage in stage_occupancy) stage_occupancy[l.stage] += 1;
+    }
+    const meta = laneStatusMeta(l, c, nowSec);
+    if (meta.bucket === "attention") out.attention += 1;
+    else if (meta.bucket === "waiting") out.waiting += 1;
+    else if (meta.bucket === "running") {
+      if (meta.code === "idle") out.idle += 1;
+      else out.working += 1;
+    } else if (meta.bucket === "done") {
+      out.done += 1;
+      if (meta.code === "ready") out.ready += 1;
+    }
+  }
+  return out;
+}
+
+export function sortAndFilterLanes(lanes, { filter = "active", sort = "urgency", repo = null, c = null, nowSec = Date.now() / 1000 } = {}) {
+  const f = LANE_FILTERS.includes(filter) ? filter : "all";
+  const s = LANE_SORTS.includes(sort) ? sort : "urgency";
+  const withMeta = [];
+  for (const l of lanes) {
+    if (repo && l.repo_name !== repo) continue;
+    const meta = laneStatusMeta(l, c, nowSec);
+    const active = Boolean(l?.active ?? !LANE_TERMINAL.has(String(l?.status ?? "").toUpperCase()));
+    if (f === "active" && !active) continue;
+    if (f === "attention" && meta.bucket !== "attention") continue;
+    if (f === "running" && meta.bucket !== "running") continue;
+    if (f === "done" && meta.bucket !== "done") continue;
+    withMeta.push({ l, meta, active });
+  }
+  withMeta.sort((a, b) => {
+    if (s === "updated") {
+      if (a.active !== b.active) return a.active ? -1 : 1;
+      return num(b.l.updated_at) - num(a.l.updated_at) || String(a.l.lane_id).localeCompare(String(b.l.lane_id));
+    }
+    if (s === "created") {
+      return num(b.l.created_at) - num(a.l.created_at) || String(a.l.lane_id).localeCompare(String(b.l.lane_id));
+    }
+    if (s === "stage") {
+      const ia = STAGES.includes(a.l.stage) ? STAGES.indexOf(a.l.stage) : 99;
+      const ib = STAGES.includes(b.l.stage) ? STAGES.indexOf(b.l.stage) : 99;
+      return ia - ib || a.meta.urgency - b.meta.urgency || num(b.l.created_at) - num(a.l.created_at) || String(a.l.lane_id).localeCompare(String(b.l.lane_id));
+    }
+    if (s === "elapsed") {
+      if (a.active !== b.active) return a.active ? -1 : 1;
+      const ea = (a.l.completed_at ?? nowSec) - num(a.l.created_at);
+      const eb = (b.l.completed_at ?? nowSec) - num(b.l.created_at);
+      return eb - ea || String(a.l.lane_id).localeCompare(String(b.l.lane_id));
+    }
+    if (s === "lane") {
+      return String(a.l.lane_id).toLowerCase().localeCompare(String(b.l.lane_id).toLowerCase()) || num(b.l.created_at) - num(a.l.created_at);
+    }
+    return a.meta.urgency - b.meta.urgency || num(b.l.created_at) - num(a.l.created_at) || String(a.l.lane_id).localeCompare(String(b.l.lane_id));
+  });
+  return withMeta.map((x) => x.l);
+}
+
 function laneTone(lane, c) {
-  if (lane?.attention === "alert") return c.alert;
-  if (lane?.attention === "warn") return c.warn;
-  const st = String(lane?.status ?? "");
-  if (st === "RUN") return c.working;
-  if (st.includes("BLOCK") || st.includes("FAIL")) return c.alert;
-  if (LANE_TERMINAL.has(st)) return c.idle;
-  return c.warn;
+  return laneStatusMeta(lane, c).color;
 }
 
 function priorityTone(p, c) {
@@ -328,7 +450,9 @@ export default class FactoryHq extends View {
     this.expanded = new Set();
     this.beadStatus = "open";
     this.beadRepo = null;
-    this.lanesAll = false;
+    this.lanesFilter = "active";
+    this.lanesSort = "urgency";
+    this.lanesRepo = null;
     this.releasesAll = false;
     this.pending = null;
     this.flash = null;
@@ -350,6 +474,14 @@ export default class FactoryHq extends View {
         cx.notify();
       }
     });
+  }
+
+  get lanesAll() {
+    return this.lanesFilter === "all";
+  }
+
+  set lanesAll(value) {
+    this.lanesFilter = value ? "all" : "active";
   }
 
   machine() {
@@ -581,7 +713,13 @@ export default class FactoryHq extends View {
     const tab = TABS.find((x) => x.key === key);
     if (tab) this.setTab(tab.id);
     else if (key === "r") this.refresh(cx);
-    else if (key === "right" || key === "l" || key === "tab") this.setTab(TAB_IDS[(TAB_IDS.indexOf(this.tab) + 1) % TAB_IDS.length]);
+    else if (this.tab === "lanes" && key === "f") {
+      const idx = LANE_FILTERS.indexOf(this.lanesFilter);
+      this.lanesFilter = LANE_FILTERS[(idx + 1) % LANE_FILTERS.length];
+    } else if (this.tab === "lanes" && key === "s") {
+      const idx = LANE_SORTS.indexOf(this.lanesSort);
+      this.lanesSort = LANE_SORTS[(idx + 1) % LANE_SORTS.length];
+    } else if (key === "right" || key === "l" || key === "tab") this.setTab(TAB_IDS[(TAB_IDS.indexOf(this.tab) + 1) % TAB_IDS.length]);
     else if (key === "left" || key === "h") this.setTab(TAB_IDS[(TAB_IDS.indexOf(this.tab) + TAB_IDS.length - 1) % TAB_IDS.length]);
     else return;
     cx.stop_propagation();
@@ -741,15 +879,6 @@ export default class FactoryHq extends View {
       .child(tile(t, "Lead p50", fmtDur(k.lead_time_p50), { sub: `fail ${pct(k.failure_rate)}` }))
       .child(tile(t, "Escalations", `${num(k.ceo_wakes)}/${num(k.human_escalations)}`, { tone: k.human_escalations ? c.warn : undefined, sub: "ceo / human" }))
       .child(tile(t, "Tokens", fmtTokens(k.tokens_total), { sub: fmtCost(k.cost_usd) || "cost unknown" }));
-  }
-
-  splitMachineRepo(rawPath, explicitMachine) {
-    const raw = String(rawPath ?? "").trim();
-    const idx = raw.indexOf(":");
-    if (idx > 0 && raw.slice(idx + 1).startsWith("/")) {
-      return { machine: explicitMachine || raw.slice(0, idx), repoPath: raw.slice(idx + 1) };
-    }
-    return { machine: explicitMachine || "", repoPath: raw };
   }
 
   splitMachineRepo(rawPath, explicitMachine) {
@@ -1569,11 +1698,15 @@ export default class FactoryHq extends View {
   laneRow(t, c, l, { compact = false } = {}) {
     const key = `lanes:${l.lane_id}`;
     const open = !compact && this.expanded.has(key);
-    const tone = laneTone(l, c);
+    const nowSec = Date.now() / 1000;
+    const meta = laneStatusMeta(l, c, nowSec);
+    const tone = meta.color;
     const prog = l.progress && !l.progress.is_done ? l.progress : null;
     const space = this.laneSpace(l);
     const lp = this.lanePanes(l);
-    const elapsed = fmtDur((l.completed_at ?? Date.now() / 1000) - num(l.created_at));
+    const elapsed = fmtDur((l.completed_at ?? nowSec) - num(l.created_at));
+    const createdAgo = fmtAgo(l.created_at);
+    const createdSuffix = createdAgo ? ` · ${createdAgo}` : "";
     const row = h_flex()
       .id(`lane-${l.lane_id}-${compact ? "c" : "f"}`)
       .gap(10)
@@ -1583,7 +1716,7 @@ export default class FactoryHq extends View {
       .rounded(8)
       .bg(compact ? alpha(tone, 0.05) : t.surface)
       .border_1()
-      .border_color(alpha(tone, l.attention ? 0.5 : 0.18))
+      .border_color(alpha(tone, meta.bucket === "attention" || l.attention ? 0.5 : 0.18))
       .cursor_pointer()
       .hover((s) => s.bg(alpha(tone, 0.1)))
       .on_click((_e, cx) => {
@@ -1602,8 +1735,19 @@ export default class FactoryHq extends View {
           .child(div().text_size(10).text_color(t.dim).truncate().child(compact ? l.repo_name : `${l.repo_name} · ${l.branch}`)),
       )
       .child(v_flex().flex_none().gap(3).child(stageTrack(t, c, l.stage)).child(div().text_size(10).text_color(t.muted).child(STAGE_SHORT[l.stage] ?? l.stage)))
-      .child(pill(words(l.status), tone))
-      .child(h_flex().flex_none().gap(3).children(lp.map((pn) => dot(paneTone(pn.status, c), 7).when(pn.status === "working", (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1100 })))))
+      .child(pill(`${meta.icon} ${meta.label}`, tone))
+      .child(
+        h_flex()
+          .flex_none()
+          .gap(3)
+          .children(
+            lp.map((pn) =>
+              dot(paneTone(pn.status, c), 7)
+                .tooltip(`${pn.role}: ${pn.status}`)
+                .when(pn.status === "working", (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1100 })),
+            ),
+          ),
+      )
       .child(
         v_flex()
           .flex_1()
@@ -1617,7 +1761,7 @@ export default class FactoryHq extends View {
           .when(!prog && Boolean(l.blocker_summary), (el) => el.child(div().text_size(11).text_color(c.warn).truncate().child(l.blocker_summary)))
           .when(!prog && !l.blocker_summary && !compact, (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(`${l.delivery_mode} · ${l.delivery_style} · ${l.builder_model}`))),
       )
-      .child(div().flex_none().text_size(10).text_color(t.dim).child(`R${num(l.repair_rounds)} · ${elapsed}`))
+      .child(div().flex_none().text_size(10).text_color(t.dim).child(compact ? `R${num(l.repair_rounds)} · ${elapsed}` : `R${num(l.repair_rounds)} · ${elapsed}${createdSuffix}`))
       .when(Boolean(space) && !compact, (el) =>
         el.child(
           this.button(t, `open-${l.lane_id}`, "Open", {
@@ -1630,6 +1774,7 @@ export default class FactoryHq extends View {
       );
     if (!open) return row;
     const facts = [
+      ["raw status", `${l.status} (${meta.label})`],
       ["issue", l.issue_id],
       ["worktree", l.worktree_path],
       ["base", `${l.base_branch} @ ${String(l.base_sha ?? "").slice(0, 8)}`],
@@ -1674,27 +1819,74 @@ export default class FactoryHq extends View {
 
   lanesView(t, c) {
     const lanes = this.data.lanes ?? [];
-    const shown = this.lanesAll ? lanes : lanes.filter((l) => l.active);
+    const nowSec = Date.now() / 1000;
+    const summary = summarizeLanes(lanes, c, nowSec);
+    const maxLanes = num(this.data.max_lanes, 6);
+    const repos = [...new Set(lanes.map((l) => l.repo_name).filter(Boolean))].sort();
+    const shown = sortAndFilterLanes(lanes, { filter: this.lanesFilter, sort: this.lanesSort, repo: this.lanesRepo, c, nowSec });
     const gates = Object.entries(this.data.gates ?? {});
     const lock = this.data.wiki_lock;
     const wq = this.data.wiki_queue;
     const wqPending = Number(wq?.pending ?? 0) + Number(wq?.pending_relay ?? 0);
     const wqFailed = Number(wq?.failed ?? 0);
+    const fleet = this.data.fleet ?? [];
+    const occ = summary.stage_occupancy;
+    const closedCount = Math.max(0, summary.done - summary.ready);
+    const filterCounts = {
+      active: summary.active,
+      attention: summary.attention,
+      running: summary.working + summary.idle,
+      done: summary.done,
+      all: summary.total,
+    };
+    const sortLabels = { urgency: "Urgency", updated: "Updated", created: "Created", stage: "Stage", elapsed: "Elapsed", lane: "Lane" };
     return v_flex()
-      .gap(12)
+      .gap(10)
       .child(
         h_flex()
-          .gap(8)
+          .gap(6)
+          .flex_wrap()
           .items_center()
-          .child(this.chip(t, "lanes-active", `active ${lanes.filter((l) => l.active).length}`, !this.lanesAll, () => (this.lanesAll = false)))
-          .child(this.chip(t, "lanes-all", `all ${lanes.length}`, this.lanesAll, () => (this.lanesAll = true)))
+          .child(pill(`${summary.active}/${maxLanes} active`, summary.active >= maxLanes ? c.warn : c.info))
+          .child(this.chip(t, "lane-sum-attn", `▲ ${summary.attention} attention`, this.lanesFilter === "attention", () => (this.lanesFilter = this.lanesFilter === "attention" ? "active" : "attention")))
+          .child(pill(`⏱ ${summary.waiting} waiting`, summary.waiting > 0 ? c.warn : t.dim))
+          .child(this.chip(t, "lane-sum-work", `● ${summary.working} working`, this.lanesFilter === "running", () => (this.lanesFilter = this.lanesFilter === "running" ? "active" : "running")))
+          .child(pill(`○ ${summary.idle} idle`, summary.idle > 0 ? c.info : t.dim))
+          .child(this.chip(t, "lane-sum-ready", `✓ ${summary.ready} ready`, this.lanesFilter === "done", () => (this.lanesFilter = this.lanesFilter === "done" ? "active" : "done")))
+          .child(pill(`· ${closedCount} done`, t.dim))
           .child(div().flex_1())
           .when(Boolean(lock?.holder ?? lock?.owner ?? lock?.held), (el) => el.child(pill(`wiki lock: ${lock.holder ?? lock.owner ?? "held"}`, c.warn)))
           .when(wqPending > 0, (el) => el.child(pill(`wiki queue: ${wqPending} pending`, c.warn)))
-          .when(wqFailed > 0, (el) => el.child(pill(`wiki queue: ${wqFailed} failed`, c.err)))
+          .when(wqFailed > 0, (el) => el.child(pill(`wiki queue: ${wqFailed} failed`, c.alert)))
           .children(gates.map(([g, on]) => pill(`${words(g)} ${on ? "on" : "off"}`, on ? c.ok : t.dim))),
       )
-      .child(shown.length ? v_flex().gap(6).children(shown.map((l) => this.laneRow(t, c, l))) : empty(t, this.lanesAll ? "No lanes recorded." : "No active lanes. Toggle “all” for history."));
+      .child(
+        h_flex()
+          .gap(6)
+          .flex_wrap()
+          .items_center()
+          .children(STAGES.map((st) => pill(`${STAGE_SHORT[st] ?? st} ${occ[st] ?? 0}`, (occ[st] ?? 0) > 0 ? c.info : t.dim)))
+          .when(fleet.length > 0, (el) => el.child(div().flex_1()).children(fleet.map((h) => pill(`${h.machine || h.host_name || "?"}:${num(h.active_lanes)}L`, h.ok ? c.ok : c.alert)))),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .flex_wrap()
+          .items_center()
+          .child(div().text_size(11).text_color(t.dim).child("Filter:"))
+          .children(LANE_FILTERS.map((f) => this.chip(t, `lanes-filter-${f}`, `${f} ${filterCounts[f] ?? 0}`, this.lanesFilter === f, () => (this.lanesFilter = f))))
+          .child(div().w(8))
+          .child(div().text_size(11).text_color(t.dim).child("Sort:"))
+          .children(LANE_SORTS.map((s) => this.chip(t, `lanes-sort-${s}`, sortLabels[s] ?? s, this.lanesSort === s, () => (this.lanesSort = s))))
+          .when(repos.length > 1, (el) =>
+            el
+              .child(div().w(8))
+              .child(div().text_size(11).text_color(t.dim).child("Repo:"))
+              .child(this.chip(t, "lanes-repo-all", "all", !this.lanesRepo, () => (this.lanesRepo = null)))
+              .children(repos.map((r) => this.chip(t, `lanes-repo-${r}`, r, this.lanesRepo === r, () => (this.lanesRepo = r)))),
+          ),
+      )
+      .child(shown.length ? v_flex().gap(6).children(shown.map((l) => this.laneRow(t, c, l))) : empty(t, lanes.length === 0 ? "No lanes recorded." : `No lanes match filter "${this.lanesFilter}". Toggle “all” for history.`));
   }
 
   graphsView(t, c) {

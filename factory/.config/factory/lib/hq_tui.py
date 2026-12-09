@@ -22,7 +22,22 @@ from .beads import (
     format_updated_date,
     get_bead_detail,
 )
-from .dashboard import AttentionItem, attention_key, clamp_segments, collect_attention, is_lane_active, render_dashboard
+from .dashboard import (
+    LANE_FILTER_MODES,
+    LANE_SORT_MODES,
+    PIPELINE_STAGES,
+    STAGE_SHORT,
+    AttentionItem,
+    attention_key,
+    clamp_segments,
+    collect_attention,
+    describe_lane_status,
+    filter_and_sort_lanes,
+    is_lane_active,
+    lane_pane_statuses,
+    render_dashboard,
+    summarize_lane_statuses,
+)
 from .experiments import load_experiments_config
 from .fleet import DEFAULT_MAX_LANES, RemoteHostSnapshot, merge_beads_snapshots, resolve_fleet_max_lanes, split_machine_key
 from .graphs import render_graphs_segments
@@ -132,6 +147,12 @@ class HqTuiState:
     lane_events_loading: set[str] = field(default_factory=set)
     lane_progress: dict[str, ProgressSnapshot] = field(default_factory=dict)
     lanes_scroll: int = 0
+    lanes_filter: str = "all"
+    lanes_sort_index: int = 0
+    lanes_repo_filter: str | None = None
+    lanes_search_query: str = ""
+    lanes_search_mode: bool = False
+    lanes_show_kpis: bool = True
 
     releases: list[ReleaseRecord] = field(default_factory=list)
     selected_release_id: str | None = None
@@ -277,8 +298,17 @@ def sync_beads_selection(state: HqTuiState) -> list[BeadIssue]:
 
 
 def sync_lanes_selection(state: HqTuiState) -> list[LaneRecord]:
-    """Ensure `state.selected_lane_id` points to a valid lane when any exist."""
-    lanes = sorted(state.lanes, key=lambda ln: (-ln.created_at, ln.lane_id))
+    """Ensure `state.selected_lane_id` points to a valid visible lane when any exist."""
+    sort_by = LANE_SORT_MODES[state.lanes_sort_index % len(LANE_SORT_MODES)]
+    lanes = filter_and_sort_lanes(
+        state.lanes,
+        filter_mode=state.lanes_filter,
+        sort_by=sort_by,
+        search_query=state.lanes_search_query,
+        repo_filter=state.lanes_repo_filter,
+        progress=state.lane_progress,
+        agent_statuses=state.agent_statuses,
+    )
     if not lanes:
         state.selected_lane_id = None
         state.lanes_scroll = 0
@@ -368,6 +398,9 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
     if state.skills_search_mode and state.active_tab == "skills":
         prompt = f"Search skills: /{state.skills_search_query}_  (Enter=keep, Esc=clear)"
         return RenderedLine(clamp_text(prompt, width), "accent")
+    if state.lanes_search_mode and state.active_tab == "lanes":
+        prompt = f"Search lanes: /{state.lanes_search_query}_  (Enter=keep, Esc=clear)"
+        return RenderedLine(clamp_text(prompt, width), "accent")
     if state.status_message:
         return RenderedLine(clamp_text(state.status_message, width), "accent")
 
@@ -414,12 +447,12 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
         else:
             hint = "j/k Enter s f / w r 0-6 q"
     else:
-        if width >= 88:
-            hint = "j/k:nav  Enter/Space:details+events  r:refresh  0-6/Tab:view  q:quit"
-        elif width >= 52:
-            hint = "j/k:nav Enter:detail r:ref 0-6:tab q:quit"
+        if width >= 96:
+            hint = "j/k:nav  Enter/Space:details  s:sort  f:filter  R:repo  /:search  c:clear  r:refresh  0-6/Tab:view  q:quit"
+        elif width >= 58:
+            hint = "j/k:nav Enter:detail s:sort f:flt R:repo /:find r:ref 0-6:tab q:quit"
         else:
-            hint = "j/k Enter r 0-6 q"
+            hint = "j/k Enter s f R / r 0-6 q"
     return RenderedLine(clamp_text(hint, width), "muted")
 
 
@@ -777,6 +810,21 @@ def render_skills_view(state: HqTuiState, width: int, height: int) -> list[Rende
     return body[scroll : scroll + h]
 
 
+def _seg_line(segs: Sequence[tuple[str, str]], width: int, style: str = "normal") -> RenderedLine:
+    clamped = tuple(clamp_segments(segs, max(1, width)))
+    return RenderedLine("".join(t for t, _ in clamped), style, clamped)
+
+
+def _pane_glyphs_text(lane: LaneRecord, agent_statuses: Mapping[str, str] | None) -> tuple[str, str]:
+    panes = lane_pane_statuses(lane, agent_statuses or {})
+    if not panes:
+        return (f"{lane.lane_count}p", "muted")
+    glyph_map = {"working": "●", "idle": "○", "blocked": "!", "done": "✓"}
+    glyphs = "".join(glyph_map.get(st, "?") for _role, st in panes)
+    style = "error" if "!" in glyphs else "accent" if "●" in glyphs else "muted"
+    return (f"{glyphs}({lane.lane_count})" if len(glyphs) < 3 else glyphs, style)
+
+
 def _format_lane_row(
     lane: LaneRecord,
     width: int,
@@ -785,45 +833,62 @@ def _format_lane_row(
     is_expanded: bool,
     now_ts: float,
     progress: ProgressSnapshot | None = None,
+    agent_statuses: Mapping[str, str] | None = None,
     tz: tzinfo | None = None,
 ) -> RenderedLine:
     marker = f"{'>' if is_selected else ' '}{'v' if is_expanded else ' '}"
     elapsed_s = int((lane.completed_at or now_ts) - lane.created_at)
     mins, secs = divmod(max(0, elapsed_s), 60)
     elapsed_col = f"{mins:02d}m{secs:02d}s"
-    if is_selected:
-        style = "selected"
-    elif progress is not None and progress.is_failed:
-        style = "error"
-    elif progress is not None and progress.is_stalled(now=now_ts):
-        style = "warn"
-    else:
-        style = "normal"
+    meta = describe_lane_status(lane, progress=progress, agent_statuses=agent_statuses, now=now_ts)
+    status_label = f"{meta.icon} {meta.label}"
+    stage_lbl = STAGE_SHORT.get(lane.stage, lane.stage[:5])
+    pane_txt, pane_style = _pane_glyphs_text(lane, agent_statuses)
 
-    if width >= 105:
+    if width >= 112:
         blocker = (lane.blocker_summary or "").replace("\r", " ").replace("\n", " ")
-        created_col = format_epoch_timestamp(lane.created_at, tz=tz, compact=False)[:16]
-        prefix = (
-            f"{marker} {lane.lane_id[:17]:<17} {lane.stage[:9]:<9} {lane.status[:12]:<12} "
-            f"{lane.lane_count:<5} {lane.builder_model[:12]:<12} {lane.repair_rounds:<3} {created_col:<16} {elapsed_col[:7]:<7} "
-        )
-        rem = max(4, width - len(prefix))
         if not blocker and progress is not None:
-            blocker = progress.compact_summary(rem, now=now_ts)
-        line = prefix + blocker[:rem]
+            blocker = progress.compact_summary(max(8, width - 92), now=now_ts)
+        if not blocker:
+            blocker = lane.repo_name
+        created_col = format_epoch_timestamp(lane.created_at, tz=tz, compact=False)[:16]
+        segs: list[tuple[str, str]] = [
+            (f"{marker} {lane.lane_id[:17]:<17} ", "selected" if is_selected else "normal"),
+            (f"{stage_lbl:<5} ", "header"),
+            (f"{status_label[:14]:<14} ", meta.tui_style),
+            (f"{pane_txt[:5]:<5} ", pane_style),
+            (f"{lane.builder_model[:12]:<12} ", "muted"),
+            (f"R{lane.repair_rounds:<2} ", "muted"),
+            (f"{created_col:<16} {elapsed_col[:7]:<7} ", "muted"),
+            (blocker, meta.tui_style if lane.blocker_summary else "detail"),
+        ]
     elif width >= 72:
         created_col = format_epoch_timestamp(lane.created_at, tz=tz, compact=True)[:11]
-        prefix = (
-            f"{marker} {lane.lane_id[:15]:<15} {lane.stage[:9]:<9} {lane.status[:12]:<12} "
-            f"{lane.repair_rounds:<3} {created_col:<11} {elapsed_col[:7]:<7} "
+        tail = (
+            (lane.blocker_summary or "").replace("\r", " ").replace("\n", " ")
+            or (progress.compact_summary(max(8, width - 64), now=now_ts) if progress is not None else "")
+            or lane.builder_model
         )
-        rem = max(4, width - len(prefix))
-        tail = progress.compact_summary(rem, now=now_ts) if (progress is not None and not lane.blocker_summary) else lane.builder_model[:rem]
-        line = prefix + tail[:rem]
+        segs = [
+            (f"{marker} {lane.lane_id[:15]:<15} ", "selected" if is_selected else "normal"),
+            (f"{stage_lbl:<5} ", "header"),
+            (f"{status_label[:14]:<14} ", meta.tui_style),
+            (f"{pane_txt[:5]:<5} ", pane_style),
+            (f"R{lane.repair_rounds:<2} {created_col:<11} {elapsed_col[:7]:<7} ", "muted"),
+            (tail, meta.tui_style if lane.blocker_summary else "detail"),
+        ]
     else:
-        line = f"{marker} {lane.lane_id[:16]:<16} {lane.stage[:9]:<9} {lane.status[:12]:<12} R{lane.repair_rounds}"
+        segs = [
+            (f"{marker} {lane.lane_id[:16]:<16} ", "selected" if is_selected else "normal"),
+            (f"{stage_lbl:<5} ", "header"),
+            (f"{status_label[:13]:<13} ", meta.tui_style),
+            (f"R{lane.repair_rounds}", "muted"),
+        ]
 
-    return RenderedLine(clamp_text(line, width), style)
+    if is_selected:
+        selected_segs = tuple((t, "selected") for t, _ in clamp_segments(segs, max(1, width)))
+        return RenderedLine("".join(t for t, _ in selected_segs), "selected", selected_segs)
+    return _seg_line(segs, width, meta.tui_style if meta.tui_style in ("error", "warn") else "normal")
 
 
 def _build_lane_dropdown_lines(
@@ -846,7 +911,12 @@ def _build_lane_dropdown_lines(
     ts_line = f"Created: {created_str} | Updated: {updated_str}"
     if lane.completed_at:
         ts_line += f" | Completed: {format_epoch_timestamp(lane.completed_at, tz=tz, compact=False)}"
+    progress = state.lane_progress.get(lane.lane_id)
+    if progress is None and _is_lane_active(lane) and not lane.machine:
+        progress = resolve_lane_progress(lane.worktree_path, lane_id=lane.lane_id)
+    meta = describe_lane_status(lane, progress=progress, agent_statuses=state.agent_statuses, now=ref_now)
     entries: list[tuple[str, str]] = [
+        (f"Status: {meta.icon} {meta.label} ({lane.status}) | Stage: {lane.stage}", meta.tui_style),
         (f"Lane: {lane.lane_id} | Issue: {lane.issue_id} | Repo: {lane.repo_name}", "detail"),
         (ts_line, "detail"),
         (f"Repo Root: {lane.repo_root}", "detail"),
@@ -864,9 +934,6 @@ def _build_lane_dropdown_lines(
     if lane.blocker_summary:
         entries.append((f"Blocker: {lane.blocker_summary}", "error"))
 
-    progress = state.lane_progress.get(lane.lane_id)
-    if progress is None and _is_lane_active(lane) and not lane.machine:
-        progress = resolve_lane_progress(lane.worktree_path, lane_id=lane.lane_id)
     if progress is not None:
         age_lbl = _fmt_age(progress.age_seconds(now=ref_now))
         ttl_lbl = _fmt_age(progress.heartbeat_ttl_s)
@@ -941,53 +1008,87 @@ def render_lanes_view(
     """Render the `Lanes` tab body within `(width, height)`."""
     w = max(1, width)
     h = max(1, height)
+    now_ts = time.time()
     lanes = sync_lanes_selection(state)
-    active_count = sum(1 for ln in lanes if _is_lane_active(ln))
+    summary = summarize_lane_statuses(
+        state.lanes,
+        progress=state.lane_progress,
+        agent_statuses=state.agent_statuses,
+        now=now_ts,
+    )
     wiki_holder = state.wiki_lock["holder"] if state.wiki_lock else "free"
     wiki_q_str = ""
     if state.wiki_queue:
         q_pend = int(state.wiki_queue.get("pending") or 0) + int(state.wiki_queue.get("pending_relay") or 0)
         q_fail = int(state.wiki_queue.get("failed") or 0)
         if q_pend > 0 or q_fail > 0:
-            wiki_q_str = f" | Wiki Queue: {q_pend}p/{q_fail}f"
+            wiki_q_str = f" | WikiQ: {q_pend}p/{q_fail}f"
     active_gates = ", ".join(k for k, v in sorted(state.active_gates.items()) if v) or "none"
 
-    lines: list[RenderedLine] = [
-        RenderedLine(
-            clamp_text(
-                f"Factory Lanes: {active_count}/{len(lanes)} active | Wiki Lock: {wiki_holder}{wiki_q_str} | Jev: {active_gates}",
-                w,
-            ),
-            "header",
-        )
+    hdr1_segs: list[tuple[str, str]] = [
+        (f"WORKDAY AGENT FACTORY ({summary['active']}/{state.max_lanes} active) ", "header"),
+        (f"▲{summary['attention']} attn ", "error" if summary["attention"] else "muted"),
+        (f"⏱{summary['waiting']} wait ", "warn" if summary["waiting"] else "muted"),
+        (f"●{summary['working']} work ", "accent" if summary["working"] else "muted"),
+        (f"○{summary['idle']} idle ", "header" if summary["idle"] else "muted"),
+        (f"✓{summary['ready']} ready ", "accent" if summary["ready"] else "muted"),
+        (f"·{max(0, summary['done'] - summary['ready'])} done", "muted"),
+        (f" | Wiki: {wiki_holder}{wiki_q_str} | Jev: {active_gates}", "muted"),
     ]
-    if state.stats_report is not None and h >= 7:
+    lines: list[RenderedLine] = [_seg_line(hdr1_segs, w, "header")]
+
+    occ = summary["stage_occupancy"]
+    occ_txt = " · ".join(f"{STAGE_SHORT[st]} {occ.get(st, 0)}" for st in PIPELINE_STAGES)
+    sort_mode = LANE_SORT_MODES[state.lanes_sort_index % len(LANE_SORT_MODES)]
+    filter_mode = state.lanes_filter if state.lanes_filter in LANE_FILTER_MODES else "all"
+    repo_tag = f" | Repo:{state.lanes_repo_filter} [R]" if state.lanes_repo_filter else ""
+    search_tag = f" | /{state.lanes_search_query}" if state.lanes_search_query else ""
+
+    def _hdr2_line(range_txt: str) -> RenderedLine:
+        segs: list[tuple[str, str]] = [
+            (f" {occ_txt}", "muted"),
+            (f" | Filter:{filter_mode} [f]", "accent" if filter_mode != "all" else "muted"),
+            (f" | Sort:{sort_mode} [s]", "header"),
+        ]
+        if repo_tag:
+            segs.append((repo_tag, "accent"))
+        if search_tag:
+            segs.append((search_tag, "accent"))
+        segs.append((f" | {range_txt}", "muted"))
+        return _seg_line(segs, w, "muted")
+
+    lines.append(_hdr2_line(f"0/0" if not lanes else f"1-{len(lanes)}/{len(lanes)}"))
+
+    if state.lanes_show_kpis and state.stats_report is not None and h >= 8:
         lines.append(RenderedLine(clamp_text(render_compact_kpis(state.stats_report), w), "muted"))
 
-    if w >= 105:
-        col_hdr = f"   {'LANE':<17} {'STAGE':<9} {'STATUS':<12} {'PANES':<5} {'MODEL':<12} {'REP':<3} {'CREATED':<16} {'ELAPSED':<7} BLOCKER"
+    if w >= 112:
+        col_hdr = f"   {'LANE':<17} {'STAGE':<5} {'STATUS':<14} {'PANES':<5} {'MODEL':<12} {'REP':<3} {'CREATED':<16} {'ELAPSED':<7} PROGRESS / BLOCKER"
     elif w >= 72:
-        col_hdr = f"   {'LANE':<15} {'STAGE':<9} {'STATUS':<12} {'REP':<3} {'CREATED':<11} {'ELAPSED':<7} MODEL"
+        col_hdr = f"   {'LANE':<15} {'STAGE':<5} {'STATUS':<14} {'PANES':<5} {'REP':<3} {'CREATED':<11} {'ELAPSED':<7} BLOCKER"
     else:
-        col_hdr = f"   {'LANE':<16} {'STAGE':<9} {'STATUS':<12} REP"
+        col_hdr = f"   {'LANE':<16} {'STAGE':<5} {'STATUS':<13} REP"
 
     lines.append(RenderedLine(clamp_text(col_hdr, w), "muted"))
     lines.append(RenderedLine("-" * w, "divider"))
 
     list_height = max(1, h - len(lines))
-    if not lanes:
+    if not state.lanes:
         lines.append(RenderedLine(clamp_text("(no factory lanes recorded)", w), "muted"))
         return lines[:h]
+    if not lanes:
+        lines.append(RenderedLine(clamp_text(f"(no lanes match filter={filter_mode} — press c to clear)", w), "muted"))
+        return lines[:h]
 
-    now_ts = time.time()
     stream: list[RenderedLine] = []
+    lane_spans: list[tuple[int, int]] = []
     selected_span: tuple[int, int] | None = None
     for ln in lanes:
         is_selected = ln.lane_id == state.selected_lane_id
         is_expanded = ln.lane_id in state.expanded_lanes
         start_idx = len(stream)
         ln_prog = state.lane_progress.get(ln.lane_id)
-        if ln_prog is None and _is_lane_active(ln):
+        if ln_prog is None and _is_lane_active(ln) and not ln.machine:
             ln_prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
         stream.append(
             _format_lane_row(
@@ -997,12 +1098,14 @@ def render_lanes_view(
                 is_expanded=is_expanded,
                 now_ts=now_ts,
                 progress=ln_prog,
+                agent_statuses=state.agent_statuses,
                 tz=tz,
             )
         )
         if is_expanded:
             stream.extend(_build_lane_dropdown_lines(state, ln, w, tz=tz, now_ts=now_ts))
         end_idx = len(stream) - 1
+        lane_spans.append((start_idx, end_idx))
         if is_selected:
             selected_span = (start_idx, end_idx)
 
@@ -1019,6 +1122,11 @@ def render_lanes_view(
                 scroll = sel_start
         scroll = max(0, min(scroll, max_scroll))
     state.lanes_scroll = scroll
+
+    vis_end_line = scroll + list_height
+    vis_indices = [idx + 1 for idx, (s_i, e_i) in enumerate(lane_spans) if e_i >= scroll and s_i < vis_end_line]
+    if vis_indices:
+        lines[1] = _hdr2_line(f"{vis_indices[0]}-{vis_indices[-1]}/{len(lanes)}")
 
     lines.extend(stream[scroll : scroll + list_height])
     return lines[:h]
@@ -1450,6 +1558,24 @@ def handle_key(
             state.skills_scroll = 0
         return (False, actions)
 
+    if state.lanes_search_mode and state.active_tab == "lanes":
+        if k == "\x1b":
+            state.lanes_search_query = ""
+            state.lanes_search_mode = False
+            state.lanes_scroll = 0
+            sync_lanes_selection(state)
+        elif k in ("\n", "\r", "KEY_ENTER"):
+            state.lanes_search_mode = False
+        elif k in ("\x7f", "\b", "KEY_BACKSPACE"):
+            state.lanes_search_query = state.lanes_search_query[:-1]
+            state.lanes_scroll = 0
+            sync_lanes_selection(state)
+        elif len(k) == 1 and k.isprintable():
+            state.lanes_search_query += k
+            state.lanes_scroll = 0
+            sync_lanes_selection(state)
+        return (False, actions)
+
     state.status_message = ""
 
     if k == "q":
@@ -1656,8 +1782,40 @@ def handle_key(
                     if state.selected_lane_id not in state.lane_events_cache:
                         state.lane_events_loading.add(state.selected_lane_id)
                         actions.add("fetch_lane_events")
+        elif k == "f":
+            cur_idx = LANE_FILTER_MODES.index(state.lanes_filter) if state.lanes_filter in LANE_FILTER_MODES else 0
+            state.lanes_filter = LANE_FILTER_MODES[(cur_idx + 1) % len(LANE_FILTER_MODES)]
+            state.lanes_scroll = 0
+            sync_lanes_selection(state)
+        elif k == "s":
+            state.lanes_sort_index = (state.lanes_sort_index + 1) % len(LANE_SORT_MODES)
+            state.lanes_scroll = 0
+            sync_lanes_selection(state)
+        elif k == "R":
+            repo_names = sorted({ln.repo_name for ln in state.lanes if ln.repo_name})
+            options_r: list[str | None] = [None, *repo_names]
+            cur_idx = options_r.index(state.lanes_repo_filter) if state.lanes_repo_filter in options_r else 0
+            state.lanes_repo_filter = options_r[(cur_idx + 1) % len(options_r)]
+            state.lanes_scroll = 0
+            sync_lanes_selection(state)
+        elif k == "/":
+            state.lanes_search_mode = True
+        elif k == "c":
+            state.lanes_search_query = ""
+            state.lanes_search_mode = False
+            state.lanes_filter = "all"
+            state.lanes_repo_filter = None
+            state.lanes_scroll = 0
+            sync_lanes_selection(state)
         elif k == "\x1b":
-            state.expanded_lanes.clear()
+            if state.expanded_lanes:
+                state.expanded_lanes.clear()
+            elif state.lanes_search_query or state.lanes_filter != "all" or state.lanes_repo_filter:
+                state.lanes_search_query = ""
+                state.lanes_filter = "all"
+                state.lanes_repo_filter = None
+                state.lanes_scroll = 0
+                sync_lanes_selection(state)
         return (False, actions)
 
     if state.active_tab == "releases":
@@ -1857,6 +2015,11 @@ def run_hq_tui(
     remote_release_action_fn: Callable[[str, str, str], str] | None = None,
     max_lanes: int = DEFAULT_MAX_LANES,
     is_master: bool = False,
+    watch_tick_fn: Callable[[], dict[str, Any] | None] | None = None,
+    watch_wake_event: threading.Event | None = None,
+    beads_interval: float | None = None,
+    initial_lanes_filter: str | None = None,
+    initial_lanes_sort: str | None = None,
 ) -> str:
     """Run the interactive curses HQ TUI and return `'quit'` or `'reload'`."""
     initial_fp = source_fingerprint_fn() if source_fingerprint_fn is not None else None
@@ -1865,6 +2028,8 @@ def run_hq_tui(
     start_since_idx = SINCE_OPTIONS.index(initial_since) if initial_since in SINCE_OPTIONS else 0
     start_group_idx = GROUP_BY_OPTIONS.index(initial_group_by) if initial_group_by in GROUP_BY_OPTIONS else 0
     start_source = initial_source if initial_source in SKILL_SOURCE_FILTERS else "all"
+    start_lanes_filter = initial_lanes_filter if initial_lanes_filter in LANE_FILTER_MODES else "all"
+    start_lanes_sort_idx = LANE_SORT_MODES.index(initial_lanes_sort) if initial_lanes_sort in LANE_SORT_MODES else 0
 
     def _tui_main(stdscr: Any) -> None:
         try:
@@ -1881,6 +2046,8 @@ def run_hq_tui(
             since_index=start_since_idx,
             group_by_index=start_group_idx,
             skills_source_filter=start_source,
+            lanes_filter=start_lanes_filter,
+            lanes_sort_index=start_lanes_sort_idx,
             limit=limit,
             max_lanes=base_max_lanes,
         )
@@ -2045,14 +2212,21 @@ def run_hq_tui(
 
         def _worker() -> None:
             last_full_refresh = 0.0
+            last_beads_refresh = 0.0
+            last_beads_snap = _empty_beads_snapshot()
             last_fleet_snaps: list[RemoteHostSnapshot] = []
             refresh_period = max(0.5, float(interval))
             while not stop_event.is_set():
                 now = time.monotonic()
-                do_full = force_refresh.is_set() or (now - last_full_refresh >= refresh_period)
+                watch_woke = watch_wake_event is not None and watch_wake_event.is_set()
+                if watch_woke and watch_wake_event is not None:
+                    watch_wake_event.clear()
+                manual_refresh = force_refresh.is_set()
+                do_full = manual_refresh or watch_woke or (now - last_full_refresh >= refresh_period)
                 do_stats = force_stats.is_set()
 
                 with state_lock:
+                    active_tab_now = state.active_tab
                     pending_beads = [
                         k for k in state.expanded_keys if k not in state.detail_cache and k not in state.detail_errors
                     ]
@@ -2099,7 +2273,22 @@ def run_hq_tui(
                     force_stats.clear()
                     with state_lock:
                         state.refresh_in_flight = True
-                    if collect_beads_fn is not None:
+                    watch_ctx: dict[str, Any] = {}
+                    if watch_tick_fn is not None:
+                        try:
+                            tick_res = watch_tick_fn()
+                            if isinstance(tick_res, dict):
+                                watch_ctx = tick_res
+                        except Exception:
+                            watch_ctx = {}
+                    need_beads = (
+                        beads_interval is None
+                        or manual_refresh
+                        or active_tab_now == "beads"
+                        or last_beads_refresh == 0.0
+                        or (now - last_beads_refresh >= beads_interval)
+                    )
+                    if collect_beads_fn is not None and need_beads:
                         try:
                             snap = collect_beads_fn()
                         except Exception as exc:
@@ -2111,10 +2300,16 @@ def run_hq_tui(
                                 "status_counts": {},
                                 "errors": {"beads": str(exc)},
                             }
+                        last_beads_snap = dict(snap)
+                        last_beads_refresh = time.monotonic()
+                    elif collect_beads_fn is not None:
+                        snap = dict(last_beads_snap)
                     else:
                         snap = _empty_beads_snapshot()
                     fleet_snaps: list[RemoteHostSnapshot] = []
-                    if fleet_snapshots_fn is not None:
+                    if "fleet_snapshots" in watch_ctx and watch_ctx["fleet_snapshots"] is not None:
+                        fleet_snaps = list(watch_ctx["fleet_snapshots"])
+                    elif fleet_snapshots_fn is not None:
                         try:
                             fleet_snaps = list(fleet_snapshots_fn() or [])
                         except Exception:
@@ -2126,8 +2321,14 @@ def run_hq_tui(
                         fleet_snaps
                     )
                     ledger_ok = True
-                    statuses = _load_agent_statuses()
-                    ceo_status = _load_ceo_status()
+                    if "agent_statuses" in watch_ctx and watch_ctx["agent_statuses"] is not None:
+                        statuses = dict(watch_ctx["agent_statuses"])
+                    else:
+                        statuses = _load_agent_statuses()
+                    if "ceo_status" in watch_ctx and watch_ctx["ceo_status"] is not None:
+                        ceo_status = (bool(watch_ctx["ceo_status"][0]), str(watch_ctx["ceo_status"][1] or ""))
+                    else:
+                        ceo_status = _load_ceo_status()
                     try:
                         lanes, wiki_lock, wiki_queue, gates, stats_report, releases, progress_map, events, skills_report, open_alerts, proactive_proposals = _load_ledger_and_stats(
                             since_spec,
@@ -2284,7 +2485,8 @@ def run_hq_tui(
                             for lane_id in pending_lanes:
                                 state.lane_events_loading.discard(lane_id)
 
-                worker_wake.wait(timeout=min(refresh_period, 0.5))
+                wait_slice = min(refresh_period, 0.25 if watch_wake_event is not None else 0.5)
+                worker_wake.wait(timeout=wait_slice)
                 worker_wake.clear()
 
         worker = threading.Thread(target=_worker, daemon=True)

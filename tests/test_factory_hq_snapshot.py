@@ -494,6 +494,50 @@ class CollectHqSnapshotTests(unittest.TestCase):
         self.assertEqual(snap["skills"]["skills"][0]["observed_loads"], 1)
         self.assertEqual(snap["skills"]["skills"][0]["tier1"]["status"], "ok")
 
+    def test_snapshot_includes_status_meta_lane_summary_and_is_stalled(self) -> None:
+        from dataclasses import replace
+        from lib.progress import ProgressSnapshot
+
+        now = 1_700_000_500.0
+        lanes = [
+            _lane("lane-attn", status="NEEDS_USER", stage="review", updated_at=now - 20),
+            replace(_lane("lane-work", status="RUN", stage="implement", updated_at=now - 10), orch_pane="p1"),
+            _lane("lane-stall", status="RUN", stage="implement", updated_at=now - 600),
+            _lane("lane-ready", status="DONE", stage="done", updated_at=now - 5),
+        ]
+        prog_stall = ProgressSnapshot(
+            source="progress_json",
+            kind="rolling",
+            updated_at=now - 300.0,
+            heartbeat_ttl_s=120.0,
+            phase="upgrade",
+            current_target="host-a",
+            completed=1,
+            total=4,
+            failed=0,
+        )
+        snap = build_hq_snapshot(
+            beads_snapshot={"repos_scanned": 0, "repos_with_beads": 0, "status_counts": {}, "errors": {}, "issues": []},
+            lanes=lanes,
+            releases=[],
+            events=[],
+            alerts=[],
+            stats_report=None,
+            progress={"lane-stall": prog_stall},
+            agent_statuses={"p1": "working"},
+            now=now,
+        )
+        self.assertEqual(snap["lane_summary"]["attention"], 1)
+        self.assertEqual(snap["lane_summary"]["waiting"], 1)
+        self.assertEqual(snap["lane_summary"]["working"], 1)
+        self.assertEqual(snap["lane_summary"]["ready"], 1)
+        by_id = {ln["lane_id"]: ln for ln in snap["lanes"]}
+        self.assertEqual(by_id["lane-attn"]["status_meta"]["label"], "Needs you")
+        self.assertEqual(by_id["lane-work"]["status_meta"]["label"], "Working")
+        self.assertEqual(by_id["lane-stall"]["status_meta"]["label"], "Stalled")
+        self.assertTrue(by_id["lane-stall"]["progress"]["is_stalled"])
+        self.assertEqual(by_id["lane-ready"]["status_meta"]["label"], "Ready")
+
 
 if __name__ == "__main__":
     unittest.main()

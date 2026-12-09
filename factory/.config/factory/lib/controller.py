@@ -33,7 +33,14 @@ from .capabilities import (
     has_remote_factory_branch,
     probe_host_capabilities,
 )
-from .dashboard import summarize_blocked_pane_output
+from .dashboard import (
+    describe_lane_status,
+    filter_and_sort_lanes,
+    is_lane_active,
+    lane_pane_statuses,
+    summarize_blocked_pane_output,
+    summarize_lane_statuses,
+)
 from .experiments import assign_experiments, load_experiments_config, resolve_prompt_path
 from .fleet import (
     DEFAULT_MAX_LANES,
@@ -5664,22 +5671,54 @@ class FactoryController:
             return line[:max_w]
         return line[: max_w - 3] + "..."
 
-    def render_board(self, *, width: int | None = None, max_rows: int | None = None, tz: tzinfo | None = None) -> str:
+    def render_board(
+        self,
+        *,
+        width: int | None = None,
+        max_rows: int | None = None,
+        tz: tzinfo | None = None,
+        sort_by: str = "urgency",
+        filter_mode: str = "all",
+        offset: int = 0,
+        agent_statuses: Mapping[str, str] | None = None,
+    ) -> str:
+        now = time.time()
         remote_lanes: list[LaneRecord] = []
         remote_tokens: list[TokenUsageRecord] = []
-        remote_progress: dict[str, ProgressSnapshot] = {}
+        progress_map: dict[str, ProgressSnapshot] = {}
+        merged_statuses: dict[str, str] = dict(agent_statuses or {})
         for snap in self._fleet_snapshots:
             if snap.ok:
                 remote_lanes.extend(snap.lanes)
                 remote_tokens.extend(snap.token_usage)
-                remote_progress.update(snap.progress)
+                progress_map.update(snap.progress)
+                merged_statuses.update(snap.agent_statuses)
         local_lanes = self.ledger.list_lanes(active_only=False)
-        local_active = sum(1 for ln in local_lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
-        lanes = sorted(
-            [*local_lanes, *remote_lanes],
-            key=lambda ln: (-ln.created_at, ln.lane_id),
+        for ln in local_lanes:
+            if is_lane_active(ln):
+                try:
+                    prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
+                except Exception:
+                    prog = None
+                if prog is not None:
+                    progress_map[ln.lane_id] = prog
+        local_active = sum(1 for ln in local_lanes if is_lane_active(ln))
+        all_lanes = [*local_lanes, *remote_lanes]
+        summary = summarize_lane_statuses(
+            all_lanes,
+            progress=progress_map,
+            agent_statuses=merged_statuses,
+            now=now,
         )
-        active_count = sum(1 for ln in lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
+        lanes = filter_and_sort_lanes(
+            all_lanes,
+            filter_mode=filter_mode,
+            sort_by=sort_by,
+            progress=progress_map,
+            agent_statuses=merged_statuses,
+            now=now,
+        )
+        active_count = summary["active"]
         wiki_lock = self.ledger.lock_status("wiki")
         kpis_line = render_compact_kpis(
             compute_stats(
@@ -5697,8 +5736,9 @@ class FactoryController:
         )
         header_title = f"=== WORKDAY AGENT FACTORY ({active_count}/{display_max_lanes} active) ==="
         lock_line = (
-            f"Wiki Lock: {wiki_lock['holder'] if wiki_lock else 'free'} | "
-            f"Jev Active: {', '.join(k for k, v in self.jev.active_gates.items() if v) or 'none'}"
+            f"▲{summary['attention']} ⏱{summary['waiting']} ●{summary['working']} ○{summary['idle']} ✓{summary['ready']} | "
+            f"Wiki: {wiki_lock['holder'] if wiki_lock else 'free'} | "
+            f"Jev: {', '.join(k for k, v in self.jev.active_gates.items() if v) or 'none'}"
         )
 
         fleet_line: str | None = None
@@ -5720,10 +5760,10 @@ class FactoryController:
             div_w = 126 + (lane_col_w - 18)
             divider = "-" * (div_w if width is None else min(width, div_w))
         elif width >= 72:
-            col_header = f"{'LANE':<16} {'STAGE':<9} {'STATUS':<12} {'REP':<3} {'CREATED':<11} {'ELAPSED':<7} BLOCKER"
+            col_header = f"{'LANE':<16} {'STAGE':<9} {'STATUS':<14} {'REP':<3} {'CREATED':<11} {'ELAPSED':<7} BLOCKER"
             divider = "-" * width
         else:
-            col_header = f"{'LANE':<16} {'STAGE':<9} {'STATUS':<12} {'REP':<3} ELAPSED"
+            col_header = f"{'LANE':<16} {'STAGE':<9} {'STATUS':<14} {'REP':<3} ELAPSED"
             divider = "-" * max(1, width)
 
         lines = [
@@ -5741,55 +5781,51 @@ class FactoryController:
             ]
         )
 
-        visible_lanes = lanes[:max_rows] if (max_rows is not None and max_rows > 0) else lanes
-        now = time.time()
+        start = max(0, int(offset))
+        visible_lanes = lanes[start : start + max_rows] if (max_rows is not None and max_rows > 0) else lanes[start:]
+        glyph_map = {"working": "●", "idle": "○", "blocked": "!", "done": "✓"}
         for ln in visible_lanes:
             elapsed_s = int((ln.completed_at or now) - ln.created_at)
             mins, secs = divmod(max(0, elapsed_s), 60)
             elapsed_str = f"{mins:02d}m{secs:02d}s"
+            prog = progress_map.get(ln.lane_id)
+            meta = describe_lane_status(ln, progress=prog, agent_statuses=merged_statuses, now=now)
+            status_text = f"{meta.icon} {meta.label}"
             blocker = (ln.blocker_summary or "").replace("\r", " ").replace("\n", " ")
             if width is None or width >= 105:
                 created_str = format_epoch_timestamp(ln.created_at, tz=tz, compact=False)[:16]
+                panes = lane_pane_statuses(ln, merged_statuses)
+                pane_str = "".join(glyph_map.get(st, "?") for _r, st in panes) if panes else f"{ln.lane_count}p"
                 prefix = (
-                    f"{ln.lane_id[:lane_col_w]:<{lane_col_w}} {ln.stage[:9]:<9} {ln.status[:14]:<14} {ln.lane_count:<5} "
+                    f"{ln.lane_id[:lane_col_w]:<{lane_col_w}} {ln.stage[:9]:<9} {status_text[:14]:<14} {pane_str[:5]:<5} "
                     f"{ln.builder_model[:14]:<14} {ln.repair_rounds:<3} {created_str:<16} {elapsed_str[:7]:<7} "
                 )
                 rem = 32 if width is None else max(8, width - len(prefix))
-                if not blocker and ln.status == "RUN":
-                    prog = (
-                        remote_progress.get(ln.lane_id)
-                        if ln.machine
-                        else resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
-                    )
-                    if prog is not None:
-                        blocker = prog.compact_summary(rem, now=now)
+                if not blocker and prog is not None:
+                    blocker = prog.compact_summary(rem, now=now)
                 row = prefix + blocker[:rem]
             elif width >= 72:
                 created_str = format_epoch_timestamp(ln.created_at, tz=tz, compact=True)[:11]
                 prefix = (
-                    f"{ln.lane_id[:16]:<16} {ln.stage[:9]:<9} {ln.status[:12]:<12} "
+                    f"{ln.lane_id[:16]:<16} {ln.stage[:9]:<9} {status_text[:14]:<14} "
                     f"{ln.repair_rounds:<3} {created_str:<11} {elapsed_str[:7]:<7} "
                 )
                 rem = max(8, width - len(prefix))
-                if not blocker and ln.status == "RUN":
-                    prog = (
-                        remote_progress.get(ln.lane_id)
-                        if ln.machine
-                        else resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
-                    )
-                    if prog is not None:
-                        blocker = prog.compact_summary(rem, now=now)
+                if not blocker and prog is not None:
+                    blocker = prog.compact_summary(rem, now=now)
                 row = prefix + blocker[:rem]
             else:
                 row = (
-                    f"{ln.lane_id[:16]:<16} {ln.stage[:9]:<9} {ln.status[:12]:<12} "
+                    f"{ln.lane_id[:16]:<16} {ln.stage[:9]:<9} {status_text[:14]:<14} "
                     f"{ln.repair_rounds:<3} {elapsed_str}"
                 )
             lines.append(self._clamp_board_line(row, width))
 
         if not lanes:
-            lines.append(self._clamp_board_line("(no lanes yet — run: factory-ctl spawn <repo> <issue-id>)", width))
-        elif max_rows is not None and max_rows > 0 and len(lanes) > max_rows:
-            remaining = len(lanes) - max_rows
-            lines.append(self._clamp_board_line(f"... +{remaining} more", width))
+            empty_msg = "(no lanes yet — run: factory-ctl spawn <repo> <issue-id>)" if not all_lanes else f"(no lanes match filter={filter_mode})"
+            lines.append(self._clamp_board_line(empty_msg, width))
+        elif len(lanes) > start + len(visible_lanes) or start > 0:
+            remaining = max(0, len(lanes) - (start + len(visible_lanes)))
+            more_msg = f"... +{remaining} more (offset {start}/{len(lanes)})" if start > 0 else f"... +{remaining} more"
+            lines.append(self._clamp_board_line(more_msg, width))
         return "\n".join(lines)

@@ -8,7 +8,16 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from .beads import BeadIssue
-from .dashboard import PIPELINE_STAGES, AttentionItem, collect_attention, is_lane_active, lane_pane_statuses, summarize_event
+from .dashboard import (
+    PIPELINE_STAGES,
+    AttentionItem,
+    collect_attention,
+    describe_lane_status,
+    is_lane_active,
+    lane_pane_statuses,
+    summarize_event,
+    summarize_lane_statuses,
+)
 from .fleet import DEFAULT_MAX_LANES, RemoteHostSnapshot, merge_beads_snapshots, resolve_fleet_max_lanes
 from .ledger import (
     AlertRecord,
@@ -45,10 +54,11 @@ def _jsonable(value: Any) -> Any:
     return str(value)
 
 
-def _progress_dict(prog: ProgressSnapshot) -> dict[str, Any]:
+def _progress_dict(prog: ProgressSnapshot, *, now: float | None = None) -> dict[str, Any]:
     data = _jsonable(prog)
     data["is_done"] = prog.is_done
     data["is_failed"] = prog.is_failed
+    data["is_stalled"] = prog.is_stalled(now=now)
     try:
         data["count_label"] = prog.count_label()
     except Exception:
@@ -62,13 +72,25 @@ def _lane_dict(
     progress: Mapping[str, ProgressSnapshot],
     agent_statuses: Mapping[str, str],
     attention: Mapping[str, str],
+    now: float | None = None,
 ) -> dict[str, Any]:
     data = lane.to_dict()
     data["active"] = is_lane_active(lane)
-    data["panes"] = [{"role": role, "status": status} for role, status in lane_pane_statuses(lane, agent_statuses)]
+    panes = lane_pane_statuses(lane, agent_statuses)
+    data["panes"] = [{"role": role, "status": status} for role, status in panes]
     prog = progress.get(lane.lane_id)
-    data["progress"] = _progress_dict(prog) if prog is not None else None
+    data["progress"] = _progress_dict(prog, now=now) if prog is not None else None
     data["attention"] = attention.get(lane.lane_id)
+    meta = describe_lane_status(lane, progress=prog, panes=panes, now=now)
+    data["status_meta"] = {
+        "code": meta.code,
+        "label": meta.label,
+        "short": meta.short,
+        "icon": meta.icon,
+        "tone": meta.tone,
+        "bucket": meta.bucket,
+        "urgency": meta.urgency,
+    }
     return data
 
 
@@ -173,13 +195,11 @@ def build_hq_snapshot(
         if item.tab == "lanes" and item.target_id not in attention_by_lane:
             attention_by_lane[item.target_id] = item.severity
 
-    lane_rows = [_lane_dict(ln, progress=prog_map, agent_statuses=statuses, attention=attention_by_lane) for ln in lanes]
+    lane_rows = [_lane_dict(ln, progress=prog_map, agent_statuses=statuses, attention=attention_by_lane, now=ref_now) for ln in lanes]
     lane_rows.sort(key=lambda d: (not d["active"], -(d.get("updated_at") or 0.0)))
     active_count = sum(1 for d in lane_rows if d["active"])
-    occupancy = {st: 0 for st in PIPELINE_STAGES}
-    for d in lane_rows:
-        if d["active"] and d.get("stage") in occupancy:
-            occupancy[d["stage"]] += 1
+    lane_summary = summarize_lane_statuses(lanes, progress=prog_map, agent_statuses=statuses, now=ref_now)
+    occupancy = dict(lane_summary.get("stage_occupancy") or {st: 0 for st in PIPELINE_STAGES})
 
     release_rows = [_jsonable(r) for r in releases]
     release_rows.sort(key=lambda d: -(d.get("updated_at") or d.get("created_at") or 0.0))
@@ -197,6 +217,7 @@ def build_hq_snapshot(
         "kpis": _kpis(stats_report, active_lanes=active_count, max_lanes=max_lanes, status_counts=status_counts, open_alerts=len(alerts)),
         "attention": [_jsonable(a) for a in attention],
         "pipeline": {"stages": list(PIPELINE_STAGES), "occupancy": occupancy},
+        "lane_summary": lane_summary,
         "lanes": lane_rows,
         "releases": release_rows,
         "beads": {
