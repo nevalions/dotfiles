@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import fcntl
 import json
 import os
 import re
@@ -3786,3 +3788,108 @@ class PiTeamRunAdapter:
             check=False,
         )
         return proc.returncode == 0
+
+
+def watch_pid_path(db_path: str | Path) -> Path:
+    return Path(db_path).expanduser().resolve().parent / "watch.pid"
+
+
+def watch_lock_path(db_path: str | Path) -> Path:
+    return Path(db_path).expanduser().resolve().parent / "watch.lock"
+
+
+def write_watch_pid(db_path: str | Path, pid: int | None = None) -> Path:
+    path = watch_pid_path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(os.getpid() if pid is None else int(pid)), encoding="utf-8")
+    return path
+
+
+def remove_watch_pid(db_path: str | Path, pid: int | None = None) -> None:
+    path = watch_pid_path(db_path)
+    expected = str(os.getpid() if pid is None else int(pid))
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8").strip() == expected:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def acquire_watch_lock(db_path: str | Path) -> int | None:
+    path = watch_lock_path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            return None
+        raise
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    except OSError:
+        pass
+    write_watch_pid(db_path)
+    return fd
+
+
+def release_watch_lock(db_path: str | Path, fd: int | None) -> None:
+    remove_watch_pid(db_path)
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def is_watch_running(db_path: str | Path) -> bool:
+    lock_file = watch_lock_path(db_path)
+    if lock_file.is_file():
+        fd: int | None = None
+        try:
+            fd = os.open(str(lock_file), os.O_RDWR)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                return True
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    path = watch_pid_path(db_path)
+    if not path.is_file():
+        return False
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if cmdline_path.is_file():
+        try:
+            cmdline = cmdline_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+            if "factory-ctl" not in cmdline or "watch" not in cmdline:
+                return False
+        except OSError:
+            pass
+    return True

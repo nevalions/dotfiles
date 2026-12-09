@@ -474,6 +474,7 @@ class TestFleetCoordination(unittest.TestCase):
 
         exec_argv = build_remote_exec_argv("asus-nix", ["status", "--json"])
         self.assertEqual(exec_argv[:4], ["hc", "exec", "--on", "asus-nix"])
+        self.assertIn("FACTORY_REMOTE_EXEC=1", exec_argv)
         self.assertEqual(exec_argv[-3:], ["_", "status", "--json"])
         self.assertIn("exec factory-ctl", exec_argv[-4])
 

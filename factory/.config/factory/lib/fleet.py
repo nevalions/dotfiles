@@ -397,6 +397,8 @@ def build_remote_exec_argv(
         "FACTORY_HERDR_BACKEND=app",
         "--env",
         "FACTORY_HERDR_ATTACH=1",
+        "--env",
+        "FACTORY_REMOTE_EXEC=1",
     ]
     if cwd:
         cmd.extend(["--cwd", cwd])

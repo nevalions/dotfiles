@@ -6317,6 +6317,241 @@ apps:
         self.assertEqual(state.pending_release_action, ("recheck", rel_await.release_id))
         self.assertIn("release_action", actions_c)
 
+    def _setup_await_deploy_release(self, base: Path, *, name: str = "demo", tag: str = "v0.2.125"):
+        from lib.releases import ReleaseWatcher
+
+        _, repo, sha = self._init_repo(base, name=name, with_ci=False, tag=tag)
+        kube_repo = self._make_kube_repo(
+            base,
+            overlays={
+                f"{name}/overlays/bay": f"images:\n  - name: harbor.lvl47.ru/apps/{name}-app\n    newTag: v0.2.124\n",
+            },
+        )
+        bump_script = kube_repo / "scripts" / "bump-image.sh"
+        bump_script.parent.mkdir(parents=True, exist_ok=True)
+        bump_script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        targets_cfg = base / "deploy-targets.json"
+        targets_cfg.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "kube_repo": str(kube_repo),
+                    "targets": {
+                        name: {
+                            "tag_strategy": "release_tag",
+                            "stages": [
+                                {
+                                    "name": "bay",
+                                    "overlay": f"{name}/overlays/bay",
+                                    "cluster": "bay",
+                                    "kustomization": name,
+                                    "namespace": name,
+                                    "images": [f"{name}-app"],
+                                }
+                            ],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        ledger = FactoryLedger(base / "state.db")
+        herdr = FakeHerdr()
+        watcher = ReleaseWatcher(
+            ledger,
+            herdr=herdr,
+            config_path=targets_cfg,
+            kube_repo_override=kube_repo,
+            kubectl_runner=lambda _args: subprocess.CompletedProcess(
+                args=["kubectl"], returncode=0, stdout="{}", stderr=""
+            ),
+            poll_interval=0.0,
+        )
+        rel = ledger.create_release(
+            release_id=f"{name}-{sha[:8]}",
+            repo_name=name,
+            repo_root=str(repo),
+            commit_sha=sha,
+            base_branch="main",
+            tag=tag,
+            status="await_deploy_approval",
+            stages=[
+                {
+                    "name": "bay",
+                    "overlay": f"{name}/overlays/bay",
+                    "cluster": "bay",
+                    "kustomization": name,
+                    "namespace": name,
+                    "images": [f"{name}-app"],
+                }
+            ],
+        )
+        return ledger, watcher, kube_repo, rel
+
+    def test_approve_deploy_systemd_run_resolves_pid_and_fast_exit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-rel-systemd-") as td:
+            base = Path(td)
+            ledger, watcher, _kube_repo, rel = self._setup_await_deploy_release(base)
+            run_calls: list[list[str]] = []
+            real_run = subprocess.run
+
+            def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if cmd[0] == "git":
+                    return real_run(cmd, **kwargs)
+                run_calls.append(cmd)
+                if cmd[0] == "systemd-run":
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "systemctl":
+                    return subprocess.CompletedProcess(cmd, 0, "424242\n", "")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            with (
+                mock.patch.dict(os.environ, {"FACTORY_NO_SYSTEMD_RUN": "0"}, clear=False),
+                mock.patch("lib.releases.shutil.which", return_value="/usr/bin/systemd-run"),
+                mock.patch("lib.releases.subprocess.run", side_effect=fake_run),
+            ):
+                updated = watcher.approve_deploy(rel.release_id)
+
+            self.assertEqual(updated.status, "deploying")
+            self.assertEqual(updated.deploy_pid, 424242)
+            self.assertEqual(run_calls[0][0], "systemd-run")
+            self.assertIn("--user", run_calls[0])
+            self.assertEqual(run_calls[1][:4], ["systemctl", "--user", "show", "-p"])
+
+            rel2 = ledger.update_release(rel.release_id, status="await_deploy_approval", deploy_pid=None)
+            log_path = watcher._state_logs_dir() / f"{rel2.release_id}-stage{rel2.current_stage_idx}.log"
+            pid_path = Path(str(log_path) + ".pid")
+            exit_path = Path(str(log_path) + ".exit")
+
+            def fake_run_pid_file(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if cmd[0] == "git":
+                    return real_run(cmd, **kwargs)
+                if cmd[0] == "systemd-run":
+                    pid_path.parent.mkdir(parents=True, exist_ok=True)
+                    pid_path.write_text("515151\n", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "systemctl":
+                    return subprocess.CompletedProcess(cmd, 0, "0\n", "")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            with (
+                mock.patch.dict(os.environ, {"FACTORY_NO_SYSTEMD_RUN": "0"}, clear=False),
+                mock.patch("lib.releases.shutil.which", return_value="/usr/bin/systemd-run"),
+                mock.patch("lib.releases.subprocess.run", side_effect=fake_run_pid_file),
+            ):
+                updated2 = watcher.approve_deploy(rel2.release_id)
+            self.assertEqual(updated2.deploy_pid, 515151)
+
+            rel3 = ledger.update_release(rel.release_id, status="await_deploy_approval", deploy_pid=None)
+
+            def fake_run_fast_exit(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if cmd[0] == "git":
+                    return real_run(cmd, **kwargs)
+                if cmd[0] == "systemd-run":
+                    exit_path.parent.mkdir(parents=True, exist_ok=True)
+                    exit_path.write_text("0\n", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "systemctl":
+                    return subprocess.CompletedProcess(cmd, 1, "", "Unit not found")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            with (
+                mock.patch.dict(os.environ, {"FACTORY_NO_SYSTEMD_RUN": "0"}, clear=False),
+                mock.patch("lib.releases.shutil.which", return_value="/usr/bin/systemd-run"),
+                mock.patch("lib.releases.subprocess.run", side_effect=fake_run_fast_exit),
+            ):
+                updated3 = watcher.approve_deploy(rel3.release_id)
+            self.assertEqual(updated3.deploy_pid, 0)
+
+    def test_approve_deploy_remote_exec_queues_for_watch_and_ticks_immediately(self) -> None:
+        import time as _time
+        from lib.controller import acquire_watch_lock, release_watch_lock
+        from lib.releases import QUEUED_DETAIL_PREFIX
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-queue-") as td:
+            base = Path(td)
+            ledger, watcher, _kube_repo, rel = self._setup_await_deploy_release(base)
+            lock_fd = acquire_watch_lock(ledger.db_path)
+            self.assertIsNotNone(lock_fd)
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {"FACTORY_REMOTE_EXEC": "1", "FACTORY_NO_SYSTEMD_RUN": "1"},
+                    clear=False,
+                ):
+                    queued = watcher.approve_deploy(rel.release_id)
+            finally:
+                release_watch_lock(ledger.db_path, lock_fd)
+
+            self.assertEqual(queued.status, "deploying")
+            self.assertIsNone(queued.deploy_pid)
+            self.assertTrue((queued.rollout_detail or "").startswith(QUEUED_DETAIL_PREFIX))
+            events = ledger.list_events(lane_id=rel.lane_id)
+            self.assertTrue(any(ev.kind == "release_deploy_queued" for ev in events))
+
+            launched: list[str] = []
+
+            def fake_launcher(
+                rec: ReleaseRecord, _stage: dict[str, Any], _kube: Path, log_path: Path
+            ) -> int:
+                launched.append(rec.release_id)
+                log_path.write_text("nothing to change: every image is already at its tag\n", encoding="utf-8")
+                Path(str(log_path) + ".exit").write_text("0\n", encoding="utf-8")
+                return 77777
+
+            watcher._deploy_launcher = fake_launcher
+            watcher.poll_interval = 60.0
+            watcher._last_tick_mono = _time.monotonic()
+
+            updated = watcher.tick_all()
+            self.assertEqual(launched, [rel.release_id])
+            self.assertEqual(len(updated), 1)
+            self.assertEqual(updated[0].status, "deploying")
+            self.assertEqual(updated[0].deploy_pid, 77777)
+            self.assertIn("Running bump-image.sh", updated[0].rollout_detail or "")
+
+            finished = watcher.tick_all(force=True)
+            self.assertEqual(len(finished), 1)
+            self.assertEqual(finished[0].status, "deployed")
+
+    def test_approve_deploy_remote_exec_without_watch_raises_without_dead_row(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-rel-nowatch-") as td:
+            base = Path(td)
+            ledger, watcher, _kube_repo, rel = self._setup_await_deploy_release(base)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"FACTORY_REMOTE_EXEC": "1", "FACTORY_NO_SYSTEMD_RUN": "1"},
+                    clear=False,
+                ),
+                mock.patch("lib.releases.is_watch_running", return_value=False),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    watcher.approve_deploy(rel.release_id)
+            self.assertIn("factory-ctl watch", str(ctx.exception))
+            current = ledger.get_release(rel.release_id)
+            assert current is not None
+            self.assertEqual(current.status, "await_deploy_approval")
+            self.assertIsNone(current.deploy_pid)
+
+    def test_tick_deploying_empty_log_missing_exit_reports_terminated(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-rel-emptylog-") as td:
+            base = Path(td)
+            ledger, watcher, _kube_repo, rel = self._setup_await_deploy_release(base)
+            empty_log = base / "empty-stage0.log"
+            empty_log.write_text("", encoding="utf-8")
+            rel = ledger.update_release(
+                rel.release_id,
+                status="deploying",
+                deploy_pid=999999,
+                deploy_log_path=str(empty_log),
+                rollout_detail="Running bump-image.sh for demo/overlays/bay (v0.2.125)",
+            )
+            with mock.patch("lib.releases._pid_alive", return_value=False):
+                failed = watcher.tick_release(rel)
+            self.assertEqual(failed.status, "deploy_failed")
+            self.assertIn("terminated before writing exit status or output", failed.error_summary or "")
+
 
 class TestStaleIdleAndDeliverDeadEnds(unittest.TestCase):
     def _init_repo(self, root: Path) -> None:

@@ -6,15 +6,17 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .forgejo_pr import ForgejoAPIError, ForgejoClient, load_forgejo_token, parse_forgejo_remote
 from .herdr_client import HerdrClient
-from .ledger import DEFAULT_DB_PATH, FactoryLedger, ReleaseRecord
+from .ledger import DEFAULT_DB_PATH, FactoryLedger, ReleaseRecord, is_watch_running
 from .repo_policy import resolve_repo_policy
 
 DEFAULT_DEPLOY_TARGETS_PATH = Path(__file__).resolve().parent.parent / "deploy-targets.json"
@@ -23,6 +25,9 @@ DEFAULT_RELEASE_POLL_INTERVAL = 30.0
 DEFAULT_AUTODEPLOY_TIMEOUT = 2100.0  # 35m (matches auto-deploy.md 30m alert + grace)
 DEFAULT_ROLLOUT_TIMEOUT = 900.0  # 15m
 DEFAULT_KUBECTL_TIMEOUT = "10s"
+DEFAULT_REMOTE_EXEC_ENV = "FACTORY_REMOTE_EXEC"
+DEFAULT_NO_SYSTEMD_RUN_ENV = "FACTORY_NO_SYSTEMD_RUN"
+QUEUED_DETAIL_PREFIX = "Queued bump-image.sh for "
 
 _SEMVER_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 _PR_LINE_RE = re.compile(r"PR\s+#(\d+):\s*(https?://\S+)")
@@ -945,9 +950,37 @@ class ReleaseWatcher:
             pass
 
         if self._deploy_launcher is not None:
-            pid = self._deploy_launcher(rel, stage, kube_repo, log_path)
+            pid: int | None = self._deploy_launcher(rel, stage, kube_repo, log_path)
         else:
             pid = self._spawn_bump_script(rel, stage, kube_repo, log_path, exit_path)
+            if pid is None:
+                if not is_watch_running(self.ledger.db_path):
+                    raise RuntimeError(
+                        "Cannot detach bump-image.sh inside hc exec: systemd-run --user is unavailable "
+                        "and factory-ctl watch is not running."
+                    )
+                rel = self.ledger.update_release(
+                    rel.release_id,
+                    status="deploying",
+                    deploy_pid=None,
+                    deploy_log_path=str(log_path),
+                    previous_pins=prev_pins,
+                    rollback_cmd=rollback_cmd,
+                    error_summary=None,
+                    rollout_detail=f"{QUEUED_DETAIL_PREFIX}{overlay} ({rel.tag})",
+                )
+                self.ledger.record_event(
+                    "release_deploy_queued",
+                    {
+                        "release_id": rel.release_id,
+                        "stage": stage.get("name"),
+                        "overlay": overlay,
+                        "tag": rel.tag,
+                        "log_path": str(log_path),
+                    },
+                    lane_id=rel.lane_id,
+                )
+                return rel
 
         rel = self.ledger.update_release(
             rel.release_id,
@@ -980,7 +1013,7 @@ class ReleaseWatcher:
         kube_repo: Path,
         log_path: Path,
         exit_path: Path,
-    ) -> int:
+    ) -> int | None:
         script = kube_repo / "scripts/bump-image.sh"
         if not script.is_file():
             raise RuntimeError(f"kube-lvl47 bump script not found: {script}")
@@ -997,19 +1030,85 @@ class ReleaseWatcher:
             note,
         ]
         quoted_cmd = " ".join(shlex.quote(p) for p in cmd_parts)
-        wrapper = f"{quoted_cmd}; rc=$?; printf '%s\\n' \"$rc\" > {shlex.quote(str(exit_path))}; exit \"$rc\""
-        log_file = log_path.open("w", encoding="utf-8")
-        try:
-            proc = subprocess.Popen(
-                ["bash", "-c", wrapper],
-                cwd=str(kube_repo),
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
+        pid_path = Path(str(log_path) + ".pid")
+        for stale_path in (pid_path, exit_path):
+            try:
+                stale_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        wrapper = (
+            f"exec > {shlex.quote(str(log_path))} 2>&1; "
+            f"printf '%s\\n' \"$$\" > {shlex.quote(str(pid_path))}; "
+            f"{quoted_cmd}; rc=$?; "
+            f"printf '%s\\n' \"$rc\" > {shlex.quote(str(exit_path))}; "
+            f"exit \"$rc\""
+        )
+
+        if shutil.which("systemd-run") and os.environ.get(DEFAULT_NO_SYSTEMD_RUN_ENV) != "1":
+            env = os.environ.copy()
+            if not env.get("XDG_RUNTIME_DIR"):
+                runtime_dir = Path(f"/run/user/{os.getuid()}")
+                if runtime_dir.is_dir():
+                    env["XDG_RUNTIME_DIR"] = str(runtime_dir)
+            safe_id = re.sub(r"[^a-zA-Z0-9_.-]+", "-", rel.release_id).strip("-") or "release"
+            unit_name = f"factory-release-{safe_id}-s{rel.current_stage_idx}-{uuid.uuid4().hex[:6]}"
+            proc_run = subprocess.run(
+                [
+                    "systemd-run",
+                    "--user",
+                    "--unit",
+                    unit_name,
+                    "--collect",
+                    "--working-directory",
+                    str(kube_repo),
+                    "--",
+                    "bash",
+                    "-c",
+                    wrapper,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                check=False,
             )
-            return int(proc.pid)
-        finally:
-            log_file.close()
+            if proc_run.returncode == 0:
+                show_proc = subprocess.run(
+                    ["systemctl", "--user", "show", "-p", "MainPID", "--value", unit_name],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                if show_proc.returncode == 0:
+                    raw_pid = show_proc.stdout.strip()
+                    if raw_pid.isdigit() and int(raw_pid) > 0:
+                        return int(raw_pid)
+                if pid_path.is_file():
+                    try:
+                        raw_pid = pid_path.read_text(encoding="utf-8").strip()
+                        if raw_pid.isdigit() and int(raw_pid) > 0:
+                            return int(raw_pid)
+                    except OSError:
+                        pass
+                if exit_path.is_file():
+                    return 0
+                return 0
+
+        if os.environ.get(DEFAULT_REMOTE_EXEC_ENV) == "1":
+            return None
+
+        proc = subprocess.Popen(
+            ["bash", "-c", wrapper],
+            cwd=str(kube_repo),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return int(proc.pid)
 
     def skip_release(self, target: str, *, reason: str = "skipped_by_user") -> ReleaseRecord:
         rel = self.find_release(target)
@@ -1357,8 +1456,65 @@ class ReleaseWatcher:
             except (OSError, ValueError):
                 exit_code = None
 
+        if (
+            rel.deploy_pid is None
+            and exit_code is None
+            and (rel.rollout_detail or "").startswith(QUEUED_DETAIL_PREFIX)
+        ):
+            stage = rel.current_stage
+            target = resolve_deploy_target(
+                rel.repo_name,
+                config_path=self.config_path,
+                kube_repo_override=self.kube_repo_override,
+            )
+            if stage is not None and rel.tag:
+                overlay = str(stage.get("overlay") or "")
+                if log_path is None:
+                    log_path = self._state_logs_dir() / f"{rel.release_id}-stage{rel.current_stage_idx}.log"
+                    exit_path = Path(str(log_path) + ".exit")
+                if self._deploy_launcher is not None:
+                    pid: int | None = self._deploy_launcher(rel, stage, target.kube_repo, log_path)
+                else:
+                    pid = self._spawn_bump_script(rel, stage, target.kube_repo, log_path, exit_path)
+                if pid is not None:
+                    rel = self.ledger.update_release(
+                        rel.release_id,
+                        deploy_pid=pid,
+                        deploy_log_path=str(log_path),
+                        rollout_detail=f"Running bump-image.sh for {overlay} ({rel.tag})",
+                    )
+                    self.ledger.record_event(
+                        "release_deploy_started",
+                        {
+                            "release_id": rel.release_id,
+                            "stage": stage.get("name"),
+                            "overlay": overlay,
+                            "tag": rel.tag,
+                            "pid": pid,
+                            "log_path": str(log_path),
+                        },
+                        lane_id=rel.lane_id,
+                    )
+                    return rel
+
         if exit_code is None and _pid_alive(rel.deploy_pid):
             return rel
+
+        if exit_code is None and (not log_path or not log_path.is_file() or log_path.stat().st_size == 0):
+            summary = f"bump-image.sh terminated before writing exit status or output (log: {log_path})"
+            rel = self.ledger.update_release(
+                rel.release_id,
+                status="deploy_failed",
+                deploy_pid=None,
+                error_summary=summary,
+            )
+            return self._notify_once(
+                rel,
+                f"deploy_terminated:{rel.current_stage_idx}",
+                f"Deploy terminated: {rel.repo_name}",
+                summary,
+                sound="request",
+            )
 
         target = resolve_deploy_target(
             rel.repo_name,
@@ -1512,12 +1668,19 @@ class ReleaseWatcher:
     def tick_all(self, *, force: bool = False) -> list[ReleaseRecord]:
         if self.dry_run and self._client_factory is None and self._kubectl_runner is None:
             return []
+        active = self.ledger.list_releases(active_only=True)
+        has_queued_deploy = any(
+            rel.status == "deploying"
+            and rel.deploy_pid is None
+            and (rel.rollout_detail or "").startswith(QUEUED_DETAIL_PREFIX)
+            for rel in active
+        )
         now_mono = time.monotonic()
-        if not force and self._last_tick_mono and (now_mono - self._last_tick_mono) < self.poll_interval:
+        if not force and not has_queued_deploy and self._last_tick_mono and (now_mono - self._last_tick_mono) < self.poll_interval:
             return []
         self._last_tick_mono = now_mono
         updated: list[ReleaseRecord] = []
-        for rel in self.ledger.list_releases(active_only=True):
+        for rel in active:
             if rel.status in ("post_merge_ci", "watching_autodeploy", "deploying", "verifying_rollout"):
                 updated.append(self.tick_release(rel))
         return updated
