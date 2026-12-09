@@ -186,6 +186,41 @@ GIT_CEO_ALLOW_RULES: tuple[str, ...] = (
     f"command(regex:^git{_GIT_SAFE_FLAGS_RE} +(status|diff|log|show|branch|rev-parse|merge-tree|worktree +list|fetch|pull +--ff-only|ls-files|rev-list)( +[^;&|`$<>\\r\\n]+)?$)",
 )
 
+_RELPATH_RE = r"([A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*"
+
+LANE_SCRIPTS_ALLOW_RULES: tuple[str, ...] = (
+    rf"command(regex:^(bash +)?(\./)?scripts/{_RELPATH_RE}( +[^;&|`$<>\r\n]+)?$)",
+)
+
+_CURL_OPT_RE = (
+    r"(-[sSLfiI]+"
+    r"|--(head|silent|show-error|fail|location|include)"
+    r"|(-m|--max-time|--connect-timeout)( +|=)[0-9]+(\.[0-9]+)?"
+    r'''|((-H|-A) +|(--header|--user-agent)( +|=))([A-Za-z0-9][A-Za-z0-9._/:,=+-]*|"[A-Za-z0-9][A-Za-z0-9._/:@,=;+ ()*-]*"|'[A-Za-z0-9][A-Za-z0-9._/:@,=;+ ()*-]*')'''
+    rf'''|(-o +|--output( +|=))(/dev/null|/tmp/{_RELPATH_RE}|"/tmp/{_RELPATH_RE}"|'/tmp/{_RELPATH_RE}'))'''
+)
+_CURL_URL_RE = (
+    r'''(https?://[A-Za-z0-9._~:/?#\[\]@!+,=%-]+'''
+    r'''|"https?://[A-Za-z0-9._~:/?#\[\]@!&()*+,=%-]+"'''
+    r"""|'https?://[A-Za-z0-9._~:/?#\[\]@!&()*+,=%-]+')"""
+)
+
+LANE_CURL_READONLY_ALLOW_RULES: tuple[str, ...] = (
+    rf"command(regex:^curl( +{_CURL_OPT_RE})* +{_CURL_URL_RE}( +{_CURL_OPT_RE})*$)",
+)
+
+_GIT_CLONE_OPT_RE = (
+    r"(--depth( +|=)[0-9]+"
+    r"|(-b|--branch)( +|=)[A-Za-z0-9._/@+-]+"
+    r"|--(single-branch|no-tags|quiet|bare|no-checkout|recurse-submodules|shallow-submodules)"
+    r"|-[qn]"
+    r"|--filter=[A-Za-z0-9._:=+-]+)"
+)
+
+LANE_GIT_CLONE_ALLOW_RULES: tuple[str, ...] = (
+    rf"command(regex:^git +clone( +{_GIT_CLONE_OPT_RE})* +https?://[A-Za-z0-9._~:/@+-]+( +(/tmp/{_RELPATH_RE}|(\./)?{_RELPATH_RE}))?$)",
+)
+
 GIT_LANE_ALLOW_RULES: tuple[str, ...] = (
     "command(git status)",
     "command(git diff)",
@@ -218,6 +253,7 @@ GIT_LANE_ALLOW_RULES: tuple[str, ...] = (
     "command(git restore)",
     "command(git apply)",
     f"command(regex:^git{_GIT_SAFE_FLAGS_RE} +(status|diff|log|show|rev-parse|merge-tree|branch|fetch|worktree +list|pull +--ff-only|add|commit|rev-list|ls-files|ls-remote|check-ignore|merge|rebase|checkout|switch|stash|tag|remote|config +(--get|--list)|cherry-pick|mv|rm|restore|apply)( +[^;&|`$<>\\r\\n]+)?$)",
+    *LANE_GIT_CLONE_ALLOW_RULES,
 )
 
 GIT_CEO_HARD_DENY_RULES: tuple[str, ...] = (
@@ -877,6 +913,8 @@ class FactoryController:
             "command(bd)",
             "command(pi-team-run)",
             *GIT_LANE_ALLOW_RULES,
+            *LANE_SCRIPTS_ALLOW_RULES,
+            *LANE_CURL_READONLY_ALLOW_RULES,
             "command(python3 -m compileall)",
             "command(python3 -m pytest)",
             "command(python3 -m py_compile)",

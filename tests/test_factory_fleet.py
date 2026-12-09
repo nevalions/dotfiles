@@ -1564,7 +1564,17 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
         ledger = FactoryLedger(db_path=self.tmp_path / "lane-perms.db")
         ctl = FactoryController(ledger=ledger, herdr=HerdrClient(dry_run=True), dry_run=True)
 
-        for repo_name, expected_cmds in (
+        import re
+
+        def _matches_rule(rule: str, cmd: str) -> bool:
+            if rule.startswith("command(regex:") and rule.endswith(")"):
+                return re.fullmatch(rule[len("command(regex:") : -1], cmd) is not None
+            if rule.startswith("command(") and rule.endswith(")"):
+                prefix = rule[len("command(") : -1]
+                return cmd == prefix or cmd.startswith(prefix + " ")
+            return False
+
+        for repo_name, expected_cmds, expected_concrete in (
             (
                 "kube-lvl47",
                 [
@@ -1578,14 +1588,17 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
                     "command(kubectl rollout status)",
                     "command(kubectl rollout history)",
                     "command(flux logs)",
-                    "command(bash captcha/image/)",
-                    "command(python3 .forgejo/)",
                     "command(scripts/ship.sh)",
-                    "command(bash ./scripts/)",
-                    "command(n8n/)",
-                    "command(bash n8n/)",
-                    "command(./n8n/)",
-                    "command(bash ./n8n/)",
+                ],
+                [
+                    "bash captcha/image/build.sh",
+                    "python3 .forgejo/check.py",
+                    "bash ./scripts/harbor-login.sh",
+                    "bash forgejo-runners/init/env-setup.sh build",
+                    "n8n/build.sh",
+                    "bash n8n/build.sh",
+                    "./n8n/build.sh",
+                    "bash ./n8n/build.sh",
                 ],
             ),
             (
@@ -1598,7 +1611,9 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
                     "command(trivy)",
                     "command(shellcheck)",
                     "command(./init/render-repo-variables.sh)",
-                    "command(./scripts/)",
+                ],
+                [
+                    "./scripts/build.sh",
                 ],
             ),
         ):
@@ -1612,6 +1627,11 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
             deny = set(cfg["permissions"]["deny"])
             for cmd in expected_cmds:
                 self.assertIn(cmd, allow, f"missing {cmd} in {repo_name} lane settings")
+            for concrete in expected_concrete:
+                self.assertTrue(
+                    any(_matches_rule(r, concrete) for r in allow),
+                    f"expected allow regex to match {concrete!r} in {repo_name} lane settings",
+                )
             self.assertIn("command(git pull --ff-only)", allow)
             self.assertIn("command(python3 -m compileall)", allow)
             self.assertIn("command(python3 -m pytest)", allow)
