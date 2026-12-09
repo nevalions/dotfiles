@@ -1527,7 +1527,12 @@ class HerdrAppBackend(HerdrBackend):
         folder = cwd or ("" if self.machine else str(Path.home()))
 
         def _append(doc: dict[str, Any]) -> None:
-            doc.setdefault("spaces", []).append(
+            spaces_list = [
+                sp
+                for sp in (doc.get("spaces") or [])
+                if not (isinstance(sp, dict) and sp.get("id") == raw_sp_id)
+            ]
+            spaces_list.append(
                 {
                     "id": raw_sp_id,
                     "name": name,
@@ -1545,6 +1550,7 @@ class HerdrAppBackend(HerdrBackend):
                     ],
                 }
             )
+            doc["spaces"] = spaces_list
 
         self._hc_doc_mutate(_append)
         sp_id = _qualify_machine_id(raw_sp_id, self.machine)

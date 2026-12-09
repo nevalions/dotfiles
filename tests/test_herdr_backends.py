@@ -294,6 +294,41 @@ class TestHerdrAppBackend(unittest.TestCase):
         self.assertEqual(res["terminal_id"], "t42")
         self.assertEqual(res["root_pane"]["tab_id"], "tab42")
 
+    def test_hc_workspace_create_replaces_auto_adopted_duplicate_space(self) -> None:
+        doc_state: dict[str, Any] = {"spaces": []}
+
+        def fake_run_shell(_cwd: str | None, *, space_id: str | None = None, tab_id: str | None = None) -> str:
+            # Simulate herdr-core/herdr-app auto-adopting the terminal before _hc_doc_mutate runs.
+            doc_state["spaces"].append(
+                {
+                    "id": space_id,
+                    "name": "",
+                    "folder": "/tmp/demo",
+                    "tabs": [
+                        {
+                            "id": tab_id,
+                            "name": "",
+                            "root": {"type": "block", "id": "adopt:p:t55", "content": {"terminal": "t55"}},
+                        }
+                    ],
+                }
+            )
+            return "t55"
+
+        def fake_doc_mutate(fn: Any) -> Any:
+            return fn(doc_state)
+
+        with (
+            mock.patch.object(self.backend, "_hc_run_shell", side_effect=fake_run_shell),
+            mock.patch.object(self.backend, "_hc_doc_mutate", side_effect=fake_doc_mutate),
+        ):
+            res = self.backend._hc_workspace_create(name="scrimmage-line-qd6x", cwd="/tmp/demo", focus=False)
+
+        matching = [sp for sp in doc_state["spaces"] if sp.get("id") == res["workspace_id"]]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0]["name"], "scrimmage-line-qd6x")
+        self.assertEqual(matching[0]["tabs"][0]["root"]["id"], res["pane_id"])
+
     def test_workspace_focus_close_and_move(self) -> None:
         seen: list[list[str]] = []
 
