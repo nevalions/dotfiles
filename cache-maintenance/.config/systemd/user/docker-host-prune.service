@@ -1,0 +1,9 @@
+[Unit]
+Description=Prune week-old unused host Docker images and build cache
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/docker-host-prune --apply
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=15min

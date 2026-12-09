@@ -1,7 +1,20 @@
 # Workstation cache maintenance
 
-Stowed user units prune unused uv cache monthly and unused dedicated DinD images created more than 168 hours ago weekly, each with up to one hour random delay and persistent catch-up. The image job shares the existing pressure-maintenance lock, skips unknown/running job containers, and checks both resident BuildKit history and the default builder for active builds. Unknown or unavailable checks prevent cleanup. Docker protects images referenced by containers. Volumes are never pruned. CI can start between an idle check and image pruning; this is a best-effort gate.
+Stowed user units prune:
+- unused `uv` cache monthly (`uv-cache-prune.timer`),
+- unused dedicated DinD images created more than 168 hours ago weekly (`forgejo-dind-image-prune.timer`), and
+- unused host Docker images and build cache older than 168 hours weekly (`docker-host-prune.timer`),
+
+each with up to one hour random delay and persistent catch-up. The Docker jobs share the existing `forgejo-runner-space.lock` lock, skip unknown/running CI job containers and active builds, and never prune volumes. `docker-host-prune` exits cleanly when the host Docker daemon is stopped or unavailable.
 
 The existing pressure-maintenance timer remains separate: it only runs bounded cache cleanup under disk pressure and only considers dangling images.
 
-Installed links currently point to this task worktree. Keep it until these changes are integrated and links moved. The weekly Pamac timer override and privileged install script are in `../cache-maintenance-root/`. DinD daemon GC configuration is local to `~/.local/share/forgejo-runner-local-ci-dind/daemon.json`, mounted read-only by that directory's Compose file; its 8 GB setting is a GC target for the default Docker builder, not a disk quota or a policy for the two standalone BuildKit builders.
+To restow and enable the host Docker weekly timer:
+
+```sh
+stow -R --dir /home/linroot/dotfiles --target "$HOME" cache-maintenance
+systemctl --user daemon-reload
+systemctl --user enable --now docker-host-prune.timer
+```
+
+Root-level package cache retention and systemd journal cap helpers live in `../cache-maintenance-root/`.

@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Prune week-old unused host Docker images and build cache; never prune volumes."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+SOCK = "/var/run/docker.sock"
+HOST = ["/usr/bin/docker", f"--host=unix://{SOCK}"]
+RUNNER = "forgejo-runner-local-ci"
+STRIP_ENV = {"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_CONFIG"}
+
+
+def run(args, timeout=60):
+    env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
+
+
+def daemon_ready():
+    if not Path(SOCK).exists():
+        print("Skipped: host Docker socket is unavailable", flush=True)
+        return False
+    result = run(HOST + ["info", "--format", "{{.ServerVersion}}"], timeout=15)
+    if result.returncode != 0:
+        print("Skipped: host Docker daemon is not running", flush=True)
+        return False
+    return True
+
+
+def runner_idle():
+    inspect = run(HOST + ["inspect", "--format", "{{json .State}}", RUNNER], timeout=15)
+    if inspect.returncode != 0:
+        return True
+    state = json.loads(inspect.stdout.strip())
+    if not state.get("Running") or state.get("Paused"):
+        return True
+    top = run(HOST + ["top", RUNNER, "-eo", "pid,ppid,stat,comm"], timeout=15)
+    if top.returncode != 0:
+        print("Skipped: unable to inspect runner processes", flush=True)
+        return False
+    rows = [line.split() for line in top.stdout.splitlines()[1:] if line.strip()]
+    if not rows or any(len(row) != 4 for row in rows):
+        print("Skipped: unrecognized runner process output", flush=True)
+        return False
+    live = [row[3] for row in rows if not row[2].startswith("Z")]
+    idle = live.count("forgejo-runner") == 1 and all(
+        name in ("forgejo-runner", "docker-init", "tini") for name in live
+    )
+    if not idle:
+        print("Skipped: active CI job on host runner", flush=True)
+    return idle
+
+
+def host_builds_idle():
+    result = run(HOST + ["ps", "--filter", "status=running", "--format", "{{json .}}"], timeout=15)
+    if result.returncode != 0:
+        print("Skipped: unable to inspect running host containers", flush=True)
+        return False
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        container = json.loads(line)
+        name = container.get("Names", "")
+        image = container.get("Image", "")
+        if name.startswith("buildx_buildkit_") or image.startswith("moby/buildkit:"):
+            print("Skipped: active host BuildKit container", flush=True)
+            return False
+    return True
+
+
+def run_checked(args, timeout=600):
+    result = run(args, timeout=timeout)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        msg = detail[-1] if detail else f"exit {result.returncode}"
+        raise RuntimeError(f"{' '.join(args[:4])} failed: {msg}")
+    return result.stdout.strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--check", action="store_true")
+    parser.add_argument("--until", default="168h", help="Prune unused images and build cache older than this duration")
+    args = parser.parse_args()
+
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    runtime.mkdir(parents=True, exist_ok=True)
+    with (runtime / "forgejo-runner-space.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Skipped: existing Docker space maintenance is running", flush=True)
+            return 0
+        if not daemon_ready():
+            return 0
+        if not runner_idle() or not host_builds_idle():
+            return 0
+        if not args.apply:
+            print(f"Check only: would prune unused host images and build cache older than {args.until}; volumes untouched", flush=True)
+            return 0
+        run_checked(HOST + ["image", "prune", "--all", "--force", "--filter", f"until={args.until}"])
+        run_checked(HOST + ["builder", "prune", "--all", "--force", "--filter", f"until={args.until}"])
+        print(f"Pruned unused host images and build cache older than {args.until}; volumes untouched", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(1)

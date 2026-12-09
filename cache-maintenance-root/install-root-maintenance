@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+cd -- "$(dirname -- "$0")"
+test "$(id -u)" = 0
+install -d -m 755 /etc/systemd/system/paccache.service.d
+install -m 644 paccache-override.conf /etc/systemd/system/paccache.service.d/override.conf
+install -d -m 755 /etc/systemd/journald.conf.d
+install -m 644 journald-size.conf /etc/systemd/journald.conf.d/size.conf
+systemctl daemon-reload
+systemctl enable --now paccache.timer
+systemctl restart systemd-journald
+journalctl --vacuum-size=500M
+systemctl list-timers paccache.timer --no-pager
