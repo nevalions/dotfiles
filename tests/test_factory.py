@@ -3982,6 +3982,98 @@ class TestFailedRunsAndCancel(unittest.TestCase):
             self.assertEqual(report["failures"]["by_category"]["cancelled"], 1)
             self.assertEqual(report["failures"]["by_category"]["aborted_cleanup"], 1)
 
+    def test_cancel_closes_workspace_and_cleans_clean_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+            base_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            wt_clean = root / "wt-clean"
+            subprocess.run(
+                ["git", "worktree", "add", "-b", "factory/c-clean", str(wt_clean), base_sha],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+            (wt_clean / ".factory").mkdir(parents=True, exist_ok=True)
+            (wt_clean / ".factory" / "task.json").write_text("{}\n", encoding="utf-8")
+
+            wt_dirty = root / "wt-dirty"
+            subprocess.run(
+                ["git", "worktree", "add", "-b", "factory/c-dirty", str(wt_dirty), base_sha],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+            (wt_dirty / "untracked.txt").write_text("keep me\n", encoding="utf-8")
+
+            ledger = FactoryLedger(db_path=root / "state.db")
+            herdr = FakeHerdr()
+            ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=False)
+
+            ln_clean = ledger.create_lane(
+                lane_id="repo-c-clean",
+                issue_id="c-clean",
+                repo_root=str(repo),
+                repo_name="repo",
+                worktree_path=str(wt_clean),
+                branch="factory/c-clean",
+                base_branch="main",
+                base_sha=base_sha,
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+                workspace_id="ws-clean",
+            )
+            res_clean = ctl.cancel_lane(ln_clean.lane_id, reason="stale_alert")
+            self.assertEqual(res_clean.status, "CANCELLED")
+            self.assertFalse(wt_clean.exists())
+            self.assertIn(("workspace_close", ("ws-clean",), {}), herdr.calls)
+            branch_check = subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", "refs/heads/factory/c-clean"],
+                cwd=str(repo),
+                capture_output=True,
+            )
+            self.assertNotEqual(branch_check.returncode, 0)
+            ev_clean = [ev for ev in ledger.list_events(kind="lane_cancelled") if ev.lane_id == ln_clean.lane_id][-1]
+            self.assertTrue(ev_clean.payload["workspace_closed"])
+            self.assertTrue(ev_clean.payload["worktree_removed"])
+            self.assertTrue(ev_clean.payload["branch_deleted"])
+
+            ln_dirty = ledger.create_lane(
+                lane_id="repo-c-dirty",
+                issue_id="c-dirty",
+                repo_root=str(repo),
+                repo_name="repo",
+                worktree_path=str(wt_dirty),
+                branch="factory/c-dirty",
+                base_branch="main",
+                base_sha=base_sha,
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-4-hydrogen-medium",
+                workspace_id="ws-dirty",
+            )
+            res_dirty = ctl.cancel_lane(ln_dirty.lane_id, reason="user_aborted")
+            self.assertEqual(res_dirty.status, "CANCELLED")
+            self.assertIn(("workspace_close", ("ws-dirty",), {}), herdr.calls)
+            self.assertTrue(wt_dirty.exists())
+            ev_dirty = [ev for ev in ledger.list_events(kind="lane_cancelled") if ev.lane_id == ln_dirty.lane_id][-1]
+            self.assertTrue(ev_dirty.payload["workspace_closed"])
+            self.assertFalse(ev_dirty.payload["worktree_removed"])
+            self.assertEqual(ev_dirty.payload["retained_reason"], "dirty_worktree")
+
 
 class TestExperimentsAB(unittest.TestCase):
     def test_deterministic_assignment_overrides_and_cohorts(self) -> None:

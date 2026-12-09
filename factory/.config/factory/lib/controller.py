@@ -5771,81 +5771,145 @@ class FactoryController:
         self._publish_sidebar_stats(agent_statuses=statuses, ceo_blocked=ceo_blocked)
         return updated
 
-    def cleanup(self, lane_id: str, *, expected_source_sha: str | None = None) -> dict[str, Any]:
-        """Exact-SHA guarded worktree & branch cleanup executed strictly outside the task worktree."""
-        lane = self.ledger.get_lane(lane_id)
-        if lane is None:
-            raise KeyError(f"Unknown lane: {lane_id}")
+    def _teardown_lane_workspace_and_worktree(
+        self,
+        lane: LaneRecord,
+        *,
+        expected_source_sha: str | None = None,
+        strict: bool = True,
+        require_unmodified_head: bool = False,
+    ) -> dict[str, Any]:
+        """Close a lane's Herdr workspace and remove its worktree/branch when safe."""
         wt = Path(lane.worktree_path).resolve()
         cwd = Path.cwd().resolve()
-        if cwd == wt or wt in cwd.parents:
-            raise RuntimeError("Refusing cleanup from inside the task worktree; run from factory-hq.")
+        inside_wt = cwd == wt or wt in cwd.parents
+        if inside_wt:
+            if strict:
+                raise RuntimeError("Refusing cleanup from inside the task worktree; run from factory-hq.")
+            return {
+                "workspace_closed": False,
+                "worktree_removed": False,
+                "branch_deleted": False,
+                "retained_reason": "inside_worktree",
+            }
 
-        self._collect_lane_tokens_best_effort(lane)
-
+        workspace_closed = False
         if lane.workspace_id:
             try:
                 self.herdr.workspace_close(lane.workspace_id)
+                workspace_closed = True
             except Exception:
                 pass
 
         self.ledger.release_lock("wiki", lane.lane_id)
 
         repo_root = Path(lane.repo_root)
+        worktree_removed = False
+        retained_reason: str | None = None
         if wt.exists():
-            status = subprocess.run(
-                ["git", "status", "--porcelain", "--untracked-files=all"],
-                cwd=str(wt),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            dirty = [
-                ln for ln in status.stdout.splitlines()
-                if ln.strip() and not ln[3:].strip().startswith(f"{FACTORY_DIR_NAME}/")
-            ]
-            if dirty:
-                raise RuntimeError(f"Refusing cleanup: worktree has dirty/untracked files: {dirty[:5]}")
-            fdir = wt / FACTORY_DIR_NAME
-            if fdir.exists():
-                import shutil
-                shutil.rmtree(fdir)
-            rm_proc = subprocess.run(
-                ["git", "worktree", "remove", str(wt)],
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if rm_proc.returncode != 0:
-                raise RuntimeError(f"git worktree remove failed: {rm_proc.stderr.strip()}")
+            is_git_wt = (wt / ".git").exists()
+            if not is_git_wt and not strict:
+                retained_reason = "not_a_git_worktree"
+            else:
+                status = subprocess.run(
+                    ["git", "status", "--porcelain", "--untracked-files=all"],
+                    cwd=str(wt),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                dirty = [
+                    ln for ln in status.stdout.splitlines()
+                    if ln.strip() and not ln[3:].strip().startswith(f"{FACTORY_DIR_NAME}/")
+                ]
+                if dirty:
+                    if strict:
+                        raise RuntimeError(f"Refusing cleanup: worktree has dirty/untracked files: {dirty[:5]}")
+                    retained_reason = "dirty_worktree"
+                elif require_unmodified_head and lane.base_sha:
+                    head_proc = subprocess.run(
+                        ["git", "rev-parse", "--verify", "HEAD"],
+                        cwd=str(wt),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if head_proc.returncode == 0 and head_proc.stdout.strip() != lane.base_sha.strip():
+                        retained_reason = "unmerged_commits"
+
+                if retained_reason is None and repo_root.is_dir():
+                    fdir = wt / FACTORY_DIR_NAME
+                    if fdir.exists():
+                        import shutil
+                        shutil.rmtree(fdir)
+                    rm_proc = subprocess.run(
+                        ["git", "worktree", "remove", str(wt)],
+                        cwd=str(repo_root),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if rm_proc.returncode != 0:
+                        if strict:
+                            raise RuntimeError(f"git worktree remove failed: {rm_proc.stderr.strip()}")
+                        retained_reason = f"worktree_remove_failed: {rm_proc.stderr.strip()}"
+                    else:
+                        worktree_removed = True
 
         branch_deleted = False
-        ref_name = f"refs/heads/{lane.branch}"
-        ref_check = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", ref_name],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if ref_check.returncode == 0:
-            current_sha = ref_check.stdout.strip()
-            guard_sha = expected_source_sha or current_sha
-            if expected_source_sha and current_sha != expected_source_sha:
-                raise RuntimeError(
-                    f"Branch {lane.branch} moved ({current_sha} != {expected_source_sha}); refusing deletion."
-                )
-            del_proc = subprocess.run(
-                ["git", "update-ref", "-d", ref_name, guard_sha],
+        if retained_reason is None and lane.branch and repo_root.is_dir():
+            ref_name = f"refs/heads/{lane.branch}"
+            ref_check = subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", ref_name],
                 cwd=str(repo_root),
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if del_proc.returncode != 0:
-                raise RuntimeError(f"git update-ref -d failed: {del_proc.stderr.strip()}")
-            branch_deleted = True
+            if ref_check.returncode == 0:
+                current_sha = ref_check.stdout.strip()
+                guard_sha = expected_source_sha or current_sha
+                if expected_source_sha and current_sha != expected_source_sha:
+                    if strict:
+                        raise RuntimeError(
+                            f"Branch {lane.branch} moved ({current_sha} != {expected_source_sha}); refusing deletion."
+                        )
+                    retained_reason = "branch_moved"
+                elif require_unmodified_head and lane.base_sha and current_sha != lane.base_sha.strip():
+                    retained_reason = "unmerged_commits"
+                else:
+                    del_proc = subprocess.run(
+                        ["git", "update-ref", "-d", ref_name, guard_sha],
+                        cwd=str(repo_root),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if del_proc.returncode != 0:
+                        if strict:
+                            raise RuntimeError(f"git update-ref -d failed: {del_proc.stderr.strip()}")
+                        retained_reason = f"branch_delete_failed: {del_proc.stderr.strip()}"
+                    else:
+                        branch_deleted = True
+
+        return {
+            "workspace_closed": workspace_closed,
+            "worktree_removed": worktree_removed,
+            "branch_deleted": branch_deleted,
+            "retained_reason": retained_reason,
+        }
+
+    def cleanup(self, lane_id: str, *, expected_source_sha: str | None = None) -> dict[str, Any]:
+        """Exact-SHA guarded worktree & branch cleanup executed strictly outside the task worktree."""
+        lane = self.ledger.get_lane(lane_id)
+        if lane is None:
+            raise KeyError(f"Unknown lane: {lane_id}")
+        self._collect_lane_tokens_best_effort(lane)
+        teardown = self._teardown_lane_workspace_and_worktree(
+            lane,
+            expected_source_sha=expected_source_sha,
+            strict=True,
+        )
 
         self.ledger.finish_open_agent_tasks(lane.lane_id, status="completed", outcome="cleaned")
         self.ledger.update_lane(lane.lane_id, status="CLEANED", blocker_summary=None)
@@ -5854,7 +5918,11 @@ class FactoryController:
             self._publish_sidebar_stats()
         except Exception:
             pass
-        result = {"lane_id": lane.lane_id, "worktree_removed": True, "branch_deleted": branch_deleted}
+        result = {
+            "lane_id": lane.lane_id,
+            "worktree_removed": teardown["worktree_removed"],
+            "branch_deleted": teardown["branch_deleted"],
+        }
         self.ledger.record_event("lane_cleaned", result, lane_id=lane.lane_id)
         return result
 
@@ -5865,15 +5933,19 @@ class FactoryController:
         reason: str = "cancelled_by_user",
         category: str = "cancelled",
     ) -> LaneRecord:
-        """Cancel an active or blocked lane, closing open agent tasks and collecting final tokens."""
+        """Cancel an active or blocked lane, closing its Herdr workspace and clean worktree/branch."""
         lane = self.find_lane(target) or self.ledger.get_lane(target)
         if lane is None:
             raise KeyError(f"Unknown lane: {target}")
         if lane.status in ("DONE", "CLEANED"):
             raise RuntimeError(f"Cannot cancel terminal lane {lane.lane_id} (status={lane.status})")
-        self.ledger.release_lock("wiki", lane.lane_id)
         self.ledger.finish_open_agent_tasks(lane.lane_id, status="cancelled", outcome=reason)
         self._collect_lane_tokens_best_effort(lane)
+        teardown = self._teardown_lane_workspace_and_worktree(
+            lane,
+            strict=False,
+            require_unmodified_head=True,
+        )
         eff_cat = category or classify_failure_category(reason, stage=lane.stage, status="CANCELLED")
         updated = self.ledger.update_lane(
             lane.lane_id,
@@ -5884,7 +5956,13 @@ class FactoryController:
         )
         self.ledger.record_event(
             "lane_cancelled",
-            {"lane_id": lane.lane_id, "reason": reason, "failure_category": eff_cat, "stage": lane.stage},
+            {
+                "lane_id": lane.lane_id,
+                "reason": reason,
+                "failure_category": eff_cat,
+                "stage": lane.stage,
+                **teardown,
+            },
             lane_id=lane.lane_id,
         )
         self._resolve_lane_alerts(updated.lane_id, resolved_by="lane_cancelled")
