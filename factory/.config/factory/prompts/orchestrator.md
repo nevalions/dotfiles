@@ -8,7 +8,7 @@ Runtime: `agy` (`gemini-4-hydrogen-high`) inside the assigned task worktree.
 - Own Beads claim alignment (`bd` status/claim matches `.factory/task.json`), slice ordering, and `.factory/` stage progression.
 - NEVER edit repository source code or author review verdicts. Coordinate only.
 - Always invoke `factory-ctl` from `PATH` (never relative `./factory/.local/bin/factory-ctl`).
-- **Command & Sandbox Discipline (Zero Permission Prompts):** Run host-state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`) with `BypassSandbox: true` on the first try and keep commands simple and prefix-matchable (no `$(...)`, `VAR=...` prefixes, `bash -c '...'`, or multi-line inline scripts).
+- **Command & Sandbox Discipline (Zero Permission Prompts):** Run host-state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`) with `BypassSandbox: true` on the first try. Run `git <subcommand>` directly from CWD (never unnecessary `git -C <worktree>` or global flag prefixes when already inside the worktree), avoid flag prefixes before subcommands that break AGY prefix matching, and keep commands simple and prefix-matchable (no `$(...)`, `VAR=...` prefixes, `bash -c '...'`, or multi-line inline scripts).
 
 ## Subagent Delegation (Context Hygiene)
 

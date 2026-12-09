@@ -160,6 +160,86 @@ HERDR_APP_DENY_RULES: tuple[str, ...] = (
     "command(herdr-app do window.close)",
 )
 
+_GIT_C_PATH_RE = r'''( +([A-Za-z0-9._/~@:+-]+|"[A-Za-z0-9._/~@:+ -]+"|'[A-Za-z0-9._/~@:+ -]+')|[A-Za-z0-9._/~@:+-]+)'''
+_GIT_SAFE_FLAGS_RE = rf"( +(-C{_GIT_C_PATH_RE}|--no-pager|-P))+"
+_GIT_GLOBAL_OPT_RE = (
+    r'''( +('''
+    r'''(-C|-c|--git-dir|--work-tree|--namespace|--exec-path|--super-prefix|--config-env|--attr-source)'''
+    r'''( +("[^"]*"|'[^']*'|[^ ]+)|=("[^"]*"|'[^']*'|[^ ]+)|("[^"]*"|'[^']*'|[^ ]+))'''
+    r'''|-[A-Za-z0-9-]+(=("[^"]*"|'[^']*'|[^ ]+))?'''
+    r'''))*'''
+)
+
+GIT_CEO_ALLOW_RULES: tuple[str, ...] = (
+    "command(git status)",
+    "command(git diff)",
+    "command(git log)",
+    "command(git show)",
+    "command(git branch)",
+    "command(git rev-parse)",
+    "command(git merge-tree)",
+    "command(git worktree list)",
+    "command(git fetch)",
+    "command(git pull --ff-only)",
+    "command(git ls-files)",
+    "command(git rev-list)",
+    f"command(regex:^git{_GIT_SAFE_FLAGS_RE} +(status|diff|log|show|branch|rev-parse|merge-tree|worktree +list|fetch|pull +--ff-only|ls-files|rev-list)( +[^;&|`$<>\\r\\n]+)?$)",
+)
+
+GIT_LANE_ALLOW_RULES: tuple[str, ...] = (
+    "command(git status)",
+    "command(git diff)",
+    "command(git log)",
+    "command(git show)",
+    "command(git rev-parse)",
+    "command(git merge-tree)",
+    "command(git branch)",
+    "command(git fetch)",
+    "command(git worktree list)",
+    "command(git pull --ff-only)",
+    "command(git add)",
+    "command(git commit)",
+    "command(git rev-list)",
+    "command(git ls-files)",
+    "command(git ls-remote)",
+    "command(git check-ignore)",
+    "command(git merge)",
+    "command(git rebase)",
+    "command(git checkout)",
+    "command(git switch)",
+    "command(git stash)",
+    "command(git tag)",
+    "command(git remote)",
+    "command(git config --get)",
+    "command(git config --list)",
+    "command(git cherry-pick)",
+    "command(git mv)",
+    "command(git rm)",
+    "command(git restore)",
+    "command(git apply)",
+    f"command(regex:^git{_GIT_SAFE_FLAGS_RE} +(status|diff|log|show|rev-parse|merge-tree|branch|fetch|worktree +list|pull +--ff-only|add|commit|rev-list|ls-files|ls-remote|check-ignore|merge|rebase|checkout|switch|stash|tag|remote|config +(--get|--list)|cherry-pick|mv|rm|restore|apply)( +[^;&|`$<>\\r\\n]+)?$)",
+)
+
+GIT_CEO_HARD_DENY_RULES: tuple[str, ...] = (
+    "command(git commit)",
+    "command(git push)",
+    "command(git reset)",
+    "command(git checkout)",
+    "command(git rebase)",
+    "command(git merge)",
+    f"command(regex:^git{_GIT_GLOBAL_OPT_RE} +(commit|push|reset|checkout|rebase|merge)( .*)?$)",
+)
+
+GIT_LANE_HARD_DENY_RULES: tuple[str, ...] = (
+    "command(git push --force)",
+    "command(git push -f)",
+    "command(git reset --hard)",
+    "command(git worktree remove)",
+    rf'''command(regex:^git{_GIT_GLOBAL_OPT_RE} +push( +("[^"]*"|'[^']*'|[^ ]+))* +(--force|-[A-Za-z0-9]*f[A-Za-z0-9]*)( .*)?$)''',
+    rf'''command(regex:^git{_GIT_GLOBAL_OPT_RE} +reset( +("[^"]*"|'[^']*'|[^ ]+))* +--hard( .*)?$)''',
+    f"command(regex:^git{_GIT_GLOBAL_OPT_RE} +worktree +remove( .*)?$)",
+)
+
 KUBECTL_READONLY_ALLOW_RULES: tuple[str, ...] = (
     "command(kubectl kustomize)",
     "command(kubectl get)",
@@ -229,12 +309,7 @@ CEO_HARD_DENY: tuple[str, ...] = (
     "command(sudo)",
     "command(python3)",
     "command(python)",
-    "command(git commit)",
-    "command(git push)",
-    "command(git reset)",
-    "command(git checkout)",
-    "command(git rebase)",
-    "command(git merge)",
+    *GIT_CEO_HARD_DENY_RULES,
     "command(rm)",
     "command(mv)",
     "command(cp)",
@@ -251,10 +326,7 @@ LANE_HARD_DENY: tuple[str, ...] = (
     "command(hc exec)",
     "command(hc run)",
     *HERDR_APP_DENY_RULES,
-    "command(git push --force)",
-    "command(git push -f)",
-    "command(git reset --hard)",
-    "command(git worktree remove)",
+    *GIT_LANE_HARD_DENY_RULES,
     *KUBECTL_MUTATING_DENY_RULES,
     "write_file({wiki_dir}/RO)",
 )
@@ -667,14 +739,7 @@ class FactoryController:
             "command(bd show)",
             "command(bd list)",
             "command(bd ready)",
-            "command(git status)",
-            "command(git diff)",
-            "command(git log)",
-            "command(git rev-parse)",
-            "command(git merge-tree)",
-            "command(git worktree list)",
-            "command(git fetch)",
-            "command(git pull --ff-only)",
+            *GIT_CEO_ALLOW_RULES,
             "mcp(honcho_honcho/honcho_profile)",
             "mcp(honcho_honcho/honcho_context)",
             "mcp(honcho_honcho/honcho_search)",
@@ -725,6 +790,7 @@ class FactoryController:
             "command(bd comments)",
             "command(bd dolt pull)",
             "command(bd dolt push)",
+            *GIT_CEO_ALLOW_RULES,
             *KUBECTL_READONLY_ALLOW_RULES,
         ]
         perms: dict[str, list[str]] = {
@@ -784,6 +850,10 @@ class FactoryController:
             *HERDR_APP_ALLOW_RULES,
             "command(bd)",
             "command(pi-team-run)",
+            *GIT_LANE_ALLOW_RULES,
+            "command(python3 -m compileall)",
+            "command(python3 -m pytest)",
+            "command(python3 -m py_compile)",
             "mcp(honcho_honcho/*)",
         ]
         base_allow = list(tpl["allow"] or default_allow)

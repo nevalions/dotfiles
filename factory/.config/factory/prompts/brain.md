@@ -10,6 +10,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 - Always invoke `factory-ctl` from `PATH` (never relative paths).
 - **Command & Sandbox Discipline (Zero Permission Prompts):**
   - Run host/network/container/state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`, `docker`, `trivy`, `kubectl`) with `BypassSandbox: true` on the first try (pre-approved in lane `pane-settings.json`).
+  - Run `git <subcommand>` directly from CWD (never unnecessary `git -C <worktree>` or global flag prefixes like `--no-pager` when already inside the worktree), and avoid flag prefixes before subcommands that break AGY prefix matching.
   - Keep commands simple and prefix-matchable (no multi-line inline shell blobs, `VAR=...` prefixes, `$(...)`, `bash -c '...'`, or chained compound commands that defeat AGY's prefix allowlist).
 
 ## Subagent Delegation (Context Hygiene)

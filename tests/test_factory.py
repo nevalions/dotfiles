@@ -10475,6 +10475,258 @@ class TestIntakeAlerting(unittest.TestCase):
             self.assertIn("command(git pull --ff-only)", fallback_ceo_cfg["permissions"]["allow"])
             self.assertNotIn("command(git pull)", fallback_ceo_cfg["permissions"]["allow"])
 
+    def test_permissions_include_flag_aware_git_allow_and_deny_rules(self) -> None:
+        import re
+
+        from lib.controller import (
+            CEO_HARD_DENY,
+            FactoryController,
+            GIT_CEO_ALLOW_RULES,
+            GIT_CEO_HARD_DENY_RULES,
+            GIT_LANE_ALLOW_RULES,
+            GIT_LANE_HARD_DENY_RULES,
+            LANE_HARD_DENY,
+        )
+
+        perms = json.loads((PROMPTS_DIR.parent / "permissions.json").read_text(encoding="utf-8"))
+        ceo_allow = perms["ceo"]["allow"]
+        ceo_deny = perms["ceo"]["deny"]
+        lane_allow = perms["lane"]["allow"]
+        lane_deny = perms["lane"]["deny"]
+
+        for rule in GIT_CEO_ALLOW_RULES:
+            self.assertIn(rule, ceo_allow)
+        for rule in GIT_LANE_ALLOW_RULES:
+            self.assertIn(rule, lane_allow)
+        for rule in GIT_CEO_HARD_DENY_RULES:
+            self.assertIn(rule, ceo_deny)
+            self.assertIn(rule, CEO_HARD_DENY)
+        for rule in GIT_LANE_HARD_DENY_RULES:
+            self.assertIn(rule, lane_deny)
+            self.assertIn(rule, LANE_HARD_DENY)
+
+        for rule in ("command(python3 -m compileall)", "command(python3 -m pytest)", "command(python3 -m py_compile)"):
+            self.assertIn(rule, lane_allow)
+
+        self.assertNotIn("command(git pull)", ceo_allow)
+        self.assertNotIn("command(git pull)", lane_allow)
+
+        all_git_rules = (
+            list(GIT_CEO_ALLOW_RULES)
+            + list(GIT_LANE_ALLOW_RULES)
+            + list(GIT_CEO_HARD_DENY_RULES)
+            + list(GIT_LANE_HARD_DENY_RULES)
+        )
+        all_perms_rules = (
+            all_git_rules
+            + ceo_allow
+            + ceo_deny
+            + lane_allow
+            + lane_deny
+        )
+        for repo_cfg in perms.get("repos", {}).values():
+            all_perms_rules.extend(repo_cfg.get("allow", []))
+            all_perms_rules.extend(repo_cfg.get("deny", []))
+
+        for rule in all_perms_rules:
+            if rule.startswith("command(regex:") and rule.endswith(")"):
+                pattern = rule[len("command(regex:") : -1]
+                re.compile(pattern)
+                for forbidden_re2 in ("(?=", "(?!", "(?<=", "(?<!", r"\1", r"\2"):
+                    self.assertNotIn(forbidden_re2, pattern, f"non-RE2 construct in {rule}")
+
+        for rule in all_git_rules:
+            if rule.startswith("command(regex:") and rule.endswith(")"):
+                pattern = rule[len("command(regex:") : -1]
+                self.assertTrue(pattern.startswith("^"), f"git regex must be start-anchored: {rule}")
+                self.assertTrue(pattern.endswith("$"), f"git regex must be end-anchored: {rule}")
+
+        def _matches_rule(rule: str, cmd: str, *, use_search: bool = False) -> bool:
+            if rule.startswith("command(regex:") and rule.endswith(")"):
+                pattern = rule[len("command(regex:") : -1]
+                matcher = re.search if use_search else re.fullmatch
+                return matcher(pattern, cmd) is not None
+            if rule.startswith("command(") and rule.endswith(")"):
+                prefix = rule[len("command(") : -1]
+                if prefix.endswith("/"):
+                    return cmd.startswith(prefix) and ".." not in cmd[len(prefix) :].split(" ")[0]
+                return cmd == prefix or cmd.startswith(prefix + " ")
+            return False
+
+        def _eval_cmd(cfg: dict, cmd: str, *, use_search: bool = False) -> str:
+            perms_cfg = cfg["permissions"]
+            if any(_matches_rule(r, cmd, use_search=use_search) for r in perms_cfg.get("deny", [])):
+                return "deny"
+            if any(_matches_rule(r, cmd, use_search=use_search) for r in perms_cfg.get("allow", [])):
+                return "allow"
+            return "ask"
+
+        with tempfile.TemporaryDirectory(prefix="factory-git-perms-") as td:
+            base = Path(td)
+            ctl, _ledger, _herdr = self._make_ctl(base)
+            wt = base / "wt"
+            wt.mkdir()
+            empty_prompts = base / "empty-prompts"
+            empty_prompts.mkdir()
+            fallback_ctl = FactoryController(
+                ledger=ctl.ledger,
+                herdr=ctl.herdr,
+                dry_run=True,
+                prompts_dir=empty_prompts,
+            )
+
+            cfgs = {
+                "lane_dotfiles": json.loads(ctl._write_lane_settings(wt, repo_name="dotfiles").read_text(encoding="utf-8")),
+                "lane_kube": json.loads(ctl._write_lane_settings(wt, repo_name="kube-lvl47").read_text(encoding="utf-8")),
+                "ceo": json.loads(ctl._write_ceo_settings(base).read_text(encoding="utf-8")),
+                "proactive": json.loads(ctl._write_proactive_settings(base).read_text(encoding="utf-8")),
+                "fallback_lane": json.loads(fallback_ctl._write_lane_settings(wt, repo_name="dotfiles").read_text(encoding="utf-8")),
+                "fallback_ceo": json.loads(fallback_ctl._write_ceo_settings(base / "fb-ceo").read_text(encoding="utf-8")),
+                "fallback_proactive": json.loads(
+                    fallback_ctl._write_proactive_settings(base / "fb-pro").read_text(encoding="utf-8")
+                ),
+            }
+
+            for name, cfg in cfgs.items():
+                self.assertNotIn("sandbox", cfg, f"{name} must omit sandbox key")
+                self.assertTrue(cfg.get("allowNonWorkspaceAccess"), f"{name} must enable allowNonWorkspaceAccess")
+                self.assertTrue(cfg.get("trustedWorkspaces"), f"{name} must include trustedWorkspaces")
+                allow_rules = cfg["permissions"]["allow"]
+                self.assertTrue(any("bd" in r for r in allow_rules), f"{name} missing bd allow rule")
+                self.assertTrue(any("factory-ctl" in r for r in allow_rules), f"{name} missing factory-ctl allow rule")
+                self.assertTrue(any("herdr" in r for r in allow_rules), f"{name} missing herdr allow rule")
+                self.assertTrue(any("hc " in r for r in allow_rules), f"{name} missing hc allow rule")
+
+            shared_allowed = [
+                "git -C /home/linroot/.herdr/worktrees/government-tenders-tenders-slm ls-files",
+                "git -C /home/linroot/.herdr/worktrees/government-tenders-tenders-slm log -n 10 --oneline",
+                "git -C /repo status",
+                "git -C/repo status",
+                'git -C "/path with space" status',
+                "git --no-pager diff --stat",
+                "git -P show HEAD",
+                "git -C /repo --no-pager log -n 5",
+                "git --no-pager -C /repo branch -a",
+                "git -C /repo worktree list",
+                "git -C /repo pull --ff-only",
+                "git -C /repo pull --ff-only origin main",
+                'git -C /repo log --grep="fix merge commit"',
+            ]
+            for name, cfg in cfgs.items():
+                for cmd in shared_allowed:
+                    for use_search in (False, True):
+                        self.assertEqual(
+                            _eval_cmd(cfg, cmd, use_search=use_search),
+                            "allow",
+                            f"expected allow in {name} (search={use_search}): {cmd}",
+                        )
+
+            lane_only_allowed = [
+                "git -C /repo config --get user.name",
+                "git -C /repo config --list",
+                'git -C /repo commit -m "avoid git reset --hard and git push --force"',
+                "python3 -m compileall factory/",
+                "python3 -m pytest tests/",
+                "python3 -m py_compile factory/.config/factory/lib/controller.py",
+            ]
+            for name in ("lane_dotfiles", "lane_kube", "fallback_lane"):
+                for cmd in lane_only_allowed:
+                    self.assertEqual(_eval_cmd(cfgs[name], cmd), "allow", f"expected allow in {name}: {cmd}")
+            for name in ("ceo", "proactive", "fallback_ceo", "fallback_proactive"):
+                for cmd in (
+                    "python3 -m compileall factory/",
+                    "python3 -m pytest tests/",
+                    "python3 -m py_compile factory/.config/factory/lib/controller.py",
+                ):
+                    self.assertEqual(_eval_cmd(cfgs[name], cmd), "deny", f"expected deny in {name}: {cmd}")
+
+            lane_hard_denied = [
+                "git push --force",
+                "git push -f",
+                "git -C /repo push --force origin main",
+                'git -C"/my repo" push --force origin main',
+                "git --no-pager -C /repo push -f origin main",
+                "git -c core.sshCommand=evil push -uf origin main",
+                "git --git-dir=/repo/.git push origin main --force",
+                "git reset --hard",
+                "git -C /repo reset --hard HEAD~1",
+                "git --no-pager reset HEAD~1 --hard",
+                "git worktree remove /tmp/wt",
+                "git -C /repo worktree remove -f /tmp/wt",
+            ]
+            for name in ("lane_dotfiles", "lane_kube", "fallback_lane"):
+                for cmd in lane_hard_denied:
+                    for use_search in (False, True):
+                        self.assertEqual(
+                            _eval_cmd(cfgs[name], cmd, use_search=use_search),
+                            "deny",
+                            f"expected deny in {name} (search={use_search}): {cmd}",
+                        )
+            for name in ("ceo", "proactive", "fallback_ceo", "fallback_proactive"):
+                for cmd in lane_hard_denied:
+                    for use_search in (False, True):
+                        self.assertNotEqual(
+                            _eval_cmd(cfgs[name], cmd, use_search=use_search),
+                            "allow",
+                            f"expected non-allow in {name} (search={use_search}): {cmd}",
+                        )
+
+            ceo_hard_denied = [
+                "git commit -m test",
+                "git -C /repo commit -m test",
+                'git --no-pager -C "/my repo" push origin main',
+                "git -c core.sshCommand=evil reset --soft HEAD~1",
+                'git -c"a=b c" commit -m x',
+                "git --git-dir=/repo/.git --work-tree=/repo checkout main",
+                "git --namespace=ns rebase main",
+                "git -P merge origin/main",
+            ]
+            for name in ("ceo", "proactive", "fallback_ceo", "fallback_proactive"):
+                for cmd in ceo_hard_denied:
+                    for use_search in (False, True):
+                        self.assertEqual(
+                            _eval_cmd(cfgs[name], cmd, use_search=use_search),
+                            "deny",
+                            f"expected deny in {name} (search={use_search}): {cmd}",
+                        )
+
+            non_allowed = [
+                "git -C /repo pull",
+                "git -C /repo pull --rebase",
+                "git -C /repo pull --no-ff",
+                "git --no-pager pull",
+                "git -c core.sshCommand=evil status",
+                "git -c core.sshCommand=evil -C /repo fetch",
+                "git --git-dir=/repo/.git status",
+                "git -C /repo status; rm -rf /",
+                "git -C /repo status && id",
+                "git -C /repo status | cat",
+                "git -C /repo log $(id)",
+                "git -C /repo log `id`",
+                "git -C /repo status > /tmp/out",
+                "git -C /repo status\nid",
+                "true && git -C /repo status",
+                'git -C "$(id)" status',
+            ]
+            for name, cfg in cfgs.items():
+                for cmd in non_allowed:
+                    for use_search in (False, True):
+                        self.assertNotEqual(
+                            _eval_cmd(cfg, cmd, use_search=use_search),
+                            "allow",
+                            f"expected non-allow in {name} (search={use_search}): {cmd}",
+                        )
+
+            for name in ("lane_dotfiles", "lane_kube", "fallback_lane"):
+                for cmd in (
+                    "git -C /repo push origin branch",
+                    "git -C /repo push --force-with-lease origin factory/test",
+                    "git -C /repo push --follow-tags origin main",
+                    "git -C /repo reset --soft HEAD~1",
+                    "git -C /repo config user.name x",
+                ):
+                    self.assertEqual(_eval_cmd(cfgs[name], cmd), "ask", f"expected ask in {name}: {cmd}")
+
     def test_ceo_cleanup_permission_and_hard_denies(self) -> None:
         def _matches_rule(rule: str, cmd: str) -> bool:
             if rule.startswith("command(") and rule.endswith(")"):

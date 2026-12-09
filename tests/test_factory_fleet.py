@@ -699,6 +699,14 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
             ):
                 self.assertIn(expected_allow, allow, f"{name} missing allow rule {expected_allow}")
             self.assertNotIn("command(git pull)", allow, f"{name} must not allow bare git pull")
+            self.assertTrue(
+                any(r.startswith("command(regex:") and "ls-files" in r and "--no-pager" in r for r in allow),
+                f"{name} missing flag-aware git allow regex",
+            )
+            self.assertTrue(
+                any(r.startswith("command(regex:") and "commit|push|reset|checkout|rebase|merge" in r for r in deny),
+                f"{name} missing flag-aware git hard-deny regex",
+            )
             for expected_deny in (
                 "write_file(*)",
                 "command(ssh)",
@@ -1534,6 +1542,18 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
             deny = set(cfg["permissions"]["deny"])
             for cmd in expected_cmds:
                 self.assertIn(cmd, allow, f"missing {cmd} in {repo_name} lane settings")
+            self.assertIn("command(git pull --ff-only)", allow)
+            self.assertIn("command(python3 -m compileall)", allow)
+            self.assertIn("command(python3 -m pytest)", allow)
+            self.assertIn("command(python3 -m py_compile)", allow)
+            self.assertTrue(
+                any(r.startswith("command(regex:") and "ls-files" in r and "--no-pager" in r for r in allow),
+                f"missing flag-aware git allow regex in {repo_name} lane settings",
+            )
+            self.assertTrue(
+                any(r.startswith("command(regex:") and "worktree +remove" in r for r in deny),
+                f"missing flag-aware git hard-deny regex in {repo_name} lane settings",
+            )
             for forbidden in (
                 "command(kubectl apply)",
                 "command(kubectl delete)",
