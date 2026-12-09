@@ -167,6 +167,7 @@ from lib.wiki_hub import (  # noqa: E402
     init_wiki_hub,
     inspect_wiki_hub,
     load_wiki_config,
+    preflight_wiki_delta_markdown,
     process_next_wiki_delta,
     validate_wiki_delta,
 )
@@ -1376,10 +1377,11 @@ def cmd_wiki(args: argparse.Namespace) -> int:
         try:
             raw = json.loads(Path(args.path).read_text(encoding="utf-8"))
             normalized = validate_wiki_delta(raw)
+            preflight = preflight_wiki_delta_markdown(normalized, cfg=cfg)
         except (OSError, ValueError, WikiValidationError) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
             return 1
-        print(json.dumps({"ok": True, "delta": normalized}, indent=2))
+        print(json.dumps({"ok": True, "delta": normalized, "preflight": preflight}, indent=2))
         return 0
 
     ledger = FactoryLedger(db_path=db_path)
@@ -1413,6 +1415,7 @@ def cmd_wiki(args: argparse.Namespace) -> int:
                     "source_machine": fleet_cfg.resolved_host_name(),
                 },
             )
+            preflight_wiki_delta_markdown(normalized, cfg=cfg)
         except (OSError, ValueError, WikiValidationError) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
             return 1
@@ -2599,6 +2602,7 @@ def cmd_bead(args: argparse.Namespace) -> int:
             ledger.resolve_alerts(
                 issue_id=args.issue_id,
                 repo=repo_path.name,
+                exclude_sources=("wiki_queue_failed",),
                 resolved_by="bead_closed",
             )
         except Exception:

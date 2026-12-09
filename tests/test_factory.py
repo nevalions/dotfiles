@@ -12592,6 +12592,128 @@ class TestPostCapReviewSyncAndParseReviewScoping(unittest.TestCase):
             self.assertEqual(len(prompts3), 1)
             self.assertIn('"lane_id": "lane-2"', prompts3[0][1][1])
 
+    def test_wiki_queue_failed_alert_survives_lane_done_approve_cleanup_until_applied(self) -> None:
+        from lib.fleet import FleetConfig
+        from lib.wiki_hub import _reconcile_wiki_queue_alerts, validate_wiki_delta
+
+        with tempfile.TemporaryDirectory(prefix="factory-wiki-alert-persist-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            repo.mkdir()
+            for git_args in (
+                ["init", "-b", "main"],
+                ["config", "user.email", "t@example.com"],
+                ["config", "user.name", "T"],
+            ):
+                subprocess.run(["git", *git_args], cwd=repo, check=True, capture_output=True)
+            (repo / "README.md").write_text("# Test\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = FakeHerdr()
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                fleet_config=FleetConfig(role="standalone", host_name="bay-claw"),
+            )
+            lane = ctl.spawn(repo, "wiki-keep-1", title="Keep Wiki Alert", worktree_base_dir=base / "wt")
+            fdir = factory_dir(lane.worktree_path)
+            delta = validate_wiki_delta(
+                {
+                    "schema_version": 1,
+                    "title": "Keep Wiki Alert Delta",
+                    "summary": "Delivered feature cleanly.",
+                    "lane_id": lane.lane_id,
+                    "repo_name": "repo",
+                    "commit_sha": "abc123def456",
+                    "source_page": {
+                        "slug": "keep-wiki-alert-2026-12-09",
+                        "tags": ["factory"],
+                        "key_claims": ["Verified claim."],
+                        "related": ["factory-topic"],
+                    },
+                }
+            )
+            receipt_id = delta["receipt_id"]
+            ledger.enqueue_wiki_delta(
+                receipt_id,
+                delta,
+                lane_id=lane.lane_id,
+                repo_name="repo",
+                commit_sha="abc123def456",
+                title=delta["title"],
+            )
+            ledger.claim_next_wiki_queue_item()
+            ledger.fail_wiki_queue_item(receipt_id, "markdownlint failed", retryable=False, max_attempts=3)
+            wiki_alert, created_wiki = ledger.open_alert(
+                f"Wiki delta failed: {delta['title']}",
+                source="wiki_queue_failed",
+                lane_id=lane.lane_id,
+                issue_id=lane.issue_id,
+                repo="repo",
+                dedupe_key=f"wiki_queue:{receipt_id}",
+                body="markdownlint failed",
+            )
+            self.assertTrue(created_wiki)
+
+            # Independent lane alert on the same lane must NOT overwrite wiki_queue_failed.
+            lane_alert, created_lane = ledger.open_alert(
+                f"Factory decision needed: {lane.lane_id}",
+                source="blocker",
+                lane_id=lane.lane_id,
+                issue_id=lane.issue_id,
+                repo="repo",
+                body="temporary blocker",
+            )
+            self.assertTrue(created_lane)
+            self.assertNotEqual(lane_alert.alert_id, wiki_alert.alert_id)
+            open_ids = {a.alert_id for a in ledger.list_alerts(open_only=True, lane_id=lane.lane_id)}
+            self.assertEqual(open_ids, {wiki_alert.alert_id, lane_alert.alert_id})
+
+            # Advance closeout -> DONE (lane_done): blocker clears, wiki_queue_failed stays open.
+            ledger.update_lane(lane.lane_id, stage="closeout", status="RUN", last_candidate_sha="abc123def456")
+            write_json(fdir / "delivery.json", {"status": "delivered", "commit_sha": "abc123def456"})
+            write_json(fdir / "closeout.json", {"status": "done", "honcho": "ok", "wiki": "queued"})
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane.lane_id).status, "DONE")
+            self.assertEqual([a.alert_id for a in ledger.list_alerts(open_only=True)], [wiki_alert.alert_id])
+
+            # approve_done & cleanup (lane_cleaned): wiki_queue_failed STILL stays open.
+            ctl.approve_done(lane.lane_id)
+            self.assertEqual([a.alert_id for a in ledger.list_alerts(open_only=True)], [wiki_alert.alert_id])
+            write_json(fdir / "bead_closed.json", {"status": "closed", "issue_id": lane.issue_id})
+            with mock.patch("lib.controller.run_cleanup_audit", return_value=(True, {"ok": True})):
+                ctl.cleanup(lane.lane_id)
+            self.assertEqual(ledger.get_lane(lane.lane_id).status, "CLEANED")
+            self.assertEqual([a.alert_id for a in ledger.list_alerts(open_only=True)], [wiki_alert.alert_id])
+
+            # Reconcile after retry + apply resolves wiki_queue_failed with resolved_by="wiki_delta_applied".
+            ledger.retry_wiki_queue_item(receipt_id)
+            claimed2 = ledger.claim_next_wiki_queue_item()
+            self.assertIsNotNone(claimed2)
+            applied = ledger.complete_wiki_queue_item(receipt_id, applied_sha="deadbeef1234")
+            resolved_count = _reconcile_wiki_queue_alerts(ledger, applied_item=applied)
+            self.assertEqual(resolved_count, 1)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+            resolved_rec = [a for a in ledger.list_alerts(open_only=False) if a.alert_id == wiki_alert.alert_id][0]
+            self.assertEqual(resolved_rec.status, "resolved")
+            self.assertEqual(resolved_rec.resolved_by, "wiki_delta_applied")
+
+            # Explicit manual human ack_alerts still resolves wiki_queue_failed.
+            manual_alert, _ = ledger.open_alert(
+                f"Wiki delta failed: {delta['title']}",
+                source="wiki_queue_failed",
+                lane_id=lane.lane_id,
+                dedupe_key=f"wiki_queue:{receipt_id}:manual",
+                body="manual ack test",
+            )
+            ack_res = ctl.ack_alerts(alert_id=manual_alert.alert_id, resolved_by="tui_ack")
+            self.assertEqual(ack_res["resolved"], 1)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,12 +6,12 @@ This document describes the Workday Herdr Agent Factory wiki workflow for `linro
 
 - **Canonical remote (1A):** Forgejo (`ssh://git@git.butakov.su:2222/nevalions/linroot-wiki-code.git`, branch `main`) remains the single source of truth.
 - **Managed Master HQ Hub (`bay-claw`):** `bay-claw` maintains a managed `/home/linroot/vault/linroot-wiki-code` checkout for read-only `ceo` / `proactive` `read_file` access and runs the single serialized writer queue (`wiki_queue` in SQLite `state.db`).
-- **Serialized `SCHEMA.md`-conformant writer (2A):** `linroot-wiki-code/SCHEMA.md` is unchanged. Every queued delta is applied sequentially on Master HQ inside an isolated temporary linked git worktree based on freshly fetched `origin/main`, validated against `RW/`-only, frontmatter, disk-count `RW/index.md`, wikilink, and `markdownlint-cli2` checks, shipped as Commit 1 (ingest) + Commit 2 (`cleanup | commit <short_sha>` in `RW/log.md`), pushed non-force with `ls-remote` SHA verification, and fast-forwarded into the local hub checkout.
+- **Serialized `SCHEMA.md`-conformant writer (2A):** `linroot-wiki-code/SCHEMA.md` is unchanged. Every queued delta is applied sequentially on Master HQ inside an isolated temporary linked git worktree based on freshly fetched `origin/main`, validated against `RW/`-only, frontmatter, disk-count `RW/index.md`, wikilink, and delta-scoped `markdownlint-cli2` checks (only newly added/modified lines vs `HEAD` block the delta; pre-existing errors on untouched historical lines surface as a single deduped `wiki_hub_lint` alert), shipped as Commit 1 (ingest) + Commit 2 (`cleanup | commit <short_sha>` in `RW/log.md`), pushed non-force with `ls-remote` SHA verification, and fast-forwarded into the local hub checkout.
 - **Git-native workstations & Obsidian (3A):** `archlinux`, `asus-nix`, and Obsidian use git-native pull/commit/push + Obsidian Git against `git.butakov.su` rather than Syncthing over `.git` working trees. Concurrent workstation/Obsidian pushes that cause a `non-fast-forward` rejection trigger a clean re-fetch and re-apply retry without force-pushing.
 
 ## Worker Closeout Delta Receipt (`.factory/wiki_delta.json`)
 
-In default `queue` mode, worker lanes never hold `WAIT_WIKI_LOCK` and never push directly to `git.butakov.su`. At closeout, `brain-<id>` writes `.factory/wiki_delta.json`, runs `factory-ctl wiki enqueue .factory/wiki_delta.json`, and writes `.factory/closeout.json`:
+In default `queue` mode, worker lanes never hold `WAIT_WIKI_LOCK` and never push directly to `git.butakov.su`. At closeout, `brain-<id>` writes `.factory/wiki_delta.json`, runs `factory-ctl wiki enqueue .factory/wiki_delta.json`, and writes `.factory/closeout.json`. Both `factory-ctl wiki validate` and `factory-ctl wiki enqueue` (as well as closeout fallback enqueue) render candidate markdown in a temp directory and run `markdownlint-cli2` preflight before queueing:
 
 ```json
 {

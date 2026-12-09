@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import difflib
 import hashlib
 import json
 import os
@@ -48,6 +49,23 @@ SECRET_PATTERNS = (
 WIKILINK_RE = re.compile(r"\[\[([^\[\]]+)\]\]")
 FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+DEFAULT_MARKDOWNLINT_CONFIG_JSON = (
+    json.dumps(
+        {
+            "ignores": ["RW/raw-evidence/**"],
+            "config": {
+                "MD013": False,
+                "MD060": False,
+                "MD025": False,
+            },
+        },
+        indent=2,
+    )
+    + "\n"
+)
+MARKDOWNLINT_DIAG_RE = re.compile(r"^(.+?):(\d+)(?::\d+)?\s+(.+)$")
+MARKDOWNLINT_BANNER_RE = re.compile(r"^(?:markdownlint-cli2\s+v|Finding:|Linting:|Summary:)")
+WIKI_HUB_LINT_DEDUPE_KEY = "wiki_hub:preexisting_markdownlint"
 
 
 class WikiValidationError(ValueError):
@@ -897,9 +915,10 @@ def _update_index_md(
 
 def _append_log_entry(log_path: Path, entry_lines: Sequence[str]) -> None:
     existing = log_path.read_text(encoding="utf-8") if log_path.exists() else "# Wiki log\n"
-    block = "\n".join(entry_lines)
-    combined = existing.rstrip() + "\n\n" + block
-    log_path.write_text(_normalize_markdown(combined), encoding="utf-8")
+    existing_clean = existing.rstrip("\r\n")
+    block = _normalize_markdown("\n".join(entry_lines))
+    combined = (existing_clean + "\n\n" + block) if existing_clean else block
+    log_path.write_text(combined, encoding="utf-8")
 
 
 def apply_delta_to_worktree(
@@ -1013,9 +1032,105 @@ def _default_markdownlint_runner(wt: Path, files: Sequence[str]) -> tuple[bool, 
         check=False,
     )
     if proc.returncode != 0:
-        msg = (proc.stderr or proc.stdout).strip()[:800]
+        msg = (proc.stderr or proc.stdout).strip()
         return False, msg or f"markdownlint-cli2 exited {proc.returncode}"
     return True, ""
+
+
+def _changed_lines_vs_head(wt: Path, rel: str) -> set[int] | None:
+    proc = _run_git(["show", f"HEAD:{rel}"], cwd=wt, timeout_s=10.0)
+    if proc.returncode != 0:
+        return None
+    target = wt / rel
+    if not target.exists():
+        return None
+    old_lines = [ln.rstrip() for ln in proc.stdout.splitlines()]
+    new_lines = [ln.rstrip() for ln in target.read_text(encoding="utf-8").splitlines()]
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    changed: set[int] = set()
+    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("insert", "replace"):
+            changed.update(range(j1 + 1, j2 + 1))
+    return changed
+
+
+def _parse_markdownlint_diagnostics(raw_output: str) -> tuple[list[tuple[str, int, str]], list[str]]:
+    parsed: list[tuple[str, int, str]] = []
+    non_diag: list[str] = []
+    for raw_line in raw_output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = MARKDOWNLINT_DIAG_RE.match(line)
+        if match:
+            rel_path = match.group(1).replace("\\", "/")
+            while rel_path.startswith("./"):
+                rel_path = rel_path[2:]
+            parsed.append((rel_path, int(match.group(2)), line))
+        else:
+            non_diag.append(line)
+    if parsed:
+        unparsed = [ln for ln in non_diag if not MARKDOWNLINT_BANNER_RE.match(ln)]
+    else:
+        unparsed = non_diag
+    return parsed, unparsed
+
+
+def _lint_wiki_targets_scoped(
+    wt: Path,
+    lint_targets: Sequence[str],
+    *,
+    run_markdownlint: Callable[[Path, Sequence[str]], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    linter = run_markdownlint or _default_markdownlint_runner
+    lint_ok, lint_err = linter(wt, lint_targets)
+    if lint_ok:
+        return {"ok": True, "blocking_errors": [], "preexisting_errors": []}
+    parsed, unparsed = _parse_markdownlint_diagnostics(lint_err)
+    blocking = list(unparsed)
+    preexisting: list[str] = []
+    changed_map = {rel: _changed_lines_vs_head(wt, rel) for rel in lint_targets}
+    for rel_path, line_no, raw_line in parsed:
+        changed = changed_map.get(rel_path)
+        if rel_path not in changed_map or changed is None or line_no in changed:
+            blocking.append(raw_line)
+        else:
+            preexisting.append(raw_line)
+    if not blocking and not preexisting:
+        blocking.append(lint_err.strip()[:800] or "markdownlint-cli2 failed")
+    return {
+        "ok": len(blocking) == 0,
+        "blocking_errors": blocking,
+        "preexisting_errors": preexisting,
+    }
+
+
+def preflight_wiki_delta_markdown(
+    delta: Mapping[str, Any],
+    *,
+    cfg: WikiHubConfig | None = None,
+    run_markdownlint: Callable[[Path, Sequence[str]], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    conf = cfg or load_wiki_config()
+    with tempfile.TemporaryDirectory(prefix="factory-wiki-preflight-") as tmp_dir:
+        tmp_wt = Path(tmp_dir)
+        src_cfg = conf.wiki_dir / ".markdownlint-cli2.jsonc"
+        if src_cfg.is_file():
+            (tmp_wt / ".markdownlint-cli2.jsonc").write_text(src_cfg.read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            (tmp_wt / ".markdownlint-cli2.jsonc").write_text(DEFAULT_MARKDOWNLINT_CONFIG_JSON, encoding="utf-8")
+        touched = apply_delta_to_worktree(tmp_wt, delta)
+        lint_targets = [rel for rel in touched if rel.endswith(".md") and not rel.startswith("RW/raw-evidence/")]
+        linter = run_markdownlint or _default_markdownlint_runner
+        lint_ok, lint_err = linter(tmp_wt, lint_targets)
+        if not lint_ok:
+            raise WikiValidationError(f"markdownlint-cli2 preflight failed: {lint_err[:800]}")
+        return {
+            "ok": True,
+            "rendered_files": touched,
+            "lint_targets": lint_targets,
+            "markdownlint_checked": bool(run_markdownlint is not None or find_markdownlint() is not None),
+        }
 
 
 def verify_wiki_worktree(
@@ -1073,15 +1188,15 @@ def verify_wiki_worktree(
                     f"index.md {heading} count {h_m.group(1)} != disk {disk_counts[cat]}"
                 )
 
-    linter = run_markdownlint or _default_markdownlint_runner
-    lint_ok, lint_err = linter(wt, lint_targets)
-    if not lint_ok:
-        raise WikiValidationError(f"markdownlint-cli2 failed: {lint_err}")
+    lint_res = _lint_wiki_targets_scoped(wt, lint_targets, run_markdownlint=run_markdownlint)
+    if not lint_res["ok"]:
+        raise WikiValidationError("markdownlint-cli2 failed: " + "\n".join(lint_res["blocking_errors"])[:800])
 
     return {
         "ok": True,
         "checked_files": list(changed_files),
         "lint_targets": lint_targets,
+        "preexisting_lint_warnings": lint_res["preexisting_errors"],
     }
 
 
@@ -1091,9 +1206,9 @@ def _run_commit_cycle_in_worktree(
     delta: Mapping[str, Any],
     *,
     run_markdownlint: Callable[[Path, Sequence[str]], tuple[bool, str]] | None = None,
-) -> str:
+) -> tuple[str, list[str], list[str]]:
     touched = apply_delta_to_worktree(wt, delta)
-    verify_wiki_worktree(wt, changed_files=touched, run_markdownlint=run_markdownlint)
+    verify_res = verify_wiki_worktree(wt, changed_files=touched, run_markdownlint=run_markdownlint)
 
     add1 = _run_git(["add", "--", *touched], cwd=wt, timeout_s=15.0)
     if add1.returncode != 0:
@@ -1119,10 +1234,11 @@ def _run_commit_cycle_in_worktree(
             f"- files: {files_md}",
         ],
     )
-    linter = run_markdownlint or _default_markdownlint_runner
-    lint_ok, lint_err = linter(wt, ["RW/log.md"])
-    if not lint_ok:
-        raise WikiValidationError(f"markdownlint-cli2 failed on cleanup log: {lint_err}")
+    cleanup_lint = _lint_wiki_targets_scoped(wt, ["RW/log.md"], run_markdownlint=run_markdownlint)
+    if not cleanup_lint["ok"]:
+        raise WikiValidationError(
+            "markdownlint-cli2 failed on cleanup log: " + "\n".join(cleanup_lint["blocking_errors"])[:800]
+        )
 
     add2 = _run_git(["add", "--", "RW/log.md"], cwd=wt, timeout_s=15.0)
     if add2.returncode != 0:
@@ -1134,7 +1250,15 @@ def _run_commit_cycle_in_worktree(
     head_proc = _run_git(["rev-parse", "HEAD"], cwd=wt, timeout_s=10.0)
     if head_proc.returncode != 0:
         raise WikiTransientError("git rev-parse HEAD failed after commit 2")
-    return head_proc.stdout.strip()
+    combined_warnings = list(
+        dict.fromkeys(
+            [
+                *verify_res.get("preexisting_lint_warnings", []),
+                *cleanup_lint.get("preexisting_errors", []),
+            ]
+        )
+    )
+    return head_proc.stdout.strip(), combined_warnings, list(verify_res.get("lint_targets", []))
 
 
 def _create_temp_wiki_worktree(cfg: WikiHubConfig) -> Path:
@@ -1273,11 +1397,13 @@ def process_next_wiki_delta(
 
         delta = validate_wiki_delta(item.payload)
         applied_sha = ""
+        preexisting_warnings: list[str] = []
+        checked_lint_targets: list[str] = []
         for attempt in range(2):
             wt: Path | None = None
             try:
                 wt = _create_temp_wiki_worktree(conf)
-                applied_sha = _run_commit_cycle_in_worktree(
+                applied_sha, preexisting_warnings, checked_lint_targets = _run_commit_cycle_in_worktree(
                     wt,
                     conf,
                     delta,
@@ -1314,6 +1440,27 @@ def process_next_wiki_delta(
         sync_res = ensure_wiki_hub_synced(conf)
         completed = ledger.complete_wiki_queue_item(item.receipt_id, applied_sha=applied_sha)
         alerts_resolved = _reconcile_wiki_queue_alerts(ledger, applied_item=completed or item)
+        if preexisting_warnings:
+            ledger.open_alert(
+                "Wiki hub has pre-existing markdownlint issues",
+                source="wiki_hub_lint",
+                lane_id=None,
+                dedupe_key=WIKI_HUB_LINT_DEDUPE_KEY,
+                body="\n".join(preexisting_warnings)[:800],
+            )
+        else:
+            for alert in ledger.list_alerts(open_only=True):
+                if alert.source != "wiki_hub_lint" or alert.dedupe_key != WIKI_HUB_LINT_DEDUPE_KEY:
+                    continue
+                parsed_alert_diags, _ = _parse_markdownlint_diagnostics(alert.body or "")
+                alert_paths = {rel_path for rel_path, _, _ in parsed_alert_diags}
+                if alert_paths and alert_paths.issubset(set(checked_lint_targets)):
+                    ledger.resolve_alerts(
+                        dedupe_key=WIKI_HUB_LINT_DEDUPE_KEY,
+                        source="wiki_hub_lint",
+                        resolved_by="wiki_hub_lint_clean",
+                    )
+                    break
         ledger.record_event(
             "wiki_delta_applied",
             {
@@ -1322,6 +1469,7 @@ def process_next_wiki_delta(
                 "title": item.title,
                 "hub_sync": sync_res.get("action"),
                 "alerts_resolved": alerts_resolved,
+                "preexisting_lint_count": len(preexisting_warnings),
             },
             lane_id=item.lane_id or None,
         )
@@ -1332,6 +1480,7 @@ def process_next_wiki_delta(
             "applied_sha": applied_sha,
             "hub_sync": sync_res,
             "alerts_resolved": alerts_resolved,
+            "preexisting_lint_warnings": preexisting_warnings,
         }
     except WikiValidationError as exc:
         err = str(exc)

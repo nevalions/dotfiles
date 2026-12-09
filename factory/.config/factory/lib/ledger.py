@@ -13,7 +13,7 @@ import subprocess
 import time
 import urllib.parse
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -2702,9 +2702,14 @@ class FactoryLedger:
         eff_machine = (machine or "").strip()
         eff_dedupe = (dedupe_key or "").strip()
         with self._connect() as conn:
-            if lane_id is not None:
+            if source == "wiki_queue_failed" and eff_dedupe:
                 existing = conn.execute(
-                    "SELECT * FROM alerts WHERE status = 'open' AND lane_id = ? ORDER BY created_at ASC, alert_id ASC LIMIT 1",
+                    "SELECT * FROM alerts WHERE status = 'open' AND dedupe_key = ? ORDER BY created_at ASC, alert_id ASC LIMIT 1",
+                    (eff_dedupe,),
+                ).fetchone()
+            elif lane_id is not None and source != "wiki_queue_failed":
+                existing = conn.execute(
+                    "SELECT * FROM alerts WHERE status = 'open' AND lane_id = ? AND source != 'wiki_queue_failed' ORDER BY created_at ASC, alert_id ASC LIMIT 1",
                     (lane_id,),
                 ).fetchone()
             elif eff_dedupe:
@@ -2830,6 +2835,7 @@ class FactoryLedger:
         dedupe_key: str | None = None,
         repo: str | None = None,
         source: str | None = None,
+        exclude_sources: Sequence[str] | None = None,
         hq_only: bool = False,
         all_open: bool = False,
         resolved_by: str = "manual",
@@ -2858,6 +2864,12 @@ class FactoryLedger:
         if source is not None:
             clauses.append("source = ?")
             params.append(source)
+        if exclude_sources:
+            excluded = [str(s) for s in exclude_sources if str(s)]
+            if excluded:
+                placeholders = ", ".join("?" for _ in excluded)
+                clauses.append(f"source NOT IN ({placeholders})")
+                params.extend(excluded)
         if hq_only:
             clauses.append("lane_id IS NULL")
         if created_before is not None:

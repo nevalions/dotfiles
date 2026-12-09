@@ -59,9 +59,12 @@ from .wiki_hub import (
     WikiValidationError,
     ensure_wiki_hub_synced,
     load_wiki_config,
+    preflight_wiki_delta_markdown,
     process_next_wiki_delta,
     validate_wiki_delta,
 )
+
+LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES: tuple[str, ...] = ("wiki_queue_failed",)
 from .herdr_backends import _probe_hc, with_user_local_path
 from .herdr_client import HerdrClient, HerdrError
 from .kube_watch import (
@@ -2387,6 +2390,7 @@ class FactoryController:
         self.ledger.resolve_alerts(
             issue_id=issue_id,
             repo=policy.repo_name,
+            exclude_sources=LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES,
             resolved_by="lane_spawned",
         )
         self.ledger.record_event(
@@ -2684,7 +2688,7 @@ class FactoryController:
             if cleanup_held:
                 cleanup_audit_path.unlink(missing_ok=True)
                 lane = self.ledger.update_lane(lane.lane_id, blocker_summary=None, last_ceo_wake_key=None)
-                self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_resumed")
+                self._resolve_lane_alerts(lane.lane_id, resolved_by="lane_resumed")
                 try:
                     self._publish_sidebar_stats()
                 except Exception:
@@ -2821,7 +2825,7 @@ class FactoryController:
             if not startup_blocked:
                 (wt_path / FACTORY_DIR_NAME / "intake_questions.json").unlink(missing_ok=True)
                 self._clear_intake_tracking(lane.lane_id)
-                self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_resumed")
+                self._resolve_lane_alerts(lane.lane_id, resolved_by="lane_resumed")
                 try:
                     self._publish_sidebar_stats()
                 except Exception:
@@ -3030,7 +3034,10 @@ class FactoryController:
         if notify_user:
             notify_body = str(packet.get("failure") or packet.get("summary") or wake_key)
             open_alerts = self.ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
-            has_non_intake_alert = any(a.source != "await_intake" for a in open_alerts)
+            has_non_intake_alert = any(
+                a.source != "await_intake" and a.source not in LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES
+                for a in open_alerts
+            )
             if not has_non_intake_alert:
                 self.ledger.open_alert(
                     f"Factory decision needed: {lane.lane_id}",
@@ -3062,7 +3069,7 @@ class FactoryController:
             "RUN",
             "DONE",
         ):
-            self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="stage_progress")
+            self._resolve_lane_alerts(lane.lane_id, resolved_by="stage_progress")
         return updated
 
     def _process_lane_inner(self, lane: LaneRecord, *, agent_statuses: dict[str, str] | None = None) -> LaneRecord:
@@ -3251,7 +3258,7 @@ class FactoryController:
                         },
                         lane_id=lane.lane_id,
                     )
-                    self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="blocker_cleared")
+                    self._resolve_lane_alerts(lane.lane_id, resolved_by="blocker_cleared")
 
         if lane.stage == "plan" and has_plan_md:
             (fdir / "intake_questions.json").unlink(missing_ok=True)
@@ -3354,7 +3361,7 @@ class FactoryController:
                         self._lane_idle_since.pop(lane.lane_id, None)
                         self._lane_watchdog_extensions.pop(lane.lane_id, None)
                         if prev_status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE"):
-                            self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="blocker_cleared")
+                            self._resolve_lane_alerts(lane.lane_id, resolved_by="blocker_cleared")
                         synced_pass = True
                 if not synced_pass:
                     prev_status = lane.status
@@ -3370,7 +3377,7 @@ class FactoryController:
                         if (lane.last_ceo_wake_key or "").startswith(("cap:", "block:")):
                             lane = self.ledger.update_lane(lane.lane_id, last_ceo_wake_key=None)
                         if prev_status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE"):
-                            self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="blocker_cleared")
+                            self._resolve_lane_alerts(lane.lane_id, resolved_by="blocker_cleared")
                     return lane
             if verdict is None:
                 return lane
@@ -3405,7 +3412,7 @@ class FactoryController:
                         {"from_stage": "review", "to_stage": "done", "status": "DONE", "reason": "pass_local_only"},
                         lane_id=lane.lane_id,
                     )
-                    self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_done")
+                    self._resolve_lane_alerts(lane.lane_id, resolved_by="lane_done")
                     self._wake_ceo(
                         lane,
                         f"done:{lane.last_candidate_sha}",
@@ -3915,7 +3922,7 @@ class FactoryController:
         if lane.stage == "closeout":
             closeout = read_json(fdir / "closeout.json")
             if closeout and closeout.get("status") in ("done", "skipped"):
-                self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_done")
+                self._resolve_lane_alerts(lane.lane_id, resolved_by="lane_done")
                 wiki_enqueue_info: dict[str, Any] = {}
                 if closeout.get("status") == "done" and (fdir / "wiki_delta.json").is_file():
                     delivery = read_json(fdir / "delivery.json")
@@ -3999,7 +4006,7 @@ class FactoryController:
         write_json(fdir / "hq_approved.json", approval)
         if not self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved"):
             self.ledger.record_event("hq_approved", approval, lane_id=lane.lane_id)
-        self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="approve_done")
+        self._resolve_lane_alerts(lane.lane_id, resolved_by="approve_done")
         try:
             self._publish_sidebar_stats()
         except Exception:
@@ -4684,7 +4691,11 @@ class FactoryController:
             "blocker_summary": next_summary,
         }
         if not was_await_intake:
-            open_alerts = self.ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+            open_alerts = [
+                a
+                for a in self.ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+                if a.source not in LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES
+            ]
             if not open_alerts:
                 _, created = self.ledger.open_alert(
                     f"Intake input needed: {lane.lane_id}",
@@ -5616,6 +5627,13 @@ class FactoryController:
                     pass
         return snapshots
 
+    def _resolve_lane_alerts(self, lane_id: str, *, resolved_by: str) -> int:
+        return self.ledger.resolve_alerts(
+            lane_id=lane_id,
+            exclude_sources=LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES,
+            resolved_by=resolved_by,
+        )
+
     def _enqueue_lane_wiki_delta(
         self,
         lane: LaneRecord,
@@ -5644,6 +5662,7 @@ class FactoryController:
                     "source_machine": self.fleet_config.resolved_host_name(),
                 },
             )
+            preflight_wiki_delta_markdown(normalized)
         except WikiValidationError as exc:
             err = str(exc)
             self.ledger.open_alert(
@@ -5830,7 +5849,7 @@ class FactoryController:
 
         self.ledger.finish_open_agent_tasks(lane.lane_id, status="completed", outcome="cleaned")
         self.ledger.update_lane(lane.lane_id, status="CLEANED", blocker_summary=None)
-        self.ledger.resolve_alerts(lane_id=lane.lane_id, resolved_by="lane_cleaned")
+        self._resolve_lane_alerts(lane.lane_id, resolved_by="lane_cleaned")
         try:
             self._publish_sidebar_stats()
         except Exception:
@@ -5868,7 +5887,7 @@ class FactoryController:
             {"lane_id": lane.lane_id, "reason": reason, "failure_category": eff_cat, "stage": lane.stage},
             lane_id=lane.lane_id,
         )
-        self.ledger.resolve_alerts(lane_id=updated.lane_id, resolved_by="lane_cancelled")
+        self._resolve_lane_alerts(updated.lane_id, resolved_by="lane_cancelled")
         try:
             self._publish_sidebar_stats()
         except Exception:

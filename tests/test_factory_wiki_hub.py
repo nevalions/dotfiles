@@ -24,14 +24,17 @@ from lib.fleet import FleetConfig, FleetMachine, RemoteHostSnapshot, build_local
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.ledger import FactoryLedger  # noqa: E402
 from lib.wiki_hub import (  # noqa: E402
+    WIKI_HUB_LINT_DEDUPE_KEY,
     WikiHubConfig,
     WikiValidationError,
     decode_delta_b64,
     drain_wiki_queue,
     encode_delta_b64,
     ensure_wiki_hub_synced,
+    find_markdownlint,
     init_wiki_hub,
     inspect_wiki_hub,
+    preflight_wiki_delta_markdown,
     process_next_wiki_delta,
     validate_wiki_delta,
 )
@@ -747,6 +750,259 @@ class TestFactoryWikiHub(unittest.TestCase):
             self.assertEqual(res_idle["action"], "idle")
             self.assertEqual(res_idle["alerts_resolved"], 1)
             self.assertEqual([a.alert_id for a in ledger.list_alerts(open_only=True)], [keep_alert.alert_id])
+
+    @unittest.skipUnless(find_markdownlint() is not None, "markdownlint-cli2 required")
+    def test_preflight_and_cli_reject_markdownlint_violations_and_accept_escaped(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-preflight-cli-") as td:
+            base = Path(td)
+            db = base / "state.db"
+            cfg_path = base / "wiki.json"
+            cfg_path.write_text(json.dumps({"wiki_dir": str(base / "missing-hub")}), encoding="utf-8")
+            env = {**os.environ, "FACTORY_WIKI_CONFIG": str(cfg_path)}
+
+            bad_cases = [
+                ("md033", "Replaced <node> placeholder."),
+                ("md034-svc", "Restarted postfix@-.service cleanly."),
+                ("md034-pkg", "Upgraded tar@8.x package."),
+                ("md034-url", "See https://example.com/runbook for details."),
+                ("md037", "Avoid _ spaced _ emphasis."),
+                ("md038", "Avoid ` bad` inline code."),
+            ]
+            for idx, (label, bad_text) in enumerate(bad_cases):
+                delta = _sample_delta(100 + idx, lane_id=f"lane-pf-{idx}")
+                delta["summary"] = bad_text
+                delta["source_page"]["key_claims"] = [bad_text]
+                normalized = validate_wiki_delta(delta)
+                with self.assertRaises(WikiValidationError, msg=label):
+                    preflight_wiki_delta_markdown(normalized)
+
+                delta_file = base / f"bad-{idx}.json"
+                delta_file.write_text(json.dumps(delta), encoding="utf-8")
+
+                val_proc = subprocess.run(
+                    [sys.executable, str(FACTORY_CTL), "wiki", "validate", str(delta_file)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(val_proc.returncode, 1, f"{label}: {val_proc.stdout}")
+                self.assertFalse(json.loads(val_proc.stdout)["ok"])
+
+                enq_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(FACTORY_CTL),
+                        "--db",
+                        str(db),
+                        "wiki",
+                        "enqueue",
+                        str(delta_file),
+                        "--no-relay",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(enq_proc.returncode, 1, f"{label}: {enq_proc.stdout}")
+                self.assertFalse(json.loads(enq_proc.stdout)["ok"])
+
+            ledger = FactoryLedger(db_path=db)
+            self.assertEqual(ledger.wiki_queue_summary()["pending"], 0)
+
+            clean_delta = _sample_delta(200, lane_id="lane-pf-clean")
+            clean_text = (
+                "Replaced `<node>` placeholder, restarted `postfix@-.service`, upgraded `tar@8.x`, "
+                "and linked `https://example.com/runbook` with `_tight_` and `clean` code."
+            )
+            clean_delta["summary"] = clean_text
+            clean_delta["source_page"]["key_claims"] = [clean_text]
+            clean_file = base / "clean.json"
+            clean_file.write_text(json.dumps(clean_delta), encoding="utf-8")
+
+            pf = preflight_wiki_delta_markdown(validate_wiki_delta(clean_delta))
+            self.assertTrue(pf["ok"])
+            self.assertTrue(pf["markdownlint_checked"])
+
+            val_ok = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "wiki", "validate", str(clean_file)],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(val_ok.returncode, 0, val_ok.stdout)
+            val_payload = json.loads(val_ok.stdout)
+            self.assertTrue(val_payload["ok"])
+            self.assertTrue(val_payload["preflight"]["markdownlint_checked"])
+
+            enq_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(FACTORY_CTL),
+                    "--db",
+                    str(db),
+                    "wiki",
+                    "enqueue",
+                    str(clean_file),
+                    "--no-relay",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(enq_ok.returncode, 0, enq_ok.stdout)
+            self.assertEqual(ledger.wiki_queue_summary()["pending"], 1)
+
+    @unittest.skipUnless(find_markdownlint() is not None, "markdownlint-cli2 required")
+    def test_closeout_enqueue_rejects_markdownlint_delta_and_opens_alert(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-closeout-lint-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            repo.mkdir()
+            _git(["init", "-b", "main"], cwd=repo)
+            _git(["config", "user.email", "t@example.com"], cwd=repo)
+            _git(["config", "user.name", "T"], cwd=repo)
+            (repo / "README.md").write_text("# Test\n", encoding="utf-8")
+            _git(["add", "README.md"], cwd=repo)
+            _git(["commit", "-m", "init"], cwd=repo)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = HerdrClient(dry_run=True)
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                fleet_config=FleetConfig(role="standalone", host_name="bay-claw"),
+                dry_run=True,
+            )
+            lane = ctl.spawn(repo, "lint-1", title="Lint Reject", worktree_base_dir=base / "wt")
+            fdir = factory_dir(lane.worktree_path)
+            ledger.update_lane(lane.lane_id, stage="closeout", status="RUN", last_candidate_sha="sha-lint")
+            write_json(fdir / "delivery.json", {"status": "delivered", "commit_sha": "abc123def456"})
+            bad_delta = _sample_delta(201, lane_id=lane.lane_id)
+            bad_delta["source_page"]["key_claims"] = ["Bad <node> placeholder in prose."]
+            write_json(fdir / "wiki_delta.json", bad_delta)
+            write_json(fdir / "closeout.json", {"status": "done", "honcho": "ok", "wiki": "bad"})
+            with mock.patch.object(herdr, "agent_prompt") as spy_prompt:
+                ctl.process_all()
+
+            self.assertEqual(ledger.get_lane(lane.lane_id).status, "DONE")
+            self.assertEqual(ledger.wiki_queue_summary()["pending"], 0)
+            open_alerts = ledger.list_alerts(open_only=True)
+            self.assertTrue(any(a.source == "wiki_delta_invalid" and a.lane_id == lane.lane_id for a in open_alerts))
+            ceo_calls = [c for c in spy_prompt.call_args_list if c.args and c.args[0] == "ceo"]
+            self.assertTrue(ceo_calls)
+            self.assertIn("wiki_delta_error", ceo_calls[-1].args[1])
+
+    @unittest.skipUnless(find_markdownlint() is not None, "markdownlint-cli2 required")
+    def test_scoped_lint_isolates_preexisting_errors_and_still_blocks_new_defects(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-scoped-lint-") as td:
+            base = Path(td)
+            bare, seed = _create_wiki_origin(base)
+
+            # Seed >800 bytes of pre-existing markdownlint errors across log.md, index.md, and topic page.
+            legacy_log_lines = ["# Wiki log", ""]
+            for i in range(18):
+                legacy_log_lines.extend(
+                    [
+                        f"## [2026-12-01 00:{i:02d}] ingest | Legacy entry {i}   ",
+                        "",
+                        f"- notes: Legacy <node-{i}> entry with bare https://legacy.example.com/{i} URL.",
+                        "",
+                    ]
+                )
+            (seed / "RW" / "log.md").write_text("\n".join(legacy_log_lines), encoding="utf-8")
+            (seed / "RW" / "index.md").write_text(
+                "# Wiki index\n\n"
+                "**Status: 1 sources ingested.**\n\n"
+                "## Sources (1)\n\n"
+                "- [[initial-source]] — initial baseline https://legacy.example.com/index\n\n"
+                "## Topics (1)\n\n"
+                "- [[factory-topic]] — existing rich topic summary\n\n"
+                "## Entities (0)\n\n"
+                "## Synthesis (0)\n",
+                encoding="utf-8",
+            )
+            (seed / "RW" / "topics" / "factory-topic.md").write_text(
+                "---\n"
+                "type: topic\n"
+                "title: Factory Topic\n"
+                "created: 2026-12-01\n"
+                "updated: 2026-12-01\n"
+                "status: growing\n"
+                "sources: [initial-source]\n"
+                "tags: [factory]\n"
+                "---\n\n"
+                "# Factory Topic\n\n"
+                "## Overview\n\n"
+                "Pre-existing <old-tag> issue.\n",
+                encoding="utf-8",
+            )
+            _git(["add", "RW"], cwd=seed)
+            _git(["commit", "-m", "seed preexisting lint errors"], cwd=seed)
+            _git(["push", "origin", "main"], cwd=seed)
+
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main", max_attempts=1)
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+
+            # 1) Clean delta succeeds despite >800 bytes of pre-existing lint errors in touched files.
+            d1 = validate_wiki_delta(_sample_delta(301, lane_id="lane-clean-1"))
+            ledger.enqueue_wiki_delta(d1["receipt_id"], d1, lane_id="lane-clean-1", repo_name="dotfiles", title=d1["title"])
+            res1 = process_next_wiki_delta(ledger, cfg, push=True)
+            self.assertTrue(res1["ok"], res1)
+            self.assertEqual(res1["action"], "applied")
+            self.assertTrue(res1["preexisting_lint_warnings"])
+
+            hub_lint_alerts = [
+                a for a in ledger.list_alerts(open_only=True) if a.source == "wiki_hub_lint"
+            ]
+            self.assertEqual(len(hub_lint_alerts), 1)
+            self.assertEqual(hub_lint_alerts[0].dedupe_key, WIKI_HUB_LINT_DEDUPE_KEY)
+
+            # 2) Second clean delta does not duplicate the wiki_hub_lint alert.
+            d2 = validate_wiki_delta(_sample_delta(302, lane_id="lane-clean-2"))
+            ledger.enqueue_wiki_delta(d2["receipt_id"], d2, lane_id="lane-clean-2", repo_name="dotfiles", title=d2["title"])
+            res2 = process_next_wiki_delta(ledger, cfg, push=True)
+            self.assertTrue(res2["ok"], res2)
+            hub_lint_alerts_2 = [
+                a for a in ledger.list_alerts(open_only=True) if a.source == "wiki_hub_lint"
+            ]
+            self.assertEqual(len(hub_lint_alerts_2), 1)
+
+            # 3) Delta introducing a NEW MD033 error in RW/log.md (trailing past >800 bytes of pre-existing errors) FAILS CLOSED.
+            d3_raw = _sample_delta(303, lane_id="lane-bad-log")
+            d3_raw["summary"] = "Added <new-log-tag> in log."
+            d3 = validate_wiki_delta(d3_raw)
+            ledger.enqueue_wiki_delta(d3["receipt_id"], d3, lane_id="lane-bad-log", repo_name="dotfiles", title=d3["title"])
+            res3 = process_next_wiki_delta(ledger, cfg, push=True)
+            self.assertFalse(res3["ok"])
+            self.assertEqual(res3["action"], "failed")
+            self.assertIn("RW/log.md", res3["error"])
+            self.assertEqual(ledger.get_wiki_queue_item(d3["receipt_id"]).status, "failed")
+            self.assertTrue(
+                any(
+                    a.source == "wiki_queue_failed" and a.dedupe_key == f"wiki_queue:{d3['receipt_id']}"
+                    for a in ledger.list_alerts(open_only=True)
+                )
+            )
+
+            # 4) Delta introducing a NEW MD034 error in a newly created RW/sources/*.md page FAILS CLOSED.
+            d4_raw = _sample_delta(304, lane_id="lane-bad-src")
+            d4_raw["source_page"]["key_claims"] = ["Bare tar@8.x in new source page."]
+            d4 = validate_wiki_delta(d4_raw)
+            ledger.enqueue_wiki_delta(d4["receipt_id"], d4, lane_id="lane-bad-src", repo_name="dotfiles", title=d4["title"])
+            res4 = process_next_wiki_delta(ledger, cfg, push=True)
+            self.assertFalse(res4["ok"])
+            self.assertEqual(res4["action"], "failed")
+            self.assertIn("RW/sources/", res4["error"])
+            self.assertEqual(ledger.get_wiki_queue_item(d4["receipt_id"]).status, "failed")
 
 
 if __name__ == "__main__":
