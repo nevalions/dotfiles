@@ -57,3 +57,14 @@ dotfiles (main*) | Gemini 4 Hydrogen (High) | [▓▓░░░░░░░░] 1
 `statusline.py` invokes sibling `osc7577.py` on every render to emit an OSC 7577 resume report directly to the ancestor `agy` process's controlling PTY when `OSC7577_TOKEN` is present. This allows `herdr-core` (`hc`) and `herdr-app` to automatically relaunch active `agy` sessions with `--resume <session_id>` in their original workspace panes after a server or desktop restart.
 
 For hosts where `statusLine` is disabled, you can optionally register `osc7577.py --hook` in `~/.gemini/config/hooks.json` (the script reads hook JSON from stdin, emits OSC 7577 best-effort, and writes `{}` to stdout).
+
+## Honcho MCP Plugin
+
+`stow --no-folding agy` also links `~/.gemini/config/plugins/honcho/` (`plugin.json`, `rules/AGENTS.md`, `mcp_config.json`, `mcp_server.py`), exposing `honcho_honcho/{honcho_profile,honcho_context,honcho_search,honcho_reasoning,honcho_conclude}` to `agy`.
+
+`mcp_config.json` is secret-free and defaults to `http://100.64.0.16:18000` (bypassing `HTTP_PROXY`/`HTTPS_PROXY` for `100.64.0.0/10`, RFC1918, and loopback hosts). At runtime, `mcp_server.py` resolves `HONCHO_API_KEY` from:
+
+1. `HONCHO_API_KEY` in the environment
+2. Owner-only (`0600`) `~/.config/factory/.env`, `~/.honcho/.env`, or `~/.codex/.env`
+3. `~/.honcho/config.json` (`apiKey`, `auth.apiKey`, or `hosts.{agy,antigravity,pi,hermes}.apiKey`)
+4. `rbw get "Honcho Codex"` when `rbw unlocked` succeeds

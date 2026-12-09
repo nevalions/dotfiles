@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "honcho": {
+      "command": "python3",
+      "args": [
+        "-c",
+        "import os, runpy; runpy.run_path(os.path.expanduser('~/.gemini/config/plugins/honcho/mcp_server.py'), run_name='__main__')"
+      ],
+      "env": {
+        "HONCHO_BASE_URL": "http://100.64.0.16:18000",
+        "HONCHO_WORKSPACE_ID": "hermes-personal",
+        "HONCHO_PEER_ID": "linroot",
+        "HONCHO_AI_PEER_ID": "antigravity"
+      }
+    }
+  }
+}

@@ -743,6 +743,7 @@ class FactoryController:
             "mcp(honcho_honcho/honcho_profile)",
             "mcp(honcho_honcho/honcho_context)",
             "mcp(honcho_honcho/honcho_search)",
+            "mcp(honcho_honcho/honcho_reasoning)",
         ]
         perms: dict[str, list[str]] = {
             "deny": _expand_rules([*tpl["deny"], *CEO_HARD_DENY], mapping),
