@@ -2174,10 +2174,18 @@ class HerdrAppBackend(HerdrBackend):
                     normalized["agent_session"] = {"kind": "id", "value": sid}
         return normalized
 
-    def _wait_for_agent_ready(self, name: str, term_id: str, timeout_ms: int) -> None:
+    def _wait_for_agent_ready(
+        self,
+        name: str,
+        term_id: str,
+        timeout_ms: int,
+        *,
+        blocked_grace_s: float = 2.0,
+    ) -> None:
         if timeout_ms <= 0:
             return
         deadline = time.monotonic() + (timeout_ms / 1000.0)
+        blocked_since: float | None = None
         while time.monotonic() < deadline:
             try:
                 raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
@@ -2185,12 +2193,20 @@ class HerdrAppBackend(HerdrBackend):
                 return
             status = _extract_hc_status(raw.get("status"))
             if status == "blocked":
-                raise HerdrError(f"agent_not_ready: {name} blocked during startup")
-            if status is not None:
+                now = time.monotonic()
+                if blocked_since is None:
+                    blocked_since = now
+                if now - blocked_since >= blocked_grace_s:
+                    raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+            elif status is not None:
                 return
+            else:
+                blocked_since = None
             if raw.get("state") == "finished":
                 return
             time.sleep(0.3)
+        if blocked_since is not None:
+            raise HerdrError(f"agent_not_ready: {name} blocked during startup")
 
     def agent_start(
         self,

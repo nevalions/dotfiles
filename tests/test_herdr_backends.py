@@ -606,6 +606,28 @@ class TestHerdrAppBackend(unittest.TestCase):
             with self.assertRaisesRegex(HerdrError, "agent_not_ready.*blocked during startup"):
                 self.backend.agent_start(name="build-1", kind="agy", pane_id="p4", busy_delay_s=0.0)
 
+        # Transient startup "blocked" blip settles to "idle" without failing agent_start
+        transient_polls = iter(
+            [
+                {"address": "t4", "status": {"app": "antigravity", "state": "blocked"}, "state": "live"},
+                {"address": "t4", "status": {"app": "antigravity", "state": "blocked"}, "state": "live"},
+                {"address": "t4", "status": {"app": "antigravity", "state": "idle"}, "state": "live"},
+            ]
+        )
+
+        def fake_transient_blocked_start(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["herdr-app", "ls"]:
+                return {"spaces": _sample_spaces()}
+            if argv == ["hc", "get", "--json", "t4"]:
+                return next(transient_polls)
+            return {"ok": True}
+
+        with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_transient_blocked_start), mock.patch.object(
+            herdr_backends.time, "sleep", return_value=None
+        ):
+            recovered = self.backend.agent_start(name="build-1", kind="agy", pane_id="p4", busy_delay_s=0.0)
+        self.assertEqual(recovered["type"], "agent_started")
+
         # agent_prompt resolves name, label fallback, pane_id, and terminal_id
         prompt_calls: list[list[str]] = []
 
