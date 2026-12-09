@@ -268,6 +268,9 @@ class TestRolePrompts(unittest.TestCase):
                 self.assertNotIn(forbidden, lower, f"{name} should not mention {forbidden} in v1")
         ceo_text = (PROMPTS_DIR / "ceo.md").read_text(encoding="utf-8").lower()
         self.assertIn("never spawn write-capable subagents", ceo_text)
+        self.assertIn("factory-ctl cleanup", ceo_text)
+        self.assertIn("cleanup_audit.json", ceo_text)
+        self.assertIn("cleanup hold", ceo_text)
         brain_text = (PROMPTS_DIR / "brain.md").read_text(encoding="utf-8").lower()
         self.assertIn("closeout.json", brain_text)
         for role_name in ("brain.md", "orchestrator.md"):
@@ -9274,12 +9277,18 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
             self.assertEqual(audit_calls, 3)
             cur = ledger.get_lane(lane.lane_id)
             self.assertTrue((cur.blocker_summary or "").startswith("cleanup_hold:"))
-            alerts = ledger.list_alerts(open_only=True)
-            self.assertEqual(len(alerts), 1)
-            self.assertEqual(alerts[0].lane_id, lane.lane_id)
-            self.assertEqual(alerts[0].source, "cleanup_hold")
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+            self.assertEqual([1 for op, _a, _kw in herdr.calls if op == "notification_show"], [])
+            self.assertEqual(cur.human_escalations, 0)
+            self.assertEqual(cur.ceo_wakes, 1)
             wake_prompts = [args[1] for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]
             self.assertEqual(len(wake_prompts), 1)
+            wake_pkt = json.loads(wake_prompts[0].split("FACTORY_EVENT ", 1)[1])
+            self.assertEqual(wake_pkt["event"], "BLOCKED")
+            self.assertEqual(wake_pkt["stage"], "cleanup")
+            self.assertEqual(wake_pkt["lane_id"], lane.lane_id)
+            self.assertIs(wake_pkt["needs_human"], False)
+            self.assertEqual(wake_pkt["cleanup_audit_path"], str(fdir / "cleanup_audit.json"))
 
             doc = json.loads((fdir / "cleanup_audit.json").read_text(encoding="utf-8"))
             doc["audited_at"] -= 120.0
@@ -9292,7 +9301,9 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
             write_json(fdir / "cleanup_audit.json", doc)
             ctl.process_all()
             self.assertEqual(audit_calls, 4)
-            self.assertEqual(len(ledger.list_alerts(open_only=True)), 1)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+            self.assertEqual([1 for op, _a, _kw in herdr.calls if op == "notification_show"], [])
+            self.assertEqual(ledger.get_lane(lane.lane_id).human_escalations, 0)
             self.assertEqual(len([1 for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]), 1)
 
             doc = json.loads((fdir / "cleanup_audit.json").read_text(encoding="utf-8"))
@@ -9342,16 +9353,24 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
 
             ctl.process_all()
             self.assertEqual(audit_calls, 1)
-            self.assertTrue((ledger.get_lane(lane.lane_id).blocker_summary or "").startswith("cleanup_hold:"))
-            self.assertEqual(len(ledger.list_alerts(open_only=True)), 1)
-            self.assertEqual(len([1 for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]), 1)
+            cur1 = ledger.get_lane(lane.lane_id)
+            self.assertTrue((cur1.blocker_summary or "").startswith("cleanup_hold:"))
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+            self.assertEqual([1 for op, _a, _kw in herdr.calls if op == "notification_show"], [])
+            self.assertEqual(cur1.human_escalations, 0)
+            self.assertEqual(cur1.ceo_wakes, 1)
+            wake_prompts1 = [args[1] for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]
+            self.assertEqual(len(wake_prompts1), 1)
+            wake_pkt1 = json.loads(wake_prompts1[0].split("FACTORY_EVENT ", 1)[1])
+            self.assertIs(wake_pkt1["needs_human"], False)
+            self.assertEqual(wake_pkt1["stage"], "cleanup")
 
             doc = json.loads((fdir / "cleanup_audit.json").read_text(encoding="utf-8"))
             doc["audited_at"] -= 3600.0
             write_json(fdir / "cleanup_audit.json", doc)
             ctl.process_all()
             self.assertEqual(audit_calls, 1)
-            self.assertEqual(len(ledger.list_alerts(open_only=True)), 1)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
             self.assertEqual(len([1 for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]), 1)
 
             jev_hold, sink_hold = _make_stub_jev({
@@ -9368,14 +9387,23 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
             )
             lane2, _wt2, fdir2, _sha2 = self._prepare_done_lane(ctl2, ledger, repo, wt_dir, "latch-g6")
             ctl2.process_all()
-            self.assertTrue((ledger.get_lane(lane2.lane_id).blocker_summary or "").startswith("cleanup_hold:"))
-            alerts2 = [a for a in ledger.list_alerts(open_only=True) if a.lane_id == lane2.lane_id]
-            self.assertEqual(len(alerts2), 1)
+            cur2 = ledger.get_lane(lane2.lane_id)
+            self.assertTrue((cur2.blocker_summary or "").startswith("cleanup_hold:"))
+            self.assertEqual([a for a in ledger.list_alerts(open_only=True) if a.lane_id == lane2.lane_id], [])
+            self.assertEqual([1 for op, _a, _kw in herdr.calls if op == "notification_show"], [])
+            self.assertEqual(cur2.human_escalations, 0)
+            self.assertEqual(cur2.ceo_wakes, 1)
+            wake_prompts2 = [args[1] for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]
+            self.assertEqual(len(wake_prompts2), 2)
+            wake_pkt2 = json.loads(wake_prompts2[1].split("FACTORY_EVENT ", 1)[1])
+            self.assertIs(wake_pkt2["needs_human"], False)
+            self.assertEqual(wake_pkt2["stage"], "cleanup")
             doc2 = json.loads((fdir2 / "cleanup_audit.json").read_text(encoding="utf-8"))
             doc2["audited_at"] -= 3600.0
             write_json(fdir2 / "cleanup_audit.json", doc2)
             ctl2.process_all()
-            self.assertEqual(len([a for a in ledger.list_alerts(open_only=True) if a.lane_id == lane2.lane_id]), 1)
+            self.assertEqual([a for a in ledger.list_alerts(open_only=True) if a.lane_id == lane2.lane_id], [])
+            self.assertEqual(len([1 for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]), 2)
 
     def test_collect_pending_ceo_packets_and_surface_dedup_for_cleanup_hold(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-cleanup-surface-") as td:
@@ -9415,6 +9443,7 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
             self.assertEqual(packets[0]["stage"], "cleanup")
             self.assertEqual(packets[0]["lane_id"], held_lane.lane_id)
             self.assertEqual(packets[0]["cleanup_audit_path"], str(fdir1 / "cleanup_audit.json"))
+            self.assertIs(packets[0]["needs_human"], False)
 
             tok_held, txt_held = format_lane_sidebar_badge(held_lane, now=1100.0)
             self.assertEqual(tok_held, "factory_alert")
@@ -9447,6 +9476,85 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
             self.assertEqual(attn[0].kind, "lane")
             self.assertEqual(attn[0].tab, "lanes")
             self.assertEqual(attn[0].target_id, held_lane.lane_id)
+
+    def test_ceo_fallback_cleanup_and_deferred_escalation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-cleanup-fallback-") as td:
+            base = Path(td)
+            repo = self._init_repo_with_origin(base)
+            wt_dir = base / "worktrees"
+            jev_hold, sink_hold = _make_stub_jev({
+                "is_delivery_verified_on_remote": 0.1,
+                "is_closeout_and_bead_complete": 0.94,
+                "has_uncommitted_or_unmerged_work_at_risk": 0.03,
+            })
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl_a = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev_hold, sink=sink_hold, active_gates={"cleanup_ready": True}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane_a, wt_a, _fdir_a, head_sha_a = self._prepare_done_lane(ctl_a, ledger, repo, wt_dir, "fb-a")
+            ctl_a.process_all()
+            cur_a = ledger.get_lane(lane_a.lane_id)
+            self.assertTrue((cur_a.blocker_summary or "").startswith("cleanup_hold:"))
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+            self.assertEqual([1 for op, _a, _kw in herdr.calls if op == "notification_show"], [])
+            self.assertEqual(cur_a.human_escalations, 0)
+            wake_a = [args[1] for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]
+            self.assertEqual(len(wake_a), 1)
+            self.assertIs(json.loads(wake_a[0].split("FACTORY_EVENT ", 1)[1])["needs_human"], False)
+
+            ctl_a.cleanup(lane_a.lane_id, expected_source_sha=head_sha_a)
+            cleaned_a = ledger.get_lane(lane_a.lane_id)
+            self.assertEqual(cleaned_a.status, "CLEANED")
+            self.assertEqual(cleaned_a.human_escalations, 0)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+            self.assertFalse(wt_a.exists())
+
+            jev_ok, sink_ok = _make_stub_jev({
+                "is_delivery_verified_on_remote": 0.95,
+                "is_closeout_and_bead_complete": 0.94,
+                "has_uncommitted_or_unmerged_work_at_risk": 0.03,
+            })
+            ctl_b = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev_ok, sink=sink_ok, active_gates={"cleanup_ready": True}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                cleanup_auditor=lambda *_a, **_kw: {
+                    "model": "gemini-4-hydrogen-high",
+                    "verdict": "HOLD",
+                    "reason": "unpushed commit found",
+                    "transient": False,
+                },
+            )
+            lane_b, _wt_b, _fdir_b, _sha_b = self._prepare_done_lane(ctl_b, ledger, repo, wt_dir, "fb-b")
+            ctl_b.process_all()
+            cur_b = ledger.get_lane(lane_b.lane_id)
+            self.assertTrue((cur_b.blocker_summary or "").startswith("cleanup_hold:"))
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+            self.assertEqual(cur_b.human_escalations, 0)
+            wake_b = [args[1] for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]
+            self.assertEqual(len(wake_b), 2)
+            self.assertIs(json.loads(wake_b[1].split("FACTORY_EVENT ", 1)[1])["needs_human"], False)
+
+            res = ctl_b.record_escalation(
+                f"Cleanup hold: {lane_b.lane_id}",
+                body="invariant failed",
+                lane_id=lane_b.lane_id,
+                sound="request",
+            )
+            self.assertTrue(res["created"])
+            alerts_b = ledger.list_alerts(open_only=True, lane_id=lane_b.lane_id)
+            self.assertEqual(len(alerts_b), 1)
+            esc_b = ledger.get_lane(lane_b.lane_id)
+            self.assertEqual(esc_b.status, "DONE")
+            self.assertTrue((esc_b.blocker_summary or "").startswith("cleanup_hold:"))
+            self.assertEqual(esc_b.human_escalations, 1)
 
     def test_resume_and_approve_done_clear_cleanup_hold_without_reopening_panes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-cleanup-resume-") as td:
@@ -10366,6 +10474,48 @@ class TestIntakeAlerting(unittest.TestCase):
             self.assertIn("command(git fetch)", fallback_ceo_cfg["permissions"]["allow"])
             self.assertIn("command(git pull --ff-only)", fallback_ceo_cfg["permissions"]["allow"])
             self.assertNotIn("command(git pull)", fallback_ceo_cfg["permissions"]["allow"])
+
+    def test_ceo_cleanup_permission_and_hard_denies(self) -> None:
+        def _matches_rule(rule: str, cmd: str) -> bool:
+            if rule.startswith("command(") and rule.endswith(")"):
+                prefix = rule[len("command(") : -1]
+                return cmd == prefix or cmd.startswith(prefix + " ")
+            return False
+
+        def _eval_cmd(cfg: dict, cmd: str) -> str:
+            perms_cfg = cfg["permissions"]
+            if any(_matches_rule(r, cmd) for r in perms_cfg.get("deny", [])):
+                return "deny"
+            if any(_matches_rule(r, cmd) for r in perms_cfg.get("allow", [])):
+                return "allow"
+            return "ask"
+
+        with tempfile.TemporaryDirectory(prefix="factory-ceo-cleanup-perm-") as td:
+            base = Path(td)
+            ctl, _ledger, _herdr = self._make_ctl(base)
+            ceo_cfg = json.loads(ctl._write_ceo_settings(base).read_text(encoding="utf-8"))
+            self.assertIn("command(factory-ctl cleanup)", ceo_cfg["permissions"]["allow"])
+            for cmd in (
+                "factory-ctl cleanup dotfiles-x92",
+                "factory-ctl cleanup dotfiles-x92 --source-sha abc1234",
+                "factory-ctl --on worker cleanup dotfiles-x92",
+            ):
+                self.assertEqual(_eval_cmd(ceo_cfg, cmd), "allow", f"expected allow: {cmd}")
+            for denied in (
+                "rm -rf /tmp/x",
+                "git push",
+                "ssh host ls",
+                "python3 -c 'print(1)'",
+            ):
+                self.assertEqual(_eval_cmd(ceo_cfg, denied), "deny", f"expected deny: {denied}")
+            self.assertIn("write_file(*)", ceo_cfg["permissions"]["deny"])
+
+            empty_prompts = base / "empty-prompts"
+            empty_prompts.mkdir()
+            fallback_ctl, _ledger2, _herdr2 = self._make_ctl(base / "fallback")
+            fallback_ctl.prompts_dir = empty_prompts
+            fallback_cfg = json.loads(fallback_ctl._write_ceo_settings(base / "fallback").read_text(encoding="utf-8"))
+            self.assertIn("command(factory-ctl cleanup)", fallback_cfg["permissions"]["allow"])
 
 
 class TestAdvanceAndWatchRevival(unittest.TestCase):

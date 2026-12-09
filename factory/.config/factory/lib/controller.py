@@ -650,6 +650,7 @@ class FactoryController:
             "command(factory-ctl preflight)",
             "command(factory-ctl ci-logs)",
             "command(factory-ctl approve-done)",
+            "command(factory-ctl cleanup)",
             "command(factory-ctl wiki)",
             "command(factory-ctl wiki-lock)",
             "command(factory-ctl drain)",
@@ -870,7 +871,7 @@ class FactoryController:
                         "stage": "cleanup",
                         "failure": lane.blocker_summary or "cleanup_hold",
                         "cleanup_audit_path": str(fdir / "cleanup_audit.json"),
-                        "needs_human": True,
+                        "needs_human": False,
                     })
             elif lane.status == "NEEDS_CEO":
                 wake_key = lane.last_ceo_wake_key or ""
@@ -3956,17 +3957,10 @@ class FactoryController:
                     "stage": "cleanup",
                     "failure": reason,
                     "cleanup_audit_path": str(fdir / "cleanup_audit.json"),
+                    "needs_human": False,
                 },
-                notify_user=True,
+                notify_user=False,
             )
-            if woke:
-                self.ledger.open_alert(
-                    f"Cleanup hold: {lane.lane_id}",
-                    body=reason,
-                    lane_id=lane.lane_id,
-                    source="cleanup_hold",
-                    sound="request",
-                )
             return self.ledger.get_lane(lane.lane_id) or lane
 
         delivered_sha = str(delivery.get("commit_sha") or "")
@@ -4036,17 +4030,10 @@ class FactoryController:
                         "stage": "cleanup",
                         "failure": reason,
                         "cleanup_audit_path": str(fdir / "cleanup_audit.json"),
+                        "needs_human": False,
                     },
-                    notify_user=True,
+                    notify_user=False,
                 )
-                if woke:
-                    self.ledger.open_alert(
-                        f"Cleanup hold: {lane.lane_id}",
-                        body=reason,
-                        lane_id=lane.lane_id,
-                        source="cleanup_hold",
-                        sound="request",
-                    )
             else:
                 lane = self.ledger.update_lane(
                     lane.lane_id,
@@ -5262,6 +5249,11 @@ class FactoryController:
             if created:
                 updates["human_escalations"] = int(matched_lane.human_escalations or 0) + 1
             self.ledger.update_lane(matched_lane.lane_id, **updates)
+        elif matched_lane is not None and is_cleanup_hold(matched_lane) and created:
+            self.ledger.update_lane(
+                matched_lane.lane_id,
+                human_escalations=int(matched_lane.human_escalations or 0) + 1,
+            )
 
         try:
             self._publish_sidebar_stats()
