@@ -31,6 +31,8 @@ Runtime: `agy` (`gemini-4-hydrogen-medium`, `--effort medium`, `--mode auto`, `w
 
 Whenever you receive a `PROACTIVE_DIGEST` containing candidate beads (or an operator asks you to triage beads), you **MUST** verify every untriaged bead using a read-only subagent before deciding what to do—NEVER hold or dismiss beads solely from their title or repeat "cooldown repeat" indefinitely:
 
+- **`available_slots == 0` NEVER skips triage**: Even when all fleet slots are full (`available_slots: 0`), you **MUST** still run subagent verification for every candidate bead and `release_alert`, close `stale`/duplicate beads (`bead close`), record `proactive triage record` verdicts, and label `easy_fix` beads (`bead label --add auto-factory`). Skipping triage leaves proposals un-triaged and escalates them to `NEEDS YOU` after 15 minutes. Never reply with a bare slot-full summary without verifying and recording verdicts.
+
 1. **Fan out lightweight read-only subagents in parallel** (`invoke_subagent`, `TypeName: "research"`, using each proposal's Jev-routed `recommended_subagent_model` — defaulting to `Model: "flash_lite"` when omitted — 1 per candidate bead, up to 3 per digest) so verification stays fast, cheap, and keeps main context `< 40k`.
 2. **Copy this STRICT SUBAGENT COMMAND ALLOWLIST verbatim into every subagent prompt (ZERO `ctrl+k` permission prompts):**
    - Budget: **max 5 tool calls** per bead, then return the verdict immediately.

@@ -896,6 +896,69 @@ class TestKubeWatcher(unittest.TestCase):
         self.assertEqual(resolved_map2.get(al_ext.alert_id), "bead_closed")
         self.assertEqual(self.ledger.list_alerts(open_only=True), [])
 
+    def test_kube_watch_skips_bead_creation_when_list_open_beads_fails(self) -> None:
+        cfg = KubeWatchConfig(
+            enabled=True,
+            paused=False,
+            mode="propose",
+            kube_repo=str(self.kube_repo),
+            clusters=("bay",),
+            watch_renovate=False,
+            watch_cves=False,
+            use_jev=False,
+            use_flash=False,
+            sync_dolt=False,
+        )
+        alerts_payload = json.dumps([
+            {
+                "labels": {"alertname": "StalwartOutboundTempFail", "severity": "warning", "namespace": "cluster"},
+                "annotations": {"summary": "Stalwart temp fail"},
+            }
+        ])
+        created_calls: list[str] = []
+        beads_err: list[str | None] = ["Command '['bd', 'list']' timed out after 10 seconds"]
+        existing_open: list[BeadIssue] = [
+            BeadIssue(
+                id="kube-jwvw",
+                title="[kube/bay] StalwartOutboundTempFail (cluster/cluster)",
+                status="open",
+                priority=1,
+                repo="kube-lvl47",
+                repo_path=str(self.kube_repo),
+            )
+        ]
+
+        def _create(repo_root, title, **kw):
+            created_calls.append(title)
+            return BeadIssue(
+                id="kube-dup",
+                title=title,
+                status="open",
+                priority=1,
+                repo="kube-lvl47",
+                repo_path=str(repo_root),
+            )
+
+        watcher = KubeWatcher(
+            self.ledger,
+            kubectl_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=alerts_payload, stderr=""),
+            list_open_beads_fn=lambda _r: ([], beads_err[0]) if beads_err[0] else (list(existing_open), None),
+            create_bead_fn=_create,
+        )
+
+        # First tick: bd timed out -> must NOT create a duplicate bead!
+        r1 = watcher.tick(cfg_override=cfg, force=True, sources=("alerts",))
+        self.assertEqual(r1["created"], [])
+        self.assertEqual(created_calls, [])
+        self.assertTrue(any(u.get("action") == "skipped_bead_list_error" for u in r1["updated"]))
+
+        # Second tick: bd succeeds and returns existing open bead -> title-dedupes to kube-jwvw, still zero creations.
+        beads_err[0] = None
+        r2 = watcher.tick(cfg_override=cfg, force=True, sources=("alerts",))
+        self.assertEqual(r2["created"], [])
+        self.assertEqual(created_calls, [])
+        self.assertTrue(any(u.get("bead_id") == "kube-jwvw" and u.get("action") == "title_deduped" for u in r2["updated"]))
+
 
 if __name__ == "__main__":
     unittest.main()

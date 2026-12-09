@@ -1286,6 +1286,7 @@ class KubeWatcher:
         open_beads_by_repo: dict[str, dict[str, BeadIssue]] = {}
         open_titles_by_repo: dict[str, dict[str, str]] = {}
         open_beads_ok_repos: set[str] = set()
+        open_beads_errors_by_repo: dict[str, str] = {}
         pulled_repos: set[str] = set()
         dirty_dolt_repos: set[str] = set()
 
@@ -1298,6 +1299,8 @@ class KubeWatcher:
             issues, err = self._list_open_beads(repo_root)
             if not err:
                 open_beads_ok_repos.add(repo_root)
+            else:
+                open_beads_errors_by_repo[repo_root] = err
             open_beads_by_repo[repo_root] = {b.id: b for b in issues}
             open_titles_by_repo[repo_root] = {b.title.strip().lower(): b.id for b in issues}
 
@@ -1370,6 +1373,17 @@ class KubeWatcher:
                         now=now,
                     )
                 updated.append({"fingerprint": signal.fingerprint, "bead_id": existing_title_bead, "action": "title_deduped"})
+                continue
+
+            if not already_tracked_open and signal.repo_root not in open_beads_ok_repos:
+                err_msg = open_beads_errors_by_repo.get(signal.repo_root) or "open_beads_unavailable"
+                updated.append(
+                    {
+                        "fingerprint": signal.fingerprint,
+                        "action": "skipped_bead_list_error",
+                        "error": err_msg,
+                    }
+                )
                 continue
 
             if len(created) >= cfg.max_beads_per_tick and not already_tracked_open:

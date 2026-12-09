@@ -7076,6 +7076,194 @@ apps:
             self.assertEqual(rel2.ci_state, "success")
             self.assertIn("waiting for release_tag", rel2.rollout_detail or "")
 
+    def test_ci_failed_superseded_by_newer_green_release_and_clears_proposal(self) -> None:
+        from lib.proactive import reconcile_proactive_proposals
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-sup-") as td:
+            base = Path(td)
+            _, repo, sha1 = self._init_repo(base, name="kube-lvl47", with_ci=True, tag=None)
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "fix ci")
+            sha2 = self._git(repo, "rev-parse", "HEAD")
+
+            ledger = FactoryLedger(base / "state.db")
+            herdr = FakeHerdr()
+            fake_client = self._make_release_forgejo_client(
+                statuses=[
+                    {"state": "failure", "statuses": [{"context": "wolfi-candidates / static (push)", "status": "failure"}]},
+                    {"state": "success", "statuses": [{"context": "wolfi-candidates / static (push)", "status": "success"}]},
+                ]
+            )
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                client_factory=lambda _api: fake_client,
+                poll_interval=0.0,
+            )
+            rel1 = watcher.track_release(repo, sha1)
+            assert rel1 is not None
+            rel1 = watcher.tick_release(rel1)
+            self.assertEqual(rel1.status, "ci_failed")
+
+            dkey = f"kube-lvl47:release-ci_failed-{sha1[:12]}"
+            triage_id = f"release-ci_failed-{sha1[:12]}"
+            ledger.upsert_proactive_proposal(
+                dedupe_key=dkey,
+                kind="release_alert",
+                issue_id=triage_id,
+                title=f"ci_failed: kube-lvl47 ({sha1[:8]})",
+                priority=1,
+                repo="kube-lvl47",
+                repo_path=str(repo),
+                meta={"release_id": rel1.release_id, "status": "ci_failed"},
+                now=time.time() - 1000.0,
+            )
+            ledger.open_alert(
+                f"[proactive] P1 kube-lvl47 {triage_id}",
+                body="No triage verdict recorded after 16m",
+                source="proactive_timeout",
+                issue_id=triage_id,
+                repo="kube-lvl47",
+                dedupe_key=dkey,
+            )
+
+            rel2 = watcher.track_release(repo, sha2)
+            assert rel2 is not None
+            with ledger._connect() as conn:
+                conn.execute("UPDATE releases SET created_at = ? WHERE release_id = ?", (rel1.created_at + 10.0, rel2.release_id))
+
+            watcher.tick_all(force=True)
+            updated1 = ledger.get_release(rel1.release_id)
+            updated2 = ledger.get_release(rel2.release_id)
+            assert updated1 is not None and updated2 is not None
+            self.assertEqual(updated2.status, "ci_green")
+            self.assertEqual(updated1.status, "skipped")
+            self.assertIn("Superseded by newer green release", updated1.rollout_detail or "")
+            self.assertEqual(ledger.list_proactive_proposals(status="pending"), [])
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            # Also verify reconcile_proactive_proposals resolves non-failed release_alert directly.
+            ledger.upsert_proactive_proposal(
+                dedupe_key=dkey,
+                kind="release_alert",
+                issue_id=triage_id,
+                title=f"ci_failed: kube-lvl47 ({sha1[:8]})",
+                priority=1,
+                repo="kube-lvl47",
+                repo_path=str(repo),
+                meta={"release_id": rel1.release_id, "status": "ci_failed"},
+                now=time.time() - 1000.0,
+            )
+            rec_res = reconcile_proactive_proposals(
+                ledger=ledger,
+                releases=[updated1, updated2],
+                escalation_timeout_s=900.0,
+            )
+            self.assertIn(dkey, rec_res["resolved"])
+            self.assertEqual(ledger.list_proactive_proposals(status="pending"), [])
+
+    def test_await_deploy_approval_reconciles_when_overlay_already_pinned(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-pinned-") as td:
+            base = Path(td)
+            _, repo, sha = self._init_repo(base, name="news-writer", with_ci=True, tag="v0.2.128")
+            kustomize_yaml = "\n".join(
+                [
+                    "apiVersion: kustomize.config.k8s.io/v1beta1",
+                    "kind: Kustomization",
+                    "images:",
+                    "  - name: news-writer-backend",
+                    "    newTag: v0.2.128",
+                    "  - name: news-writer-frontend",
+                    "    newTag: v0.2.128",
+                ]
+            ) + "\n"
+            kube_repo = self._make_kube_repo(
+                base,
+                overlays={"news-writer/overlays/prod": kustomize_yaml},
+                init_git_origin=True,
+            )
+            self._git(kube_repo, "remote", "set-url", "origin", str(base / "kube-origin.git"))
+            pin_sha = self._git(kube_repo, "rev-parse", "HEAD")
+
+            targets_cfg = base / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "kube_repo": str(kube_repo),
+                        "targets": {
+                            "news-writer": {
+                                "tag_strategy": "release_tag",
+                                "stages": [
+                                    {
+                                        "name": "prod-bay",
+                                        "overlay": "news-writer/overlays/prod",
+                                        "cluster": "bay",
+                                        "kustomization": "news-writer",
+                                        "namespace": "news-writer",
+                                        "images": ["news-writer-backend", "news-writer-frontend"],
+                                        "auto_deploy": False,
+                                    }
+                                ],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            ready_wl = [
+                {
+                    "metadata": {"name": "api", "generation": 2},
+                    "spec": {"replicas": 1},
+                    "status": {"observedGeneration": 2, "readyReplicas": 1, "updatedReplicas": 1},
+                }
+            ]
+            healthy_pods = [
+                {
+                    "metadata": {"name": "api-0"},
+                    "status": {"containerStatuses": [{"state": {"running": {"startedAt": "2026-12-09T14:00:00Z"}}}]},
+                }
+            ]
+            kubectl_runner = self._make_kubectl_runner(
+                [
+                    {
+                        "revision": f"master@sha1:{pin_sha}",
+                        "ks_ready": "True",
+                        "workloads": ready_wl,
+                        "pods": healthy_pods,
+                    }
+                ]
+            )
+            fake_client = self._make_release_forgejo_client(
+                statuses=[{"state": "success", "statuses": [{"context": "CI / test (push)", "status": "success"}]}]
+            )
+            ledger = FactoryLedger(base / "state.db")
+            herdr = FakeHerdr()
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                config_path=targets_cfg,
+                kube_repo_override=kube_repo,
+                client_factory=lambda _api: fake_client,
+                kubectl_runner=kubectl_runner,
+                poll_interval=0.0,
+            )
+            rel = watcher.track_release(repo, sha)
+            assert rel is not None
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "await_deploy_approval")
+
+            watcher.tick_all(force=True)
+            final_rel = ledger.get_release(rel.release_id)
+            assert final_rel is not None
+            self.assertEqual(final_rel.status, "deployed")
+            self.assertIn("Overlay already pinned at v0.2.128", final_rel.rollout_detail or "")
+
 
 class TestStaleIdleAndDeliverDeadEnds(unittest.TestCase):
     def _init_repo(self, root: Path) -> None:

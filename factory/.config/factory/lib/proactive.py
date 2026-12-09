@@ -1186,12 +1186,13 @@ def reconcile_proactive_proposals(
     *,
     ledger: FactoryLedger,
     lanes: Sequence[LaneRecord] = (),
+    releases: Sequence[ReleaseRecord] = (),
     triage_records: Sequence[ProactiveTriageRecord] = (),
     escalation_timeout_s: float = DEFAULT_PROPOSAL_ESCALATION_S,
     now: float | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Sync pending proactive proposals with lanes/triages and escalate unattended proposals to alerts."""
+    """Sync pending proactive proposals with lanes/releases/triages and escalate unattended proposals to alerts."""
     ref_now = time.time() if now is None else float(now)
     pending = ledger.list_proactive_proposals(status="pending")
     if not pending:
@@ -1203,6 +1204,16 @@ def reconcile_proactive_proposals(
     for ln in active_lanes:
         lane_by_issue.setdefault(ln.issue_id, ln)
         lane_by_machine_issue.setdefault((ln.machine or "", ln.issue_id), ln)
+
+    release_by_id: dict[str, ReleaseRecord] = {}
+    release_by_key: dict[tuple[str, str], ReleaseRecord] = {}
+    for rel in releases:
+        raw_id = _raw_release_id(rel)
+        if raw_id:
+            release_by_id.setdefault(raw_id, rel)
+            release_by_key.setdefault((rel.machine or "", raw_id), rel)
+        if rel.release_id:
+            release_by_id.setdefault(rel.release_id, rel)
 
     triage_by_key: dict[str, ProactiveTriageRecord] = {}
     for rec in triage_records:
@@ -1246,6 +1257,26 @@ def reconcile_proactive_proposals(
                     ledger.resolve_alerts(dedupe_key=prop.dedupe_key, resolved_by=f"triage_{triage.verdict}", now=ref_now)
             resolved.append(prop.dedupe_key)
             continue
+
+        if prop.kind == "release_alert":
+            rel_id = str((prop.meta or {}).get("release_id") or "").strip()
+            matched_rel = (
+                release_by_key.get((prop.machine or "", rel_id)) or release_by_id.get(rel_id)
+                if rel_id
+                else None
+            )
+            if matched_rel is not None and matched_rel.status not in _RELEASE_ALERT_STATUSES:
+                if not dry_run:
+                    ledger.resolve_proactive_proposals(
+                        dedupe_key=prop.dedupe_key,
+                        status="triaged",
+                        verdict="stale",
+                        reason=f"release_{matched_rel.status}",
+                        now=ref_now,
+                    )
+                    ledger.resolve_alerts(dedupe_key=prop.dedupe_key, resolved_by=f"release_{matched_rel.status}", now=ref_now)
+                resolved.append(prop.dedupe_key)
+                continue
 
         has_open_alert = bool(prop.alert_id and prop.alert_id in open_alert_ids)
         if prop.alert_id and not has_open_alert:

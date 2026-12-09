@@ -544,6 +544,112 @@ def _is_ancestor_in_repo(repo_dir: Path, ancestor: str, descendant: str) -> bool
     return _git(repo_dir, "merge-base", "--is-ancestor", ancestor, descendant).returncode == 0
 
 
+def _git_commit_exists(repo_dir: Path, commit_sha: str) -> bool:
+    sha = (commit_sha or "").strip()
+    if not sha or not repo_dir.is_dir():
+        return False
+    proc = _git(repo_dir, "cat-file", "-e", f"{sha}^{{commit}}")
+    return proc.returncode == 0
+
+
+def _parse_kustomization_image_tags(text: str) -> dict[str, str]:
+    """Extract `{image_short_name: newTag}` from a kustomization.yaml `images:` section."""
+    tags: dict[str, str] = {}
+    in_images = False
+    cur_name = ""
+    cur_new_name = ""
+    cur_tag = ""
+
+    def _flush() -> None:
+        if cur_tag:
+            for ref in (cur_name, cur_new_name):
+                short = _image_short_name(ref)
+                if short:
+                    tags[short] = cur_tag
+
+    for raw in text.splitlines():
+        cleaned = raw.split("#", 1)[0].rstrip()
+        if not cleaned.strip():
+            continue
+        stripped = cleaned.strip()
+        if not in_images:
+            if stripped == "images:":
+                in_images = True
+            continue
+        if not raw.startswith(" ") and not raw.startswith("\t"):
+            break
+        if stripped.startswith("- "):
+            _flush()
+            cur_name = ""
+            cur_new_name = ""
+            cur_tag = ""
+            rest = stripped[2:].strip()
+            if ":" in rest:
+                k, _, v = rest.partition(":")
+                key = k.strip()
+                val = _strip_yaml_scalar(v)
+                if key == "name":
+                    cur_name = val
+                elif key == "newName":
+                    cur_new_name = val
+                elif key == "newTag":
+                    cur_tag = val
+        elif ":" in stripped:
+            k, _, v = stripped.partition(":")
+            key = k.strip()
+            val = _strip_yaml_scalar(v)
+            if key == "name":
+                cur_name = val
+            elif key == "newName":
+                cur_new_name = val
+            elif key == "newTag":
+                cur_tag = val
+    _flush()
+    return tags
+
+
+def _read_overlay_kustomization(
+    kube_repo: Path,
+    overlay: str,
+    *,
+    fetch_origin: bool = True,
+) -> tuple[str, str]:
+    """Return `(kustomization_yaml_text, pin_commit_sha)` for `overlay`, preferring `origin/master`."""
+    rel_file = f"{overlay.strip().strip('/')}/kustomization.yaml"
+    if not overlay.strip() or not kube_repo.is_dir():
+        return ("", "")
+    if (kube_repo / ".git").exists():
+        if fetch_origin:
+            _git(kube_repo, "fetch", "--quiet", "origin", "master")
+        rev = _git(kube_repo, "rev-parse", "--verify", "origin/master")
+        ref = "origin/master" if rev.returncode == 0 else "HEAD"
+        show = _git(kube_repo, "show", f"{ref}:{rel_file}")
+        if show.returncode == 0 and show.stdout:
+            log = _git(kube_repo, "log", "-n", "1", "--format=%H", ref, "--", rel_file)
+            pin_sha = log.stdout.strip().lower() if log.returncode == 0 else ""
+            return (show.stdout, pin_sha)
+    local_file = kube_repo / rel_file
+    if local_file.is_file():
+        try:
+            return (local_file.read_text(encoding="utf-8", errors="replace"), "")
+        except OSError:
+            return ("", "")
+    return ("", "")
+
+
+def _overlay_pins_match_tag(
+    kustomization_text: str,
+    images: Sequence[str],
+    tag: str,
+) -> bool:
+    cleaned_tag = (tag or "").strip()
+    cleaned_images = [_image_short_name(str(img)) for img in images if str(img or "").strip()]
+    if not kustomization_text or not cleaned_tag or not cleaned_images:
+        return False
+    pins = _parse_kustomization_image_tags(kustomization_text)
+    return all(pins.get(img) == cleaned_tag for img in cleaned_images)
+
+
 def _extract_revision_sha(revision: str) -> str:
     rev = (revision or "").strip()
     m = re.search(r"sha1:([0-9a-f]{7,40})", rev, re.IGNORECASE)
@@ -1758,9 +1864,148 @@ class ReleaseWatcher:
             return self.ledger.update_release(rel.release_id, rollout_detail=res.detail)
         return rel
 
-    def tick_release(self, rel: ReleaseRecord) -> ReleaseRecord:
+    def _tick_await_deploy_approval(
+        self,
+        rel: ReleaseRecord,
+        *,
+        fetched_kube_repos: set[Path] | None = None,
+    ) -> ReleaseRecord:
+        stage = rel.current_stage
+        if stage is None or not (rel.tag or "").strip():
+            return rel
+        overlay = str(stage.get("overlay") or "").strip()
+        images = [str(i) for i in (stage.get("images") or []) if str(i).strip()]
+        if not overlay or not images:
+            return rel
+        if self.dry_run and self._kubectl_runner is None:
+            return rel
+
+        target = resolve_deploy_target(
+            rel.repo_name,
+            config_path=self.config_path,
+            kube_repo_override=self.kube_repo_override,
+        )
+        kube_repo = target.kube_repo
+        do_fetch = fetched_kube_repos is None or kube_repo not in fetched_kube_repos
+        if fetched_kube_repos is not None:
+            fetched_kube_repos.add(kube_repo)
+        kustomize_text, pin_sha = _read_overlay_kustomization(kube_repo, overlay, fetch_origin=do_fetch)
+        if not _overlay_pins_match_tag(kustomize_text, images, rel.tag or ""):
+            return rel
+
+        res = verify_stage_rollout(
+            stage,
+            kube_merge_sha=pin_sha or (rel.kube_merge_sha or ""),
+            kube_repo=kube_repo,
+            kubectl_runner=self._kubectl_runner,
+        )
+        if res.state == "ready":
+            updated = self.ledger.update_release(
+                rel.release_id,
+                kube_merge_sha=pin_sha or rel.kube_merge_sha,
+                rollout_detail=f"Overlay already pinned at {rel.tag}; {res.detail}",
+            )
+            return self._enter_stage(updated, rel.current_stage_idx + 1)
+        if res.state == "pending" and pin_sha:
+            self.ledger.record_event(
+                "release_rollout_started",
+                {
+                    "release_id": rel.release_id,
+                    "stage_idx": rel.current_stage_idx,
+                    "kube_merge_sha": pin_sha,
+                },
+                lane_id=rel.lane_id,
+            )
+            return self.ledger.update_release(
+                rel.release_id,
+                status="verifying_rollout",
+                kube_merge_sha=pin_sha,
+                rollout_detail=f"Overlay already pinned at {rel.tag} ({pin_sha[:10]}); verifying Flux & workloads",
+            )
+        return rel
+
+    def _supersede_ci_failed_releases(
+        self,
+        active: Sequence[ReleaseRecord],
+        all_releases: Sequence[ReleaseRecord],
+    ) -> list[ReleaseRecord]:
+        green_statuses = {
+            "ci_green",
+            "await_deploy_approval",
+            "watching_autodeploy",
+            "deploying",
+            "verifying_rollout",
+            "deployed",
+        }
+        updated: list[ReleaseRecord] = []
+        for rel in active:
+            if rel.status != "ci_failed":
+                continue
+            repo_root = Path(rel.repo_root) if rel.repo_root else Path("")
+            base_branch = (rel.base_branch or "main").strip() or "main"
+            superseder: ReleaseRecord | None = None
+            for cand in all_releases:
+                if cand.release_id == rel.release_id:
+                    continue
+                if cand.repo_name != rel.repo_name:
+                    continue
+                if ((cand.base_branch or "main").strip() or "main") != base_branch:
+                    continue
+                if cand.created_at <= rel.created_at:
+                    continue
+                if cand.status not in green_statuses and cand.ci_state != "success":
+                    continue
+                if (
+                    rel.repo_root
+                    and repo_root.is_dir()
+                    and _git_commit_exists(repo_root, rel.commit_sha)
+                    and _git_commit_exists(repo_root, cand.commit_sha)
+                    and not _is_ancestor_in_repo(repo_root, rel.commit_sha, cand.commit_sha)
+                ):
+                    continue
+                if superseder is None or cand.created_at > superseder.created_at:
+                    superseder = cand
+            if superseder is None:
+                continue
+            detail = f"Superseded by newer green release {superseder.release_id} ({superseder.commit_sha[:8]})"
+            skipped = self.ledger.update_release(
+                rel.release_id,
+                status="skipped",
+                rollout_detail=detail,
+                completed_at=time.time(),
+                error_summary=None,
+            )
+            self.ledger.record_event(
+                "release_superseded",
+                {
+                    "release_id": rel.release_id,
+                    "superseded_by": superseder.release_id,
+                    "commit_sha": rel.commit_sha,
+                    "newer_sha": superseder.commit_sha,
+                },
+                lane_id=rel.lane_id,
+            )
+            dkey = f"{rel.repo_name}:release-ci_failed-{rel.commit_sha[:12]}"
+            self.ledger.resolve_proactive_proposals(
+                dedupe_key=dkey,
+                status="triaged",
+                verdict="stale",
+                reason=detail,
+            )
+            self.ledger.resolve_alerts(dedupe_key=dkey, resolved_by="release_superseded")
+            updated.append(skipped)
+        return updated
+
+    def tick_release(
+        self,
+        rel: ReleaseRecord,
+        *,
+        fetched_kube_repos: set[Path] | None = None,
+    ) -> ReleaseRecord:
         if rel.status == "post_merge_ci":
             return self._tick_post_merge_ci(rel)
+        if rel.status == "await_deploy_approval":
+            return self._tick_await_deploy_approval(rel, fetched_kube_repos=fetched_kube_repos)
         if rel.status == "watching_autodeploy":
             return self._tick_watching_autodeploy(rel)
         if rel.status == "deploying":
@@ -1784,9 +2029,19 @@ class ReleaseWatcher:
             return []
         self._last_tick_mono = now_mono
         updated: list[ReleaseRecord] = []
+        fetched_kube_repos: set[Path] = set()
         for rel in active:
-            if rel.status in ("post_merge_ci", "watching_autodeploy", "deploying", "verifying_rollout"):
-                updated.append(self.tick_release(rel))
+            if rel.status in (
+                "post_merge_ci",
+                "await_deploy_approval",
+                "watching_autodeploy",
+                "deploying",
+                "verifying_rollout",
+            ):
+                updated.append(self.tick_release(rel, fetched_kube_repos=fetched_kube_repos))
+        refreshed_active = self.ledger.list_releases(active_only=True)
+        all_releases = self.ledger.list_releases(active_only=False, limit=100)
+        updated.extend(self._supersede_ci_failed_releases(refreshed_active, all_releases))
         return updated
 
 

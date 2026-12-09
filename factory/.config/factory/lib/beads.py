@@ -460,7 +460,7 @@ def list_open_beads(
     repo_root: str | Path,
     *,
     limit: int = 0,
-    timeout: float = 10.0,
+    timeout: float = 25.0,
 ) -> tuple[list[BeadIssue], str | None]:
     """List all non-closed beads for `repo_root`, returning `(issues, error_or_none)`."""
     root_path = Path(repo_root).expanduser()

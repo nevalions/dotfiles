@@ -1773,6 +1773,7 @@ class FactoryController:
         reconcile_res = reconcile_proactive_proposals(
             ledger=self.ledger,
             lanes=all_lanes,
+            releases=all_releases,
             triage_records=triage_records,
             escalation_timeout_s=cfg.proposal_escalation_seconds,
             dry_run=dry_run or self.dry_run,
