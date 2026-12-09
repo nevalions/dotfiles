@@ -692,10 +692,13 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
                 "command(factory-ctl advise)",
                 "command(factory-ctl release)",
                 "command(hc file read)",
+                "command(git fetch)",
+                "command(git pull --ff-only)",
                 "command(jq)",
                 "command(rg)",
             ):
                 self.assertIn(expected_allow, allow, f"{name} missing allow rule {expected_allow}")
+            self.assertNotIn("command(git pull)", allow, f"{name} must not allow bare git pull")
             for expected_deny in (
                 "write_file(*)",
                 "command(ssh)",

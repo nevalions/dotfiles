@@ -10227,6 +10227,71 @@ class TestIntakeAlerting(unittest.TestCase):
             ):
                 self.assertNotEqual(_eval_cmd(dotfiles_cfg, cmd), "allow", f"expected non-allow in dotfiles lane: {cmd}")
 
+    def test_ceo_and_proactive_permissions_allow_git_fetch_and_ff_only_pull(self) -> None:
+        import re
+
+        perms = json.loads((PROMPTS_DIR.parent / "permissions.json").read_text(encoding="utf-8"))
+        ceo_allow = perms["ceo"]["allow"]
+        self.assertIn("command(git fetch)", ceo_allow)
+        self.assertIn("command(git pull --ff-only)", ceo_allow)
+        self.assertNotIn("command(git pull)", ceo_allow)
+
+        def _matches_rule(rule: str, cmd: str) -> bool:
+            if rule.startswith("command(regex:") and rule.endswith(")"):
+                return re.fullmatch(rule[len("command(regex:") : -1], cmd) is not None
+            if rule.startswith("command(") and rule.endswith(")"):
+                prefix = rule[len("command(") : -1]
+                return cmd == prefix or cmd.startswith(prefix + " ")
+            return False
+
+        def _eval_cmd(cfg: dict, cmd: str) -> str:
+            perms_cfg = cfg["permissions"]
+            if any(_matches_rule(r, cmd) for r in perms_cfg.get("deny", [])):
+                return "deny"
+            if any(_matches_rule(r, cmd) for r in perms_cfg.get("allow", [])):
+                return "allow"
+            return "ask"
+
+        with tempfile.TemporaryDirectory(prefix="factory-git-fetch-pull-") as td:
+            base = Path(td)
+            ctl, _ledger, _herdr = self._make_ctl(base)
+            ceo_cfg = json.loads(ctl._write_ceo_settings(base).read_text(encoding="utf-8"))
+            proactive_cfg = json.loads(ctl._write_proactive_settings(base).read_text(encoding="utf-8"))
+
+            for cfg_name, cfg in (("ceo", ceo_cfg), ("proactive", proactive_cfg)):
+                self.assertNotIn("command(git pull)", cfg["permissions"]["allow"], f"{cfg_name} should not allow bare git pull")
+                for cmd in (
+                    "git fetch",
+                    "git fetch origin",
+                    "git pull --ff-only",
+                    "git pull --ff-only origin main",
+                ):
+                    self.assertEqual(_eval_cmd(cfg, cmd), "allow", f"expected allow in {cfg_name}: {cmd}")
+                for cmd in (
+                    "git pull",
+                    "git pull --rebase",
+                    "git pull --no-ff",
+                ):
+                    self.assertNotEqual(_eval_cmd(cfg, cmd), "allow", f"expected non-allow in {cfg_name}: {cmd}")
+                for cmd in (
+                    "git push",
+                    "git merge main",
+                    "git rebase main",
+                    "git checkout main",
+                    "git reset --hard",
+                    "git commit -m test",
+                ):
+                    self.assertEqual(_eval_cmd(cfg, cmd), "deny", f"expected deny in {cfg_name}: {cmd}")
+
+            empty_prompts = base / "empty-prompts"
+            empty_prompts.mkdir()
+            fallback_ctl, _ledger2, _herdr2 = self._make_ctl(base / "fallback")
+            fallback_ctl.prompts_dir = empty_prompts
+            fallback_ceo_cfg = json.loads(fallback_ctl._write_ceo_settings(base / "fallback").read_text(encoding="utf-8"))
+            self.assertIn("command(git fetch)", fallback_ceo_cfg["permissions"]["allow"])
+            self.assertIn("command(git pull --ff-only)", fallback_ceo_cfg["permissions"]["allow"])
+            self.assertNotIn("command(git pull)", fallback_ceo_cfg["permissions"]["allow"])
+
 
 class TestAdvanceAndWatchRevival(unittest.TestCase):
     def _init_repo(self, repo: Path) -> None:

@@ -672,6 +672,8 @@ class FactoryController:
             "command(git rev-parse)",
             "command(git merge-tree)",
             "command(git worktree list)",
+            "command(git fetch)",
+            "command(git pull --ff-only)",
             "mcp(honcho_honcho/honcho_profile)",
             "mcp(honcho_honcho/honcho_context)",
             "mcp(honcho_honcho/honcho_search)",

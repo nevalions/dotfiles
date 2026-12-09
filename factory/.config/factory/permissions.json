@@ -72,6 +72,8 @@
       "command(git rev-parse)",
       "command(git merge-tree)",
       "command(git worktree list)",
+      "command(git fetch)",
+      "command(git pull --ff-only)",
       "command(jq)",
       "command(rg)",
       "command(fd)",
