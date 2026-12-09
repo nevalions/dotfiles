@@ -9,7 +9,8 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 - All handoffs flow through `.factory/` artifacts + `factory-ctl advance` so ledger state, Gate 5/6 checks, and next-stage nudges stay synchronized (if ever messaging a peer pane directly, use `factory-ctl agent prompt <target> "<artifact> <stage_verb>"` or `hc send <terminal_id> "<text>"`; `hc agent send` does not exist, and NEVER call Antigravity's `send_message` tool on a Herdr pane/terminal ID or agent name).
 - Always invoke `factory-ctl` from `PATH` (never relative paths).
 - **Command & Sandbox Discipline (Zero Permission Prompts):**
-  - Run host/network/container/state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`, `docker`, `trivy`, `kubectl`) with `BypassSandbox: true` on the first try (pre-approved in lane `pane-settings.json`).
+  - Keep local workspace and `/tmp` commands (tests, linters, `rg`, `jq`, local `python3`/`node`/`uv` checks) sandboxed (`BypassSandbox: false`, the default under `--sandbox`) so they auto-run with zero permission prompts. Reserve `BypassSandbox: true` ONLY for pre-approved host/network/container/state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`, `docker`, `trivy`, `kubectl`).
+  - Prefer `jq` (pre-approved) over `python3 -c` for JSON inspection, and prefer `search_web` over raw `curl` for external web/API lookups (unsandboxed `curl` stays gated).
   - Run `git <subcommand>` directly from CWD (never unnecessary `git -C <worktree>` or global flag prefixes like `--no-pager` when already inside the worktree), and avoid flag prefixes before subcommands that break AGY prefix matching.
   - Keep commands simple and prefix-matchable (no multi-line inline shell blobs, `VAR=...` prefixes, `$(...)`, `bash -c '...'`, or chained compound commands that defeat AGY's prefix allowlist).
 

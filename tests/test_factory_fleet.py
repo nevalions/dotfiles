@@ -734,6 +734,7 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
         pro_cfg = json.loads(ctl._write_proactive_settings(hq_dir).read_text(encoding="utf-8"))
 
         for name, cfg in (("ceo", ceo_cfg), ("proactive", pro_cfg)):
+            self.assertNotIn("sandbox", cfg, f"{name} must omit sandbox key")
             self.assertIn(str(hq_dir), cfg.get("trustedWorkspaces", []), f"{name} missing trustedWorkspaces")
             self.assertTrue(cfg.get("allowNonWorkspaceAccess"))
             allow = cfg["permissions"]["allow"]
@@ -770,6 +771,23 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
                 "command(git push)",
             ):
                 self.assertIn(expected_deny, deny, f"{name} missing deny rule {expected_deny}")
+
+        pro_settings_path = ctl._write_proactive_settings(hq_dir)
+        with mock.patch.object(ctl.herdr, "agent_start") as start_mock, mock.patch.object(ctl.herdr, "agent_prompt"):
+            with mock.patch.dict(os.environ, {"FACTORY_PROACTIVE_KIND": "agy"}):
+                ctl._launch_proactive_in_pane("pane-pro", pro_settings_path)
+            agy_kwargs = start_mock.call_args.kwargs
+            self.assertEqual(agy_kwargs["kind"], "agy")
+            self.assertIn("--mode", agy_kwargs["args"])
+            self.assertIn("auto", agy_kwargs["args"])
+            self.assertIn("--sandbox", agy_kwargs["args"])
+            self.assertIn("--settings", agy_kwargs["args"])
+
+            start_mock.reset_mock()
+            with mock.patch.dict(os.environ, {"FACTORY_PROACTIVE_KIND": "claude"}):
+                ctl._launch_proactive_in_pane("pane-pro", pro_settings_path)
+            self.assertEqual(start_mock.call_args.kwargs["kind"], "claude")
+            self.assertIsNone(start_mock.call_args.kwargs["args"])
 
     def test_deserialize_remote_snapshot_with_progress_and_blocked_lanes(self) -> None:
         from lib.progress import ProgressSnapshot

@@ -11,7 +11,7 @@ import subprocess
 import time
 from datetime import tzinfo
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .artifacts import (
     FACTORY_DIR_NAME,
@@ -583,6 +583,27 @@ def _lane_add_dir_args(repo_root: str | Path | None) -> list[str]:
     for directory in _lane_metadata_dirs(repo_root):
         args.extend(["--add-dir", directory])
     return args
+
+
+def _build_agy_pane_args(
+    *,
+    model: str,
+    effort: str,
+    settings_path: Path | str,
+    add_dir_args: Sequence[str] = (),
+) -> list[str]:
+    return [
+        "--model",
+        model,
+        "--effort",
+        effort,
+        "--mode",
+        "auto",
+        "--sandbox",
+        "--settings",
+        str(settings_path),
+        *add_dir_args,
+    ]
 
 
 class FactoryController:
@@ -1216,15 +1237,15 @@ class FactoryController:
             worktrees_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
-        ceo_args = [
-            "--model", MODEL_CEO,
-            "--effort", "high",
-            "--mode", "auto",
-            "--settings", str(ceo_settings),
-            "--add-dir", str(self.prompts_dir.parent),
-        ]
+        add_dir_args = ["--add-dir", str(self.prompts_dir.parent)]
         if worktrees_dir.exists():
-            ceo_args.extend(["--add-dir", str(worktrees_dir)])
+            add_dir_args.extend(["--add-dir", str(worktrees_dir)])
+        ceo_args = _build_agy_pane_args(
+            model=MODEL_CEO,
+            effort="high",
+            settings_path=ceo_settings,
+            add_dir_args=add_dir_args,
+        )
         ceo_args = build_agy_resume_args(ceo_args, resume_session_id, agy_home=self._agy_home())
         resumed = "--resume" in ceo_args
         ceo_blocked = False
@@ -1502,22 +1523,21 @@ class FactoryController:
         prompt_path = self.prompts_dir / "proactive.md"
         kind = os.environ.get("FACTORY_PROACTIVE_KIND", "").strip() or "agy"
         effort = "low" if cfg.model.endswith("-low") else ("medium" if cfg.model.endswith("-medium") else "high")
-        args = [
-            "--model",
-            cfg.model,
-            "--effort",
-            effort,
-            "--mode",
-            "auto",
-            "--settings",
-            str(settings_path),
-            "--add-dir",
-            str(self.prompts_dir.parent),
-            "--add-dir",
-            str(Path.home() / ".herdr/worktrees"),
-        ] if kind == "agy" else []
         if kind == "agy":
+            args = _build_agy_pane_args(
+                model=cfg.model,
+                effort=effort,
+                settings_path=settings_path,
+                add_dir_args=[
+                    "--add-dir",
+                    str(self.prompts_dir.parent),
+                    "--add-dir",
+                    str(Path.home() / ".herdr/worktrees"),
+                ],
+            )
             args = build_agy_resume_args(args, resume_session_id, agy_home=self._agy_home())
+        else:
+            args = []
         resumed = "--resume" in args
         blocked = False
         try:
@@ -2444,7 +2464,12 @@ class FactoryController:
                 orch_pane,
                 _agent_name("orch", lane_id),
                 build_agy_resume_args(
-                    ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings), *add_dir_args],
+                    _build_agy_pane_args(
+                        model=MODEL_ORCHESTRATOR,
+                        effort="high",
+                        settings_path=lane_settings,
+                        add_dir_args=add_dir_args,
+                    ),
                     sessions_map.get("orch"),
                     agy_home=agy_home,
                 ),
@@ -2453,7 +2478,12 @@ class FactoryController:
                 brain_pane,
                 _agent_name("brain", lane_id),
                 build_agy_resume_args(
-                    ["--model", brain_model, "--effort", eff_brain, "--mode", "auto", "--settings", str(lane_settings), *add_dir_args],
+                    _build_agy_pane_args(
+                        model=brain_model,
+                        effort=eff_brain,
+                        settings_path=lane_settings,
+                        add_dir_args=add_dir_args,
+                    ),
                     sessions_map.get("brain"),
                     agy_home=agy_home,
                 ),
@@ -2462,7 +2492,12 @@ class FactoryController:
                 build_pane,
                 _agent_name("build", lane_id),
                 build_agy_resume_args(
-                    ["--model", builder_model, "--effort", builder_effort, "--mode", "auto", "--settings", str(lane_settings), *add_dir_args],
+                    _build_agy_pane_args(
+                        model=builder_model,
+                        effort=builder_effort,
+                        settings_path=lane_settings,
+                        add_dir_args=add_dir_args,
+                    ),
                     sessions_map.get("build"),
                     agy_home=agy_home,
                 ),
@@ -2897,22 +2932,20 @@ class FactoryController:
             add_dir_args = _lane_add_dir_args(lane.repo_root)
             if role == "build":
                 effort = model_effort_for(lane.builder_model, default="medium")
-                args = [
-                    "--model", lane.builder_model,
-                    "--effort", effort,
-                    "--mode", "auto",
-                    "--settings", str(lane_settings),
-                    *add_dir_args,
-                ]
+                args = _build_agy_pane_args(
+                    model=lane.builder_model,
+                    effort=effort,
+                    settings_path=lane_settings,
+                    add_dir_args=add_dir_args,
+                )
             else:
                 lane_brain_model = self._lane_brain_model(lane)
-                args = [
-                    "--model", lane_brain_model,
-                    "--effort", model_effort_for(lane_brain_model, default="high"),
-                    "--mode", "auto",
-                    "--settings", str(lane_settings),
-                    *add_dir_args,
-                ]
+                args = _build_agy_pane_args(
+                    model=lane_brain_model,
+                    effort=model_effort_for(lane_brain_model, default="high"),
+                    settings_path=lane_settings,
+                    add_dir_args=add_dir_args,
+                )
             self.herdr.agent_start(_agent_name(role, lane.lane_id), kind="agy", pane_id=new_pane, args=args)
             self.ledger.finish_open_agent_tasks(lane.lane_id, role=role, status="rotated", outcome="pane_rotated")
             field = "build_pane" if role == "build" else "brain_pane"
@@ -5171,37 +5204,32 @@ class FactoryController:
                 (
                     "orch",
                     lane.orch_pane,
-                    ["--model", MODEL_ORCHESTRATOR, "--effort", "high", "--mode", "auto", "--settings", str(lane_settings), *add_dir_args],
+                    _build_agy_pane_args(
+                        model=MODEL_ORCHESTRATOR,
+                        effort="high",
+                        settings_path=lane_settings,
+                        add_dir_args=add_dir_args,
+                    ),
                 ),
                 (
                     "brain",
                     lane.brain_pane,
-                    [
-                        "--model",
-                        lane_brain_model,
-                        "--effort",
-                        model_effort_for(lane_brain_model, default="high"),
-                        "--mode",
-                        "auto",
-                        "--settings",
-                        str(lane_settings),
-                        *add_dir_args,
-                    ],
+                    _build_agy_pane_args(
+                        model=lane_brain_model,
+                        effort=model_effort_for(lane_brain_model, default="high"),
+                        settings_path=lane_settings,
+                        add_dir_args=add_dir_args,
+                    ),
                 ),
                 (
                     "build",
                     lane.build_pane,
-                    [
-                        "--model",
-                        lane.builder_model,
-                        "--effort",
-                        model_effort_for(lane.builder_model, default="medium"),
-                        "--mode",
-                        "auto",
-                        "--settings",
-                        str(lane_settings),
-                        *add_dir_args,
-                    ],
+                    _build_agy_pane_args(
+                        model=lane.builder_model,
+                        effort=model_effort_for(lane.builder_model, default="medium"),
+                        settings_path=lane_settings,
+                        add_dir_args=add_dir_args,
+                    ),
                 ),
             ]
             for role, pid, base_args in role_specs:

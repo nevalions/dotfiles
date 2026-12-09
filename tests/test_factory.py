@@ -1054,6 +1054,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             lane = ctl.spawn(repo, "in-1", title="temp title", lanes_opt="3", worktree_base_dir=wt_dir)
             starts = {c[1][0]: c[2]["args"] for c in herdr.calls if c[0] == "agent_start"}
             self.assertIn("auto", starts["ceo"])
+            self.assertIn("--sandbox", starts["ceo"])
             self.assertIn("--settings", starts["ceo"])
             ceo_cfg = json.loads(Path(up_res["ceo_settings"]).read_text(encoding="utf-8"))
             self.assertIn("write_file(*)", ceo_cfg["permissions"]["deny"])
@@ -1063,6 +1064,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             for role in ("orch", "brain", "build"):
                 key = f"{role}-{lane.lane_id}"
                 self.assertIn("auto", starts[key], f"{key} should launch in --mode auto")
+                self.assertIn("--sandbox", starts[key], f"{key} should pass --sandbox")
                 self.assertIn("--settings", starts[key], f"{key} should pass --settings with trustedWorkspaces")
             lane_cfg = json.loads((factory_dir(lane.worktree_path) / "pane-settings.json").read_text(encoding="utf-8"))
             self.assertIn(str(Path(lane.worktree_path).resolve()), lane_cfg["trustedWorkspaces"])
@@ -1152,6 +1154,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertEqual(rot_split_targets, [orig_brain, orig_build])
             rot_starts = [c for c in herdr.calls if c[0] == "agent_start"][-2:]
             for _, _, kwargs in rot_starts:
+                self.assertIn("--sandbox", kwargs["args"])
                 self.assertIn(repo_git, kwargs["args"])
                 self.assertIn(repo_beads, kwargs["args"])
                 self.assertNotIn(str(repo.resolve()), kwargs["args"])
@@ -10754,6 +10757,19 @@ class TestIntakeAlerting(unittest.TestCase):
                             "allow",
                             f"expected non-allow in {name} (search={use_search}): {cmd}",
                         )
+                for curl_cmd in ("curl https://example.com", "curl -sS https://example.com -o /tmp/out"):
+                    for use_search in (False, True):
+                        self.assertEqual(
+                            _eval_cmd(cfg, curl_cmd, use_search=use_search),
+                            "ask",
+                            f"expected curl to remain gated in {name} (search={use_search}): {curl_cmd}",
+                        )
+
+            for prompt_name in ("brain.md", "builder.md"):
+                prompt_text = (PROMPTS_DIR / prompt_name).read_text(encoding="utf-8")
+                self.assertIn("BypassSandbox: false", prompt_text)
+                self.assertIn("jq", prompt_text)
+                self.assertIn("python3 -c", prompt_text)
 
             for name in ("lane_dotfiles", "lane_kube", "fallback_lane"):
                 for cmd in (
@@ -10975,18 +10991,18 @@ class TestSessionRestoreAndOsc7577(unittest.TestCase):
             self.assertFalse(fac_osc.is_valid_agy_session_id("../bad"))
 
             args = fac_osc.build_agy_resume_args(
-                ["--model", "m1", "-c", "-i", "init", "--prompt-interactive=go", "--new-project", "--resume", "old-id", "--mode", "auto"],
+                ["--model", "m1", "-c", "-i", "init", "--prompt-interactive=go", "--new-project", "--resume", "old-id", "--mode", "auto", "--sandbox"],
                 "sess-valid-1",
                 agy_home=agy_home,
             )
-            self.assertEqual(args, ["--model", "m1", "--mode", "auto", "--resume", "sess-valid-1"])
+            self.assertEqual(args, ["--model", "m1", "--mode", "auto", "--sandbox", "--resume", "sess-valid-1"])
 
             cold_args = fac_osc.build_agy_resume_args(
-                ["--model", "m1", "--resume", "old-id"],
+                ["--model", "m1", "--sandbox", "--resume", "old-id"],
                 "sess-missing",
                 agy_home=agy_home,
             )
-            self.assertEqual(cold_args, ["--model", "m1"])
+            self.assertEqual(cold_args, ["--model", "m1", "--sandbox"])
 
             non_tty = io.StringIO()
             with mock.patch("sys.stdout", new=non_tty):
@@ -11149,6 +11165,7 @@ class TestSessionRestoreAndOsc7577(unittest.TestCase):
             starts = [c for c in herdr.calls if c[0] == "agent_start"]
             self.assertEqual(len(starts), 2)
             build_start = next(c for c in starts if c[1][0] == f"build-{lane.lane_id}")
+            self.assertIn("--sandbox", build_start[2]["args"])
             self.assertIn("--resume", build_start[2]["args"])
             self.assertIn("sess-build-1", build_start[2]["args"])
 
@@ -11159,6 +11176,7 @@ class TestSessionRestoreAndOsc7577(unittest.TestCase):
             self.assertIn("ceo", restored_names)
             self.assertNotIn(f"brain-{lane.lane_id}", restored_names)
             ceo_start = next(c for c in herdr.calls if c[0] == "agent_start" and c[1][0] == "ceo")
+            self.assertIn("--sandbox", ceo_start[2]["args"])
             self.assertIn("sess-ceo-1", ceo_start[2]["args"])
             self.assertFalse(any(c[0] == "agent_prompt" and c[1][0] == "ceo" for c in herdr.calls))
 
@@ -11171,6 +11189,8 @@ class TestSessionRestoreAndOsc7577(unittest.TestCase):
             with mock.patch.dict(os.environ, {"FACTORY_RESTORE_COOLDOWN_SECONDS": "60"}):
                 first = ctl._maybe_restore_dead_agent_panes([])
                 self.assertEqual(len(first["restored"]), 1)
+                restored_build_start = next(c for c in herdr.calls if c[0] == "agent_start" and c[1][0] == f"build-{lane.lane_id}")
+                self.assertIn("--sandbox", restored_build_start[2]["args"])
                 second = ctl._maybe_restore_dead_agent_panes([])
                 self.assertEqual(second["restored"], [])
                 self.assertTrue(any(s["reason"] == "cooldown" for s in second["skipped"]))
