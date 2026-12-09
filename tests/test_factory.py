@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -6868,6 +6869,120 @@ apps:
                 failed = watcher.tick_release(rel)
             self.assertEqual(failed.status, "deploy_failed")
             self.assertIn("terminated before writing exit status or output", failed.error_summary or "")
+
+    def test_post_merge_ci_stale_superseded_commit_skips_when_not_on_origin(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-stale-sup-") as td:
+            base = Path(td)
+            origin, repo, sha = self._init_repo(base, name="ansible", with_ci=True)
+            # Point origin to the local bare repo so `git fetch origin main` works offline in test.
+            self._git(repo, "remote", "set-url", "origin", str(origin))
+            # Create a divergent commit on origin/main that excludes `sha` (force-pushed/rebased).
+            self._git(repo, "checkout", "--orphan", "rebased")
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "rebased main")
+            self._git(repo, "push", "--force", "origin", "rebased:main")
+
+            ledger = FactoryLedger(base / "state.db")
+            herdr = FakeHerdr()
+            fake_client = self._make_release_forgejo_client(
+                statuses=[{"state": "pending", "statuses": []}] * 3,
+            )
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                client_factory=lambda _api: fake_client,
+                poll_interval=0.0,
+                post_merge_ci_supersede_grace=60.0,
+            )
+            rel = watcher.track_release(repo, sha)
+            assert rel is not None
+            # Within grace window: remains post_merge_ci.
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "post_merge_ci")
+
+            # Past grace window and not on origin/main: settled as skipped.
+            with ledger._connect() as conn:
+                conn.execute("UPDATE releases SET created_at = ? WHERE release_id = ?", (time.time() - 120.0, rel.release_id))
+            rel = ledger.get_release(rel.release_id)
+            assert rel is not None
+            rel = watcher.tick_release(rel)
+            self.assertEqual(rel.status, "skipped")
+            self.assertIn("not on origin/main", rel.rollout_detail or "")
+            self.assertIsNotNone(rel.completed_at)
+            ev = [e for e in ledger.list_events(kind="release_skipped") if e.payload.get("release_id") == rel.release_id]
+            self.assertTrue(ev and ev[-1].payload.get("stale") is True)
+
+    def test_post_merge_ci_stale_timeouts_for_no_status_and_missing_tag(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-stale-to-") as td:
+            base = Path(td)
+            _, repo, sha = self._init_repo(base, name="agent-school", with_ci=True, tag=None)
+            auto_yaml = """
+apps:
+  - image: docker.butakov.su/library/agent-school
+    overlay: agent-school/overlays/prod
+    cluster: bay
+    kustomization: agent-school
+    track: release
+    hold: false
+"""
+            kube_repo = self._make_kube_repo(base, auto_deploy_yaml=auto_yaml, init_git_origin=True)
+            targets_cfg = base / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps({"version": 1, "kube_repo": str(kube_repo), "targets": {}}),
+                encoding="utf-8",
+            )
+
+            ledger = FactoryLedger(base / "state.db")
+            herdr = FakeHerdr()
+            fake_client = self._make_release_forgejo_client(
+                statuses=[
+                    {"state": "pending", "statuses": []},
+                    {"state": "success", "statuses": [{"context": "CI / build (push)", "status": "success"}]},
+                ]
+            )
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                config_path=targets_cfg,
+                kube_repo_override=kube_repo,
+                client_factory=lambda _api: fake_client,
+                poll_interval=0.0,
+                post_merge_ci_supersede_grace=1000.0,
+                post_merge_ci_no_status_timeout=30.0,
+                post_merge_ci_timeout=60.0,
+            )
+
+            # Case 1: zero CI statuses past no_status_timeout.
+            rel1 = watcher.track_release(repo, sha)
+            assert rel1 is not None
+            with ledger._connect() as conn:
+                conn.execute("UPDATE releases SET created_at = ? WHERE release_id = ?", (time.time() - 45.0, rel1.release_id))
+            rel1 = ledger.get_release(rel1.release_id)
+            assert rel1 is not None
+            rel1 = watcher.tick_release(rel1)
+            self.assertEqual(rel1.status, "skipped")
+            self.assertIn("no CI statuses", rel1.rollout_detail or "")
+
+            # Case 2: CI green, waiting for missing release_tag past post_merge_ci_timeout.
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "second")
+            sha2 = self._git(repo, "rev-parse", "HEAD")
+            rel2 = watcher.track_release(repo, sha2)
+            assert rel2 is not None
+            with ledger._connect() as conn:
+                conn.execute("UPDATE releases SET created_at = ? WHERE release_id = ?", (time.time() - 90.0, rel2.release_id))
+            rel2 = ledger.get_release(rel2.release_id)
+            assert rel2 is not None
+            rel2 = watcher.tick_release(rel2)
+            self.assertEqual(rel2.status, "skipped")
+            self.assertEqual(rel2.ci_state, "success")
+            self.assertIn("waiting for release_tag", rel2.rollout_detail or "")
 
 
 class TestStaleIdleAndDeliverDeadEnds(unittest.TestCase):

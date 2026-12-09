@@ -22,6 +22,9 @@ from .repo_policy import resolve_repo_policy
 DEFAULT_DEPLOY_TARGETS_PATH = Path(__file__).resolve().parent.parent / "deploy-targets.json"
 DEFAULT_KUBE_REPO = Path.home() / "code/kube-lvl47"
 DEFAULT_RELEASE_POLL_INTERVAL = 30.0
+DEFAULT_POST_MERGE_CI_SUPERSEDE_GRACE = 120.0  # 2m before checking git fetch for superseded SHAs
+DEFAULT_POST_MERGE_CI_NO_STATUS_TIMEOUT = 1800.0  # 30m with zero Forgejo commit statuses
+DEFAULT_POST_MERGE_CI_TIMEOUT = 7200.0  # 2h waiting on pending CI or missing release tag
 DEFAULT_AUTODEPLOY_TIMEOUT = 2100.0  # 35m (matches auto-deploy.md 30m alert + grace)
 DEFAULT_ROLLOUT_TIMEOUT = 900.0  # 15m
 DEFAULT_KUBECTL_TIMEOUT = "10s"
@@ -512,6 +515,22 @@ def resolve_release_tag(
     return None
 
 
+def _is_commit_on_origin_branch(repo_dir: Path, base_branch: str, commit_sha: str) -> bool | None:
+    """Return False only when origin/<base_branch> is freshly fetched and excludes commit_sha."""
+    branch = (base_branch or "").strip()
+    sha = (commit_sha or "").strip()
+    if not branch or not sha or not repo_dir.is_dir():
+        return None
+    fetch = _git(repo_dir, "fetch", "--quiet", "origin", branch)
+    if fetch.returncode != 0:
+        return None
+    rev = _git(repo_dir, "rev-parse", "--verify", f"origin/{branch}")
+    if rev.returncode != 0 or not rev.stdout.strip():
+        return None
+    anc = _git(repo_dir, "merge-base", "--is-ancestor", sha, f"origin/{branch}")
+    return anc.returncode == 0
+
+
 def _is_ancestor_in_repo(repo_dir: Path, ancestor: str, descendant: str) -> bool:
     if not ancestor or not descendant:
         return False
@@ -764,6 +783,9 @@ class ReleaseWatcher:
         deploy_launcher: Callable[[ReleaseRecord, dict[str, Any], Path, Path], int] | None = None,
         ci_log_collector: Callable[..., dict[str, Any]] | None = None,
         poll_interval: float = DEFAULT_RELEASE_POLL_INTERVAL,
+        post_merge_ci_supersede_grace: float = DEFAULT_POST_MERGE_CI_SUPERSEDE_GRACE,
+        post_merge_ci_no_status_timeout: float = DEFAULT_POST_MERGE_CI_NO_STATUS_TIMEOUT,
+        post_merge_ci_timeout: float = DEFAULT_POST_MERGE_CI_TIMEOUT,
         autodeploy_timeout: float = DEFAULT_AUTODEPLOY_TIMEOUT,
         rollout_timeout: float = DEFAULT_ROLLOUT_TIMEOUT,
         dry_run: bool = False,
@@ -777,6 +799,9 @@ class ReleaseWatcher:
         self._deploy_launcher = deploy_launcher
         self._ci_log_collector = ci_log_collector
         self.poll_interval = poll_interval
+        self.post_merge_ci_supersede_grace = post_merge_ci_supersede_grace
+        self.post_merge_ci_no_status_timeout = post_merge_ci_no_status_timeout
+        self.post_merge_ci_timeout = post_merge_ci_timeout
         self.autodeploy_timeout = autodeploy_timeout
         self.rollout_timeout = rollout_timeout
         self.dry_run = dry_run
@@ -1236,13 +1261,59 @@ class ReleaseWatcher:
             sound="request",
         )
 
+    def _mark_post_merge_ci_stale(
+        self,
+        rel: ReleaseRecord,
+        reason: str,
+        *,
+        repo_slug: str | None = None,
+        ci_state: str | None = None,
+        ci_checks: dict[str, str] | None = None,
+        stages: list[dict[str, Any]] | None = None,
+    ) -> ReleaseRecord:
+        updates: dict[str, Any] = {
+            "status": "skipped",
+            "rollout_detail": reason,
+            "error_summary": None,
+            "completed_at": time.time(),
+        }
+        if repo_slug is not None:
+            updates["repo_slug"] = repo_slug
+        if ci_state is not None:
+            updates["ci_state"] = ci_state
+        if ci_checks is not None:
+            updates["ci_checks"] = ci_checks
+        if stages is not None:
+            updates["stages"] = stages
+        updated = self.ledger.update_release(rel.release_id, **updates)
+        self.ledger.record_event(
+            "release_skipped",
+            {"release_id": rel.release_id, "reason": reason, "stale": True},
+            lane_id=rel.lane_id,
+        )
+        return updated
+
     def _tick_post_merge_ci(self, rel: ReleaseRecord) -> ReleaseRecord:
         repo_root = Path(rel.repo_root)
+        elapsed = self._stage_elapsed_seconds(rel, ("release_recheck",))
         try:
             api_base, slug = self._resolve_repo_api(repo_root, rel.repo_slug)
             client = self._get_client(api_base)
             combined = client.get_commit_status(slug, rel.commit_sha)
         except Exception as exc:
+            if (
+                elapsed >= self.post_merge_ci_supersede_grace
+                and _is_commit_on_origin_branch(repo_root, rel.base_branch, rel.commit_sha) is False
+            ):
+                return self._mark_post_merge_ci_stale(
+                    rel,
+                    f"Stale post_merge_ci: commit {rel.commit_sha[:10]} not on origin/{rel.base_branch}",
+                )
+            if elapsed > self.post_merge_ci_timeout:
+                return self._mark_post_merge_ci_stale(
+                    rel,
+                    f"Stale post_merge_ci: CI poll errored past {int(self.post_merge_ci_timeout // 60)}m ({str(exc)[:80]})",
+                )
             return self.ledger.update_release(rel.release_id, rollout_detail=f"CI poll retry: {str(exc)[:120]}")
 
         ci_state, checks_map, failed = evaluate_push_ci(combined)
@@ -1306,6 +1377,30 @@ class ReleaseWatcher:
             )
 
         if ci_state != "success":
+            if not checks_map:
+                if (
+                    elapsed >= self.post_merge_ci_supersede_grace
+                    and _is_commit_on_origin_branch(repo_root, rel.base_branch, rel.commit_sha) is False
+                ):
+                    return self._mark_post_merge_ci_stale(
+                        rel,
+                        f"Stale post_merge_ci: commit {rel.commit_sha[:10]} not on origin/{rel.base_branch}",
+                        repo_slug=slug,
+                    )
+                if elapsed > self.post_merge_ci_no_status_timeout:
+                    return self._mark_post_merge_ci_stale(
+                        rel,
+                        f"Stale post_merge_ci: no CI statuses after {int(self.post_merge_ci_no_status_timeout // 60)}m",
+                        repo_slug=slug,
+                    )
+            elif elapsed > self.post_merge_ci_timeout:
+                return self._mark_post_merge_ci_stale(
+                    rel,
+                    f"Stale post_merge_ci: CI still pending after {int(self.post_merge_ci_timeout // 60)}m",
+                    repo_slug=slug,
+                    ci_state="pending",
+                    ci_checks=checks_map,
+                )
             pending_cnt = sum(1 for v in checks_map.values() if v not in ("success", "failure", "error"))
             detail = (
                 f"Waiting for push CI ({len(checks_map) - pending_cnt}/{len(checks_map)} green)"
@@ -1348,6 +1443,15 @@ class ReleaseWatcher:
             repo_slug=slug,
         )
         if not tag:
+            if elapsed > self.post_merge_ci_timeout:
+                return self._mark_post_merge_ci_stale(
+                    rel,
+                    f"Stale post_merge_ci: timed out after {int(self.post_merge_ci_timeout // 60)}m waiting for {target.tag_strategy} on {rel.commit_sha[:10]}",
+                    repo_slug=slug,
+                    ci_state="success",
+                    ci_checks=checks_map,
+                    stages=stages,
+                )
             return self.ledger.update_release(
                 rel.release_id,
                 repo_slug=slug,
