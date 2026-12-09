@@ -81,6 +81,41 @@ from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.ledger import EventRecord, FactoryLedger, LaneRecord, ProactiveTriageRecord, ReleaseRecord  # noqa: E402
 from lib.repo_policy import RepoPolicy  # noqa: E402
 
+_TEST_ENV_TMPDIR: tempfile.TemporaryDirectory[str] | None = None
+_TEST_ENV_PATCH: Any = None
+
+
+def setUpModule() -> None:
+    global _TEST_ENV_TMPDIR, _TEST_ENV_PATCH
+    _TEST_ENV_TMPDIR = tempfile.TemporaryDirectory(prefix="factory-fleet-env-")
+    base = Path(_TEST_ENV_TMPDIR.name)
+    overrides = {
+        "FACTORY_FLEET_CONFIG": str(base / "fleet.json"),
+        "FACTORY_PROACTIVE_CONFIG": str(base / "proactive.json"),
+        "FACTORY_KUBE_WATCH_CONFIG": str(base / "kube-watch.json"),
+        "FACTORY_WIKI_CONFIG": str(base / "wiki.json"),
+        "FACTORY_EXPERIMENTS_CONFIG": str(base / "experiments.json"),
+    }
+    _TEST_ENV_PATCH = mock.patch.dict(os.environ, overrides)
+    _TEST_ENV_PATCH.start()
+    for key in (
+        "FACTORY_FLEET_ROLE",
+        "FACTORY_MASTER",
+        "FACTORY_PROACTIVE_ENABLED",
+        "FACTORY_KUBE_WATCH_ENABLED",
+    ):
+        os.environ.pop(key, None)
+
+
+def tearDownModule() -> None:
+    global _TEST_ENV_TMPDIR, _TEST_ENV_PATCH
+    if _TEST_ENV_PATCH is not None:
+        _TEST_ENV_PATCH.stop()
+        _TEST_ENV_PATCH = None
+    if _TEST_ENV_TMPDIR is not None:
+        _TEST_ENV_TMPDIR.cleanup()
+        _TEST_ENV_TMPDIR = None
+
 
 def _load_factory_ctl_module():
     loader = importlib.machinery.SourceFileLoader("factory_ctl_fleet_test", str(FACTORY_CTL_PATH))
@@ -407,10 +442,27 @@ class TestFleetCoordination(unittest.TestCase):
             pi_run_id=None,
         )
         lane = worker_ledger.update_lane("repo-1", stage="implement", status="NEEDS_CEO")
+        worker_ctl.dry_run = False
+        worker_ctl.herdr.dry_run = False
         with mock.patch("lib.controller.relay_ceo_packet_to_master", return_value=(True, "archlinux/t32")) as relay_mock:
             woke = worker_ctl._wake_ceo(lane, "blk:1", {"event": "BLOCKED", "lane_id": "repo-1"})
         self.assertTrue(woke)
         relay_mock.assert_called_once()
+
+        dry_worker_ctl = FactoryController(
+            ledger=worker_ledger,
+            herdr=HerdrClient(dry_run=True),
+            dry_run=True,
+            fleet_config=worker_cfg,
+        )
+        with (
+            mock.patch("lib.controller.relay_ceo_packet_to_master") as dry_relay_mock,
+            mock.patch.object(dry_worker_ctl.herdr, "agent_prompt") as dry_prompt_mock,
+        ):
+            dry_woke = dry_worker_ctl._wake_ceo(lane, "blk:dry-2", {"event": "BLOCKED", "lane_id": "repo-1"})
+        self.assertTrue(dry_woke)
+        dry_relay_mock.assert_not_called()
+        dry_prompt_mock.assert_called_once()
 
         master_ledger = FactoryLedger(db_path=self.tmp_path / "m.db")
         master_herdr = HerdrClient(dry_run=True)
@@ -3577,6 +3629,111 @@ class TestProactiveReleaseAlerts(unittest.TestCase):
         self.assertEqual(row["observed_loads"], 2)
         self.assertEqual(row["total_reads"], 3)
         self.assertEqual(row["tier1"]["status"], "ok")
+
+    def test_fleet_push_pull_dedup_and_master_restart_idempotency(self) -> None:
+        worker_ledger = FactoryLedger(db_path=self.tmp_path / "w_dedup.db")
+        worker_cfg = FleetConfig(role="worker", host_name="asus-nix", master="archlinux")
+        worker_herdr = HerdrClient(dry_run=False)
+        worker_ctl = FactoryController(
+            ledger=worker_ledger,
+            herdr=worker_herdr,
+            dry_run=False,
+            fleet_config=worker_cfg,
+        )
+        worker_ledger.create_lane(
+            lane_id="repo-dedup-1",
+            issue_id="repo-dedup-1",
+            repo_root=str(self.tmp_path),
+            repo_name="repo",
+            worktree_path=str(self.tmp_path),
+            branch="task/dedup",
+            base_branch="main",
+            base_sha="abc",
+            delivery_mode="deliver",
+            delivery_style="direct_squash",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-low",
+            workspace_id="w1",
+            orch_pane="w1:p1",
+            brain_pane="w1:p1",
+            build_pane="w1:p2",
+            pi_run_id=None,
+        )
+        lane = worker_ledger.update_lane("repo-dedup-1", stage="implement", status="NEEDS_CEO")
+        with mock.patch("lib.controller.relay_ceo_packet_to_master", return_value=(True, "archlinux/t32")):
+            self.assertTrue(worker_ctl._wake_ceo(lane, "blk:dedup-1", {"event": "BLOCKED", "lane_id": "repo-dedup-1"}))
+
+        pending = worker_ctl._collect_pending_ceo_packets()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["wake_key"], "blk:dedup-1")
+        self.assertTrue(pending[0]["relayed_to_master"])
+
+        master_db = self.tmp_path / "m_dedup.db"
+        master_herdr1 = HerdrClient(dry_run=True)
+        master_ctl1 = FactoryController(
+            ledger=FactoryLedger(db_path=master_db),
+            herdr=master_herdr1,
+            dry_run=False,
+            fleet_config=FleetConfig(role="master", host_name="archlinux"),
+        )
+        remote_snap = deserialize_remote_snapshot(
+            "asus-nix",
+            {
+                "host": "asus-nix",
+                "role": "worker",
+                "lanes": [],
+                "releases": [],
+                "open_alerts": [],
+                "recent_events": [],
+                "pending_ceo_packets": pending,
+            },
+        )
+        with (
+            mock.patch("lib.controller.collect_fleet_snapshots", return_value=[remote_snap]),
+            mock.patch.object(master_herdr1, "agent_prompt") as prompt_mock1,
+        ):
+            master_ctl1._poll_fleet_master(force=True)
+        prompt_mock1.assert_not_called()
+
+        fallback_snap = deserialize_remote_snapshot(
+            "asus-nix",
+            {
+                "host": "asus-nix",
+                "role": "worker",
+                "lanes": [],
+                "releases": [],
+                "open_alerts": [],
+                "recent_events": [],
+                "pending_ceo_packets": [
+                    {
+                        "event": "BLOCKED",
+                        "lane_id": "repo-dedup-2",
+                        "stage": "implement",
+                        "wake_key": "blk:dedup-2",
+                    }
+                ],
+            },
+        )
+        with (
+            mock.patch("lib.controller.collect_fleet_snapshots", return_value=[fallback_snap]),
+            mock.patch.object(master_herdr1, "agent_prompt") as prompt_mock_fb1,
+        ):
+            master_ctl1._poll_fleet_master(force=True)
+        prompt_mock_fb1.assert_called_once()
+
+        master_herdr2 = HerdrClient(dry_run=True)
+        master_ctl2 = FactoryController(
+            ledger=FactoryLedger(db_path=master_db),
+            herdr=master_herdr2,
+            dry_run=False,
+            fleet_config=FleetConfig(role="master", host_name="archlinux"),
+        )
+        with (
+            mock.patch("lib.controller.collect_fleet_snapshots", return_value=[fallback_snap]),
+            mock.patch.object(master_herdr2, "agent_prompt") as prompt_mock_fb2,
+        ):
+            master_ctl2._poll_fleet_master(force=True)
+        prompt_mock_fb2.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -649,7 +649,11 @@ class FactoryController:
         self._fleet_snapshots: list[RemoteHostSnapshot] = []
         self._wiki_last_sync: float = 0.0
         self._wiki_last_relay: float = 0.0
-        self._relayed_fleet_wake_keys: set[str] = set()
+        self._relayed_fleet_wake_keys: set[str] = {
+            str(ev.payload["wake_key"])
+            for ev in self.ledger.list_events(kind="fleet_ceo_wake")
+            if isinstance(ev.payload, dict) and ev.payload.get("wake_key")
+        }
         self._fleet_revive_cooldown: dict[str, float] = {}
         self._proactive_last_tick: float = 0.0
         self._last_collected_agents: list[dict[str, Any]] = []
@@ -921,12 +925,13 @@ class FactoryController:
                 continue
             wt = Path(lane.worktree_path)
             fdir = wt / FACTORY_DIR_NAME
+            pkt: dict[str, Any] | None = None
             if lane.stage == "done" and lane.status == "DONE" and lane.delivery_mode != "local-only" and wt.exists():
                 hq_approved = (fdir / "hq_approved.json").is_file() or bool(
                     self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved")
                 )
                 if not hq_approved:
-                    packets.append({
+                    pkt = {
                         "event": "DONE",
                         "lane_id": lane.lane_id,
                         "issue_id": lane.issue_id,
@@ -934,16 +939,46 @@ class FactoryController:
                         "delivery_path": str(fdir / "delivery.json"),
                         "closeout_path": str(fdir / "closeout.json"),
                         "repair_rounds": lane.repair_rounds,
-                    })
+                    }
                 elif is_cleanup_hold(lane):
-                    packets.append({
-                        "event": "BLOCKED",
-                        "lane_id": lane.lane_id,
-                        "stage": "cleanup",
-                        "failure": lane.blocker_summary or "cleanup_hold",
-                        "cleanup_audit_path": str(fdir / "cleanup_audit.json"),
-                        "needs_human": False,
-                    })
+                    wake_key = lane.last_ceo_wake_key or ""
+                    suppress_hold = False
+                    if wake_key.startswith("cleanup_hold:"):
+                        all_alerts = self.ledger.list_alerts(open_only=False, lane_id=lane.lane_id)
+                        latest_wake_ts = 0.0
+                        for ev in reversed(self.ledger.list_events(lane_id=lane.lane_id, kind="ceo_wake")):
+                            if isinstance(ev.payload, dict) and ev.payload.get("wake_key") == wake_key:
+                                latest_wake_ts = float(ev.created_at or 0.0)
+                                break
+                        has_open_non_intake = any(
+                            a.status == "open" and a.source != "await_intake"
+                            for a in all_alerts
+                        )
+                        has_resolved_hold_alert = any(
+                            a.status != "open"
+                            and (
+                                (
+                                    a.source == "cleanup_hold"
+                                    and (latest_wake_ts == 0.0 or (a.resolved_at or 0.0) >= latest_wake_ts)
+                                )
+                                or (
+                                    a.source != "await_intake"
+                                    and latest_wake_ts > 0.0
+                                    and (a.resolved_at or 0.0) >= latest_wake_ts
+                                )
+                            )
+                            for a in all_alerts
+                        )
+                        suppress_hold = not has_open_non_intake and has_resolved_hold_alert
+                    if not suppress_hold:
+                        pkt = {
+                            "event": "BLOCKED",
+                            "lane_id": lane.lane_id,
+                            "stage": "cleanup",
+                            "failure": lane.blocker_summary or "cleanup_hold",
+                            "cleanup_audit_path": str(fdir / "cleanup_audit.json"),
+                            "needs_human": False,
+                        }
             elif lane.status == "NEEDS_CEO":
                 wake_key = lane.last_ceo_wake_key or ""
                 if wake_key.startswith("stale:"):
@@ -952,7 +987,7 @@ class FactoryController:
                         if lane.stage in ("implement", "deliver")
                         else _agent_name("brain", lane.lane_id)
                     )
-                    packets.append({
+                    pkt = {
                         "event": "STALE",
                         "lane_id": lane.lane_id,
                         "stage": lane.stage,
@@ -960,9 +995,9 @@ class FactoryController:
                         "failure": lane.blocker_summary or "stale_idle",
                         "worktree_path": lane.worktree_path,
                         "needs_human": False,
-                    })
+                    }
                 else:
-                    pkt: dict[str, Any] = {
+                    pkt = {
                         "event": "BLOCKED",
                         "lane_id": lane.lane_id,
                         "stage": lane.stage,
@@ -978,12 +1013,11 @@ class FactoryController:
                             ci_doc = read_json(ci_fail_path) or {}
                             if ci_doc.get("combined_summary"):
                                 pkt["ci_failure_summary"] = str(ci_doc["combined_summary"])[:1200]
-                    packets.append(pkt)
             elif lane.status == "WAIT_WIKI_LOCK":
                 info = self._inspect_wiki_lock()
                 if info and info["state"] in ("orphaned", "stale", "stale_external"):
                     holder = str(info["holder"])
-                    packets.append({
+                    pkt = {
                         "event": "CONFLICT",
                         "reason": f"wiki_lock_{info['state']}",
                         "lane_id": lane.lane_id,
@@ -994,7 +1028,17 @@ class FactoryController:
                         "failure": info["reason"],
                         "recommended": f"Run factory-ctl wiki-lock status; if {holder} is no longer active, run factory-ctl wiki-lock release --lane {holder}",
                         "needs_human": False,
-                    })
+                    }
+            if pkt is not None:
+                if lane.last_ceo_wake_key:
+                    pkt["wake_key"] = lane.last_ceo_wake_key
+                    if self.fleet_config.is_worker():
+                        for ev in reversed(self.ledger.list_events(lane_id=lane.lane_id, kind="ceo_wake")):
+                            if isinstance(ev.payload, dict) and ev.payload.get("wake_key") == lane.last_ceo_wake_key:
+                                if ev.payload.get("relayed_to_master"):
+                                    pkt["relayed_to_master"] = True
+                                break
+                packets.append(pkt)
         return packets
 
     def _agy_home(self) -> Path | None:
@@ -1197,9 +1241,13 @@ class FactoryController:
             pending_packets = self._collect_pending_ceo_packets()
             if pending_packets:
                 replayed_lanes = [str(p["lane_id"]) for p in pending_packets]
+                clean_packets = [
+                    {k: v for k, v in p.items() if k not in ("wake_key", "relayed_to_master")}
+                    for p in pending_packets
+                ]
                 events_blob = "\n".join(
                     f"FACTORY_EVENT {json.dumps(p, ensure_ascii=False, sort_keys=True)}"
-                    for p in pending_packets
+                    for p in clean_packets
                 )
                 startup_prompt = (
                     f"Load role instructions from {ceo_prompt}. "
@@ -2885,18 +2933,22 @@ class FactoryController:
         relayed_master: str | None = None
         relay_detail = ""
         if self.fleet_config.is_worker() and self.fleet_config.master:
-            ok, detail = relay_ceo_packet_to_master(
-                self.fleet_config.master,
-                packet,
-                host_name=self.fleet_config.resolved_host_name(),
-                hc_binary=self.herdr.hc_binary,
-            )
-            if ok:
-                relayed_master = self.fleet_config.master
-                relay_detail = detail
+            if self.dry_run or getattr(self.herdr, "dry_run", False):
+                self._ignore_next_ceo_reply_clear = True
+                self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
             else:
-                relay_detail = detail
-                notify_user = True
+                ok, detail = relay_ceo_packet_to_master(
+                    self.fleet_config.master,
+                    packet,
+                    host_name=self.fleet_config.resolved_host_name(),
+                    hc_binary=self.herdr.hc_binary,
+                )
+                if ok:
+                    relayed_master = self.fleet_config.master
+                    relay_detail = detail
+                else:
+                    relay_detail = detail
+                    notify_user = True
         else:
             self._ignore_next_ceo_reply_clear = True
             self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
@@ -5436,11 +5488,28 @@ class FactoryController:
                 lane_id = str(pkt.get("lane_id") or "")
                 event_name = str(pkt.get("event") or "")
                 stage = str(pkt.get("stage") or "")
+                remote_wake = str(pkt.get("wake_key") or "")
                 wake_key = f"fleet:{snap.machine}:{lane_id}:{event_name}:{stage}"
+                if remote_wake:
+                    wake_key += f":{remote_wake}"
                 if wake_key in self._relayed_fleet_wake_keys:
                     continue
                 enriched = dict(pkt)
+                enriched.pop("wake_key", None)
+                relayed_to_master = bool(enriched.pop("relayed_to_master", False))
                 enriched.setdefault("machine", snap.machine)
+                if relayed_to_master:
+                    self._relayed_fleet_wake_keys.add(wake_key)
+                    self.ledger.record_event(
+                        "fleet_ceo_wake",
+                        {
+                            "machine": snap.machine,
+                            "wake_key": wake_key,
+                            "packet": enriched,
+                            "relayed_to_master": True,
+                        },
+                    )
+                    continue
                 try:
                     self._ignore_next_ceo_reply_clear = True
                     self.herdr.agent_prompt(
@@ -5531,7 +5600,13 @@ class FactoryController:
             title=normalized["title"],
             status=initial_status,
         )
-        if is_worker and rec.status == "pending_relay" and self.fleet_config.master:
+        if (
+            is_worker
+            and rec.status == "pending_relay"
+            and self.fleet_config.master
+            and not self.dry_run
+            and not getattr(self.herdr, "dry_run", False)
+        ):
             ok, _ = relay_wiki_delta_to_master(
                 self.fleet_config.master,
                 normalized,
@@ -5547,6 +5622,9 @@ class FactoryController:
         cfg = load_wiki_config()
         mono_now = time.monotonic()
         if self.fleet_config.is_worker() and self.fleet_config.master:
+            if self.dry_run or getattr(self.herdr, "dry_run", False):
+                pending = self.ledger.list_wiki_queue(status="pending_relay", limit=20)
+                return {"ok": True, "action": "worker_relay", "relayed": 0, "pending": len(pending), "dry_run": True}
             if not force and self._wiki_last_relay > 0.0 and (mono_now - self._wiki_last_relay) < 30.0:
                 return {"ok": True, "action": "relay_throttled"}
             self._wiki_last_relay = mono_now
@@ -5588,7 +5666,7 @@ class FactoryController:
             self.releases.tick_all()
         except Exception:
             pass
-        if self.fleet_config.is_master():
+        if not self.dry_run and self.fleet_config.is_master():
             self._poll_fleet_master()
         if not self.dry_run:
             try:

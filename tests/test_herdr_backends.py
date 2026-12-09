@@ -1413,6 +1413,41 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
         self.assertEqual(info["agent_session"], {"kind": "id", "value": "sess-9999"})
         self.assertEqual(info["labels"]["factory.agent"], "build-1")
 
+    def test_resolve_terminal_filters_remote_and_dead_terminals(self) -> None:
+        ls_result = {
+            "terminals": [
+                {"address": "bay-claw/t2f", "state": "live"},
+                {"address": "t1", "state": "finished"},
+                {"address": "t2", "state": "exited"},
+                {"address": "t3", "state": "dead"},
+                {"address": "t4", "state": "live"},
+            ]
+        }
+        local_backend = herdr_backends.HerdrAppBackend()
+        with (
+            mock.patch.object(local_backend, "_flatten_panes", return_value=[]),
+            mock.patch.object(local_backend, "_hc", return_value=ls_result),
+        ):
+            self.assertEqual(local_backend._resolve_terminal("ceo"), "t4")
+
+        local_only_remote = herdr_backends.HerdrAppBackend()
+        with (
+            mock.patch.object(local_only_remote, "_flatten_panes", return_value=[]),
+            mock.patch.object(
+                local_only_remote,
+                "_hc",
+                return_value={"terminals": [{"address": "bay-claw/t2f", "state": "live"}]},
+            ),
+        ):
+            self.assertEqual(local_only_remote._resolve_terminal("ceo"), "ceo")
+
+        remote_backend = herdr_backends.HerdrAppBackend(machine="bay-claw")
+        with (
+            mock.patch.object(remote_backend, "_flatten_panes", return_value=[]),
+            mock.patch.object(remote_backend, "_hc", return_value=ls_result),
+        ):
+            self.assertEqual(remote_backend._resolve_terminal("ceo"), "bay-claw/t2f")
+
 
 if __name__ == "__main__":
     unittest.main()

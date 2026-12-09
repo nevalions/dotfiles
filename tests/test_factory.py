@@ -106,6 +106,44 @@ from lib.telemetry import (  # noqa: E402
     sync_jev_token_usage,
 )
 
+_TEST_ENV_TMPDIR: tempfile.TemporaryDirectory[str] | None = None
+_TEST_ENV_PATCH: Any = None
+
+
+def setUpModule() -> None:
+    global _TEST_ENV_TMPDIR, _TEST_ENV_PATCH
+    _TEST_ENV_TMPDIR = tempfile.TemporaryDirectory(prefix="factory-test-env-")
+    base = Path(_TEST_ENV_TMPDIR.name)
+    overrides = {
+        "FACTORY_FLEET_CONFIG": str(base / "fleet.json"),
+        "FACTORY_PROACTIVE_CONFIG": str(base / "proactive.json"),
+        "FACTORY_KUBE_WATCH_CONFIG": str(base / "kube-watch.json"),
+        "FACTORY_WIKI_CONFIG": str(base / "wiki.json"),
+        "FACTORY_EXPERIMENTS_CONFIG": str(base / "experiments.json"),
+        "FACTORY_JEV_ACTIVE_GATES": "none",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "XDG_CONFIG_HOME": str(base / "xdg-config"),
+    }
+    _TEST_ENV_PATCH = mock.patch.dict(os.environ, overrides)
+    _TEST_ENV_PATCH.start()
+    for key in (
+        "FACTORY_FLEET_ROLE",
+        "FACTORY_MASTER",
+        "FACTORY_PROACTIVE_ENABLED",
+        "FACTORY_KUBE_WATCH_ENABLED",
+    ):
+        os.environ.pop(key, None)
+
+
+def tearDownModule() -> None:
+    global _TEST_ENV_TMPDIR, _TEST_ENV_PATCH
+    if _TEST_ENV_PATCH is not None:
+        _TEST_ENV_PATCH.stop()
+        _TEST_ENV_PATCH = None
+    if _TEST_ENV_TMPDIR is not None:
+        _TEST_ENV_TMPDIR.cleanup()
+        _TEST_ENV_TMPDIR = None
+
 
 class FakeHerdr(HerdrClient):
     """Recording fake Herdr client for offline end-to-end tests."""
@@ -11078,7 +11116,16 @@ class TestSessionRestoreAndOsc7577(unittest.TestCase):
                     "agent_session": {"kind": "id", "value": "sess-build-1"},
                 },
             ]
-            ctl = FactoryController(ledger=ledger, herdr=herdr, agy_brain_dir=brain_dir)
+            from lib.fleet import FleetConfig
+            from lib.proactive import ProactiveConfig
+
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                agy_brain_dir=brain_dir,
+                fleet_config=FleetConfig(role="standalone", host_name="test-host"),
+                proactive_config=ProactiveConfig(enabled=False),
+            )
             ctl.ledger.record_event("factory_up", {"workspace_id": "ws-hq", "ceo_pane": "p-ceo"})
 
             ctl.process_all()
@@ -11786,6 +11833,285 @@ class TestPostCapReviewSyncAndParseReviewScoping(unittest.TestCase):
             prompts3 = [c for c in herdr.calls if c[0] == "agent_prompt"]
             self.assertEqual(len(prompts3), 1)
             self.assertEqual(prompts3[0][1][0], lane3.orch_pane)
+
+    def test_dry_run_worker_never_relays_ceo_or_wiki_to_master(self) -> None:
+        from lib.fleet import FleetConfig
+
+        with tempfile.TemporaryDirectory(prefix="factory-dry-worker-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_repo(repo)
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = FakeHerdr()
+            worker_cfg = FleetConfig(role="worker", host_name="worker-1", master="bay-claw")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                fleet_config=worker_cfg,
+            )
+            lane = ctl.spawn(repo, "dry-relay-1", title="Dry relay", worktree_base_dir=wt_dir)
+            lane = ledger.update_lane(lane.lane_id, stage="implement", status="NEEDS_CEO")
+            write_json(
+                factory_dir(lane.worktree_path) / "wiki_delta.json",
+                {
+                    "schema_version": 1,
+                    "receipt_id": "rcpt-dry-1",
+                    "lane_id": lane.lane_id,
+                    "repo_name": "repo",
+                    "commit_sha": "abc1234",
+                    "title": "Dry wiki delta",
+                    "summary": "Should not shell out in dry_run.",
+                    "raw_evidence": {
+                        "slug": "dry-relay-1-ev",
+                        "content": "# Raw Evidence\n\n- Commit: abc1234\n",
+                    },
+                    "source_page": {
+                        "slug": "dry-relay-1-src",
+                        "tags": ["factory"],
+                        "key_claims": ["Dry run verified."],
+                        "related": ["factory-topic"],
+                    },
+                    "topic_updates": [
+                        {
+                            "category": "topics",
+                            "slug": "factory-topic",
+                            "section": "Updates",
+                            "bullets": ["Dry relay verified."],
+                            "tags": ["factory"],
+                        }
+                    ],
+                },
+            )
+            with (
+                mock.patch("lib.controller.relay_ceo_packet_to_master") as ceo_relay_mock,
+                mock.patch("lib.controller.relay_wiki_delta_to_master") as wiki_relay_mock,
+                mock.patch("lib.herdr_client.run_cli") as cli_mock,
+            ):
+                woke = ctl._wake_ceo(lane, "blk:dry-1", {"event": "BLOCKED", "lane_id": lane.lane_id})
+                self.assertTrue(woke)
+                enq = ctl._enqueue_lane_wiki_delta(lane, factory_dir(lane.worktree_path), {"commit_sha": "abc1234"})
+                self.assertEqual(enq["queue_status"], "pending_relay")
+                tick_res = ctl.tick_wiki_hub(force=True)
+                self.assertTrue(tick_res["ok"])
+            ceo_relay_mock.assert_not_called()
+            wiki_relay_mock.assert_not_called()
+            cli_mock.assert_not_called()
+            self.assertTrue(any(c[0] == "agent_prompt" and c[1][0] == "ceo" for c in herdr.calls))
+
+    def test_collect_pending_ceo_packets_skips_acked_cleanup_hold_and_marks_relayed(self) -> None:
+        from lib.fleet import FleetConfig
+
+        with tempfile.TemporaryDirectory(prefix="factory-pending-pkts-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_repo(repo)
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = FakeHerdr()
+            worker_cfg = FleetConfig(role="worker", host_name="worker-1", master="bay-claw")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                fleet_config=worker_cfg,
+            )
+            lane1 = ctl.spawn(repo, "hold-lane", title="Hold lane", worktree_base_dir=wt_dir)
+            fdir1 = factory_dir(lane1.worktree_path)
+            write_json(fdir1 / "hq_approved.json", {"approved": True})
+            ledger.update_lane(
+                lane1.lane_id,
+                stage="done",
+                status="DONE",
+                blocker_summary="cleanup_hold: dirty worktree",
+                last_ceo_wake_key="cleanup_hold:dirty",
+            )
+            alert, _ = ledger.open_alert(
+                f"Cleanup hold: {lane1.lane_id}",
+                source="cleanup_hold",
+                lane_id=lane1.lane_id,
+                body="dirty",
+            )
+            pkts_open = ctl._collect_pending_ceo_packets()
+            self.assertEqual(len(pkts_open), 1)
+            self.assertEqual(pkts_open[0]["event"], "BLOCKED")
+            self.assertEqual(pkts_open[0]["stage"], "cleanup")
+
+            ctl.ack_alerts(alert_id=alert.alert_id)
+            pkts_acked = ctl._collect_pending_ceo_packets()
+            self.assertEqual(pkts_acked, [])
+
+            lane_fresh = ctl.spawn(repo, "hold-fresh", title="Fresh hold lane", worktree_base_dir=wt_dir)
+            fdir_fresh = factory_dir(lane_fresh.worktree_path)
+            write_json(fdir_fresh / "hq_approved.json", {"approved": True})
+            ledger.update_lane(
+                lane_fresh.lane_id,
+                stage="done",
+                status="DONE",
+                blocker_summary="cleanup_hold: dirty worktree",
+                last_ceo_wake_key="cleanup_hold:fresh-sha",
+            )
+            ledger.record_event(
+                "ceo_wake",
+                {"wake_key": "cleanup_hold:fresh-sha"},
+                lane_id=lane_fresh.lane_id,
+            )
+            pkts_fresh = ctl._collect_pending_ceo_packets()
+            self.assertEqual([p["lane_id"] for p in pkts_fresh], [lane_fresh.lane_id])
+            self.assertEqual(pkts_fresh[0]["event"], "BLOCKED")
+            self.assertEqual(pkts_fresh[0]["stage"], "cleanup")
+
+            blocker_alert, _ = ledger.open_alert(
+                f"Factory decision needed: {lane_fresh.lane_id}",
+                source="blocker",
+                lane_id=lane_fresh.lane_id,
+                body="relay failed",
+            )
+            pkts_relay_failed = ctl._collect_pending_ceo_packets()
+            self.assertEqual([p["lane_id"] for p in pkts_relay_failed], [lane_fresh.lane_id])
+
+            ctl.ack_alerts(alert_id=blocker_alert.alert_id)
+            self.assertEqual(ctl._collect_pending_ceo_packets(), [])
+
+            lane_escalated = ctl.spawn(repo, "hold-escalated", title="Escalated hold lane", worktree_base_dir=wt_dir)
+            fdir_esc = factory_dir(lane_escalated.worktree_path)
+            write_json(fdir_esc / "hq_approved.json", {"approved": True})
+            ledger.update_lane(
+                lane_escalated.lane_id,
+                stage="done",
+                status="DONE",
+                blocker_summary="cleanup_hold: dirty worktree",
+                last_ceo_wake_key="cleanup_hold:esc-sha",
+            )
+            ledger.record_event(
+                "ceo_wake",
+                {"wake_key": "cleanup_hold:esc-sha"},
+                lane_id=lane_escalated.lane_id,
+            )
+            esc_alert, _ = ledger.open_alert(
+                f"CEO escalated: {lane_escalated.lane_id}",
+                source="ceo_notify",
+                lane_id=lane_escalated.lane_id,
+                body="needs decision",
+            )
+            self.assertEqual([p["lane_id"] for p in ctl._collect_pending_ceo_packets()], [lane_escalated.lane_id])
+            ctl.ack_alerts(alert_id=esc_alert.alert_id)
+            self.assertEqual(ctl._collect_pending_ceo_packets(), [])
+
+            lane2 = ctl.spawn(repo, "relayed-lane", title="Relayed lane", worktree_base_dir=wt_dir)
+            ledger.update_lane(
+                lane2.lane_id,
+                stage="implement",
+                status="NEEDS_CEO",
+                last_ceo_wake_key="blk:relayed-1",
+            )
+            ledger.record_event(
+                "ceo_wake",
+                {"wake_key": "blk:relayed-1", "relayed_to_master": "bay-claw"},
+                lane_id=lane2.lane_id,
+            )
+            pkts_relayed = ctl._collect_pending_ceo_packets()
+            self.assertEqual(len(pkts_relayed), 1)
+            self.assertEqual(pkts_relayed[0]["wake_key"], "blk:relayed-1")
+            self.assertTrue(pkts_relayed[0]["relayed_to_master"])
+
+            herdr.calls.clear()
+            ctl._launch_ceo_in_pane("p-ceo", base / "ceo-settings.json")
+            prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(len(prompts), 1)
+            self.assertNotIn("relayed_to_master", prompts[0][1][1])
+            self.assertNotIn("wake_key", prompts[0][1][1])
+
+    def test_poll_fleet_master_skips_relayed_persists_across_restart_and_distinguishes_wake_keys(self) -> None:
+        from lib.fleet import FleetConfig, deserialize_remote_snapshot
+
+        with tempfile.TemporaryDirectory(prefix="factory-fleet-dedup-") as td:
+            base = Path(td)
+            db_path = base / "master.db"
+            master_cfg = FleetConfig(role="master", host_name="bay-claw")
+            herdr1 = FakeHerdr()
+            ctl1 = FactoryController(
+                ledger=FactoryLedger(db_path=db_path),
+                herdr=herdr1,
+                prompts_dir=PROMPTS_DIR,
+                dry_run=False,
+                fleet_config=master_cfg,
+            )
+            snap_relayed = deserialize_remote_snapshot(
+                "archlinux",
+                {
+                    "host": "archlinux",
+                    "role": "worker",
+                    "lanes": [],
+                    "releases": [],
+                    "open_alerts": [],
+                    "recent_events": [],
+                    "pending_ceo_packets": [
+                        {
+                            "event": "BLOCKED",
+                            "lane_id": "lane-1",
+                            "stage": "implement",
+                            "wake_key": "blk:1",
+                            "relayed_to_master": True,
+                        },
+                        {
+                            "event": "BLOCKED",
+                            "lane_id": "lane-2",
+                            "stage": "implement",
+                            "wake_key": "blk:2a",
+                        },
+                    ],
+                },
+            )
+            with mock.patch("lib.controller.collect_fleet_snapshots", return_value=[snap_relayed]):
+                ctl1._poll_fleet_master(force=True)
+
+            prompts1 = [c for c in herdr1.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(len(prompts1), 1)
+            self.assertIn('"lane_id": "lane-2"', prompts1[0][1][1])
+            self.assertNotIn("wake_key", prompts1[0][1][1])
+            self.assertNotIn("relayed_to_master", prompts1[0][1][1])
+
+            herdr2 = FakeHerdr()
+            ctl2 = FactoryController(
+                ledger=FactoryLedger(db_path=db_path),
+                herdr=herdr2,
+                prompts_dir=PROMPTS_DIR,
+                dry_run=False,
+                fleet_config=master_cfg,
+            )
+            with mock.patch("lib.controller.collect_fleet_snapshots", return_value=[snap_relayed]):
+                ctl2._poll_fleet_master(force=True)
+            prompts2 = [c for c in herdr2.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(prompts2, [])
+
+            snap_new_wake = deserialize_remote_snapshot(
+                "archlinux",
+                {
+                    "host": "archlinux",
+                    "role": "worker",
+                    "lanes": [],
+                    "releases": [],
+                    "open_alerts": [],
+                    "recent_events": [],
+                    "pending_ceo_packets": [
+                        {
+                            "event": "BLOCKED",
+                            "lane_id": "lane-2",
+                            "stage": "implement",
+                            "wake_key": "blk:2b",
+                        },
+                    ],
+                },
+            )
+            with mock.patch("lib.controller.collect_fleet_snapshots", return_value=[snap_new_wake]):
+                ctl2._poll_fleet_master(force=True)
+            prompts3 = [c for c in herdr2.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(len(prompts3), 1)
+            self.assertIn('"lane_id": "lane-2"', prompts3[0][1][1])
 
 
 if __name__ == "__main__":

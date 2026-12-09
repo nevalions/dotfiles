@@ -1388,9 +1388,18 @@ class HerdrAppBackend(HerdrBackend):
             if isinstance(terminals, list):
                 for item in terminals:
                     if isinstance(item, dict):
+                        state = str(item.get("state") or "").strip().lower()
+                        if state in ("finished", "exited", "dead"):
+                            continue
                         addr = item.get("address")
-                        if isinstance(addr, str) and addr:
-                            return addr
+                        if not isinstance(addr, str) or not addr:
+                            continue
+                        if self.machine is None:
+                            if "/" in addr:
+                                continue
+                        elif not addr.startswith(f"{self.machine}/"):
+                            continue
+                        return addr
         except HerdrError:
             pass
         return target

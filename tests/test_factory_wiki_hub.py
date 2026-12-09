@@ -36,6 +36,41 @@ from lib.wiki_hub import (  # noqa: E402
     validate_wiki_delta,
 )
 
+_TEST_ENV_TMPDIR: tempfile.TemporaryDirectory[str] | None = None
+_TEST_ENV_PATCH: mock._patch_dict | None = None
+
+
+def setUpModule() -> None:
+    global _TEST_ENV_TMPDIR, _TEST_ENV_PATCH
+    _TEST_ENV_TMPDIR = tempfile.TemporaryDirectory(prefix="factory-wiki-env-")
+    base = Path(_TEST_ENV_TMPDIR.name)
+    overrides = {
+        "FACTORY_FLEET_CONFIG": str(base / "fleet.json"),
+        "FACTORY_PROACTIVE_CONFIG": str(base / "proactive.json"),
+        "FACTORY_KUBE_WATCH_CONFIG": str(base / "kube-watch.json"),
+        "FACTORY_WIKI_CONFIG": str(base / "wiki.json"),
+        "FACTORY_EXPERIMENTS_CONFIG": str(base / "experiments.json"),
+    }
+    _TEST_ENV_PATCH = mock.patch.dict(os.environ, overrides)
+    _TEST_ENV_PATCH.start()
+    for key in (
+        "FACTORY_FLEET_ROLE",
+        "FACTORY_MASTER",
+        "FACTORY_PROACTIVE_ENABLED",
+        "FACTORY_KUBE_WATCH_ENABLED",
+    ):
+        os.environ.pop(key, None)
+
+
+def tearDownModule() -> None:
+    global _TEST_ENV_TMPDIR, _TEST_ENV_PATCH
+    if _TEST_ENV_PATCH is not None:
+        _TEST_ENV_PATCH.stop()
+        _TEST_ENV_PATCH = None
+    if _TEST_ENV_TMPDIR is not None:
+        _TEST_ENV_TMPDIR.cleanup()
+        _TEST_ENV_TMPDIR = None
+
 
 def _git(args: list[str], cwd: Path | None = None) -> str:
     cmd = ["git"]
@@ -393,12 +428,21 @@ class TestFactoryWikiHub(unittest.TestCase):
 
             write_json(factory_dir(lane1.worktree_path) / "wiki_delta.json", _sample_delta(1, lane_id=lane1.lane_id))
             write_json(factory_dir(lane1.worktree_path) / "closeout.json", {"status": "done", "honcho": "ok", "wiki": "delta"})
-            with mock.patch("lib.controller.relay_wiki_delta_to_master", return_value=(False, "offline")):
+            with mock.patch("lib.controller.relay_wiki_delta_to_master", return_value=(False, "offline")) as dry_relay_mock:
                 ctl.process_all()
+            dry_relay_mock.assert_not_called()
 
             self.assertEqual(worker_ledger.get_lane(lane1.lane_id).status, "DONE")
             snap_dict = build_local_snapshot(worker_ledger, cfg=worker_cfg, include_beads=False)
             self.assertEqual(len(snap_dict["pending_wiki_deltas"]), 1)
+
+            ctl.dry_run = False
+            ctl.herdr.dry_run = False
+            with mock.patch("lib.controller.relay_wiki_delta_to_master", return_value=(False, "offline")) as live_relay_mock:
+                tick_res = ctl.tick_wiki_hub(force=True)
+            live_relay_mock.assert_called_once()
+            self.assertEqual(tick_res["relayed"], 0)
+            self.assertEqual(tick_res["pending"], 1)
 
             master_ledger = FactoryLedger(db_path=base / "master.db")
             master_cfg = FleetConfig(
