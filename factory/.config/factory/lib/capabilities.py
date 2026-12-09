@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import json
 import os
 from pathlib import Path
 import shutil
@@ -80,6 +81,8 @@ class HostCapabilities:
     kube_watch_ready: dict[str, bool]
     min_free_ram_gb: float = DEFAULT_MIN_FREE_RAM_GB
     min_free_disk_gb: float = DEFAULT_MIN_FREE_DISK_GB
+    docker_daemon_ok: bool = True
+    docker_registry_auth: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -183,6 +186,89 @@ def list_kube_contexts(
     if proc.returncode != 0:
         return ()
     return tuple(line.strip() for line in (proc.stdout or "").splitlines() if line.strip())
+
+
+def probe_docker_daemon(
+    *,
+    docker_binary: str = "docker",
+    which_fn: Callable[[str], str | None] | None = None,
+    run_fn: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+) -> bool:
+    """Return True when the Docker CLI is installed and `docker info` reaches a daemon."""
+    finder = which_fn or shutil.which
+    if not finder(docker_binary):
+        return False
+    cmd = [docker_binary, "info", "--format", "{{.ServerVersion}}"]
+    try:
+        if run_fn is not None:
+            proc = run_fn(cmd, 3.0)
+        else:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _normalize_registry_host(entry: str) -> str:
+    raw = (entry or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        return (urlparse(raw).hostname or "").lower()
+    return raw.split("/", 1)[0].lower()
+
+
+def has_docker_registry_auth(
+    registry_host: str = "docker.butakov.su",
+    *,
+    docker_config_file: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when Docker config contains non-empty auth or helper config for `registry_host`."""
+    active_env = os.environ if env is None else env
+    if docker_config_file is not None:
+        cfg_path = docker_config_file
+    elif active_env.get("DOCKER_CONFIG", "").strip():
+        cfg_path = Path(active_env["DOCKER_CONFIG"]).expanduser() / "config.json"
+    else:
+        cfg_path = Path.home() / ".docker" / "config.json"
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, Mapping):
+        return False
+
+    target = _normalize_registry_host(registry_host)
+    creds_store = str(data.get("credsStore") or "").strip()
+    cred_helpers = data.get("credHelpers")
+    if isinstance(cred_helpers, Mapping):
+        for host_key, helper in cred_helpers.items():
+            if not str(helper or "").strip():
+                continue
+            if not target or _normalize_registry_host(str(host_key)) == target:
+                return True
+
+    auths = data.get("auths")
+    if isinstance(auths, Mapping):
+        for host_key, entry in auths.items():
+            if target and _normalize_registry_host(str(host_key)) != target:
+                continue
+            if not isinstance(entry, Mapping):
+                continue
+            if (
+                str(entry.get("auth") or "").strip()
+                or str(entry.get("identitytoken") or "").strip()
+                or creds_store
+            ):
+                return True
+    return False
 
 
 def _parse_remote_host_and_scheme(remote_url: str) -> tuple[str, str]:
@@ -346,12 +432,15 @@ def probe_host_capabilities(
     worktrees_dir: Path | None = None,
     kube_repo: Path | None = None,
     token_file: Path | None = None,
+    docker_config_file: Path | None = None,
     env: Mapping[str, str] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     hc_probe_fn: Callable[[str], bool] | None = None,
     ram_gb_fn: Callable[[], float | None] | None = None,
     disk_gb_fn: Callable[[Path | None], float | None] | None = None,
     kube_contexts_fn: Callable[[], Sequence[str]] | None = None,
+    docker_probe_fn: Callable[[], bool] | None = None,
+    docker_registry_auth_fn: Callable[[], bool] | None = None,
 ) -> HostCapabilities:
     """Probe local host runtime, tools, resources, and credentials for Master fallback."""
     finder = which_fn or shutil.which
@@ -361,6 +450,16 @@ def probe_host_capabilities(
     free_disk = disk_gb_fn(worktrees_dir) if disk_gb_fn is not None else read_free_disk_gb(worktrees_dir)
     forgejo_ok = has_forgejo_token(token_file=token_file, env=env)
     contexts = tuple(kube_contexts_fn()) if kube_contexts_fn is not None else list_kube_contexts(which_fn=finder)
+    docker_ok = (
+        bool(docker_probe_fn())
+        if docker_probe_fn is not None
+        else (probe_docker_daemon(which_fn=finder) if tools.get("docker") else False)
+    )
+    docker_auth_ok = (
+        bool(docker_registry_auth_fn())
+        if docker_registry_auth_fn is not None
+        else has_docker_registry_auth(docker_config_file=docker_config_file, env=env)
+    )
     cpu_count = os.cpu_count() or 1
 
     reasons: list[str] = []
@@ -396,6 +495,8 @@ def probe_host_capabilities(
         kube_watch_ready=kube_watch_ready,
         min_free_ram_gb=min_free_ram_gb,
         min_free_disk_gb=min_free_disk_gb,
+        docker_daemon_ok=docker_ok,
+        docker_registry_auth=docker_auth_ok,
     )
 
 
@@ -495,14 +596,21 @@ def check_repo_capability(
     missing_tools: list[str] = []
     for tool in req.get("required_tools") or ():
         tool_name = str(tool).strip()
-        if tool_name and not host_caps.tools.get(tool_name, False):
+        if not tool_name:
+            continue
+        if not host_caps.tools.get(tool_name, False):
             missing_tools.append(tool_name)
             reasons.append(f"missing_tool:{tool_name}")
+        elif tool_name == "docker" and not host_caps.docker_daemon_ok:
+            reasons.append("docker_daemon_unreachable")
 
-    if req.get("require_docker_unless_ci") and not policy.has_ci and not host_caps.tools.get("docker", False):
-        if "docker" not in missing_tools:
-            missing_tools.append("docker")
-        reasons.append("missing_tool:docker")
+    if req.get("require_docker_unless_ci") and not policy.has_ci:
+        if not host_caps.tools.get("docker", False):
+            if "docker" not in missing_tools:
+                missing_tools.append("docker")
+            reasons.append("missing_tool:docker")
+        elif not host_caps.docker_daemon_ok:
+            reasons.append("docker_daemon_unreachable")
 
     deduped_reasons = tuple(dict.fromkeys(reasons))
     return RepoCapability(
@@ -582,7 +690,7 @@ def format_capabilities_text(
     lines = [
         f"Host: {host_caps.host_name}  |  Status: {status}",
         f"Resources: {host_caps.cpu_count} vCPU, RAM avail {ram_str} (min {host_caps.min_free_ram_gb:.1f}), Disk free {disk_str} (min {host_caps.min_free_disk_gb:.1f})",
-        f"Runtime: hc={'ok' if host_caps.hc_reachable else 'unreachable'}, forgejo_token={'yes' if host_caps.forgejo_token_present else 'no'}, kube_contexts={','.join(host_caps.kube_contexts) or 'none'}",
+        f"Runtime: hc={'ok' if host_caps.hc_reachable else 'unreachable'}, docker_daemon={'ok' if host_caps.docker_daemon_ok else 'no'}, harbor_auth={'yes' if host_caps.docker_registry_auth else 'no'}, forgejo_token={'yes' if host_caps.forgejo_token_present else 'no'}, kube_contexts={','.join(host_caps.kube_contexts) or 'none'}",
         f"Kube-Watch readiness: {kw_str}",
         f"Tools present: {', '.join(present_tools) or 'none'}",
         f"Tools missing: {', '.join(missing_tools) or 'none'}",

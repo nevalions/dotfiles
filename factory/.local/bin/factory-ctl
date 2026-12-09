@@ -2459,6 +2459,8 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 "capable": host_caps.capable,
                 "reasons": list(host_caps.reasons),
                 "hc_reachable": host_caps.hc_reachable,
+                "docker_daemon_ok": host_caps.docker_daemon_ok,
+                "docker_registry_auth": host_caps.docker_registry_auth,
                 "free_ram_gb": host_caps.free_ram_gb,
                 "free_disk_gb": host_caps.free_disk_gb,
                 "forgejo_token_present": host_caps.forgejo_token_present,

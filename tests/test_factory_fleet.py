@@ -36,6 +36,9 @@ from lib.capabilities import (  # noqa: E402
     HostCapabilities,
     RepoCapability,
     check_repo_capability,
+    format_capabilities_text,
+    has_docker_registry_auth,
+    probe_docker_daemon,
     probe_host_capabilities,
 )
 from lib.controller import FactoryController  # noqa: E402
@@ -1901,10 +1904,14 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
             ram_gb_fn=lambda: 8.5,
             disk_gb_fn=lambda _p: 45.0,
             kube_contexts_fn=lambda: ("bay", "vas"),
+            docker_probe_fn=lambda: True,
+            docker_registry_auth_fn=lambda: True,
         )
         self.assertTrue(ready.capable)
         self.assertEqual(ready.reasons, ())
         self.assertTrue(ready.hc_reachable)
+        self.assertTrue(ready.docker_daemon_ok)
+        self.assertTrue(ready.docker_registry_auth)
         self.assertTrue(ready.forgejo_token_present)
         self.assertEqual(ready.kube_contexts, ("bay", "vas"))
         self.assertEqual(ready.kube_watch_ready, {"alerts": True, "renovate": True, "cves": True})
@@ -1920,8 +1927,12 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
             ram_gb_fn=lambda: 1.5,
             disk_gb_fn=lambda _p: 4.0,
             kube_contexts_fn=lambda: (),
+            docker_probe_fn=lambda: False,
+            docker_registry_auth_fn=lambda: False,
         )
         self.assertFalse(blocked.capable)
+        self.assertFalse(blocked.docker_daemon_ok)
+        self.assertFalse(blocked.docker_registry_auth)
         self.assertIn("missing_tool:agy", blocked.reasons)
         self.assertIn("missing_tool:bd", blocked.reasons)
         self.assertIn("hc_unreachable", blocked.reasons)
@@ -1940,9 +1951,90 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
             ram_gb_fn=lambda: 8.0,
             disk_gb_fn=lambda _p: 50.0,
             kube_contexts_fn=lambda: ("bay",),
+            docker_probe_fn=lambda: False,
+            docker_registry_auth_fn=lambda: False,
         )
         self.assertTrue(partial.capable)
+        self.assertTrue(partial.tools["docker"])
+        self.assertFalse(partial.docker_daemon_ok)
+        self.assertFalse(partial.docker_registry_auth)
         self.assertEqual(partial.kube_watch_ready, {"alerts": True, "renovate": False, "cves": False})
+
+    def test_docker_daemon_and_harbor_auth_probes(self) -> None:
+        self.assertFalse(probe_docker_daemon(which_fn=lambda _bin: None))
+        self.assertTrue(
+            probe_docker_daemon(
+                which_fn=lambda _bin: "/usr/bin/docker",
+                run_fn=lambda _cmd, _t: subprocess.CompletedProcess([], 0, stdout="29.1.3\n", stderr=""),
+            )
+        )
+        self.assertFalse(
+            probe_docker_daemon(
+                which_fn=lambda _bin: "/usr/bin/docker",
+                run_fn=lambda _cmd, _t: subprocess.CompletedProcess([], 1, stdout="", stderr="permission denied"),
+            )
+        )
+
+        def _raise_timeout(_cmd, _t):
+            raise subprocess.TimeoutExpired(cmd=["docker"], timeout=3.0)
+
+        self.assertFalse(
+            probe_docker_daemon(
+                which_fn=lambda _bin: "/usr/bin/docker",
+                run_fn=_raise_timeout,
+            )
+        )
+
+        missing_cfg = self.tmp_path / "missing-docker.json"
+        self.assertFalse(has_docker_registry_auth(docker_config_file=missing_cfg))
+
+        empty_cfg = self.tmp_path / "empty-docker.json"
+        empty_cfg.write_text(json.dumps({"auths": {"https://docker.butakov.su/": {}}}), encoding="utf-8")
+        self.assertFalse(has_docker_registry_auth(docker_config_file=empty_cfg))
+
+        valid_cfg = self.tmp_path / "valid-docker.json"
+        valid_cfg.write_text(
+            json.dumps({"auths": {"docker.butakov.su": {"auth": "dXNlcjpwYXNz"}}}),
+            encoding="utf-8",
+        )
+        self.assertTrue(has_docker_registry_auth(docker_config_file=valid_cfg))
+
+        docker_dir = self.tmp_path / "docker-env"
+        docker_dir.mkdir(parents=True, exist_ok=True)
+        (docker_dir / "config.json").write_text(
+            json.dumps({"credHelpers": {"docker.butakov.su": "secretservice"}}),
+            encoding="utf-8",
+        )
+        self.assertTrue(has_docker_registry_auth(env={"DOCKER_CONFIG": str(docker_dir)}))
+
+        host_no_daemon = self._host_caps(tool_overrides={"docker": True})
+        host_no_daemon = HostCapabilities(**{**host_no_daemon.to_dict(), "docker_daemon_ok": False, "docker_registry_auth": False})
+        ci_repo = self._make_git_repo(
+            "ci-images-daemon-down",
+            with_beads=True,
+            remote_url="https://forgejo.example/linroot/ci-images.git",
+        )
+        ci_blocked = check_repo_capability(
+            ci_repo,
+            host_no_daemon,
+            policy_resolver=lambda p: RepoPolicy(
+                repo_root=str(p),
+                repo_name="ci-images",
+                default_branch="main",
+                delivery_style="pr_ci",
+                has_ci=False,
+                has_ship_script=False,
+            ),
+            git_auth_fn=lambda _p, _u, _tok: (True, ""),
+        )
+        self.assertFalse(ci_blocked.capable)
+        self.assertIn("docker_daemon_unreachable", ci_blocked.reasons)
+        self.assertNotIn("missing_tool:docker", ci_blocked.reasons)
+
+        rendered = format_capabilities_text(host_no_daemon, [ci_blocked])
+        self.assertIn("docker_daemon=no", rendered)
+        self.assertIn("harbor_auth=no", rendered)
+        self.assertIn("docker_daemon_unreachable", rendered)
 
     def test_check_repo_capability_dotfiles_kube_ci_images(self) -> None:
         dotfiles_no_beads = self._make_git_repo(
