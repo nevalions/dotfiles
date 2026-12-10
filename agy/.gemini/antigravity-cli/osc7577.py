@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 from typing import Any, Mapping, Sequence
@@ -64,6 +65,29 @@ def _sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _mac_hex(body: str, token: str) -> str:
+    """MAC framing: sha256(f'{body}:{token}') to stay protocol-compatible with
+
+    factory/lib/osc7577.py and herdr-core. NOTE: this is secret-suffix SHA-256,
+    not a true HMAC; switching to HMAC requires a coordinated herdr-core change.
+    """
+    return hashlib.sha256(f"{body}:{token}".encode("utf-8")).hexdigest()
+
+
+def _secure_state_dir(path: Path) -> Path:
+    """Create and validate an owner-only (0700), non-symlink state directory."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise OSError(f"state directory {path} must be owner-owned and not a symlink")
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        os.chmod(path, 0o700)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700:
+            raise OSError(f"state directory {path} must have mode 0700")
+    return path
+
+
 def _is_valid_pty_path(path: str) -> bool:
     if not path or path in {"/dev/ptmx", "/dev/tty"}:
         return False
@@ -96,7 +120,7 @@ def build_osc7577_report(
         encoded_cwd = base64.b64encode(cwd.encode("utf-8")).decode("ascii")
         parts.append(f"cwd={encoded_cwd}")
     body = ":".join(parts)
-    mac = _sha256_hex(f"{body}:{token}")
+    mac = _mac_hex(body, token)
     return f"\x1b]7577;{body}:mac={mac}\x1b\\"
 
 
@@ -113,7 +137,7 @@ def build_osc7577_clear(
         raise ValueError("token must be non-empty")
     ts = int(time.time()) if timestamp is None else int(timestamp)
     body = f"pid={int(pid)}:time={ts}:clear"
-    mac = _sha256_hex(f"{body}:{token}")
+    mac = _mac_hex(body, token)
     return f"\x1b]7577;{body}:mac={mac}\x1b\\"
 
 
@@ -372,7 +396,7 @@ def _write_dedup_state(
 ) -> None:
     state_file = state_dir / f"{agy_pid}.json"
     try:
-        state_dir.mkdir(parents=True, exist_ok=True)
+        _secure_state_dir(state_dir)
         tmp_file = state_dir / f"{agy_pid}.json.tmp.{os.getpid()}"
         tmp_file.write_text(
             json.dumps(
@@ -442,12 +466,14 @@ def emit_for_agy(
         cwd = _extract_payload_cwd(payload) or info.get("cwd")
         now_ts = time.time() if now is None else float(now)
         runtime_dir = env_map.get("XDG_RUNTIME_DIR")
-        default_state_dir = (
-            Path(runtime_dir) / "agy-osc7577"
-            if runtime_dir
-            else Path("/tmp") / f"agy-osc7577-{os.getuid()}"
-        )
-        dedup_dir = state_dir or default_state_dir
+        if state_dir is not None:
+            dedup_dir = Path(state_dir)
+        elif runtime_dir:
+            dedup_dir = Path(runtime_dir) / "agy-osc7577"
+        else:
+            dedup_dir = Path("/tmp") / f"agy-osc7577-{os.getuid()}"
+        if state_dir is None:
+            _secure_state_dir(dedup_dir)
         skip, token_digest, report_digest = _check_dedup(
             dedup_dir, agy_pid, token, resume_argv, cwd, now_ts
         )

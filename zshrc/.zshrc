@@ -420,9 +420,6 @@ if command -v direnv >/dev/null 2>&1; then
   eval "$(direnv hook zsh)"
 fi
 
-# Claude Code MCP env vars
-[[ -f ~/.env.claude ]] && source ~/.env.claude
-
 # Per-machine overrides that must not live in this repo. This repo is public,
 # so anything naming internal infrastructure belongs here instead -- e.g.
 # ATUIN_SYNC_ADDRESS, which points at the self-hosted sync server on the mesh.
@@ -487,8 +484,10 @@ if [ -f "$HOME/.env.claude" ]; then
   set +a
 fi
 
-export _ZO_DOCTOR=0
-eval "$(zoxide init --cmd cd zsh)"
+if command -v zoxide >/dev/null 2>&1; then
+  export _ZO_DOCTOR=0
+  eval "$(zoxide init --cmd cd zsh)"
+fi
 
 # bun completions
 [ -s "/home/linroot/.bun/_bun" ] && source "/home/linroot/.bun/_bun"

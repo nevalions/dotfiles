@@ -350,6 +350,45 @@ class BrokerTests(unittest.TestCase):
                         http_thread.join(timeout=2)
 
 
+    def test_deeply_nested_request_does_not_kill_broker(self):
+        scope = dict(workspace_id='w', peer_id='pi-coordinator', target_peer_id='kube-lvl47', session_id='test', task='test')
+        driver = (
+            'import sys, subprocess\n'
+            'assert sys.stdin.buffer.read(6) == b"start\\n"\n'
+            'deep = b"[" * 10000 + b"]" * 10000 + b"\\n"\n'
+            'good = b\'{"id": 9, "method": "tools/call", "params": {"name": "get_grant", "arguments": {}}}\\n\'\n'
+            'subprocess.run(sys.argv[1:], input=deep, check=True)\n'
+            'out = subprocess.run(sys.argv[1:], input=good, stdout=subprocess.PIPE, check=True)\n'
+            'sys.stdout.buffer.write(out.stdout)\n'
+            'sys.stdout.buffer.flush()\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as server:
+            path = tmp + '/rpc'
+            server.bind(path)
+            server.listen()
+            server.settimeout(2)
+            with subprocess.Popen(
+                [sys.executable, '-c', driver, sys.executable, '-I', str(DIR / 'broker.py'), path, 'test'],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            ) as coordinator:
+                def bind(sid):
+                    self.assertEqual(sid, scope['session_id'])
+                    return scope, None
+
+                thread = threading.Thread(target=broker.serve, args=(server, coordinator, bind), daemon=True)
+                thread.start()
+                coordinator.stdin.write(b'start\n')
+                coordinator.stdin.flush()
+                reply = json.loads(coordinator.stdout.readline())
+                self.assertEqual(reply['id'], 9)
+                self.assertFalse(reply['result'].get('isError'))
+                self.assertIn('pi-coordinator', reply['result']['content'][0]['text'])
+                coordinator.stdin.close()
+                self.assertEqual(coordinator.wait(timeout=5), 0)
+                thread.join(timeout=3)
+
+
 class LauncherTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

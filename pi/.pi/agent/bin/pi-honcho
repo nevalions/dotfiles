@@ -42,8 +42,8 @@ case "${1-}" in
   /*) PI_HONCHO_PUBLISH_GRANT=$1; shift ;;
   *) printf '%s\n' 'pi-honcho: supply an absolute grant path.' >&2; exit 2 ;;
 esac
-if [ ! -r "$PI_HONCHO_PUBLISH_GRANT" ]; then
-  printf '%s\n' 'pi-honcho: grant file is missing or unreadable.' >&2
+if [ -L "$PI_HONCHO_PUBLISH_GRANT" ] || [ ! -f "$PI_HONCHO_PUBLISH_GRANT" ] || [ ! -r "$PI_HONCHO_PUBLISH_GRANT" ]; then
+  printf '%s\n' 'pi-honcho: grant file must be a readable regular file.' >&2
   exit 1
 fi
 unset PI_HONCHO_BATCH_MANIFEST

@@ -116,10 +116,10 @@ def main():
     stow_check = [*stow_base, "--no-folding", "--ignore", r"^\.codex/agents(?:/|$)", "codex"] if managed_agents_link else stow
     agents_stow = [*stow_base, "--ignore", r"^(?!\.codex(?:$|/agents(?:$|/)))"]
     skills_stow = [*stow_base, "codex-skills"]
-    if live.is_symlink() and live.resolve() != source:
+    if live.is_symlink() and live.resolve() != source.resolve():
         parser.error("Existing config.toml is managed by a different symlink; resolve it before installing.")
     recover_generated = False
-    if source.exists() and (not live.is_symlink() or live.resolve() != source):
+    if source.exists() and (not live.is_symlink() or live.resolve() != source.resolve()):
         if source.read_text() != output:
             if not args.recover_generated_config:
                 parser.error("Generated config belongs to another target or is stale; use a separate dotfiles checkout for another target. For this target, use --recover-generated-config to back up the generated config and regenerate it from the existing regular live config.")

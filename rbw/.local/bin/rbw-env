@@ -8,6 +8,9 @@
 #   VAR='item'/user     password of the item with that username (when names repeat)
 #   VAR='item':field    a custom field / note ("notes" gives the notes)
 #
+# Item names containing ':' or '/' are ambiguous with the /user and :field
+# suffixes and are rejected rather than guessed at.
+#
 # Example:
 #   rbw-env HARBOR_PASS='Harbor admin' -- sh -c 'docker login docker.butakov.su -u admin --password-stdin <<<"$HARBOR_PASS"'
 #   rbw-env GITHUB_TOKEN='GitHub token (version-checker)' -- gh api user
@@ -23,15 +26,32 @@ done
 [ $# -gt 0 ] || { echo "rbw-env: no command after --" >&2; exit 2; }
 for a in "${assigns[@]}"; do
   var=${a%%=*}; spec=${a#*=}; field=""; user=""
+  if ! [[ "$var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    echo "rbw-env: invalid variable name: $var" >&2
+    exit 2
+  fi
+  if [ -z "$spec" ]; then
+    echo "rbw-env: empty item spec for $var" >&2
+    exit 2
+  fi
   case "$spec" in
-    *:*) field=${spec##*:}; spec=${spec%:*} ;;
+    *:*) field=${spec##*:}; spec=${spec%:*}; [ -n "$field" ] || { echo "rbw-env: empty field in spec for $var" >&2; exit 2; } ;;
   esac
   case "$spec" in
-    */*) user=${spec##*/}; spec=${spec%/*} ;;
+    */*) user=${spec##*/}; spec=${spec%/*}; [ -n "$user" ] || { echo "rbw-env: empty user in spec for $var" >&2; exit 2; } ;;
   esac
+  case "$spec" in
+    *:*|*/*) echo "rbw-env: ambiguous item spec for $var (item name contains ':' or '/')" >&2; exit 2 ;;
+  esac
+  [ -n "$spec" ] || { echo "rbw-env: empty item name for $var" >&2; exit 2; }
   args=(get "$spec")
   [ -n "$user" ] && args+=("$user")
   [ -n "$field" ] && args+=(--field "$field")
-  export "$var"="$(rbw "${args[@]}")"
+  value=$(rbw "${args[@]}") || exit $?
+  if [ -z "$value" ]; then
+    echo "rbw-env: rbw returned an empty secret for $var" >&2
+    exit 1
+  fi
+  export "$var"="$value"
 done
 exec "$@"

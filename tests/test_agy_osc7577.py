@@ -1,10 +1,12 @@
 import base64
 import hashlib
+import hmac
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
@@ -260,6 +262,67 @@ class AgyOsc7577Tests(unittest.TestCase):
             rc = statusline.main()
         self.assertEqual(rc, 0)
         self.assertEqual(stdout.getvalue(), "demo | Gemini 4 | [▓▓░░░░░░░░] 20k/100k")
+
+    def test_mac_is_secret_suffix_sha256_for_protocol_compat(self):
+        token = "secret-token-123"
+        seq = osc7577.build_osc7577_clear(4242, token, timestamp=1700000000)
+        inner = seq[len("\x1b]7577;") : -len("\x1b\\")]
+        body, mac = inner.rsplit(":mac=", 1)
+        self.assertEqual(mac, hashlib.sha256(f"{body}:{token}".encode("utf-8")).hexdigest())
+        self.assertNotEqual(mac, hmac.new(token.encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest())
+
+
+class AgyOsc7577StateDirTests(unittest.TestCase):
+    def test_secure_state_dir_creates_owner_only_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state"
+            result = osc7577._secure_state_dir(path)
+            self.assertEqual(result, path)
+            info = path.lstat()
+            self.assertTrue(stat.S_ISDIR(info.st_mode))
+            self.assertEqual(info.st_uid, os.getuid())
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
+
+    def test_secure_state_dir_accepts_existing_0700_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state"
+            path.mkdir(mode=0o700)
+            self.assertEqual(osc7577._secure_state_dir(path), path)
+
+    def test_secure_state_dir_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir(mode=0o700)
+            link = Path(tmp) / "state"
+            link.symlink_to(real, target_is_directory=True)
+            with self.assertRaises(OSError):
+                osc7577._secure_state_dir(link)
+
+    def test_secure_state_dir_tightens_owner_0755_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state"
+            path.mkdir(mode=0o755)
+            result = osc7577._secure_state_dir(path)
+            self.assertEqual(result, path)
+            self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o700)
+
+    def test_secure_state_dir_rejects_foreign_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state"
+            path.mkdir(mode=0o700)
+            with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+                with self.assertRaises(OSError):
+                    osc7577._secure_state_dir(path)
+
+    def test_write_dedup_state_uses_secure_state_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir(mode=0o755)
+            with mock.patch.object(osc7577, "_secure_state_dir", wraps=osc7577._secure_state_dir) as secure_mock:
+                osc7577._write_dedup_state(state_dir, 1234, "td", "rd", 1700000000.0)
+            secure_mock.assert_called_once_with(state_dir)
+            self.assertTrue((state_dir / "1234.json").exists())
+            self.assertEqual(stat.S_IMODE(state_dir.lstat().st_mode), 0o700)
 
 
 if __name__ == "__main__":

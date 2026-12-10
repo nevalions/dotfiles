@@ -55,10 +55,23 @@ class RestTests(unittest.TestCase):
             path = Path(directory) / 'config.json'
             path.write_text(json.dumps({'environmentUrl': 'http://127.0.0.1:18000', 'hosts': {'pi': {
                 'workspace': 'hermes-personal', 'apiKey': 'fixture-key'}}}))
+            path.chmod(0o600)
             with patch('rest.subprocess.check_output') as vault:
                 self.assertEqual(resolve_connection(env={}, config_path=path),
                                  ('http://127.0.0.1:18000', 'fixture-key', 'hermes-personal'))
                 vault.assert_not_called()
+
+    def test_config_requires_owner_and_mode_0600(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            path.write_text(json.dumps({'environmentUrl': 'http://127.0.0.1:18000', 'hosts': {'pi': {
+                'workspace': 'hermes-personal', 'apiKey': 'fixture-key'}}}))
+            path.chmod(0o644)
+            with self.assertRaises(Denied):
+                resolve_connection(env={}, config_path=path)
+            path.chmod(0o600)
+            self.assertEqual(resolve_connection(env={}, config_path=path),
+                             ('http://127.0.0.1:18000', 'fixture-key', 'hermes-personal'))
 
     def test_publish_preparation_is_exact_metadata_only_and_idempotent(self):
         self.remote.prepare_session(self.scope)

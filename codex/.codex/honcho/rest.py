@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
@@ -52,7 +53,12 @@ def resolve_connection(env=None, config_path=None):
     env = os.environ if env is None else env
     path = Path(config_path or env.get('HONCHO_CONFIG_PATH') or Path.home() / '.honcho/config.json').expanduser()
     try:
-        data = json.loads(path.read_text()) if path.exists() else {}
+        data = {}
+        if path.exists():
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+                raise ValueError('Honcho config must be a regular file owned by you with mode 0600.')
+            data = json.loads(path.read_text())
         pi = data.get('hosts', {}).get('pi', {})
         if not isinstance(data, dict) or not isinstance(pi, dict):
             raise ValueError('invalid config')

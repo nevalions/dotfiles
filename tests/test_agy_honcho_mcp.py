@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 import importlib.util
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -30,8 +32,8 @@ class FakeHTTPResponse:
     def __init__(self, payload):
         self._raw = json.dumps(payload).encode("utf-8")
 
-    def read(self):
-        return self._raw
+    def read(self, size=-1):
+        return self._raw if size < 0 else self._raw[:size]
 
     def __enter__(self):
         return self
@@ -137,6 +139,7 @@ class TestAgyHonchoMcp(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            os.chmod(cfg, 0o600)
             with (
                 mock.patch.dict(
                     os.environ,
@@ -220,7 +223,6 @@ class TestAgyHonchoMcp(unittest.TestCase):
             mock.patch.object(self.mod, "_http_json", side_effect=fake_http),
         ):
             self.mod.handle_tool_call("honcho_profile", {"peer": "dotfiles"})
-            self.mod.handle_tool_call("honcho_profile", {"peer": "dotfiles", "card": ["fact 1"]})
             self.mod.handle_tool_call(
                 "honcho_context",
                 {"peer": "linroot", "search_query": "kube", "max_conclusions": 5},
@@ -232,34 +234,310 @@ class TestAgyHonchoMcp(unittest.TestCase):
             )
             self.mod.handle_tool_call("honcho_conclude", {"peer": "dotfiles", "conclusion": "uses stow"})
             self.mod.handle_tool_call("honcho_conclude", {"peer": "dotfiles", "list": True, "page": 2, "size": 10})
-            self.mod.handle_tool_call("honcho_conclude", {"delete_id": "conc-123"})
 
         self.assertEqual(calls[0][0:2], ("GET", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers/dotfiles/card"))
-        self.assertEqual(calls[1][0:2], ("PUT", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers/dotfiles/card"))
-        self.assertEqual(calls[1][3], {"peer_card": ["fact 1"]})
-        self.assertEqual(calls[2][0], "GET")
-        self.assertIn("/peers/linroot/context?", calls[2][1])
-        self.assertIn("search_query=kube", calls[2][1])
-        self.assertIn("max_conclusions=5", calls[2][1])
-        self.assertEqual(calls[3][0:2], ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers/linroot/search"))
-        self.assertEqual(calls[3][3], {"query": "tailnet", "limit": 7})
-        self.assertEqual(calls[4][0:2], ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers/linroot/chat"))
+        self.assertEqual(calls[1][0], "GET")
+        self.assertIn("/peers/linroot/context?", calls[1][1])
+        self.assertIn("search_query=kube", calls[1][1])
+        self.assertIn("max_conclusions=5", calls[1][1])
+        self.assertEqual(calls[2][0:2], ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers/linroot/search"))
+        self.assertEqual(calls[2][3], {"query": "tailnet", "limit": 7})
+        self.assertEqual(calls[3][0:2], ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers/linroot/chat"))
         self.assertEqual(
-            calls[4][3],
+            calls[3][3],
             {"query": "what changed?", "stream": False, "reasoning_level": "medium", "include_evidence": True},
         )
-        self.assertEqual(calls[5][0:2], ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers"))
-        self.assertEqual(calls[5][3], {"id": "antigravity"})
-        self.assertEqual(calls[6][0:2], ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers"))
-        self.assertEqual(calls[6][3], {"id": "dotfiles"})
-        self.assertEqual(calls[7][0:2], ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/conclusions"))
+        self.assertEqual(calls[4][0:2], ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/conclusions"))
         self.assertEqual(
-            calls[7][3],
+            calls[4][3],
             {"conclusions": [{"content": "uses stow", "observer_id": "antigravity", "observed_id": "dotfiles"}]},
         )
-        self.assertEqual(calls[8][0:2], ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/conclusions/list?page=2&size=10"))
-        self.assertEqual(calls[8][3], {"filters": {"observed_id": "dotfiles"}})
-        self.assertEqual(calls[9][0:2], ("DELETE", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/conclusions/conc-123"))
+        self.assertEqual(calls[5][0:2], ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/conclusions/list?page=2&size=10"))
+        self.assertEqual(calls[5][3], {"filters": {"observed_id": "dotfiles"}})
+
+        self.assertFalse(
+            any(m == "POST" and u == "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers" for m, u, _, _ in calls)
+        )
+
+    def test_delete_and_card_put_gated_off_by_default(self):
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "HONCHO_API_KEY": "tok-test",
+                    "HONCHO_BASE_URL": "http://100.64.0.16:18000",
+                    "HONCHO_WORKSPACE_ID": "hermes-personal",
+                    "HONCHO_PEER_ID": "linroot",
+                    "HONCHO_AI_PEER_ID": "antigravity",
+                    "HONCHO_ENABLE_DELETE": "",
+                    "HONCHO_ENABLE_CARD_PUT": "",
+                    "HONCHO_ALLOWED_PEERS": "",
+                },
+                clear=False,
+            ),
+            mock.patch.object(self.mod, "_http_json") as http_mock,
+        ):
+            with self.assertRaises(RuntimeError):
+                self.mod.handle_tool_call("honcho_profile", {"peer": "dotfiles", "card": ["fact 1"]})
+            with self.assertRaises(RuntimeError):
+                self.mod.handle_tool_call("honcho_conclude", {"delete_id": "conc-123"})
+            http_mock.assert_not_called()
+
+    def test_no_destructive_properties_in_tools_list_by_default(self):
+        with mock.patch.dict(os.environ, {"HONCHO_ENABLE_DELETE": "", "HONCHO_ENABLE_CARD_PUT": ""}, clear=False):
+            tools_resp = self.mod.handle_rpc_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+        tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
+        self.assertNotIn("delete_id", tools["honcho_conclude"]["inputSchema"]["properties"])
+        self.assertNotIn("card", tools["honcho_profile"]["inputSchema"]["properties"])
+
+    def test_destructive_tools_enabled_via_env(self):
+        calls = []
+
+        def fake_http(method, url, api_key, body=None, timeout=30.0):
+            calls.append((method, url, body))
+            return {"ok": True}
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "HONCHO_API_KEY": "tok-test",
+                    "HONCHO_BASE_URL": "http://100.64.0.16:18000",
+                    "HONCHO_WORKSPACE_ID": "hermes-personal",
+                    "HONCHO_PEER_ID": "linroot",
+                    "HONCHO_AI_PEER_ID": "antigravity",
+                    "HONCHO_ENABLE_DELETE": "1",
+                    "HONCHO_ENABLE_CARD_PUT": "1",
+                },
+                clear=False,
+            ),
+            mock.patch.object(self.mod, "_http_json", side_effect=fake_http),
+        ):
+            tools_resp = self.mod.handle_rpc_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+            tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
+            self.assertIn("delete_id", tools["honcho_conclude"]["inputSchema"]["properties"])
+            self.assertIn("card", tools["honcho_profile"]["inputSchema"]["properties"])
+
+            self.mod.handle_tool_call("honcho_profile", {"peer": "dotfiles", "card": ["fact 1"]})
+            self.mod.handle_tool_call("honcho_conclude", {"delete_id": "conc-123"})
+
+        self.assertEqual(calls[0][0:2], ("PUT", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers/dotfiles/card"))
+        self.assertEqual(calls[0][2], {"peer_card": ["fact 1"]})
+        self.assertEqual(calls[1][0:2], ("DELETE", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/conclusions/conc-123"))
+
+    def test_peer_restricted_to_grant(self):
+        calls = []
+
+        def fake_http(method, url, api_key, body=None, timeout=30.0):
+            calls.append((method, url, body))
+            return {"ok": True}
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "HONCHO_API_KEY": "tok-test",
+                    "HONCHO_BASE_URL": "http://100.64.0.16:18000",
+                    "HONCHO_WORKSPACE_ID": "hermes-personal",
+                    "HONCHO_PEER_ID": "linroot",
+                    "HONCHO_AI_PEER_ID": "antigravity",
+                    "HONCHO_ALLOWED_PEERS": "dotfiles,antigravity",
+                },
+                clear=False,
+            ),
+            mock.patch.object(self.mod, "_http_json", side_effect=fake_http),
+        ):
+            self.mod.handle_tool_call("honcho_context", {"peer": "dotfiles"})
+            self.mod.handle_tool_call("honcho_conclude", {"peer": "dotfiles", "observer": "antigravity", "conclusion": "ok"})
+
+            with self.assertRaises(RuntimeError):
+                self.mod.handle_tool_call("honcho_context", {"peer": "linroot"})
+            with self.assertRaises(RuntimeError):
+                self.mod.handle_tool_call("honcho_conclude", {"peer": "dotfiles", "observer": "intruder", "conclusion": "x"})
+
+        self.assertEqual(len(calls), 2)
+
+    def test_no_peer_auto_provisioning(self):
+        calls = []
+
+        def fake_http(method, url, api_key, body=None, timeout=30.0):
+            calls.append((method, url, body))
+            return {"ok": True}
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "HONCHO_API_KEY": "tok-test",
+                    "HONCHO_BASE_URL": "http://100.64.0.16:18000",
+                    "HONCHO_WORKSPACE_ID": "hermes-personal",
+                    "HONCHO_PEER_ID": "linroot",
+                    "HONCHO_AI_PEER_ID": "antigravity",
+                },
+                clear=False,
+            ),
+            mock.patch.object(self.mod, "_http_json", side_effect=fake_http),
+        ):
+            self.mod.handle_tool_call("honcho_conclude", {"peer": "dotfiles", "conclusion": "uses stow"})
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0:2], ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/conclusions"))
+        self.assertEqual(
+            calls[0][2],
+            {"conclusions": [{"content": "uses stow", "observer_id": "antigravity", "observed_id": "dotfiles"}]},
+        )
+
+    def test_honcho_config_owner_and_mode_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text(json.dumps({"apiKey": "tok-secret"}), encoding="utf-8")
+            os.chmod(cfg, 0o644)
+            with (
+                mock.patch.dict(os.environ, {"HONCHO_API_KEY": ""}, clear=False),
+                mock.patch.object(self.mod, "ENV_FILES", ()),
+                mock.patch.object(self.mod, "HONCHO_CONFIG_PATH", cfg),
+                mock.patch.object(self.mod, "_rbw_api_key", return_value=None),
+            ):
+                self.assertEqual(self.mod.resolve_settings()["api_key"], "")
+
+            os.chmod(cfg, 0o600)
+            with (
+                mock.patch.dict(os.environ, {"HONCHO_API_KEY": ""}, clear=False),
+                mock.patch.object(self.mod, "ENV_FILES", ()),
+                mock.patch.object(self.mod, "HONCHO_CONFIG_PATH", cfg),
+                mock.patch.object(self.mod, "_rbw_api_key", return_value=None),
+            ):
+                self.assertEqual(self.mod.resolve_settings()["api_key"], "tok-secret")
+
+    def test_base_url_allowlist(self):
+        allowed = [
+            "https://api.honcho.dev",
+            "http://localhost:18000",
+            "http://127.0.0.1:18000",
+            "http://[::1]:18000",
+            "http://100.64.0.16:18000",
+        ]
+        for url in allowed:
+            self.mod._validate_base_url(url)
+
+        denied = [
+            "",
+            "http://api.honcho.dev",
+            "http://100.64.0.17:18000",
+            "http://evil.example.com",
+            "https://user:pass@api.honcho.dev",
+            "https://api.honcho.dev/path?query=1",
+            "https://api.honcho.dev/#frag",
+        ]
+        for url in denied:
+            with self.assertRaises(RuntimeError, msg=url):
+                self.mod._validate_base_url(url)
+
+    def test_base_url_allowlist_enforced_on_tool_call(self):
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "HONCHO_API_KEY": "tok-test",
+                    "HONCHO_BASE_URL": "http://evil.example.com",
+                },
+                clear=False,
+            ),
+            mock.patch.object(self.mod, "ENV_FILES", ()),
+            mock.patch.object(self.mod, "HONCHO_CONFIG_PATH", Path("/nonexistent/honcho.json")),
+            mock.patch.object(self.mod, "_rbw_api_key", return_value=None),
+            mock.patch.object(self.mod, "_http_json") as http_mock,
+        ):
+            with self.assertRaises(RuntimeError):
+                self.mod.handle_tool_call("honcho_profile", {})
+            http_mock.assert_not_called()
+
+    def test_response_read_is_capped_at_1mib(self):
+        class OversizedResponse:
+            def read(self, size=-1):
+                return b"x" * (size if size >= 0 else self.limit + 1)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        response = OversizedResponse()
+        response.limit = self.mod.RESPONSE_LIMIT
+        fake_opener = mock.MagicMock()
+        fake_opener.open.return_value = response
+        with mock.patch.object(urllib.request, "build_opener", return_value=fake_opener):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.mod._http_json("GET", "http://100.64.0.16:18000/v3/workspaces", "tok-123")
+        self.assertIn("1 MiB", str(ctx.exception))
+
+    def test_response_read_is_capped_at_1mib_utf8_boundary(self):
+        payload_bytes = ("é" * (self.mod.RESPONSE_LIMIT // 2 + 10)).encode("utf-8")
+
+        class Utf8OversizedResponse:
+            def read(self, size=-1):
+                return payload_bytes[:size] if size >= 0 else payload_bytes
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        fake_opener = mock.MagicMock()
+        fake_opener.open.return_value = Utf8OversizedResponse()
+        with mock.patch.object(urllib.request, "build_opener", return_value=fake_opener):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.mod._http_json("GET", "https://api.honcho.dev/v3/workspaces", "tok-123")
+        self.assertIn("1 MiB", str(ctx.exception))
+
+    def test_http_error_details_are_sanitized(self):
+        body = json.dumps(
+            {
+                "detail": [
+                    {
+                        "loc": ["body", "conclusions", 0],
+                        "type": "value_error",
+                        "msg": "Content exceeds maximum embedding token limit of 2000 (got 5000 tokens)",
+                    },
+                    {"loc": ["leak"], "type": "value_error", "msg": "secret-abc-123"},
+                ]
+            }
+        ).encode("utf-8")
+        err = urllib.error.HTTPError(
+            "https://api.honcho.dev", 422, "Unprocessable Entity", {}, io.BytesIO(body)
+        )
+        fake_opener = mock.MagicMock()
+        fake_opener.open.side_effect = err
+        with mock.patch.object(urllib.request, "build_opener", return_value=fake_opener):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.mod._http_json("GET", "https://api.honcho.dev/v3/workspaces", "tok-123")
+        text = str(ctx.exception)
+        self.assertIn("HTTP 422", text)
+        self.assertIn("embedding token limit 2000, actual 5000 tokens", text)
+        self.assertNotIn("secret-abc-123", text)
+        self.assertNotIn("leak", text)
+
+    def test_http_error_non_validation_is_generic(self):
+        err = urllib.error.HTTPError(
+            "https://api.honcho.dev", 500, "Internal Server Error", {},
+            io.BytesIO(b"stacktrace secret-token-xyz"),
+        )
+        fake_opener = mock.MagicMock()
+        fake_opener.open.side_effect = err
+        with mock.patch.object(urllib.request, "build_opener", return_value=fake_opener):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.mod._http_json("GET", "https://api.honcho.dev/v3/workspaces", "tok-123")
+        text = str(ctx.exception)
+        self.assertIn("HTTP 500", text)
+        self.assertNotIn("secret-token-xyz", text)
+        self.assertNotIn("stacktrace", text)
+
+    def test_path_traversal_peer_rejected(self):
+        with mock.patch.dict(os.environ, {"HONCHO_API_KEY": "tok-test", "HONCHO_ALLOWED_PEERS": ""}, clear=False):
+            with self.assertRaises(ValueError):
+                self.mod.handle_tool_call("honcho_profile", {"peer": ".."})
 
     def test_peer_alias_resolution(self):
         calls = []

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import ipaddress
 import json
 import os
@@ -24,6 +25,9 @@ DEFAULT_BASE_URL = "http://100.64.0.16:18000"
 DEFAULT_WORKSPACE_ID = "hermes-personal"
 DEFAULT_PEER_ID = "linroot"
 DEFAULT_AI_PEER_ID = "antigravity"
+
+RESPONSE_LIMIT = 1024 * 1024
+VALIDATION_LIMIT = 65536
 
 ENV_FILES = (
     Path("~/.config/factory/.env"),
@@ -171,6 +175,8 @@ def _load_honcho_config(config_path: Path = HONCHO_CONFIG_PATH) -> dict[str, Any
         return {}
     if not stat.S_ISREG(st.st_mode):
         return {}
+    if st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+        return {}
     try:
         data = json.loads(expanded.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -301,6 +307,79 @@ def _should_bypass_proxy(url: str) -> bool:
     return isinstance(ip, ipaddress.IPv4Address) and ip in CGNAT_NETWORK
 
 
+def _validate_base_url(base_url: str) -> None:
+    """Reject any URL that would carry the bearer token off the allowlisted routes.
+
+    Mirrors codex/.codex/honcho/rest.py: only HTTPS, loopback HTTP, or the
+    fixed tailnet API route are permitted. Userinfo, query and fragment are
+    rejected outright so a polluted HONCHO_BASE_URL cannot exfiltrate the key.
+    """
+    parsed = urllib.parse.urlsplit(base_url)
+    if (
+        not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or not (
+            parsed.scheme == "https"
+            or base_url == DEFAULT_BASE_URL
+            or (parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"})
+        )
+    ):
+        raise RuntimeError(
+            "Honcho requires HTTPS, loopback HTTP, or the existing tailnet API route."
+        )
+
+
+def _validation_detail(error: urllib.error.HTTPError) -> str:
+    """Extract only safe, bounded validation-field messages from a 422 body."""
+    try:
+        raw = error.read(VALIDATION_LIMIT)
+        if len(raw) >= VALIDATION_LIMIT:
+            return ""
+        details = json.loads(raw).get("detail")
+        if not isinstance(details, list):
+            return ""
+        fields = {
+            "body", "conclusions", "content", "observer_id", "observed_id",
+            "session_id", "id", "metadata", "peers", "observe_me",
+            "observe_others", "configuration",
+        }
+        types = {
+            "value_error", "missing", "string_type", "string_too_long",
+            "string_too_short", "list_type", "dict_type", "bool_type",
+            "extra_forbidden", "string_pattern_mismatch", "too_long", "too_short",
+        }
+        messages = []
+        for item in details[:3]:
+            if not isinstance(item, dict):
+                continue
+            loc, kind = item.get("loc"), item.get("type")
+            if (
+                not isinstance(loc, list)
+                or not 1 <= len(loc) <= 8
+                or any(
+                    not (isinstance(part, str) and part in fields or type(part) is int and 0 <= part <= 100)
+                    for part in loc
+                )
+                or kind not in types
+            ):
+                continue
+            message = "validation failed"
+            match = re.fullmatch(
+                r"(?:Value error, )?Content exceeds maximum embedding token limit of "
+                r"([0-9]{1,9}) \(got ([0-9]{1,9}) tokens\)",
+                str(item.get("msg", "")),
+            )
+            if kind == "value_error" and loc == ["body", "conclusions", 0] and match:
+                message = f"embedding token limit {match[1]}, actual {match[2]} tokens"
+            messages.append(f'{".".join(map(str, loc))} ({kind}): {message}')
+        return "; ".join(messages)
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        return ""
+
+
 def _http_json(
     method: str,
     url: str,
@@ -318,20 +397,35 @@ def _http_json(
         headers["Content-Type"] = "application/json"
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(
+                newurl, code, f"Honcho client refused redirect ({code})", headers, fp
+            )
+
+    handlers: list[Any] = []
     if _should_bypass_proxy(url):
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        open_fn = opener.open
-    else:
-        open_fn = urllib.request.urlopen
+        handlers.append(urllib.request.ProxyHandler({}))
+    handlers.append(_NoRedirect())
+    opener = urllib.request.build_opener(*handlers)
 
     try:
-        with open_fn(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
+        with opener.open(req, timeout=timeout) as resp:
+            raw_bytes = resp.read(RESPONSE_LIMIT + 1)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Honcho HTTP {exc.code}: {detail}") from exc
+        detail = _validation_detail(exc) if exc.code == 422 else ""
+        suffix = f" Validation: {detail}." if detail else ""
+        raise RuntimeError(
+            f"Honcho request denied or failed (HTTP {exc.code}); "
+            f"no credential or transport fallback was attempted.{suffix}"
+        ) from None
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Honcho connection error: {exc.reason}") from exc
+
+    if len(raw_bytes) > RESPONSE_LIMIT:
+        raise RuntimeError("Honcho response exceeded the 1 MiB read limit.")
+    raw = raw_bytes.decode("utf-8")
 
     if not raw.strip():
         return {"ok": True}
@@ -371,10 +465,39 @@ def _resolve_peer(
     return raw
 
 
-def _ensure_peer(base_url: str, ws: str, peer_id: str, api_key: str) -> None:
-    """Ensure a peer exists in the workspace before creating conclusions."""
-    url = _build_url(base_url, f"/v3/workspaces/{ws}/peers")
-    _http_json("POST", url, api_key, {"id": peer_id})
+def _delete_enabled() -> bool:
+    """Return True only when the operator explicitly opted into conclusion deletion."""
+    return os.environ.get("HONCHO_ENABLE_DELETE", "").strip() == "1"
+
+
+def _card_put_enabled() -> bool:
+    """Return True only when the operator explicitly opted into profile card overwrites."""
+    return os.environ.get("HONCHO_ENABLE_CARD_PUT", "").strip() == "1"
+
+
+def _allowed_peers() -> frozenset[str] | None:
+    """Return the configured peer allowlist, or None when no allowlist is set."""
+    raw = os.environ.get("HONCHO_ALLOWED_PEERS", "").strip()
+    if not raw:
+        return None
+    return frozenset(p.strip() for p in raw.split(",") if p.strip())
+
+
+def _assert_peer_allowed(peer_id: str) -> None:
+    """Reject peer IDs outside the configured allowlist (no-op without one)."""
+    allowed = _allowed_peers()
+    if allowed is not None and peer_id not in allowed:
+        raise RuntimeError(
+            f"peer '{peer_id}' is not in the configured HONCHO_ALLOWED_PEERS allowlist"
+        )
+
+
+def _quote_segment(value: str, label: str = "identifier") -> str:
+    """Validate and URL-encode a single REST path segment, blocking traversal."""
+    cleaned = value.strip()
+    if not cleaned or cleaned in (".", "..") or "/" in cleaned or "\\" in cleaned:
+        raise ValueError(f"invalid {label}: {value!r}")
+    return urllib.parse.quote(cleaned, safe="")
 
 
 def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> Any:
@@ -389,16 +512,25 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> Any:
         )
 
     base = settings["base_url"]
-    ws = urllib.parse.quote(settings["workspace_id"], safe="")
+    _validate_base_url(base)
+    ws = _quote_segment(settings["workspace_id"], "workspace_id")
     observed_id = _resolve_peer(args.get("peer"), settings, default_key="peer_id")
-    peer = urllib.parse.quote(observed_id, safe="")
+    peer = _quote_segment(observed_id, "peer")
     target_arg = args.get("target")
     resolved_target = _resolve_peer(target_arg, settings) if isinstance(target_arg, str) and target_arg.strip() else None
+    _assert_peer_allowed(observed_id)
+    if resolved_target is not None:
+        _quote_segment(resolved_target, "target")
+        _assert_peer_allowed(resolved_target)
 
     if name == "honcho_profile":
         query = {"target": resolved_target}
         url = _build_url(base, f"/v3/workspaces/{ws}/peers/{peer}/card", query)
         if "card" in args and args["card"] is not None:
+            if not _card_put_enabled():
+                raise RuntimeError(
+                    "honcho_profile card updates are disabled; set HONCHO_ENABLE_CARD_PUT=1 to enable"
+                )
             return _http_json("PUT", url, api_key, {"peer_card": list(args["card"])})
         return _http_json("GET", url, api_key)
 
@@ -448,7 +580,11 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> Any:
     if name == "honcho_conclude":
         delete_id = args.get("delete_id")
         if isinstance(delete_id, str) and delete_id.strip():
-            cid = urllib.parse.quote(delete_id.strip(), safe="")
+            if not _delete_enabled():
+                raise RuntimeError(
+                    "honcho_conclude deletion is disabled; set HONCHO_ENABLE_DELETE=1 to enable"
+                )
+            cid = _quote_segment(delete_id, "delete_id")
             url = _build_url(base, f"/v3/workspaces/{ws}/conclusions/{cid}")
             return _http_json("DELETE", url, api_key)
 
@@ -461,8 +597,7 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> Any:
         if not isinstance(conclusion, str) or not conclusion.strip():
             raise ValueError("honcho_conclude requires 'conclusion', 'list=true', or 'delete_id'")
         observer_id = _resolve_peer(args.get("observer"), settings, default_key="ai_peer_id")
-        for peer_id in dict.fromkeys((observer_id, observed_id)):
-            _ensure_peer(base, ws, peer_id, api_key)
+        _assert_peer_allowed(observer_id)
         item: dict[str, Any] = {
             "content": conclusion.strip(),
             "observer_id": observer_id,
@@ -474,6 +609,25 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> Any:
         return _http_json("POST", url, api_key, {"conclusions": [item]})
 
     raise ValueError(f"Unknown tool: {name}")
+
+
+def _build_tools() -> list[dict[str, Any]]:
+    """Return the tool list with destructive tools gated off by default.
+
+    `delete_id` and card-`PUT` are opt-in via env; their schema properties are
+    only advertised when the corresponding grant is enabled. The call-time
+    guards in handle_tool_call remain as defense-in-depth.
+    """
+    tools = copy.deepcopy(TOOLS)
+    for tool in tools:
+        props = tool.get("inputSchema", {}).get("properties")
+        if not isinstance(props, dict):
+            continue
+        if tool.get("name") == "honcho_conclude" and not _delete_enabled():
+            props.pop("delete_id", None)
+        elif tool.get("name") == "honcho_profile" and not _card_put_enabled():
+            props.pop("card", None)
+    return tools
 
 
 def handle_rpc_request(msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -499,7 +653,7 @@ def handle_rpc_request(msg: dict[str, Any]) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _build_tools()}}
 
     if method == "tools/call":
         tool_name = params.get("name", "")

@@ -83,7 +83,7 @@ def serve(listener, coordinator, bind):
                         else:
                             reply['result'] = result
                         stream.write(json.dumps(reply).encode() + b'\n')
-            except (Denied, OSError, ValueError, TypeError, KeyError, AttributeError):
+            except (Denied, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
                 continue
             finally:
                 if remote is not None:
