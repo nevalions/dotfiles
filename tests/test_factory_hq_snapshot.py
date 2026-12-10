@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from typing import Any
+from unittest import mock
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[1]
 FACTORY_CFG = WORKTREE_ROOT / "factory/.config/factory"
@@ -537,6 +545,242 @@ class CollectHqSnapshotTests(unittest.TestCase):
         self.assertEqual(by_id["lane-stall"]["status_meta"]["label"], "Stalled")
         self.assertTrue(by_id["lane-stall"]["progress"]["is_stalled"])
         self.assertEqual(by_id["lane-ready"]["status_meta"]["label"], "Ready")
+
+
+def _load_factory_ctl_module() -> Any:
+    loader = importlib.machinery.SourceFileLoader("factory_ctl_hq_snapshot_under_test", str(FACTORY_CTL))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+class HqSnapshotSyncDecouplingTests(unittest.TestCase):
+    def _run_snapshot(self, sync_tokens: bool | None) -> dict[str, Any]:
+        cli = _load_factory_ctl_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            brain_dir = Path(tmp) / "brain"
+            brain_dir.mkdir()
+            cal_log = Path(tmp) / "calibration.jsonl"
+            cal_log.write_text("", encoding="utf-8")
+            db_path = Path(tmp) / "state.db"
+            args = argparse.Namespace(
+                db=str(db_path),
+                since="all",
+                no_stats=False,
+                no_skills=False,
+                no_agents=True,
+                local=True,
+                sync_tokens=sync_tokens,
+                pretty=False,
+                backend=None,
+                repo=None,
+                max_lanes=None,
+            )
+            fleet_cfg = mock.Mock()
+            fleet_cfg.is_worker.return_value = False
+            fleet_cfg.is_master.return_value = False
+            fleet_cfg.master = None
+
+            def fake_collect(**kwargs: Any) -> dict:
+                if kwargs.get("stats_with_fleet_fn") is not None:
+                    kwargs["stats_with_fleet_fn"](None, [], [])
+                if kwargs.get("skills_with_fleet_fn") is not None:
+                    kwargs["skills_with_fleet_fn"](None, [], [], [])
+                return {"schema": 1}
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(cli, "load_fleet_config", return_value=fleet_cfg),
+                mock.patch.object(cli, "load_gate_modes", return_value={}),
+                mock.patch.object(cli, "load_experiments_config", return_value=None),
+                mock.patch.object(cli, "DEFAULT_AGY_BRAIN_DIR", brain_dir),
+                mock.patch.object(cli, "DEFAULT_CALIBRATION_LOG", cal_log),
+                mock.patch.object(cli, "collect_hq_snapshot", side_effect=fake_collect),
+                mock.patch.object(cli, "compute_stats", return_value={}) as stats_spy,
+                mock.patch.object(cli, "compute_skills_report", return_value={}) as skills_report_spy,
+                mock.patch.object(cli, "sync_incremental_tokens") as tokens_spy,
+                mock.patch.object(cli, "sync_incremental_skills") as skills_spy,
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = cli.cmd_hq_snapshot(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["schema"], 1)
+            return {
+                "stats_spy": stats_spy,
+                "skills_report_spy": skills_report_spy,
+                "tokens_spy": tokens_spy,
+                "skills_spy": skills_spy,
+            }
+
+    def test_default_snapshot_is_read_only_even_with_brain_dir(self) -> None:
+        spies = self._run_snapshot(None)
+        spies["tokens_spy"].assert_not_called()
+        spies["skills_spy"].assert_not_called()
+        self.assertIs(spies["stats_spy"].call_args.kwargs["sync_tokens"], False)
+        skills_ledger = spies["skills_report_spy"].call_args.args[0]
+        self.assertTrue(skills_ledger.read_only)
+
+    def test_no_sync_tokens_flag_stays_read_only(self) -> None:
+        spies = self._run_snapshot(False)
+        spies["tokens_spy"].assert_not_called()
+        spies["skills_spy"].assert_not_called()
+        self.assertIs(spies["stats_spy"].call_args.kwargs["sync_tokens"], False)
+
+    def test_explicit_sync_tokens_opt_in_syncs(self) -> None:
+        spies = self._run_snapshot(True)
+        self.assertIs(spies["stats_spy"].call_args.kwargs["sync_tokens"], True)
+        spies["skills_spy"].assert_called_once()
+
+
+class WatchSyncOwnershipTests(unittest.TestCase):
+    def _run_watch(self, *, lock_fd: int | None, dry_run: bool, tick_offsets: list[float]) -> dict[str, Any]:
+        cli = _load_factory_ctl_module()
+        clock = {"t": 1000.0}
+        agents = [{"name": "ceo", "pane_id": "p-ceo"}]
+        ctl = mock.Mock()
+        ctl.dry_run = dry_run
+        ctl._fleet_snapshots = []
+        ctl.ledger.list_lanes.return_value = []
+        ctl.ledger.list_events.return_value = []
+        ctl.herdr.is_inside_herdr.return_value = True
+        ctl.herdr.agent_list.return_value = agents
+        hooks = {
+            "fetch_bead_detail_fn": lambda *_a: (None, None),
+            "agent_statuses_fn": lambda: {},
+            "ceo_status_fn": lambda: (False, ""),
+            "fleet_snapshots_fn": lambda: [],
+            "remote_release_action_fn": lambda *_a: "",
+            "remote_alert_action_fn": lambda *_a: "",
+            "max_lanes": 4,
+            "is_master": False,
+        }
+
+        def fake_tui(*_a: Any, **kwargs: Any) -> str:
+            tick = kwargs["watch_tick_fn"]
+            for offset in tick_offsets:
+                clock["t"] = 1000.0 + offset
+                tick()
+            return "quit"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "state.db"
+            ctl.ledger.db_path = db_path
+            args = argparse.Namespace(
+                once=False,
+                quiet=False,
+                interval=0.05,
+                sort="urgency",
+                filter="all",
+                backend=None,
+                db=str(db_path),
+                plain=False,
+                limit=None,
+                tab="lanes",
+            )
+            with (
+                mock.patch.object(cli, "_make_controller", return_value=ctl),
+                mock.patch.object(cli, "_make_hq_tui_hooks", return_value=hooks),
+                mock.patch.object(cli, "_herdr_agent_snapshot", return_value=({}, False, "")),
+                mock.patch.object(cli, "acquire_watch_lock", return_value=lock_fd),
+                mock.patch.object(cli, "release_watch_lock"),
+                mock.patch.object(cli, "_source_fingerprint", return_value="fp"),
+                mock.patch.object(cli, "emit_self_resume"),
+                mock.patch.object(cli, "clear_self_resume"),
+                mock.patch.object(cli, "run_hq_tui", side_effect=fake_tui),
+                mock.patch.object(cli, "sync_incremental_tokens") as tokens_spy,
+                mock.patch.object(cli, "sync_incremental_skills") as skills_spy,
+                mock.patch.object(cli.sys.stdout, "isatty", return_value=True),
+                mock.patch.object(cli.sys.stdin, "isatty", return_value=True),
+                mock.patch.object(cli.time, "time", side_effect=lambda: clock["t"]),
+            ):
+                rc = cli.cmd_watch(args)
+        self.assertEqual(rc, 0)
+        return {"ctl": ctl, "tokens_spy": tokens_spy, "skills_spy": skills_spy, "agents": agents}
+
+    def test_watch_lock_holder_syncs_at_most_once_per_interval(self) -> None:
+        res = self._run_watch(lock_fd=7, dry_run=False, tick_offsets=[0.0, 30.0, 70.0])
+        self.assertEqual(res["ctl"].process_all.call_count, 3)
+        self.assertEqual(res["tokens_spy"].call_count, 2)
+        self.assertEqual(res["skills_spy"].call_count, 2)
+        self.assertEqual(res["tokens_spy"].call_args.kwargs["herdr_agents"], res["agents"])
+        self.assertEqual(res["skills_spy"].call_args.kwargs["herdr_agents"], res["agents"])
+
+    def test_watch_without_lock_never_syncs(self) -> None:
+        res = self._run_watch(lock_fd=None, dry_run=False, tick_offsets=[0.0, 70.0, 200.0])
+        res["ctl"].process_all.assert_not_called()
+        res["tokens_spy"].assert_not_called()
+        res["skills_spy"].assert_not_called()
+
+    def test_dry_run_watch_never_syncs(self) -> None:
+        res = self._run_watch(lock_fd=7, dry_run=True, tick_offsets=[0.0, 70.0])
+        self.assertEqual(res["ctl"].process_all.call_count, 2)
+        res["tokens_spy"].assert_not_called()
+        res["skills_spy"].assert_not_called()
+
+
+class HqTuiReadOnlyTests(unittest.TestCase):
+    def test_run_hq_tui_render_path_never_syncs(self) -> None:
+        from lib import hq_tui
+
+        self.assertFalse(hasattr(hq_tui, "sync_incremental_skills"))
+
+        class FakeScreen:
+            def __init__(self) -> None:
+                self._polls = 0
+
+            def keypad(self, _flag: bool) -> None:
+                pass
+
+            def timeout(self, _ms: int) -> None:
+                pass
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return (24, 120)
+
+            def erase(self) -> None:
+                pass
+
+            def clear(self) -> None:
+                pass
+
+            def addnstr(self, _row: int, _col: int, _text: str, _n: int, _attr: int = 0) -> None:
+                pass
+
+            def refresh(self) -> None:
+                pass
+
+            def getch(self) -> int:
+                self._polls += 1
+                if self._polls >= 10:
+                    return ord("q")
+                time.sleep(0.05)
+                return -1
+
+        def _fake_wrapper(fn: Any) -> None:
+            fn(FakeScreen())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            with (
+                mock.patch.object(hq_tui.curses, "wrapper", side_effect=_fake_wrapper),
+                mock.patch.object(hq_tui.curses, "curs_set", side_effect=hq_tui.curses.error()),
+                mock.patch.object(hq_tui, "_init_color_attrs", return_value={}),
+                mock.patch.object(hq_tui, "compute_stats", return_value={}) as stats_spy,
+                mock.patch.object(hq_tui, "compute_skills_report", return_value={}),
+            ):
+                outcome = hq_tui.run_hq_tui(
+                    None,
+                    ledger_factory=lambda: ledger,
+                    sync_tokens="incremental",
+                    interval=0.05,
+                )
+            self.assertEqual(outcome, "quit")
+            self.assertGreaterEqual(stats_spy.call_count, 1)
+            for call in stats_spy.call_args_list:
+                self.assertIs(call.kwargs["sync_tokens"], False)
+            self.assertEqual(ledger.list_lanes(active_only=False), [])
 
 
 if __name__ == "__main__":

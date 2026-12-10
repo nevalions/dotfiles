@@ -191,7 +191,7 @@ for (const [name, snap] of Object.entries(snapshots)) {
     const { view, cx, sink } = await boot(snap, { spaces: [{ id: "sp-demo-1", tabs: [] }], panes: [{ pane: "pb-demo-1", tab: "t", status: "working", cwd: "/w/demo-1" }] });
     assert.ok(view.data, "snapshot loaded");
     assert.equal(view.error, null);
-    assert.deepEqual(sink.execs[0].args, ["hq-snapshot", "--since", "all"]);
+    assert.deepEqual(sink.execs[0].args, ["hq-snapshot", "--since", "all", "--no-sync-tokens"]);
     for (const tab of TABS) {
       view.tab = tab;
       view.expanded = new Set();
@@ -239,8 +239,10 @@ test("remote machine and custom command props are honoured", async () => {
   const { sink } = await boot(SNAPSHOT, { props: { machine: "bay" } });
   assert.equal(sink.execs[0].cmd, "factory-ctl");
   assert.equal(sink.execs[0].opts.on, "bay");
+  assert.deepEqual(sink.execs[0].args, ["hq-snapshot", "--since", "all", "--no-sync-tokens"]);
   const custom = await boot(SNAPSHOT, { props: { command: "/opt/fctl" } });
   assert.equal(custom.sink.execs[0].cmd, "/opt/fctl");
+  assert.ok(custom.sink.execs[0].args.includes("--no-sync-tokens"), "GUI polling never syncs tokens");
 });
 
 test("a failing snapshot surfaces the error without dropping old data", async () => {

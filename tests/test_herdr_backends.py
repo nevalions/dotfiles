@@ -113,6 +113,26 @@ def _sample_spaces() -> list[dict[str, Any]]:
     ]
 
 
+class _FakeEventProc:
+    def __init__(self, stdout: io.TextIOBase) -> None:
+        self.stdout = stdout
+        self.terminated = False
+        self.waited = False
+
+    def poll(self) -> int | None:
+        return 0 if self.terminated else None
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.waited = True
+        return 0
+
+    def kill(self) -> None:
+        self.terminated = True
+
+
 class TestDetectHerdrBackend(unittest.TestCase):
     def test_explicit_backend_overrides_everything(self) -> None:
         env = {"FACTORY_HERDR_BACKEND": "tui", "HERDR_ENV": "1", "HC_TERMINAL_ID": "t9"}
@@ -524,6 +544,42 @@ class TestHerdrAppBackend(unittest.TestCase):
         self.assertEqual(ran["terminal_id"], "t2")
         self.assertEqual(ran["command"], "echo hello")
         self.assertEqual(ran["result"], {"delivered": True})
+
+    def test_pane_split_cwd_sends_cd_best_effort(self) -> None:
+        def run_case(cwd: str | None, *, send_error: bool = False) -> tuple[dict[str, Any], list[list[str]]]:
+            calls: list[list[str]] = []
+
+            def fake_cli(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+                calls.append(argv)
+                if argv[:3] == ["herdr-app", "do", "pane.split"]:
+                    return {"pane": "p99", "terminal": "t99"}
+                if argv[:2] == ["hc", "send"]:
+                    if send_error:
+                        raise HerdrError("send failed", returncode=1, stderr="boom")
+                    return {"result": {"delivered": True}}
+                raise AssertionError(f"Unexpected argv: {argv}")
+
+            with mock.patch.object(herdr_backends, "run_cli", side_effect=fake_cli):
+                res = self.backend.pane_split("p1", direction="right", cwd=cwd)
+            return res, calls
+
+        res, calls = run_case("/tmp/wt")
+        self.assertEqual(res["pane_id"], "p99")
+        self.assertEqual(res["terminal_id"], "t99")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(json.loads(calls[0][3]), {"direction": "right", "pane": "p1"})
+        self.assertEqual(calls[1], ["hc", "send", "--json", "t99", "cd -- /tmp/wt"])
+
+        _, calls = run_case("/tmp/my worktree")
+        self.assertEqual(calls[1], ["hc", "send", "--json", "t99", "cd -- '/tmp/my worktree'"])
+
+        _, calls = run_case(None)
+        self.assertEqual(len(calls), 1)
+
+        res, calls = run_case("/tmp/wt", send_error=True)
+        self.assertEqual(res["pane_id"], "p99")
+        self.assertEqual(res["terminal_id"], "t99")
+        self.assertEqual(len(calls), 2)
 
     def test_agent_list_get_start_prompt_and_read(self) -> None:
         # agent_list skips bare shells (app=None, status=None, name=None) and enriches unnamed live agents from hc get
@@ -982,6 +1038,125 @@ class TestHerdrAppBackend(unittest.TestCase):
         )
         self.assertTrue(fake_proc.terminated)
         self.assertTrue(fake_proc.waited)
+
+    def test_subscribe_events_dynamic_targets_refresh_without_terminal_flag(self) -> None:
+        r_fd, w_fd = os.pipe()
+        reader = os.fdopen(r_fd, "r", encoding="utf-8")
+        writer = os.fdopen(w_fd, "w", encoding="utf-8")
+        fake_proc = _FakeEventProc(reader)
+        received: list[dict[str, Any]] = []
+        stop_event = threading.Event()
+        popen_cmd: list[str] = []
+        resolve_calls = 0
+
+        def pane_ids() -> list[str]:
+            nonlocal resolve_calls
+            resolve_calls += 1
+            return ["p1"] if resolve_calls == 1 else ["p1", "p2"]
+
+        def on_event(ev: dict[str, Any]) -> None:
+            received.append(ev)
+            if len(received) == 2:
+                stop_event.set()
+
+        def fake_popen(cmd: list[str], **kwargs: Any) -> _FakeEventProc:
+            popen_cmd.extend(cmd)
+            return fake_proc
+
+        writer.write(json.dumps({"terminal": "t1", "type": "status", "status": "working"}) + "\n")
+        writer.write(json.dumps({"terminal": "t3", "type": "status", "status": "idle"}) + "\n")
+        writer.write(json.dumps({"terminal": "t2", "type": "status", "status": "working"}) + "\n")
+        writer.flush()
+        writer.close()
+
+        with (
+            mock.patch.object(herdr_backends, "run_cli", return_value={"spaces": _sample_spaces()}),
+            mock.patch.object(herdr_backends.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(herdr_backends, "SUBSCRIBE_TARGET_REFRESH_S", 0.0),
+        ):
+            ok = self.backend.subscribe_events(pane_ids, on_event, stop_event)
+
+        self.assertTrue(ok)
+        self.assertEqual(popen_cmd, ["hc", "events", "--json"])
+        self.assertGreaterEqual(resolve_calls, 2)
+        self.assertEqual([ev["terminal"] for ev in received], ["t1", "t2"])
+        self.assertTrue(fake_proc.terminated)
+        self.assertTrue(fake_proc.waited)
+
+    def test_subscribe_events_static_single_pane_keeps_terminal_flag(self) -> None:
+        r_fd, w_fd = os.pipe()
+        reader = os.fdopen(r_fd, "r", encoding="utf-8")
+        writer = os.fdopen(w_fd, "w", encoding="utf-8")
+        fake_proc = _FakeEventProc(reader)
+        received: list[dict[str, Any]] = []
+        stop_event = threading.Event()
+        popen_cmd: list[str] = []
+
+        def on_event(ev: dict[str, Any]) -> None:
+            received.append(ev)
+            stop_event.set()
+
+        def fake_popen(cmd: list[str], **kwargs: Any) -> _FakeEventProc:
+            popen_cmd.extend(cmd)
+            return fake_proc
+
+        writer.write(json.dumps({"terminal": "t1", "type": "status", "status": "working"}) + "\n")
+        writer.flush()
+        writer.close()
+
+        with (
+            mock.patch.object(herdr_backends, "run_cli", return_value={"spaces": _sample_spaces()}),
+            mock.patch.object(herdr_backends.subprocess, "Popen", side_effect=fake_popen),
+        ):
+            ok = self.backend.subscribe_events(["p1"], on_event, stop_event)
+
+        self.assertTrue(ok)
+        self.assertEqual(popen_cmd, ["hc", "events", "--json", "--terminal", "t1"])
+        self.assertEqual(len(received), 1)
+
+    def test_factory_ctl_sub_loop_passes_callable_pane_ids(self) -> None:
+        cli = _load_factory_ctl_module()
+        subscribed: list[Any] = []
+
+        def fake_subscribe(pane_ids: Any, _on_event: Any, stop: threading.Event) -> bool:
+            subscribed.append(pane_ids)
+            stop.set()
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "state.db"
+            lane = mock.Mock(orch_pane="p1", brain_pane=None, build_pane=None)
+            ctl = mock.Mock()
+            ctl.dry_run = False
+            ctl.ledger.db_path = db_path
+            ctl.ledger.list_lanes.return_value = [lane]
+            ctl.ledger.list_events.return_value = []
+            ctl.herdr.is_inside_herdr.return_value = False
+            ctl.herdr.subscribe_events.side_effect = fake_subscribe
+            args = mock.Mock()
+            args.once = False
+            args.quiet = True
+            args.interval = 0.05
+            args.sort = "urgency"
+            args.filter = "all"
+            args.backend = None
+            args.db = str(db_path)
+            args.plain = True
+            with (
+                mock.patch.object(cli, "_make_controller", return_value=ctl),
+                mock.patch.object(cli, "acquire_watch_lock", return_value=7),
+                mock.patch.object(cli, "release_watch_lock"),
+                mock.patch.object(cli, "_source_fingerprint", return_value="fp"),
+                mock.patch.object(cli, "emit_self_resume"),
+                mock.patch.object(cli, "clear_self_resume"),
+                mock.patch.object(cli.sys.stdout, "isatty", return_value=False),
+            ):
+                rc = cli.cmd_watch(args)
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(subscribed)
+        self.assertTrue(callable(subscribed[0]))
+        self.assertEqual(subscribed[0](), ["p1"])
 
 
 class TestHerdrClientFacadeAndIntegration(unittest.TestCase):

@@ -176,6 +176,7 @@ from lib.wiki_hub import (  # noqa: E402
 
 STATUS_ICON = {"in_progress": "◐", "open": "○", "blocked": "●"}
 NEW_BEAD_KEY = "__new__"
+HQ_SYNC_INTERVAL_S = 60.0
 
 
 def _make_herdr_client(*, dry_run: bool = False, backend: str | None = None) -> HerdrClient:
@@ -510,33 +511,36 @@ def cmd_watch(args: argparse.Namespace) -> int:
         event_pending.set()
         wake.set()
 
+    def _current_panes() -> list[str]:
+        panes: list[str] = []
+        for ln in ctl.ledger.list_lanes(active_only=True):
+            for pid in (ln.orch_pane, ln.brain_pane, ln.build_pane):
+                if pid:
+                    panes.append(pid)
+        ceo_pane: str | None = None
+        if not ctl.dry_run and ctl.herdr.is_inside_herdr():
+            try:
+                for agent in ctl.herdr.agent_list():
+                    if isinstance(agent, dict) and str(agent.get("name") or "").strip().lower() == "ceo":
+                        if agent.get("pane_id"):
+                            ceo_pane = str(agent["pane_id"])
+                        break
+            except Exception:
+                ceo_pane = None
+        if not ceo_pane:
+            for ev in reversed(ctl.ledger.list_events(kind="factory_up")):
+                pid = ev.payload.get("ceo_pane") if isinstance(ev.payload, dict) else None
+                if pid:
+                    ceo_pane = str(pid)
+                    break
+        if ceo_pane and ceo_pane not in panes:
+            panes.append(ceo_pane)
+        return panes
+
     def _sub_loop() -> None:
         while not stop.is_set():
-            panes: list[str] = []
-            for ln in ctl.ledger.list_lanes(active_only=True):
-                for pid in (ln.orch_pane, ln.brain_pane, ln.build_pane):
-                    if pid:
-                        panes.append(pid)
-            ceo_pane: str | None = None
-            if not ctl.dry_run and ctl.herdr.is_inside_herdr():
-                try:
-                    for agent in ctl.herdr.agent_list():
-                        if isinstance(agent, dict) and str(agent.get("name") or "").strip().lower() == "ceo":
-                            if agent.get("pane_id"):
-                                ceo_pane = str(agent["pane_id"])
-                            break
-                except Exception:
-                    ceo_pane = None
-            if not ceo_pane:
-                for ev in reversed(ctl.ledger.list_events(kind="factory_up")):
-                    pid = ev.payload.get("ceo_pane") if isinstance(ev.payload, dict) else None
-                    if pid:
-                        ceo_pane = str(pid)
-                        break
-            if ceo_pane and ceo_pane not in panes:
-                panes.append(ceo_pane)
-            if panes and not ctl.dry_run:
-                ok = ctl.herdr.subscribe_events(panes, _on_event, stop)
+            if not ctl.dry_run and _current_panes():
+                ok = ctl.herdr.subscribe_events(_current_panes, _on_event, stop)
                 if not ok:
                     stop.wait(args.interval)
             else:
@@ -564,14 +568,34 @@ def cmd_watch(args: argparse.Namespace) -> int:
         def _collect_beads() -> dict:
             return collect_local_beads(_resolve_beads_watch_repos(args))
 
+        last_sync_ts = 0.0
+
         def _watch_tick() -> dict[str, Any]:
-            nonlocal watch_fd
+            nonlocal watch_fd, last_sync_ts
             if watch_fd is None:
                 watch_fd = acquire_watch_lock(ctl.ledger.db_path)
                 if watch_fd is not None:
                     _ensure_sub_loop()
             if watch_fd is not None:
                 ctl.process_all()
+                if not ctl.dry_run and time.time() - last_sync_ts >= HQ_SYNC_INTERVAL_S:
+                    last_sync_ts = time.time()
+                    agents = None
+                    try:
+                        if ctl.herdr.is_inside_herdr():
+                            agents = ctl.herdr.agent_list()
+                    except Exception:
+                        pass
+                    try:
+                        sync_incremental_tokens(
+                            ctl.ledger,
+                            calibration_log=DEFAULT_CALIBRATION_LOG,
+                            agy_brain_dir=DEFAULT_AGY_BRAIN_DIR,
+                            herdr_agents=agents,
+                        )
+                        sync_incremental_skills(ctl.ledger, agy_brain_dir=DEFAULT_AGY_BRAIN_DIR, herdr_agents=agents)
+                    except Exception:
+                        pass
             try:
                 statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend)
                 ceo_status = (ceo_blocked, ceo_detail)
@@ -836,9 +860,6 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
         db_path = Path(args.db) if getattr(args, "db", None) else None
         hooks = _make_hq_tui_hooks(args)
         try:
-            sync_tokens_mode = (
-                "incremental" if (DEFAULT_AGY_BRAIN_DIR.is_dir() or DEFAULT_CALIBRATION_LOG.is_file()) else False
-            )
             outcome = run_hq_tui(
                 _collect,
                 fetch_bead_detail_fn=hooks["fetch_bead_detail_fn"],
@@ -848,7 +869,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 limit=args.limit,
                 source_fingerprint_fn=_source_fingerprint,
                 initial_tab=getattr(args, "tab", "dash"),
-                sync_tokens=sync_tokens_mode,
+                sync_tokens=False,
                 agent_statuses_fn=hooks["agent_statuses_fn"],
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
@@ -950,12 +971,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
     ro_ledger = ledger if ledger.read_only else FactoryLedger(db_path=ledger.db_path, read_only=True)
     backend = getattr(args, "backend", None)
 
-    if args.sync_tokens is True:
-        sync_mode: bool | str = True
-    elif args.sync_tokens is False:
-        sync_mode = False
-    else:
-        sync_mode = "incremental" if (DEFAULT_AGY_BRAIN_DIR.is_dir() or DEFAULT_CALIBRATION_LOG.is_file()) else False
+    sync_mode: bool = args.sync_tokens is True
 
     def _stats_with_fleet(
         since_ts: float | None,

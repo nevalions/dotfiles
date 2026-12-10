@@ -228,6 +228,7 @@ export default class SpacesPlus extends View {
     this.metaWatch = null;
     this.notifBusy = false;
     this.notifStartedAt = Date.now();
+    this.lastNotifPoll = Date.now();
     this.paused = false;
     this.shown = new Set(spaces().map((s) => s.id));
     this.born = {};
@@ -274,9 +275,14 @@ export default class SpacesPlus extends View {
       this.checkNew(cx);
     });
     cx.timer.every(META_POLL_MS, (cx) => {
+      const now = Date.now();
+      const hidden = window()?.visible === false;
+      const remotes = this.connectedRemoteMachines();
+      const interval = hidden ? 30000 : (this.metaWatch && remotes.length === 0 ? 15000 : META_POLL_MS);
+      if (now - this.lastNotifPoll < interval) return;
+      this.lastNotifPoll = now;
       this.refreshNotifications(cx);
-      if (window()?.visible === false) return;
-      this.refreshMetadata(cx);
+      if (!hidden) this.refreshMetadata(cx);
     });
   }
 

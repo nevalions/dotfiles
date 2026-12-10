@@ -120,7 +120,7 @@ function setupEnv(overrides = {}) {
       openOverlay: () => "ov-1",
       closeOverlay: (id) => { sink.closedOverlays.push(id); return null; },
       props: () => overrides.props ?? {},
-      window: () => ({ visible: true, active: true, platform: "linux" }),
+      window: () => overrides.window ?? { visible: true, active: true, platform: "linux" },
       layout: () => ({ id: "root", children: [{ id: "sidebar", size: { px: 288 } }] }),
       exec: async () => ({ code: 1, stdout: "", stderr: "" }),
       hc: async () => ({ code: 0, stdout: JSON.stringify({ machines: [] }), stderr: "" }),
@@ -137,14 +137,15 @@ function setupEnv(overrides = {}) {
       settings: () => overrides.settings ?? { sounds: { enabled: true, done: "sounds/silent.mp3" } },
     },
   };
+  const timers = [];
   const cx = {
-    timer: { every() {}, after(_ms, fn) { fn(cx); } },
+    timer: { every(ms, fn) { timers.push({ ms, fn }); }, after(_ms, fn) { fn(cx); } },
     spawn() {},
     notify() {},
     stop_propagation() {},
     write_to_clipboard() {},
   };
-  return { sink, cx, sharedState };
+  return { sink, cx, sharedState, timers };
 }
 
 const { default: AgentsPlus, isFactoryTerminal, displayStatus } = await import("../herdr-app/.config/herdr-app/mods/agents-plus/main.js");
@@ -297,4 +298,63 @@ test("spaces-plus aggregates factory pipeline done/idle as factory instead of do
   assert.equal(userAgg.status, "done");
   assert.equal(userAgg.done, 1);
   assert.equal(userAgg.factory, 0);
+});
+
+test("spaces-plus backs off notification polling when hidden and when local metadata is watched", () => {
+  const realNow = Date.now;
+  let fakeNow = 1_000_000;
+  Date.now = () => fakeNow;
+  const bootSpaces = (overrides) => {
+    const { cx, timers } = setupEnv(overrides);
+    const view = new SpacesPlus();
+    view.init({}, cx);
+    const tick = timers.find((t) => t.ms === 3000);
+    assert.ok(tick, "meta poll timer registered");
+    const calls = { notif: 0, meta: 0 };
+    view.refreshNotifications = () => { calls.notif += 1; };
+    view.refreshMetadata = () => { calls.meta += 1; };
+    return { view, cx, tick, calls };
+  };
+  try {
+    const hidden = bootSpaces({ window: { visible: false } });
+    for (let i = 0; i < 3; i += 1) {
+      fakeNow += 3000;
+      hidden.tick.fn(hidden.cx);
+    }
+    assert.equal(hidden.calls.notif, 0, "hidden window skips 3s notification polls");
+    assert.equal(hidden.calls.meta, 0, "hidden window never refreshes metadata");
+    fakeNow += 22000;
+    hidden.tick.fn(hidden.cx);
+    assert.equal(hidden.calls.notif, 1, "hidden window polls notifications at most every 30s");
+    assert.equal(hidden.calls.meta, 0);
+
+    fakeNow = 2_000_000;
+    const watched = bootSpaces({});
+    assert.ok(watched.view.metaWatch, "local metadata watch established");
+    fakeNow += 3000;
+    watched.tick.fn(watched.cx);
+    assert.equal(watched.calls.notif, 0, "watched local-only skips the 3s poll");
+    fakeNow += 12000;
+    watched.tick.fn(watched.cx);
+    assert.equal(watched.calls.notif, 1, "watched local-only polls every 15s");
+    assert.equal(watched.calls.meta, 1);
+
+    fakeNow = 3_000_000;
+    const unwatched = bootSpaces({});
+    unwatched.view.metaWatch = null;
+    fakeNow += 3000;
+    unwatched.tick.fn(unwatched.cx);
+    assert.equal(unwatched.calls.notif, 1, "visible without watch keeps 3s polling");
+    assert.equal(unwatched.calls.meta, 1);
+
+    fakeNow = 4_000_000;
+    const remote = bootSpaces({});
+    remote.view.machines = [{ name: "bay", state: "connected" }];
+    fakeNow += 3000;
+    remote.tick.fn(remote.cx);
+    assert.equal(remote.calls.notif, 1, "connected remote keeps 3s polling");
+    assert.equal(remote.calls.meta, 1);
+  } finally {
+    Date.now = realNow;
+  }
 });

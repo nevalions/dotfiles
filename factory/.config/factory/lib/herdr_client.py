@@ -705,11 +705,11 @@ class HerdrClient:
 
     def subscribe_events(
         self,
-        pane_ids: list[str],
+        pane_ids: list[str] | Callable[[], list[str]],
         on_event: Callable[[dict[str, Any]], None],
         stop_event: threading.Event,
     ) -> bool:
-        """Subscribe to pane/terminal events using the active backend."""
+        """Subscribe to pane/terminal events using the active backend; a callable pane_ids refreshes targets dynamically."""
         if self.dry_run:
             return False
         return self._backend.subscribe_events(pane_ids, on_event, stop_event)

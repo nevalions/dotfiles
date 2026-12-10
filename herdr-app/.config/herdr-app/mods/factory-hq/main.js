@@ -500,7 +500,7 @@ export default class FactoryHq extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await exec(this.command(), ["hq-snapshot", "--since", this.since], { on: this.machine(), timeout: 120000 });
+        const r = await exec(this.command(), ["hq-snapshot", "--since", this.since, "--no-sync-tokens"], { on: this.machine(), timeout: 120000 });
         if (r.code !== 0) throw new Error(String(r.stderr || r.stdout || `exit ${r.code}`).trim().split("\n").slice(-2).join(" "));
         const parsed = JSON.parse(r.stdout);
         if (!parsed || typeof parsed !== "object") throw new Error("hq-snapshot returned no object");
@@ -853,7 +853,7 @@ export default class FactoryHq extends View {
         .items_center()
         .gap(8)
         .child(div().text_size(14).text_color(t.muted).child(this.loading || checking() ? "Loading factory snapshot…" : "No factory data"))
-        .child(div().text_size(11).text_color(t.dim).child(`${this.command()} hq-snapshot --since ${this.since}`));
+        .child(div().text_size(11).text_color(t.dim).child(`${this.command()} hq-snapshot --since ${this.since} --no-sync-tokens`));
     }
     switch (this.tab) {
       case "beads":

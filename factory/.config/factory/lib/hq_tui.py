@@ -60,7 +60,7 @@ from .skills_report import SORT_MODES as SKILL_SORT_MODES
 from .skills_report import compute_skills_report, render_skills_segments
 from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_compact_kpis
 from .stats_view import render_stats_segments
-from .telemetry import DEFAULT_AGY_BRAIN_DIR, sync_incremental_skills
+from .telemetry import DEFAULT_AGY_BRAIN_DIR
 
 TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills")
 TAB_KEYS: dict[str, str] = {
@@ -2062,7 +2062,11 @@ def run_hq_tui(
     initial_lanes_filter: str | None = None,
     initial_lanes_sort: str | None = None,
 ) -> str:
-    """Run the interactive curses HQ TUI and return `'quit'` or `'reload'`."""
+    """Run the interactive curses HQ TUI and return `'quit'` or `'reload'`.
+
+    sync_tokens is deprecated and ignored: telemetry sync is owned by the
+    factory-ctl watch lock holder, so the TUI rendering path stays read-only.
+    """
     initial_fp = source_fingerprint_fn() if source_fingerprint_fn is not None else None
     result_holder = ["quit"]
     start_tab = initial_tab if initial_tab in TABS else "beads"
@@ -2149,9 +2153,6 @@ def run_hq_tui(
                 return ([], None, None, {}, None, [], {}, [], None, [], [])
             ledger = ledger_factory()
             since_ts = parse_since(since_spec)
-            brain_dir = agy_brain_dir if agy_brain_dir is not None else DEFAULT_AGY_BRAIN_DIR
-            if sync_tokens and not ledger.read_only:
-                sync_incremental_skills(ledger, agy_brain_dir=brain_dir)
             ro_ledger = ledger if ledger.read_only else FactoryLedger(db_path=ledger.db_path, read_only=True)
             skills_report = compute_skills_report(
                 ro_ledger,
@@ -2180,7 +2181,7 @@ def run_hq_tui(
                 include_jev=True,
                 experiments_config=exp_cfg,
                 agy_brain_dir=brain_dir,
-                sync_tokens=sync_tokens,
+                sync_tokens=False,
                 extra_lanes=extra_lanes,
                 extra_token_usage=extra_token_usage,
             )

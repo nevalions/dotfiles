@@ -29,6 +29,8 @@ T = TypeVar("T")
 
 USER_LOCAL_PATH_EXPORT = 'export PATH="$HOME/.local/bin:$HOME/.gemini/antigravity-cli/bin:$PATH"'
 
+SUBSCRIBE_TARGET_REFRESH_S = 5.0
+
 
 def with_user_local_path(command: str) -> str:
     """Prepend an exported user-local PATH prefix if not already present."""
@@ -639,7 +641,7 @@ class HerdrBackend(ABC):
     @abstractmethod
     def subscribe_events(
         self,
-        pane_ids: list[str],
+        pane_ids: list[str] | Callable[[], list[str]],
         on_event: Callable[[dict[str, Any]], None],
         stop_event: threading.Event,
     ) -> bool:
@@ -928,10 +930,13 @@ class HerdrTuiBackend(HerdrBackend):
 
     def subscribe_events(
         self,
-        pane_ids: list[str],
+        pane_ids: list[str] | Callable[[], list[str]],
         on_event: Callable[[dict[str, Any]], None],
         stop_event: threading.Event,
     ) -> bool:
+        """Subscribe over the TUI socket; a callable pane_ids is resolved once per call (the caller reconnects frequently)."""
+        if callable(pane_ids):
+            pane_ids = pane_ids()
         sock_path = self.find_socket()
         if sock_path is None:
             return False
@@ -1887,12 +1892,18 @@ class HerdrAppBackend(HerdrBackend):
         cwd: str | None = None,
         focus: bool = False,
     ) -> dict[str, Any]:
+        """Split a pane via herdr-app; cwd is applied with a best-effort shell `cd` because `pane.split` has no folder argument."""
         if direction not in ("right", "down"):
             raise ValueError(f"Unsupported split direction: {direction!r}")
         try:
             raw = unwrap_result(self._app_do("pane.split", {"direction": direction, "pane": pane_id}))
             new_pane = raw.get("pane") or raw.get("pane_id")
             new_term = raw.get("terminal") or raw.get("terminal_id")
+            if isinstance(new_term, str) and new_term and cwd:
+                try:
+                    self._hc(["send", "--json", str(new_term), f"cd -- {shlex.quote(str(cwd))}"])
+                except HerdrError:
+                    pass
             if focus and isinstance(new_pane, str) and new_pane:
                 self._app_do("pane.focus", {"pane": new_pane})
             return {
@@ -2563,23 +2574,29 @@ class HerdrAppBackend(HerdrBackend):
 
     def subscribe_events(
         self,
-        pane_ids: list[str],
+        pane_ids: list[str] | Callable[[], list[str]],
         on_event: Callable[[dict[str, Any]], None],
         stop_event: threading.Event,
     ) -> bool:
-        panes = self._flatten_panes()
-        pane_to_term: dict[str, str] = {}
-        for pane in panes:
-            term_id = pane.get("terminal_id")
-            if not isinstance(term_id, str) or not term_id:
-                continue
-            for key in (pane.get("pane_id"), pane.get("name"), term_id):
-                if isinstance(key, str) and key:
-                    pane_to_term[key] = term_id
+        """Stream `hc events`; a callable pane_ids is re-resolved every SUBSCRIBE_TARGET_REFRESH_S seconds without restarting the stream."""
+        dynamic = callable(pane_ids)
 
-        target_terminals = {pane_to_term.get(pid, pid) for pid in pane_ids if pid}
+        def _resolve_targets() -> set[str]:
+            ids = pane_ids() if dynamic else pane_ids
+            pane_to_term: dict[str, str] = {}
+            for pane in self._flatten_panes():
+                term_id = pane.get("terminal_id")
+                if not isinstance(term_id, str) or not term_id:
+                    continue
+                for key in (pane.get("pane_id"), pane.get("name"), term_id):
+                    if isinstance(key, str) and key:
+                        pane_to_term[key] = term_id
+            return {pane_to_term.get(pid, pid) for pid in ids if pid}
+
+        target_terminals = _resolve_targets()
+        last_refresh = time.monotonic()
         cmd = [self.hc_binary, "events", "--json"]
-        if len(target_terminals) == 1:
+        if not dynamic and len(target_terminals) == 1:
             cmd.extend(["--terminal", next(iter(target_terminals))])
 
         try:
@@ -2599,6 +2616,12 @@ class HerdrAppBackend(HerdrBackend):
             fd = stdout.fileno()
             buffer = bytearray()
             while not stop_event.is_set():
+                if dynamic and time.monotonic() - last_refresh >= SUBSCRIBE_TARGET_REFRESH_S:
+                    last_refresh = time.monotonic()
+                    try:
+                        target_terminals = _resolve_targets()
+                    except HerdrError:
+                        pass
                 ready, _, _ = select.select([fd], [], [], 0.5)
                 if not ready:
                     if proc.poll() is not None:
@@ -2622,7 +2645,7 @@ class HerdrAppBackend(HerdrBackend):
                         return False
                     if isinstance(event.get("terminals"), list) and "type" not in event and "kind" not in event:
                         continue
-                    if len(target_terminals) > 1:
+                    if dynamic or len(target_terminals) > 1:
                         raw_term = event.get("terminal")
                         if isinstance(raw_term, dict):
                             ev_term = raw_term.get("address") or event.get("address") or event.get("terminal_id")
