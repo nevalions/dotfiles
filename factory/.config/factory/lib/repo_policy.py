@@ -48,6 +48,8 @@ _NO_CI_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PYTEST_SECTION_RE = re.compile(r"^\[tool\.pytest\.ini_options\]\s*$", re.MULTILINE)
+
 _PR_WORKFLOW_TRIGGER_RE = re.compile(
     r"^\s*(?:on\s*:\s*(?:\[[^\]]*\b)?)?(?:-\s*)?pull_request(?:_target)?(?:\s*[:,\]]|\s*$)",
     re.IGNORECASE,
@@ -152,12 +154,66 @@ def _has_workflow_files(repo_root: Path) -> bool:
     return _inspect_workflows(repo_root)[0]
 
 
+def _read_validation_manifest(repo_root: Path) -> list[str]:
+    manifest_path = repo_root / ".factory" / "validation.json"
+    if not manifest_path.is_file():
+        return []
+    try:
+        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(doc, dict):
+        return []
+    cmds = doc.get("validation_commands")
+    if not isinstance(cmds, list) or not cmds:
+        return []
+    if not all(isinstance(c, str) and c.strip() for c in cmds):
+        return []
+    return [c.strip() for c in cmds]
+
+
+def _detects_pytest(repo_root: Path) -> bool:
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            text = pyproject.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        if _PYTEST_SECTION_RE.search(text):
+            return True
+    tests_dir = repo_root / "tests"
+    if tests_dir.is_dir():
+        try:
+            if any(tests_dir.glob("test_*.py")):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def _detect_validation_commands(repo_root: Path) -> list[str]:
     commands: list[str] = []
-    if (repo_root / "validate.py").is_file():
+    has_validate_script = (repo_root / "validate.py").is_file()
+    if has_validate_script:
         commands.append("python3 validate.py")
     if (repo_root / "tests" / "__init__.py").is_file():
         commands.append("python3 -m unittest")
+    if not has_validate_script:
+        if _detects_pytest(repo_root):
+            if (repo_root / "uv.lock").is_file():
+                commands.append("uv run pytest -q")
+            else:
+                commands.append("python3 -m pytest")
+        tests_dir = repo_root / "tests"
+        mjs_files: list[Path] = []
+        if tests_dir.is_dir():
+            try:
+                mjs_files = sorted(p for p in tests_dir.glob("test_*.mjs") if p.is_file())
+            except OSError:
+                mjs_files = []
+        if mjs_files:
+            rel_paths = " ".join(p.relative_to(repo_root).as_posix() for p in mjs_files)
+            commands.append(f"node --test {rel_paths}")
     return commands
 
 
@@ -281,7 +337,7 @@ def resolve_repo_policy(repo_path: str | Path) -> RepoPolicy:
         delivery_style=delivery_style,
         has_ci=has_ci,
         has_ship_script=has_ship_script,
-        validation_commands=_detect_validation_commands(repo_root_path),
+        validation_commands=_read_validation_manifest(repo_root_path) or _detect_validation_commands(repo_root_path),
         delivery_profile=_fetch_delivery_profile(repo_root_path),
         worktree_include_files=_parse_worktree_include(repo_root_path),
     )
@@ -355,7 +411,14 @@ def copy_worktree_includes(
         pattern = raw_pattern.strip()
         if not _is_safe_relative_pattern(pattern):
             continue
-        for match in sorted(src_root.glob(pattern)):
+        if pattern == "**":
+            matches = src_root.rglob("*")
+        elif pattern.startswith("**/"):
+            remainder = pattern[3:]
+            matches = src_root.rglob(remainder) if remainder else src_root.rglob("*")
+        else:
+            matches = src_root.glob(pattern)
+        for match in sorted(matches):
             if not _is_safe_inside_root(src_root, match):
                 continue
             if not match.is_file():
