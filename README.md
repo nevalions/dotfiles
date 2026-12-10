@@ -154,17 +154,21 @@ stow -t ~ -v
 
 ### Antigravity CLI proxy
 
-To proxy `agy` in interactive Zsh, set only the endpoint in your untracked
-`~/.zshrc.local`:
+The shared `agy` wrapper routes the CLI through a SOCKS proxy by default:
+`socks5h://127.0.0.1:1080` (proxy-side DNS, loopback bypassed, proxy variables
+set only for `agy` and its children). Hosts running a local SOCKS listener on
+port 1080 need no extra configuration. If nothing listens there, `agy` fails
+to connect rather than falling back to a direct connection.
+
+To use a different endpoint, set only the variable in your untracked
+`~/.zshrc.local` (sourced before the wrapper):
 
 ```zsh
 AGY_PROXY_URL='socks5h://proxy.example.net:1080'
 ```
 
-Remove any old local `agy()` wrapper and open a fresh Zsh. The shared wrapper
-uses proxy-side DNS (it also accepts `socks5://`), bypasses the proxy for loopback,
-and sets proxy variables only for `agy` and its children. Leave the variable
-unset to retain normal command lookup and the existing environment.
+`socks5://` is accepted and upgraded to proxy-side DNS. Remove any old local
+`agy()` wrapper so the shared one applies.
 
 For Factory on Herdr App, verify `whence -w agy` reports `agy: function` in a
 fresh Zsh pane, then test an actual request. Already-running agents need to be

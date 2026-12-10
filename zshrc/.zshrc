@@ -429,26 +429,24 @@ fi
 # Not stowed, so a dotfiles re-run never touches it.
 [[ -r ~/.zshrc.local ]] && source ~/.zshrc.local
 
-if [[ -n ${AGY_PROXY_URL:-} ]]; then
-  agy() {
-    local proxy=${AGY_PROXY_URL:-}
-    local bypass=localhost,127.0.0.1,::1
+agy() {
+  local proxy=${AGY_PROXY_URL:-socks5h://127.0.0.1:1080}
+  local bypass=localhost,127.0.0.1,::1
 
-    case $proxy in
-      socks5://?*) proxy="socks5h://${proxy#socks5://}" ;;
-      socks5h://?*) ;;
-      *)
-        print -u2 'agy: AGY_PROXY_URL must be a socks5:// or socks5h:// URL'
-        return 2
-        ;;
-    esac
+  case $proxy in
+    socks5://?*) proxy="socks5h://${proxy#socks5://}" ;;
+    socks5h://?*) ;;
+    *)
+      print -u2 'agy: AGY_PROXY_URL must be a socks5:// or socks5h:// URL'
+      return 2
+      ;;
+  esac
 
-    HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy" \
-      http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy" \
-      NO_PROXY="$bypass" no_proxy="$bypass" \
-      command agy "$@"
-  }
-fi
+  HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy" \
+    http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy" \
+    NO_PROXY="$bypass" no_proxy="$bypass" \
+    command agy "$@"
+}
 
 # opencode wrapper that works with direnv exec
 opencode() {
