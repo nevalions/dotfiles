@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Current-UID reaper for orphaned or runaway pinentry processes."""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import select
+import signal
+import stat
+import sys
+import termios
+import time
+
+DEFAULT_MAX_AGE = 120
+DEFAULT_ORPHAN_GRACE = 10
+TERMINAL_PINENTRIES = {"pinentry-curses", "pinentry-tty"}
+
+
+def is_live_tty(path: str) -> bool:
+    if not path:
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISCHR(st.st_mode):
+        return False
+    fd: int | None = None
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        fst = os.fstat(fd)
+        if not stat.S_ISCHR(fst.st_mode) or not os.isatty(fd):
+            return False
+        termios.tcgetattr(fd)
+        poller = select.poll()
+        poller.register(fd, select.POLLERR | select.POLLHUP | select.POLLNVAL)
+        for _, revents in poller.poll(0):
+            if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                return False
+        return True
+    except (OSError, termios.error, ValueError):
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_uid(proc_dir: Path) -> int | None:
+    try:
+        for line in (proc_dir / "status").read_text(errors="replace").splitlines():
+            if line.startswith("Uid:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1])
+    except (OSError, ValueError):
+        pass
+    try:
+        return proc_dir.stat().st_uid
+    except OSError:
+        return None
+
+
+def _read_stat(proc_dir: Path) -> tuple[int, int] | None:
+    try:
+        raw = (proc_dir / "stat").read_text(errors="replace")
+        after_comm = raw.rsplit(")", 1)[1].split()
+        ppid = int(after_comm[1])
+        starttime = int(after_comm[19])
+        return ppid, starttime
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _read_uptime(proc_root: Path) -> float | None:
+    try:
+        return float((proc_root / "uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _read_cmdline(proc_dir: Path) -> list[str]:
+    try:
+        raw = (proc_dir / "cmdline").read_bytes()
+    except OSError:
+        return []
+    parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\0")]
+    while parts and parts[-1] == "":
+        parts.pop()
+    return parts
+
+
+def _read_exe_name(proc_dir: Path) -> str:
+    try:
+        return Path(os.readlink(proc_dir / "exe")).name
+    except OSError:
+        return ""
+
+
+def _has_deleted_pts_fd(proc_dir: Path) -> bool:
+    fd_dir = proc_dir / "fd"
+    try:
+        entries = list(fd_dir.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        try:
+            target = os.readlink(entry)
+        except OSError:
+            continue
+        if target.startswith("/dev/pts/") and target.endswith(" (deleted)"):
+            return True
+    return False
+
+
+def _parse_argv_flags(argv: list[str]) -> tuple[str | None, list[str]]:
+    ttyname: str | None = None
+    timeouts: list[str] = []
+    i = 1
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        if arg == "--":
+            break
+        if arg in ("-T", "--ttyname") and i + 1 < n:
+            ttyname = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--ttyname="):
+            ttyname = arg.split("=", 1)[1]
+        elif arg in ("-o", "--timeout") and i + 1 < n:
+            timeouts.append(argv[i + 1])
+            i += 2
+            continue
+        elif arg.startswith("--timeout="):
+            timeouts.append(arg.split("=", 1)[1])
+        i += 1
+    return ttyname, timeouts
+
+
+def _is_pinentry_process(exe_name: str, argv: list[str]) -> tuple[bool, bool]:
+    argv0_name = Path(argv[0]).name if argv else ""
+    for name in (exe_name, argv0_name):
+        if name == "rbw-pinentry-reap":
+            return False, False
+    matched_names = [n for n in (exe_name, argv0_name) if n == "pinentry" or n.startswith("pinentry-")]
+    if not matched_names:
+        return False, False
+    is_terminal = any(n in TERMINAL_PINENTRIES for n in matched_names)
+    return True, is_terminal
+
+
+def find_runaway_pinentries(
+    proc_root: Path,
+    uid: int,
+    self_pid: int,
+    max_age: float,
+    orphan_grace: float,
+    tty_checker=is_live_tty,
+) -> list[tuple[int, list[str]]]:
+    uptime = _read_uptime(proc_root)
+    clk_tck = os.sysconf("SC_CLK_TCK")
+    matches: list[tuple[int, list[str]]] = []
+
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return matches
+
+    for proc_dir in entries:
+        if not proc_dir.name.isdigit():
+            continue
+        pid = int(proc_dir.name)
+        if pid == self_pid:
+            continue
+        proc_uid = _read_uid(proc_dir)
+        if proc_uid is None or proc_uid != uid:
+            continue
+        argv = _read_cmdline(proc_dir)
+        exe_name = _read_exe_name(proc_dir)
+        is_pinentry, is_terminal = _is_pinentry_process(exe_name, argv)
+        if not is_pinentry:
+            continue
+        stat_info = _read_stat(proc_dir)
+        if stat_info is None:
+            continue
+        ppid, starttime = stat_info
+        age = max(0.0, uptime - (starttime / clk_tck)) if uptime is not None else 0.0
+
+        reasons: list[str] = []
+        ttyname, timeouts = _parse_argv_flags(argv)
+        if ttyname is not None and not tty_checker(ttyname):
+            reasons.append(f"dead-tty({ttyname})")
+        elif _has_deleted_pts_fd(proc_dir):
+            reasons.append("deleted-pts-fd")
+
+        has_zero_timeout = any(t == "0" for t in timeouts)
+        omits_timeout_on_terminal = is_terminal and not timeouts
+        if (has_zero_timeout or omits_timeout_on_terminal) and age > max_age:
+            reasons.append(f"unbounded-timeout-age({int(age)}s>{int(max_age)}s)")
+
+        if ppid == 1 and age > orphan_grace:
+            reasons.append(f"orphaned-ppid1-age({int(age)}s>{int(orphan_grace)}s)")
+
+        if reasons:
+            matches.append((pid, reasons))
+
+    return sorted(matches, key=lambda item: item[0])
+
+
+def reap_pid(pid: int, wait_seconds: float = 0.5) -> str:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return "already-exited"
+    except OSError as exc:
+        return f"term-error({exc})"
+
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return "SIGTERM"
+        except OSError:
+            return "SIGTERM"
+        time.sleep(0.05)
+
+    try:
+        os.kill(pid, signal.SIGKILL)
+        return "SIGKILL"
+    except ProcessLookupError:
+        return "SIGTERM"
+    except OSError as exc:
+        return f"kill-error({exc})"
+
+
+def main(argv: list[str] | None = None) -> int:
+    default_max_age = DEFAULT_MAX_AGE
+    raw_env_age = os.environ.get("RBW_PINENTRY_MAX_AGE", "").strip()
+    if raw_env_age:
+        try:
+            parsed = int(raw_env_age)
+            if parsed > 0:
+                default_max_age = parsed
+        except ValueError:
+            pass
+
+    parser = argparse.ArgumentParser(description="Reap orphaned or runaway pinentry processes for current UID.")
+    parser.add_argument("--dry-run", action="store_true", help="Report matching processes without sending signals.")
+    parser.add_argument("--max-age", type=float, default=default_max_age, help="Max age in seconds for unbounded pinentry.")
+    parser.add_argument("--orphan-grace", type=float, default=DEFAULT_ORPHAN_GRACE, help="Grace period in seconds for ppid==1.")
+    parser.add_argument("--proc-root", type=Path, default=Path("/proc"), help="Proc filesystem root.")
+    args = parser.parse_args(argv)
+
+    matches = find_runaway_pinentries(
+        proc_root=args.proc_root,
+        uid=os.getuid(),
+        self_pid=os.getpid(),
+        max_age=args.max_age,
+        orphan_grace=args.orphan_grace,
+    )
+    if not matches:
+        return 0
+
+    for pid, reasons in matches:
+        reason_str = ",".join(reasons)
+        if args.dry_run:
+            print(f"rbw-pinentry-reap: [dry-run] pid={pid} reasons={reason_str}")
+        else:
+            outcome = reap_pid(pid)
+            print(f"rbw-pinentry-reap: reaped pid={pid} signal={outcome} reasons={reason_str}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

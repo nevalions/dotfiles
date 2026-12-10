@@ -1,6 +1,8 @@
 import json
 from io import BytesIO
 from pathlib import Path
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -152,6 +154,41 @@ class RestTests(unittest.TestCase):
         dispatch({'method': 'tools/call', 'params': {'name': 'readback', 'arguments': {'scope': self.scope}}}, self.scope, self.remote)
         self.assertEqual(len([1 for _, path, _ in self.remote.calls if path == '/conclusions']), 1)
         self.assertEqual(self.remote.calls[-1][2]['filters']['session_id'], self.scope['session_id'])
+
+    def test_rbw_fallback_checks_unlocked_and_strips_tty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing_cfg = Path(directory) / 'missing.json'
+            with patch.dict(os.environ, {'RBW_TTY': '/dev/pts/77'}, clear=False), \
+                    patch('rest.shutil.which', return_value='/usr/bin/rbw'), \
+                    patch('rest.subprocess.run', return_value=subprocess.CompletedProcess(['rbw', 'unlocked'], 1)) as run_mock, \
+                    patch('rest.subprocess.check_output') as check_mock:
+                with self.assertRaises(Denied):
+                    resolve_connection(env={}, config_path=missing_cfg)
+                check_mock.assert_not_called()
+                self.assertEqual(run_mock.call_args.kwargs['stdin'], subprocess.DEVNULL)
+                self.assertEqual(run_mock.call_args.kwargs['stderr'], subprocess.DEVNULL)
+                self.assertNotIn('RBW_TTY', run_mock.call_args.kwargs['env'])
+                self.assertLessEqual(run_mock.call_args.kwargs['timeout'], 10)
+
+            with patch.dict(os.environ, {'RBW_TTY': '/dev/pts/77'}, clear=False), \
+                    patch('rest.shutil.which', return_value='/usr/bin/rbw'), \
+                    patch('rest.subprocess.run', side_effect=subprocess.TimeoutExpired(['rbw', 'unlocked'], 3)):
+                with self.assertRaises(Denied):
+                    resolve_connection(env={}, config_path=missing_cfg)
+
+            with patch.dict(os.environ, {'RBW_TTY': '/dev/pts/77'}, clear=False), \
+                    patch('rest.shutil.which', return_value='/usr/bin/rbw'), \
+                    patch('rest.subprocess.run', return_value=subprocess.CompletedProcess(['rbw', 'unlocked'], 0)) as run_mock, \
+                    patch('rest.subprocess.check_output', return_value=b'rbw-secret\n') as check_mock:
+                url, key, workspace = resolve_connection(env={}, config_path=missing_cfg)
+                self.assertEqual(key, 'rbw-secret')
+                self.assertEqual(workspace, 'hermes-personal')
+                self.assertEqual(url, 'http://100.64.0.16:18000')
+                self.assertEqual(check_mock.call_args.args[0], ['/usr/bin/rbw', 'get', 'Honcho Codex'])
+                self.assertEqual(check_mock.call_args.kwargs['stdin'], subprocess.DEVNULL)
+                self.assertEqual(check_mock.call_args.kwargs['stderr'], subprocess.DEVNULL)
+                self.assertNotIn('RBW_TTY', check_mock.call_args.kwargs['env'])
+                self.assertLessEqual(check_mock.call_args.kwargs['timeout'], 10)
 
 
 if __name__ == '__main__':

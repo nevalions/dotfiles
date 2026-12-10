@@ -78,8 +78,21 @@ def resolve_connection(env=None, config_path=None):
             rbw = shutil.which('rbw')
             if not rbw:
                 raise Denied('No Pi API key configured and rbw is unavailable.')
+            rbw_env = os.environ.copy()
+            rbw_env.pop('RBW_TTY', None)
+            unlocked = subprocess.run(
+                [rbw, 'unlocked'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=rbw_env,
+                timeout=3,
+                check=False,
+            )
+            if unlocked.returncode != 0:
+                raise Denied('Cannot read Honcho connection settings; check the local Pi config or unlock rbw.')
             key = subprocess.check_output([rbw, 'get', 'Honcho Codex'], stdin=subprocess.DEVNULL,
-                                          stderr=subprocess.DEVNULL, timeout=8).decode().strip()
+                                          stderr=subprocess.DEVNULL, env=rbw_env, timeout=8).decode().strip()
         if not isinstance(key, str):
             raise ValueError('invalid key')
         key = re.sub(r'\$\{([^}]+)\}', lambda match: env.get(match[1], match[0]), key).strip()

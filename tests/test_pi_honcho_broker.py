@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1227,3 +1228,61 @@ class RecallScopesTests(unittest.TestCase):
         for rel, want in expected:
             repo = self.init_repo(rel)
             self.assertEqual(self.run_cli(repo), want, rel)
+
+
+class BrokerUpstreamRbwTests(unittest.TestCase):
+    def setUp(self):
+        self.scope = {
+            'workspace_id': 'hermes-personal',
+            'peer_id': 'pi-coordinator',
+            'target_peer_id': 'dotfiles',
+            'session_id': 'sess-1',
+        }
+
+    def test_locked_vault_raises_denied_without_rbw_get(self):
+        with mock.patch.dict(os.environ, {'RBW_TTY': '/dev/pts/88'}, clear=False), \
+                mock.patch.object(broker, 'require_tailnet_route'), \
+                mock.patch.object(broker.subprocess, 'run', return_value=subprocess.CompletedProcess(['/usr/bin/rbw', 'unlocked'], 1)) as run_mock, \
+                mock.patch.object(broker.subprocess, 'check_output') as check_mock:
+            with self.assertRaises(broker.Denied):
+                broker.upstream(self.scope)
+            check_mock.assert_not_called()
+            self.assertEqual(run_mock.call_args.args[0], ['/usr/bin/rbw', 'unlocked'])
+            self.assertEqual(run_mock.call_args.kwargs['stdin'], subprocess.DEVNULL)
+            self.assertEqual(run_mock.call_args.kwargs['stderr'], subprocess.DEVNULL)
+            self.assertNotIn('RBW_TTY', run_mock.call_args.kwargs['env'])
+            self.assertLessEqual(run_mock.call_args.kwargs['timeout'], 10)
+
+    def test_oserror_or_timeout_raises_denied(self):
+        for exc in (OSError('no rbw'), subprocess.TimeoutExpired(['/usr/bin/rbw', 'unlocked'], 3)):
+            with self.subTest(exc=exc):
+                with mock.patch.object(broker, 'require_tailnet_route'), \
+                        mock.patch.object(broker.subprocess, 'run', side_effect=exc):
+                    with self.assertRaises(broker.Denied):
+                        broker.upstream(self.scope)
+
+    def test_unlocked_vault_calls_get_with_detached_io_and_stripped_tty(self):
+        fake_opener = mock.MagicMock()
+        resp_peers = mock.MagicMock()
+        resp_peers.__enter__.return_value = resp_peers
+        resp_peers.read.return_value = json.dumps({
+            'items': [{'id': 'pi-coordinator'}, {'id': 'dotfiles'}],
+            'pages': 1,
+        }).encode()
+        resp_sess = mock.MagicMock()
+        resp_sess.__enter__.return_value = resp_sess
+        resp_sess.read.return_value = json.dumps({'id': 'sess-1'}).encode()
+        fake_opener.open.side_effect = [resp_peers, resp_sess]
+
+        with mock.patch.dict(os.environ, {'RBW_TTY': '/dev/pts/88'}, clear=False), \
+                mock.patch.object(broker, 'require_tailnet_route'), \
+                mock.patch.object(broker, 'build_opener', return_value=fake_opener), \
+                mock.patch.object(broker.subprocess, 'run', return_value=subprocess.CompletedProcess(['/usr/bin/rbw', 'unlocked'], 0)), \
+                mock.patch.object(broker.subprocess, 'check_output', return_value=b'secret-token\n') as check_mock:
+            client = broker.upstream(self.scope)
+            self.assertIsNotNone(client)
+            self.assertEqual(check_mock.call_args.args[0], ['/usr/bin/rbw', 'get', 'Honcho Codex'])
+            self.assertEqual(check_mock.call_args.kwargs['stdin'], subprocess.DEVNULL)
+            self.assertEqual(check_mock.call_args.kwargs['stderr'], subprocess.DEVNULL)
+            self.assertNotIn('RBW_TTY', check_mock.call_args.kwargs['env'])
+            self.assertLessEqual(check_mock.call_args.kwargs['timeout'], 10)

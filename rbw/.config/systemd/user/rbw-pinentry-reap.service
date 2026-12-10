@@ -1,0 +1,8 @@
+[Unit]
+Description=Reap orphaned or runaway pinentry processes for current user
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/rbw-pinentry-reap
+Nice=10
+TimeoutStartSec=30s

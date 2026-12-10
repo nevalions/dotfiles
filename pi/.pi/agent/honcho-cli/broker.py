@@ -18,10 +18,28 @@ VAULT_ITEM = 'Honcho Codex'
 
 def upstream(scope):
     require_tailnet_route()
+    rbw_env = os.environ.copy()
+    rbw_env.pop('RBW_TTY', None)
     try:
-        raw = subprocess.check_output(['/usr/bin/rbw', 'get', VAULT_ITEM], stdin=subprocess.DEVNULL,
-                                      stderr=subprocess.DEVNULL, timeout=8).decode().strip()
-    except subprocess.SubprocessError:
+        unlocked = subprocess.run(
+            ['/usr/bin/rbw', 'unlocked'],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=rbw_env,
+            timeout=3,
+            check=False,
+        )
+        if unlocked.returncode != 0:
+            raise Denied(f'Publisher credential unavailable in rbw: {VAULT_ITEM}')
+        raw = subprocess.check_output(
+            ['/usr/bin/rbw', 'get', VAULT_ITEM],
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=rbw_env,
+            timeout=8,
+        ).decode().strip()
+    except (OSError, subprocess.SubprocessError):
         raise Denied(f'Publisher credential unavailable in rbw: {VAULT_ITEM}') from None
     if not raw or not raw.isascii() or not raw.isprintable() or ' ' in raw:
         raise Denied('Invalid publisher credential')

@@ -210,11 +210,15 @@ def _extract_config_api_key(cfg: dict[str, Any]) -> str | None:
 def _rbw_api_key() -> str | None:
     if not shutil.which("rbw"):
         return None
+    env = os.environ.copy()
+    env.pop("RBW_TTY", None)
     try:
         unlocked = subprocess.run(
             ["rbw", "unlocked"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
             timeout=3,
             check=False,
         )
@@ -222,8 +226,10 @@ def _rbw_api_key() -> str | None:
             return None
         res = subprocess.run(
             ["rbw", "get", "Honcho Codex"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            env=env,
             timeout=3,
             check=False,
         )

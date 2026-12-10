@@ -75,7 +75,7 @@ class ValidateCheckTests(unittest.TestCase):
             self.assertEqual(first.kwargs['env']['HOME'], target)
             self.assertEqual(second.args[0], [
                 'stow', '--simulate', '--no-folding', '--dir', str(self.validate.ROOT),
-                '--target', target, 'agy', 'factory', 'herdr-app'])
+                '--target', target, 'agy', 'factory', 'herdr-app', 'rbw'])
             self.assertEqual(second.kwargs['cwd'], target)
             self.assertEqual(second.kwargs['env']['HOME'], target)
 

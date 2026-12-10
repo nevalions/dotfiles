@@ -138,26 +138,59 @@ class McpEnvTests(unittest.TestCase):
     def test_forgejo_token_from_rbw(self):
         argv = ['codex-mcp-env', 'forgejo', 'npx', '-y', 'x']
         with patch.object(sys, 'argv', argv), \
-                patch.dict(os.environ, {'FORGEJO_URL': 'https://git.example.com', 'FORGEJO_TOKEN': ''}, clear=False), \
+                patch.dict(os.environ, {'FORGEJO_URL': 'https://git.example.com', 'FORGEJO_TOKEN': '', 'RBW_TTY': '/dev/pts/1'}, clear=False), \
                 patch.object(self.module.Path, 'home', return_value=self.home), \
-                patch.object(self.module.subprocess, 'run', return_value=completed('rbw-token\n')), \
+                patch.object(self.module.subprocess, 'run', side_effect=[completed('', 0), completed('rbw-token\n', 0)]) as run_mock, \
                 patch.object(self.module.os, 'execvpe') as execvpe:
             self.module.main()
         env = execvpe.call_args.args[2]
         self.assertEqual(env['FORGEJO_TOKEN'], 'rbw-token')
         self.assertEqual(env['FORGEJO_URL'], 'https://git.example.com')
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(run_mock.call_args_list[0].args[0], ['rbw', 'unlocked'])
+        self.assertEqual(run_mock.call_args_list[1].args[0], ['rbw', 'get', 'Forgejo token (claude-mcp)'])
+        for call in run_mock.call_args_list:
+            self.assertEqual(call.kwargs['stdin'], subprocess.DEVNULL)
+            self.assertNotIn('RBW_TTY', call.kwargs['env'])
+            self.assertLessEqual(call.kwargs['timeout'], 10)
+        self.assertEqual(run_mock.call_args_list[0].kwargs['stderr'], subprocess.DEVNULL)
 
     def test_forgejo_url_from_rbw_when_invalid(self):
         argv = ['codex-mcp-env', 'forgejo', 'npx', '-y', 'x']
         admin = json.dumps({'data': {'uris': [{'uri': 'https://git.example.com'}]}})
         with patch.object(sys, 'argv', argv), \
-                patch.dict(os.environ, {'FORGEJO_TOKEN': 'tok', 'FORGEJO_URL': ''}, clear=False), \
+                patch.dict(os.environ, {'FORGEJO_TOKEN': 'tok', 'FORGEJO_URL': '', 'RBW_TTY': '/dev/pts/1'}, clear=False), \
                 patch.object(self.module.Path, 'home', return_value=self.home), \
-                patch.object(self.module.subprocess, 'run', return_value=completed(admin + '\n')), \
+                patch.object(self.module.subprocess, 'run', side_effect=[completed('', 0), completed(admin + '\n', 0)]) as run_mock, \
                 patch.object(self.module.os, 'execvpe') as execvpe:
             self.module.main()
         env = execvpe.call_args.args[2]
         self.assertEqual(env['FORGEJO_URL'], 'https://git.example.com')
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(run_mock.call_args_list[0].args[0], ['rbw', 'unlocked'])
+        self.assertEqual(run_mock.call_args_list[1].args[0], ['rbw', 'get', 'Forgejo admin', '--raw'])
+        for call in run_mock.call_args_list:
+            self.assertEqual(call.kwargs['stdin'], subprocess.DEVNULL)
+            self.assertNotIn('RBW_TTY', call.kwargs['env'])
+            self.assertLessEqual(call.kwargs['timeout'], 10)
+
+    def test_forgejo_locked_vault_exits_without_rbw_get(self):
+        for env_overrides, expected_msg in (
+            ({'FORGEJO_URL': 'https://git.example.com', 'FORGEJO_TOKEN': ''}, 'Cannot load Forgejo MCP token'),
+            ({'FORGEJO_TOKEN': 'tok', 'FORGEJO_URL': ''}, 'Cannot load Forgejo URL'),
+        ):
+            with self.subTest(expected_msg=expected_msg):
+                argv = ['codex-mcp-env', 'forgejo', 'npx', '-y', 'x']
+                with patch.object(sys, 'argv', argv), \
+                        patch.dict(os.environ, env_overrides, clear=False), \
+                        patch.object(self.module.Path, 'home', return_value=self.home), \
+                        patch.object(self.module.subprocess, 'run', return_value=completed('', 1)) as run_mock, \
+                        patch('sys.stderr', io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        self.module.main()
+                    self.assertIn(expected_msg, str(ctx.exception.code))
+                    self.assertEqual(run_mock.call_count, 1)
+                    self.assertEqual(run_mock.call_args.args[0], ['rbw', 'unlocked'])
 
     def test_forgejo_rbw_failure_exits(self):
         argv = ['codex-mcp-env', 'forgejo', 'npx', '-y', 'x']

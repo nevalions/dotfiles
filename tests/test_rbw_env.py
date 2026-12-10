@@ -60,11 +60,18 @@ class RbwEnvTests(unittest.TestCase):
 
     def test_passes_item_user_and_field_to_rbw(self):
         log = self.root / "rbw.log"
-        self.write_fake_rbw(f'printf "%s\\\\n" "$*" >> "{log}"; printf "secret"')
+        self.write_fake_rbw(
+            f'printf "%s\\\\n" "$*" >> "{log}"\n'
+            'if [ "${1:-}" = "unlocked" ]; then exit 0; fi\n'
+            'printf "secret"'
+        )
         proc = self.run_rbw_env("TOKEN=myitem/alice:notes", "--", "sh", "-c", 'printf %s "$TOKEN"')
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertEqual(proc.stdout, "secret")
-        self.assertEqual(log.read_text(encoding="utf-8").strip(), "get myitem alice --field notes")
+        self.assertEqual(
+            log.read_text(encoding="utf-8").splitlines(),
+            ["unlocked", "get myitem alice --field notes"],
+        )
 
     def test_invalid_variable_name_rejected(self):
         self.write_fake_rbw('echo "must not run" >&2; exit 99')
@@ -76,13 +83,64 @@ class RbwEnvTests(unittest.TestCase):
                 self.assertIn("invalid variable name", proc.stderr)
                 self.assertFalse(marker.exists())
 
-    def test_rbw_failure_aborts_before_running_command(self):
-        self.write_fake_rbw('echo "vault locked" >&2; exit 7')
+    def test_locked_vault_aborts_before_rbw_get_and_command(self):
+        log = self.root / "rbw.log"
+        self.write_fake_rbw(
+            f'printf "%s\\\\n" "$*" >> "{log}"\n'
+            'if [ "${1:-}" = "unlocked" ]; then exit 1; fi\n'
+            'printf "should-not-run"'
+        )
+        marker = self.root / "marker"
+        proc = self.run_rbw_env("SECRET=item", "--", "sh", "-c", f'touch "{marker}"')
+        self.assertEqual(proc.returncode, 1, msg=proc.stderr)
+        self.assertIn("locked or unavailable", proc.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["unlocked"])
+
+    def test_rbw_get_failure_after_unlock_propagates_code_and_stderr(self):
+        self.write_fake_rbw(
+            'if [ "${1:-}" = "unlocked" ]; then exit 0; fi\n'
+            'echo "item not found" >&2; exit 7'
+        )
         marker = self.root / "marker"
         proc = self.run_rbw_env("SECRET=item", "--", "sh", "-c", f'touch "{marker}"')
         self.assertEqual(proc.returncode, 7, msg=proc.stderr)
-        self.assertIn("vault locked", proc.stderr)
+        self.assertIn("item not found", proc.stderr)
         self.assertFalse(marker.exists())
+
+    def test_strips_rbw_tty_and_detaches_stdin_and_stderr_from_tty(self):
+        log = self.root / "rbw.log"
+        self.env["RBW_TTY"] = "/dev/pts/99"
+        self.write_fake_rbw(
+            f'printf "%s|RBW_TTY=%s|stdin=%s|stderr=%s\\\\n" "$1" "${{RBW_TTY:-unset}}" '
+            '"$([ -t 0 ] && echo tty || echo notty)" "$([ -t 2 ] && echo tty || echo notty)" >> '
+            f'"{log}"\n'
+            'if [ "${1:-}" = "unlocked" ]; then exit 0; fi\n'
+            'printf "ok"'
+        )
+        proc = self.run_rbw_env("SECRET=item", "--", "sh", "-c", 'printf %s "$SECRET"')
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(proc.stdout, "ok")
+        self.assertEqual(
+            log.read_text(encoding="utf-8").splitlines(),
+            [
+                "unlocked|RBW_TTY=unset|stdin=notty|stderr=notty",
+                "get|RBW_TTY=unset|stdin=notty|stderr=notty",
+            ],
+        )
+
+    def test_invalid_timeout_env_rejected_before_rbw(self):
+        self.write_fake_rbw('echo "must not run" >&2; exit 99')
+        self.env["RBW_ENV_TIMEOUT"] = "0"
+        proc = self.run_rbw_env("SECRET=item", "--", "sh", "-c", "true")
+        self.assertEqual(proc.returncode, 2, msg=proc.stderr)
+        self.assertIn("RBW_ENV_TIMEOUT", proc.stderr)
+
+    def test_zero_assignments_skips_rbw(self):
+        self.write_fake_rbw('echo "must not run" >&2; exit 99')
+        proc = self.run_rbw_env("--", "sh", "-c", 'printf %s "no-rbw"')
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(proc.stdout, "no-rbw")
 
     def test_empty_secret_rejected(self):
         self.write_fake_rbw('true')

@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Bounded pinentry wrapper for rbw that fails closed on dead or missing PTYs."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import select
+import signal
+import stat
+import subprocess
+import sys
+import termios
+import time
+
+DEFAULT_TIMEOUT = 60
+MAX_TIMEOUT = 120
+DEFAULT_GRACE = 2.0
+ASSUAN_READ_TIMEOUT = 5.0
+ASSUAN_TOTAL_TIMEOUT = 15.0
+WATCHDOG_POLL_INTERVAL = 0.2
+TERMINAL_PINENTRIES = {"pinentry-curses", "pinentry-tty"}
+
+
+def _positive_int_env(name: str, default: int, upper: int | None = None) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        val = default
+    else:
+        try:
+            val = int(raw)
+        except ValueError:
+            val = default
+        if val <= 0:
+            val = default
+    if upper is not None and val > upper:
+        return upper
+    return val
+
+
+def is_live_tty(path: str) -> bool:
+    if not path:
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISCHR(st.st_mode):
+        return False
+    fd: int | None = None
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        fst = os.fstat(fd)
+        if not stat.S_ISCHR(fst.st_mode):
+            return False
+        if not os.isatty(fd):
+            return False
+        termios.tcgetattr(fd)
+        poller = select.poll()
+        poller.register(fd, select.POLLERR | select.POLLHUP | select.POLLNVAL)
+        for _, revents in poller.poll(0):
+            if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                return False
+        return True
+    except (OSError, termios.error, ValueError):
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def parse_and_normalize_args(
+    argv: list[str],
+    default_timeout: int | None = None,
+    max_timeout: int | None = None,
+) -> tuple[list[str], str | None, str | None, int]:
+    if max_timeout is None:
+        max_timeout = _positive_int_env("RBW_PINENTRY_MAX_TIMEOUT", MAX_TIMEOUT)
+    if default_timeout is None:
+        default_timeout = _positive_int_env("RBW_PINENTRY_TIMEOUT", DEFAULT_TIMEOUT, upper=max_timeout)
+    else:
+        default_timeout = min(max(1, default_timeout), max_timeout)
+
+    normalized: list[str] = []
+    ttyname: str | None = None
+    display: str | None = None
+    valid_timeouts: list[int] = []
+
+    i = 0
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        if arg == "--":
+            normalized.extend(argv[i:])
+            break
+        if arg in ("-o", "--timeout"):
+            if i + 1 < n:
+                raw_val = argv[i + 1]
+                i += 2
+                try:
+                    t = int(raw_val)
+                    if t > 0:
+                        valid_timeouts.append(min(t, max_timeout))
+                except ValueError:
+                    pass
+                continue
+            i += 1
+            continue
+        if arg.startswith("--timeout="):
+            raw_val = arg.split("=", 1)[1]
+            i += 1
+            try:
+                t = int(raw_val)
+                if t > 0:
+                    valid_timeouts.append(min(t, max_timeout))
+            except ValueError:
+                pass
+            continue
+        if arg in ("-T", "--ttyname"):
+            if i + 1 < n:
+                ttyname = argv[i + 1]
+                normalized.extend([arg, ttyname])
+                i += 2
+                continue
+            normalized.append(arg)
+            i += 1
+            continue
+        if arg.startswith("--ttyname="):
+            ttyname = arg.split("=", 1)[1]
+            normalized.append(arg)
+            i += 1
+            continue
+        if arg in ("-D", "--display"):
+            if i + 1 < n:
+                display = argv[i + 1]
+                normalized.extend([arg, display])
+                i += 2
+                continue
+            normalized.append(arg)
+            i += 1
+            continue
+        if arg.startswith("--display="):
+            display = arg.split("=", 1)[1]
+            normalized.append(arg)
+            i += 1
+            continue
+        normalized.append(arg)
+        i += 1
+
+    effective_timeout = min(valid_timeouts) if valid_timeouts else default_timeout
+    if "--" in normalized:
+        sep = normalized.index("--")
+        normalized = normalized[:sep] + ["--timeout", str(effective_timeout)] + normalized[sep:]
+    else:
+        normalized.extend(["--timeout", str(effective_timeout)])
+    return normalized, ttyname, display, effective_timeout
+
+
+def resolve_real_pinentry(self_path: str | None = None) -> str | None:
+    self_real = os.path.realpath(self_path or __file__)
+    override = os.environ.get("RBW_PINENTRY_REAL", "").strip()
+    search_dirs: list[str] = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if entry and entry not in search_dirs:
+            search_dirs.append(entry)
+    for fallback in ("/usr/bin", "/usr/local/bin", "/bin"):
+        if fallback not in search_dirs:
+            search_dirs.append(fallback)
+
+    def _is_usable(candidate: Path) -> bool:
+        try:
+            if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                return False
+            return os.path.realpath(candidate) != self_real
+        except OSError:
+            return False
+
+    if override:
+        override_path = Path(override)
+        if override_path.is_absolute() or os.sep in override:
+            return str(override_path) if _is_usable(override_path) else None
+        for directory in search_dirs:
+            cand = Path(directory) / override
+            if _is_usable(cand):
+                return str(cand)
+        return None
+
+    for directory in search_dirs:
+        cand = Path(directory) / "pinentry"
+        if _is_usable(cand):
+            return str(cand)
+    return None
+
+
+def is_terminal_only_pinentry(binary_path: str) -> bool:
+    for candidate in (binary_path, os.path.realpath(binary_path)):
+        name = Path(candidate).name
+        if name in TERMINAL_PINENTRIES or name.startswith(("pinentry-curses", "pinentry-tty")):
+            return True
+    return False
+
+
+def _write_assuan(line: str) -> None:
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def fail_closed_assuan(reason: str) -> int:
+    _write_assuan("OK Pleased to meet you (rbw-pinentry)")
+    start = time.monotonic()
+    stdin_fd = sys.stdin.fileno()
+    poller = select.poll()
+    poller.register(stdin_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    buf = b""
+
+    while True:
+        remaining_total = ASSUAN_TOTAL_TIMEOUT - (time.monotonic() - start)
+        if remaining_total <= 0:
+            return 0
+        wait_ms = int(min(ASSUAN_READ_TIMEOUT, remaining_total) * 1000)
+        events = poller.poll(wait_ms)
+        if not events:
+            return 0
+        _, revents = events[0]
+        if revents & (select.POLLERR | select.POLLNVAL):
+            return 0
+        if revents & select.POLLIN:
+            chunk = os.read(stdin_fd, 4096)
+            if not chunk:
+                return 0
+            buf += chunk
+            while b"\n" in buf:
+                raw_line, buf = buf.split(b"\n", 1)
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r").strip()
+                if not line or line.startswith("#"):
+                    continue
+                cmd = line.split(None, 1)[0].upper()
+                if cmd == "BYE":
+                    _write_assuan("OK closing connection")
+                    return 0
+                if cmd in ("OPTION", "RESET", "NOP") or cmd.startswith("SET"):
+                    _write_assuan("OK")
+                elif cmd in ("GETPIN", "CONFIRM", "MESSAGE"):
+                    _write_assuan(f"ERR 83886179 Operation cancelled <rbw-pinentry: {reason}>")
+                else:
+                    _write_assuan("ERR 536871187 Unknown IPC command")
+        elif revents & select.POLLHUP:
+            return 0
+
+
+def _terminate_child(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=0.5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def supervise_pinentry(
+    real_bin: str,
+    args: list[str],
+    ttyname: str | None,
+    effective_timeout: int,
+    grace: float = DEFAULT_GRACE,
+) -> int:
+    initial_ppid = os.getppid()
+    proc = subprocess.Popen([real_bin, *args])
+    terminated_by_signal = False
+
+    def _forward_signal(signum: int, _frame: object) -> None:
+        nonlocal terminated_by_signal
+        terminated_by_signal = True
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+    prev_term = signal.signal(signal.SIGTERM, _forward_signal)
+    prev_int = signal.signal(signal.SIGINT, _forward_signal)
+    deadline = time.monotonic() + effective_timeout + grace
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                return rc
+            if time.monotonic() >= deadline:
+                _terminate_child(proc)
+                return 1
+            if ttyname and not is_live_tty(ttyname):
+                _terminate_child(proc)
+                return 1
+            cur_ppid = os.getppid()
+            if cur_ppid != initial_ppid or cur_ppid == 1:
+                _terminate_child(proc)
+                return 1
+            if terminated_by_signal:
+                try:
+                    return proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    _terminate_child(proc)
+                    return 1
+            time.sleep(WATCHDOG_POLL_INTERVAL)
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_args = sys.argv[1:] if argv is None else argv
+    normalized, ttyname, display, effective_timeout = parse_and_normalize_args(raw_args)
+
+    if ttyname is not None and not is_live_tty(ttyname):
+        return fail_closed_assuan("dead or invalid ttyname")
+
+    has_display = bool(display or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    if ttyname is None and not has_display:
+        return fail_closed_assuan("no ttyname and no GUI display")
+
+    real_bin = resolve_real_pinentry()
+    if real_bin is None:
+        return fail_closed_assuan("real pinentry binary not found")
+
+    if ttyname is None and is_terminal_only_pinentry(real_bin):
+        return fail_closed_assuan("terminal pinentry requires live ttyname")
+
+    return supervise_pinentry(real_bin, normalized, ttyname, effective_timeout)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

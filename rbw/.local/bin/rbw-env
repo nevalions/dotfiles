@@ -24,6 +24,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ $# -gt 0 ] || { echo "rbw-env: no command after --" >&2; exit 2; }
+declare -a vars=()
+declare -a specs=()
+declare -a users=()
+declare -a fields=()
 for a in "${assigns[@]}"; do
   var=${a%%=*}; spec=${a#*=}; field=""; user=""
   if ! [[ "$var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
@@ -44,14 +48,77 @@ for a in "${assigns[@]}"; do
     *:*|*/*) echo "rbw-env: ambiguous item spec for $var (item name contains ':' or '/')" >&2; exit 2 ;;
   esac
   [ -n "$spec" ] || { echo "rbw-env: empty item name for $var" >&2; exit 2; }
-  args=(get "$spec")
-  [ -n "$user" ] && args+=("$user")
-  [ -n "$field" ] && args+=(--field "$field")
-  value=$(rbw "${args[@]}") || exit $?
-  if [ -z "$value" ]; then
-    echo "rbw-env: rbw returned an empty secret for $var" >&2
-    exit 1
-  fi
-  export "$var"="$value"
+  vars+=("$var")
+  specs+=("$spec")
+  users+=("$user")
+  fields+=("$field")
 done
+stderr_file=""
+if [ "${#vars[@]}" -gt 0 ]; then
+  allow_prompt=0
+  if [ "${RBW_ENV_ALLOW_PROMPT:-0}" = "1" ] && [ -t 0 ] && [ -t 2 ]; then
+    allow_prompt=1
+  fi
+  rbw_timeout="${RBW_ENV_TIMEOUT:-10}"
+  unlock_timeout="${RBW_ENV_UNLOCK_TIMEOUT:-5}"
+  if ! [[ "$rbw_timeout" =~ ^[1-9][0-9]*$ ]]; then
+    echo "rbw-env: invalid RBW_ENV_TIMEOUT: $rbw_timeout" >&2
+    exit 2
+  fi
+  if ! [[ "$unlock_timeout" =~ ^[1-9][0-9]*$ ]]; then
+    echo "rbw-env: invalid RBW_ENV_UNLOCK_TIMEOUT: $unlock_timeout" >&2
+    exit 2
+  fi
+  has_timeout=0
+  if command -v timeout >/dev/null 2>&1; then
+    has_timeout=1
+  fi
+  if [ "$allow_prompt" -eq 0 ]; then
+    rc=0
+    if [ "$has_timeout" -eq 1 ]; then
+      env -u RBW_TTY timeout -k 2 "$unlock_timeout" rbw unlocked </dev/null >/dev/null 2>&1 || rc=$?
+    else
+      env -u RBW_TTY rbw unlocked </dev/null >/dev/null 2>&1 || rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+      echo "rbw-env: rbw vault is locked or unavailable; unlock rbw in an interactive terminal first" >&2
+      exit "$rc"
+    fi
+    stderr_file=$(mktemp "${TMPDIR:-/tmp}/rbw-env.XXXXXX")
+    trap 'rm -f "$stderr_file"' EXIT
+  fi
+  for i in "${!vars[@]}"; do
+    var="${vars[$i]}"
+    spec="${specs[$i]}"
+    user="${users[$i]}"
+    field="${fields[$i]}"
+    args=(get "$spec")
+    [ -n "$user" ] && args+=("$user")
+    [ -n "$field" ] && args+=(--field "$field")
+    if [ "$allow_prompt" -eq 0 ]; then
+      : > "$stderr_file"
+      rc=0
+      if [ "$has_timeout" -eq 1 ]; then
+        value=$(env -u RBW_TTY timeout -k 2 "$rbw_timeout" rbw "${args[@]}" </dev/null 2>"$stderr_file") || rc=$?
+      else
+        value=$(env -u RBW_TTY rbw "${args[@]}" </dev/null 2>"$stderr_file") || rc=$?
+      fi
+      if [ "$rc" -ne 0 ]; then
+        [ -s "$stderr_file" ] && cat "$stderr_file" >&2
+        exit "$rc"
+      fi
+    else
+      value=$(rbw "${args[@]}") || exit $?
+    fi
+    if [ -z "$value" ]; then
+      echo "rbw-env: rbw returned an empty secret for $var" >&2
+      exit 1
+    fi
+    export "$var"="$value"
+  done
+  if [ -n "$stderr_file" ]; then
+    rm -f "$stderr_file"
+    trap - EXIT
+  fi
+fi
 exec "$@"

@@ -13,6 +13,32 @@ REQUIRED = {
 }
 
 
+def _rbw_env(base_env):
+    clean = base_env.copy()
+    clean.pop("RBW_TTY", None)
+    return clean
+
+
+def _ensure_rbw_unlocked(rbw_env, error_message, state):
+    if state["checked"]:
+        return
+    try:
+        unlocked = subprocess.run(
+            ["rbw", "unlocked"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=rbw_env,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise SystemExit(error_message)
+    if unlocked.returncode != 0:
+        raise SystemExit(error_message)
+    state["checked"] = True
+
+
 def main():
     if len(sys.argv) < 3 or sys.argv[1] not in REQUIRED:
         raise SystemExit("usage: codex-mcp-env <perplexity|forgejo> <command> [args...]")
@@ -33,31 +59,39 @@ def main():
                 value = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: env.get(m[1], ""), value)
                 if value:
                     env[key] = value
+    rbw_env = _rbw_env(env)
+    rbw_state = {"checked": False}
     if server == "forgejo" and not env.get("FORGEJO_TOKEN"):
+        token_err = "Cannot load Forgejo MCP token from rbw; unlock rbw in your terminal"
+        _ensure_rbw_unlocked(rbw_env, token_err, rbw_state)
         try:
             result = subprocess.run(
                 ["rbw", "get", "Forgejo token (claude-mcp)"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=45,
+                env=rbw_env,
+                timeout=8,
                 check=True,
             )
         except (OSError, subprocess.SubprocessError):
-            raise SystemExit(
-                "Cannot load Forgejo MCP token from rbw; unlock rbw in your terminal"
-            )
+            raise SystemExit(token_err)
         token = result.stdout.strip()
         if token:
             env["FORGEJO_TOKEN"] = token
     if server == "forgejo":
         url = urlparse(env.get("FORGEJO_URL", ""))
         if url.scheme not in ("http", "https") or not url.netloc:
+            url_err = "Cannot load Forgejo URL from rbw Forgejo admin URI"
+            _ensure_rbw_unlocked(rbw_env, url_err, rbw_state)
             try:
                 result = subprocess.run(
                     ["rbw", "get", "Forgejo admin", "--raw"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    timeout=45,
+                    env=rbw_env,
+                    timeout=8,
                     check=True,
                 )
                 uris = json.loads(result.stdout)["data"]["uris"]
@@ -67,7 +101,7 @@ def main():
                     and urlparse(item["uri"]).netloc
                 )
             except (OSError, subprocess.SubprocessError, ValueError, KeyError, StopIteration):
-                raise SystemExit("Cannot load Forgejo URL from rbw Forgejo admin URI")
+                raise SystemExit(url_err)
     missing = [key for key in keys if not env.get(key)]
     if missing:
         raise SystemExit("Missing MCP environment variables: " + ", ".join(missing))

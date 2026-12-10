@@ -155,6 +155,7 @@ class TestAgyHonchoMcp(unittest.TestCase):
 
     def test_rbw_locked_vs_unlocked(self):
         with (
+            mock.patch.dict(os.environ, {"RBW_TTY": "/dev/pts/42"}, clear=False),
             mock.patch.object(self.mod.shutil, "which", return_value="/usr/bin/rbw"),
             mock.patch.object(
                 self.mod.subprocess,
@@ -164,8 +165,15 @@ class TestAgyHonchoMcp(unittest.TestCase):
         ):
             self.assertIsNone(self.mod._rbw_api_key())
             self.assertEqual(run_mock.call_count, 1)
+            kwargs = run_mock.call_args.kwargs
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+            self.assertNotIn("RBW_TTY", kwargs["env"])
+            self.assertLessEqual(kwargs["timeout"], 10)
 
         with (
+            mock.patch.dict(os.environ, {"RBW_TTY": "/dev/pts/42"}, clear=False),
             mock.patch.object(self.mod.shutil, "which", return_value="/usr/bin/rbw"),
             mock.patch.object(
                 self.mod.subprocess,
@@ -178,6 +186,11 @@ class TestAgyHonchoMcp(unittest.TestCase):
         ):
             self.assertEqual(self.mod._rbw_api_key(), "tok-rbw")
             self.assertEqual(run_mock.call_count, 2)
+            for call in run_mock.call_args_list:
+                self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
+                self.assertNotIn("RBW_TTY", call.kwargs["env"])
+                self.assertLessEqual(call.kwargs["timeout"], 10)
+            self.assertTrue(run_mock.call_args_list[1].kwargs["capture_output"])
 
     def test_proxy_bypass_for_tailnet_and_private_ips(self):
         self.assertTrue(self.mod._should_bypass_proxy("http://100.64.0.16:18000/v3/workspaces"))
