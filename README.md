@@ -152,6 +152,25 @@ stow -D <directory>
 stow -t ~ -v
 ```
 
+### Antigravity CLI proxy
+
+To proxy `agy` in interactive Zsh, set only the endpoint in your untracked
+`~/.zshrc.local`:
+
+```zsh
+AGY_PROXY_URL='socks5h://proxy.example.net:1080'
+```
+
+Remove any old local `agy()` wrapper and open a fresh Zsh. The shared wrapper
+uses proxy-side DNS (it also accepts `socks5://`), bypasses the proxy for loopback,
+and sets proxy variables only for `agy` and its children. Leave the variable
+unset to retain normal command lookup and the existing environment.
+
+For Factory on Herdr App, verify `whence -w agy` reports `agy: function` in a
+fresh Zsh pane, then test an actual request. Already-running agents need to be
+relaunched individually when idle; Bash panes and external login browsers do
+not use this Zsh wrapper.
+
 ### Local validation
 
 Run `python3 validate.py` to check the repository without applying configs or
