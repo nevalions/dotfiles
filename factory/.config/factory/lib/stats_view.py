@@ -223,12 +223,30 @@ def _tokens(report: Mapping[str, Any], width: int) -> list[DashLine]:
     unobs = int(tokens.get("unobserved_total", 0))
     lines: list[DashLine] = [section_title("TOKEN USAGE BY MODEL", width, f"unobserved sessions {unobs}")]
     rows: list[list[Segment]] = []
-    for sc in ("lane_agent", "jev_gate", "advisor_llm", "cold_audit", *sorted(k for k in by_scope if k not in ("lane_agent", "jev_gate", "advisor_llm", "cold_audit"))):
+    token_scopes = (
+        "lane_agent",
+        "hq_singleton",
+        "jev_gate",
+        "advisor_llm",
+        "cold_audit",
+        "kube_watch_triage",
+        "skill_eval",
+    )
+    scope_labels = {
+        "lane_agent": "lane",
+        "hq_singleton": "hq",
+        "jev_gate": "jev",
+        "advisor_llm": "advisor",
+        "cold_audit": "audit",
+        "kube_watch_triage": "kube",
+        "skill_eval": "skills",
+    }
+    for sc in (*token_scopes, *sorted(k for k in by_scope if k not in token_scopes)):
         for m in (by_scope.get(sc) or {}).get("by_model") or []:
             cost = _fmt_cost(m.get("cost_usd"), str(m.get("cost_status", "unknown")))
             rows.append(
                 [
-                    ({"lane_agent": "lane", "jev_gate": "jev", "advisor_llm": "advisor", "cold_audit": "audit"}.get(sc, sc), "header" if sc == "lane_agent" else "accent"),
+                    (scope_labels.get(sc, sc), "header" if sc == "lane_agent" else "accent"),
                     (str(m.get("model", "?")), "normal"),
                     (str(m.get("runtime", "")), "muted"),
                     _num(m.get("observed_sessions")),
@@ -290,7 +308,7 @@ def _jev(report: Mapping[str, Any], width: int) -> list[DashLine]:
             ]
         )
     cols = [
-        ("GATE", 16, "<", 0),
+        ("GATE", 19, "<", 0),
         ("MODE", 6, "<", 1),
         ("ASKS", 5, ">", 1),
         ("UNSURE", 6, ">", 4),

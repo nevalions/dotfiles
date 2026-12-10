@@ -28,8 +28,13 @@ from .skills_inventory import (
 
 DEFAULT_AGY_BRAIN_DIR = Path.home() / ".gemini/antigravity-cli/brain"
 CORE_PROMPT_FILES = ("ceo.md", "orchestrator.md", "brain.md", "builder.md")
-_FALLBACK_MAX_LINES = 16
-_FALLBACK_MAX_BYTES = 32 * 1024
+_FALLBACK_MAX_LINES = 64
+_FALLBACK_MAX_BYTES = 256 * 1024
+_SKILL_READ_TOOLS = frozenset(("read_file", "view_file"))
+_ROLE_NAME_MAP = {"orchestrator": "orch", "brain": "brain", "builder": "build"}
+_ROLE_DIRECTIVE_RE = re.compile(r"\bLoad\s+\S*?(orchestrator|brain|builder)\.md\b", re.IGNORECASE)
+_ROLE_PATH_RE = re.compile(r"(?:prompts|prompt-variants/[^/\s]+)/(orchestrator|brain|builder)\.md\b")
+_ROLE_BARE_RE = re.compile(r"\b(orchestrator|brain|builder)\.md\b")
 
 
 def _sha256_text(text: str) -> str:
@@ -304,12 +309,10 @@ def parse_agy_transcript(path: Path) -> list[dict[str, Any]]:
 
 
 def _detect_role_from_text(text: str) -> str | None:
-    if "orchestrator.md" in text:
-        return "orch"
-    if "brain.md" in text:
-        return "brain"
-    if "builder.md" in text:
-        return "build"
+    for pattern in (_ROLE_DIRECTIVE_RE, _ROLE_PATH_RE, _ROLE_BARE_RE):
+        match = pattern.search(text)
+        if match is not None:
+            return _ROLE_NAME_MAP[match.group(1).lower()]
     return None
 
 
@@ -438,6 +441,111 @@ def discover_agy_sessions_for_lane(
     return result
 
 
+def _is_safe_conversation_id(conv_id: str | None, brain_root: Path) -> bool:
+    if not conv_id:
+        return False
+    if "/" in conv_id or "\\" in conv_id or ".." in conv_id:
+        return False
+    try:
+        return (brain_root / conv_id).resolve().parent == brain_root.resolve()
+    except OSError:
+        return False
+
+
+def discover_subagent_transcripts(
+    transcript_path: Path,
+    *,
+    agy_brain_dir: Path | None = None,
+    _visited: set[str] | None = None,
+) -> list[tuple[str, Path | None]]:
+    """Discover child subagent transcripts invoked from an AGY transcript."""
+    visited = _visited if _visited is not None else set()
+    real_transcript = os.path.realpath(transcript_path)
+    if real_transcript in visited or not transcript_path.is_file():
+        return []
+    visited.add(real_transcript)
+
+    brain_root = agy_brain_dir or DEFAULT_AGY_BRAIN_DIR
+    pending_calls: list[dict[str, Any]] = []
+    pending_by_id: dict[str, dict[str, Any]] = {}
+    results: list[tuple[str, Path | None]] = []
+    seen_ids: set[str] = set()
+
+    def _add_result(conv_id: str, child_path: Path | None) -> None:
+        if conv_id in seen_ids:
+            return
+        seen_ids.add(conv_id)
+        results.append((conv_id, child_path))
+
+    try:
+        handle = transcript_path.open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    with handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, Mapping):
+                continue
+
+            rtype = str(row.get("type") or "").strip().upper()
+            payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+
+            if rtype == "PLANNER_RESPONSE":
+                raw_calls = row.get("tool_calls")
+                if not isinstance(raw_calls, list):
+                    raw_calls = payload.get("tool_calls") if isinstance(payload.get("tool_calls"), list) else []
+                for tc in raw_calls:
+                    if not isinstance(tc, Mapping):
+                        continue
+                    tc_id = str(tc.get("id") or tc.get("tool_call_id") or tc.get("call_id") or "").strip()
+                    call_obj = {"name": str(tc.get("name") or "").strip(), "id": tc_id}
+                    pending_calls.append(call_obj)
+                    if tc_id:
+                        pending_by_id[tc_id] = call_obj
+                continue
+
+            if rtype in {"GENERIC", "TOOL_RESULT"}:
+                call_id = str(row.get("tool_call_id") or row.get("call_id") or payload.get("tool_call_id") or "").strip()
+                paired: dict[str, Any] | None = None
+                if call_id and call_id in pending_by_id:
+                    paired = pending_by_id.pop(call_id)
+                    if paired in pending_calls:
+                        pending_calls.remove(paired)
+                elif pending_calls:
+                    paired = pending_calls.pop(0)
+                    if paired.get("id"):
+                        pending_by_id.pop(paired["id"], None)
+                if paired is None or paired["name"] != "invoke_subagent":
+                    continue
+
+                conv_id = _extract_conversation_id(row)
+                if _is_safe_conversation_id(conv_id, brain_root):
+                    assert conv_id is not None
+                    child_path = brain_root / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+                    if child_path.is_file():
+                        if os.path.realpath(child_path) not in visited:
+                            _add_result(conv_id, child_path)
+                            for sub_id, sub_path in discover_subagent_transcripts(
+                                child_path,
+                                agy_brain_dir=brain_root,
+                                _visited=visited,
+                            ):
+                                _add_result(sub_id, sub_path)
+                    else:
+                        _add_result(conv_id, None)
+                else:
+                    _add_result("", None)
+
+    return results
+
+
 def collect_lane_token_usage(
     ledger: FactoryLedger,
     lane: LaneRecord,
@@ -448,9 +556,16 @@ def collect_lane_token_usage(
     """Collect AGY transcript token usage for a lane, recording explicit unobserved rows when missing."""
     sessions = discover_agy_sessions_for_lane(lane, herdr_agents=herdr_agents, agy_brain_dir=agy_brain_dir)
     recorded: list[dict[str, Any]] = []
+    subagent_entries: list[tuple[str, Path | None]] = []
+    seen_subagents: set[str] = set()
+
     for role in _lane_roles(lane):
         role_observed = False
         for sid, tpath in sessions.get(role, []):
+            for sub_id, sub_path in discover_subagent_transcripts(tpath, agy_brain_dir=agy_brain_dir):
+                if sub_id not in seen_subagents:
+                    seen_subagents.add(sub_id)
+                    subagent_entries.append((sub_id, sub_path))
             rows = parse_agy_transcript(tpath)
             for item in rows:
                 role_observed = True
@@ -487,6 +602,61 @@ def collect_lane_token_usage(
                 role=role,
                 model=default_model,
                 session_id="",
+                status="unobserved",
+                input_tokens=0,
+                cache_read_tokens=0,
+                cache_write_tokens=0,
+                output_tokens=0,
+                reasoning_tokens=0,
+                api_calls=0,
+                cost_usd=None,
+                source="none",
+            )
+            recorded.append(rec.to_dict())
+
+    if subagent_entries:
+        ledger.delete_unobserved_token_usage(lane.lane_id, "subagent", scope="lane_agent")
+        unobserved_subagents: list[str] = []
+        seen_unobserved: set[str] = set()
+        for sub_id, sub_path in subagent_entries:
+            if sub_path is None:
+                if sub_id not in seen_unobserved:
+                    seen_unobserved.add(sub_id)
+                    unobserved_subagents.append(sub_id)
+                continue
+            rows = parse_agy_transcript(sub_path)
+            if not rows:
+                if sub_id not in seen_unobserved:
+                    seen_unobserved.add(sub_id)
+                    unobserved_subagents.append(sub_id)
+                continue
+            for item in rows:
+                rec = ledger.upsert_token_usage(
+                    lane_id=lane.lane_id,
+                    scope="lane_agent",
+                    runtime="agy",
+                    role="subagent",
+                    model=str(item["model"]),
+                    session_id=sub_id,
+                    status="observed",
+                    input_tokens=int(item["input_tokens"]),
+                    cache_read_tokens=int(item["cache_read_tokens"]),
+                    cache_write_tokens=int(item["cache_write_tokens"]),
+                    output_tokens=int(item["output_tokens"]),
+                    reasoning_tokens=int(item["reasoning_tokens"]),
+                    api_calls=int(item["api_calls"]),
+                    cost_usd=None,
+                    source="agy_transcript",
+                )
+                recorded.append(rec.to_dict())
+        for sub_id in unobserved_subagents:
+            rec = ledger.upsert_token_usage(
+                lane_id=lane.lane_id,
+                scope="lane_agent",
+                runtime="agy",
+                role="subagent",
+                model="unknown",
+                session_id=sub_id,
                 status="unobserved",
                 input_tokens=0,
                 cache_read_tokens=0,
@@ -569,6 +739,93 @@ def sync_jev_token_usage(ledger: FactoryLedger, calibration_log: Path | None = N
     return count
 
 
+def _extract_hq_session_ids(value: Any) -> list[str]:
+    items = value if isinstance(value, list) else [value]
+    out: list[str] = []
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip())
+        elif isinstance(item, Mapping):
+            raw = item.get("session_id") or item.get("id") or item.get("value")
+            if isinstance(raw, str) and raw.strip():
+                out.append(raw.strip())
+    return out
+
+
+def sync_hq_singleton_tokens(
+    ledger: FactoryLedger,
+    *,
+    hq_sessions_path: Path | None = None,
+    agy_brain_dir: Path | None = None,
+    herdr_agents: Sequence[Mapping[str, Any]] | None = None,
+) -> int:
+    """Sync AGY transcript token usage for HQ singleton agents (`ceo`, `proactive`)."""
+    brain_root = agy_brain_dir or DEFAULT_AGY_BRAIN_DIR
+    sessions_file = hq_sessions_path or (ledger.db_path.parent / "hq-sessions.json")
+    candidates: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add_candidate(role: str, raw_sid: str) -> None:
+        sid = raw_sid.strip()
+        if not _is_safe_conversation_id(sid, brain_root):
+            return
+        key = (role, sid)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(key)
+
+    if sessions_file.is_file():
+        try:
+            doc = json.loads(sessions_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = None
+        if isinstance(doc, Mapping):
+            for role in ("ceo", "proactive"):
+                for sid in _extract_hq_session_ids(doc.get(role)):
+                    _add_candidate(role, sid)
+
+    for agent in herdr_agents or ():
+        if not isinstance(agent, Mapping):
+            continue
+        role = str(agent.get("name") or "").strip()
+        if role not in ("ceo", "proactive"):
+            continue
+        sess = agent.get("agent_session")
+        if isinstance(sess, Mapping) and sess.get("kind") == "id":
+            raw_sid = sess.get("value") or sess.get("id")
+            if isinstance(raw_sid, str) and raw_sid.strip():
+                _add_candidate(role, raw_sid)
+
+    if not candidates or not brain_root.is_dir():
+        return 0
+
+    upserted = 0
+    for role, sid in candidates:
+        tpath = brain_root / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        if not tpath.is_file():
+            continue
+        for item in parse_agy_transcript(tpath):
+            ledger.upsert_token_usage(
+                lane_id="",
+                scope="hq_singleton",
+                runtime="agy",
+                role=role,
+                model=str(item["model"]),
+                session_id=sid,
+                status="observed",
+                input_tokens=int(item["input_tokens"]),
+                cache_read_tokens=int(item["cache_read_tokens"]),
+                cache_write_tokens=int(item["cache_write_tokens"]),
+                output_tokens=int(item["output_tokens"]),
+                reasoning_tokens=int(item["reasoning_tokens"]),
+                api_calls=int(item["api_calls"]),
+                cost_usd=None,
+                source="agy_transcript",
+            )
+            upserted += 1
+    return upserted
+
+
 def sync_incremental_tokens(
     ledger: FactoryLedger,
     *,
@@ -584,6 +841,10 @@ def sync_incremental_tokens(
             sync_jev_token_usage(ledger, calibration_log)
         except Exception:
             pass
+    try:
+        sync_hq_singleton_tokens(ledger, agy_brain_dir=agy_brain_dir, herdr_agents=herdr_agents)
+    except Exception:
+        pass
     if agy_brain_dir is None or not Path(agy_brain_dir).is_dir():
         return
     try:
@@ -708,8 +969,12 @@ _DENIED_MARKERS = ("permission denied", "denied by", "matches user-configured de
 def _extract_skill_target(args: Mapping[str, Any]) -> str:
     for key in ("Path", "path", "file_path", "target_file", "filename"):
         val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+        if isinstance(val, str):
+            s = val.strip()
+            while len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+                s = s[1:-1].strip()
+            if s:
+                return s
     return ""
 
 
@@ -956,7 +1221,7 @@ def extract_agy_skill_events(
                 combined_err = f"{content_text} {err_text}".strip()
 
                 cname = paired["name"]
-                if cname == "read_file":
+                if cname in _SKILL_READ_TOOLS:
                     target = _extract_skill_target(paired["args"])
                     entry = _resolve_skill_from_target(target, skill_index_by_realpath)
                     if entry is not None:
@@ -996,7 +1261,7 @@ def extract_agy_skill_events(
                         )
 
     for leftover in pending_calls:
-        if leftover["name"] == "read_file":
+        if leftover["name"] in _SKILL_READ_TOOLS:
             target = _extract_skill_target(leftover["args"])
             entry = _resolve_skill_from_target(target, skill_index_by_realpath)
             if entry is not None:
@@ -1030,7 +1295,9 @@ def parse_agy_stream_json(
     pending_by_id: dict[str, dict[str, Any]] = {}
     skill_events: dict[tuple[str, str, str], dict[str, Any]] = {}
     tool_calls = 0
+    api_calls = 0
     has_usage = False
+    conversation_id = ""
     usage_totals = {
         "input_tokens": 0,
         "cache_read_tokens": 0,
@@ -1077,6 +1344,9 @@ def parse_agy_stream_json(
             init_obj = row.get("init") if isinstance(row.get("init"), Mapping) else {}
             if init_obj.get("model"):
                 model = str(init_obj["model"]).strip()
+            conv_val = row.get("conversation_id") or init_obj.get("conversation_id") or init_obj.get("session_id")
+            if isinstance(conv_val, str) and conv_val.strip():
+                conversation_id = conv_val.strip()
             continue
         if ev_name == "step_update":
             su = row.get("step_update") if isinstance(row.get("step_update"), Mapping) else {}
@@ -1093,6 +1363,7 @@ def parse_agy_stream_json(
                         has_step_duration = True
                     if _has_usage_dict(su):
                         has_usage = True
+                        api_calls += 1
                         u = _extract_agy_usage(su)
                         for k in usage_totals:
                             usage_totals[k] += u[k]
@@ -1102,7 +1373,7 @@ def parse_agy_stream_json(
                 if tname:
                     tool_calls += 1
                     params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), Mapping) else {}
-                    if tname in {"read_file", "view_file"}:
+                    if tname in _SKILL_READ_TOOLS:
                         entry = _resolve_skill_from_target(_extract_skill_target(params), skill_index_by_realpath)
                         if entry is not None:
                             out_text = str(tinfo.get("output") or tinfo.get("error") or su.get("error") or "")
@@ -1123,6 +1394,7 @@ def parse_agy_stream_json(
                     elapsed_ms = int(res_obj[dur_key])
             if _has_usage_dict(res_obj) and not has_usage:
                 has_usage = True
+                api_calls += 1
                 u = _extract_agy_usage(res_obj)
                 for k in usage_totals:
                     usage_totals[k] += u[k]
@@ -1135,6 +1407,7 @@ def parse_agy_stream_json(
                 elapsed_ms = int(row[dur_key])
         if _has_usage_dict(row):
             has_usage = True
+            api_calls += 1
             u = _extract_agy_usage(row)
             for k in usage_totals:
                 usage_totals[k] += u[k]
@@ -1177,7 +1450,7 @@ def parse_agy_stream_json(
                 continue
             status = str(row.get("status") or ("ERROR" if row.get("is_error") else "DONE")).strip().upper()
             content = str(row.get("content") or row.get("error") or "")
-            if paired["name"] == "read_file":
+            if paired["name"] in _SKILL_READ_TOOLS:
                 entry = _resolve_skill_from_target(_extract_skill_target(paired["args"]), skill_index_by_realpath)
                 if entry is not None:
                     if _is_denied_generic(status, content):
@@ -1188,7 +1461,7 @@ def parse_agy_stream_json(
                         _record_ev(entry, "failed_read")
 
     for leftover in pending_calls:
-        if leftover["name"] == "read_file":
+        if leftover["name"] in _SKILL_READ_TOOLS:
             entry = _resolve_skill_from_target(_extract_skill_target(leftover["args"]), skill_index_by_realpath)
             if entry is not None:
                 _record_ev(entry, "failed_read")
@@ -1205,6 +1478,8 @@ def parse_agy_stream_json(
         "model": model,
         "elapsed_ms": elapsed_ms,
         "tool_calls": tool_calls,
+        "api_calls": max(1, api_calls) if has_usage else 0,
+        "conversation_id": conversation_id,
         "usage": dict(usage_totals) if has_usage else None,
         "events": list(skill_events.values()),
         "loaded_skill_ids": loaded_ids,
@@ -1282,7 +1557,20 @@ def collect_lane_skill_usage(
     total_tools: int | None = None
     total_usage: dict[str, int] | None = None
     primary_role = "build"
-    primary_model = lane.builder_model or "unknown"
+    for cand_role in ("build", "brain", "orch"):
+        if sessions.get(cand_role):
+            primary_role = cand_role
+            break
+    else:
+        for cand_role in sorted(sessions):
+            if sessions.get(cand_role):
+                primary_role = cand_role
+                break
+    primary_model = {
+        "build": lane.builder_model or "unknown",
+        "brain": MODEL_BRAIN,
+        "orch": MODEL_ORCHESTRATOR,
+    }.get(primary_role, lane.builder_model or "unknown")
     any_session = False
 
     try:
@@ -1295,8 +1583,7 @@ def collect_lane_skill_usage(
                     agy_brain_dir=agy_brain_dir,
                     role=role,
                 )
-                primary_role = role
-                if extracted["model"] and extracted["model"] != "unknown":
+                if role == primary_role and extracted["model"] and extracted["model"] != "unknown":
                     primary_model = extracted["model"]
 
                 for sess_node in _flatten_extracted_sessions(extracted):

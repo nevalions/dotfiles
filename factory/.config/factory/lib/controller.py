@@ -4833,6 +4833,15 @@ class FactoryController:
             effort="high",
             dry_run=self.dry_run,
         )
+        if not self.dry_run and isinstance(audit, Mapping) and isinstance(audit.get("usage"), Mapping):
+            self._record_cold_audit_token_usage(
+                lane.lane_id,
+                role="cleanup",
+                model=str(audit.get("model") or MODEL_ORCHESTRATOR),
+                session_id=str(audit.get("conversation_id") or f"cleanup:{head_sha[:12]}:{prev_retries}"),
+                usage=audit["usage"],
+                api_calls=int(audit.get("api_calls") or 1),
+            )
         verdict = str(audit.get("verdict") or "HOLD").upper()
         reason = str(audit.get("reason") or "hydrogen_cleanup_hold")
         transient = bool(audit.get("transient"))
@@ -4969,6 +4978,34 @@ class FactoryController:
             )
         return lane
 
+    def _record_cold_audit_token_usage(
+        self,
+        lane_id: str,
+        *,
+        role: str,
+        model: str,
+        session_id: str,
+        usage: Mapping[str, Any],
+        api_calls: int,
+    ) -> None:
+        self.ledger.upsert_token_usage(
+            lane_id=lane_id,
+            scope="cold_audit",
+            runtime="agy",
+            role=role,
+            model=model,
+            session_id=session_id,
+            status="observed",
+            input_tokens=int(usage.get("input_tokens") or 0),
+            cache_read_tokens=int(usage.get("cache_read_tokens") or 0),
+            cache_write_tokens=int(usage.get("cache_write_tokens") or 0),
+            output_tokens=int(usage.get("output_tokens") or 0),
+            reasoning_tokens=int(usage.get("reasoning_tokens") or 0),
+            api_calls=max(1, int(api_calls or 1)),
+            cost_usd=None,
+            source="agy_stream_json",
+        )
+
     def _submit_candidate_for_review(
         self,
         lane: LaneRecord,
@@ -5051,6 +5088,17 @@ class FactoryController:
                 model=MODEL_BRAIN,
             )
             run_adversarial_review(wt, model=MODEL_BRAIN, effort="high", dry_run=self.dry_run)
+            if not self.dry_run and (fdir / "adversarial.usage.json").is_file():
+                u_doc = read_json(fdir / "adversarial.usage.json") or {}
+                if isinstance(u_doc.get("usage"), Mapping):
+                    self._record_cold_audit_token_usage(
+                        lane.lane_id,
+                        role="adversarial",
+                        model=str(u_doc.get("model") or MODEL_BRAIN),
+                        session_id=str(u_doc.get("conversation_id") or f"adversarial:{sha[:12]}"),
+                        usage=u_doc["usage"],
+                        api_calls=int(u_doc.get("api_calls") or 1),
+                    )
             self.ledger.finish_agent_task(audit_task.id, status="completed", outcome="audit_written")
         lane = self.ledger.update_lane(
             lane.lane_id,

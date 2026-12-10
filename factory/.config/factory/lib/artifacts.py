@@ -7,11 +7,13 @@ import json
 import os
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .jev_questions import read_secure_env_key
+from .telemetry import parse_agy_stream_json
 
 FACTORY_DIR_NAME = ".factory"
 VERDICT_RE = re.compile(
@@ -453,18 +455,21 @@ def run_adversarial_review(
     wt = Path(worktree).resolve()
     fdir = factory_dir(wt)
     out_path = fdir / "adversarial.md"
+    usage_path = fdir / "adversarial.usage.json"
     if dry_run:
         out_path.write_text(
             "# Adversarial Review (dry-run)\n\nNo defects simulated in dry-run mode.\n",
             encoding="utf-8",
         )
         return out_path
+    usage_path.unlink(missing_ok=True)
     prompt = (
         "Cold adversarial review ONLY. Do NOT edit files or run shell commands. "
         "Read .factory/task.json, .factory/plan.md, .factory/diff.patch, and .factory/checks.json using read_file. "
         "Report ONLY concrete high/medium defects keyed [KEY-N] with file:line and failure scenario, "
         "or state 'NO BLOCKING DEFECTS FOUND'."
     )
+    started = time.monotonic()
     proc = subprocess.run(
         [
             "agy",
@@ -475,6 +480,8 @@ def run_adversarial_review(
             "--settings",
             _readonly_print_settings(wt),
             "--disable-slash-commands",
+            "--output-format",
+            "stream-json",
             "--print",
             prompt,
         ],
@@ -484,8 +491,28 @@ def run_adversarial_review(
         timeout=300,
         check=False,
     )
-    body = proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else (
+    wall_elapsed_ms = int(round((time.monotonic() - started) * 1000.0))
+    parsed = parse_agy_stream_json((proc.stdout or "").splitlines(), {})
+    resolved_model = str(parsed.get("model") or "").strip()
+    if not resolved_model or resolved_model == "unknown":
+        resolved_model = model
+    effective_text = (parsed.get("assistant_text") or "").strip() or (proc.stdout or "").strip()
+    body = effective_text if proc.returncode == 0 and effective_text else (
         f"Adversarial review command exited {proc.returncode}: {proc.stderr.strip()[:500]}"
+    )
+    write_json(
+        usage_path,
+        {
+            "model": resolved_model,
+            "requested_model": model,
+            "effort": effort,
+            "conversation_id": str(parsed.get("conversation_id") or ""),
+            "api_calls": int(parsed.get("api_calls") or (1 if parsed.get("usage") else 0)),
+            "elapsed_ms": parsed.get("elapsed_ms") if isinstance(parsed.get("elapsed_ms"), int) else wall_elapsed_ms,
+            "tool_calls": int(parsed.get("tool_calls") or 0),
+            "returncode": proc.returncode,
+            "usage": parsed.get("usage"),
+        },
     )
     out_path.write_text(f"# Cold Adversarial Review ({model})\n\n{body}\n", encoding="utf-8")
     return out_path
@@ -527,6 +554,9 @@ def run_cleanup_audit(
             "reason": "dry_run_simulated",
             "raw": f"CLEANUP_VERDICT: {verdict}",
             "transient": False,
+            "usage": None,
+            "api_calls": 0,
+            "conversation_id": "",
         }
     compact = json.dumps(dict(summary), ensure_ascii=False, sort_keys=True)
     prompt = (
@@ -549,6 +579,8 @@ def run_cleanup_audit(
                 "--settings",
                 _readonly_print_settings(wt),
                 "--disable-slash-commands",
+                "--output-format",
+                "stream-json",
                 "--print",
                 prompt,
             ],
@@ -566,6 +598,9 @@ def run_cleanup_audit(
             "reason": "agy cleanup audit timed out after 180s",
             "raw": "",
             "transient": True,
+            "usage": None,
+            "api_calls": 0,
+            "conversation_id": "",
         }
     except OSError as exc:
         return {
@@ -574,8 +609,15 @@ def run_cleanup_audit(
             "reason": f"agy cleanup audit spawn failed: {exc}",
             "raw": "",
             "transient": True,
+            "usage": None,
+            "api_calls": 0,
+            "conversation_id": "",
         }
-    stdout = (proc.stdout or "").strip()
+    parsed = parse_agy_stream_json((proc.stdout or "").splitlines(), {})
+    resolved_model = str(parsed.get("model") or "").strip()
+    if not resolved_model or resolved_model == "unknown":
+        resolved_model = model
+    stdout = (parsed.get("assistant_text") or "").strip() or (proc.stdout or "").strip()
     stderr = (proc.stderr or "").strip()
     raw = stdout if proc.returncode == 0 and stdout else (stderr[:400] if stderr else "")
     verdict = parse_cleanup_verdict(stdout) if (proc.returncode == 0 and stdout) else "HOLD"
@@ -592,11 +634,14 @@ def run_cleanup_audit(
         else:
             reason = f"agy exit {proc.returncode} (empty stdout)"
     return {
-        "model": model,
+        "model": resolved_model,
         "verdict": verdict,
         "reason": reason,
         "raw": raw[:1000],
         "transient": bool(proc.returncode != 0 or not stdout),
+        "usage": parsed.get("usage"),
+        "api_calls": int(parsed.get("api_calls") or (1 if parsed.get("usage") else 0)),
+        "conversation_id": str(parsed.get("conversation_id") or ""),
     }
 
 

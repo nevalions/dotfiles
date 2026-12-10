@@ -13399,5 +13399,504 @@ class TestVerdictRegexAndPanePromptRetry(unittest.TestCase):
             self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="prompt_not_started")), 1)
 
 
+class AgyTrackingAndTokenScopesTests(unittest.TestCase):
+    def test_extract_skill_target_quote_stripping_and_view_file(self) -> None:
+        from lib import telemetry as telemetry_mod
+
+        self.assertEqual(telemetry_mod._extract_skill_target({"Path": ' "/tmp/a/SKILL.md" '}), "/tmp/a/SKILL.md")
+        self.assertEqual(telemetry_mod._extract_skill_target({"Path": " '/tmp/b/SKILL.md' "}), "/tmp/b/SKILL.md")
+        self.assertEqual(telemetry_mod._extract_skill_target({"Path": '""', "path": "/tmp/c/SKILL.md"}), "/tmp/c/SKILL.md")
+        self.assertEqual(telemetry_mod._extract_skill_target({"Path": '"/tmp/unmatched'}), '"/tmp/unmatched')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill_path = root / "skills" / "demo" / "SKILL.md"
+            skill_path.parent.mkdir(parents=True, exist_ok=True)
+            skill_path.write_text("# Demo\n", encoding="utf-8")
+            idx = {
+                os.path.realpath(skill_path): {
+                    "skill_id": "demo",
+                    "skill_revision": "rev1",
+                    "tier": "repo",
+                }
+            }
+
+            tpath = root / "sess" / ".system_generated" / "logs" / "transcript.jsonl"
+            tpath.parent.mkdir(parents=True, exist_ok=True)
+            tpath.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "model": "gemini-4",
+                                "tool_calls": [
+                                    {"id": "c1", "name": "view_file", "args": {"Path": f'"{skill_path}"'}},
+                                    {"id": "c2", "name": "view_file", "args": {"Path": str(skill_path)}},
+                                ],
+                            }
+                        ),
+                        json.dumps({"type": "TOOL_RESULT", "tool_call_id": "c1", "status": "DONE", "content": "ok"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            extracted = telemetry_mod.extract_agy_skill_events(tpath, idx, role="build")
+            kinds = {(e["skill_id"], e["evidence_kind"]): e["read_count"] for e in extracted["events"]}
+            self.assertEqual(kinds[("demo", "loaded")], 1)
+            self.assertEqual(kinds[("demo", "failed_read")], 1)
+
+            stream_lines = [
+                json.dumps({"event": "init", "conversation_id": "conv-stream-1", "init": {"model": "gemini-4-neon"}}),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "tool",
+                            "state": "DONE",
+                            "tool_name": "view_file",
+                            "tool_info": {"parameters": {"Path": f'"{skill_path}"'}},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "agent_response",
+                            "state": "DONE",
+                            "duration_seconds": 0.25,
+                            "usage": {"input_tokens": 100, "output_tokens": 20},
+                        },
+                    }
+                ),
+                json.dumps({"type": "tool_call", "id": "legacy-1", "name": "view_file", "args": {"Path": str(skill_path)}}),
+                json.dumps({"type": "tool_result", "tool_call_id": "legacy-1", "status": "DONE", "content": "ok"}),
+                json.dumps({"type": "tool_call", "id": "legacy-2", "name": "view_file", "args": {"Path": str(skill_path)}}),
+            ]
+            parsed = telemetry_mod.parse_agy_stream_json(stream_lines, idx)
+            self.assertEqual(parsed["conversation_id"], "conv-stream-1")
+            self.assertEqual(parsed["api_calls"], 1)
+            self.assertIn("demo", parsed["loaded_skill_ids"])
+            ev_map = {(e["skill_id"], e["evidence_kind"]): e["read_count"] for e in parsed["events"]}
+            self.assertEqual(ev_map[("demo", "loaded")], 2)
+            self.assertEqual(ev_map[("demo", "failed_read")], 1)
+
+    def test_role_detection_and_primary_role_model_pinning(self) -> None:
+        from lib import telemetry as telemetry_mod
+
+        self.assertEqual(telemetry_mod._FALLBACK_MAX_LINES, 64)
+        self.assertEqual(telemetry_mod._FALLBACK_MAX_BYTES, 256 * 1024)
+
+        sibling_mention = (
+            'task.json: {"prompts": {"orchestrator": "/repo/prompts/orchestrator.md", "brain": "/repo/prompts/brain.md"}}\n'
+            "Load /home/linroot/dotfiles/factory/.config/factory/prompts/brain.md and review.\n"
+        )
+        self.assertEqual(telemetry_mod._detect_role_from_text(sibling_mention), "brain")
+
+        path_only = "reading /repo/prompts/builder.md after noting orchestrator.md"
+        self.assertEqual(telemetry_mod._detect_role_from_text(path_only), "build")
+        self.assertEqual(telemetry_mod._detect_role_from_text("cwd=/tmp/wt builder.md"), "build")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = FactoryLedger(root / "factory.db")
+            wt = root / "wt"
+            wt.mkdir()
+            lane = ledger.create_lane(
+                lane_id="lane-role-pin",
+                issue_id="dotfiles-role",
+                repo_root=str(root),
+                repo_name="dotfiles",
+                worktree_path=str(wt),
+                branch="factory/role",
+                base_branch="main",
+                base_sha="abc123",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=3,
+                builder_model="gemini-4-hydrogen-medium",
+            )
+            brain_dir = root / "brain"
+            for sid, model_name, role_file in (
+                ("sess-build", "model-build-actual", "builder.md"),
+                ("sess-orch", "model-orch-actual", "orchestrator.md"),
+                ("sess-brain", "model-brain-actual", "brain.md"),
+            ):
+                tpath = brain_dir / sid / ".system_generated" / "logs" / "transcript.jsonl"
+                tpath.parent.mkdir(parents=True, exist_ok=True)
+                tpath.write_text(
+                    json.dumps(
+                        {
+                            "type": "USER_INPUT",
+                            "content": f"Load /factory/prompts/{role_file} in {wt}",
+                        }
+                    )
+                    + "\n"
+                    + json.dumps({"type": "PLANNER_RESPONSE", "model": model_name, "tool_calls": []})
+                    + "\n",
+                    encoding="utf-8",
+                )
+            cfg_path = root / "skills.json"
+            cfg_path.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+
+            written = telemetry_mod.collect_lane_skill_usage(
+                ledger,
+                lane,
+                agy_brain_dir=brain_dir,
+                skills_config_path=cfg_path,
+                skill_index_by_realpath={},
+            )
+            self.assertGreaterEqual(written, 0)
+            totals = ledger.list_skill_attempt_totals()
+            self.assertEqual(len(totals), 1)
+            self.assertEqual(totals[0].role, "build")
+            self.assertEqual(totals[0].model, "model-build-actual")
+
+    def test_subagent_transcript_discovery_and_token_collection(self) -> None:
+        from lib import telemetry as telemetry_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            brain_dir = root / "brain"
+            ledger = FactoryLedger(root / "factory.db")
+            wt = root / "wt"
+            wt.mkdir()
+            lane = ledger.create_lane(
+                lane_id="lane-sub",
+                issue_id="dotfiles-sub",
+                repo_root=str(root),
+                repo_name="dotfiles",
+                worktree_path=str(wt),
+                branch="factory/sub",
+                base_branch="main",
+                base_sha="abc123",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=1,
+                builder_model="gemini-4-hydrogen-medium",
+            )
+
+            parent_t = brain_dir / "parent-1" / ".system_generated" / "logs" / "transcript.jsonl"
+            child_t = brain_dir / "child-1" / ".system_generated" / "logs" / "transcript.jsonl"
+            grand_t = brain_dir / "grand-1" / ".system_generated" / "logs" / "transcript.jsonl"
+            for p in (parent_t, child_t, grand_t):
+                p.parent.mkdir(parents=True, exist_ok=True)
+
+            parent_t.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "content": f"Load /factory/prompts/builder.md in {wt}"}),
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "model": "gemini-4-hydrogen-medium",
+                                "usage": {"input_tokens": 10, "output_tokens": 5},
+                                "tool_calls": [
+                                    {"id": "s1", "name": "invoke_subagent", "args": {}},
+                                    {"id": "s2", "name": "invoke_subagent", "args": {}},
+                                    {"id": "s3", "name": "invoke_subagent", "args": {}},
+                                ],
+                            }
+                        ),
+                        json.dumps({"type": "TOOL_RESULT", "tool_call_id": "s1", "content": {"conversationId": "child-1"}}),
+                        json.dumps({"type": "TOOL_RESULT", "tool_call_id": "s2", "content": {"conversationId": "missing-sub"}}),
+                        json.dumps({"type": "TOOL_RESULT", "tool_call_id": "s3", "content": {"conversationId": "../escape"}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            child_t.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "model": "gemini-4-flash",
+                                "usage": {"input_tokens": 20, "output_tokens": 8},
+                                "tool_calls": [{"id": "g1", "name": "invoke_subagent", "args": {}}],
+                            }
+                        ),
+                        json.dumps({"type": "TOOL_RESULT", "tool_call_id": "g1", "content": {"conversationId": "grand-1"}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            grand_t.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "model": "gemini-4-flash-lite",
+                                "usage": {"input_tokens": 30, "output_tokens": 4},
+                                "tool_calls": [{"id": "c_loop", "name": "invoke_subagent", "args": {}}],
+                            }
+                        ),
+                        json.dumps({"type": "TOOL_RESULT", "tool_call_id": "c_loop", "content": {"conversationId": "parent-1"}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            discovered = telemetry_mod.discover_subagent_transcripts(parent_t, agy_brain_dir=brain_dir)
+            self.assertEqual(
+                [(cid, p is not None) for cid, p in discovered],
+                [("child-1", True), ("grand-1", True), ("missing-sub", False), ("", False)],
+            )
+
+            telemetry_mod.collect_lane_token_usage(ledger, lane, agy_brain_dir=brain_dir)
+            rows = ledger.list_token_usage(lane_id=lane.lane_id)
+            sub_rows = [r for r in rows if r.role == "subagent"]
+            self.assertEqual(len(sub_rows), 4)
+            observed_ids = {r.session_id for r in sub_rows if r.status == "observed"}
+            self.assertEqual(observed_ids, {"child-1", "grand-1"})
+            unobserved_ids = {r.session_id for r in sub_rows if r.status == "unobserved"}
+            self.assertEqual(unobserved_ids, {"missing-sub", ""})
+
+            missing_t = brain_dir / "missing-sub" / ".system_generated" / "logs" / "transcript.jsonl"
+            missing_t.parent.mkdir(parents=True, exist_ok=True)
+            missing_t.write_text(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "model": "gemini-4-flash",
+                        "usage": {"input_tokens": 15, "output_tokens": 3},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            telemetry_mod.collect_lane_token_usage(ledger, lane, agy_brain_dir=brain_dir)
+            rows_after = [r for r in ledger.list_token_usage(lane_id=lane.lane_id) if r.role == "subagent"]
+            self.assertEqual(
+                {r.session_id for r in rows_after if r.status == "observed"},
+                {"child-1", "grand-1", "missing-sub"},
+            )
+            self.assertEqual({r.session_id for r in rows_after if r.status == "unobserved"}, {""})
+
+    def test_hq_singleton_tokens_and_cold_audit_scopes(self) -> None:
+        from lib import artifacts as artifacts_mod
+        from lib import telemetry as telemetry_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            brain_dir = root / "brain"
+            ledger = FactoryLedger(root / "factory.db")
+            hq_sessions = root / "hq-sessions.json"
+            hq_sessions.write_text(json.dumps({"ceo": "ceo-conv-1", "proactive": "missing-pro"}), encoding="utf-8")
+
+            ceo_t = brain_dir / "ceo-conv-1" / ".system_generated" / "logs" / "transcript.jsonl"
+            ceo_t.parent.mkdir(parents=True, exist_ok=True)
+            ceo_t.write_text(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "model": "gemini-4-neon-high",
+                        "usage": {"input_tokens": 50, "output_tokens": 10},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            pro_t = brain_dir / "pro-conv-1" / ".system_generated" / "logs" / "transcript.jsonl"
+            pro_t.parent.mkdir(parents=True, exist_ok=True)
+            pro_t.write_text(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "model": "gemini-4-hydrogen-medium",
+                        "usage": {"input_tokens": 40, "output_tokens": 8},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(telemetry_mod.sync_hq_singleton_tokens(ledger, agy_brain_dir=brain_dir), 1)
+            telemetry_mod.sync_incremental_tokens(
+                ledger,
+                lanes=[],
+                agy_brain_dir=brain_dir,
+                herdr_agents=[{"name": "proactive", "agent_session": {"kind": "id", "value": "pro-conv-1"}}],
+            )
+            hq_rows = ledger.list_token_usage(scope="hq_singleton")
+            self.assertEqual({r.role for r in hq_rows}, {"ceo", "proactive"})
+            self.assertTrue(all(r.lane_id == "" and r.status == "observed" for r in hq_rows))
+
+            wt = root / "wt"
+            (wt / ".factory").mkdir(parents=True, exist_ok=True)
+            stream_adv = "\n".join(
+                [
+                    json.dumps({"event": "init", "conversation_id": "adv-conv-1", "init": {"model": "gemini-4-neon-high"}}),
+                    json.dumps(
+                        {
+                            "event": "step_update",
+                            "step_update": {
+                                "step_type": "agent_response",
+                                "state": "DONE",
+                                "usage": {"input_tokens": 120, "output_tokens": 30},
+                            },
+                        }
+                    ),
+                    json.dumps({"event": "result", "result": {"response": "NO BLOCKING DEFECTS FOUND"}}),
+                ]
+            )
+            with mock.patch("lib.artifacts.subprocess.run") as mock_run:
+                mock_run.return_value = subprocess.CompletedProcess(["agy"], 0, stdout=stream_adv, stderr="")
+                adv_path = artifacts_mod.run_adversarial_review(wt, model="gemini-4-neon-high", effort="high", dry_run=False)
+                cmd = mock_run.call_args[0][0]
+                self.assertIn("--output-format", cmd)
+                self.assertIn("stream-json", cmd)
+            self.assertIn("NO BLOCKING DEFECTS FOUND", adv_path.read_text(encoding="utf-8"))
+            usage_doc = json.loads((wt / ".factory" / "adversarial.usage.json").read_text(encoding="utf-8"))
+            self.assertEqual(usage_doc["conversation_id"], "adv-conv-1")
+            self.assertEqual(usage_doc["usage"]["input_tokens"], 120)
+
+            stream_cleanup = "\n".join(
+                [
+                    json.dumps({"event": "init", "conversation_id": "clean-conv-1", "init": {"model": "gemini-4-hydrogen-high"}}),
+                    json.dumps(
+                        {
+                            "event": "step_update",
+                            "step_update": {
+                                "step_type": "agent_response",
+                                "state": "DONE",
+                                "usage": {"input_tokens": 80, "output_tokens": 12},
+                            },
+                        }
+                    ),
+                    json.dumps({"event": "result", "result": {"response": "CLEANUP_VERDICT: APPROVE\nREASON: safe"}}),
+                ]
+            )
+            with mock.patch("lib.artifacts.subprocess.run") as mock_run:
+                mock_run.return_value = subprocess.CompletedProcess(["agy"], 0, stdout=stream_cleanup, stderr="")
+                audit = artifacts_mod.run_cleanup_audit(wt, summary={"lane_id": "l1"}, dry_run=False)
+            self.assertEqual(audit["verdict"], "APPROVE")
+            self.assertEqual(audit["conversation_id"], "clean-conv-1")
+            self.assertEqual(audit["usage"]["input_tokens"], 80)
+
+    def test_stats_and_stats_view_all_gates_and_token_scopes(self) -> None:
+        from lib import stats as stats_mod
+        from lib import stats_view as stats_view_mod
+
+        self.assertEqual(len(stats_mod.JEV_GATES), 10)
+        for gate in ("kube_alert_triage", "renovate_pr_safety", "subagent_tier"):
+            self.assertIn(gate, stats_mod.JEV_GATES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = FactoryLedger(root / "factory.db")
+            cal_log = root / "jev-calibration.jsonl"
+            cal_log.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"gate": "kube_alert_triage", "latency_ms": 12.0, "input_tokens": 20, "cost_usd": 0.0001, "transport_unsure": False, "min_margin": 0.4}),
+                        json.dumps({"gate": "renovate_pr_safety", "latency_ms": 15.0, "input_tokens": 25, "cost_usd": 0.0002, "transport_unsure": False, "min_margin": 0.5}),
+                        json.dumps({"gate": "subagent_tier", "latency_ms": 10.0, "input_tokens": 18, "cost_usd": 0.0001, "transport_unsure": False, "min_margin": 0.6}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            for sc, role, model_name in (
+                ("hq_singleton", "ceo", "gemini-4-neon-high"),
+                ("kube_watch_triage", "kube_watch", "deepseek-v4.1-flash"),
+                ("skill_eval", "skill_eval", "deepseek-v4.1-flash"),
+            ):
+                ledger.upsert_token_usage(
+                    lane_id="",
+                    scope=sc,
+                    runtime="agy" if sc == "hq_singleton" else "opencode",
+                    role=role,
+                    model=model_name,
+                    session_id=f"sid-{sc}",
+                    status="observed",
+                    input_tokens=100,
+                    cache_read_tokens=0,
+                    cache_write_tokens=0,
+                    output_tokens=20,
+                    reasoning_tokens=0,
+                    api_calls=1,
+                    cost_usd=None,
+                    source="test",
+                )
+
+            report = stats_mod.compute_stats(ledger, calibration_log=cal_log, include_jev=True)
+            self.assertEqual(report["jev"]["gates"]["kube_alert_triage"]["ask_calls"], 1)
+            self.assertEqual(report["jev"]["gates"]["renovate_pr_safety"]["ask_calls"], 1)
+            self.assertEqual(report["jev"]["gates"]["subagent_tier"]["ask_calls"], 1)
+
+            rendered = stats_mod.render_stats(report)
+            self.assertIn("[hq_singleton]", rendered)
+            self.assertIn("[kube_watch_triage]", rendered)
+            self.assertIn("[skill_eval]", rendered)
+            self.assertIn("-" * 105, rendered)
+
+            for width in (44, 80, 140):
+                dash_lines = stats_view_mod.render_stats_segments(report, width=width)
+                for dl in dash_lines:
+                    self.assertLessEqual(sum(len(txt) for txt, _ in dl), width)
+            flat_80 = "\n".join("".join(txt for txt, _ in dl) for dl in stats_view_mod.render_stats_segments(report, width=80))
+            self.assertIn("hq", flat_80)
+            self.assertIn("kube", flat_80)
+            self.assertIn("skills", flat_80)
+
+    def test_controller_cold_audit_and_compute_stats_herdr_agents(self) -> None:
+        from lib import stats as stats_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = FactoryLedger(root / "factory.db")
+            ctl = FactoryController(ledger=ledger, dry_run=False)
+            ctl._record_cold_audit_token_usage(
+                "lane-cold-1",
+                role="adversarial",
+                model="gemini-4-neon-high",
+                session_id="adv-conv-9",
+                usage={"input_tokens": 111, "cache_read_tokens": 10, "cache_write_tokens": 0, "output_tokens": 22, "reasoning_tokens": 3},
+                api_calls=2,
+            )
+            ctl._record_cold_audit_token_usage(
+                "lane-cold-1",
+                role="cleanup",
+                model="gemini-4-hydrogen-high",
+                session_id="clean-conv-9",
+                usage={"input_tokens": 77, "output_tokens": 11},
+                api_calls=1,
+            )
+            cold_rows = ledger.list_token_usage(lane_id="lane-cold-1", scope="cold_audit")
+            self.assertEqual({r.role for r in cold_rows}, {"adversarial", "cleanup"})
+            self.assertEqual({r.source for r in cold_rows}, {"agy_stream_json"})
+
+            brain_dir = root / "brain"
+            ceo_t = brain_dir / "ceo-herdr-1" / ".system_generated" / "logs" / "transcript.jsonl"
+            ceo_t.parent.mkdir(parents=True, exist_ok=True)
+            ceo_t.write_text(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "model": "gemini-4-neon-high",
+                        "usage": {"input_tokens": 33, "output_tokens": 7},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            report = stats_mod.compute_stats(
+                ledger,
+                agy_brain_dir=brain_dir,
+                sync_tokens=True,
+                herdr_agents=[{"name": "ceo", "agent_session": {"kind": "id", "value": "ceo-herdr-1"}}],
+            )
+            hq_models = report["tokens"]["by_scope"]["hq_singleton"]["by_model"]
+            self.assertEqual(len(hq_models), 1)
+            self.assertEqual(hq_models[0]["input_tokens"], 33)
+
+
 if __name__ == "__main__":
     unittest.main()

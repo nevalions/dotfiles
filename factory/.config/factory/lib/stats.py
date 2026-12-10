@@ -15,10 +15,36 @@ from .experiments import compute_experiment_stats, load_experiments_config
 from .jev_questions import DEFAULT_CALIBRATION_LOG, load_gate_modes
 from .ledger import AgentTaskRecord, FactoryLedger, LaneRecord, TokenUsageRecord
 from .progress import ProgressSnapshot
-from .telemetry import classify_failure_category, collect_lane_token_usage, sync_incremental_tokens, sync_jev_token_usage
+from .telemetry import (
+    classify_failure_category,
+    collect_lane_token_usage,
+    sync_hq_singleton_tokens,
+    sync_incremental_tokens,
+    sync_jev_token_usage,
+)
 
 CANONICAL_STAGES = ("plan", "implement", "review", "deliver", "closeout")
-JEV_GATES = ("intake", "watchdog", "escalation", "diff_risk", "ci_failure", "cleanup_ready", "pipeline_advisor")
+JEV_GATES = (
+    "intake",
+    "watchdog",
+    "escalation",
+    "diff_risk",
+    "ci_failure",
+    "cleanup_ready",
+    "pipeline_advisor",
+    "kube_alert_triage",
+    "renovate_pr_safety",
+    "subagent_tier",
+)
+TOKEN_SCOPES = (
+    "lane_agent",
+    "hq_singleton",
+    "jev_gate",
+    "advisor_llm",
+    "cold_audit",
+    "kube_watch_triage",
+    "skill_eval",
+)
 BREAKDOWN_DIMENSIONS = ("repo", "model", "delivery_mode", "lanes", "pipeline_version", "experiment")
 
 _RELATIVE_RE = re.compile(r"^(\d+)([mhdw])$", re.IGNORECASE)
@@ -580,6 +606,7 @@ def _compute_token_stats(
     agy_brain_dir: Path | None,
     sync_tokens: bool | str,
     extra_token_usage: Sequence[TokenUsageRecord] | None = None,
+    herdr_agents: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[TokenUsageRecord]]:
     if sync_tokens == "incremental":
         sync_incremental_tokens(
@@ -587,12 +614,14 @@ def _compute_token_stats(
             lanes=lanes,
             calibration_log=calibration_log,
             agy_brain_dir=agy_brain_dir,
+            herdr_agents=herdr_agents,
         )
     elif sync_tokens:
         sync_jev_token_usage(ledger, calibration_log)
         for ln in lanes:
             if not getattr(ln, "machine", None):
-                collect_lane_token_usage(ledger, ln, agy_brain_dir=agy_brain_dir)
+                collect_lane_token_usage(ledger, ln, herdr_agents=herdr_agents, agy_brain_dir=agy_brain_dir)
+        sync_hq_singleton_tokens(ledger, agy_brain_dir=agy_brain_dir, herdr_agents=herdr_agents)
 
     all_rows = list(ledger.list_token_usage(since=since))
     if extra_token_usage:
@@ -604,7 +633,7 @@ def _compute_token_stats(
         if (r.lane_id in lane_ids) or (r.lane_id == "" and repo is None)
     ]
 
-    scopes = ("lane_agent", "jev_gate", "advisor_llm", "cold_audit")
+    scopes = TOKEN_SCOPES
     by_scope: dict[str, dict[str, Any]] = {sc: {"by_model": []} for sc in scopes}
     grouped: dict[str, dict[tuple[str, str], dict[str, Any]]] = {sc: {} for sc in scopes}
     role_grouped: dict[tuple[str, str], dict[str, Any]] = {}
@@ -694,7 +723,7 @@ def _compute_token_stats(
             "by_role": by_role,
             "unobserved_total": unobserved_total,
             "accounting_note": (
-                "Scopes (lane_agent, jev_gate, advisor_llm, cold_audit) are reported separately; "
+                f"Scopes ({', '.join(TOKEN_SCOPES)}) are reported separately; "
                 "output_tokens includes reported reasoning_tokens; unpriced runtimes report cost_status=unknown."
             ),
         },
@@ -936,6 +965,7 @@ def compute_stats(
     sync_tokens: bool | str = False,
     extra_lanes: Sequence[LaneRecord] | None = None,
     extra_token_usage: Sequence[TokenUsageRecord] | None = None,
+    herdr_agents: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute pipeline KPIs, stage timings, breakdowns, and optional Jev gate telemetry."""
     ref_now = now if now is not None else time.time()
@@ -1018,6 +1048,7 @@ def compute_stats(
         agy_brain_dir=agy_brain_dir,
         sync_tokens=sync_tokens,
         extra_token_usage=extra_token_usage,
+        herdr_agents=herdr_agents,
     )
     exp_cfg = dict(experiments_config) if experiments_config is not None else load_experiments_config()
     advisor_runs = ledger.list_advisor_runs(limit=1)
@@ -1448,7 +1479,7 @@ def render_stats(report: Mapping[str, Any], *, group_by: str | None = None) -> s
     lines.append(f"Token Usage by Model (unobserved={tokens.get('unobserved_total', 0)}):")
     by_scope = tokens.get("by_scope") or {}
     any_tok = False
-    for sc in ("lane_agent", "jev_gate", "advisor_llm", "cold_audit"):
+    for sc in (*TOKEN_SCOPES, *sorted(k for k in by_scope if k not in TOKEN_SCOPES)):
         models = (by_scope.get(sc) or {}).get("by_model") or []
         if not models:
             continue
@@ -1512,10 +1543,10 @@ def render_stats(report: Mapping[str, Any], *, group_by: str | None = None) -> s
             f"malformed={jev['malformed_lines']}):"
         )
         lines.append(
-            f"{'GATE':<17} {'MODE':<8} {'ASKS':<6} {'UNSURE':<7} {'LOW-M':<6} "
+            f"{'GATE':<19} {'MODE':<8} {'ASKS':<6} {'UNSURE':<7} {'LOW-M':<6} "
             f"{'AVG-MS':<8} {'P90-MS':<8} {'TOKENS':<9} {'COST($)':<10} {'SHADOW':<7} {'AGREE':<8}"
         )
-        lines.append("-" * 103)
+        lines.append("-" * 105)
         for gate in JEV_GATES:
             g = jev["gates"][gate]
             mode = "active" if g["active"] else "shadow"
@@ -1523,7 +1554,7 @@ def render_stats(report: Mapping[str, Any], *, group_by: str | None = None) -> s
             p90_ms = f"{g['p90_latency_ms']:.1f}" if g["p90_latency_ms"] is not None else "n/a"
             agree_str = _fmt_pct(g["shadow_agree_rate"])
             lines.append(
-                f"{gate:<17} {mode:<8} {g['ask_calls']:<6} {g['transport_unsure']:<7} {g['low_margin_calls']:<6} "
+                f"{gate:<19} {mode:<8} {g['ask_calls']:<6} {g['transport_unsure']:<7} {g['low_margin_calls']:<6} "
                 f"{avg_ms:<8} {p90_ms:<8} {g['input_tokens_total']:<9} {g['cost_usd_total']:<10.6f} "
                 f"{g['shadow_comparisons']:<7} {agree_str:<8}"
             )
