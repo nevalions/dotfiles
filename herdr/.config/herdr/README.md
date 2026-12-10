@@ -114,7 +114,7 @@ every `Ctrl+a`.
 | `prefix r`                   | reviewr diff sidebar (toggle)                                     |
 | `prefix f`                   | file viewer, split beside the pane                                |
 | `prefix Alt+f`               | file viewer, own tab                                              |
-| `prefix Up`                  | herdr-plus: projects picker (9 projects — see below)               |
+| `prefix Up`                  | herdr-plus: projects picker (16 projects — see below)               |
 | `prefix Down`                | herdr-plus: quick actions                                         |
 | `prefix Shift+l`             | apply workspace layout (plugin binding)                           |
 

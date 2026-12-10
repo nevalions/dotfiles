@@ -170,7 +170,7 @@ class UnifiedTests(unittest.TestCase):
             self.assertTrue(os.access(agent / 'bin' / launcher, os.X_OK))
         self.assertEqual(set(agent.iterdir()), {
             instructions, extensions, agent / 'bin', agent / 'agents', agent / 'team',
-            agent / 'honcho-cli', agent / 'skills',
+            agent / 'honcho-cli', agent / 'kube-maintenance', agent / 'yt-maintenance', agent / 'skills',
         })
 
     def test_named_settings_native_cli_after_conflicts_and_no_check_writes(self):

@@ -1,6 +1,6 @@
 ---
 name: codex-to-kimi
-description: Use when adding or refreshing Kimi Code support in a repository or machine that has Codex instructions, skills, agents, hooks, plugins, or MCP configuration while retaining the Codex setup.
+description: Add or refresh a Kimi Code companion to a repository or machine that has Codex config (AGENTS.md, skills, agents, hooks, plugins, MCP), preserving the Codex setup. Codex→Kimi only; see claude-to-codex for Claude→Codex, tools-audit for read-only inventory.
 ---
 
 # Codex to Kimi

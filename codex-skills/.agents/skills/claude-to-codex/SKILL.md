@@ -1,6 +1,6 @@
 ---
 name: claude-to-codex
-description: Use when adding or refreshing Codex support in a repository with Claude Code instructions, skills, commands, agents, hooks, plugins, or MCP configuration while retaining the Claude setup.
+description: Add or refresh a Codex companion to a repository that has Claude Code config (CLAUDE.md, skills, commands, agents, hooks, plugins, MCP), preserving the Claude setup. Claude→Codex only; see codex-to-kimi for Codex→Kimi, tools-audit for read-only inventory.
 ---
 
 ## Model selection

@@ -1,6 +1,6 @@
 ---
 name: docs-commit
-description: "Check docs for refactoring needs after changes, then commit"
+description: "Update documentation made stale by the current changes, then commit. Doc updates only; route general commits to commit-task."
 disable-model-invocation: true
 ---
 

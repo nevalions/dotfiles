@@ -1,6 +1,6 @@
 ---
 name: create
-description: Use when the user requests creating or recording a bd (beads) issue for a task, bug, or feature.
+description: Create or record a single bd (beads) issue for a task, bug, or feature. Use for "create a ticket"; the beads skill manages the tracker itself (multi-session workflow, dependencies, compaction recovery).
 ---
 
 ## Model selection
@@ -32,7 +32,7 @@ beads. Beads is the `bd` CLI plus a per-repo `.beads/` store. When the user
 names a column they want the task parked in, read the board mechanics before
 creating: `todo` is not a resting state in Hermes kanban, so pick `--triage`,
 `block`, or an assignee instead of forcing a status. Mechanics live in the
-`hermes-agent` skill's background-systems reference (kanban section).
+Hermes kanban board reference (`hermes kanban --help`).
 
 bd notes:
 - Descriptions, acceptance, and notes are plain text / markdown (no HTML).

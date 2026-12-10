@@ -1,6 +1,6 @@
 ---
 name: merge
-description: Use when the user requests push, commit and push, or integrating a task into the default branch; respect explicit branch-only push/PR requests.
+description: Use when the user requests push, commit and push, or integrating a task into the default branch (local squash-merge). Respect explicit branch-only push/PR requests — those use pr.
 ---
 
 ## Authorization

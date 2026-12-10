@@ -1,11 +1,10 @@
 ---
 name: beads
 description: >
-  Dolt-powered issue tracker for multi-session work with dependencies and persistent
+  Dolt-powered issue tracker (bd) for multi-session work with dependencies and persistent
   memory across conversation compaction. Use when work spans sessions, has blockers,
-  or needs context recovery after compaction. Trigger with "create task", "what's
-  ready", "track this work", "resume after compaction". Make sure to use this skill
-  whenever managing multi-session work, tracking dependencies, or recovering context.
+  or needs context recovery after compaction. Triggers: "what's ready", "track this work",
+  "resume after compaction".
 allowed-tools: "Read,Bash(bd:*)"
 version: "0.60.0"
 author: "Steve Yegge <steve.yegge@gmail.com>"

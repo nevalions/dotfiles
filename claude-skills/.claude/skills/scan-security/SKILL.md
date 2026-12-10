@@ -1,6 +1,6 @@
 ---
 name: scan-security
-description: "Run a Semgrep CLI security scan and file results to bd/beads (plan only, no code changes)"
+description: "Run a Semgrep CLI security scan and report findings. Filing findings to bd/beads requires authorization; remediation is out of scope."
 disable-model-invocation: true
 context: fork
 agent: Plan
@@ -15,6 +15,7 @@ Requirements:
 
 After scanning:
 1) Summarize findings (counts by severity and category).
+   Continue to issue filing only when the user has authorized recording the findings in bd; otherwise report findings and stop before steps 2–5.
 2) Confirm bd is initialized here (`bd ready` or a `.beads/` dir). If not, note it and skip filing.
 3) Create a bd (beads) parent issue in this repo and capture the returned id:
    `bd create "Security scan findings (Semgrep)" -l security -p 1`

@@ -1,7 +1,6 @@
 ---
 name: search
-description: 'Web-backed research via Perplexity. Modes: $search query, $search plan
-  topic, $search ecosystem topic, $search security topic'
+description: 'Web-backed research via Perplexity. Modes: <query>, plan <topic>, ecosystem <topic>, security <topic>'
 ---
 
 ## Model selection
@@ -30,7 +29,7 @@ Check release notes and recent announcements: breaking changes, recommended defa
 
 Focus on official standards (RFCs, W3C, OWASP, browser vendors), recent changes or deprecations, and real-world pitfalls. Output: short summary, do / don't list, what changed recently, actionable recommendations for a production system.
 
-Use the arguments supplied with `$search` as the mode and topic.
+Use the arguments supplied as the mode and topic.
 
 ## When the runtime has no perplexity tool
 

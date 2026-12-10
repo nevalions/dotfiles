@@ -1,6 +1,6 @@
 ---
 name: pr
-description: Use when the user explicitly requests a feature-branch-only push or pull request preparation; unqualified push uses merge.
+description: Use when the user explicitly requests a feature-branch-only push ("push only this branch") or pull request preparation. An unqualified push or commit-and-push uses merge (squash-merge).
 ---
 
 ## Authorization

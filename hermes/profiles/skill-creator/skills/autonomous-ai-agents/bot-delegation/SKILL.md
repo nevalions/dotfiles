@@ -7,7 +7,7 @@ license: MIT
 metadata:
   hermes:
     tags: [bots, profiles, delegation, chat, oneshot]
-    related_skills: [hermes-agent]
+    related_skills: []
 ---
 
 # Delegate to a Hermes Bot Profile

@@ -1,6 +1,6 @@
 ---
 name: check-agents
-description: Verify whether global or project agents.md instructions are applied
+description: Use when checking whether global or project AGENTS.md instructions are active or resolving their scope.
 disable-model-invocation: true
 context: fork
 agent: Plan

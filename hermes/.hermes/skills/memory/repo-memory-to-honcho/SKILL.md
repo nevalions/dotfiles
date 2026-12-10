@@ -1,6 +1,6 @@
 ---
 name: repo-memory-to-honcho
-description: "Use when ingesting repo memory into a Honcho peer."
+description: "Distill a repository's docs, status, and beads into its dedicated Honcho repo peer, then verify the write. Use for \"ingest repo memory into Honcho\"; not for saving a single verified finding (that is honcho-save) or personal-memory updates."
 version: 1.0.0
 author: Hermes Agent
 license: MIT

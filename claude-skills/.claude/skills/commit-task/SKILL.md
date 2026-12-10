@@ -1,6 +1,6 @@
 ---
 name: commit-task
-description: "Commit changes and close a bd (beads) issue (e.g. /commit-task sb-5)"
+description: "Commit repository changes for a bd (beads) issue (e.g. /commit-task sb-5). Commit-only — does not authorize push, merge, or closing the issue before checks pass."
 disable-model-invocation: true
 argument-hint: "<bd-issue-id>"
 ---
