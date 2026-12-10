@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import time
@@ -56,6 +57,35 @@ def _parse_positive_int(raw: Any) -> int | None:
     except (TypeError, ValueError):
         return None
     return value if value > 0 else None
+
+
+def _parse_bool(raw: Any, *, default: bool) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in {"true", "1", "yes", "on"}:
+            return True
+        if norm in {"false", "0", "no", "off"}:
+            return False
+    return default
+
+
+def resolve_hc_binary(hc_binary: str = "hc") -> str:
+    candidate = (hc_binary or "").strip() or "hc"
+    if os.path.sep in candidate or (os.altsep and os.altsep in candidate):
+        return hc_binary
+    if shutil.which(candidate) is not None:
+        return hc_binary
+    for directory in (Path.home() / ".local" / "bin", Path("/usr/local/bin")):
+        probe = directory / candidate
+        if probe.is_file() and os.access(probe, os.X_OK):
+            return str(probe)
+    return hc_binary
 
 
 @dataclass(frozen=True)
@@ -237,7 +267,12 @@ def load_fleet_config(
     master = raw_master or None
     machines = _norm_str_tuple(data.get("machines"))
     allow_machines = _norm_str_tuple(data.get("allow_machines"))
-    auto_discover = bool(data.get("auto_discover_hc", True))
+    auto_discover = _parse_bool(data.get("auto_discover_hc"), default=True)
+    env_auto_discover = active_env.get("FACTORY_AUTO_DISCOVER_HC", "").strip()
+    if env_auto_discover:
+        auto_discover = _parse_bool(env_auto_discover, default=auto_discover)
+    if role == "master" and not auto_discover and not machines and not env_auto_discover:
+        auto_discover = True
     try:
         poll_timeout_s = max(1.0, float(data.get("poll_timeout_s", DEFAULT_POLL_TIMEOUT_S)))
     except (TypeError, ValueError):
@@ -305,10 +340,75 @@ def save_fleet_config(cfg: FleetConfig, config_path: Path | None = None) -> Path
     """Atomically write `fleet.json`."""
     path = Path(config_path).expanduser() if config_path is not None else default_fleet_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg.to_dict(), indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        tmp.write_text(json.dumps(cfg.to_dict(), indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return path
+
+
+def sync_master_fleet_config(
+    cfg: FleetConfig,
+    *,
+    worker_machines: Sequence[str] = (),
+    config_path: Path | None = None,
+    create_if_missing: bool = False,
+) -> tuple[FleetConfig, bool]:
+    """Repair degenerate master config and additively persist verified worker machines."""
+    if not cfg.is_master():
+        return (cfg, False)
+    path = Path(config_path).expanduser() if config_path is not None else default_fleet_config_path()
+    had_file = path.is_file()
+    if not had_file and not create_if_missing:
+        return (cfg, False)
+
+    raw_data: dict[str, Any] = {}
+    if had_file:
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw_data = loaded
+        except (OSError, ValueError):
+            raw_data = {}
+        disk_role = str(raw_data.get("role") or "").strip().lower()
+        if disk_role != "master":
+            return (cfg, False)
+
+    base_disk = load_fleet_config(config_path=path, env={}) if had_file else cfg
+    self_names = {n for n in (base_disk.resolved_host_name(), socket.gethostname()) if n}
+    allow_set = set(base_disk.allow_machines)
+    filtered_workers: list[str] = []
+    for machine in worker_machines:
+        name = str(machine or "").strip()
+        if not name or name in self_names:
+            continue
+        if allow_set and name not in allow_set:
+            continue
+        if name not in filtered_workers:
+            filtered_workers.append(name)
+
+    merged_machines = tuple(dict.fromkeys([*base_disk.machines, *filtered_workers]))
+    updated_disk = FleetConfig(
+        role="master",
+        host_name=base_disk.host_name,
+        master=None,
+        machines=merged_machines,
+        allow_machines=base_disk.allow_machines,
+        auto_discover_hc=base_disk.auto_discover_hc or (not merged_machines),
+        poll_timeout_s=base_disk.poll_timeout_s,
+        max_lanes=base_disk.max_lanes,
+    )
+    if had_file and updated_disk.to_dict() == raw_data:
+        return (cfg, False)
+
+    save_fleet_config(updated_disk, config_path=path)
+    return (load_fleet_config(config_path=path), True)
 
 
 def discover_hc_machines(
@@ -326,7 +426,7 @@ def discover_hc_machines(
             if run_fn is not None:
                 raw = run_fn([hc_binary, "machine", "ls", "--json"], 5.0)
             else:
-                raw = run_cli([hc_binary, "machine", "ls", "--json"], timeout=5.0, parse_json=True)
+                raw = run_cli([resolve_hc_binary(hc_binary), "machine", "ls", "--json"], timeout=5.0, parse_json=True)
         except (HerdrError, OSError):
             raw = {}
 
@@ -429,7 +529,7 @@ def run_remote_factory_ctl(
     argv = build_remote_exec_argv(
         machine,
         factory_argv,
-        hc_binary=hc_binary,
+        hc_binary=resolve_hc_binary(hc_binary),
         remote_factory_bin=remote_factory_bin,
         timeout_s=timeout_s,
         cwd=cwd,
@@ -1236,7 +1336,7 @@ def fetch_remote_bead_detail(
     try:
         proc = subprocess.run(
             [
-                hc_binary,
+                resolve_hc_binary(hc_binary),
                 "exec",
                 "--on",
                 machine,
@@ -1337,12 +1437,13 @@ def relay_ceo_packet_to_master(
                 fallback_hq_addr = addr
         return fallback_hq_addr
 
+    bin_name = hc_binary if run_fn is not None else resolve_hc_binary(hc_binary)
     try:
-        ls_labeled = _call([hc_binary, "ls", "--json", "--label", "factory.agent=ceo"], 5.0)
+        ls_labeled = _call([bin_name, "ls", "--json", "--label", "factory.agent=ceo"], 5.0)
         labeled_terms = ls_labeled.get("terminals") if isinstance(ls_labeled, dict) else None
         target_addr = _find_ceo_in_terminals(labeled_terms, trust_label_filter=True)
         if not target_addr:
-            ls_res = _call([hc_binary, "ls", "--json"], 5.0)
+            ls_res = _call([bin_name, "ls", "--json"], 5.0)
             terminals = ls_res.get("terminals") if isinstance(ls_res, dict) else None
             target_addr = _find_ceo_in_terminals(terminals, trust_label_filter=False)
     except Exception as exc:
@@ -1353,7 +1454,7 @@ def relay_ceo_packet_to_master(
 
     msg = f"FACTORY_EVENT {json.dumps(enriched, ensure_ascii=False, sort_keys=True)}"
     try:
-        _call([hc_binary, "send", "--json", target_addr, msg], 15.0)
+        _call([bin_name, "send", "--json", target_addr, msg], 15.0)
         return (True, target_addr)
     except Exception as exc:
         return (False, f"hc send to {target_addr} failed: {exc}")
@@ -1398,7 +1499,7 @@ def list_fleet_agents(
         if run_fn is not None:
             raw = run_fn([hc_binary, "ls", "--json"], 5.0)
         else:
-            raw = run_cli([hc_binary, "ls", "--json"], timeout=5.0, parse_json=True)
+            raw = run_cli([resolve_hc_binary(hc_binary), "ls", "--json"], timeout=5.0, parse_json=True)
     except (HerdrError, OSError):
         return []
 

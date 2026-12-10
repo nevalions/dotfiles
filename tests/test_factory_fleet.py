@@ -59,9 +59,11 @@ from lib.fleet import (  # noqa: E402
     merge_beads_snapshots,
     relay_ceo_packet_to_master,
     resolve_fleet_max_lanes,
+    resolve_hc_binary,
     resolve_max_lanes,
     save_fleet_config,
     sync_fleet_beads,
+    sync_master_fleet_config,
 )
 from lib.proactive import (  # noqa: E402
     ProactiveCandidate,
@@ -3864,6 +3866,483 @@ class TestProactiveReleaseAlerts(unittest.TestCase):
         ):
             master_ctl2._poll_fleet_master(force=True)
         prompt_mock_fb2.assert_not_called()
+
+
+class TestMasterFleetPersistence(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="factory-fleet-persist-")
+        self.tmp_path = Path(self._tmpdir.name)
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def test_load_fleet_config_booleans_and_degenerate_master_self_heal(self) -> None:
+        cfg_path = self.tmp_path / "fleet.json"
+
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "role": "master",
+                    "host_name": "bay-claw",
+                    "machines": [],
+                    "auto_discover_hc": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertTrue(load_fleet_config(config_path=cfg_path, env={}).auto_discover_hc)
+
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "role": "master",
+                    "host_name": "bay-claw",
+                    "machines": [],
+                    "auto_discover_hc": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        healed = load_fleet_config(config_path=cfg_path, env={})
+        self.assertTrue(healed.auto_discover_hc)
+
+        env_disabled = load_fleet_config(
+            config_path=cfg_path,
+            env={"FACTORY_AUTO_DISCOVER_HC": "0"},
+        )
+        self.assertFalse(env_disabled.auto_discover_hc)
+
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "role": "master",
+                    "host_name": "bay-claw",
+                    "machines": ["archlinux"],
+                    "auto_discover_hc": "false",
+                }
+            ),
+            encoding="utf-8",
+        )
+        static_master = load_fleet_config(config_path=cfg_path, env={})
+        self.assertFalse(static_master.auto_discover_hc)
+        self.assertEqual(static_master.machines, ("archlinux",))
+
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "role": "standalone",
+                    "host_name": "laptop",
+                    "machines": [],
+                    "auto_discover_hc": "no",
+                }
+            ),
+            encoding="utf-8",
+        )
+        standalone_cfg = load_fleet_config(config_path=cfg_path, env={})
+        self.assertFalse(standalone_cfg.auto_discover_hc)
+
+    def test_cli_fleet_init_tri_state_auto_discover_and_validation(self) -> None:
+        ctl_mod = _load_factory_ctl_module()
+        cfg_path = self.tmp_path / "fleet.json"
+        parser = ctl_mod.build_parser()
+
+        with self.assertRaises(ValueError):
+            args_bad = parser.parse_args(
+                ["fleet", "init", "--role", "master", "--no-auto-discover", "--config", str(cfg_path)]
+            )
+            ctl_mod.cmd_fleet(args_bad)
+        self.assertFalse(cfg_path.exists())
+
+        args_static = parser.parse_args(
+            [
+                "fleet",
+                "init",
+                "--role",
+                "master",
+                "--host-name",
+                "bay-claw",
+                "--no-auto-discover",
+                "--machine",
+                "archlinux",
+                "--machine",
+                "archlinux",
+                "--machine",
+                " asus-nix ",
+                "--config",
+                str(cfg_path),
+            ]
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ctl_mod.cmd_fleet(args_static), 0)
+        saved_static = load_fleet_config(config_path=cfg_path, env={})
+        self.assertFalse(saved_static.auto_discover_hc)
+        self.assertEqual(saved_static.machines, ("archlinux", "asus-nix"))
+
+        args_partial = parser.parse_args(
+            [
+                "fleet",
+                "init",
+                "--role",
+                "master",
+                "--poll-timeout",
+                "25",
+                "--config",
+                str(cfg_path),
+            ]
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ctl_mod.cmd_fleet(args_partial), 0)
+        preserved = load_fleet_config(config_path=cfg_path, env={})
+        self.assertFalse(preserved.auto_discover_hc)
+        self.assertEqual(preserved.poll_timeout_s, 25.0)
+        self.assertEqual(preserved.machines, ("archlinux", "asus-nix"))
+
+        args_reenable = parser.parse_args(
+            [
+                "fleet",
+                "init",
+                "--role",
+                "master",
+                "--auto-discover",
+                "--config",
+                str(cfg_path),
+            ]
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ctl_mod.cmd_fleet(args_reenable), 0)
+        reenabled = load_fleet_config(config_path=cfg_path, env={})
+        self.assertTrue(reenabled.auto_discover_hc)
+        self.assertEqual(reenabled.machines, ("archlinux", "asus-nix"))
+
+        promo_path = self.tmp_path / "promo.json"
+        save_fleet_config(
+            FleetConfig(role="standalone", host_name="bay-claw", auto_discover_hc=False, machines=()),
+            config_path=promo_path,
+        )
+        args_promo = parser.parse_args(
+            [
+                "fleet",
+                "init",
+                "--role",
+                "master",
+                "--host-name",
+                "bay-claw",
+                "--config",
+                str(promo_path),
+            ]
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ctl_mod.cmd_fleet(args_promo), 0)
+        promoted = load_fleet_config(config_path=promo_path, env={})
+        self.assertEqual(promoted.role, "master")
+        self.assertTrue(promoted.auto_discover_hc)
+
+    def test_sync_master_fleet_config_repairs_merges_and_guards(self) -> None:
+        missing_path = self.tmp_path / "missing.json"
+        master_cfg = FleetConfig(role="master", host_name="bay-claw")
+        cfg_out, saved = sync_master_fleet_config(master_cfg, worker_machines=("archlinux",), config_path=missing_path)
+        self.assertFalse(saved)
+        self.assertFalse(missing_path.exists())
+        self.assertEqual(cfg_out, master_cfg)
+
+        worker_path = self.tmp_path / "worker.json"
+        save_fleet_config(FleetConfig(role="worker", host_name="archlinux", master="bay-claw"), config_path=worker_path)
+        before_worker = worker_path.read_text(encoding="utf-8")
+        _, saved_worker = sync_master_fleet_config(master_cfg, worker_machines=("asus-nix",), config_path=worker_path)
+        self.assertFalse(saved_worker)
+        self.assertEqual(worker_path.read_text(encoding="utf-8"), before_worker)
+
+        empty_role_path = self.tmp_path / "empty-role.json"
+        empty_role_path.write_text("{}", encoding="utf-8")
+        _, saved_empty = sync_master_fleet_config(master_cfg, worker_machines=("asus-nix",), config_path=empty_role_path)
+        self.assertFalse(saved_empty)
+        self.assertEqual(empty_role_path.read_text(encoding="utf-8"), "{}")
+
+        created_path = self.tmp_path / "created-master.json"
+        rich_master = FleetConfig(
+            role="master",
+            host_name="bay-claw",
+            machines=("offline-w",),
+            allow_machines=("offline-w", "archlinux"),
+            auto_discover_hc=False,
+            poll_timeout_s=22.0,
+            max_lanes=6,
+        )
+        created_cfg, did_create = sync_master_fleet_config(
+            rich_master,
+            worker_machines=("archlinux",),
+            config_path=created_path,
+            create_if_missing=True,
+        )
+        self.assertTrue(did_create)
+        self.assertTrue(created_path.is_file())
+        self.assertEqual(created_cfg.resolved_host_name(), "bay-claw")
+        self.assertEqual(created_cfg.machines, ("offline-w", "archlinux"))
+        self.assertEqual(created_cfg.allow_machines, ("offline-w", "archlinux"))
+        self.assertEqual(created_cfg.poll_timeout_s, 22.0)
+        self.assertEqual(created_cfg.max_lanes, 6)
+        self.assertFalse(created_cfg.auto_discover_hc)
+
+        cfg_path = self.tmp_path / "master.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "role": "master",
+                    "host_name": "bay-claw",
+                    "master": None,
+                    "machines": ["offline-worker"],
+                    "allow_machines": ["offline-worker", "archlinux"],
+                    "auto_discover_hc": False,
+                    "poll_timeout_s": 25.0,
+                    "max_lanes": 6,
+                }
+            ),
+            encoding="utf-8",
+        )
+        synced_cfg, did_save = sync_master_fleet_config(
+            master_cfg,
+            worker_machines=("bay-claw", "archlinux", "blocked-node", "archlinux"),
+            config_path=cfg_path,
+        )
+        self.assertTrue(did_save)
+        self.assertEqual(synced_cfg.machines, ("offline-worker", "archlinux"))
+        self.assertFalse(synced_cfg.auto_discover_hc)
+        self.assertEqual(synced_cfg.poll_timeout_s, 25.0)
+        self.assertEqual(synced_cfg.max_lanes, 6)
+        self.assertEqual(synced_cfg.resolved_host_name(), "bay-claw")
+
+        mtime_before = cfg_path.stat().st_mtime_ns
+        _, did_save_again = sync_master_fleet_config(
+            synced_cfg,
+            worker_machines=("archlinux",),
+            config_path=cfg_path,
+        )
+        self.assertFalse(did_save_again)
+        self.assertEqual(cfg_path.stat().st_mtime_ns, mtime_before)
+
+        degen_path = self.tmp_path / "degen.json"
+        degen_path.write_text(
+            json.dumps(
+                {
+                    "role": "master",
+                    "host_name": "bay-claw",
+                    "master": None,
+                    "machines": [],
+                    "allow_machines": [],
+                    "auto_discover_hc": False,
+                    "poll_timeout_s": 10.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        repaired_cfg, did_repair = sync_master_fleet_config(master_cfg, config_path=degen_path)
+        self.assertTrue(did_repair)
+        self.assertTrue(repaired_cfg.auto_discover_hc)
+        on_disk = json.loads(degen_path.read_text(encoding="utf-8"))
+        self.assertTrue(on_disk["auto_discover_hc"])
+
+    def test_resolve_hc_binary_fallback(self) -> None:
+        fake_home = self.tmp_path / "home"
+        bin_dir = fake_home / ".local" / "bin"
+        bin_dir.mkdir(parents=True)
+        hc_path = bin_dir / "hc"
+        hc_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        hc_path.chmod(0o755)
+
+        with mock.patch("lib.fleet.shutil.which", return_value="/usr/bin/hc"):
+            self.assertEqual(resolve_hc_binary("hc"), "hc")
+
+        with (
+            mock.patch("lib.fleet.shutil.which", return_value=None),
+            mock.patch("lib.fleet.Path.home", return_value=fake_home),
+        ):
+            self.assertEqual(resolve_hc_binary("hc"), str(hc_path))
+
+    def test_controller_live_reload_and_worker_persistence_across_restart(self) -> None:
+        cfg_path = self.tmp_path / "fleet.json"
+        save_fleet_config(
+            FleetConfig(role="standalone", host_name="bay-claw"),
+            config_path=cfg_path,
+        )
+        db_path = self.tmp_path / "factory.db"
+        worker_snap = RemoteHostSnapshot(machine="archlinux", state="connected", ok=True, role="worker")
+        non_worker_snap = RemoteHostSnapshot(machine="laptop", state="connected", ok=True, role="standalone")
+        offline_snap = RemoteHostSnapshot(machine="offline", state="disconnected", ok=False, role="worker")
+
+        with mock.patch.dict(os.environ, {"FACTORY_FLEET_CONFIG": str(cfg_path)}):
+            ctl1 = FactoryController(
+                ledger=FactoryLedger(db_path=db_path),
+                herdr=HerdrClient(dry_run=True),
+                dry_run=False,
+            )
+            self.assertEqual(ctl1.fleet_config.role, "standalone")
+
+            save_fleet_config(
+                FleetConfig(role="master", host_name="bay-claw", auto_discover_hc=True),
+                config_path=cfg_path,
+            )
+            with mock.patch("lib.controller.collect_fleet_snapshots", return_value=[worker_snap, non_worker_snap, offline_snap]):
+                snaps = ctl1._poll_fleet_master(force=True)
+            self.assertEqual(len(snaps), 3)
+            self.assertEqual(ctl1.fleet_config.role, "master")
+            self.assertEqual(ctl1.fleet_config.machines, ("archlinux",))
+
+            persisted = load_fleet_config(config_path=cfg_path, env={})
+            self.assertEqual(persisted.machines, ("archlinux",))
+
+            ctl2 = FactoryController(
+                ledger=FactoryLedger(db_path=db_path),
+                herdr=HerdrClient(dry_run=True),
+                dry_run=False,
+            )
+            self.assertEqual(ctl2.fleet_config.machines, ("archlinux",))
+
+    def test_controller_up_repairs_degenerate_master_and_persists_workers(self) -> None:
+        cfg_path = self.tmp_path / "fleet.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "role": "master",
+                    "host_name": "bay-claw",
+                    "machines": [],
+                    "auto_discover_hc": False,
+                    "poll_timeout_s": 10.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        db_path = self.tmp_path / "up.db"
+        hq_dir = self.tmp_path / "hq"
+        worker_snap = RemoteHostSnapshot(machine="archlinux", state="connected", ok=True, role="worker")
+
+        with mock.patch.dict(os.environ, {"FACTORY_FLEET_CONFIG": str(cfg_path)}):
+            herdr = HerdrClient(dry_run=False)
+            ctl = FactoryController(
+                ledger=FactoryLedger(db_path=db_path),
+                herdr=herdr,
+                dry_run=False,
+            )
+            with (
+                mock.patch.object(ctl, "_find_existing_hq", side_effect=[(None, None), ("ws-1", "ws-1")]),
+                mock.patch.object(herdr, "workspace_create", return_value={"workspace_id": "ws-1", "pane_id": "p1"}),
+                mock.patch.object(herdr, "workspace_move", return_value=True),
+                mock.patch.object(herdr, "workspace_focus", return_value=True),
+                mock.patch.object(herdr, "pane_split", return_value={"pane_id": "p2"}),
+                mock.patch.object(herdr, "pane_run", return_value=True),
+                mock.patch.object(herdr, "pane_list", return_value=[{"pane_id": "p1"}]),
+                mock.patch.object(ctl, "_launch_ceo_in_pane", return_value=(False, [])),
+                mock.patch.object(ctl, "_ensure_beads_pane", return_value=(None, None)),
+                mock.patch.object(ctl, "_ensure_stats_pane", return_value=None),
+                mock.patch("lib.controller.is_watch_running", return_value=True),
+                mock.patch("lib.controller.ensure_wiki_hub_synced", return_value={"ok": True}),
+                mock.patch("lib.controller.collect_fleet_snapshots", return_value=[worker_snap]),
+            ):
+                res_fresh = ctl.up(hq_dir)
+                self.assertEqual(res_fresh["action"], "started")
+
+                on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertTrue(on_disk["auto_discover_hc"])
+                self.assertEqual(on_disk["machines"], ["archlinux"])
+
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "role": "master",
+                            "host_name": "bay-claw",
+                            "machines": [],
+                            "auto_discover_hc": False,
+                            "poll_timeout_s": 10.0,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                res_running = ctl.up(hq_dir)
+                self.assertEqual(res_running["action"], "already_running")
+                on_disk2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertTrue(on_disk2["auto_discover_hc"])
+                self.assertEqual(on_disk2["machines"], ["archlinux"])
+
+    def test_tick_proactive_repairs_degenerate_master_and_uses_workers(self) -> None:
+        cfg_path = self.tmp_path / "fleet.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "role": "master",
+                    "host_name": "bay-claw",
+                    "machines": [],
+                    "auto_discover_hc": False,
+                    "poll_timeout_s": 10.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        proactive_cfg = ProactiveConfig(
+            enabled=True,
+            mode="propose_and_labeled",
+            master_spawn_policy="when_no_workers",
+        )
+        db_path = self.tmp_path / "proactive.db"
+        worker_snap = RemoteHostSnapshot(
+            machine="archlinux",
+            state="connected",
+            ok=True,
+            role="worker",
+            beads_snapshot={
+                "issues": [
+                    {
+                        "id": "demo-1",
+                        "title": "Fix bug",
+                        "status": "open",
+                        "priority": 1,
+                        "issue_type": "bug",
+                        "labels": ["factory-auto"],
+                        "repo": "demo",
+                        "repo_path": "archlinux:/home/linroot/demo",
+                    }
+                ]
+            },
+        )
+        with mock.patch.dict(os.environ, {"FACTORY_FLEET_CONFIG": str(cfg_path)}):
+            ctl = FactoryController(
+                ledger=FactoryLedger(db_path=db_path),
+                herdr=HerdrClient(dry_run=True),
+                dry_run=False,
+                proactive_config=proactive_cfg,
+            )
+            self.assertTrue(ctl.fleet_config.auto_discover_hc)
+            with (
+                mock.patch("lib.controller.discover_local_bead_repos", return_value=[]),
+                mock.patch("lib.controller.collect_local_beads", return_value={"issues": [], "errors": []}),
+                mock.patch("lib.controller.collect_fleet_snapshots", return_value=[worker_snap]),
+            ):
+                res = ctl.tick_proactive(force=True)
+            self.assertEqual(res["execution_mode"], "workers")
+            self.assertEqual(load_fleet_config(config_path=cfg_path, env={}).machines, ("archlinux",))
+
+    def test_hq_tui_hooks_poll_fleet_reloads_fleet_config(self) -> None:
+        ctl_mod = _load_factory_ctl_module()
+        cfg_path = self.tmp_path / "fleet.json"
+        save_fleet_config(FleetConfig(role="master", host_name="bay-claw", machines=()), config_path=cfg_path)
+
+        parser = ctl_mod.build_parser()
+        args = parser.parse_args(["--db", str(self.tmp_path / "tui.db"), "beads-watch"])
+
+        with mock.patch.dict(os.environ, {"FACTORY_FLEET_CONFIG": str(cfg_path)}):
+            hooks = ctl_mod._make_hq_tui_hooks(args)
+            poll_fn = hooks["fleet_snapshots_fn"]
+            self.assertIsNotNone(poll_fn)
+
+            fake_snap = RemoteHostSnapshot(machine="archlinux", state="connected", ok=True, role="worker")
+            with mock.patch.object(ctl_mod, "collect_fleet_snapshots", return_value=[fake_snap]) as collect_mock:
+                snaps1 = poll_fn()
+            self.assertEqual(len(snaps1), 1)
+            self.assertEqual(collect_mock.call_args.args[0].machines, ())
+
+            save_fleet_config(FleetConfig(role="master", host_name="bay-claw", machines=("archlinux",)), config_path=cfg_path)
+            with mock.patch.object(ctl_mod, "collect_fleet_snapshots", return_value=[fake_snap]) as collect_mock2:
+                snaps2 = poll_fn()
+            self.assertEqual(len(snaps2), 1)
+            self.assertEqual(collect_mock2.call_args.args[0].machines, ("archlinux",))
 
 
 if __name__ == "__main__":

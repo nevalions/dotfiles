@@ -81,8 +81,10 @@ from lib.experiments import assign_experiments, compute_experiment_stats, load_e
 from lib.fleet import (  # noqa: E402
     FleetConfig,
     VALID_ROLES,
+    _norm_str_tuple,
     build_local_snapshot,
     collect_fleet_snapshots,
+    default_fleet_config_path,
     fetch_remote_bead_detail,
     format_fleet_agents_text,
     format_fleet_status_text,
@@ -723,9 +725,10 @@ def _make_hq_tui_hooks(args: argparse.Namespace) -> dict[str, object]:
     fleet_cfg = load_fleet_config()
 
     def _poll_fleet() -> list:
-        if not fleet_cfg.is_master():
+        cur_cfg = load_fleet_config()
+        if not cur_cfg.is_master():
             return []
-        return collect_fleet_snapshots(fleet_cfg, include_beads=True)
+        return collect_fleet_snapshots(cur_cfg, include_beads=True)
 
     def _fetch_bead_detail(repo_path: str, issue_id: str):
         remote_machine, raw_path = split_machine_key(repo_path)
@@ -1541,9 +1544,8 @@ def _run_report_view(
     else:
         sync_tokens = bool(args.sync_tokens)
 
-    fleet_cfg = load_fleet_config()
-
     def _build_report() -> dict:
+        fleet_cfg = load_fleet_config()
         ledger = FactoryLedger(db_path=db_path)
         if getattr(args, "sync_skills", False):
             for ln in ledger.list_lanes(active_only=False):
@@ -2204,27 +2206,41 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     action = args.fleet_cmd
     cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
     if action == "init":
-        existing = load_fleet_config(config_path=cfg_path)
+        resolved_path = cfg_path or default_fleet_config_path()
+        had_file = resolved_path.is_file()
+        existing = load_fleet_config(config_path=cfg_path, env={})
         role = args.role
         if role not in VALID_ROLES:
             raise ValueError(f"Unsupported fleet role: {role!r}")
         master = args.master if args.master is not None else (existing.master if role == "worker" else None)
         if role == "worker" and not master:
             raise ValueError("--master <machine> is required when --role worker")
-        machines = tuple(args.machine) if args.machine is not None else existing.machines
-        allow_machines = tuple(args.allow_machine) if args.allow_machine is not None else existing.allow_machines
+        machines = _norm_str_tuple(args.machine) if args.machine is not None else existing.machines
+        allow_machines = _norm_str_tuple(args.allow_machine) if args.allow_machine is not None else existing.allow_machines
+        auto_discover_arg = getattr(args, "auto_discover", None)
+        if auto_discover_arg is not None:
+            auto_discover_hc = bool(auto_discover_arg)
+        elif had_file:
+            auto_discover_hc = existing.auto_discover_hc
+            if role == "master" and not auto_discover_hc and not machines:
+                auto_discover_hc = True
+        else:
+            auto_discover_hc = True
+        if role == "master" and not auto_discover_hc and not machines:
+            raise ValueError("--no-auto-discover with --role master requires at least one --machine")
         raw_max_lanes = getattr(args, "fleet_max_lanes", None)
         if raw_max_lanes is None:
             raw_max_lanes = getattr(args, "max_lanes", None)
         max_lanes = resolve_max_lanes(raw_max_lanes, fleet_config=existing) if raw_max_lanes is not None else existing.max_lanes
+        poll_timeout_s = max(1.0, float(args.poll_timeout)) if args.poll_timeout is not None else existing.poll_timeout_s
         cfg = FleetConfig(
             role=role,
             host_name=(args.host_name or existing.host_name or "").strip(),
             master=master,
             machines=machines,
             allow_machines=allow_machines,
-            auto_discover_hc=not bool(args.no_auto_discover),
-            poll_timeout_s=float(args.poll_timeout or existing.poll_timeout_s),
+            auto_discover_hc=auto_discover_hc,
+            poll_timeout_s=poll_timeout_s,
             max_lanes=max_lanes,
         )
         saved = save_fleet_config(cfg, config_path=cfg_path)
@@ -3314,7 +3330,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_init.add_argument("--master", default=None, help="Master machine name in `hc machine ls` (required for worker)")
     p_fl_init.add_argument("--machine", action="append", default=None, help="Explicit worker machine name (repeatable)")
     p_fl_init.add_argument("--allow-machine", action="append", default=None, help="Restrict federation to listed hc machine names (repeatable)")
-    p_fl_init.add_argument("--no-auto-discover", action="store_true", help="Disable auto-discovery from `hc machine ls`")
+    auto_discover_grp = p_fl_init.add_mutually_exclusive_group()
+    auto_discover_grp.add_argument(
+        "--auto-discover",
+        dest="auto_discover",
+        action="store_true",
+        default=None,
+        help="Enable auto-discovery from `hc machine ls`",
+    )
+    auto_discover_grp.add_argument(
+        "--no-auto-discover",
+        dest="auto_discover",
+        action="store_false",
+        default=None,
+        help="Disable auto-discovery from `hc machine ls`",
+    )
     p_fl_init.add_argument("--poll-timeout", type=float, default=None, help="Remote snapshot timeout in seconds")
     p_fl_init.add_argument("--max-lanes", dest="fleet_max_lanes", type=int, default=None, help="Max concurrent active lanes on this host")
     p_fl_init.add_argument("--config", default=None, help="Override path to fleet.json")

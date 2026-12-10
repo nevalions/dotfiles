@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import time
+from dataclasses import replace
 from datetime import tzinfo
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -54,6 +55,7 @@ from .fleet import (
     resolve_fleet_max_lanes,
     resolve_max_lanes,
     run_remote_factory_json,
+    sync_master_fleet_config,
 )
 from .wiki_hub import (
     WikiValidationError,
@@ -676,6 +678,8 @@ class FactoryController:
         self.experiments_config_path = experiments_config_path
         self.agy_brain_dir = agy_brain_dir
         self.ci_log_collector = ci_log_collector
+        self._explicit_fleet_config = fleet_config
+        self._explicit_max_lanes = max_lanes
         self.fleet_config = fleet_config or load_fleet_config()
         self.max_lanes = resolve_max_lanes(max_lanes, fleet_config=self.fleet_config)
         self._explicit_proactive_config = proactive_config
@@ -1715,8 +1719,49 @@ class FactoryController:
             )
         return repo_cap
 
+    def _refresh_fleet_config(self) -> FleetConfig:
+        if self._explicit_fleet_config is not None:
+            return self._explicit_fleet_config
+        cfg = load_fleet_config()
+        self.fleet_config = cfg
+        if self._explicit_max_lanes is None:
+            self.max_lanes = resolve_max_lanes(None, fleet_config=cfg)
+        return cfg
+
+    def _persist_master_fleet_discovery(self, snapshots: Sequence[RemoteHostSnapshot] = ()) -> bool:
+        if self.dry_run or self._explicit_fleet_config is not None or not self.fleet_config.is_master():
+            return False
+        worker_machines = [s.machine for s in snapshots if s.ok and s.role == "worker"]
+        updated_cfg, saved = sync_master_fleet_config(self.fleet_config, worker_machines=worker_machines)
+        self.fleet_config = updated_cfg
+        if saved:
+            self.ledger.record_event(
+                "fleet_config_reconciled",
+                {"machines": list(updated_cfg.machines), "auto_discover_hc": updated_cfg.auto_discover_hc},
+            )
+        return saved
+
+    def _reconcile_master_fleet_on_up(self) -> bool:
+        if self.dry_run or getattr(self.herdr, "dry_run", False) or self._explicit_fleet_config is not None or not self.fleet_config.is_master():
+            return False
+        repaired = self._persist_master_fleet_discovery()
+        persisted = False
+        try:
+            poll_cfg = replace(self.fleet_config, poll_timeout_s=min(float(self.fleet_config.poll_timeout_s), 10.0))
+            snapshots = collect_fleet_snapshots(
+                poll_cfg,
+                include_beads=False,
+                include_skills=False,
+                hc_binary=self.herdr.hc_binary,
+            )
+            persisted = self._persist_master_fleet_discovery(snapshots)
+        except Exception:
+            persisted = False
+        return bool(repaired or persisted)
+
     def tick_proactive(self, *, force: bool = False, dry_run: bool = False) -> dict[str, Any]:
         """Run one bounded proactive evaluation + execution tick (works standalone or Master HQ)."""
+        self._refresh_fleet_config()
         cfg = self._explicit_proactive_config or load_proactive_config()
         self.proactive_config = cfg
         mono_now = time.monotonic()
@@ -1745,6 +1790,8 @@ class FactoryController:
                 )
             except Exception:
                 remote_snaps = []
+            if not dry_run:
+                self._persist_master_fleet_discovery(remote_snaps)
 
         online_workers = tuple(
             snap.machine for snap in remote_snaps if snap.ok and snap.role == "worker"
@@ -1867,10 +1914,12 @@ class FactoryController:
 
     def up(self, hq_cwd: str | Path | None = None, *, worker: bool = False, with_proactive: bool = False) -> dict[str, Any]:
         """Initialize singleton factory-hq workspace at top of list with CEO + live boards (or headless worker)."""
+        self._refresh_fleet_config()
         hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
         hq_dir.mkdir(parents=True, exist_ok=True)
         if worker or self.fleet_config.is_worker():
             return self._up_worker(hq_dir)
+        self._reconcile_master_fleet_on_up()
         cwd = str(hq_dir)
 
         existing_hq, existing_ceo_ws = self._find_existing_hq()
@@ -4834,6 +4883,7 @@ class FactoryController:
         agent_statuses: dict[str, str] | None = None,
         ceo_blocked: bool = False,
     ) -> None:
+        self._refresh_fleet_config()
         if not self.dry_run and not self.herdr.is_inside_herdr():
             return
         now = time.monotonic()
@@ -5518,6 +5568,7 @@ class FactoryController:
         }
 
     def _poll_fleet_master(self, *, force: bool = False) -> list[RemoteHostSnapshot]:
+        self._refresh_fleet_config()
         if self.dry_run or not self.fleet_config.is_master():
             return []
         mono_now = time.monotonic()
@@ -5533,6 +5584,7 @@ class FactoryController:
         except Exception:
             return self._fleet_snapshots
         self._fleet_snapshots = snapshots
+        self._persist_master_fleet_discovery(snapshots)
         for snap in snapshots:
             if not snap.ok:
                 continue
@@ -5705,6 +5757,7 @@ class FactoryController:
         return {"receipt_id": rec.receipt_id, "queue_status": rec.status}
 
     def tick_wiki_hub(self, *, force: bool = False) -> dict[str, Any]:
+        self._refresh_fleet_config()
         cfg = load_wiki_config()
         mono_now = time.monotonic()
         if self.fleet_config.is_worker() and self.fleet_config.master:
@@ -5735,6 +5788,7 @@ class FactoryController:
         return {"ok": bool(proc_res.get("ok")), "sync": sync_res, "process": proc_res}
 
     def process_all(self) -> list[LaneRecord]:
+        self._refresh_fleet_config()
         statuses, ceo_pane, ceo_status = self._collect_herdr_agent_state()
         try:
             self._maybe_restore_dead_agent_panes(self._last_collected_agents)
