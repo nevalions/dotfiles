@@ -2812,6 +2812,26 @@ def cmd_restore(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_rotate_hq(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    result = ctl.rotate_hq(
+        role=str(getattr(args, "role", "all") or "all"),
+        force=bool(getattr(args, "force", False)),
+        if_due=bool(getattr(args, "if_due", False)),
+        reason=str(getattr(args, "reason", "manual") or "manual"),
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        for item in result.get("roles") or []:
+            status = "rotated" if item.get("rotated") else f"skipped ({item.get('reason')})"
+            print(
+                f"{item.get('role')}: {status}"
+                f" ctx={item.get('context_tokens')} turns={item.get('turns')} age={item.get('age_seconds')}"
+            )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="factory-ctl", description="Workday Herdr Agent Factory control plane.")
     p.add_argument("--db", help="Override SQLite ledger path")
@@ -2943,6 +2963,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_rst.add_argument("--dry-run", action="store_true", help="Report what would be restored without launching")
     p_rst.add_argument("--json", action="store_true", help="Output structured JSON")
     p_rst.set_defaults(func=cmd_restore)
+
+    p_rhq = sub.add_parser(
+        "rotate-hq",
+        help="Rotate factory-hq (ceo) and/or factory-proactive to fresh cold AGY sessions",
+    )
+    p_rhq.add_argument("--role", choices=("all", "ceo", "proactive"), default="all")
+    p_rhq.add_argument("--force", action="store_true", help="Rotate even if working or blocked")
+    p_rhq.add_argument("--if-due", action="store_true", help="Only rotate when context, turn, or age thresholds are exceeded")
+    p_rhq.add_argument("--reason", default="manual", help="Reason recorded in hq_agent_rotated event")
+    p_rhq.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_rhq.set_defaults(func=cmd_rotate_hq)
 
     p_fr = sub.add_parser("freeze-candidate", help="Freeze .factory/diff.patch, checks.json, and preflight.json")
     p_fr.add_argument("worktree")

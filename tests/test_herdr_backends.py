@@ -1505,6 +1505,32 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
         ):
             self.assertEqual(remote_backend._resolve_terminal("ceo"), "bay-claw/t2f")
 
+    def test_stop_pane_agent_kills_foreground_agent_without_closing_shell(self) -> None:
+        backend = herdr_backends.HerdrAppBackend()
+        shell_states = iter([False, True])
+        killed: list[tuple[int, int]] = []
+
+        def fake_hc(args: list[str], **_kwargs):
+            if args[:2] == ["get", "--json"]:
+                return {
+                    "address": "t59",
+                    "pid": 1000,
+                    "state": "live",
+                    "foreground": {"pid": 2000, "name": "agy"},
+                }
+            raise AssertionError(f"unexpected hc call: {args}")
+
+        with (
+            mock.patch.object(backend, "_resolve_terminal", return_value="t59"),
+            mock.patch.object(backend, "pane_is_shell", side_effect=lambda _p: next(shell_states, True)),
+            mock.patch.object(backend, "_hc", side_effect=fake_hc),
+            mock.patch.object(herdr_backends.os, "kill", side_effect=lambda pid, sig: killed.append((pid, sig))),
+            mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+        ):
+            self.assertTrue(backend.stop_pane_agent("pane-pro", timeout_s=1.0))
+
+        self.assertEqual(killed, [(2000, herdr_backends.signal.SIGTERM)])
+
 
 if __name__ == "__main__":
     unittest.main()

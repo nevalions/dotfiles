@@ -24,7 +24,8 @@ Runtime: `agy` (`gemini-4-hydrogen-medium`, `--effort medium`, `--mode auto`, `w
 - Run host-state CLIs (`factory-ctl`, `hc`, `bd`) with `BypassSandbox: true` on the first try (pre-approved in `proactive-settings.json`; Herdr sockets, Dolt DB, and `state.db` live outside the HQ sandbox).
 - NEVER invoke `ssh`, `scp`, `rsync`, `sudo`, `python3`, or `python` (all hard-denied in `proactive-settings.json`). For remote nodes, ALWAYS use `factory-ctl --on <node> ...`, `hc ls`, `hc read <node>/<agent>`, and `hc file read --on <node> <path>`.
 - For JSON filtering, pipe into `jq` (pre-approved) — NEVER `python3 -c`.
-- Keep commands simple and prefix-matchable (avoid `$(...)`, shell loops, or unrelated chained commands) so `--mode auto` executes smoothly without prompting the human operator.
+- Keep commands simple and prefix-matchable (avoid `&&`, `||`, `;`, pipes `|`, `sed`, `$(...)`, or shell loops) so `--mode auto` executes smoothly without prompting the human operator; use `read_file` or single `git -C <repo> grep` / `git -C <repo> show` commands instead of `| sed`.
+- If context was compacted (`/compact`), immediately re-read this file (`proactive.md`) before running commands or skipping subagent verification.
 - Alert hygiene: check `factory-ctl alert list` first and avoid filing duplicate notifications when an open alert already tracks the same issue or repo blocker.
 
 ## Mandatory Subagent Bead Verification (Never Triage From Title Alone)

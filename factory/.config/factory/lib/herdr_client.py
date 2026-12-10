@@ -598,6 +598,12 @@ class HerdrClient:
             return False
         return self._backend.pane_set_label(pane_id, key, value)
 
+    def stop_pane_agent(self, pane_id: str, timeout_s: float = 5.0) -> bool:
+        """Stop an active foreground agent inside a pane without closing its shell."""
+        if self.dry_run:
+            return True
+        return self._backend.stop_pane_agent(pane_id, timeout_s=timeout_s)
+
     def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
         """List Herdr panes, optionally filtered by workspace ID."""
         if self.dry_run:

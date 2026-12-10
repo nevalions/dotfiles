@@ -13,7 +13,7 @@ import time
 from dataclasses import replace
 from datetime import tzinfo
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .artifacts import (
     FACTORY_DIR_NAME,
@@ -27,7 +27,12 @@ from .artifacts import (
     run_cleanup_audit,
     write_json,
 )
-from .beads import collect_local_beads, discover_local_bead_repos, format_epoch_timestamp
+from .beads import (
+    collect_local_beads,
+    discover_local_bead_repos,
+    format_epoch_timestamp,
+    parse_iso_timestamp,
+)
 from .capabilities import (
     HostCapabilities,
     RepoCapability,
@@ -146,6 +151,11 @@ CLEANUP_TRANSIENT_COOLDOWN_RETRY_S = 600.0
 DEFAULT_WIKI_LOCK_STALE_SECONDS = 600.0
 INTAKE_IDLE_GRACE_SECONDS = 15.0
 FLEET_WATCH_REVIVE_COOLDOWN_S = 120.0
+DEFAULT_HQ_ROTATE_CONTEXT_TOKENS = 250_000
+DEFAULT_HQ_ROTATE_TURNS = 120
+DEFAULT_HQ_ROTATE_AGE_SECONDS = 43_200.0
+HQ_ROTATE_CHECK_INTERVAL_S = 60.0
+HQ_ROTATE_COOLDOWN_S = 300.0
 _GENERIC_INTAKE_SUMMARY = "Waiting for user intake answers in task pane"
 
 HERDR_APP_ALLOW_RULES: tuple[str, ...] = (
@@ -190,7 +200,8 @@ GIT_CEO_ALLOW_RULES: tuple[str, ...] = (
     "command(git pull --ff-only)",
     "command(git ls-files)",
     "command(git rev-list)",
-    f"command(regex:^git{_GIT_SAFE_FLAGS_RE} +(status|diff|log|show|branch|rev-parse|merge-tree|worktree +list|fetch|pull +--ff-only|ls-files|rev-list)( +[^;&|`$<>\\r\\n]+)?$)",
+    "command(git grep)",
+    f"command(regex:^git{_GIT_SAFE_FLAGS_RE} +(status|diff|log|show|branch|rev-parse|merge-tree|worktree +list|fetch|pull +--ff-only|ls-files|rev-list|grep)( +[^;&|`$<>\\r\\n]+)?$)",
 )
 
 _RELPATH_RE = r"([A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*"
@@ -847,6 +858,8 @@ class FactoryController:
         self._session_label_cache: dict[str, str] = {}
         self._session_probe_ts: dict[str, float] = {}
         self._restore_attempts: dict[str, tuple[float, int]] = {}
+        self._hq_rotate_last_check: float = 0.0
+        self._hq_rotate_last_attempt: dict[str, float] = {}
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -877,6 +890,47 @@ class FactoryController:
                         if isinstance(items, list):
                             dst[bucket].extend(items)
         return merged
+
+    def _ensure_hq_role_persistence(self, hq_dir: Path) -> None:
+        """Write persistent AGENTS.md and post-/compact PreInvocation hook for HQ/Proactive."""
+        try:
+            hq_dir.mkdir(parents=True, exist_ok=True)
+            prompts_dir = self.prompts_dir.resolve()
+            agents_md = (
+                "# Factory HQ & Proactive Runtime Rules\n\n"
+                "- On session start or immediately after `/compact`, read your exact role prompt:\n"
+                f"  - `factory-hq` (`ceo`): `{prompts_dir / 'ceo.md'}`\n"
+                f"  - `factory-proactive` (`proactive`): `{prompts_dir / 'proactive.md'}`\n"
+                "- Keep all `run_command` calls single and prefix-matchable: NEVER use `&&`, `||`, `;`, "
+                "pipes `|` (except pre-approved `jq`), `sed`, `$(...)`, `ssh`, `python3`, or `python`.\n"
+                "- Run host-state CLIs (`factory-ctl`, `bd`, `hc`) with `BypassSandbox: true` on the first try.\n"
+                "- For repo/file inspection, use `factory-ctl bead inspect`, `read_file`, single "
+                "`git -C <repo> grep|show|log|status|diff` commands, or `invoke_subagent` (`TypeName: \"research\"`).\n"
+            )
+            agents_path = hq_dir / "AGENTS.md"
+            if not agents_path.is_file() or agents_path.read_text(encoding="utf-8", errors="replace") != agents_md:
+                agents_path.write_text(agents_md, encoding="utf-8")
+
+            hook_script = (prompts_dir.parent / "hooks" / "hq_role_guard.py").resolve()
+            if hook_script.is_file():
+                hooks_payload = {
+                    "hq-role-guard": {
+                        "PreInvocation": [
+                            {
+                                "type": "command",
+                                "command": f"python3 {shlex.quote(str(hook_script))}",
+                                "timeout": 5,
+                            }
+                        ]
+                    }
+                }
+                hooks_path = hq_dir / ".agents" / "hooks.json"
+                hooks_path.parent.mkdir(parents=True, exist_ok=True)
+                rendered = json.dumps(hooks_payload, indent=2, sort_keys=True) + "\n"
+                if not hooks_path.is_file() or hooks_path.read_text(encoding="utf-8", errors="replace") != rendered:
+                    hooks_path.write_text(rendered, encoding="utf-8")
+        except OSError:
+            pass
 
     def _write_ceo_settings(self, hq_dir: Path) -> Path:
         home = Path.home()
@@ -950,6 +1004,7 @@ class FactoryController:
         }
         out = hq_dir / "ceo-settings.json"
         write_json(out, settings)
+        self._ensure_hq_role_persistence(hq_dir)
         return out
 
     def _write_proactive_settings(self, hq_dir: Path) -> Path:
@@ -999,6 +1054,7 @@ class FactoryController:
         }
         out = hq_dir / "proactive-settings.json"
         write_json(out, settings)
+        self._ensure_hq_role_persistence(hq_dir)
         return out
 
     def _write_lane_settings(
@@ -5853,6 +5909,350 @@ class FactoryController:
             return {"restored": [], "skipped": []}
         return self.restore_agents(include_hq=True, dry_run=False, _enforce_limits=True, _live_agents=live_agents)
 
+    @staticmethod
+    def _auto_rotate_hq_enabled() -> bool:
+        raw = os.environ.get("FACTORY_HQ_AUTO_ROTATE", "1").strip().lower()
+        return raw not in {"0", "false", "no", "off"}
+
+    @staticmethod
+    def _hq_rotate_thresholds() -> tuple[int, int, float]:
+        def _env_int(name: str, default: int) -> int:
+            raw = os.environ.get(name, "").strip()
+            if not raw:
+                return default
+            try:
+                return max(0, int(raw))
+            except ValueError:
+                return default
+
+        max_ctx = _env_int("FACTORY_HQ_MAX_CONTEXT_TOKENS", DEFAULT_HQ_ROTATE_CONTEXT_TOKENS)
+        max_turns = _env_int("FACTORY_HQ_MAX_TURNS", DEFAULT_HQ_ROTATE_TURNS)
+        max_age = DEFAULT_HQ_ROTATE_AGE_SECONDS
+        raw_age_s = os.environ.get("FACTORY_HQ_MAX_AGE_SECONDS", "").strip()
+        raw_age_h = os.environ.get("FACTORY_HQ_MAX_AGE_HOURS", "").strip()
+        if raw_age_s:
+            try:
+                max_age = max(0.0, float(raw_age_s))
+            except ValueError:
+                pass
+        elif raw_age_h:
+            try:
+                max_age = max(0.0, float(raw_age_h) * 3600.0)
+            except ValueError:
+                pass
+        return max_ctx, max_turns, max_age
+
+    def _read_agy_session_metrics(self, session_id: str | None) -> dict[str, Any]:
+        if not is_valid_agy_session_id(session_id):
+            return {"context_tokens": None, "session_started_at": None}
+        sid = str(session_id).strip()
+        brain_dir = self.agy_brain_dir or (Path.home() / ".gemini/antigravity-cli/brain")
+        transcript_path = brain_dir / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        if not transcript_path.is_file():
+            return {"context_tokens": None, "session_started_at": None}
+
+        started_at: float | None = None
+        context_tokens: int | None = None
+        try:
+            size = transcript_path.stat().st_size
+            with open(transcript_path, "rb") as fh:
+                head_line = fh.readline(8192).decode("utf-8", errors="replace").strip()
+                if head_line:
+                    try:
+                        head_rec = json.loads(head_line)
+                        if isinstance(head_rec, dict) and head_rec.get("created_at"):
+                            started_at = parse_iso_timestamp(str(head_rec["created_at"]))
+                    except ValueError:
+                        pass
+                seek_pos = max(0, size - 65536)
+                fh.seek(seek_pos)
+                tail_bytes = fh.read()
+            lines = tail_bytes.decode("utf-8", errors="replace").splitlines()
+            if seek_pos > 0 and lines:
+                lines = lines[1:]
+            for line in reversed(lines):
+                if '"PLANNER_RESPONSE"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict) or rec.get("type") != "PLANNER_RESPONSE":
+                    continue
+                inp = rec.get("input_tokens")
+                cache_r = rec.get("cache_read_tokens")
+                if isinstance(inp, (int, float)) or isinstance(cache_r, (int, float)):
+                    context_tokens = int(inp or 0) + int(cache_r or 0)
+                    break
+        except OSError:
+            pass
+        return {"context_tokens": context_tokens, "session_started_at": started_at}
+
+    def _find_singleton_pane_and_agent(
+        self,
+        role: str,
+        *,
+        live_agents: list[dict[str, Any]] | None = None,
+    ) -> tuple[str | None, str | None, dict[str, Any] | None]:
+        ws_label = "factory-hq" if role == "ceo" else "factory-proactive"
+        ws_id: str | None = None
+        try:
+            for ws in self.herdr.workspace_list():
+                if not isinstance(ws, dict):
+                    continue
+                label = str(ws.get("label") or ws.get("name") or "").strip().lower()
+                if label == ws_label and ws.get("workspace_id"):
+                    ws_id = str(ws["workspace_id"])
+                    break
+        except Exception:
+            ws_id = None
+
+        agents = live_agents
+        if agents is None:
+            if self.dry_run:
+                agents = []
+            else:
+                try:
+                    agents = [a for a in self.herdr.agent_list() if isinstance(a, dict)]
+                except Exception:
+                    agents = []
+
+        matched_agent: dict[str, Any] | None = None
+        for ag in agents:
+            if not isinstance(ag, dict):
+                continue
+            if str(ag.get("name") or "").strip().lower() == role:
+                matched_agent = ag
+                if not ws_id and ag.get("workspace_id"):
+                    ws_id = str(ag["workspace_id"])
+                break
+
+        pane_id: str | None = None
+        if matched_agent and matched_agent.get("pane_id"):
+            pane_id = str(matched_agent["pane_id"])
+        elif ws_id:
+            try:
+                panes = self.herdr.pane_list(ws_id)
+            except Exception:
+                panes = []
+            pane_map = {
+                str(p["pane_id"]): p
+                for p in panes
+                if isinstance(p, dict) and p.get("pane_id")
+            }
+            if role == "ceo":
+                pane_id = self._find_hq_ceo_pane(ws_id, pane_map)
+            elif panes and isinstance(panes[0], dict) and panes[0].get("pane_id"):
+                pane_id = str(panes[0]["pane_id"])
+        return ws_id, pane_id, matched_agent
+
+    def _singleton_context_metrics(
+        self,
+        role: str,
+        pane_id: str | None,
+        agent_info: Mapping[str, Any] | None,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ref_now = time.time() if now is None else float(now)
+        info: dict[str, Any] = dict(agent_info) if isinstance(agent_info, Mapping) else {}
+        if pane_id and not self.dry_run and (
+            info.get("turn") is None
+            or not self._extract_agent_session_id(info)
+            or info.get("created_ms") is None
+        ):
+            try:
+                probed = self.herdr.agent_get(pane_id)
+                if isinstance(probed, dict):
+                    for k, v in probed.items():
+                        if k not in info or info[k] is None:
+                            info[k] = v
+            except Exception:
+                pass
+
+        sid = self._extract_agent_session_id(info) or self._read_hq_sessions().get(role)
+        raw_turn = info.get("turn")
+        turns = int(raw_turn) if isinstance(raw_turn, (int, float)) and not isinstance(raw_turn, bool) else None
+        raw_created_ms = info.get("created_ms")
+        started_at: float | None = None
+        if isinstance(raw_created_ms, (int, float)) and raw_created_ms > 0:
+            started_at = float(raw_created_ms) / 1000.0
+        tx_metrics = self._read_agy_session_metrics(sid)
+        if started_at is None and isinstance(tx_metrics.get("session_started_at"), (int, float)):
+            started_at = float(tx_metrics["session_started_at"])
+        age_seconds = max(0.0, ref_now - started_at) if started_at is not None else None
+        return {
+            "session_id": sid,
+            "context_tokens": tx_metrics.get("context_tokens"),
+            "turns": turns,
+            "age_seconds": round(age_seconds, 1) if age_seconds is not None else None,
+        }
+
+    def _is_singleton_rotation_due(self, metrics: Mapping[str, Any]) -> tuple[bool, str]:
+        max_ctx, max_turns, max_age = self._hq_rotate_thresholds()
+        ctx = metrics.get("context_tokens")
+        turns = metrics.get("turns")
+        age = metrics.get("age_seconds")
+        if max_ctx > 0 and isinstance(ctx, (int, float)) and ctx >= max_ctx:
+            return True, f"context_tokens>={max_ctx}"
+        if max_turns > 0 and isinstance(turns, (int, float)) and turns >= max_turns:
+            return True, f"turns>={max_turns}"
+        if max_age > 0 and isinstance(age, (int, float)) and age >= max_age:
+            return True, f"age>={int(max_age)}s"
+        return False, ""
+
+    def rotate_singleton_agent(
+        self,
+        role: str,
+        *,
+        force: bool = False,
+        if_due: bool = False,
+        reason: str = "manual",
+        live_agents: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Rotate `ceo` or `proactive` in-place to a fresh cold AGY session."""
+        norm_role = role.strip().lower()
+        if norm_role not in ("ceo", "proactive"):
+            raise ValueError(f"Unsupported singleton role: {role!r}")
+        if self.fleet_config.is_worker():
+            return {"role": norm_role, "rotated": False, "reason": "worker_node"}
+
+        ws_id, pane_id, agent_info = self._find_singleton_pane_and_agent(norm_role, live_agents=live_agents)
+        if not ws_id or not pane_id:
+            return {"role": norm_role, "rotated": False, "reason": "not_running"}
+
+        status = ""
+        if isinstance(agent_info, dict):
+            status = str(agent_info.get("agent_status") or agent_info.get("status") or "").strip().lower()
+        if not status and not self.dry_run:
+            try:
+                probed = self.herdr.agent_get(pane_id)
+                if isinstance(probed, dict):
+                    agent_info = probed
+                    st_raw = probed.get("agent_status") or probed.get("status")
+                    if isinstance(st_raw, dict):
+                        status = str(st_raw.get("state") or "").strip().lower()
+                    elif st_raw:
+                        status = str(st_raw).strip().lower()
+            except Exception:
+                pass
+
+        if status == "working" and not force:
+            return {"role": norm_role, "rotated": False, "reason": "agent_working", "pane_id": pane_id}
+        if status == "blocked" and not force:
+            return {"role": norm_role, "rotated": False, "reason": "agent_blocked", "pane_id": pane_id}
+
+        metrics = self._singleton_context_metrics(norm_role, pane_id, agent_info)
+        if if_due:
+            due, due_reason = self._is_singleton_rotation_due(metrics)
+            if not due:
+                return {"role": norm_role, "rotated": False, "reason": "not_due", "pane_id": pane_id, **metrics}
+            effective_reason = due_reason
+        else:
+            effective_reason = reason
+
+        if not self.dry_run and not self.herdr.pane_is_shell(pane_id):
+            if not self.herdr.stop_pane_agent(pane_id):
+                return {"role": norm_role, "rotated": False, "reason": "stop_failed", "pane_id": pane_id, **metrics}
+
+        sessions = self._read_hq_sessions()
+        if norm_role in sessions:
+            del sessions[norm_role]
+            self._write_hq_sessions(sessions)
+        self._session_label_cache.pop(pane_id, None)
+        if not self.dry_run:
+            try:
+                self.herdr.pane_set_label(pane_id, "factory.session", "")
+            except Exception:
+                pass
+
+        hq_dir = self.ledger.db_path.parent
+        blocked = False
+        replayed_lanes: list[str] = []
+        if norm_role == "ceo":
+            settings_path = self._write_ceo_settings(hq_dir)
+            blocked, replayed_lanes = self._launch_ceo_in_pane(pane_id, settings_path, resume_session_id=None)
+        else:
+            settings_path = self._write_proactive_settings(hq_dir)
+            blocked = self._launch_proactive_in_pane(pane_id, settings_path, resume_session_id=None)
+
+        result: dict[str, Any] = {
+            "role": norm_role,
+            "rotated": True,
+            "reason": effective_reason,
+            "workspace_id": ws_id,
+            "pane_id": pane_id,
+            "old_session_id": metrics.get("session_id"),
+            "context_tokens": metrics.get("context_tokens"),
+            "turns": metrics.get("turns"),
+            "age_seconds": metrics.get("age_seconds"),
+            "blocked": blocked,
+        }
+        if replayed_lanes:
+            result["replayed_lanes"] = replayed_lanes
+        self.ledger.record_event("hq_agent_rotated", result)
+        return result
+
+    def rotate_hq(
+        self,
+        *,
+        role: str = "all",
+        force: bool = False,
+        if_due: bool = False,
+        reason: str = "manual",
+    ) -> dict[str, Any]:
+        """Rotate `ceo`, `proactive`, or both in-place to fresh cold AGY sessions."""
+        norm = role.strip().lower()
+        if norm not in ("all", "ceo", "proactive"):
+            raise ValueError(f"Unsupported role: {role!r}")
+        roles = ("ceo", "proactive") if norm == "all" else (norm,)
+        live_agents: list[dict[str, Any]] | None = None
+        if not self.dry_run:
+            try:
+                live_agents = [a for a in self.herdr.agent_list() if isinstance(a, dict)]
+            except Exception:
+                live_agents = None
+        results = [
+            self.rotate_singleton_agent(r, force=force, if_due=if_due, reason=reason, live_agents=live_agents)
+            for r in roles
+        ]
+        return {"roles": results, "rotated_count": sum(1 for r in results if r.get("rotated"))}
+
+    def _maybe_auto_rotate_singletons(self, live_agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if (
+            self.dry_run
+            or self.fleet_config.is_worker()
+            or not self.herdr.is_inside_herdr()
+            or not self._auto_rotate_hq_enabled()
+        ):
+            return []
+        mono_now = time.monotonic()
+        if self._hq_rotate_last_check > 0.0 and (mono_now - self._hq_rotate_last_check) < HQ_ROTATE_CHECK_INTERVAL_S:
+            return []
+        self._hq_rotate_last_check = mono_now
+
+        proactive_cfg = self._explicit_proactive_config or load_proactive_config()
+        target_roles = ["ceo"]
+        if proactive_cfg.enabled:
+            target_roles.append("proactive")
+
+        outcomes: list[dict[str, Any]] = []
+        for role in target_roles:
+            last_try = self._hq_rotate_last_attempt.get(role, 0.0)
+            if last_try > 0.0 and (mono_now - last_try) < HQ_ROTATE_COOLDOWN_S:
+                continue
+            res = self.rotate_singleton_agent(
+                role,
+                force=False,
+                if_due=True,
+                reason="auto_threshold",
+                live_agents=live_agents,
+            )
+            if res.get("rotated") or res.get("reason") not in ("not_due", "not_running"):
+                self._hq_rotate_last_attempt[role] = mono_now
+            outcomes.append(res)
+        return outcomes
+
     def _handle_ceo_blocked_transition(self, ceo_pane: str | None, ceo_blocked: bool) -> None:
         if ceo_blocked and not self._ceo_blocked_notified:
             raw_output = ""
@@ -6312,6 +6712,10 @@ class FactoryController:
                 self.tick_proactive()
             except Exception:
                 pass
+        try:
+            self._maybe_auto_rotate_singletons(self._last_collected_agents)
+        except Exception:
+            pass
         self._publish_sidebar_stats(agent_statuses=statuses, ceo_blocked=ceo_blocked)
         return updated
 

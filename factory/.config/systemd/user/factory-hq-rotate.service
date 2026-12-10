@@ -1,0 +1,11 @@
+[Unit]
+Description=Rotate Factory HQ (ceo) and Proactive (proactive) panes to fresh cold sessions
+
+[Service]
+Type=oneshot
+WorkingDirectory=-%h/.local/state/factory
+Environment=PATH=%h/.local/bin:%h/.gemini/antigravity-cli/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=FACTORY_HERDR_BACKEND=app
+Environment=FACTORY_HERDR_ATTACH=1
+ExecStart=%h/.local/bin/factory-ctl rotate-hq --role all --reason scheduled_timer --json
+TimeoutStartSec=2min

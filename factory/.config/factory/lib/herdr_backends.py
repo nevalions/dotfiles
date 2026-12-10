@@ -9,6 +9,7 @@ import os
 import select
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -580,6 +581,10 @@ class HerdrBackend(ABC):
 
     def pane_set_label(self, pane_id: str, key: str, value: str) -> bool:
         """Set a metadata label on a pane's underlying terminal."""
+        return False
+
+    def stop_pane_agent(self, pane_id: str, timeout_s: float = 5.0) -> bool:
+        """Stop an active foreground agent inside a pane without closing its shell."""
         return False
 
     @abstractmethod
@@ -2055,6 +2060,63 @@ class HerdrAppBackend(HerdrBackend):
             return True
         except HerdrError:
             return False
+
+    def stop_pane_agent(self, pane_id: str, timeout_s: float = 5.0) -> bool:
+        term_id = self._resolve_terminal(pane_id)
+        if not term_id:
+            return False
+        if self.pane_is_shell(pane_id):
+            return True
+        try:
+            raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
+        except HerdrError:
+            return False
+        if not isinstance(raw, dict) or raw.get("state") == "finished":
+            return False
+
+        shell_pid = raw.get("pid")
+        fg = raw.get("foreground")
+        fg_pid = fg.get("pid") if isinstance(fg, Mapping) else None
+        fg_name = _foreground_process_name(raw)
+        wait_limit = max(0.5, float(timeout_s))
+        deadline = time.monotonic() + wait_limit
+
+        if (
+            self.machine is None
+            and isinstance(fg_pid, int)
+            and fg_pid > 0
+            and fg_pid != shell_pid
+            and fg_name not in _SHELL_PROCESS_NAMES
+        ):
+            try:
+                os.kill(fg_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return self.pane_is_shell(pane_id)
+            except OSError:
+                return False
+            kill_after = time.monotonic() + wait_limit * 0.6
+            killed = False
+            while time.monotonic() < deadline:
+                if self.pane_is_shell(pane_id):
+                    return True
+                if not killed and time.monotonic() >= kill_after:
+                    try:
+                        os.kill(fg_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    killed = True
+                time.sleep(0.2)
+            return self.pane_is_shell(pane_id)
+
+        try:
+            self._hc(["keys", term_id, "ctrl+c", "ctrl+c"], parse_json=False, timeout=5.0)
+        except HerdrError:
+            return False
+        while time.monotonic() < deadline:
+            if self.pane_is_shell(pane_id):
+                return True
+            time.sleep(0.2)
+        return self.pane_is_shell(pane_id)
 
     def _apply_hc_terminal_details(self, target: dict[str, Any], raw: Mapping[str, Any]) -> None:
         labels = raw.get("labels") if isinstance(raw.get("labels"), dict) else {}

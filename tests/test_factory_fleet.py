@@ -4344,6 +4344,231 @@ class TestMasterFleetPersistence(unittest.TestCase):
             self.assertEqual(len(snaps2), 1)
             self.assertEqual(collect_mock2.call_args.args[0].machines, ("archlinux",))
 
+    def test_hq_role_persistence_and_compaction_hook(self) -> None:
+        import importlib.util
+
+        hq_dir = (self.tmp_path / "hq-persist").resolve()
+        ledger = FactoryLedger(db_path=hq_dir / "state.db")
+        prompts_dir = Path(__file__).resolve().parents[1] / "factory" / ".config" / "factory" / "prompts"
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=HerdrClient(dry_run=True),
+            dry_run=True,
+            prompts_dir=prompts_dir,
+        )
+        ctl._write_proactive_settings(hq_dir)
+        agents_md = (hq_dir / "AGENTS.md").read_text(encoding="utf-8")
+        hooks_cfg = json.loads((hq_dir / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("proactive.md", agents_md)
+        self.assertIn("ceo.md", agents_md)
+        self.assertIn("hq-role-guard", hooks_cfg)
+        self.assertIn("PreInvocation", hooks_cfg["hq-role-guard"])
+
+        hook_path = prompts_dir.parent / "hooks" / "hq_role_guard.py"
+        spec = importlib.util.spec_from_file_location("hq_role_guard_mod", hook_path)
+        self.assertIsNotNone(spec)
+        assert spec and spec.loader
+        hook_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook_mod)
+
+        (hq_dir / "hq-sessions.json").write_text(
+            json.dumps({"ceo": "sess-ceo-1", "proactive": "sess-pro-1"}),
+            encoding="utf-8",
+        )
+        tx = self.tmp_path / "transcript.jsonl"
+        tx.write_text(
+            json.dumps({"step_index": 1, "type": "USER_INPUT"}) + "\n",
+            encoding="utf-8",
+        )
+        art_dir = self.tmp_path / "artifacts"
+
+        # No checkpoint yet -> no injection.
+        self.assertEqual(
+            hook_mod.handle_hook(
+                {
+                    "invocationNum": 0,
+                    "conversationId": "sess-pro-1",
+                    "cwd": str(hq_dir),
+                    "transcriptPath": str(tx),
+                    "artifactDirectoryPath": str(art_dir),
+                },
+                prompts_dir=prompts_dir,
+            ),
+            {},
+        )
+
+        # Compact checkpoint appears -> injects recovery message once for step 2.
+        with open(tx, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 2, "type": "CHECKPOINT", "content": "# Resuming"}) + "\n")
+
+        # Non-zero invocationNum within same turn -> ignored.
+        self.assertEqual(
+            hook_mod.handle_hook(
+                {
+                    "invocationNum": 1,
+                    "conversationId": "sess-pro-1",
+                    "cwd": str(hq_dir),
+                    "transcriptPath": str(tx),
+                    "artifactDirectoryPath": str(art_dir),
+                },
+                prompts_dir=prompts_dir,
+            ),
+            {},
+        )
+
+        res1 = hook_mod.handle_hook(
+            {
+                "invocationNum": 0,
+                "conversationId": "sess-pro-1",
+                "cwd": str(hq_dir),
+                "transcriptPath": str(tx),
+                "artifactDirectoryPath": str(art_dir),
+            },
+            prompts_dir=prompts_dir,
+        )
+        injected = res1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("COMPACTION RECOVERY", injected)
+        self.assertIn("proactive.md", injected)
+
+        # Idempotent on subsequent turns until another CHECKPOINT happens.
+        self.assertEqual(
+            hook_mod.handle_hook(
+                {
+                    "invocationNum": 0,
+                    "conversationId": "sess-pro-1",
+                    "cwd": str(hq_dir),
+                    "transcriptPath": str(tx),
+                    "artifactDirectoryPath": str(art_dir),
+                },
+                prompts_dir=prompts_dir,
+            ),
+            {},
+        )
+
+    def test_rotate_hq_thresholds_skip_working_and_cold_restart(self) -> None:
+        hq_dir = (self.tmp_path / "hq-rot").resolve()
+        hq_dir.mkdir(parents=True, exist_ok=True)
+        ledger = FactoryLedger(db_path=hq_dir / "state.db")
+        agy_home = self.tmp_path / "agy"
+        brain_dir = agy_home / "brain"
+        for sid, inp, cache_r in (("sess-ceo-old", 2000, 260000), ("sess-pro-old", 1000, 50000)):
+            log_path = brain_dir / sid / ".system_generated" / "logs" / "transcript.jsonl"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"step_index": 1, "type": "USER_INPUT", "created_at": "2026-12-10T00:00:00Z"}),
+                        json.dumps(
+                            {
+                                "step_index": 2,
+                                "type": "PLANNER_RESPONSE",
+                                "input_tokens": inp,
+                                "cache_read_tokens": cache_r,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            conv_db = agy_home / "conversations" / f"{sid}.db"
+            conv_db.parent.mkdir(parents=True, exist_ok=True)
+            conv_db.write_text("", encoding="utf-8")
+
+        (hq_dir / "hq-sessions.json").write_text(
+            json.dumps({"ceo": "sess-ceo-old", "proactive": "sess-pro-old"}),
+            encoding="utf-8",
+        )
+        herdr = HerdrClient(dry_run=False)
+        prompts_dir = Path(__file__).resolve().parents[1] / "factory" / ".config" / "factory" / "prompts"
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            dry_run=False,
+            prompts_dir=prompts_dir,
+            agy_brain_dir=brain_dir,
+            proactive_config=ProactiveConfig(enabled=True),
+        )
+
+        now_ms = int(time.time() * 1000)
+        workspaces = [
+            {"workspace_id": "ws-hq", "name": "factory-hq"},
+            {"workspace_id": "ws-pro", "name": "factory-proactive"},
+        ]
+        agents = [
+            {
+                "name": "ceo",
+                "workspace_id": "ws-hq",
+                "pane_id": "p-ceo",
+                "agent_status": "done",
+                "turn": 15,
+                "created_ms": now_ms - 600_000,
+                "agent_session": {"kind": "id", "value": "sess-ceo-old"},
+            },
+            {
+                "name": "proactive",
+                "workspace_id": "ws-pro",
+                "pane_id": "p-pro",
+                "agent_status": "working",
+                "turn": 200,
+                "created_ms": now_ms - 600_000,
+                "agent_session": {"kind": "id", "value": "sess-pro-old"},
+            },
+        ]
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "FACTORY_HQ_MAX_CONTEXT_TOKENS": "250000",
+                    "FACTORY_HQ_MAX_TURNS": "120",
+                    "FACTORY_HQ_MAX_AGE_SECONDS": "43200",
+                    "FACTORY_PROACTIVE_KIND": "agy",
+                },
+            ),
+            mock.patch.object(herdr, "workspace_list", return_value=workspaces),
+            mock.patch.object(herdr, "agent_list", return_value=agents),
+            mock.patch.object(herdr, "pane_is_shell", return_value=False),
+            mock.patch.object(herdr, "stop_pane_agent", return_value=True) as stop_mock,
+            mock.patch.object(herdr, "pane_set_label", return_value=True) as label_mock,
+            mock.patch.object(herdr, "agent_start") as start_mock,
+            mock.patch.object(herdr, "agent_prompt") as prompt_mock,
+        ):
+            res = ctl.rotate_hq(role="all", if_due=True, reason="auto_threshold")
+
+        by_role = {item["role"]: item for item in res["roles"]}
+        self.assertTrue(by_role["ceo"]["rotated"])
+        self.assertEqual(by_role["ceo"]["reason"], "context_tokens>=250000")
+        self.assertEqual(by_role["ceo"]["old_session_id"], "sess-ceo-old")
+        self.assertFalse(by_role["proactive"]["rotated"])
+        self.assertEqual(by_role["proactive"]["reason"], "agent_working")
+
+        stop_mock.assert_called_once_with("p-ceo")
+        label_mock.assert_called_once_with("p-ceo", "factory.session", "")
+        self.assertEqual(start_mock.call_args.args[0], "ceo")
+        self.assertNotIn("--resume", start_mock.call_args.kwargs["args"])
+        self.assertIn("ceo.md", prompt_mock.call_args.args[1])
+        sessions_after = json.loads((hq_dir / "hq-sessions.json").read_text(encoding="utf-8"))
+        self.assertNotIn("ceo", sessions_after)
+        self.assertEqual(sessions_after["proactive"], "sess-pro-old")
+        rot_events = ledger.list_events(kind="hq_agent_rotated")
+        self.assertEqual(len(rot_events), 1)
+        self.assertEqual(rot_events[0].payload["role"], "ceo")
+
+        # CLI & systemd timer/service file sanity check.
+        ctl_mod = _load_factory_ctl_module()
+        parsed = ctl_mod.build_parser().parse_args(["rotate-hq", "--role", "proactive", "--if-due", "--force", "--json"])
+        self.assertEqual(parsed.role, "proactive")
+        self.assertTrue(parsed.if_due)
+        self.assertTrue(parsed.force)
+        self.assertTrue(parsed.json)
+
+        systemd_dir = Path(__file__).resolve().parents[1] / "factory" / ".config" / "systemd" / "user"
+        svc_text = (systemd_dir / "factory-hq-rotate.service").read_text(encoding="utf-8")
+        tmr_text = (systemd_dir / "factory-hq-rotate.timer").read_text(encoding="utf-8")
+        self.assertIn("factory-ctl rotate-hq", svc_text)
+        self.assertIn("OnCalendar=", tmr_text)
+
 
 if __name__ == "__main__":
     unittest.main()

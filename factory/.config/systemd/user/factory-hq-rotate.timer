@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic fresh-session rotation for Factory HQ and Proactive coordinators
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00
+RandomizedDelaySec=120
+Persistent=false
+
+[Install]
+WantedBy=timers.target

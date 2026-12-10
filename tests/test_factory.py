@@ -11105,6 +11105,15 @@ class TestIntakeAlerting(unittest.TestCase):
                     self.assertEqual(_eval_cmd(cfgs[name], cmd), "allow", f"expected allow in {name}: {cmd}")
             for name in ("ceo", "proactive", "fallback_ceo", "fallback_proactive"):
                 for cmd in (
+                    "git grep coredns origin/master",
+                    'git -C /home/linroot/code/kube-lvl47 grep -n "coredns" origin/master -- clusters/',
+                ):
+                    self.assertEqual(_eval_cmd(cfgs[name], cmd), "allow", f"expected allow in {name}: {cmd}")
+                for cmd in (
+                    'git -C /repo show origin/master:a.yaml | sed -n "1,5p" && git -C /repo show origin/master:b.yaml',
+                ):
+                    self.assertNotEqual(_eval_cmd(cfgs[name], cmd), "allow", f"expected non-allow in {name}: {cmd}")
+                for cmd in (
                     "python3 -m compileall factory/",
                     "python3 -m pytest tests/",
                     "python3 -m py_compile factory/.config/factory/lib/controller.py",
