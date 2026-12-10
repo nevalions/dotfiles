@@ -1353,6 +1353,10 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             repo = base / "demo"
             wt_dir = base / "worktrees"
             self._init_disposable_repo(repo)
+            origin = base / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(repo), check=True, capture_output=True)
 
             jev, sink = _make_stub_jev({
                 "is_delivery_verified_on_remote": 0.94,
@@ -1386,7 +1390,25 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             (wt / "app.py").write_text("def greet():\n    return 'cleaned'\n", encoding="utf-8")
             subprocess.run(["git", "add", "app.py"], cwd=str(wt), check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "feat: ac"], cwd=str(wt), check=True, capture_output=True)
-            write_json(fdir / "delivery.json", {"status": "delivered", "remote_verified": True})
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=str(wt), check=True, capture_output=True, text=True
+            ).stdout.strip()
+            subprocess.run(["git", "merge", "--squash", head_sha], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: ac (squash)"], cwd=str(repo), check=True, capture_output=True)
+            squash_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, capture_output=True, text=True
+            ).stdout.strip()
+            subprocess.run(["git", "push", "origin", "main"], cwd=str(repo), check=True, capture_output=True)
+            write_json(
+                fdir / "delivery.json",
+                {
+                    "status": "delivered",
+                    "remote_verified": True,
+                    "commit_sha": squash_sha,
+                    "squash": True,
+                    "source_sha": head_sha,
+                },
+            )
             write_json(fdir / "closeout.json", {"status": "done"})
             ledger.update_lane(lane.lane_id, stage="done", status="DONE", completed_at=1000.0)
 
@@ -1557,6 +1579,10 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             repo = base / "demo"
             wt_dir = base / "worktrees"
             self._init_disposable_repo(repo)
+            origin = base / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(repo), check=True, capture_output=True)
             jev, sink = _make_stub_jev({
                 "is_delivery_verified_on_remote": 0.95,
                 "is_closeout_and_bead_complete": 0.94,
@@ -1581,7 +1607,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             wt = Path(lane.worktree_path)
             fdir = factory_dir(wt)
             head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(wt), text=True).strip()
-            write_json(fdir / "delivery.json", {"status": "delivered", "remote_verified": True})
+            write_json(fdir / "delivery.json", {"status": "delivered", "remote_verified": True, "commit_sha": head_sha})
             write_json(fdir / "closeout.json", {"status": "done"})
             write_json(fdir / "hq_approved.json", {"approved": True})
             write_json(fdir / "bead_closed.json", {"status": "closed"})
@@ -1616,7 +1642,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             ctl.process_all()
 
             (wt / "app.py").write_text("def greet():\n    return 'unchanged'\n", encoding="utf-8")
-            write_json(fdir / "candidate.json", {"checks": [{"command": "pytest", "status": "partial"}]})
+            write_json(fdir / "candidate.json", {"checks": [{"command": "true", "exit_code": 0}]})
             ctl.process_all()
             cur = ledger.get_lane(lane.lane_id)
             self.assertEqual(cur.stage, "review")
@@ -1821,7 +1847,19 @@ class TestFactoryStats(unittest.TestCase):
             self.assertEqual(report["summary"]["total_lanes"], 1)
             self.assertEqual(report["summary"]["completed_lanes"], 1)
             self.assertEqual(report["summary"]["completion_rate"], 1.0)
-            self.assertEqual(report["summary"]["first_pass"], {"eligible": 1, "accepted": 0, "rate": 0.0})
+            self.assertEqual(
+                report["summary"]["first_pass"],
+                {
+                    "eligible": 1,
+                    "accepted": 0,
+                    "rate": 0.0,
+                    "code_fix_first_pass": 0,
+                    "code_fix_first_pass_rate": 0.0,
+                    "true_pass": 0,
+                    "process_fix_only": 0,
+                    "code_fix_required": 1,
+                },
+            )
             self.assertEqual(report["summary"]["repairs"]["total_rounds"], 1)
             self.assertEqual(report["summary"]["repairs"]["top_findings"], [{"key": "KEY-ERR", "count": 1}])
             self.assertEqual(report["summary"]["lead_time_seconds"]["sample_count"], 1)
@@ -9638,7 +9676,7 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
         wt = Path(lane.worktree_path)
         fdir = factory_dir(wt)
         head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(wt), text=True).strip()
-        write_json(fdir / "delivery.json", {"status": "delivered", "remote_verified": True})
+        write_json(fdir / "delivery.json", {"status": "delivered", "remote_verified": True, "commit_sha": head_sha})
         write_json(fdir / "closeout.json", {"status": "done"})
         write_json(fdir / "hq_approved.json", {"approved": True})
         write_json(fdir / "bead_closed.json", {"status": "closed"})
@@ -10474,6 +10512,7 @@ class TestIntakeAlerting(unittest.TestCase):
             repo = base / "repo"
             wt_dir = base / "worktrees"
             self._init_disposable_repo(repo)
+            (repo / "validate.py").write_text("# validation\n", encoding="utf-8")
             ledger = FactoryLedger(db_path=base / "state.db")
             herdr = FakeHerdr()
             jev, sink = _make_stub_jev({
@@ -12390,11 +12429,16 @@ class TestPostCapReviewSyncAndParseReviewScoping(unittest.TestCase):
             herdr.calls.clear()
 
             res2 = ctl.process_lane(lane_fail, agent_statuses={lane_fail.brain_pane: "idle", lane_fail.build_pane: "idle"})
-            self.assertEqual(res2.stage, "review")
-            self.assertEqual(res2.last_candidate_sha, bad2)
-            self.assertTrue((fdir2 / "review.prev.md").is_file())
+            self.assertEqual(res2.stage, "implement")
+            self.assertEqual(res2.last_candidate_sha, old2)
+            self.assertTrue((fdir2 / "checks_rejected.json").is_file())
+            self.assertTrue((fdir2 / "review.md").is_file())
+            self.assertFalse((fdir2 / "review.prev.md").is_file())
+            build_nudges2 = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == f"build-{lane_fail.lane_id}"]
+            self.assertEqual(len(build_nudges2), 1)
+            self.assertIn("fix_checks", build_nudges2[0][1][1])
             brain_nudges2 = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == f"brain-{lane_fail.lane_id}"]
-            self.assertEqual(len(brain_nudges2), 1)
+            self.assertEqual(len(brain_nudges2), 0)
 
     def test_agent_name_backward_compatible_and_collision_free_truncation(self) -> None:
         import re

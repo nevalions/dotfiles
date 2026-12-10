@@ -121,6 +121,68 @@ def _is_active(lane: LaneRecord) -> bool:
     return lane.status not in ("DONE", "CLEANED", "CANCELLED")
 
 
+def _compute_first_pass_decomposition(
+    ledger: FactoryLedger,
+    lanes: list[LaneRecord],
+    lane_ids: set[str],
+) -> dict[str, Any]:
+    """Decompose raw first-pass acceptance into true PASS vs. process-only FIX.
+
+    ``code_fix_first_pass`` is the count of lanes whose first candidate passed
+    without requiring an actual code change (true PASS + process-only FIX),
+    i.e. the first-pass ceiling once process/artifact churn is removed.
+    """
+    verdicts_by_lane: dict[str, list[Any]] = {}
+    if lane_ids:
+        for ev in ledger.list_events(kind="review_verdict"):
+            if ev.lane_id in lane_ids:
+                verdicts_by_lane.setdefault(ev.lane_id, []).append(ev)
+
+    fp_eligible = [ln for ln in lanes if ln.first_pass_accept is not None]
+    true_pass = 0
+    process_fix_only = 0
+    code_fix_required = 0
+    never_passed = 0
+    for ln in fp_eligible:
+        evs = verdicts_by_lane.get(ln.lane_id)
+        if not evs:
+            if ln.first_pass_accept == 1:
+                true_pass += 1
+            else:
+                code_fix_required += 1
+            continue
+        first = evs[0]
+        if first.payload.get("verdict") == "PASS":
+            true_pass += 1
+            continue
+        passed = next((ev for ev in evs if ev.payload.get("verdict") == "PASS"), None)
+        if passed is None:
+            never_passed += 1
+            continue
+        first_sha = first.payload.get("candidate_sha256")
+        passed_sha = passed.payload.get("candidate_sha256")
+        if first_sha and passed_sha:
+            if passed_sha == first_sha:
+                process_fix_only += 1
+            else:
+                code_fix_required += 1
+        elif passed.payload.get("process_fix"):
+            process_fix_only += 1
+        else:
+            code_fix_required += 1
+
+    eligible = len(fp_eligible)
+    code_fix_first_pass = true_pass + process_fix_only
+    return {
+        "true_pass": true_pass,
+        "process_fix_only": process_fix_only,
+        "code_fix_required": code_fix_required,
+        "never_passed": never_passed,
+        "code_fix_first_pass": code_fix_first_pass,
+        "code_fix_first_pass_rate": round(code_fix_first_pass / eligible, 4) if eligible else None,
+    }
+
+
 def _compute_breakdown_rows(
     lanes: list[LaneRecord],
     key_fn: Any,
@@ -944,6 +1006,8 @@ def compute_stats(
         if ev.payload.get("cap_exceeded"):
             cap_exceeded_count += 1
 
+    fp_decomp = _compute_first_pass_decomposition(ledger, lanes, lane_ids)
+
     tokens_report, token_rows = _compute_token_stats(
         ledger,
         lanes,
@@ -975,6 +1039,11 @@ def compute_stats(
                 "eligible": len(fp_eligible),
                 "accepted": fp_accepted,
                 "rate": fp_rate,
+                "code_fix_first_pass": fp_decomp["code_fix_first_pass"],
+                "code_fix_first_pass_rate": fp_decomp["code_fix_first_pass_rate"],
+                "true_pass": fp_decomp["true_pass"],
+                "process_fix_only": fp_decomp["process_fix_only"],
+                "code_fix_required": fp_decomp["code_fix_required"],
             },
             "repairs": {
                 "total_rounds": total_repairs,
@@ -1238,6 +1307,7 @@ def render_compact_kpis(report: Mapping[str, Any]) -> str:
 
     fp = summary["first_pass"]
     fp_pct = _fmt_pct(fp["rate"])
+    cf_pct = _fmt_pct(fp.get("code_fix_first_pass_rate"))
 
     avg_rep = summary["repairs"]["avg_rounds"]
     avg_rep_str = f"{avg_rep:.1f}" if avg_rep is not None else "n/a"
@@ -1248,6 +1318,7 @@ def render_compact_kpis(report: Mapping[str, Any]) -> str:
     return (
         f"KPIs: done={done}/{total} ({done_pct}) | "
         f"1st-pass={fp['accepted']}/{fp['eligible']} ({fp_pct}) | "
+        f"code-fix-pass={cf_pct} | "
         f"avg-rep={avg_rep_str} | "
         f"esc={esc['ceo_wakes']}c/{esc['human_escalations']}h | "
         f"lead-med={lead_med}"
@@ -1300,7 +1371,8 @@ def render_stats(report: Mapping[str, Any], *, group_by: str | None = None) -> s
         "Core KPIs:",
         f"  Lanes:      total={summary['total_lanes']} completed={summary['completed_lanes']} "
         f"active={summary['active_lanes']} completion={_fmt_pct(summary['completion_rate'])}",
-        f"  First-Pass: {fp['accepted']}/{fp['eligible']} ({_fmt_pct(fp['rate'])})",
+        f"  First-Pass: {fp['accepted']}/{fp['eligible']} ({_fmt_pct(fp['rate'])}) "
+        f"code-fix-ceiling={_fmt_pct(fp.get('code_fix_first_pass_rate'))}",
         f"  Repairs:    rounds={repairs['total_rounds']} lanes_repaired={repairs['lanes_with_repairs']} avg={avg_rep_str}",
         f"  Escalation: ceo_wakes={esc['ceo_wakes']} human={esc['human_escalations']} jev_overrides={esc['jev_overrides']}",
         f"  Lead Time:  samples={lead['sample_count']} min={_fmt_dur(lead['min'])} "

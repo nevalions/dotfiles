@@ -45,7 +45,7 @@ Whenever you receive a `PROACTIVE_DIGEST` containing candidate beads (or an oper
      - `honcho_search` / `honcho_context` (MCP read-only memory lookup)
    - For local repos (no `machine` prefix), use `factory-ctl bead inspect --repo <path> <issue_id> --json`, `factory-ctl ci-logs --repo <owner/repo> --sha <sha> --json`, `factory-ctl release list --json`, and `read_file`.
 3. **Each subagent MUST return** a ≤10-line structured verdict with concrete evidence (`commit SHA`, `file:line`, `duplicate_of`, or `defer_until` date), classifying the bead into exactly ONE of:
-     - **`stale`**: already fixed on the default branch, duplicate of another open bead, superseded, or transient alert/condition that no longer exists.
+     - **`stale`**: already fixed on the default branch, duplicate of another open bead, superseded, or transient alert/condition that no longer exists. **Already-shipped verification:** if the current pin at `base_sha` already equals the target version in the repo, classify as `stale` and never spawn.
      - **`easy_fix`**: bounded, concrete, low-risk code/config/doc/test/dependency fix with clear verification and no live cluster mutation, secrets, or destructive ops.
      - **`manual_decision`**: requires human judgment, credential/secret rotation, hardware/physical ops, live prod/data migration, or a future scheduled recheck date (extract `YYYY-MM-DD`).
      - **`work`**: legitimate non-trivial multi-slice/design/feature engineering work requiring a full Factory lane.

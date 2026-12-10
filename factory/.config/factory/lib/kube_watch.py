@@ -374,6 +374,7 @@ class WatchSignal:
     priority: int  # 0..3
     pr_number: int | None = None
     head_sha: str = ""
+    base_sha: str = ""
     policy_allowlisted: bool = False
     force_human: bool = False
     deterministic_action: str = "propose"  # "auto_spawn" | "auto_spawn_renovate" | "propose" | "escalate_human"
@@ -402,6 +403,24 @@ def _default_cmd_runner(
     )
 
 
+def _repo_head_short(repo_root: str) -> str:
+    """Return the first 8 chars of the repo HEAD SHA, best-effort ('' on failure)."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short=8", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()[:8]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
 def _alert_target_label(labels: Mapping[str, Any]) -> str:
     for key in ("app", "deployment", "statefulset", "daemonset", "cronjob", "job_name", "pod", "persistentvolumeclaim", "node", "instance"):
         val = str(labels.get(key) or "").strip()
@@ -422,6 +441,7 @@ def collect_alertmanager_signals(
     run = kubectl_runner or (lambda args: _default_cmd_runner(["kubectl", *args], timeout=15.0))
     kube_root = str(Path(cfg.kube_repo).expanduser().resolve())
     kube_name = Path(kube_root).name
+    kube_base_sha = _repo_head_short(kube_root)
     ignored = set(cfg.ignored_alerts)
     critical_human = set(cfg.critical_human_alerts)
     raw_path = (
@@ -514,6 +534,7 @@ def collect_alertmanager_signals(
                     deterministic_action=det_action,
                     reason=f"alertmanager:{severity}",
                     labels=("kube-watch", source_type.replace("_", "-"), f"cluster:{cluster}"),
+                    base_sha=kube_base_sha if source_type == "version_freshness" else "",
                     payload={
                         "cluster": cluster,
                         "alertname": alertname,
@@ -1023,6 +1044,23 @@ def _enrich_with_flash(
     }
 
 
+def _current_pin_line(signal: WatchSignal) -> str | None:
+    """Build a 'Current pin' evidence line for version-freshness alerts."""
+    if signal.source_type != "version_freshness":
+        return None
+    target = str(signal.payload.get("target") or "").strip()
+    summary = signal.summary or ""
+    m = _TO_VERSION_RE.search(summary)
+    current_version = m.group(1) if m else ""
+    if not target and not current_version:
+        return None
+    pin_ref = f"{target}:{current_version}" if (target and current_version) else (target or current_version)
+    base_sha8 = (signal.base_sha or "")[:8]
+    if base_sha8:
+        return f"Current pin: `{pin_ref}` at `{base_sha8}`"
+    return f"Current pin: `{pin_ref}`"
+
+
 def _format_bead_description(
     signal: WatchSignal,
     *,
@@ -1044,6 +1082,9 @@ def _format_bead_description(
         lines.append(f"PR: #{signal.pr_number}" + (f" ({pr_url})" if pr_url else ""))
     if signal.head_sha:
         lines.append(f"Head SHA: `{signal.head_sha}`")
+    current_pin = _current_pin_line(signal)
+    if current_pin:
+        lines.append(current_pin)
     if signal.summary:
         lines.extend(["", signal.summary])
     if flash_text:

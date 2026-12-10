@@ -469,6 +469,9 @@ class FactoryJevRouter:
             multi = v["needs_multi_slice_orchestration"].at(0.7)
             risky = v["touches_high_risk_area"].at(0.7)
 
+            validation_commands = computed.get("validation_commands")
+            no_validation_commands = isinstance(validation_commands, (list, tuple)) and len(validation_commands) == 0
+
             def _decision(
                 lanes: int,
                 brain_model: str,
@@ -492,9 +495,11 @@ class FactoryJevRouter:
                     "complex_or_high_risk",
                 )
             elif mech is True and deep_arch is False and multi is False and risky is False:
-                cand = _decision(2, MODEL_BRAIN_FAST, MODEL_BUILDER_FAST, "mechanical_fast_lane")
+                brain = MODEL_BRAIN if no_validation_commands else MODEL_BRAIN_FAST
+                cand = _decision(2, brain, MODEL_BUILDER_FAST, "mechanical_fast_lane")
             elif deep_arch is False and multi is not True and risky is False:
-                cand = _decision(2, MODEL_BRAIN_STANDARD, MODEL_BUILDER_DEFAULT, "standard_two_pane")
+                brain = MODEL_BRAIN if no_validation_commands else MODEL_BRAIN_STANDARD
+                cand = _decision(2, brain, MODEL_BUILDER_DEFAULT, "standard_two_pane")
             elif risky is False and multi is not True:
                 cand = _decision(2, MODEL_BRAIN, MODEL_BUILDER_DEFAULT, "unsure_arch_two_pane")
             else:

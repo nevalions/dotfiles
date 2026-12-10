@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import time
 from dataclasses import replace
@@ -135,6 +136,7 @@ from .telemetry import (
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 MAX_REPAIRS_PER_FINDING = 2
+REVIEW_FORMAT_MAX_RETRIES = 2
 MAX_TOTAL_ROUNDS = 6
 ROTATE_AFTER_ROUND = 2
 CLEANUP_AUDIT_VERSION = 2
@@ -277,8 +279,11 @@ GIT_LANE_HARD_DENY_RULES: tuple[str, ...] = (
     "command(git reset --hard)",
     "command(git worktree remove)",
     rf'''command(regex:^git{_GIT_GLOBAL_OPT_RE} +push( +("[^"]*"|'[^']*'|[^ ]+))* +(--force|-[A-Za-z0-9]*f[A-Za-z0-9]*)( .*)?$)''',
+    rf'''command(regex:^git{_GIT_GLOBAL_OPT_RE} +push( +("[^"]*"|'[^']*'|[^ ]+))* +["']?\+[^ ]*( .*)?$)''',
     rf'''command(regex:^git{_GIT_GLOBAL_OPT_RE} +reset( +("[^"]*"|'[^']*'|[^ ]+))* +--hard( .*)?$)''',
     f"command(regex:^git{_GIT_GLOBAL_OPT_RE} +worktree +remove( .*)?$)",
+    rf'''command(regex:^git{_GIT_GLOBAL_OPT_RE} +clean$)''',
+    rf'''command(regex:^git{_GIT_GLOBAL_OPT_RE} +clean( +(--force|--dry-run|--interactive|-[A-Za-z0-9]*[fdxXieqn][A-Za-z0-9]*))*( +(--force|--interactive|-[A-Za-z0-9]*[fdxXie][A-Za-z0-9]*))( .*)?$)''',
 )
 
 KUBECTL_READONLY_ALLOW_RULES: tuple[str, ...] = (
@@ -378,6 +383,35 @@ _SHELL_APPS = frozenset(
 _ACTIVE_AGENT_STATUSES = frozenset({"idle", "working", "blocked", "done"})
 
 
+_BRIEF_SCOPE_RE = re.compile(
+    r"""(?x)
+    [/\\][A-Za-z0-9_.\-]+
+    | (?:^|[\s(`"'])\.[A-Za-z_][A-Za-z0-9_.\-]*
+    | \.(?:py|md|ya?ml|json|toml|go|rs|js|ts|sh|cfg|conf|lock)\b
+    | \b(?:AGENTS\.md|CLAUDE\.md|Makefile|Dockerfile|pyproject\.toml|Cargo\.toml)\b
+    | \b(?:component|module|package|service|endpoint|route|api|script|function|chart|image|kustomization|workflow)\b
+    """,
+    re.IGNORECASE,
+)
+_BRIEF_ACCEPTANCE_RE = re.compile(
+    r"\b(?:acceptance\s+criteria|verify|verification|validate|validation|test(?:s|ing|ed)?|assert(?:s|ion)?|expected\s+(?:result|behavior|output|exit)|exit[- ]?code|checks?\s+(?:green|pass)|passes?|reproduce|reproduction)\b",
+    re.IGNORECASE,
+)
+
+
+def _compute_brief_quality(title: str, body: str) -> bool:
+    """Deterministic vagueness check for a spawn brief.
+
+    A brief is concrete (True) when it names a file/component or carries
+    acceptance criteria. Vague briefs name neither and must be held for intake
+    questions rather than auto-planned.
+    """
+    text = f"{title}\n{body or ''}".strip()
+    has_scope = bool(_BRIEF_SCOPE_RE.search(text))
+    has_acceptance = bool(_BRIEF_ACCEPTANCE_RE.search(text))
+    return has_scope or has_acceptance
+
+
 def _is_live_coding_agent(agent: Any) -> bool:
     if not isinstance(agent, dict):
         return False
@@ -402,8 +436,83 @@ def _looks_like_permission_prompt(text: str) -> bool:
             "approve bash:",
             "always allow in this conversation",
             "persist to settings.json",
+            "no, cancel",
         )
     )
+
+
+def _is_genuine_pane_block(kind: str | None, recent_output: str | None) -> bool:
+    """Classify a Herdr-blocked pane as a real block (vs. a spinner/status line).
+
+    A pane is treated as genuinely blocked when Herdr reports a ``permission``
+    status kind or its recent output contains at least one substantive non-spinner
+    line (e.g. a permission prompt or ``[y/n]`` question). Pure spinner/status
+    output returns ``False``. When no output is available (dry-run or read
+    failure) we preserve the prior conservative behavior and return ``True``.
+    """
+    if str(kind or "").strip().lower() == "permission":
+        return True
+    recent = (recent_output or "").strip()
+    if not recent:
+        return True
+    return bool(summarize_blocked_pane_output(recent, fallback=""))
+
+
+def _review_fix_flags(
+    prev_sha: str | None,
+    cur_sha: str | None,
+) -> tuple[bool | None, bool | None]:
+    """Return ``(code_fix, process_fix)`` for a review verdict.
+
+    ``code_fix`` is True when the candidate SHA changed since the prior
+    submission (the builder actually changed code); ``process_fix`` is True when
+    the SHA is unchanged (a checks/process-only re-submission). Both are None
+    when there is no prior candidate to compare against (first submission).
+    """
+    prev = (prev_sha or "").strip().lower()
+    cur = (cur_sha or "").strip().lower()
+    if not prev or not cur:
+        return None, None
+    same = prev == cur
+    return (not same), same
+
+
+def _excerpt_hash(excerpt: str) -> str:
+    return hashlib.sha1((excerpt or "").encode("utf-8")).hexdigest()[:12]
+
+
+ARCHIVE_ARTIFACT_NAMES: tuple[str, ...] = (
+    "review.md",
+    "review.prev.md",
+    "blocker.json",
+    "preflight.json",
+    "checks.json",
+)
+
+
+def _archive_lane_artifacts(fdir: Path, lane_id: str) -> str | None:
+    """Copy audit-relevant lane artifacts to the factory state archive.
+
+    Returns the archive directory when at least one artifact was archived, else
+    ``None``. Used before worktree removal so defect/review text survives
+    cleanup for KPI and advisor telemetry.
+    """
+    if not fdir.is_dir():
+        return None
+    state_root = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+    archive_dir = state_root / "factory" / "archive" / lane_id
+    archived: list[str] = []
+    for name in ARCHIVE_ARTIFACT_NAMES:
+        src = fdir / name
+        if not src.is_file():
+            continue
+        try:
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, archive_dir / name)
+            archived.append(name)
+        except OSError:
+            continue
+    return str(archive_dir) if archived else None
 
 
 def _expand_rules(rules: list[str], mapping: dict[str, str]) -> list[str]:
@@ -603,6 +712,20 @@ def _extract_workspace_id(payload: dict[str, Any]) -> str | None:
 def _checks_digest(checks: list[Any]) -> str:
     raw = json.dumps(checks, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _review_nudge_files(fdir: Path) -> str:
+    refs = [fdir / name for name in ("preflight.json", "plan.md", "checks.json", "diff.patch")]
+    if (fdir / "adversarial.md").is_file():
+        refs.append(fdir / "adversarial.md")
+    return " ".join(str(ref) for ref in refs)
+
+
+def _repair_nudge_files(fdir: Path) -> str:
+    refs = [fdir / name for name in ("plan.md", "review.md", "checks.json")]
+    if (fdir / "adversarial.md").is_file():
+        refs.append(fdir / "adversarial.md")
+    return " ".join(str(ref) for ref in refs)
 
 
 def _lane_metadata_dirs(repo_root: str | Path | None) -> list[str]:
@@ -2205,6 +2328,7 @@ class FactoryController:
         jev_gate_overrides = dict(exp_effects.get("jev_gates") or {})
         prompt_variant = exp_effects.get("prompt_variant")
 
+        brief_quality = _compute_brief_quality(title, body)
         gate1 = self.jev.gate1_intake(
             issue_id=issue_id,
             title=title,
@@ -2214,6 +2338,7 @@ class FactoryController:
                 "delivery_style": policy.delivery_style,
                 "has_ci": policy.has_ci,
                 "validation_commands": policy.validation_commands,
+                "brief_quality": brief_quality,
             },
             active_override=jev_gate_overrides.get("intake") if "intake" in jev_gate_overrides else None,
         )
@@ -2322,6 +2447,7 @@ class FactoryController:
             "delivery_mode": delivery_mode,
             "repo_policy": policy.to_dict(),
             "lanes": lane_count,
+            "brief_quality": brief_quality,
             "brain_model": brain_model,
             "brain_effort": brain_effort,
             "builder_model": builder_model,
@@ -3156,15 +3282,31 @@ class FactoryController:
 
         if blocker is None and lane.stage == "plan" and not has_plan_md:
             if blocked_pane:
-                self._lane_intake_idle_since.pop(lane.lane_id, None)
                 is_perm_block, perm_detail = self._detect_permission_block(lane, statuses)
                 if is_perm_block:
+                    self._lane_intake_idle_since.pop(lane.lane_id, None)
                     return self._enter_permission_blocked(
                         lane,
                         detail=perm_detail or "Command permission approval required in lane pane",
                         statuses=statuses,
                     )
-                return self._enter_await_intake(lane, summary=intake_summary, statuses=statuses)
+                plan_genuine_block = self.dry_run
+                if not self.dry_run:
+                    for _pid in (lane.orch_pane, lane.brain_pane, lane.build_pane):
+                        if not _pid or statuses.get(_pid) != "blocked":
+                            continue
+                        _kind = self._pane_blocked_details.get(_pid, (None, None))[0]
+                        try:
+                            _recent = self.herdr.agent_read(_pid, lines=40)
+                        except Exception:
+                            _recent = ""
+                        if _is_genuine_pane_block(_kind, _recent):
+                            plan_genuine_block = True
+                            break
+                if plan_genuine_block:
+                    self._lane_intake_idle_since.pop(lane.lane_id, None)
+                    return self._enter_await_intake(lane, summary=intake_summary, statuses=statuses)
+                blocked_pane = False
             if intake_questions is not None and intake_status != "working" and not any_working_pane:
                 self._lane_intake_idle_since.pop(lane.lane_id, None)
                 return self._enter_await_intake(lane, summary=intake_summary, statuses=statuses)
@@ -3196,29 +3338,39 @@ class FactoryController:
             else:
                 self._lane_intake_idle_since.pop(lane.lane_id, None)
         if blocker is not None or blocked_pane:
-            blocked_role_names: list[str] = []
+            blocked_roles: list[tuple[str, str]] = []
             for role_prefix, pid in (("orch", lane.orch_pane), ("brain", lane.brain_pane), ("build", lane.build_pane)):
                 if pid and statuses.get(pid) == "blocked":
-                    blocked_role_names.append(_agent_name(role_prefix, lane.lane_id))
+                    blocked_roles.append((role_prefix, pid))
+            blocked_role_names = [_agent_name(role_prefix, lane.lane_id) for role_prefix, _pid in blocked_roles]
             primary_blocked_pane = blocked_role_names[0] if blocked_role_names else (
                 _agent_name("build", lane.lane_id) if lane.build_pane else _agent_name("brain", lane.lane_id)
             )
+            primary_pid = blocked_roles[0][1] if blocked_roles else None
             pkt = blocker or {
                 "goal": lane.issue_id,
                 "stage": lane.stage,
                 "failure": "herdr_pane_blocked",
                 "needs_human": False,
             }
-            wake_key = f"block:{lane.stage}:{pkt.get('failure', 'blocked')}"
-            if lane.status in ("NEEDS_CEO", "NEEDS_USER", "BLOCKED_LANE") and lane.last_ceo_wake_key == wake_key:
-                return lane
             recent = ""
             if primary_blocked_pane and not self.dry_run:
                 try:
                     recent = self.herdr.agent_read(primary_blocked_pane, lines=40)
                 except Exception:
                     recent = ""
-            blocked_excerpt = summarize_blocked_pane_output(recent) if recent else ""
+            if blocker is None:
+                kind = self._pane_blocked_details.get(primary_pid, (None, None))[0] if primary_pid else None
+                if not _is_genuine_pane_block(kind, recent):
+                    return lane
+            blocked_excerpt = summarize_blocked_pane_output(recent, fallback="") if recent else ""
+            failure_text = str(pkt.get("failure", "blocked"))
+            if blocked_role_names:
+                wake_key = f"block:{lane.stage}:{failure_text}:{primary_blocked_pane}:{_excerpt_hash(blocked_excerpt)}"
+            else:
+                wake_key = f"block:{lane.stage}:{failure_text}"
+            if lane.status in ("NEEDS_CEO", "NEEDS_USER", "BLOCKED_LANE") and lane.last_ceo_wake_key == wake_key:
+                return lane
             gate3 = self.jev.gate3_escalation(
                 lane_id=lane.lane_id,
                 lanes=lane.lane_count,
@@ -3226,7 +3378,6 @@ class FactoryController:
                 recent_output=recent,
                 active_override=self._jev_gate_override(lane, "escalation"),
             )
-            failure_text = str(pkt.get("failure", "blocked"))
             failure_cat = classify_failure_category(failure_text, stage=lane.stage, status=lane.status)
             target = str(gate3.decision["target"])
             notify = bool(gate3.decision.get("notify_user")) or bool(pkt.get("needs_human"))
@@ -3387,6 +3538,7 @@ class FactoryController:
                             fdir / "review_submission.json",
                             {
                                 "candidate_sha256": cand_sha,
+                                "prev_candidate_sha256": last_sha,
                                 "checks_sha256": checks_sha,
                                 "submitted_at": time.time(),
                             },
@@ -3435,6 +3587,11 @@ class FactoryController:
                 return lane
             if verdict.verdict == "PASS":
                 first_pass = 1 if lane.repair_rounds == 0 else 0
+                sub_doc = read_json(fdir / "review_submission.json") or {}
+                code_fix, process_fix = _review_fix_flags(
+                    sub_doc.get("prev_candidate_sha256"),
+                    verdict.candidate_sha256 or lane.last_candidate_sha,
+                )
                 self.ledger.finish_open_agent_tasks(lane.lane_id, stage="review", status="completed", outcome="PASS")
                 self.ledger.record_event(
                     "review_verdict",
@@ -3444,6 +3601,8 @@ class FactoryController:
                         "repair_rounds": lane.repair_rounds,
                         "finding_keys": list(verdict.finding_keys),
                         "first_pass_accept": bool(first_pass),
+                        "code_fix": code_fix,
+                        "process_fix": process_fix,
                     },
                     lane_id=lane.lane_id,
                 )
@@ -3503,12 +3662,79 @@ class FactoryController:
                 return lane
 
             if verdict.verdict == "FIX":
+                finding_keys = verdict.finding_keys or ()
+                keyed = bool(finding_keys)
+                sub_doc = read_json(fdir / "review_submission.json") or {}
+                code_fix, process_fix = _review_fix_flags(
+                    sub_doc.get("prev_candidate_sha256"),
+                    verdict.candidate_sha256 or lane.last_candidate_sha,
+                )
+                format_exhausted = False
+                if not finding_keys:
+                    fmt_path = fdir / "review.format_error.json"
+                    prev_fmt = read_json(fmt_path) or {}
+                    cur_cand_sha = str(verdict.candidate_sha256 or lane.last_candidate_sha or "")
+                    format_retries = (
+                        int(prev_fmt.get("format_retries") or 0)
+                        if str(prev_fmt.get("candidate_sha256") or "") == cur_cand_sha
+                        else 0
+                    )
+                    if format_retries < REVIEW_FORMAT_MAX_RETRIES:
+                        write_json(
+                            fmt_path,
+                            {
+                                "candidate_sha256": cur_cand_sha,
+                                "format_retries": format_retries + 1,
+                                "reason": "review.md lacks keyed [KEY-*] Required Defects",
+                            },
+                        )
+                        self.ledger.finish_open_agent_tasks(
+                            lane.lane_id, stage="review", status="completed", outcome="FIX_FORMAT_ERROR"
+                        )
+                        self.ledger.record_event(
+                            "review_verdict",
+                            {
+                                "verdict": "FIX",
+                                "candidate_sha256": verdict.candidate_sha256 or lane.last_candidate_sha,
+                                "repair_rounds": lane.repair_rounds,
+                                "finding_keys": [],
+                                "format_error": True,
+                                "format_retries": format_retries + 1,
+                                "keyed": keyed,
+                                "code_fix": code_fix,
+                                "process_fix": process_fix,
+                            },
+                            lane_id=lane.lane_id,
+                        )
+                        self._collect_lane_tokens_best_effort(lane)
+                        self.ledger.start_agent_task(
+                            lane_id=lane.lane_id,
+                            role="brain",
+                            stage="review",
+                            action="review_format_fix",
+                            attempt=lane.repair_rounds + 1,
+                            model=self._lane_brain_model(lane),
+                            pane_id=lane.brain_pane,
+                        )
+                        if lane.brain_pane:
+                            self.herdr.agent_prompt(
+                                _agent_name("brain", lane.lane_id),
+                                f"{fdir / 'review.md'} lacks keyed [KEY-*] Required Defects — re-emit review",
+                                wait=False,
+                            )
+                        return lane
+                    keys = ("KEY-GENERIC",)
+                    format_exhausted = True
+                else:
+                    keys = finding_keys
                 new_rounds = lane.repair_rounds + 1
                 counts = dict(lane.finding_counts)
-                keys = verdict.finding_keys or ("KEY-GENERIC",)
                 for key in keys:
                     counts[key] = counts.get(key, 0) + 1
-                over_finding = [k for k, v in counts.items() if v > MAX_REPAIRS_PER_FINDING]
+                over_finding = [
+                    k for k, v in counts.items()
+                    if k != "KEY-GENERIC" and v > MAX_REPAIRS_PER_FINDING
+                ]
                 cap_exceeded = bool(over_finding or new_rounds > MAX_TOTAL_ROUNDS)
                 self.ledger.finish_open_agent_tasks(
                     lane.lane_id,
@@ -3524,6 +3750,9 @@ class FactoryController:
                         "repair_rounds": new_rounds,
                         "finding_keys": list(keys),
                         "cap_exceeded": cap_exceeded,
+                        "keyed": keyed,
+                        "code_fix": code_fix,
+                        "process_fix": process_fix,
                     },
                     lane_id=lane.lane_id,
                 )
@@ -3598,14 +3827,26 @@ class FactoryController:
                 if lane.build_pane:
                     if rotated_build:
                         builder_prompt = resolve_prompt_path(self.prompts_dir, "builder.md", prompt_variant=lane.prompt_variant)
-                        repair_prompt = f"Load {builder_prompt}. Read {fdir / 'plan.md'} {fdir / 'review.md'} repair"
+                        repair_prompt = f"Load {builder_prompt}. Read {_repair_nudge_files(fdir)} repair"
                     else:
                         rotate_note = " (fresh-findings-only)" if new_rounds > ROTATE_AFTER_ROUND else ""
-                        repair_prompt = f"{fdir / 'review.md'} repair{rotate_note}"
+                        repair_prompt = f"{_repair_nudge_files(fdir)} repair{rotate_note}"
                     self.herdr.agent_prompt(
                         _agent_name("build", lane.lane_id),
                         repair_prompt,
                         wait=False,
+                    )
+                if format_exhausted:
+                    self._wake_ceo(
+                        lane,
+                        f"review_format:{lane.last_candidate_sha}",
+                        {
+                            "event": "FORMAT_ERROR",
+                            "lane_id": lane.lane_id,
+                            "failure": "brain review repeatedly missing keyed [KEY-*] Required Defects",
+                            "repair_rounds": new_rounds,
+                            "needs_human": False,
+                        },
                     )
                 return lane
 
@@ -4214,8 +4455,58 @@ class FactoryController:
             )
             return self.ledger.get_lane(lane.lane_id) or lane
 
+        fetch_proc = subprocess.run(
+            ["git", "fetch", "origin", lane.base_branch],
+            cwd=str(lane.repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if fetch_proc.returncode != 0:
+            fetch_err = (fetch_proc.stderr or fetch_proc.stdout or "").strip()[:160]
+            reason = "git_fetch_failed" if not fetch_err else f"git_fetch_failed: {fetch_err}"
+            write_json(
+                fdir / "cleanup_audit.json",
+                {
+                    "audit_version": CLEANUP_AUDIT_VERSION,
+                    "audited_at": time.time(),
+                    "head_sha": head_sha,
+                    "verdict": "HOLD",
+                    "reason": reason,
+                    "transient": True,
+                    "retries": prev_retries,
+                    "jev_gate6": gate6.to_dict(),
+                },
+            )
+            self.ledger.record_event(
+                "cleanup_held",
+                {"source": "hard_gate", "reason": reason, "transient": True, "retries": prev_retries},
+                lane_id=lane.lane_id,
+            )
+            if prev_retries >= CLEANUP_TRANSIENT_MAX_RETRIES:
+                lane = self.ledger.update_lane(lane.lane_id, blocker_summary=f"cleanup_hold: {reason}")
+                self._wake_ceo(
+                    lane,
+                    f"cleanup_hold:{head_sha}:git_fetch_failed",
+                    {
+                        "event": "BLOCKED",
+                        "lane_id": lane.lane_id,
+                        "stage": "cleanup",
+                        "failure": reason,
+                        "cleanup_audit_path": str(fdir / "cleanup_audit.json"),
+                        "needs_human": False,
+                    },
+                    notify_user=False,
+                )
+            else:
+                lane = self.ledger.update_lane(
+                    lane.lane_id,
+                    blocker_summary=f"cleanup_retry ({prev_retries + 1}/{CLEANUP_TRANSIENT_MAX_RETRIES}): {reason}",
+                )
+            return self.ledger.get_lane(lane.lane_id) or lane
+
         delivered_sha = str(delivery.get("commit_sha") or "")
-        delivered_on_remote: bool | None = None
+        delivered_on_remote = False
         if delivered_sha:
             anc = subprocess.run(
                 ["git", "merge-base", "--is-ancestor", delivered_sha, f"origin/{lane.base_branch}"],
@@ -4224,8 +4515,113 @@ class FactoryController:
                 text=True,
                 check=False,
             )
-            if anc.returncode in (0, 1):
-                delivered_on_remote = anc.returncode == 0
+            delivered_on_remote = anc.returncode == 0
+            if (
+                not delivered_on_remote
+                and delivery.get("mode") == "pr"
+                and isinstance(delivery.get("branch"), str)
+                and delivery["branch"]
+                and delivery["branch"] != lane.base_branch
+            ):
+                pr_branch = delivery["branch"]
+                pr_fetch = subprocess.run(
+                    ["git", "fetch", "origin", pr_branch],
+                    cwd=str(lane.repo_root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if pr_fetch.returncode == 0:
+                    pr_anc = subprocess.run(
+                        ["git", "merge-base", "--is-ancestor", delivered_sha, f"origin/{pr_branch}"],
+                        cwd=str(lane.repo_root),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    delivered_on_remote = pr_anc.returncode == 0
+
+        head_on_remote = False
+        if head_sha:
+            hanc = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", head_sha, f"origin/{lane.base_branch}"],
+                cwd=str(lane.repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            head_on_remote = hanc.returncode == 0
+
+        squash_claim = (
+            bool(delivery.get("squash"))
+            or delivery.get("delivery_style") in ("server_pr_ship", "pr_ci")
+            or bool(delivery.get("merge_commit_sha"))
+            or (bool(head_sha) and str(delivery.get("source_sha") or "") == head_sha)
+        )
+        squash_delivered = False
+        if delivered_on_remote and squash_claim and lane.base_sha and delivered_sha and delivered_sha != lane.base_sha:
+            # Verify the delivered commit is strictly newer than base_sha so a
+            # forged delivery.json claiming base_sha (or older) cannot bypass.
+            not_base_anc = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", delivered_sha, lane.base_sha],
+                cwd=str(lane.repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            squash_delivered = not_base_anc.returncode == 1
+
+        pr_branch_delivered = bool(
+            delivered_on_remote
+            and delivery.get("mode") == "pr"
+            and head_sha
+            and delivered_sha == head_sha
+        )
+        head_contained = bool(head_on_remote or squash_delivered or pr_branch_delivered)
+
+        if not delivered_on_remote or not head_contained:
+            hard_reason = (
+                "delivered commit not present on origin base"
+                if not delivered_on_remote
+                else "worktree HEAD not present on origin base"
+            )
+            write_json(
+                fdir / "cleanup_audit.json",
+                {
+                    "audit_version": CLEANUP_AUDIT_VERSION,
+                    "audited_at": time.time(),
+                    "head_sha": head_sha,
+                    "verdict": "HOLD",
+                    "reason": f"hard_gate: {hard_reason}",
+                    "transient": False,
+                    "retries": prev_retries,
+                    "jev_gate6": gate6.to_dict(),
+                    "delivered_on_remote": delivered_on_remote,
+                    "head_on_remote": head_on_remote,
+                    "squash_delivered": squash_delivered,
+                    "head_contained": head_contained,
+                },
+            )
+            self.ledger.record_event(
+                "cleanup_held",
+                {"source": "hard_gate", "reason": hard_reason},
+                lane_id=lane.lane_id,
+            )
+            lane = self.ledger.update_lane(lane.lane_id, blocker_summary=f"cleanup_hold: {hard_reason}")
+            self._wake_ceo(
+                lane,
+                f"cleanup_hold:{head_sha}:hard_gate",
+                {
+                    "event": "BLOCKED",
+                    "lane_id": lane.lane_id,
+                    "stage": "cleanup",
+                    "failure": hard_reason,
+                    "cleanup_audit_path": str(fdir / "cleanup_audit.json"),
+                    "needs_human": False,
+                },
+                notify_user=False,
+            )
+            return self.ledger.get_lane(lane.lane_id) or lane
 
         audit = self.cleanup_auditor(
             wt,
@@ -4235,6 +4631,9 @@ class FactoryController:
                 "delivery_mode": lane.delivery_mode,
                 "head_sha": head_sha,
                 "delivered_commit_ancestor_of_origin_base": delivered_on_remote,
+                "worktree_head_ancestor_of_origin_base": head_on_remote,
+                "head_contained_on_remote": head_contained,
+                "squash_delivered": squash_delivered,
                 "hq_approved": hq_approved,
                 "bead_closed": bead_closed,
                 "delivery": delivery,
@@ -4300,6 +4699,88 @@ class FactoryController:
         )
         return self.ledger.get_lane(lane.lane_id) or lane
 
+    def _reject_candidate_checks(
+        self,
+        lane: LaneRecord,
+        *,
+        fdir: Path,
+        checks: list[Any],
+        checks_sha: str,
+        candidate_sha: str = "",
+    ) -> LaneRecord:
+        """A3: refuse to submit a candidate whose checks are missing or failing.
+
+        Keeps the lane in ``implement`` and nudges the builder to fix checks,
+        without incrementing ``repair_rounds``. The rejection is deduped per
+        candidate SHA, checks digest, stage, and repair round so the same
+        frozen checks set is not re-nudged on every tick while later rounds
+        or stages still get rejected.
+        """
+        rejected_path = fdir / "checks_rejected.json"
+        prev_rejected = read_json(rejected_path) or {}
+        if (
+            str(prev_rejected.get("checks_sha256") or "") == checks_sha
+            and str(prev_rejected.get("candidate_sha256") or "") == candidate_sha
+            and str(prev_rejected.get("stage") or "") == lane.stage
+            and int(prev_rejected.get("repair_rounds") or 0) == lane.repair_rounds
+        ):
+            return lane
+        checks_list = checks or []
+        missing = not checks_list
+        failed = [
+            (c.get("command") or c.get("name") or f"check[{i}]")
+            for i, c in enumerate(checks_list)
+            if not (isinstance(c, dict) and c.get("exit_code") == 0)
+        ]
+        write_json(
+            rejected_path,
+            {
+                "candidate_sha256": candidate_sha,
+                "checks_sha256": checks_sha,
+                "stage": lane.stage,
+                "repair_rounds": lane.repair_rounds,
+                "rejected_at": time.time(),
+                "checks_missing": missing,
+                "failed_checks": failed,
+            },
+        )
+        self.ledger.finish_open_agent_tasks(
+            lane.lane_id, role="build", status="completed", outcome="checks_rejected"
+        )
+        self.ledger.record_event(
+            "stage_transition",
+            {
+                "from_stage": lane.stage,
+                "to_stage": "implement",
+                "status": "RUN",
+                "reason": "checks_rejected",
+                "checks_missing": missing,
+                "failed_checks": failed,
+            },
+            lane_id=lane.lane_id,
+        )
+        if lane.stage != "implement":
+            updates: dict[str, Any] = {"stage": "implement", "status": "RUN", "blocker_summary": None}
+            if lane.last_ceo_wake_key and str(lane.last_ceo_wake_key).startswith(("cap:", "block:")):
+                updates["last_ceo_wake_key"] = None
+            lane = self.ledger.update_lane(lane.lane_id, **updates)
+        self.ledger.start_agent_task(
+            lane_id=lane.lane_id,
+            role="build",
+            stage="implement",
+            action="fix_checks",
+            attempt=lane.repair_rounds + 1,
+            model=lane.builder_model,
+            pane_id=lane.build_pane,
+        )
+        if lane.build_pane:
+            self.herdr.agent_prompt(
+                _agent_name("build", lane.lane_id),
+                f"{fdir / 'checks.json'} fix_checks",
+                wait=False,
+            )
+        return lane
+
     def _submit_candidate_for_review(
         self,
         lane: LaneRecord,
@@ -4319,6 +4800,12 @@ class FactoryController:
         checks_all_passed = bool(checks) and all(
             isinstance(c, dict) and c.get("exit_code") == 0 for c in checks
         )
+        if not checks_all_passed:
+            lane = self._reject_candidate_checks(
+                lane, fdir=fdir, checks=checks, checks_sha=checks_sha, candidate_sha=sha
+            )
+            return lane, False
+        (fdir / "checks_rejected.json").unlink(missing_ok=True)
         legacy_checks_rereview = (
             allow_checks_only
             and not prev_sub_checks
@@ -4329,6 +4816,7 @@ class FactoryController:
         )
         if not (sha != lane.last_candidate_sha or checks_changed or legacy_checks_rereview):
             return lane, False
+        (fdir / "review.format_error.json").unlink(missing_ok=True)
         reason = "candidate_checks_refrozen" if sha == lane.last_candidate_sha else "candidate_frozen"
         review_path = fdir / "review.md"
         if review_path.is_file():
@@ -4345,6 +4833,7 @@ class FactoryController:
             fdir / "review_submission.json",
             {
                 "candidate_sha256": sha,
+                "prev_candidate_sha256": lane.last_candidate_sha,
                 "checks_sha256": checks_sha,
                 "submitted_at": time.time(),
             },
@@ -4414,9 +4903,9 @@ class FactoryController:
         if lane.brain_pane:
             brain_prompt = resolve_prompt_path(self.prompts_dir, "brain.md", prompt_variant=lane.prompt_variant)
             prompt = (
-                f"Load {brain_prompt}. Read {fdir / 'preflight.json'} {fdir / 'diff.patch'} review"
+                f"Load {brain_prompt}. Read {_review_nudge_files(fdir)} review"
                 if rotated_brain
-                else f"{fdir / 'preflight.json'} {fdir / 'diff.patch'} review"
+                else f"{_review_nudge_files(fdir)} review"
             )
             self.herdr.agent_prompt(
                 _agent_name("brain", lane.lane_id),
@@ -5832,7 +6321,7 @@ class FactoryController:
         *,
         expected_source_sha: str | None = None,
         strict: bool = True,
-        require_unmodified_head: bool = False,
+        require_unmodified_head: bool = True,
     ) -> dict[str, Any]:
         """Close a lane's Herdr workspace and remove its worktree/branch when safe."""
         wt = Path(lane.worktree_path).resolve()
@@ -5881,7 +6370,9 @@ class FactoryController:
                     if strict:
                         raise RuntimeError(f"Refusing cleanup: worktree has dirty/untracked files: {dirty[:5]}")
                     retained_reason = "dirty_worktree"
-                elif require_unmodified_head and lane.base_sha:
+                elif require_unmodified_head and not (lane.base_sha or "").strip():
+                    retained_reason = "missing_base_sha"
+                elif require_unmodified_head:
                     head_proc = subprocess.run(
                         ["git", "rev-parse", "--verify", "HEAD"],
                         cwd=str(wt),
@@ -5895,7 +6386,7 @@ class FactoryController:
                 if retained_reason is None and repo_root.is_dir():
                     fdir = wt / FACTORY_DIR_NAME
                     if fdir.exists():
-                        import shutil
+                        _archive_lane_artifacts(fdir, lane.lane_id)
                         shutil.rmtree(fdir)
                     rm_proc = subprocess.run(
                         ["git", "worktree", "remove", str(wt)],
@@ -5930,7 +6421,9 @@ class FactoryController:
                             f"Branch {lane.branch} moved ({current_sha} != {expected_source_sha}); refusing deletion."
                         )
                     retained_reason = "branch_moved"
-                elif require_unmodified_head and lane.base_sha and current_sha != lane.base_sha.strip():
+                elif require_unmodified_head and not (lane.base_sha or "").strip():
+                    retained_reason = "missing_base_sha"
+                elif require_unmodified_head and current_sha != lane.base_sha.strip():
                     retained_reason = "unmerged_commits"
                 else:
                     del_proc = subprocess.run(
@@ -5964,6 +6457,7 @@ class FactoryController:
             lane,
             expected_source_sha=expected_source_sha,
             strict=True,
+            require_unmodified_head=False,
         )
 
         self.ledger.finish_open_agent_tasks(lane.lane_id, status="completed", outcome="cleaned")

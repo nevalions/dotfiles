@@ -27,6 +27,7 @@ __all__ = [
     "collect_attention",
     "describe_lane_status",
     "filter_and_sort_lanes",
+    "is_spinner_or_status_line",
     "line_text",
     "pad_segments",
     "render_dashboard",
@@ -252,9 +253,66 @@ def attention_key(item: AttentionItem) -> str:
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _DIVIDER_CHARS = frozenset("─═-_=·")
 
+_SPINNER_BRAILLE_LO = "\u2800"
+_SPINNER_BRAILLE_HI = "\u28ff"
+_SPINNER_STATUS_MARKERS = (
+    "editing files",
+    "navigate ·",
+    "↑/↓ navigate",
+    "←/→ navigate",
+    "tab amend",
+    "tab insert",
+    "thinking...",
+    "thinking…",
+    "working...",
+    "working…",
+    "loading...",
+    "loading…",
+    "in progress...",
+    "in progress…",
+    "generating...",
+    "generating…",
+    "fetching...",
+    "fetching…",
+    "writing files",
+    "reading files",
+    "searching...",
+    "searching…",
+)
+
+_PERMISSION_PROMPT_LINE_MARKERS = (
+    "requesting permission for:",
+    "run this command?",
+    "approve bash:",
+    "always allow in this conversation",
+    "persist to settings.json",
+    "no, cancel",
+)
+
 
 def _clean(text: Any) -> str:
     return str(text or "").replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()
+
+
+def is_spinner_or_status_line(text: Any) -> bool:
+    """Return True when ``text`` is a spinner/status UI line, not a real prompt.
+
+    Factory panes routinely render transient status lines while an agent is
+    actually working (braille spinners, ``Editing files...``, Herdr's
+    ``↑/↓ Navigate · tab Amend`` menu). These must never be classified as a
+    blocked prompt.
+    """
+    line = _clean(text)
+    if not line:
+        return False
+    lowered = line.lower()
+    if any(perm in lowered for perm in _PERMISSION_PROMPT_LINE_MARKERS):
+        return False
+    if any(_SPINNER_BRAILLE_LO <= ch <= _SPINNER_BRAILLE_HI for ch in line):
+        return True
+    if lowered.startswith(("↑/↓", "←/→", "factory | ", "ctrl+o", "working on ")):
+        return True
+    return any(marker in lowered for marker in _SPINNER_STATUS_MARKERS)
 
 
 def summarize_blocked_pane_output(
@@ -266,6 +324,7 @@ def summarize_blocked_pane_output(
     """Extract a compact 1-line summary of the active prompt from recent pane output."""
     cleaned = _ANSI_CSI_RE.sub("", raw_output or "")
     candidates: list[str] = []
+    saw_spinner = False
     for raw_line in cleaned.splitlines():
         line = _clean(raw_line)
         if not line or set(line) <= _DIVIDER_CHARS:
@@ -275,9 +334,12 @@ def summarize_blocked_pane_output(
             continue
         if "ctrl+o to expand" in lower or lower.startswith("factory | "):
             continue
+        if is_spinner_or_status_line(line):
+            saw_spinner = True
+            continue
         candidates.append(line)
     if not candidates:
-        return fallback
+        return "" if saw_spinner else fallback
     summary = " | ".join(candidates[-2:])
     if len(summary) <= max_len:
         return summary

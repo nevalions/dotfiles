@@ -25,13 +25,14 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 
 - Read `.factory/task.json` (goal, issue ID, base revision, repo policy, spawn mode).
 - **Intake check (autonomous-first, HQ before human):** Query Honcho (`honcho_context` / `honcho_search`), `/home/linroot/vault/linroot-wiki-code/RW/index.md` (or `hc file read --on bay-claw /home/linroot/vault/linroot-wiki-code/RW/index.md` if absent locally), and repo docs (`AGENTS.md` / `CLAUDE.md`) FIRST. If `.factory/task.json` + Bead details + repo docs/Honcho/Wiki already provide concrete scope (including Renovate, CVE, bugfix, `auto-factory`, or routine maintenance tasks), proceed directly to planning WITHOUT pausing for user intake.
+  - **Deterministic vagueness test:** when `lanes == 2` and `.factory/task.json` has no `clarified_brief`, if the brief names no file/component (no path, extension, or component noun) AND has no acceptance criteria (no `verify`/`test`/`assert`/`expected`/`exit code`/`checks`), write `.factory/intake_questions.json` and run `factory-ctl notify "Intake questions: <lane_id>" --body "<1-line summary>" --lane <lane_id> --escalate --sound request` regardless of "autonomous-first" — repo docs cannot settle product UX scope.
   - For cross-repo prerequisites (e.g., needing a `ci-images` base rebuild before `kube-lvl47`), policy questions, or recoverable blockers, ask **Factory HQ (`ceo`) FIRST** by writing `.factory/blocker.json` with `"needs_human": false` (do NOT notify the user directly).
   - Pause for human input ONLY on real human-only blockers: truly placeholder/vague product requirements unsettled by Honcho/Wiki/repo docs (`lanes == 2` without `clarified_brief` -> write `.factory/intake_questions.json` with `{"stage": "plan", "summary": "<1-line summary>", "questions": ["..."]}` and run `factory-ctl notify "Intake questions: <lane_id>" --body "<1-line summary>" --lane <lane_id> --escalate --sound request`), or hard unrecoverable external blockers (`blocker.json` with `"needs_human": true`). Record any user answers under `clarified_brief` in `.factory/task.json` and append to Beads (`bd update <id> --append-notes`) before planning.
 - Write exact file-level `.factory/plan.md` containing:
   - **Manifest:** exact source-to-destination file edits/creations/deletions.
   - **Invariants:** behavioral, schema, and boundary invariants that must hold.
   - **Forbidden edits:** paths, interfaces, or behaviors explicitly out of scope.
-  - **Verification:** exact targeted test commands (edit loop) and full required checks (candidate gate).
+  - **Verification:** the literal `--checks-json` array the Builder must pass to `freeze-candidate` at candidate freeze — at least 1 concrete command, each with an expected `exit_code == 0` (these are the full required checks / candidate gate). When `repo_policy.validation_commands` is empty, derive the commands from repo docs (`AGENTS.md` / `CLAUDE.md` / Makefile) and mark this derived list as the binding candidate gate; `checks_count == 0` is never acceptable.
   - **Caveats:** sourced Honcho/Wiki constraints with citations; mark unverified assumptions explicitly.
 - After writing `.factory/plan.md`, run `factory-ctl advance .` to advance to `implement` and nudge `build-<id>`.
 
@@ -41,9 +42,11 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 - Write `.factory/review.md` with:
   - Exact `candidate_sha256` from `.factory/preflight.json` / `.factory/candidate.json`.
   - `VERDICT: PASS | FIX | BLOCKED` (single unambiguous line).
-  - **Required Defects:** each keyed `[KEY-N]` by violated invariant + `file:line` + reachable failure; `FIX` only for real defects.
+  - **Required Defects:** each keyed `[KEY-N]` by violated invariant + `file:line` + reachable failure; `FIX` only for real defects. Every code-defect FIX key must be written `[KEY-<slug>] <file:line in diff.patch> — <violated plan invariant> — <reachable failure>`; except for `[KEY-CHECKS]` below, a key that does not reference the candidate `diff.patch` or `.factory/checks.json` is invalid and must not be emitted.
   - **Advisory Notes:** separate section for non-blocking suggestions; never fail a candidate on advisory items alone.
+  - **Re-review of an unchanged `candidate_sha256`:** emit `PASS` iff every prior required `[KEY-*]` is resolved AND the required checks are green for that exact SHA; never re-FIX on new advisory items (put those in Advisory Notes).
 - NEVER emit `VERDICT: PASS` without green required checks recorded for the exact `candidate_sha256`.
+- If `.factory/checks.json` has `checks_count == 0` or any failed check, emit a `[KEY-CHECKS]` FIX citing `.factory/checks.json` — even when the diff otherwise looks correct (backstop for missing checks).
 - After writing `.factory/review.md`, run `factory-ctl advance .` so `PASS`/`FIX`/`BLOCKED` transitions and nudges execute immediately.
 
 ## 3. Closeout Stage (Broad Factory Grant)

@@ -198,10 +198,12 @@ def freeze_candidate(
     added = sum(1 for ln in patch_text.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
     removed = sum(1 for ln in patch_text.splitlines() if ln.startswith("-") and not ln.startswith("---"))
 
+    checks_list = checks or []
     checks_payload = {
         "candidate_sha256": digest,
-        "checks": checks or [],
-        "all_passed": all(c.get("exit_code") == 0 for c in (checks or [])),
+        "checks": checks_list,
+        "all_passed": bool(checks_list) and all(c.get("exit_code") == 0 for c in checks_list),
+        "checks_missing": not checks_list,
     }
     write_json(fdir / "checks.json", checks_payload)
 
@@ -307,6 +309,7 @@ def preflight_candidate(
         "expected_sha256": expected_sha,
         "sha_consistent": sha_consistent,
         "checks_count": len(checks_list),
+        "checks_missing": not checks_list,
         "all_checks_passed": all_checks_passed,
         "failed_checks": failed_checks,
         "files_changed": list(candidate.get("files_changed") or []),
@@ -315,7 +318,7 @@ def preflight_candidate(
         "merge_target": merge_target,
         "merge_clean": merge_clean,
         "has_blocker": has_blocker,
-        "ready_for_review": bool(sha_consistent and all_checks_passed and not has_blocker),
+        "ready_for_review": bool(sha_consistent and all_checks_passed and checks_list and not has_blocker),
     }
     if write_artifact:
         write_json(factory_dir(wt) / "preflight.json", payload)
@@ -789,6 +792,8 @@ def deliver_push(
     if fetch_pre.returncode != 0:
         raise RuntimeError(f"git fetch {remote} failed: {fetch_pre.stderr.strip()}")
 
+    delivered_commit: str | None = None
+    lane_head = _git(wt, "rev-parse", "HEAD").stdout.strip()
     if squash:
         if not lane_branch:
             raise RuntimeError("Missing task branch in .factory/task.json for --squash.")
@@ -809,6 +814,16 @@ def deliver_push(
             cm = _git(repo_root, "commit", "-m", msg)
         if cm.returncode != 0:
             raise RuntimeError(f"git commit failed after squash: {cm.stderr.strip() or cm.stdout.strip()}")
+    else:
+        if not lane_head:
+            raise RuntimeError("Refusing non-squash push: could not resolve lane HEAD.")
+        anc = _git(repo_root, "merge-base", "--is-ancestor", lane_head, base_branch)
+        if anc.returncode != 0:
+            raise RuntimeError(
+                f"Refusing non-squash push: lane HEAD {lane_head} is not an ancestor of {base_branch}; "
+                "the lane's commits would not be delivered. Merge the lane branch first."
+            )
+        delivered_commit = lane_head
 
     push_proc = _git(repo_root, "push", remote, base_branch)
     if push_proc.returncode != 0:
@@ -827,10 +842,11 @@ def deliver_push(
         "delivery_style": delivery_style,
         "remote": remote,
         "branch": base_branch,
-        "commit_sha": local_sha,
+        "commit_sha": delivered_commit or local_sha,
         "remote_sha": remote_sha,
         "remote_verified": True,
         "candidate_sha256": cand_sha,
+        **({"squash": True, "source_sha": lane_head} if squash and lane_head else {}),
     }
     write_json(fdir / "delivery.json", result)
     return result
