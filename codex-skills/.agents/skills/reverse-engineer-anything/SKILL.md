@@ -1,6 +1,6 @@
 ---
 name: reverse-engineer-anything
-description: Reverse engineer native, managed, Electron/JavaScript, packaged, firmware, and browser targets with REA, and build agent environments (AgentEnv bundles) of web applications from a live instance or a capture. Use shipped-artifact or requested runtime evidence to explain features, compare versions, decompile code, or guide a reconstruction. Skip REA for ordinary source-repository architecture analysis.
+description: Use when reverse engineering native, managed, Electron/JS, packaged, firmware, or browser targets with REA, or building AgentEnv bundles of web apps from a live instance or capture. Explains features, compares versions, decompiles code. Not for source-repo architecture analysis.
 metadata:
   version: "49"
   tool_count: 229

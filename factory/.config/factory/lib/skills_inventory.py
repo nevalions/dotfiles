@@ -322,7 +322,11 @@ def discover_agy_skills(
     repo_root: Path | str | None = None,
     include_builtin: bool = True,
 ) -> dict[str, Any]:
-    """Discover AGY skills in exact Antigravity precedence order."""
+    """Discover AGY skills in exact Antigravity precedence order.
+
+    Same-name builtin directories are grouped as variants of the one builtin
+    skill (sorted winner plus a variants list) instead of reported collisions.
+    """
     cwd_path = Path(cwd).resolve()
     home = Path(home_dir).resolve() if home_dir is not None else Path.home().resolve()
     boundary = Path(repo_root).resolve() if repo_root is not None else _find_repo_boundary(cwd_path)
@@ -405,6 +409,20 @@ def discover_agy_skills(
                 "realpath": winner["realpath"],
                 "skill_revision": winner["skill_revision"],
             }
+            if winner["tier"] == "builtin" and entry["tier"] == "builtin":
+                shadow_record["variant_of"] = skill_id
+                winner["variants"].append(
+                    {
+                        "variant_id": Path(entry["skill_dir_realpath"]).name,
+                        "skill_id": skill_id,
+                        "tier": entry["tier"],
+                        "skill_md_path": entry["skill_md_path"],
+                        "realpath": entry["realpath"],
+                        "skill_revision": entry["skill_revision"],
+                    }
+                )
+                shadowed_skills.append(shadow_record)
+                continue
             shadowed_skills.append(shadow_record)
             collisions.append(
                 {
@@ -419,6 +437,7 @@ def discover_agy_skills(
             )
             continue
         entry["symlink_aliases"] = []
+        entry["variants"] = []
         active_by_id[skill_id] = entry
         by_realpath[realpath] = entry
         active_skills.append(entry)

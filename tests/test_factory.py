@@ -8982,6 +8982,199 @@ class TestSkillInventoryAndProbes(unittest.TestCase):
         self.assertEqual(routes["routes"]["shell_run_command"]["status"], "not_loaded")
 
 
+class TestSkillTier1StaticFalsePositives(unittest.TestCase):
+    def _run_static(self, root: Path, body: str, name: str = "fixture-fp") -> dict[str, Any]:
+        from lib.skills_eval import run_tier1_static
+
+        skill_dir = root / name
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        md = skill_dir / "SKILL.md"
+        desc = "Use when testing static false-positive handling."
+        md.write_text(f"---\nname: {name}\ndescription: {desc}\n---\n{body}\n", encoding="utf-8")
+        return run_tier1_static(
+            {
+                "skill_id": name,
+                "skill_md_path": str(md),
+                "skill_dir_realpath": str(skill_dir),
+                "frontmatter": {"name": name, "description": desc},
+            },
+            clean_home=root / "clean-home",
+        )
+
+    def test_helper_candidates_inside_urls_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = self._run_static(
+                root,
+                "Browse https://skills.sh/ and load https://www.gstatic.com/web/tailwindcss.min.js verbatim.\n"
+                "Also www.example.com/assets/loader.js stays a URL.\n",
+            )
+            self.assertEqual(res["verdict"], "pass")
+            self.assertEqual(res["findings"], [])
+
+            res_bare = self._run_static(root, "A link to learn more at skills.sh\n", name="fixture-bare")
+            self.assertEqual(res_bare["verdict"], "fail")
+            self.assertIn("missing_helper", [f["code"] for f in res_bare["findings"]])
+
+    def test_path_qualified_helper_tokens_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = self._run_static(
+                root,
+                "Source /tmp/lsrpc.sh after creating it.\n"
+                'Call run_workflow(ScriptPath="/abs/path/workflow.py").\n'
+                "Ship via `kube-lvl47/scripts/ship.sh` from that repo.\n",
+            )
+            self.assertEqual(res["verdict"], "pass")
+            self.assertEqual(res["findings"], [])
+
+            res_bare = self._run_static(root, "Never use bare filenames like watcher.py here.\n", name="fixture-bare")
+            self.assertEqual(res_bare["verdict"], "fail")
+            codes = [f["code"] for f in res_bare["findings"]]
+            self.assertIn("missing_helper", codes)
+
+    def test_repo_qualified_relative_refs_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = self._run_static(
+                root,
+                "Use `kube-lvl47/scripts/ship.sh` and `kube-lvl47/scripts/bump-image.sh` from that repository.\n"
+                "Cross-repo `other-repo/references/guide.md` is not a local asset.\n",
+            )
+            self.assertEqual(res["verdict"], "pass")
+            self.assertEqual(res["findings"], [])
+
+            res_missing = self._run_static(root, "Run scripts/missing.sh first.\n", name="fixture-missing")
+            self.assertEqual(res_missing["verdict"], "fail")
+            self.assertIn("missing_relative_ref", [f["code"] for f in res_missing["findings"]])
+
+            skill_dir = root / "fixture-present"
+            (skill_dir / "scripts").mkdir(parents=True)
+            (skill_dir / "scripts" / "real.sh").write_text("echo ok\n", encoding="utf-8")
+            res_present = self._run_static(root, "Run scripts/real.sh first.\n", name="fixture-present")
+            self.assertEqual(res_present["verdict"], "pass")
+
+    def test_relative_refs_inside_fenced_blocks_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            body = (
+                "Example plugin layout:\n"
+                "\n"
+                "```text\n"
+                "plugin/\n"
+                "\u2514\u2500\u2500 assets/logo.svg\n"
+                "```\n"
+                "\n"
+                "~~~\n"
+                "scripts/example.sh\n"
+                "~~~\n"
+                "\n"
+                "Real asset: assets/missing.png\n"
+            )
+            res = self._run_static(root, body)
+            rel_findings = [f for f in res["findings"] if f["code"] == "missing_relative_ref"]
+            self.assertEqual(len(rel_findings), 1)
+            self.assertIn("assets/missing.png", rel_findings[0]["detail"])
+
+            res_unclosed = self._run_static(root, "```\nassets/logo.svg\n", name="fixture-unclosed")
+            self.assertEqual(res_unclosed["verdict"], "pass")
+
+    def test_placeholder_users_in_machine_paths_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = self._run_static(
+                root,
+                "Grants like read_file(/Users/alice/notes) and write_file(/home/bob/digests) are examples.\n"
+                "Also /Users/example/notes, /Users/<you>/notes and /home/<user>/notes are placeholders.\n",
+            )
+            self.assertEqual(res["verdict"], "pass")
+            self.assertEqual(res["findings"], [])
+
+            res_real = self._run_static(
+                root,
+                "Read /home/developer/private/secrets.json before proceeding.\n",
+                name="fixture-real",
+            )
+            self.assertEqual(res_real["verdict"], "fail")
+            self.assertIn("machine_absolute_path", [f["code"] for f in res_real["findings"]])
+
+            res_mixed = self._run_static(
+                root,
+                "Example /Users/alice/notes plus real /Users/linroot/vault notes.\n",
+                name="fixture-mixed",
+            )
+            self.assertIn("machine_absolute_path", [f["code"] for f in res_mixed["findings"]])
+
+
+class TestSkillInventoryBuiltinVariants(unittest.TestCase):
+    def _write_builtin(self, builtin_root: Path, dirname: str, name: str, body: str) -> Path:
+        sdir = builtin_root / dirname
+        sdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: Use when work splits into parallel pieces.\ndisable-model-invocation: true\n---\n{body}\n",
+            encoding="utf-8",
+        )
+        return sdir
+
+    def test_builtin_same_name_variants_grouped_without_collisions(self) -> None:
+        from lib.skills_inventory import discover_agy_skills
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "ws"
+            ws.mkdir(parents=True)
+            (ws / ".git").mkdir()
+            builtin_root = home / ".gemini" / "antigravity-cli" / "builtin" / "skills"
+            for dirname in ("native_swarm", "native_swarm_coordination", "native_swarm_sizing"):
+                self._write_builtin(builtin_root, dirname, "swarm", f"Variant {dirname}")
+
+            inv = discover_agy_skills(ws, home_dir=home, repo_root=ws)
+            self.assertEqual(inv["collisions"], [])
+            self.assertEqual(inv["catalog_size"], 1)
+            winner = inv["by_skill_id"]["swarm"]
+            self.assertTrue(winner["skill_md_path"].endswith("native_swarm/SKILL.md"))
+            self.assertEqual(
+                [v["variant_id"] for v in winner["variants"]],
+                ["native_swarm_coordination", "native_swarm_sizing"],
+            )
+            for variant in winner["variants"]:
+                self.assertEqual(variant["skill_id"], "swarm")
+                self.assertEqual(variant["tier"], "builtin")
+                self.assertTrue(variant["skill_revision"])
+            self.assertEqual(len(inv["shadowed_skills"]), 2)
+            for shadow in inv["shadowed_skills"]:
+                self.assertEqual(shadow["variant_of"], "swarm")
+                self.assertEqual(shadow["shadowed_by"]["skill_id"], "swarm")
+
+    def test_cross_tier_same_name_still_reported_as_collision(self) -> None:
+        from lib.skills_inventory import discover_agy_skills
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "ws"
+            ws.mkdir(parents=True)
+            (ws / ".git").mkdir()
+            builtin_root = home / ".gemini" / "antigravity-cli" / "builtin" / "skills"
+            self._write_builtin(builtin_root, "native_swarm", "swarm", "Builtin swarm")
+            ws_skill = ws / ".agents" / "skills" / "swarm-local"
+            ws_skill.mkdir(parents=True)
+            (ws_skill / "SKILL.md").write_text(
+                "---\nname: swarm\ndescription: Use when overriding the builtin swarm.\n---\nWorkspace swarm\n",
+                encoding="utf-8",
+            )
+
+            inv = discover_agy_skills(ws, home_dir=home, repo_root=ws)
+            self.assertEqual(len(inv["collisions"]), 1)
+            self.assertEqual(inv["collisions"][0]["winner_tier"], "workspace")
+            self.assertEqual(inv["collisions"][0]["shadowed_tier"], "builtin")
+            winner = inv["by_skill_id"]["swarm"]
+            self.assertEqual(winner["variants"], [])
+            self.assertEqual(len(inv["shadowed_skills"]), 1)
+            self.assertNotIn("variant_of", inv["shadowed_skills"][0])
+
+
 class TestSkillTranscriptObserverAndPrivacy(unittest.TestCase):
     def test_transcript_observer_privacy_opt_out_and_purge(self) -> None:
         import sqlite3

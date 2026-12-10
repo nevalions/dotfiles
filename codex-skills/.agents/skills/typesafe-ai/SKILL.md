@@ -2,10 +2,10 @@
 name: typesafe-ai
 license: MIT
 description: >
-  Build, review, or debug TypeSafe integrations: Jev and other System One ("Decision") models
-  that answer typed questions (Choice, Noul, Score, Box) with calibrated probabilities. Use when
-  writing TypeSafe questions or state, replacing an LLM prompt-and-parse or keyword heuristic
-  with a typed question, or scoping where programmable common sense fits.
+  Use when building, reviewing, or debugging TypeSafe integrations: Jev and other System
+  One models answering typed questions (Choice, Noul, Score, Box) with calibrated
+  probabilities, or replacing LLM prompt-and-parse or keyword heuristics with a typed
+  question.
 ---
 
 # Build with TypeSafe

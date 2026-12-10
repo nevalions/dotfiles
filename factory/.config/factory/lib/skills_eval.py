@@ -39,8 +39,49 @@ FACTORY_AGY_MODELS: tuple[str, ...] = (
 OPENCODE_SKILL_EVAL_MODEL = f"opencode-go/{DEFAULT_OPENCODE_MODEL}"
 
 _MACHINE_ABS_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:\\\\)")
-_REL_REF_RE = re.compile(r"(?:scripts|references|assets|fixtures)/[A-Za-z0-9._/-]+")
+_REL_REF_RE = re.compile(r"(?<![\w/.-])(?:scripts|references|assets|fixtures)/[A-Za-z0-9._/-]+")
 _HELPER_CMD_RE = re.compile(r"\b([a-z0-9_-]+\.(?:py|sh|mjs|js))\b")
+_URL_SPAN_RE = re.compile(r"(?:https?://|www\.)\S+")
+_PLACEHOLDER_HOME_USERS = frozenset({"alice", "bob", "example"})
+
+
+def _fenced_code_spans(text: str) -> list[tuple[int, int]]:
+    """Return (start, end) offsets of fenced code blocks (``` or ~~~)."""
+    spans: list[tuple[int, int]] = []
+    open_offset: int | None = None
+    open_marker = ""
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip()
+        marker = stripped[:3] if stripped.startswith(("```", "~~~")) else ""
+        if open_offset is None:
+            if marker:
+                open_offset = offset
+                open_marker = marker
+        elif marker == open_marker:
+            spans.append((open_offset, offset + len(line)))
+            open_offset = None
+            open_marker = ""
+        offset += len(line)
+    if open_offset is not None:
+        spans.append((open_offset, len(text)))
+    return spans
+
+
+def _in_spans(pos: int, spans: Sequence[tuple[int, int]]) -> bool:
+    return any(start <= pos < end for start, end in spans)
+
+
+def _has_machine_absolute_path(text: str) -> bool:
+    """Detect machine-specific home paths, allowing placeholder users and <...> placeholders."""
+    for match in _MACHINE_ABS_PATH_RE.finditer(text):
+        token = match.group(0)
+        if token.startswith(("/home/", "/Users/")):
+            user = token.split("/", 2)[2]
+            if user.lower() in _PLACEHOLDER_HOME_USERS:
+                continue
+        return True
+    return False
 
 
 class OpenCodeSkillEvalAdapter:
@@ -366,7 +407,13 @@ def run_tier1_static(
             }
         )
 
-    for rel_ref in sorted(set(_REL_REF_RE.findall(text))):
+    fenced_spans = _fenced_code_spans(text)
+    rel_refs: set[str] = set()
+    for match in _REL_REF_RE.finditer(text):
+        if _in_spans(match.start(), fenced_spans):
+            continue
+        rel_refs.add(match.group(0))
+    for rel_ref in sorted(rel_refs):
         if not (skill_dir / rel_ref).exists():
             findings.append(
                 {
@@ -376,8 +423,17 @@ def run_tier1_static(
                 }
             )
 
+    url_spans = [(m.start(), m.end()) for m in _URL_SPAN_RE.finditer(text)]
+    helpers: set[str] = set()
+    for match in _HELPER_CMD_RE.finditer(text):
+        start = match.start()
+        if _in_spans(start, url_spans):
+            continue
+        if start > 0 and text[start - 1] == "/":
+            continue
+        helpers.add(match.group(1))
     which_path = os.defpath if clean_home is not None else None
-    for helper in sorted(set(_HELPER_CMD_RE.findall(text))):
+    for helper in sorted(helpers):
         if not (skill_dir / helper).exists() and not (skill_dir / "scripts" / helper).exists():
             if shutil.which(helper, path=which_path) is None:
                 findings.append(
@@ -388,7 +444,7 @@ def run_tier1_static(
                     }
                 )
 
-    if _MACHINE_ABS_PATH_RE.search(text):
+    if _has_machine_absolute_path(text):
         findings.append(
             {
                 "code": "machine_absolute_path",
@@ -450,7 +506,7 @@ def build_tier1_failing_fixtures(root_dir: Path | str) -> dict[str, Path]:
     missing_md = missing_dir / "SKILL.md"
     missing_md.write_text(
         "---\nname: fixture-missing-helper\ndescription: Use when testing missing helper detection.\n---\n"
-        "Run scripts/nonexistent_helper.py to validate.\n",
+        "Run nonexistent_helper.py to validate.\n",
         encoding="utf-8",
     )
 
