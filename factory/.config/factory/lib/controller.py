@@ -449,6 +449,13 @@ def _looks_like_permission_prompt(text: str) -> bool:
             "always allow in this conversation",
             "persist to settings.json",
             "no, cancel",
+            "tab amend",
+            "edit command",
+            "do you want to proceed?",
+            "do you trust the contents of this project?",
+            "yes, i trust this folder",
+            "enter confirm",
+            "esc skip",
         )
     )
 
@@ -5520,8 +5527,9 @@ class FactoryController:
                     recent = self.herdr.agent_read(pid, lines=25)
                 except Exception:
                     recent = ""
-                if _looks_like_permission_prompt(recent):
-                    return True, summarize_blocked_pane_output(recent, fallback="Command permission approval required")
+                summary = summarize_blocked_pane_output(recent, fallback="")
+                if summary and _looks_like_permission_prompt(recent):
+                    return True, summary
         return False, None
 
     def _enter_permission_blocked(

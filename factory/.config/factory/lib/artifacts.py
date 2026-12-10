@@ -444,6 +444,12 @@ def _readonly_print_settings(wt: Path) -> str:
     )
 
 
+def _decode_process_output(value: str | bytes | None) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value or ""
+
+
 def run_adversarial_review(
     worktree: str | Path,
     *,
@@ -470,50 +476,81 @@ def run_adversarial_review(
         "or state 'NO BLOCKING DEFECTS FOUND'."
     )
     started = time.monotonic()
-    proc = subprocess.run(
-        [
-            "agy",
-            "--model",
-            model,
-            "--effort",
-            effort,
-            "--settings",
-            _readonly_print_settings(wt),
-            "--disable-slash-commands",
-            "--output-format",
-            "stream-json",
-            "--print",
-            prompt,
-        ],
-        cwd=str(wt),
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
-    )
+    timed_out = False
+    error_message = ""
+    try:
+        proc = subprocess.run(
+            [
+                "agy",
+                "--model",
+                model,
+                "--effort",
+                effort,
+                "--settings",
+                _readonly_print_settings(wt),
+                "--disable-slash-commands",
+                "--output-format",
+                "stream-json",
+                "--print",
+                prompt,
+            ],
+            cwd=str(wt),
+            env=_cleanup_audit_env(),
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        returncode = proc.returncode
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        returncode = 124
+        stdout = _decode_process_output(exc.stdout)
+        stderr = _decode_process_output(exc.stderr)
+    except FileNotFoundError as exc:
+        returncode = 127
+        stdout = ""
+        stderr = ""
+        error_message = f"Adversarial review failed: agy executable not found ({exc})."
+    except OSError as exc:
+        returncode = 126
+        stdout = ""
+        stderr = ""
+        error_message = f"Adversarial review failed: could not run agy ({exc})."
     wall_elapsed_ms = int(round((time.monotonic() - started) * 1000.0))
-    parsed = parse_agy_stream_json((proc.stdout or "").splitlines(), {})
+    parsed = parse_agy_stream_json(stdout.splitlines(), {})
     resolved_model = str(parsed.get("model") or "").strip()
     if not resolved_model or resolved_model == "unknown":
         resolved_model = model
-    effective_text = (parsed.get("assistant_text") or "").strip() or (proc.stdout or "").strip()
-    body = effective_text if proc.returncode == 0 and effective_text else (
-        f"Adversarial review command exited {proc.returncode}: {proc.stderr.strip()[:500]}"
-    )
-    write_json(
-        usage_path,
-        {
-            "model": resolved_model,
-            "requested_model": model,
-            "effort": effort,
-            "conversation_id": str(parsed.get("conversation_id") or ""),
-            "api_calls": int(parsed.get("api_calls") or (1 if parsed.get("usage") else 0)),
-            "elapsed_ms": parsed.get("elapsed_ms") if isinstance(parsed.get("elapsed_ms"), int) else wall_elapsed_ms,
-            "tool_calls": int(parsed.get("tool_calls") or 0),
-            "returncode": proc.returncode,
-            "usage": parsed.get("usage"),
-        },
-    )
+    effective_text = (parsed.get("assistant_text") or "").strip() or stdout.strip()
+    if timed_out:
+        body = "Adversarial review timed out after 300s (returncode 124)."
+        partial = effective_text or stderr.strip()[:500]
+        if partial:
+            body += f"\n\nPartial output:\n\n{partial}"
+    elif error_message:
+        body = error_message
+    else:
+        body = effective_text if returncode == 0 and effective_text else (
+            f"Adversarial review command exited {returncode}: {stderr.strip()[:500]}"
+        )
+    usage_doc: dict[str, Any] = {
+        "model": resolved_model,
+        "requested_model": model,
+        "effort": effort,
+        "conversation_id": str(parsed.get("conversation_id") or ""),
+        "api_calls": int(parsed.get("api_calls") or (1 if parsed.get("usage") else 0)),
+        "elapsed_ms": parsed.get("elapsed_ms") if isinstance(parsed.get("elapsed_ms"), int) else wall_elapsed_ms,
+        "tool_calls": int(parsed.get("tool_calls") or 0),
+        "returncode": returncode,
+        "usage": parsed.get("usage"),
+        "timed_out": timed_out,
+    }
+    if error_message:
+        usage_doc["error"] = error_message
+    write_json(usage_path, usage_doc)
     out_path.write_text(f"# Cold Adversarial Review ({model})\n\n{body}\n", encoding="utf-8")
     return out_path
 
