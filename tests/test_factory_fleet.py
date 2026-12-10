@@ -794,6 +794,45 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
             self.assertEqual(start_mock.call_args.kwargs["kind"], "claude")
             self.assertIsNone(start_mock.call_args.kwargs["args"])
 
+        pane_cfg = json.loads(
+            ctl._write_lane_settings(hq_dir, repo_name="dotfiles", repo_root=str(hq_dir)).read_text(encoding="utf-8")
+        )
+        perms_json = json.loads(
+            (Path(__file__).resolve().parents[1] / "factory" / ".config" / "factory" / "permissions.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        from lib.controller import GIT_CEO_ALLOW_RULES, GIT_LANE_ALLOW_RULES
+
+        for rule in GIT_CEO_ALLOW_RULES:
+            self.assertIn(rule, perms_json["ceo"]["allow"])
+        for rule in GIT_LANE_ALLOW_RULES:
+            self.assertIn(rule, perms_json["lane"]["allow"])
+
+        import re
+
+        for name, cfg in (("proactive", pro_cfg), ("ceo", ceo_cfg), ("lane", pane_cfg)):
+            allow = cfg["permissions"]["allow"]
+            self.assertIn("command(git grep)", allow, f"{name} missing command(git grep)")
+            git_regexes = [
+                re.compile(r[len("command(regex:") : -1])
+                for r in allow
+                if r.startswith("command(regex:^git") and "|grep" in r
+            ]
+            self.assertTrue(git_regexes, f"{name} missing git grep flag-aware regex")
+            for cmd in (
+                "git -C /repo grep pattern",
+                "git -C/repo grep -n pattern",
+                'git -C "/path with space" grep foo',
+                "git --no-pager -C /repo grep -i bar",
+            ):
+                self.assertTrue(any(rx.match(cmd) for rx in git_regexes), f"{name} rejected {cmd!r}")
+            for bad_cmd in (
+                "git -C /repo grep foo; rm -rf /",
+                "git -C /repo grep foo | cat",
+            ):
+                self.assertFalse(any(rx.match(bad_cmd) for rx in git_regexes), f"{name} allowed {bad_cmd!r}")
+
     def test_deserialize_remote_snapshot_with_progress_and_blocked_lanes(self) -> None:
         from lib.progress import ProgressSnapshot
 

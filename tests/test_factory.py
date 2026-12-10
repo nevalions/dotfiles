@@ -7576,6 +7576,156 @@ class TestStaleIdleAndDeliverDeadEnds(unittest.TestCase):
             self.assertEqual(cur4.stage, "closeout")
             self.assertEqual(cur4.status, "RUN")
 
+    def test_stale_idle_not_bypassed_on_implement_or_review_dead_ends(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-stale-bypass-") as td:
+            base = Path(td)
+            ctl, ledger, _, lane = self._spawn_lane(
+                base,
+                "stale-bypass-1",
+                probs={"is_making_progress": 0.1, "is_repeating_same_failure": 0.1},
+            )
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            idle_statuses = {lane.brain_pane: "idle", lane.build_pane: "idle"}
+            checks = [{"name": "unit", "cmd": "true", "exit_code": 0}]
+            frozen = freeze_candidate(wt, lane.base_sha, checks=checks)
+            sha = str(frozen["candidate_sha256"])
+
+            with mock.patch.dict(os.environ, {"FACTORY_STALE_IDLE_SECONDS": "10"}):
+                from lib.controller import _checks_digest
+
+                ledger.update_lane(lane.lane_id, stage="implement", status="RUN", last_candidate_sha=sha)
+                write_json(
+                    fdir / "review_submission.json",
+                    {"candidate_sha256": sha, "checks_sha256": _checks_digest(checks)},
+                )
+                cur = ledger.get_lane(lane.lane_id)
+                assert cur is not None
+                with mock.patch("lib.controller.time.monotonic", return_value=100.0):
+                    cur = ctl.process_lane(cur, agent_statuses=idle_statuses)
+                self.assertEqual(cur.status, "RUN")
+                with mock.patch("lib.controller.time.monotonic", return_value=115.0):
+                    cur = ctl.process_lane(cur, agent_statuses=idle_statuses)
+                self.assertEqual(cur.status, "NEEDS_CEO")
+                self.assertEqual(cur.failure_category, "stale_idle")
+
+                ctl._lane_idle_since.clear()
+                ctl._lane_watchdog_extensions.clear()
+                (fdir / "review.md").unlink(missing_ok=True)
+                ledger.update_lane(
+                    lane.lane_id,
+                    stage="review",
+                    status="RUN",
+                    last_candidate_sha=sha,
+                    blocker_summary=None,
+                    failure_category=None,
+                    last_ceo_wake_key=None,
+                )
+                cur = ledger.get_lane(lane.lane_id)
+                assert cur is not None
+                with mock.patch("lib.controller.time.monotonic", return_value=200.0):
+                    cur = ctl.process_lane(cur, agent_statuses=idle_statuses)
+                self.assertEqual(cur.status, "RUN")
+                with mock.patch("lib.controller.time.monotonic", return_value=215.0):
+                    cur = ctl.process_lane(cur, agent_statuses=idle_statuses)
+                self.assertEqual(cur.status, "NEEDS_CEO")
+                self.assertEqual(cur.failure_category, "stale_idle")
+
+                ctl._lane_idle_since.clear()
+                ctl._lane_watchdog_extensions.clear()
+                (fdir / "review.md").write_text(
+                    f"VERDICT: PASS\nCandidate: {'0' * 64}\n",
+                    encoding="utf-8",
+                )
+                ledger.update_lane(
+                    lane.lane_id,
+                    stage="review",
+                    status="RUN",
+                    last_candidate_sha=sha,
+                    blocker_summary=None,
+                    failure_category=None,
+                    last_ceo_wake_key=None,
+                )
+                cur = ledger.get_lane(lane.lane_id)
+                assert cur is not None
+                with mock.patch("lib.controller.time.monotonic", return_value=300.0):
+                    cur = ctl.process_lane(cur, agent_statuses=idle_statuses)
+                self.assertEqual(cur.status, "RUN")
+                with mock.patch("lib.controller.time.monotonic", return_value=315.0):
+                    cur = ctl.process_lane(cur, agent_statuses=idle_statuses)
+                self.assertEqual(cur.status, "NEEDS_CEO")
+                self.assertEqual(cur.failure_category, "stale_idle")
+
+                ctl._lane_idle_since.clear()
+                ctl._lane_watchdog_extensions.clear()
+                (fdir / "review.md").unlink(missing_ok=True)
+                ledger.update_lane(
+                    lane.lane_id,
+                    stage="review",
+                    status="RUN",
+                    last_candidate_sha="1" * 64,
+                    blocker_summary=None,
+                    failure_category=None,
+                    last_ceo_wake_key=None,
+                )
+                cur = ledger.get_lane(lane.lane_id)
+                assert cur is not None
+                with mock.patch.object(ctl, "_submit_candidate_for_review", return_value=(cur, False)):
+                    with mock.patch("lib.controller.time.monotonic", return_value=400.0):
+                        cur = ctl.process_lane(cur, agent_statuses=idle_statuses)
+                    self.assertEqual(cur.status, "RUN")
+                    with mock.patch("lib.controller.time.monotonic", return_value=415.0):
+                        cur = ctl.process_lane(cur, agent_statuses=idle_statuses)
+                self.assertEqual(cur.status, "NEEDS_CEO")
+                self.assertEqual(cur.failure_category, "stale_idle")
+
+    def test_track_lane_idle_seconds_accepts_done_and_mixed_idle_done(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-done-idle-") as td:
+            base = Path(td)
+            ctl, ledger, _, lane = self._spawn_lane(
+                base,
+                "stale-done-1",
+                probs={"is_making_progress": 0.1, "is_repeating_same_failure": 0.1},
+            )
+            with mock.patch.dict(os.environ, {"FACTORY_STALE_IDLE_SECONDS": "10"}):
+                done_statuses = {lane.brain_pane: "done", lane.build_pane: "done"}
+                idle_s, all_idle, has_blocked = ctl._track_lane_idle_seconds(
+                    lane, statuses=done_statuses, mono_now=100.0
+                )
+                self.assertEqual(idle_s, 0.0)
+                self.assertTrue(all_idle)
+                self.assertFalse(has_blocked)
+
+                mixed_statuses = {lane.brain_pane: "idle", lane.build_pane: "done"}
+                idle_s2, all_idle2, has_blocked2 = ctl._track_lane_idle_seconds(
+                    lane, statuses=mixed_statuses, mono_now=115.0
+                )
+                self.assertEqual(idle_s2, 15.0)
+                self.assertTrue(all_idle2)
+                self.assertFalse(has_blocked2)
+
+                cur = ctl.process_lane(lane, agent_statuses=mixed_statuses)
+                self.assertEqual(cur.status, "NEEDS_CEO")
+                self.assertEqual(cur.failure_category, "stale_idle")
+
+                ctl._lane_idle_since[lane.lane_id] = (lane.updated_at, 100.0)
+                idle_w, all_w, blocked_w = ctl._track_lane_idle_seconds(
+                    lane, statuses={lane.brain_pane: "working", lane.build_pane: "done"}, mono_now=120.0
+                )
+                self.assertIsNone(idle_w)
+                self.assertFalse(all_w)
+                self.assertFalse(blocked_w)
+                self.assertNotIn(lane.lane_id, ctl._lane_idle_since)
+
+                ctl._lane_idle_since[lane.lane_id] = (lane.updated_at, 100.0)
+                idle_b, all_b, blocked_b = ctl._track_lane_idle_seconds(
+                    lane, statuses={lane.brain_pane: "blocked", lane.build_pane: "done"}, mono_now=120.0
+                )
+                self.assertIsNone(idle_b)
+                self.assertFalse(all_b)
+                self.assertTrue(blocked_b)
+                self.assertNotIn(lane.lane_id, ctl._lane_idle_since)
+
 
 class TestForgejoLogsAndCiFailureRouter(unittest.TestCase):
     def _init_repo(self, repo: Path) -> None:
@@ -13046,6 +13196,207 @@ class TestPostCapReviewSyncAndParseReviewScoping(unittest.TestCase):
             ack_res = ctl.ack_alerts(alert_id=manual_alert.alert_id, resolved_by="tui_ack")
             self.assertEqual(ack_res["resolved"], 1)
             self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+
+class TestVerdictRegexAndPanePromptRetry(unittest.TestCase):
+    def _init_repo(self, repo: Path) -> None:
+        repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    def test_verdict_and_cleanup_verdict_markdown_variants(self) -> None:
+        sha = "b" * 64
+        with tempfile.TemporaryDirectory(prefix="factory-verdict-md-") as td:
+            wt = Path(td)
+            fdir = factory_dir(wt)
+            for line, expected in (
+                ("VERDICT: PASS", "PASS"),
+                ("- **VERDICT:** `VERDICT: FIX`", "FIX"),
+                ("**VERDICT:** `PASS`", "PASS"),
+                ("**VERDICT**: BLOCKED", "BLOCKED"),
+                ("## VERDICT: PASS", "PASS"),
+                ("* __VERDICT__: `FIX`", "FIX"),
+            ):
+                (fdir / "review.md").write_text(f"{line}\nCandidate: {sha}\n", encoding="utf-8")
+                v = parse_review(wt)
+                self.assertIsNotNone(v, f"expected match for {line!r}")
+                assert v is not None
+                self.assertEqual(v.verdict, expected)
+
+            for bad_line in (
+                "The VERDICT: PASS should not match mid-sentence.",
+                "VERDICT: PASSED",
+                "VERDICT: FIXING",
+                "VERDICT:\nFIX the bug",
+            ):
+                (fdir / "review.md").write_text(f"{bad_line}\nCandidate: {sha}\n", encoding="utf-8")
+                self.assertIsNone(parse_review(wt), f"expected no match for {bad_line!r}")
+
+            for line, expected in (
+                ("CLEANUP_VERDICT: APPROVE", "APPROVE"),
+                ("- **CLEANUP_VERDICT:** `CLEANUP_VERDICT: APPROVE`", "APPROVE"),
+                ("## **CLEANUP_VERDICT**: `HOLD`", "HOLD"),
+            ):
+                self.assertEqual(parse_cleanup_verdict(line), expected)
+
+            from lib.artifacts import CLEANUP_VERDICT_RE
+
+            for bad_line in (
+                "Note: CLEANUP_VERDICT: APPROVE mid-sentence",
+                "CLEANUP_VERDICT: APPROVED",
+                "CLEANUP_VERDICT:\nAPPROVE",
+            ):
+                self.assertIsNone(CLEANUP_VERDICT_RE.search(bad_line))
+                self.assertEqual(parse_cleanup_verdict(bad_line), "HOLD")
+
+    def test_rotate_pane_wait_ready_and_prompt_retry(self) -> None:
+        from lib.fleet import FleetConfig
+
+        class LiveRotateHerdr(FakeHerdr):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dry_run = False
+                self.list_seq: list[list[dict[str, Any]]] = []
+                self.prompt_results: list[dict[str, Any]] = []
+
+            def is_inside_herdr(self) -> bool:
+                return True
+
+            def agent_list(self) -> list[dict[str, Any]]:
+                if self.list_seq:
+                    return self.list_seq.pop(0)
+                return super().agent_list()
+
+            def agent_prompt(self, target: str, text: str, wait: bool = False, timeout_ms: int | None = None) -> dict:
+                self.calls.append(("agent_prompt", (target, text, wait, timeout_ms)))
+                if self.prompt_results:
+                    return self.prompt_results.pop(0)
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory(prefix="factory-rotate-retry-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            self._init_repo(repo)
+            herdr = LiveRotateHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            jev, sink = _make_stub_jev({})
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                fleet_config=FleetConfig(role="standalone", host_name="test-host"),
+            )
+            lane = ctl.spawn(repo, "rot-1", title="Rotate retry", worktree_base_dir=base / "wts")
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+
+            herdr.list_seq = [
+                [],
+                [{"pane_id": "w1:p3", "name": f"build-{lane.lane_id}", "agent_status": "working"}],
+                [{"pane_id": "w1:p3", "name": f"build-{lane.lane_id}", "agent_status": "idle"}],
+            ]
+            with mock.patch.dict(
+                os.environ,
+                {"FACTORY_ROTATE_READY_TIMEOUT_SECONDS": "5", "FACTORY_ROTATE_READY_POLL_SECONDS": "0"},
+            ):
+                with mock.patch("lib.controller.time.sleep"):
+                    rotated_lane, ok = ctl._rotate_pane(lane, "build")
+            self.assertTrue(ok)
+            self.assertEqual(rotated_lane.build_pane, "w1:p3")
+            self.assertEqual(herdr.list_seq, [])
+
+            (wt / "README.md").write_text("changed\n", encoding="utf-8")
+            checks = [{"name": "unit", "cmd": "true", "exit_code": 0}]
+            frozen = freeze_candidate(wt, lane.base_sha, checks=checks)
+            sha = str(frozen["candidate_sha256"])
+            ledger.update_lane(lane.lane_id, stage="review", status="RUN", last_candidate_sha=sha, repair_rounds=2)
+            (fdir / "review.md").write_text(
+                f"VERDICT: FIX\nCandidate: {sha}\n\n## Required Defects\n- [KEY-1] Fix defect\n",
+                encoding="utf-8",
+            )
+
+            herdr.calls.clear()
+            herdr.list_seq = [
+                [{"pane_id": "w1:p4", "name": f"build-{lane.lane_id}", "agent_status": "idle"}],
+                [{"pane_id": "w1:p4", "name": f"build-{lane.lane_id}", "agent_status": "idle"}],
+                [{"pane_id": "w1:p4", "name": f"build-{lane.lane_id}", "agent_status": "idle"}],
+            ]
+            herdr.prompt_results = [{"started": False}, {"started": True}]
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "FACTORY_ROTATE_READY_TIMEOUT_SECONDS": "5",
+                    "FACTORY_ROTATE_READY_POLL_SECONDS": "0",
+                    "FACTORY_PROMPT_RETRY_ATTEMPTS": "3",
+                    "FACTORY_PROMPT_RETRY_DELAY_SECONDS": "0",
+                },
+            ):
+                cur = ledger.get_lane(lane.lane_id)
+                assert cur is not None
+                cur = ctl.process_lane(cur, agent_statuses={cur.brain_pane: "idle", cur.build_pane: "idle"})
+            build_prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == f"build-{lane.lane_id}"]
+            self.assertEqual(len(build_prompts), 2)
+            self.assertEqual(ledger.list_events(lane_id=lane.lane_id, kind="prompt_not_started"), [])
+
+            herdr.calls.clear()
+            herdr.list_seq = [
+                [{"pane_id": "w1:p5", "name": f"brain-{lane.lane_id}", "agent_status": "idle"}],
+                [{"pane_id": "w1:p5", "name": f"brain-{lane.lane_id}", "agent_status": "idle"}],
+                [{"pane_id": "w1:p5", "name": f"brain-{lane.lane_id}", "agent_status": "working"}],
+            ]
+            herdr.prompt_results = [{"started": False}]
+            (wt / "README.md").write_text("changed-2\n", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "FACTORY_ROTATE_READY_TIMEOUT_SECONDS": "5",
+                    "FACTORY_ROTATE_READY_POLL_SECONDS": "0",
+                    "FACTORY_PROMPT_RETRY_ATTEMPTS": "3",
+                    "FACTORY_PROMPT_RETRY_DELAY_SECONDS": "0",
+                },
+            ):
+                cur, transitioned = ctl._submit_candidate_for_review(
+                    cur, fdir=fdir, wt=wt, checks=checks, from_stage="implement", allow_checks_only=True
+                )
+            self.assertTrue(transitioned)
+            brain_prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == f"brain-{lane.lane_id}"]
+            self.assertEqual(len(brain_prompts), 1)
+            self.assertEqual(ledger.list_events(lane_id=lane.lane_id, kind="prompt_not_started"), [])
+
+            herdr.calls.clear()
+            herdr.list_seq = [
+                [{"pane_id": cur.build_pane, "name": f"build-{lane.lane_id}", "agent_status": "blocked"}],
+            ]
+            herdr.prompt_results = [{"started": False}]
+            with mock.patch.dict(
+                os.environ,
+                {"FACTORY_PROMPT_RETRY_ATTEMPTS": "3", "FACTORY_PROMPT_RETRY_DELAY_SECONDS": "0"},
+            ):
+                res_blocked = ctl._prompt_pane(cur, role="build", prompt="repair", wait_ready=False)
+            self.assertEqual(res_blocked.get("started"), False)
+            self.assertEqual(len([c for c in herdr.calls if c[0] == "agent_prompt"]), 1)
+            self.assertEqual(ledger.list_events(lane_id=lane.lane_id, kind="prompt_not_started"), [])
+
+            herdr.calls.clear()
+            herdr.list_seq = [
+                [{"pane_id": cur.build_pane, "name": f"build-{lane.lane_id}", "agent_status": "idle"}],
+                [{"pane_id": cur.build_pane, "name": f"build-{lane.lane_id}", "agent_status": "idle"}],
+            ]
+            herdr.prompt_results = [{"started": False}, {"started": False}, {"started": False}]
+            with mock.patch.dict(
+                os.environ,
+                {"FACTORY_PROMPT_RETRY_ATTEMPTS": "3", "FACTORY_PROMPT_RETRY_DELAY_SECONDS": "0"},
+            ):
+                res_exhausted = ctl._prompt_pane(cur, role="build", prompt="repair", wait_ready=False)
+            self.assertEqual(res_exhausted.get("started"), False)
+            self.assertEqual(len([c for c in herdr.calls if c[0] == "agent_prompt"]), 3)
+            self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="prompt_not_started")), 1)
 
 
 if __name__ == "__main__":

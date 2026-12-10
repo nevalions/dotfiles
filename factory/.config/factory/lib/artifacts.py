@@ -14,8 +14,14 @@ from typing import Any, Callable, Mapping
 from .jev_questions import read_secure_env_key
 
 FACTORY_DIR_NAME = ".factory"
-VERDICT_RE = re.compile(r"^\s*(?:[-*]\s*)?VERDICT\s*:\s*(PASS|FIX|BLOCKED)\b", re.IGNORECASE | re.MULTILINE)
-CLEANUP_VERDICT_RE = re.compile(r"^\s*(?:[-*]\s*)?CLEANUP_VERDICT\s*:\s*(APPROVE|HOLD)\b", re.IGNORECASE | re.MULTILINE)
+VERDICT_RE = re.compile(
+    r"^[ \t]*(?:(?:[-*]|#{1,6})[ \t]+)?[*_`]*VERDICT[*_]*[ \t]*:[ \t*_`]*(?:VERDICT[ \t]*:[ \t*_`]*)?\b(PASS|FIX|BLOCKED)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+CLEANUP_VERDICT_RE = re.compile(
+    r"^[ \t]*(?:(?:[-*]|#{1,6})[ \t]+)?[*_`]*CLEANUP_VERDICT[*_]*[ \t]*:[ \t*_`]*(?:CLEANUP_VERDICT[ \t]*:[ \t*_`]*)?\b(APPROVE|HOLD)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 CLEANUP_AUDIT_NETWORK_ENV_KEYS: tuple[str, ...] = (
     "HTTP_PROXY",
     "HTTPS_PROXY",

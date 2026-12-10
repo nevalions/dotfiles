@@ -270,7 +270,8 @@ GIT_LANE_ALLOW_RULES: tuple[str, ...] = (
     "command(git rm)",
     "command(git restore)",
     "command(git apply)",
-    f"command(regex:^git{_GIT_SAFE_FLAGS_RE} +(status|diff|log|show|rev-parse|merge-tree|branch|fetch|worktree +list|pull +--ff-only|add|commit|rev-list|ls-files|ls-remote|check-ignore|merge|rebase|checkout|switch|stash|tag|remote|config +(--get|--list)|cherry-pick|mv|rm|restore|apply)( +[^;&|`$<>\\r\\n]+)?$)",
+    "command(git grep)",
+    f"command(regex:^git{_GIT_SAFE_FLAGS_RE} +(status|diff|log|show|rev-parse|merge-tree|branch|fetch|worktree +list|pull +--ff-only|add|commit|rev-list|ls-files|ls-remote|check-ignore|merge|rebase|checkout|switch|stash|tag|remote|config +(--get|--list)|cherry-pick|mv|rm|restore|apply|grep)( +[^;&|`$<>\\r\\n]+)?$)",
     *LANE_GIT_CLONE_ALLOW_RULES,
 )
 
@@ -3182,6 +3183,133 @@ class FactoryController:
         )
         return {"action": "spawned_for_resume", "reopened": True, "lane": spawned.to_dict()}
 
+    @staticmethod
+    def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+        raw = os.environ.get(name, "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                if val >= minimum:
+                    return val
+            except ValueError:
+                pass
+        return default
+
+    @staticmethod
+    def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+        raw = os.environ.get(name, "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                if val >= minimum:
+                    return val
+            except ValueError:
+                pass
+        return default
+
+    def _pane_agent_status(self, pane_id: str | None, agent_name: str) -> str | None:
+        try:
+            agents = self.herdr.agent_list()
+        except Exception:
+            agents = []
+        if isinstance(agents, list):
+            by_name: str | None = None
+            for ag in agents:
+                if not isinstance(ag, dict):
+                    continue
+                st = str(ag.get("agent_status") or ag.get("status") or "").strip().lower() or None
+                if pane_id and ag.get("pane_id") == pane_id:
+                    return st
+                if agent_name and ag.get("name") == agent_name and by_name is None:
+                    by_name = st
+            if by_name is not None:
+                return by_name
+        target = pane_id or agent_name
+        if not target:
+            return None
+        try:
+            info = self.herdr.agent_get(target)
+        except Exception:
+            return None
+        if not isinstance(info, dict):
+            return None
+        return str(info.get("agent_status") or info.get("status") or "").strip().lower() or None
+
+    def _wait_for_pane_ready(
+        self,
+        pane_id: str | None,
+        agent_name: str,
+        *,
+        timeout_s: float | None = None,
+        poll_interval_s: float | None = None,
+    ) -> str | None:
+        timeout = (
+            self._env_float("FACTORY_ROTATE_READY_TIMEOUT_SECONDS", 15.0, minimum=0.0)
+            if timeout_s is None
+            else max(0.0, float(timeout_s))
+        )
+        poll = (
+            self._env_float("FACTORY_ROTATE_READY_POLL_SECONDS", 0.5, minimum=0.0)
+            if poll_interval_s is None
+            else max(0.0, float(poll_interval_s))
+        )
+        deadline = time.monotonic() + timeout
+        while True:
+            st = self._pane_agent_status(pane_id, agent_name)
+            if st in ("idle", "done", "blocked"):
+                return st
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return st
+            if poll > 0:
+                time.sleep(min(poll, remaining))
+            else:
+                time.sleep(0)
+
+    def _prompt_pane(
+        self,
+        lane: LaneRecord,
+        *,
+        role: str,
+        prompt: str,
+        wait_ready: bool = False,
+    ) -> dict[str, Any]:
+        target = _agent_name(role, lane.lane_id)
+        pane_id = lane.build_pane if role == "build" else (lane.brain_pane if role == "brain" else lane.orch_pane)
+        if wait_ready:
+            ready_status = self._wait_for_pane_ready(pane_id, target)
+            if ready_status == "blocked":
+                self.ledger.record_event(
+                    "prompt_skipped_blocked",
+                    {"role": role, "target": target, "pane_id": pane_id},
+                    lane_id=lane.lane_id,
+                )
+                return {"started": False, "skipped": True, "reason": "blocked"}
+        res = self.herdr.agent_prompt(target, prompt, wait=False)
+        if not (isinstance(res, dict) and res.get("started") is False):
+            return res if isinstance(res, dict) else {"ok": True}
+        max_attempts = self._env_int("FACTORY_PROMPT_RETRY_ATTEMPTS", 3, minimum=1)
+        delay_s = self._env_float("FACTORY_PROMPT_RETRY_DELAY_SECONDS", 1.5, minimum=0.0)
+        for _ in range(1, max_attempts):
+            if delay_s > 0:
+                time.sleep(delay_s)
+            st = self._pane_agent_status(pane_id, target)
+            if st in ("working", "blocked"):
+                return res
+            if st is None:
+                st = self._wait_for_pane_ready(pane_id, target)
+                if st in ("working", "blocked"):
+                    return res
+            res = self.herdr.agent_prompt(target, prompt, wait=False)
+            if not (isinstance(res, dict) and res.get("started") is False):
+                return res if isinstance(res, dict) else {"ok": True}
+        self.ledger.record_event(
+            "prompt_not_started",
+            {"role": role, "target": target, "pane_id": pane_id, "attempts": max_attempts},
+            lane_id=lane.lane_id,
+        )
+        return res
+
     def _rotate_pane(self, lane: LaneRecord, role: str) -> tuple[LaneRecord, bool]:
         """Rotate a build or brain pane into a fresh Herdr pane + cold AGY session."""
         if role not in ("build", "brain"):
@@ -3221,6 +3349,7 @@ class FactoryController:
                     add_dir_args=add_dir_args,
                 )
             self.herdr.agent_start(_agent_name(role, lane.lane_id), kind="agy", pane_id=new_pane, args=args)
+            self._wait_for_pane_ready(new_pane, _agent_name(role, lane.lane_id))
             self.ledger.finish_open_agent_tasks(lane.lane_id, role=role, status="rotated", outcome="pane_rotated")
             field = "build_pane" if role == "build" else "brain_pane"
             lane = self.ledger.update_lane(lane.lane_id, **{field: new_pane})
@@ -3551,7 +3680,7 @@ class FactoryController:
                 return lane
             cand_raw = read_json(fdir / "candidate.json") or {}
             checks = cand_raw.get("checks") if isinstance(cand_raw.get("checks"), list) else []
-            lane, _ = self._submit_candidate_for_review(
+            lane, transitioned = self._submit_candidate_for_review(
                 lane,
                 fdir=fdir,
                 wt=wt,
@@ -3559,7 +3688,8 @@ class FactoryController:
                 from_stage="implement",
                 allow_checks_only=True,
             )
-            return lane
+            if transitioned:
+                return lane
 
         if lane.stage == "review":
             if lane.brain_pane and statuses.get(lane.brain_pane) == "working":
@@ -3636,11 +3766,12 @@ class FactoryController:
                             lane = self.ledger.update_lane(lane.lane_id, last_ceo_wake_key=None)
                         if prev_status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE"):
                             self._resolve_lane_alerts(lane.lane_id, resolved_by="blocker_cleared")
-                    return lane
+                        return lane
+                    return self._maybe_handle_stale_idle(lane, fdir=fdir, statuses=statuses)
             if verdict is None:
-                return lane
+                return self._maybe_handle_stale_idle(lane, fdir=fdir, statuses=statuses)
             if verdict.candidate_sha256 and lane.last_candidate_sha and verdict.candidate_sha256.lower() != lane.last_candidate_sha.lower():
-                return lane
+                return self._maybe_handle_stale_idle(lane, fdir=fdir, statuses=statuses)
             if verdict.verdict == "PASS":
                 first_pass = 1 if lane.repair_rounds == 0 else 0
                 sub_doc = read_json(fdir / "review_submission.json") or {}
@@ -3887,10 +4018,11 @@ class FactoryController:
                     else:
                         rotate_note = " (fresh-findings-only)" if new_rounds > ROTATE_AFTER_ROUND else ""
                         repair_prompt = f"{_repair_nudge_files(fdir)} repair{rotate_note}"
-                    self.herdr.agent_prompt(
-                        _agent_name("build", lane.lane_id),
-                        repair_prompt,
-                        wait=False,
+                    self._prompt_pane(
+                        lane,
+                        role="build",
+                        prompt=repair_prompt,
+                        wait_ready=rotated_build,
                     )
                 if format_exhausted:
                     self._wake_ceo(
@@ -4963,10 +5095,11 @@ class FactoryController:
                 if rotated_brain
                 else f"{_review_nudge_files(fdir)} review"
             )
-            self.herdr.agent_prompt(
-                _agent_name("brain", lane.lane_id),
-                prompt,
-                wait=False,
+            self._prompt_pane(
+                lane,
+                role="brain",
+                prompt=prompt,
+                wait_ready=rotated_brain,
             )
         self._lane_idle_since.pop(lane.lane_id, None)
         self._lane_watchdog_extensions.pop(lane.lane_id, None)
@@ -5033,7 +5166,7 @@ class FactoryController:
             if pid and pid in statuses
         ]
         has_blocked_pane = any(st == "blocked" for st in pane_sts)
-        all_idle = bool(pane_sts) and all(st == "idle" for st in pane_sts)
+        all_idle = bool(pane_sts) and all(st in ("idle", "done") for st in pane_sts)
         if lane.status != "RUN" or not all_idle or has_blocked_pane:
             self._lane_idle_since.pop(lane.lane_id, None)
             return None, all_idle, has_blocked_pane
