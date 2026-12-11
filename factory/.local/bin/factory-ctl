@@ -266,13 +266,30 @@ def _prompt_new_bead(repo_root: Path) -> BeadIssue | None:
 
 def cmd_up(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
+    honcho_status = ctl.check_honcho_readiness(open_alert=not args.dry_run)
+    if not honcho_status["ok"]:
+        print(f"[factory] WARNING: {honcho_status['detail']}", file=sys.stderr)
     res = ctl.up(
         hq_cwd=args.cwd,
         worker=bool(getattr(args, "worker", False)),
         with_proactive=bool(getattr(args, "with_proactive", False)),
     )
+    res["honcho"] = honcho_status
     print(json.dumps(res, indent=2))
     return 0
+
+
+def cmd_honcho_check(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    res = ctl.check_honcho_readiness(open_alert=bool(getattr(args, "alert", False)) and not args.dry_run)
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+    else:
+        if res["ok"]:
+            print("Honcho memory readiness: OK (plugin installed, HONCHO_API_KEY configured)")
+        else:
+            print(f"Honcho memory readiness: BLOCKED ({', '.join(res['reasons'])}) — {res['detail']}")
+    return 0 if res["ok"] else 1
 
 
 def cmd_spawn(args: argparse.Namespace) -> int:
@@ -366,6 +383,14 @@ def cmd_spawn(args: argparse.Namespace) -> int:
 
     wt_base = Path(args.worktree_dir) if args.worktree_dir else None
     exp_overrides = _parse_experiment_overrides(getattr(args, "experiment", None))
+    honcho_status = ctl.check_honcho_readiness(open_alert=not args.dry_run)
+    if not honcho_status["ok"]:
+        if bool(getattr(args, "require_honcho", False)) or ctl._require_honcho_enabled():
+            raise RuntimeError(f"Honcho memory check failed: {honcho_status['detail']}")
+        print(
+            f"[factory] WARNING: {honcho_status['detail']} (set FACTORY_REQUIRE_HONCHO=1 or --require-honcho to block spawn)",
+            file=sys.stderr,
+        )
     lane = ctl.spawn(
         repo_root,
         issue,
@@ -496,6 +521,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     filter_mode = getattr(args, "filter", "all")
     backend = getattr(args, "backend", None)
     if args.once:
+        ctl.check_honcho_readiness(open_alert=not args.dry_run)
         ctl.process_all()
         if not args.quiet:
             print(ctl.render_board(sort_by=sort_by, filter_mode=filter_mode, agent_statuses=_herdr_agent_statuses(backend=backend)))
@@ -569,14 +595,22 @@ def cmd_watch(args: argparse.Namespace) -> int:
             return collect_local_beads(_resolve_beads_watch_repos(args))
 
         last_sync_ts = 0.0
+        last_honcho_ts = 0.0
 
         def _watch_tick() -> dict[str, Any]:
-            nonlocal watch_fd, last_sync_ts
+            nonlocal watch_fd, last_sync_ts, last_honcho_ts
             if watch_fd is None:
                 watch_fd = acquire_watch_lock(ctl.ledger.db_path)
                 if watch_fd is not None:
                     _ensure_sub_loop()
             if watch_fd is not None:
+                now_mono = time.monotonic()
+                if last_honcho_ts == 0.0 or (now_mono - last_honcho_ts) >= 60.0:
+                    last_honcho_ts = now_mono
+                    try:
+                        ctl.check_honcho_readiness(open_alert=not args.dry_run)
+                    except Exception:
+                        pass
                 ctl.process_all()
                 if not ctl.dry_run and time.time() - last_sync_ts >= HQ_SYNC_INTERVAL_S:
                     last_sync_ts = time.time()
@@ -659,6 +693,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGWINCH, _on_sigwinch)
 
     last_process_ts: float | None = None
+    last_honcho_ts = 0.0
     clean_exit = False
     try:
         while not stop.is_set():
@@ -682,6 +717,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 last_process_ts is None or has_event or not resize_only or (now - last_process_ts >= args.interval)
             ):
                 event_pending.clear()
+                if last_honcho_ts == 0.0 or (now - last_honcho_ts) >= 60.0:
+                    last_honcho_ts = now
+                    try:
+                        ctl.check_honcho_readiness(open_alert=not args.dry_run)
+                    except Exception:
+                        pass
                 ctl.process_all()
                 last_process_ts = time.monotonic()
             if not args.quiet:
@@ -2496,6 +2537,8 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 "free_ram_gb": host_caps.free_ram_gb,
                 "free_disk_gb": host_caps.free_disk_gb,
                 "forgejo_token_present": host_caps.forgejo_token_present,
+                "honcho_plugin_present": host_caps.honcho_plugin_present,
+                "honcho_key_present": host_caps.honcho_key_present,
                 "kube_watch_ready": host_caps.kube_watch_ready,
             },
             "triage_counts": verdict_counts,
@@ -2895,7 +2938,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--no-fzf", action="store_true", help="Use numbered prompt instead of fzf")
     p_sp.add_argument("--experiment", action="append", help="Override experiment assignment (EXP=VARIANT)")
     p_sp.add_argument("--experiments-config", help="Override path to experiments.json")
+    p_sp.add_argument("--require-honcho", action="store_true", help="Fail spawn immediately if Honcho plugin or HONCHO_API_KEY is missing")
     p_sp.set_defaults(func=cmd_spawn)
+
+    p_hc = sub.add_parser("honcho-check", help="Check local Honcho MCP plugin and HONCHO_API_KEY readiness")
+    p_hc.add_argument("--alert", action="store_true", help="Open or resolve host honcho_not_configured alert in ledger")
+    p_hc.add_argument("--json", action="store_true", help="Output JSON readiness result")
+    p_hc.set_defaults(func=cmd_honcho_check)
 
     p_re = sub.add_parser("resume", help="Pick an existing lane or bead and resume work in Herdr")
     p_re.add_argument("target", nargs="?", help="Optional lane ID or Beads issue ID (opens picker if omitted)")

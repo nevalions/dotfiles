@@ -53,7 +53,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 
 - Triggered when `.factory/delivery.json` records `status: "delivered"`; default queue mode requires no `WAIT_WIKI_LOCK` or temp wiki worktree.
 - For non-trivial factory-completed repos:
-  - **Honcho:** persist verified durable findings via `honcho_conclude` and confirm with readback.
+  - **Honcho:** persist verified durable findings via `honcho_honcho/honcho_conclude` and confirm with readback (`honcho_context` or `honcho_search`; do NOT look for `get_grant`/`publish_verified`). If `honcho_conclude` or readback fails (e.g., missing `HONCHO_API_KEY` or MCP error), record `"honcho": "failed: <exact error>"` in `.factory/closeout.json` (never mask an error as a normal skip) so `factory-ctl` opens a `honcho_closeout_failed` alert (or blocks `DONE` under `FACTORY_REQUIRE_HONCHO=1`).
   - **Wiki:** write `.factory/wiki_delta.json` (`title`, `summary`, optional `raw_evidence`/`source_page`, `topic_updates` with kebab-case slugs) and run `factory-ctl wiki enqueue .factory/wiki_delta.json` (Master HQ serializes `RW/` ingest, lint, Commit 1+2, and push; never `deliver-push` from a worker). Cite immutable commit SHA, exact checks, and limits.
   - **Wiki markdownlint hygiene:** wrap `<node>`/`<id>` placeholders (MD033), `postfix@-.service`/`tar@8.x`/bare URLs (MD034) in backticks, avoid spaces inside emphasis (MD037) or backticks (MD038), and verify with `factory-ctl wiki validate .factory/wiki_delta.json` (or `enqueue`, which runs the same preflight) before writing `.factory/closeout.json`.
 - NEVER touch `RO/`, never write secrets or raw transcripts, and never claim unverified rollout or savings.

@@ -45,6 +45,22 @@ _REQ_DEFECTS_ATX_RE = re.compile(
     r"^\s{0,3}(#{1,6})\s+(?:\*\*)?Required\s+Defects(?:\s*:)?(?:\*\*)?(?:\s*\([^)]*\))?\s*:?\s*(.*)$",
     re.IGNORECASE,
 )
+_HONCHO_FAILURE_RE = re.compile(
+    r"(?:"
+    r"\bhoncho_api_key\b"
+    r"|\bnot configured\b"
+    r"|\bunavailable\b"
+    r"|\bunsaved\b"
+    r"|\brbw locked\b"
+    r"|\bmcp tools? (?:not|were not|are not|unavailable)\b"
+    r"|\bno (?:native )?honcho\b"
+    r"|\bnot (?:attached|loaded|bound|exposed|available|present|mounted)\b"
+    r"|\b(?:connection|http|network|auth|permission) (?:error|failed|denied|timeout|refused)\b"
+    r"|^(?:failed|error|blocked|denied)\b"
+    r"|^skipped\b.*(?:\bkey\b|\bmcp\b|\bconfigured\b|\bunavailable\b|\battached\b|\bloaded\b|\bbound\b|\bexposed\b|\bmounted\b|\bmissing\b|\blocked\b|\berror\b|\bfailed\b)"
+    r")",
+    re.IGNORECASE,
+)
 _REQ_DEFECTS_LABEL_RE = re.compile(
     r"^(?:[-*]\s+)?(?:\*\*Required\s+Defects(?:\s*\([^)]*\))?(?:\s*:)?\*\*\s*:?|Required\s+Defects(?:\s*\([^)]*\))?\s*:)\s*(.*)$",
     re.IGNORECASE,
@@ -938,3 +954,31 @@ def deliver_push(
     }
     write_json(fdir / "delivery.json", result)
     return result
+
+
+def assess_honcho_closeout(
+    closeout: Mapping[str, Any] | None,
+    *,
+    delivery_mode: str = "deliver",
+) -> dict[str, Any]:
+    """Classify `.factory/closeout.json` Honcho persistence status as ok, skipped_trivial, missing, or failed."""
+    if not isinstance(closeout, Mapping):
+        return {"status": "missing", "ok": False, "reason": "missing closeout.json"}
+    c_status = str(closeout.get("status") or "").strip().lower()
+    if c_status == "skipped":
+        reason = str(closeout.get("reason") or closeout.get("honcho") or "skipped").strip()
+        if _HONCHO_FAILURE_RE.search(reason):
+            return {"status": "failed", "ok": False, "reason": reason}
+        return {"status": "skipped_trivial", "ok": True, "reason": reason}
+    if c_status != "done":
+        return {"status": "missing", "ok": False, "reason": f"unexpected closeout status: {c_status or 'empty'}"}
+
+    honcho_raw = closeout.get("honcho")
+    honcho_text = str(honcho_raw).strip() if honcho_raw is not None else ""
+    if not honcho_text:
+        if delivery_mode == "local-only":
+            return {"status": "skipped_trivial", "ok": True, "reason": "local-only"}
+        return {"status": "missing", "ok": False, "reason": "missing closeout.honcho summary"}
+    if _HONCHO_FAILURE_RE.search(honcho_text):
+        return {"status": "failed", "ok": False, "reason": honcho_text}
+    return {"status": "ok", "ok": True, "reason": honcho_text}

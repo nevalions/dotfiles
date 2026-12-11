@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .artifacts import (
     FACTORY_DIR_NAME,
+    assess_honcho_closeout,
     clear_blocker,
     factory_dir,
     freeze_candidate,
@@ -37,6 +38,8 @@ from .capabilities import (
     HostCapabilities,
     RepoCapability,
     check_repo_capability,
+    has_honcho_api_key,
+    has_honcho_plugin,
     has_remote_factory_branch,
     probe_host_capabilities,
 )
@@ -72,7 +75,11 @@ from .wiki_hub import (
     validate_wiki_delta,
 )
 
-LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES: tuple[str, ...] = ("wiki_queue_failed",)
+LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES: tuple[str, ...] = (
+    "wiki_queue_failed",
+    "honcho_closeout_failed",
+    "honcho_not_configured",
+)
 from .herdr_backends import _probe_hc, with_user_local_path
 from .herdr_client import HerdrClient, HerdrError
 from .kube_watch import (
@@ -4408,6 +4415,63 @@ class FactoryController:
         if lane.stage == "closeout":
             closeout = read_json(fdir / "closeout.json")
             if closeout and closeout.get("status") in ("done", "skipped"):
+                honcho_check = assess_honcho_closeout(closeout, delivery_mode=lane.delivery_mode)
+                honcho_failed = honcho_check["status"] == "failed" or (
+                    self._require_honcho_enabled() and honcho_check["status"] == "missing"
+                )
+                if honcho_failed:
+                    reason = str(honcho_check.get("reason") or "Honcho memory persistence failed")
+                    _, created_alert = self.ledger.open_alert(
+                        f"Honcho memory failed in {lane.lane_id}",
+                        body=reason,
+                        lane_id=lane.lane_id,
+                        issue_id=lane.issue_id,
+                        repo=lane.repo_name,
+                        source="honcho_closeout_failed",
+                        dedupe_key=f"honcho:{lane.lane_id}",
+                    )
+                    if created_alert:
+                        self.ledger.record_event(
+                            "honcho_closeout_failed",
+                            {"status": honcho_check["status"], "reason": reason},
+                            lane_id=lane.lane_id,
+                        )
+                        if not self.dry_run:
+                            try:
+                                self.herdr.notification_show(
+                                    f"Honcho memory failed: {lane.lane_id}",
+                                    body=reason[:200],
+                                    sound="error",
+                                )
+                            except Exception:
+                                pass
+                    if self._require_honcho_enabled():
+                        lane = self.ledger.update_lane(
+                            lane.lane_id,
+                            status="NEEDS_USER",
+                            blocker_summary=f"Honcho memory failed: {reason[:160]}",
+                        )
+                        self._wake_ceo(
+                            lane,
+                            f"honcho_failed:{lane.last_candidate_sha or lane.lane_id}",
+                            {
+                                "event": "BLOCKED",
+                                "lane_id": lane.lane_id,
+                                "issue_id": lane.issue_id,
+                                "stage": "closeout",
+                                "failure": reason,
+                                "needs_human": True,
+                            },
+                            notify_user=True,
+                        )
+                        return lane
+                elif honcho_check["status"] == "ok":
+                    self.ledger.resolve_alerts(
+                        lane_id=lane.lane_id,
+                        source="honcho_closeout_failed",
+                        resolved_by="honcho_persisted",
+                    )
+
                 self._resolve_lane_alerts(lane.lane_id, resolved_by="lane_done")
                 wiki_enqueue_info: dict[str, Any] = {}
                 if closeout.get("status") == "done" and (fdir / "wiki_delta.json").is_file():
@@ -4436,7 +4500,9 @@ class FactoryController:
                         "to_stage": "done",
                         "status": "DONE",
                         "closeout_status": closeout.get("status"),
+                        "honcho_status": honcho_check["status"],
                         "reason": "closeout_complete",
+                        **({"honcho_error": honcho_check["reason"]} if honcho_failed else {}),
                         **({
                             "wiki_receipt_id": wiki_enqueue_info["receipt_id"],
                             "wiki_queue_status": wiki_enqueue_info["queue_status"],
@@ -4451,8 +4517,11 @@ class FactoryController:
                     "issue_id": lane.issue_id,
                     "delivery_mode": lane.delivery_mode,
                     "closeout": closeout,
+                    "honcho_status": honcho_check["status"],
                     "repair_rounds": lane.repair_rounds,
                 }
+                if honcho_failed:
+                    done_packet["honcho_error"] = honcho_check["reason"]
                 if wiki_enqueue_info.get("receipt_id"):
                     done_packet["wiki_receipt_id"] = wiki_enqueue_info["receipt_id"]
                     done_packet["wiki_queue_status"] = wiki_enqueue_info["queue_status"]
@@ -6765,6 +6834,76 @@ class FactoryController:
             resolved_by=resolved_by,
         )
 
+    @staticmethod
+    def _require_honcho_enabled() -> bool:
+        return os.environ.get("FACTORY_REQUIRE_HONCHO", "").strip().lower() in ("1", "true", "yes", "on")
+
+    def check_honcho_readiness(
+        self,
+        *,
+        open_alert: bool = False,
+        honcho_key_fn: Callable[[], bool] | None = None,
+        honcho_plugin_fn: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Probe local Honcho MCP plugin + API key readiness and sync host alert state."""
+        plugin_ok = bool(honcho_plugin_fn()) if honcho_plugin_fn is not None else has_honcho_plugin()
+        key_ok = bool(honcho_key_fn()) if honcho_key_fn is not None else has_honcho_api_key()
+        reasons: list[str] = []
+        if not plugin_ok:
+            reasons.append("missing_honcho_plugin")
+        if not key_ok:
+            reasons.append("missing_honcho_api_key")
+
+        if not reasons:
+            resolved = self.ledger.resolve_alerts(
+                dedupe_key="host:honcho_not_configured",
+                source="honcho_not_configured",
+                resolved_by="honcho_configured",
+            )
+            return {
+                "ok": True,
+                "plugin_present": True,
+                "key_present": True,
+                "reasons": [],
+                "alert_id": None,
+                "alerts_resolved": resolved,
+            }
+
+        body_parts: list[str] = []
+        if not plugin_ok:
+            body_parts.append("AGY Honcho MCP plugin missing under ~/.gemini/config/plugins/honcho/ (run: stow --no-folding agy).")
+        if not key_ok:
+            body_parts.append("HONCHO_API_KEY is not configured (set it in 0600 ~/.config/factory/.env or ~/.honcho/config.json).")
+        body = " ".join(body_parts)
+        alert_id: str | None = None
+        if open_alert:
+            alert, created = self.ledger.open_alert(
+                "Honcho memory not configured on host",
+                body=body,
+                source="honcho_not_configured",
+                dedupe_key="host:honcho_not_configured",
+            )
+            alert_id = alert.alert_id
+            if created:
+                self.ledger.record_event("honcho_not_configured", {"reasons": reasons})
+                if not self.dry_run:
+                    try:
+                        self.herdr.notification_show(
+                            "Honcho memory not configured",
+                            body=body[:200],
+                            sound="error",
+                        )
+                    except Exception:
+                        pass
+        return {
+            "ok": False,
+            "plugin_present": plugin_ok,
+            "key_present": key_ok,
+            "reasons": reasons,
+            "alert_id": alert_id,
+            "detail": body,
+        }
+
     def _enqueue_lane_wiki_delta(
         self,
         lane: LaneRecord,
@@ -7189,9 +7328,15 @@ class FactoryController:
             local_active_lanes=local_active,
         )
         header_title = f"=== WORKDAY AGENT FACTORY ({active_count}/{display_max_lanes} active) ==="
+        honcho_label = (
+            "ok"
+            if (has_honcho_plugin() and has_honcho_api_key())
+            else ("MISSING PLUGIN" if not has_honcho_plugin() else "MISSING KEY")
+        )
         lock_line = (
             f"▲{summary['attention']} ⏱{summary['waiting']} ●{summary['working']} ○{summary['idle']} ✓{summary['ready']} | "
             f"Wiki: {wiki_lock['holder'] if wiki_lock else 'free'} | "
+            f"Honcho: {honcho_label} | "
             f"Jev: {', '.join(k for k, v in self.jev.active_gates.items() if v) or 'none'}"
         )
 

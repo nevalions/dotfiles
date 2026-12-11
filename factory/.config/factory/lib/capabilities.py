@@ -6,8 +6,10 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
+import stat
 import subprocess
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlparse
@@ -18,6 +20,8 @@ from .repo_policy import RepoPolicy, effective_delivery_mode, resolve_repo_polic
 
 DEFAULT_MIN_FREE_RAM_GB = 3.0
 DEFAULT_MIN_FREE_DISK_GB = 10.0
+HONCHO_PLACEHOLDER_KEYS: frozenset[str] = frozenset({"", "<YOUR_API_KEY>", "YOUR_API_KEY"})
+_HONCHO_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 DEFAULT_PROBE_TOOLS: tuple[str, ...] = (
     "agy",
@@ -83,6 +87,8 @@ class HostCapabilities:
     min_free_disk_gb: float = DEFAULT_MIN_FREE_DISK_GB
     docker_daemon_ok: bool = True
     docker_registry_auth: bool = False
+    honcho_key_present: bool = False
+    honcho_plugin_present: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -158,6 +164,111 @@ def has_forgejo_token(
         return bool(path.read_text(encoding="utf-8").strip())
     except OSError:
         return False
+
+
+def _is_valid_honcho_key(value: Any) -> bool:
+    return isinstance(value, str) and value.strip() not in HONCHO_PLACEHOLDER_KEYS
+
+
+def _read_secure_env_value(path: Path, key_name: str) -> str:
+    try:
+        st = path.expanduser().lstat()
+    except OSError:
+        return ""
+    if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077) != 0:
+        return ""
+    try:
+        lines = path.expanduser().read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    prefix = f"{key_name}="
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if line.startswith(prefix):
+            val = line.split("=", 1)[1].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            return val.strip()
+    return ""
+
+
+def has_honcho_plugin(
+    *,
+    plugin_dir: Path | None = None,
+    home: Path | None = None,
+) -> bool:
+    """Return True when the AGY Honcho MCP plugin files are installed locally."""
+    base = (
+        Path(plugin_dir).expanduser()
+        if plugin_dir is not None
+        else ((home or Path.home()).expanduser() / ".gemini" / "config" / "plugins" / "honcho")
+    )
+    return (base / "mcp_server.py").is_file() and (base / "mcp_config.json").is_file()
+
+
+def has_honcho_api_key(
+    *,
+    env: Mapping[str, str] | None = None,
+    env_files: Sequence[Path] | None = None,
+    config_path: Path | None = None,
+    home: Path | None = None,
+) -> bool:
+    """Return True when a non-placeholder HONCHO_API_KEY is available from env, 0600 .env, or 0600 ~/.honcho/config.json."""
+    active_env = os.environ if env is None else env
+    if _is_valid_honcho_key(active_env.get("HONCHO_API_KEY", "")):
+        return True
+
+    base_home = (home or Path.home()).expanduser()
+    files = (
+        tuple(Path(p) for p in env_files)
+        if env_files is not None
+        else (
+            base_home / ".config" / "factory" / ".env",
+            base_home / ".honcho" / ".env",
+            base_home / ".codex" / ".env",
+        )
+    )
+    for env_file in files:
+        if _is_valid_honcho_key(_read_secure_env_value(env_file, "HONCHO_API_KEY")):
+            return True
+
+    cfg_path = (Path(config_path) if config_path is not None else (base_home / ".honcho" / "config.json")).expanduser()
+    try:
+        st = cfg_path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cfg, Mapping):
+        return False
+    candidates: list[Any] = [cfg.get("apiKey")]
+    auth = cfg.get("auth")
+    if isinstance(auth, Mapping):
+        candidates.append(auth.get("apiKey"))
+    hosts = cfg.get("hosts")
+    if isinstance(hosts, Mapping):
+        for host_name in ("agy", "antigravity", "pi", "hermes"):
+            host_cfg = hosts.get(host_name)
+            if isinstance(host_cfg, Mapping):
+                candidates.append(host_cfg.get("apiKey"))
+        for host_cfg in hosts.values():
+            if isinstance(host_cfg, Mapping):
+                candidates.append(host_cfg.get("apiKey"))
+    for raw in candidates:
+        if not isinstance(raw, str):
+            continue
+        expanded = _HONCHO_ENV_VAR_RE.sub(lambda m: str(active_env.get(m.group(1), "")), raw).strip()
+        if _is_valid_honcho_key(expanded):
+            return True
+    return False
 
 
 def list_kube_contexts(
@@ -441,14 +552,21 @@ def probe_host_capabilities(
     kube_contexts_fn: Callable[[], Sequence[str]] | None = None,
     docker_probe_fn: Callable[[], bool] | None = None,
     docker_registry_auth_fn: Callable[[], bool] | None = None,
+    honcho_plugin_dir: Path | None = None,
+    honcho_env_files: Sequence[Path] | None = None,
+    honcho_config_path: Path | None = None,
+    honcho_key_fn: Callable[[], bool] | None = None,
+    honcho_plugin_fn: Callable[[], bool] | None = None,
+    require_honcho: bool | None = None,
 ) -> HostCapabilities:
     """Probe local host runtime, tools, resources, and credentials for Master fallback."""
+    active_env = os.environ if env is None else env
     finder = which_fn or shutil.which
     tools: dict[str, bool] = {tool: bool(finder(tool)) for tool in DEFAULT_PROBE_TOOLS}
     hc_ok = bool(hc_probe_fn(hc_binary)) if hc_probe_fn is not None else _probe_hc(hc_binary)
     free_ram = ram_gb_fn() if ram_gb_fn is not None else read_available_ram_gb()
     free_disk = disk_gb_fn(worktrees_dir) if disk_gb_fn is not None else read_free_disk_gb(worktrees_dir)
-    forgejo_ok = has_forgejo_token(token_file=token_file, env=env)
+    forgejo_ok = has_forgejo_token(token_file=token_file, env=active_env)
     contexts = tuple(kube_contexts_fn()) if kube_contexts_fn is not None else list_kube_contexts(which_fn=finder)
     docker_ok = (
         bool(docker_probe_fn())
@@ -458,7 +576,17 @@ def probe_host_capabilities(
     docker_auth_ok = (
         bool(docker_registry_auth_fn())
         if docker_registry_auth_fn is not None
-        else has_docker_registry_auth(docker_config_file=docker_config_file, env=env)
+        else has_docker_registry_auth(docker_config_file=docker_config_file, env=active_env)
+    )
+    honcho_plugin_ok = (
+        bool(honcho_plugin_fn())
+        if honcho_plugin_fn is not None
+        else has_honcho_plugin(plugin_dir=honcho_plugin_dir)
+    )
+    honcho_key_ok = (
+        bool(honcho_key_fn())
+        if honcho_key_fn is not None
+        else has_honcho_api_key(env=active_env, env_files=honcho_env_files, config_path=honcho_config_path)
     )
     cpu_count = os.cpu_count() or 1
 
@@ -472,6 +600,16 @@ def probe_host_capabilities(
         reasons.append(f"low_ram:{free_ram:.1f}gb<{min_free_ram_gb:.1f}gb")
     if free_disk is not None and min_free_disk_gb > 0 and free_disk < min_free_disk_gb:
         reasons.append(f"low_disk:{free_disk:.1f}gb<{min_free_disk_gb:.1f}gb")
+    strict_honcho = (
+        bool(require_honcho)
+        if require_honcho is not None
+        else active_env.get("FACTORY_REQUIRE_HONCHO", "").strip().lower() in ("1", "true", "yes", "on")
+    )
+    if strict_honcho:
+        if not honcho_plugin_ok:
+            reasons.append("missing_honcho_plugin")
+        if not honcho_key_ok:
+            reasons.append("missing_honcho_api_key")
 
     kube_root = (kube_repo or (Path.home() / "code" / "kube-lvl47")).expanduser()
     has_cve_script = (kube_root / "scripts" / "cve-triage.py").is_file()
@@ -497,6 +635,8 @@ def probe_host_capabilities(
         min_free_disk_gb=min_free_disk_gb,
         docker_daemon_ok=docker_ok,
         docker_registry_auth=docker_auth_ok,
+        honcho_key_present=honcho_key_ok,
+        honcho_plugin_present=honcho_plugin_ok,
     )
 
 
@@ -690,7 +830,7 @@ def format_capabilities_text(
     lines = [
         f"Host: {host_caps.host_name}  |  Status: {status}",
         f"Resources: {host_caps.cpu_count} vCPU, RAM avail {ram_str} (min {host_caps.min_free_ram_gb:.1f}), Disk free {disk_str} (min {host_caps.min_free_disk_gb:.1f})",
-        f"Runtime: hc={'ok' if host_caps.hc_reachable else 'unreachable'}, docker_daemon={'ok' if host_caps.docker_daemon_ok else 'no'}, harbor_auth={'yes' if host_caps.docker_registry_auth else 'no'}, forgejo_token={'yes' if host_caps.forgejo_token_present else 'no'}, kube_contexts={','.join(host_caps.kube_contexts) or 'none'}",
+        f"Runtime: hc={'ok' if host_caps.hc_reachable else 'unreachable'}, docker_daemon={'ok' if host_caps.docker_daemon_ok else 'no'}, harbor_auth={'yes' if host_caps.docker_registry_auth else 'no'}, forgejo_token={'yes' if host_caps.forgejo_token_present else 'no'}, honcho_plugin={'yes' if host_caps.honcho_plugin_present else 'no'}, honcho_key={'yes' if host_caps.honcho_key_present else 'no'}, kube_contexts={','.join(host_caps.kube_contexts) or 'none'}",
         f"Kube-Watch readiness: {kw_str}",
         f"Tools present: {', '.join(present_tools) or 'none'}",
         f"Tools missing: {', '.join(missing_tools) or 'none'}",

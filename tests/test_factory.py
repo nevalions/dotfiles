@@ -14090,6 +14090,137 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
             self.assertEqual(len(hq_models), 1)
             self.assertEqual(hq_models[0]["input_tokens"], 33)
 
+    def test_honcho_closeout_and_readiness_pipeline_checks(self) -> None:
+        from lib.artifacts import assess_honcho_closeout
+
+        self.assertEqual(
+            assess_honcho_closeout({"status": "done", "honcho": "persisted conclusion; readback ok"})["status"],
+            "ok",
+        )
+        self.assertEqual(
+            assess_honcho_closeout({"status": "skipped", "reason": "trivial edit"})["status"],
+            "skipped_trivial",
+        )
+        self.assertEqual(
+            assess_honcho_closeout({"status": "done", "honcho": "skipped: HONCHO_API_KEY is not configured"})["status"],
+            "failed",
+        )
+        self.assertEqual(
+            assess_honcho_closeout({"status": "done", "honcho": "unavailable in lane"})["status"],
+            "failed",
+        )
+        self.assertEqual(
+            assess_honcho_closeout({"status": "done"})["status"],
+            "missing",
+        )
+
+        with tempfile.TemporaryDirectory(prefix="factory-honcho-") as td:
+            base = Path(td)
+            repo = base / "demo"
+            wt_dir = base / "worktrees"
+            repo.mkdir(parents=True, exist_ok=True)
+            for git_args in (
+                ["init", "-b", "main"],
+                ["config", "user.name", "linroot"],
+                ["config", "user.email", "nevalions@gmail.com"],
+            ):
+                subprocess.run(["git", *git_args], cwd=str(repo), check=True, capture_output=True, text=True)
+            (repo / "AGENTS.md").write_text("This repo has no CI, intentionally.\n", encoding="utf-8")
+            (repo / ".gitignore").write_text(".factory/\n", encoding="utf-8")
+            (repo / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+            subprocess.run(["git", "add", "AGENTS.md", ".gitignore", "app.py"], cwd=str(repo), check=True, capture_output=True, text=True)
+            subprocess.run(["git", "commit", "-m", "chore: initial commit"], cwd=str(repo), check=True, capture_output=True, text=True)
+
+            jev, sink = _make_stub_jev({})
+            ledger = FactoryLedger(base / "factory.db")
+            herdr = FakeHerdr()
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                dry_run=False,
+            )
+
+            readiness_bad = ctl.check_honcho_readiness(
+                open_alert=True,
+                honcho_plugin_fn=lambda: True,
+                honcho_key_fn=lambda: False,
+            )
+            self.assertFalse(readiness_bad["ok"])
+            self.assertEqual(readiness_bad["reasons"], ["missing_honcho_api_key"])
+            host_alerts = ledger.list_alerts(open_only=True)
+            self.assertEqual([a.source for a in host_alerts], ["honcho_not_configured"])
+
+            readiness_ok = ctl.check_honcho_readiness(
+                open_alert=True,
+                honcho_plugin_fn=lambda: True,
+                honcho_key_fn=lambda: True,
+            )
+            self.assertTrue(readiness_ok["ok"])
+            self.assertEqual(readiness_ok["alerts_resolved"], 1)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            lane = ctl.spawn(repo, "hc-1", title="Test honcho closeout", requested_mode="commit-only", worktree_base_dir=wt_dir)
+            fdir = factory_dir(lane.worktree_path)
+            ledger.update_lane(lane.lane_id, stage="closeout", status="RUN", last_candidate_sha="sha-hc-1")
+            write_json(fdir / "delivery.json", {"status": "delivered", "remote_verified": True})
+            write_json(
+                fdir / "closeout.json",
+                {"status": "done", "honcho": "skipped: HONCHO_API_KEY is not configured in this worker environment"},
+            )
+
+            # Default mode: transitions to DONE but keeps protected honcho_closeout_failed alert open.
+            ctl.process_all()
+            done_lane = ledger.get_lane(lane.lane_id)
+            self.assertEqual(done_lane.stage, "done")
+            self.assertEqual(done_lane.status, "DONE")
+            open_alerts = ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+            self.assertEqual([a.source for a in open_alerts], ["honcho_closeout_failed"])
+            self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="honcho_closeout_failed")), 1)
+            ctl.approve_done(lane.lane_id)
+            self.assertEqual([a.source for a in ledger.list_alerts(open_only=True, lane_id=lane.lane_id)], ["honcho_closeout_failed"])
+
+            # Strict mode (FACTORY_REQUIRE_HONCHO=1): holds lane in closeout with NEEDS_USER until fixed.
+            lane2 = ctl.spawn(repo, "hc-2", title="Test strict honcho", requested_mode="commit-only", worktree_base_dir=wt_dir)
+            fdir2 = factory_dir(lane2.worktree_path)
+            ledger.update_lane(lane2.lane_id, stage="closeout", status="RUN", last_candidate_sha="sha-hc-2")
+            write_json(fdir2 / "delivery.json", {"status": "delivered", "remote_verified": True})
+            write_json(fdir2 / "closeout.json", {"status": "done", "honcho": "failed: timeout"})
+            with mock.patch.dict(os.environ, {"FACTORY_REQUIRE_HONCHO": "1"}):
+                ctl.process_all()
+                held = ledger.get_lane(lane2.lane_id)
+                self.assertEqual(held.stage, "closeout")
+                self.assertEqual(held.status, "NEEDS_USER")
+                self.assertIn("Honcho memory failed", held.blocker_summary or "")
+
+                # Fixing Honcho closeout clears the blocker & resolves the alert.
+                ledger.update_lane(lane2.lane_id, status="RUN", blocker_summary=None)
+                write_json(fdir2 / "closeout.json", {"status": "done", "honcho": "persisted conclusion; readback ok"})
+                ctl.process_all()
+                fixed = ledger.get_lane(lane2.lane_id)
+                self.assertEqual(fixed.stage, "done")
+                self.assertEqual(fixed.status, "DONE")
+                self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane2.lane_id), [])
+
+            # CLI: honcho-check and spawn --require-honcho.
+            ctl_mod = TestFactoryCtlCliSmoke._load_cli_module()
+            with (
+                mock.patch("lib.controller.has_honcho_plugin", return_value=True),
+                mock.patch("lib.controller.has_honcho_api_key", return_value=False),
+            ):
+                rc = ctl_mod.main(["--db", str(base / "cli.db"), "honcho-check", "--json", "--alert"])
+                self.assertEqual(rc, 1)
+                rc_spawn = ctl_mod.main(
+                    ["--db", str(base / "cli.db"), "spawn", "--repo", str(repo), "hc-3", "--title", "Fail fast", "--require-honcho"]
+                )
+                self.assertEqual(rc_spawn, 1)
+            with (
+                mock.patch("lib.controller.has_honcho_plugin", return_value=True),
+                mock.patch("lib.controller.has_honcho_api_key", return_value=True),
+            ):
+                rc_ok = ctl_mod.main(["--db", str(base / "cli.db"), "honcho-check", "--json", "--alert"])
+                self.assertEqual(rc_ok, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4608,6 +4608,61 @@ class TestMasterFleetPersistence(unittest.TestCase):
         self.assertIn("factory-ctl rotate-hq", svc_text)
         self.assertIn("OnCalendar=", tmr_text)
 
+    def test_honcho_capability_probes_and_strict_flag(self) -> None:
+        from lib.capabilities import has_honcho_api_key, has_honcho_plugin
+
+        plugin_dir = self.tmp_path / "honcho-plugin"
+        self.assertFalse(has_honcho_plugin(plugin_dir=plugin_dir))
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        (plugin_dir / "mcp_server.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        (plugin_dir / "mcp_config.json").write_text("{}", encoding="utf-8")
+        self.assertTrue(has_honcho_plugin(plugin_dir=plugin_dir))
+
+        good_env = self.tmp_path / "good.env"
+        good_env.write_text("HONCHO_API_KEY=tok-valid\n", encoding="utf-8")
+        os.chmod(good_env, 0o600)
+
+        bad_env = self.tmp_path / "bad.env"
+        bad_env.write_text("HONCHO_API_KEY=tok-bad\n", encoding="utf-8")
+        os.chmod(bad_env, 0o644)
+
+        placeholder_env = self.tmp_path / "placeholder.env"
+        placeholder_env.write_text("HONCHO_API_KEY=<YOUR_API_KEY>\n", encoding="utf-8")
+        os.chmod(placeholder_env, 0o600)
+
+        missing_cfg = self.tmp_path / "missing-honcho.json"
+        self.assertFalse(has_honcho_api_key(env={}, env_files=(bad_env, placeholder_env), config_path=missing_cfg))
+        self.assertTrue(has_honcho_api_key(env={}, env_files=(bad_env, good_env), config_path=missing_cfg))
+        self.assertTrue(has_honcho_api_key(env={"HONCHO_API_KEY": "tok-env"}, env_files=(), config_path=missing_cfg))
+
+        honcho_cfg = self.tmp_path / "honcho.json"
+        honcho_cfg.write_text(json.dumps({"hosts": {"agy": {"apiKey": "tok-cfg"}}}), encoding="utf-8")
+        os.chmod(honcho_cfg, 0o600)
+        self.assertTrue(has_honcho_api_key(env={}, env_files=(), config_path=honcho_cfg))
+
+        strict_blocked = probe_host_capabilities(
+            host_name="bay-claw",
+            env={"FORGEJO_TOKEN": "tok-test"},
+            which_fn=lambda tool: f"/usr/bin/{tool}",
+            hc_probe_fn=lambda _bin: True,
+            ram_gb_fn=lambda: 8.5,
+            disk_gb_fn=lambda _p: 45.0,
+            kube_contexts_fn=lambda: ("bay",),
+            docker_probe_fn=lambda: True,
+            docker_registry_auth_fn=lambda: True,
+            honcho_plugin_fn=lambda: False,
+            honcho_key_fn=lambda: False,
+            require_honcho=True,
+        )
+        self.assertFalse(strict_blocked.capable)
+        self.assertFalse(strict_blocked.honcho_plugin_present)
+        self.assertFalse(strict_blocked.honcho_key_present)
+        self.assertIn("missing_honcho_plugin", strict_blocked.reasons)
+        self.assertIn("missing_honcho_api_key", strict_blocked.reasons)
+        rendered = format_capabilities_text(strict_blocked, [])
+        self.assertIn("honcho_plugin=no", rendered)
+        self.assertIn("honcho_key=no", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
