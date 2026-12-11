@@ -928,6 +928,9 @@ def collect_renovate_pr_signals(
             diff_text = ""
             if deterministic_eligible and cfg.use_jev:
                 diff_text = client.get_pull_diff(target.repo, pr_number)
+                if not diff_text.strip():
+                    deterministic_eligible = False
+                    reasons.append("empty_diff")
 
             fp = f"renovate:{target.repo}#{pr_number}"
             det_action = "auto_spawn_renovate" if deterministic_eligible else "propose"
@@ -1365,6 +1368,14 @@ class KubeWatcher:
                     or (existing.bead_id and existing.bead_id in active_issue_ids)
                 )
             )
+            already_handled_same_renovate_sha = bool(
+                existing is not None
+                and signal.source_type == "renovate_pr"
+                and existing.status == "open"
+                and existing.bead_id
+                and signal.head_sha
+                and existing.head_sha == signal.head_sha
+            )
             sha_changed = bool(
                 existing is not None
                 and signal.source_type == "renovate_pr"
@@ -1373,7 +1384,7 @@ class KubeWatcher:
                 and signal.head_sha != existing.head_sha
             )
 
-            if already_tracked_open and not sha_changed:
+            if (already_tracked_open or already_handled_same_renovate_sha) and not sha_changed:
                 if not dry_run:
                     self.ledger.upsert_kube_watch_item(
                         fingerprint=signal.fingerprint,

@@ -959,6 +959,98 @@ class TestKubeWatcher(unittest.TestCase):
         self.assertEqual(created_calls, [])
         self.assertTrue(any(u.get("bead_id") == "kube-jwvw" and u.get("action") == "title_deduped" for u in r2["updated"]))
 
+    def test_renovate_empty_diff_and_closed_bead_same_sha_dedupe(self) -> None:
+        target = RenovateRepoTarget(repo="nevalions/kube-lvl47", local_path=str(self.kube_repo))
+        cfg = KubeWatchConfig(
+            enabled=True,
+            mode="propose_and_renovate",
+            kube_repo=str(self.kube_repo),
+            clusters=("bay",),
+            renovate_repos=(target,),
+            watch_alerts=False,
+            watch_cves=False,
+            use_jev=True,
+            use_flash=False,
+            sync_dolt=False,
+        )
+
+        pulls = [
+            {
+                "number": 682,
+                "title": "chore(deps): update docker.butakov.su/library/scenario-writer-backend docker tag to v0.0.166",
+                "body": "Patch update",
+                "draft": False,
+                "merge_base": "oldbase",
+                "html_url": "https://git.butakov.su/nevalions/kube-lvl47/pulls/682",
+                "head": {"ref": "renovate/scenario-writer-backend-0.x", "sha": "sha-stale-1", "repo": {"full_name": "nevalions/kube-lvl47"}},
+                "base": {"ref": "master", "repo": {"full_name": "nevalions/kube-lvl47"}},
+            }
+        ]
+        statuses = {
+            "sha-stale-1": [{"id": 1, "context": "security-pr / semgrep (pull_request)", "status": "success"}],
+            "sha-rebased-2": [{"id": 2, "context": "security-pr / semgrep (pull_request)", "status": "success"}],
+        }
+        files = {682: ["scenario-writer/overlays/prod/kustomization.yaml"]}
+
+        class _EmptyDiffClient(_FakeForgejoClient):
+            def get_pull_diff(self, repo: str, number: int, **kwargs):
+                return ""
+
+        created_beads: dict[str, BeadIssue] = {}
+        seq = [0]
+
+        def fake_create_bead(repo_root, title, **kwargs):
+            seq[0] += 1
+            bid = f"kube-r{seq[0]}"
+            issue = BeadIssue(
+                id=bid,
+                title=title,
+                status="open",
+                priority=kwargs.get("priority", 2),
+                repo="kube-lvl47",
+                repo_path=str(repo_root),
+            )
+            created_beads[bid] = issue
+            return issue
+
+        jev_stub = _StubJev(
+            {
+                "is_pure_dependency_pin_bump": 0.96,
+                "mentions_breaking_or_migration": 0.02,
+                "touches_stateful_or_auth_runtime": 0.02,
+                "has_unexplained_scope_changes": 0.02,
+            }
+        )
+        jev_router = FactoryJevRouter(
+            jev_client=jev_stub,
+            calibration_log=self.tmp_dir / "cal-empty.jsonl",
+            active_gates={"kube_alert_triage": False, "renovate_pr_safety": True},
+        )
+        watcher = KubeWatcher(
+            self.ledger,
+            jev_router=jev_router,
+            forgejo_client_factory=lambda _base: _EmptyDiffClient(pulls, statuses, files),
+            create_bead_fn=fake_create_bead,
+            list_open_beads_fn=lambda _r: (list(created_beads.values()), None),
+        )
+
+        r1 = watcher.tick(cfg_override=cfg, force=True, sources=("renovate",))
+        self.assertEqual(len(r1["created"]), 1)
+        self.assertFalse(r1["created"][0]["auto_labeled"])
+        self.assertNotIn("auto-factory", r1["created"][0]["labels"])
+
+        # Simulate closing the bead as a zero-diff duplicate while PR #682 remains open at the same head_sha.
+        created_beads.clear()
+        r2 = watcher.tick(cfg_override=cfg, force=True, sources=("renovate",))
+        self.assertEqual(r2["created"], [])
+        self.assertEqual(len(r2["updated"]), 1)
+        self.assertEqual(r2["updated"][0]["action"], "deduped")
+
+        # Pushing a new head_sha re-evaluates cleanly.
+        pulls[0]["head"]["sha"] = "sha-rebased-2"
+        r3 = watcher.tick(cfg_override=cfg, force=True, sources=("renovate",))
+        self.assertEqual(len(r3["created"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

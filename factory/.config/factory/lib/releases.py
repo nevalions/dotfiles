@@ -1279,7 +1279,9 @@ class ReleaseWatcher:
                 "last_notified_key": None,
             }
         elif rel.status == "deploy_failed":
-            next_status = "await_deploy_approval"
+            stage = rel.current_stage
+            is_auto = rel.deploy_mode == "auto_watch" or bool(stage and stage.get("auto_deploy"))
+            next_status = "watching_autodeploy" if is_auto else "await_deploy_approval"
             updates = {
                 "status": next_status,
                 "error_summary": None,
@@ -1592,7 +1594,20 @@ class ReleaseWatcher:
         overlay = str(stage.get("overlay") or "")
         images = [str(i) for i in (stage.get("images") or [])]
         tag = rel.tag or ""
-        marker_snippets = [f"auto-deploy: {overlay} {img}={tag}" for img in images]
+        marker_patterns = []
+        for img in images:
+            short = _image_short_name(img)
+            marker_patterns.append(
+                re.compile(
+                    rf"auto-deploy:\s+{re.escape(overlay)}\s+(?:[^\s=]*/)?{re.escape(short)}={re.escape(tag)}(?=\s|$)"
+                )
+            )
+            if img != short:
+                marker_patterns.append(
+                    re.compile(
+                        rf"auto-deploy:\s+{re.escape(overlay)}\s+{re.escape(img)}={re.escape(tag)}(?=\s|$)"
+                    )
+                )
 
         try:
             api_base, kube_slug = self._resolve_repo_api(kube_repo)
@@ -1609,7 +1624,7 @@ class ReleaseWatcher:
             body = str(pr.get("body") or "")
             title = str(pr.get("title") or "")
             hay = f"{title}\n{body}"
-            return any(snip in hay for snip in marker_snippets)
+            return any(pat.search(hay) for pat in marker_patterns)
 
         for pr in closed_prs:
             if pr.get("merged") and _matches(pr):
@@ -1637,6 +1652,17 @@ class ReleaseWatcher:
                     kube_pr_url=pr_url,
                     rollout_detail=f"Auto-deploy PR #{pr_num} open; waiting for merge",
                 )
+
+        kustomize_text, pin_sha = _read_overlay_kustomization(kube_repo, overlay, fetch_origin=True)
+        if _overlay_pins_match_tag(kustomize_text, images, tag) and pin_sha:
+            prev_pins = read_overlay_pins(kube_repo, overlay, images)
+            return self.ledger.update_release(
+                rel.release_id,
+                status="verifying_rollout",
+                kube_merge_sha=pin_sha,
+                previous_pins=prev_pins,
+                rollout_detail=f"Overlay already pinned at {tag} ({pin_sha[:10]}); verifying Flux rollout",
+            )
 
         if self._stage_elapsed_seconds(rel, ("release_stage_entered", "release_recheck")) > self.autodeploy_timeout:
             summary = f"Auto-deploy PR for {overlay} ({tag}) not merged within {int(self.autodeploy_timeout // 60)}m"
@@ -1939,8 +1965,13 @@ class ReleaseWatcher:
         }
         updated: list[ReleaseRecord] = []
         for rel in active:
-            if rel.status != "ci_failed":
+            if rel.status not in ("ci_failed", "deploy_failed"):
                 continue
+            eligible_superseder_statuses = (
+                {"deployed"}
+                if rel.status == "deploy_failed"
+                else green_statuses
+            )
             repo_root = Path(rel.repo_root) if rel.repo_root else Path("")
             base_branch = (rel.base_branch or "main").strip() or "main"
             superseder: ReleaseRecord | None = None
@@ -1953,7 +1984,10 @@ class ReleaseWatcher:
                     continue
                 if cand.created_at <= rel.created_at:
                     continue
-                if cand.status not in green_statuses and cand.ci_state != "success":
+                if rel.status == "deploy_failed":
+                    if cand.status not in eligible_superseder_statuses:
+                        continue
+                elif cand.status not in eligible_superseder_statuses and cand.ci_state != "success":
                     continue
                 if (
                     rel.repo_root

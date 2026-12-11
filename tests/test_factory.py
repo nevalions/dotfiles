@@ -6682,6 +6682,112 @@ apps:
             self.assertEqual(rel.status, "deployed")
             self.assertIsNotNone(rel.completed_at)
 
+    def test_autodeploy_matches_registry_prefixed_body_and_supersedes_deploy_failed(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-auto-pref-") as td:
+            base = Path(td)
+            _, repo, sha1 = self._init_repo(base, name="agent-school", with_ci=True, tag="v1.4.0")
+            subprocess.run(["git", "-C", str(repo), "commit", "--allow-empty", "-m", "v1.4.1"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "tag", "v1.4.1"], check=True, capture_output=True)
+            sha2 = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+            auto_yaml = """apps:
+  - image: docker.butakov.su/library/agent-school
+    overlay: agent-school/overlays/prod
+    cluster: bay
+    kustomization: agent-school
+    hold: false
+    track: describe
+"""
+            kube_repo = self._make_kube_repo(
+                base,
+                auto_deploy_yaml=auto_yaml,
+                overlays={
+                    "agent-school/overlays/prod": "images:\n  - name: docker.butakov.su/library/agent-school\n    newTag: v1.3.9\n",
+                },
+                init_git_origin=True,
+            )
+            targets_cfg = base / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps({"version": 1, "kube_repo": str(kube_repo), "targets": {}}),
+                encoding="utf-8",
+            )
+
+            kube_merge_sha = "5" * 40
+            fake_client = self._make_release_forgejo_client(
+                statuses=[
+                    {"state": "success", "statuses": [{"context": "CI / build (push)", "status": "success"}]},
+                ],
+                closed_pulls=[
+                    {
+                        "number": 901,
+                        "state": "closed",
+                        "merged": True,
+                        "title": "chore(agent-school): bump docker.butakov.su/library/agent-school v1.4.1",
+                        "body": "auto-deploy: agent-school/overlays/prod docker.butakov.su/library/agent-school=v1.4.1\n",
+                        "html_url": "https://git.butakov.su/nevalions/kube-lvl47/pulls/901",
+                        "merge_commit_sha": kube_merge_sha,
+                    }
+                ],
+            )
+            kubectl_runner = self._make_kubectl_runner(
+                [
+                    {
+                        "revision": f"master@sha1:{kube_merge_sha}",
+                        "ks_ready": "True",
+                        "workloads": [
+                            {
+                                "metadata": {"name": "agent-school", "generation": 4},
+                                "spec": {"replicas": 1},
+                                "status": {"observedGeneration": 4, "readyReplicas": 1, "updatedReplicas": 1},
+                            }
+                        ],
+                        "pods": [
+                            {
+                                "metadata": {"name": "agent-school-0"},
+                                "status": {"containerStatuses": [{"state": {"running": {"startedAt": "2026-12-10T10:00:00Z"}}}]},
+                            }
+                        ],
+                    }
+                ]
+            )
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = FakeHerdr()
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                config_path=targets_cfg,
+                kube_repo_override=kube_repo,
+                client_factory=lambda _api: fake_client,
+                kubectl_runner=kubectl_runner,
+                poll_interval=0.0,
+            )
+
+            rel1 = watcher.track_release(repo, sha1)
+            assert rel1 is not None
+            ledger.update_release(rel1.release_id, status="deploy_failed", error_summary="timeout")
+            rechecked = watcher.recheck_release(rel1.release_id)
+            self.assertEqual(rechecked.status, "watching_autodeploy")
+            ledger.update_release(rel1.release_id, status="deploy_failed", error_summary="timeout")
+
+            rel2 = watcher.track_release(repo, sha2)
+            assert rel2 is not None
+            rel2 = watcher.tick_release(rel2)
+            self.assertEqual(rel2.status, "watching_autodeploy")
+            rel2 = watcher.tick_release(rel2)
+            self.assertEqual(rel2.status, "verifying_rollout")
+            self.assertEqual(rel2.kube_pr_number, 901)
+            rel2 = watcher.tick_release(rel2)
+            self.assertEqual(rel2.status, "deployed")
+
+            watcher.tick_all(force=True)
+            rel1_after = ledger.get_release(rel1.release_id)
+            assert rel1_after is not None
+            self.assertEqual(rel1_after.status, "skipped")
+            self.assertIn("Superseded by newer green release", rel1_after.rollout_detail or "")
+
     def test_ledger_release_crud_and_controller_hook(self) -> None:
         from lib.releases import ReleaseWatcher
 
