@@ -14667,6 +14667,229 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
             self.assertEqual(ledger.get_lane(lane3.lane_id).status, "NEEDS_USER")
             self.assertTrue(wt3.exists())
 
+    def test_cold_ceo_launch_and_session_change_replay_remote_fleet_packets(self) -> None:
+        from lib.fleet import FleetConfig, deserialize_remote_snapshot
+
+        with tempfile.TemporaryDirectory(prefix="factory-ceo-fleet-replay-") as td:
+            base = Path(td)
+            db_path = base / "master.db"
+            master_cfg = FleetConfig(role="master", host_name="bay-claw")
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=db_path)
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=PROMPTS_DIR,
+                dry_run=False,
+                fleet_config=master_cfg,
+            )
+
+            snap_relayed = deserialize_remote_snapshot(
+                "archlinux",
+                {
+                    "host": "archlinux",
+                    "role": "worker",
+                    "lanes": [
+                        {
+                            "lane_id": "government-tenders-tenders-c6f",
+                            "issue_id": "tenders-c6f",
+                            "repo_name": "government-tenders",
+                            "repo_root": "/home/linroot/code/government-tenders",
+                            "stage": "plan",
+                            "status": "NEEDS_CEO",
+                            "ceo_wakes": 1,
+                            "last_ceo_wake_key": "blk:plan:1",
+                        }
+                    ],
+                    "releases": [],
+                    "open_alerts": [],
+                    "recent_events": [],
+                    "pending_ceo_packets": [
+                        {
+                            "event": "BLOCKED",
+                            "lane_id": "government-tenders-tenders-c6f",
+                            "stage": "plan",
+                            "failure": "Cross-repo prerequisite required",
+                            "wake_key": "blk:plan:1",
+                            "relayed_to_master": True,
+                        }
+                    ],
+                },
+            )
+
+            # 1. Earlier CEO session already saw the relayed packet (recorded in fleet_ceo_wake).
+            with mock.patch("lib.controller.collect_fleet_snapshots", return_value=[snap_relayed]):
+                ctl._poll_fleet_master(force=True)
+            self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+
+            # 2. Cold CEO launch replays remote pending packet even though earlier session saw it.
+            herdr.calls.clear()
+            with mock.patch("lib.controller.collect_fleet_snapshots", return_value=[snap_relayed]):
+                blocked, replayed = ctl._launch_ceo_in_pane("p-ceo", base / "ceo-settings.json", resume_session_id=None)
+            self.assertFalse(blocked)
+            self.assertEqual(replayed, ["archlinux:government-tenders-tenders-c6f"])
+            prompts = [c[1][1] for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(len(prompts), 1)
+            self.assertIn("government-tenders-tenders-c6f", prompts[0])
+            self.assertIn('"machine": "archlinux"', prompts[0])
+
+            # 3. Same CEO session is not re-prompted by _poll_fleet_master or a watch restart.
+            herdr.calls.clear()
+            with mock.patch("lib.controller.collect_fleet_snapshots", return_value=[snap_relayed]):
+                ctl._poll_fleet_master(force=True)
+            self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+
+            ctl_restarted = FactoryController(
+                ledger=FactoryLedger(db_path=db_path),
+                herdr=herdr,
+                prompts_dir=PROMPTS_DIR,
+                dry_run=False,
+                fleet_config=master_cfg,
+            )
+            with mock.patch("lib.controller.collect_fleet_snapshots", return_value=[snap_relayed]):
+                ctl_restarted._poll_fleet_master(force=True)
+            self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+
+            # 4. External CEO session change (e.g. manual /new) triggers a new epoch + replay.
+            old_sid = "11111111-1111-4111-8111-111111111111"
+            new_sid = "22222222-2222-4222-8222-222222222222"
+            ctl_restarted._write_hq_sessions({"ceo": old_sid})
+            ctl_restarted._fleet_snapshots = [snap_relayed]
+            ctl_restarted._record_agent_sessions(
+                [{"name": "ceo", "pane_id": "p-ceo", "agent_session": {"value": new_sid}}]
+            )
+            replayed_on_change = ctl_restarted._flush_pending_ceo_session_replay("idle")
+            self.assertEqual(replayed_on_change, ["archlinux:government-tenders-tenders-c6f"])
+            prompts_after = [c[1][1] for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(len(prompts_after), 1)
+            self.assertIn("government-tenders-tenders-c6f", prompts_after[0])
+
+    def test_remote_escalation_binding_reconciliation_and_needs_ceo_prereq_parking(self) -> None:
+        from lib.fleet import FleetConfig, deserialize_remote_snapshot
+
+        with tempfile.TemporaryDirectory(prefix="factory-remote-esc-") as td:
+            base = Path(td)
+            master_cfg = FleetConfig(role="master", host_name="bay-claw")
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "master.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=PROMPTS_DIR,
+                dry_run=False,
+                fleet_config=master_cfg,
+            )
+            snap_blocked = deserialize_remote_snapshot(
+                "archlinux",
+                {
+                    "host": "archlinux",
+                    "role": "worker",
+                    "lanes": [
+                        {
+                            "lane_id": "government-tenders-tenders-c6f",
+                            "issue_id": "tenders-c6f",
+                            "repo_name": "government-tenders",
+                            "repo_root": "/home/linroot/code/government-tenders",
+                            "stage": "plan",
+                            "status": "NEEDS_CEO",
+                        }
+                    ],
+                    "releases": [],
+                    "open_alerts": [],
+                    "recent_events": [],
+                    "pending_ceo_packets": [],
+                },
+            )
+            ctl._fleet_snapshots = [snap_blocked]
+            esc = ctl.record_escalation(
+                "Harbor onboarding needed",
+                body="Blocked on tenders-c6f harbor seed",
+                sound="request",
+            )
+            self.assertEqual(esc["lane_id"], "archlinux:government-tenders-tenders-c6f")
+            self.assertEqual(esc["alert"]["machine"], "archlinux")
+            self.assertEqual(esc["alert"]["issue_id"], "tenders-c6f")
+            self.assertEqual(esc["alert"]["repo"], "government-tenders")
+            self.assertEqual(len(ledger.list_alerts(open_only=True)), 1)
+
+            # Once the remote worker parks/cancels or advances the lane, Master resolves the alert.
+            snap_cancelled = deserialize_remote_snapshot(
+                "archlinux",
+                {
+                    "host": "archlinux",
+                    "role": "worker",
+                    "lanes": [
+                        {
+                            "lane_id": "government-tenders-tenders-c6f",
+                            "issue_id": "tenders-c6f",
+                            "repo_name": "government-tenders",
+                            "repo_root": "/home/linroot/code/government-tenders",
+                            "stage": "plan",
+                            "status": "CANCELLED",
+                        }
+                    ],
+                    "releases": [],
+                    "open_alerts": [],
+                    "recent_events": [],
+                    "pending_ceo_packets": [],
+                },
+            )
+            with mock.patch("lib.controller.collect_fleet_snapshots", return_value=[snap_cancelled]):
+                ctl._poll_fleet_master(force=True)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            # Worker-side 0-diff plan lane stuck in NEEDS_CEO with ceo_wakes>=1 also auto-parks after threshold.
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            repo.mkdir(parents=True, exist_ok=True)
+            for git_args in (
+                ["init", "-b", "main"],
+                ["config", "user.email", "t@example.com"],
+                ["config", "user.name", "T"],
+            ):
+                subprocess.run(["git", *git_args], cwd=str(repo), check=True, capture_output=True)
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+            worker_ledger = FactoryLedger(db_path=base / "worker.db")
+            worker_ctl = FactoryController(
+                ledger=worker_ledger,
+                herdr=FakeHerdr(),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane = worker_ctl.spawn(
+                repo,
+                "tenders-c6f",
+                title="Remote prereq",
+                requested_mode="commit-only",
+                worktree_base_dir=wt_dir,
+                use_herdr_worktree=False,
+            )
+            write_json(
+                factory_dir(lane.worktree_path) / "blocker.json",
+                {
+                    "goal": "tenders-c6f",
+                    "stage": "plan",
+                    "files_changed": [],
+                    "failure": "Cross-repo prerequisite required",
+                    "needs_human": False,
+                },
+            )
+            worker_ledger.update_lane(
+                lane.lane_id,
+                stage="plan",
+                status="NEEDS_CEO",
+                ceo_wakes=1,
+                blocker_summary="Cross-repo prerequisite required",
+            )
+            with worker_ledger._connect() as conn:
+                conn.execute("UPDATE lanes SET updated_at = ? WHERE lane_id = ?", (time.time() - 600.0, lane.lane_id))
+            worker_ctl.process_all()
+            parked = worker_ledger.get_lane(lane.lane_id)
+            self.assertEqual(parked.status, "CANCELLED")
+            self.assertEqual(parked.failure_category, "prerequisite_parked")
+
 
 if __name__ == "__main__":
     unittest.main()

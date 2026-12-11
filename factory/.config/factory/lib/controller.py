@@ -65,6 +65,7 @@ from .fleet import (
     resolve_fleet_max_lanes,
     resolve_max_lanes,
     run_remote_factory_json,
+    split_machine_key,
     sync_master_fleet_config,
 )
 from .wiki_hub import (
@@ -933,15 +934,12 @@ class FactoryController:
         self._last_ceo_status: str | None = None
         self._ceo_settled_at: float | None = None
         self._ignore_next_ceo_reply_clear: bool = False
+        self._pending_ceo_session_replay: tuple[str, str] | None = None
         self._fleet_last_poll: float = 0.0
         self._fleet_snapshots: list[RemoteHostSnapshot] = []
         self._wiki_last_sync: float = 0.0
         self._wiki_last_relay: float = 0.0
-        self._relayed_fleet_wake_keys: set[str] = {
-            str(ev.payload["wake_key"])
-            for ev in self.ledger.list_events(kind="fleet_ceo_wake")
-            if isinstance(ev.payload, dict) and ev.payload.get("wake_key")
-        }
+        self._relayed_fleet_wake_keys: set[str] = self._load_relayed_fleet_wake_keys()
         self._fleet_revive_cooldown: dict[str, float] = {}
         self._proactive_last_tick: float = 0.0
         self._last_collected_agents: list[dict[str, Any]] = []
@@ -1254,6 +1252,101 @@ class FactoryController:
             pass
         return hq_ws, ceo_ws
 
+    @staticmethod
+    def _fleet_wake_key(machine: str, pkt: Mapping[str, Any]) -> str:
+        lane_id = str(pkt.get("lane_id") or "")
+        event_name = str(pkt.get("event") or "")
+        stage = str(pkt.get("stage") or "")
+        remote_wake = str(pkt.get("wake_key") or "")
+        wake_key = f"fleet:{machine}:{lane_id}:{event_name}:{stage}"
+        if remote_wake:
+            wake_key += f":{remote_wake}"
+        return wake_key
+
+    @staticmethod
+    def _clean_ceo_packet(pkt: Mapping[str, Any], *, machine: str | None = None) -> dict[str, Any]:
+        cleaned = {k: v for k, v in pkt.items() if k not in ("wake_key", "relayed_to_master")}
+        if machine:
+            cleaned.setdefault("machine", machine)
+        return cleaned
+
+    def _load_relayed_fleet_wake_keys(self) -> set[str]:
+        epoch_events = self.ledger.list_events(kind="ceo_session_epoch")
+        epoch_id = max((int(ev.id or 0) for ev in epoch_events), default=0)
+        return {
+            str(ev.payload["wake_key"])
+            for ev in self.ledger.list_events(kind="fleet_ceo_wake")
+            if int(ev.id or 0) > epoch_id
+            and isinstance(ev.payload, dict)
+            and ev.payload.get("wake_key")
+        }
+
+    def _record_ceo_session_epoch(
+        self,
+        *,
+        reason: str,
+        session_id: str | None = None,
+        prev_session_id: str | None = None,
+    ) -> None:
+        self._relayed_fleet_wake_keys.clear()
+        payload: dict[str, Any] = {"reason": reason}
+        if session_id:
+            payload["session_id"] = session_id
+        if prev_session_id:
+            payload["prev_session_id"] = prev_session_id
+        self.ledger.record_event("ceo_session_epoch", payload)
+
+    def _record_fleet_ceo_wake(
+        self,
+        wake_key: str,
+        *,
+        machine: str,
+        packet: Mapping[str, Any],
+        relayed_to_master: bool = False,
+    ) -> None:
+        self._relayed_fleet_wake_keys.add(wake_key)
+        payload: dict[str, Any] = {
+            "machine": machine,
+            "wake_key": wake_key,
+            "packet": dict(packet),
+        }
+        if relayed_to_master:
+            payload["relayed_to_master"] = True
+        self.ledger.record_event("fleet_ceo_wake", payload)
+
+    def _collect_fleet_pending_ceo_packets(
+        self,
+        *,
+        snapshots: Sequence[RemoteHostSnapshot] | None = None,
+        include_already_relayed: bool = True,
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        """Collect pending CEO packets across reachable fleet snapshots for Master HQ."""
+        if not self.fleet_config.is_master():
+            return []
+        snaps = list(snapshots) if snapshots is not None else list(self._fleet_snapshots)
+        if not snaps and not self.dry_run and not getattr(self.herdr, "dry_run", False):
+            try:
+                poll_cfg = replace(self.fleet_config, poll_timeout_s=min(float(self.fleet_config.poll_timeout_s), 10.0))
+                snaps = collect_fleet_snapshots(
+                    poll_cfg,
+                    include_beads=False,
+                    include_skills=False,
+                    hc_binary=self.herdr.hc_binary,
+                )
+            except Exception:
+                snaps = []
+        out: list[tuple[str, str, dict[str, Any]]] = []
+        for snap in snaps:
+            if not snap.ok:
+                continue
+            for pkt in snap.pending_ceo_packets:
+                wake_key = self._fleet_wake_key(snap.machine, pkt)
+                if not include_already_relayed and wake_key in self._relayed_fleet_wake_keys:
+                    continue
+                cleaned = self._clean_ceo_packet(pkt, machine=snap.machine)
+                out.append((wake_key, snap.machine, cleaned))
+        return out
+
     def _collect_pending_ceo_packets(self) -> list[dict[str, Any]]:
         packets: list[dict[str, Any]] = []
         for lane in self.ledger.list_lanes(active_only=False):
@@ -1478,7 +1571,10 @@ class FactoryController:
             if is_singleton:
                 if hq_sessions is None:
                     hq_sessions = self._read_hq_sessions()
-                if hq_sessions.get(name) != sid:
+                prev_sid = hq_sessions.get(name)
+                if prev_sid != sid:
+                    if name == "ceo" and prev_sid and not self.fleet_config.is_worker():
+                        self._pending_ceo_session_replay = (sid, prev_sid)
                     hq_sessions[name] = sid
                     hq_dirty = True
             elif lane_role is not None:
@@ -1574,13 +1670,23 @@ class FactoryController:
                 raise
         replayed_lanes: list[str] = []
         if not ceo_blocked:
+            if not resumed:
+                sessions = self._read_hq_sessions()
+                if "ceo" in sessions:
+                    del sessions["ceo"]
+                    self._write_hq_sessions(sessions)
+                self._pending_ceo_session_replay = None
+                self._record_ceo_session_epoch(reason="launch_cold")
             pending_packets = self._collect_pending_ceo_packets()
-            if pending_packets:
-                replayed_lanes = [str(p["lane_id"]) for p in pending_packets]
-                clean_packets = [
-                    {k: v for k, v in p.items() if k not in ("wake_key", "relayed_to_master")}
-                    for p in pending_packets
-                ]
+            fleet_pairs = self._collect_fleet_pending_ceo_packets(include_already_relayed=not resumed)
+            clean_packets = [self._clean_ceo_packet(p) for p in pending_packets]
+            replayed_lanes = [str(p["lane_id"]) for p in pending_packets]
+            for wake_key, machine, fpkt in fleet_pairs:
+                clean_packets.append(fpkt)
+                raw_lid = str(fpkt.get("lane_id") or "")
+                replayed_lanes.append(qualify_machine_key(machine, raw_lid) if raw_lid else machine)
+                self._record_fleet_ceo_wake(wake_key, machine=machine, packet=fpkt)
+            if clean_packets:
                 events_blob = "\n".join(
                     f"FACTORY_EVENT {json.dumps(p, ensure_ascii=False, sort_keys=True)}"
                     for p in clean_packets
@@ -1589,14 +1695,54 @@ class FactoryController:
                     f"Load role instructions from {ceo_prompt}. "
                     f"Process these pending factory events immediately:\n{events_blob}"
                 )
+                self._ignore_next_ceo_reply_clear = True
                 self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
             elif not resumed:
                 startup_prompt = (
                     f"Load role instructions from {ceo_prompt}. "
                     "Stay idle until factory-ctl sends a BLOCKED, STALE, CONFLICT, or DONE packet."
                 )
+                self._ignore_next_ceo_reply_clear = True
                 self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
         return ceo_blocked, replayed_lanes
+
+    def _flush_pending_ceo_session_replay(self, ceo_status: str | None) -> list[str]:
+        if self._pending_ceo_session_replay is None or ceo_status == "blocked":
+            return []
+        if self.fleet_config.is_worker():
+            self._pending_ceo_session_replay = None
+            return []
+        new_sid, prev_sid = self._pending_ceo_session_replay
+        self._pending_ceo_session_replay = None
+        self._record_ceo_session_epoch(
+            reason="session_changed",
+            session_id=new_sid,
+            prev_session_id=prev_sid,
+        )
+        pending_packets = self._collect_pending_ceo_packets()
+        fleet_pairs = self._collect_fleet_pending_ceo_packets(
+            snapshots=self._fleet_snapshots or None,
+            include_already_relayed=True,
+        )
+        clean_packets = [self._clean_ceo_packet(p) for p in pending_packets]
+        replayed_lanes = [str(p["lane_id"]) for p in pending_packets]
+        for wake_key, machine, fpkt in fleet_pairs:
+            clean_packets.append(fpkt)
+            raw_lid = str(fpkt.get("lane_id") or "")
+            replayed_lanes.append(qualify_machine_key(machine, raw_lid) if raw_lid else machine)
+            self._record_fleet_ceo_wake(wake_key, machine=machine, packet=fpkt)
+        if clean_packets:
+            events_blob = "\n".join(
+                f"FACTORY_EVENT {json.dumps(p, ensure_ascii=False, sort_keys=True)}"
+                for p in clean_packets
+            )
+            prompt = f"Process these pending factory events immediately:\n{events_blob}"
+            try:
+                self._ignore_next_ceo_reply_clear = True
+                self.herdr.agent_prompt("ceo", prompt, wait=False)
+            except Exception:
+                pass
+        return replayed_lanes
 
     def _hq_command(self, subcmd: str) -> str:
         default_db = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "factory/state.db"
@@ -3541,7 +3687,14 @@ class FactoryController:
             if pid
         )
         blocker = read_json(fdir / "blocker.json")
-        if lane.stage == "plan" and lane.status == "NEEDS_USER" and not any_working_pane:
+        if (
+            lane.stage == "plan"
+            and not any_working_pane
+            and (
+                lane.status == "NEEDS_USER"
+                or (lane.status == "NEEDS_CEO" and lane.ceo_wakes >= 1)
+            )
+        ):
             parked = self._maybe_park_prerequisite_plan_lane(lane, fdir=fdir, blocker=blocker)
             if parked is not None:
                 return parked
@@ -6634,6 +6787,52 @@ class FactoryController:
         if ceo_status is not None:
             self._last_ceo_status = ceo_status
 
+    def _find_remote_lane_for_escalation(
+        self,
+        *,
+        target: str | None,
+        haystack: str,
+    ) -> tuple[str, LaneRecord] | None:
+        if not self.fleet_config.is_master():
+            return None
+        snaps = list(self._fleet_snapshots)
+        if not snaps and not self.dry_run and not getattr(self.herdr, "dry_run", False):
+            try:
+                poll_cfg = replace(self.fleet_config, poll_timeout_s=min(float(self.fleet_config.poll_timeout_s), 5.0))
+                snaps = collect_fleet_snapshots(
+                    poll_cfg,
+                    include_beads=False,
+                    include_skills=False,
+                    hc_binary=self.herdr.hc_binary,
+                )
+            except Exception:
+                snaps = []
+        remote_lanes: list[tuple[str, LaneRecord]] = []
+        for snap in snaps:
+            if not snap.ok:
+                continue
+            for rlane in snap.lanes:
+                if rlane.status not in ("DONE", "CLEANED", "CANCELLED") or is_cleanup_hold(rlane):
+                    remote_lanes.append((snap.machine, rlane))
+        if target:
+            for snap_machine, rlane in remote_lanes:
+                _, raw_id = split_machine_key(rlane.lane_id)
+                if target in (rlane.lane_id, raw_id, rlane.issue_id):
+                    return (snap_machine, rlane)
+            return None
+        matches: list[tuple[str, LaneRecord]] = []
+        for snap_machine, rlane in remote_lanes:
+            _, raw_id = split_machine_key(rlane.lane_id)
+            tokens = [tok for tok in (rlane.lane_id, raw_id, rlane.issue_id) if tok]
+            if any(
+                re.search(rf"(?<![A-Za-z0-9_-]){re.escape(tok)}(?![A-Za-z0-9_-])", haystack)
+                for tok in tokens
+            ):
+                matches.append((snap_machine, rlane))
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
     def record_escalation(
         self,
         title: str,
@@ -6651,7 +6850,9 @@ class FactoryController:
         """Record a human-attention alert, optionally binding and escalating a matching active lane."""
         active_lanes = self.ledger.list_lanes(active_only=True)
         matched_lane: LaneRecord | None = None
+        matched_remote: tuple[str, LaneRecord] | None = None
         resolved_lane_id: str | None = None
+        haystack = f"{title}\n{body or ''}"
 
         if lane_id is not None and lane_id.strip():
             target = lane_id.strip()
@@ -6666,9 +6867,9 @@ class FactoryController:
                     matched_lane = found
                     resolved_lane_id = found.lane_id
                 else:
-                    resolved_lane_id = target
+                    matched_remote = self._find_remote_lane_for_escalation(target=target, haystack=haystack)
+                    resolved_lane_id = matched_remote[1].lane_id if matched_remote is not None else target
         else:
-            haystack = f"{title}\n{body or ''}"
             candidates: list[LaneRecord] = []
             for lane in active_lanes:
                 tokens = [tok for tok in (lane.lane_id, lane.issue_id) if tok]
@@ -6680,11 +6881,32 @@ class FactoryController:
             if len(candidates) == 1:
                 matched_lane = candidates[0]
                 resolved_lane_id = matched_lane.lane_id
+            elif not candidates:
+                matched_remote = self._find_remote_lane_for_escalation(target=None, haystack=haystack)
+                if matched_remote is not None:
+                    resolved_lane_id = matched_remote[1].lane_id
 
         parsed_issue, parsed_repo = self.ledger._parse_alert_bead_ref(body)
-        eff_issue = (issue_id or parsed_issue or (matched_lane.issue_id if matched_lane is not None else "")).strip()
-        eff_repo = (repo or parsed_repo or (matched_lane.repo_name if matched_lane is not None else "")).strip()
-        eff_repo_path = (repo_path or (matched_lane.repo_root if matched_lane is not None else "")).strip()
+        remote_lane_obj = matched_remote[1] if matched_remote is not None else None
+        if matched_remote is not None and not machine:
+            machine = matched_remote[0]
+        eff_issue = (
+            issue_id
+            or parsed_issue
+            or (matched_lane.issue_id if matched_lane is not None else "")
+            or (remote_lane_obj.issue_id if remote_lane_obj is not None else "")
+        ).strip()
+        eff_repo = (
+            repo
+            or parsed_repo
+            or (matched_lane.repo_name if matched_lane is not None else "")
+            or (remote_lane_obj.repo_name if remote_lane_obj is not None else "")
+        ).strip()
+        eff_repo_path = (
+            repo_path
+            or (matched_lane.repo_root if matched_lane is not None else "")
+            or (remote_lane_obj.repo_root if remote_lane_obj is not None else "")
+        ).strip()
         if eff_issue and not eff_repo_path:
             try:
                 for kw_item in self.ledger.list_kube_watch_items(status="open"):
@@ -6794,6 +7016,52 @@ class FactoryController:
             "all_open": all_open,
         }
 
+    def _reconcile_remote_lane_alerts(self, snapshots: Sequence[RemoteHostSnapshot]) -> int:
+        open_alerts = self.ledger.list_alerts(open_only=True)
+        if not open_alerts:
+            return 0
+        raw_counts: dict[str, int] = {}
+        per_machine: dict[str, tuple[dict[str, LaneRecord], dict[str, LaneRecord]]] = {}
+        for snap in snapshots:
+            if not snap.ok:
+                continue
+            qual_map: dict[str, LaneRecord] = {}
+            raw_map: dict[str, LaneRecord] = {}
+            for rlane in snap.lanes:
+                qual_map[rlane.lane_id] = rlane
+                _, raw_id = split_machine_key(rlane.lane_id)
+                raw_map[raw_id] = rlane
+                raw_counts[raw_id] = raw_counts.get(raw_id, 0) + 1
+            per_machine[snap.machine] = (qual_map, raw_map)
+
+        resolved = 0
+        for al in open_alerts:
+            if not al.lane_id or al.source in LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES or al.source == "await_intake":
+                continue
+            matched: LaneRecord | None = None
+            if al.machine and al.machine in per_machine:
+                qual_map, raw_map = per_machine[al.machine]
+                matched = qual_map.get(al.lane_id) or raw_map.get(al.lane_id)
+            else:
+                for qual_map, raw_map in per_machine.values():
+                    if al.lane_id in qual_map:
+                        matched = qual_map[al.lane_id]
+                        break
+                    if not al.machine and raw_counts.get(al.lane_id) == 1 and al.lane_id in raw_map:
+                        matched = raw_map[al.lane_id]
+                        break
+            if matched is None:
+                continue
+            progressed = matched.status in ("RUN", "CLEANED", "CANCELLED") or (
+                matched.status == "DONE" and not is_cleanup_hold(matched) and al.source != "cleanup_hold"
+            )
+            if progressed:
+                resolved += self.ledger.resolve_alerts(
+                    alert_id=al.alert_id,
+                    resolved_by="remote_lane_progress",
+                )
+        return resolved
+
     def _poll_fleet_master(self, *, force: bool = False) -> list[RemoteHostSnapshot]:
         self._refresh_fleet_config()
         if self.dry_run or not self.fleet_config.is_master():
@@ -6812,6 +7080,7 @@ class FactoryController:
             return self._fleet_snapshots
         self._fleet_snapshots = snapshots
         self._persist_master_fleet_discovery(snapshots)
+        self._reconcile_remote_lane_alerts(snapshots)
         for snap in snapshots:
             if not snap.ok:
                 continue
@@ -6841,46 +7110,35 @@ class FactoryController:
                     )
                 except Exception:
                     pass
-            for pkt in snap.pending_ceo_packets:
-                lane_id = str(pkt.get("lane_id") or "")
-                event_name = str(pkt.get("event") or "")
-                stage = str(pkt.get("stage") or "")
-                remote_wake = str(pkt.get("wake_key") or "")
-                wake_key = f"fleet:{snap.machine}:{lane_id}:{event_name}:{stage}"
-                if remote_wake:
-                    wake_key += f":{remote_wake}"
-                if wake_key in self._relayed_fleet_wake_keys:
-                    continue
-                enriched = dict(pkt)
-                enriched.pop("wake_key", None)
-                relayed_to_master = bool(enriched.pop("relayed_to_master", False))
-                enriched.setdefault("machine", snap.machine)
-                if relayed_to_master:
-                    self._relayed_fleet_wake_keys.add(wake_key)
-                    self.ledger.record_event(
-                        "fleet_ceo_wake",
-                        {
-                            "machine": snap.machine,
-                            "wake_key": wake_key,
-                            "packet": enriched,
-                            "relayed_to_master": True,
-                        },
-                    )
-                    continue
-                try:
-                    self._ignore_next_ceo_reply_clear = True
-                    self.herdr.agent_prompt(
-                        "ceo",
-                        f"FACTORY_EVENT {json.dumps(enriched, ensure_ascii=False, sort_keys=True)}",
-                        wait=False,
-                    )
-                    self._relayed_fleet_wake_keys.add(wake_key)
-                    self.ledger.record_event(
-                        "fleet_ceo_wake",
-                        {"machine": snap.machine, "wake_key": wake_key, "packet": enriched},
-                    )
-                except Exception:
-                    pass
+            if self._pending_ceo_session_replay is None:
+                for pkt in snap.pending_ceo_packets:
+                    wake_key = self._fleet_wake_key(snap.machine, pkt)
+                    if wake_key in self._relayed_fleet_wake_keys:
+                        continue
+                    relayed_to_master = bool(pkt.get("relayed_to_master"))
+                    enriched = self._clean_ceo_packet(pkt, machine=snap.machine)
+                    if relayed_to_master:
+                        self._record_fleet_ceo_wake(
+                            wake_key,
+                            machine=snap.machine,
+                            packet=enriched,
+                            relayed_to_master=True,
+                        )
+                        continue
+                    try:
+                        self._ignore_next_ceo_reply_clear = True
+                        self.herdr.agent_prompt(
+                            "ceo",
+                            f"FACTORY_EVENT {json.dumps(enriched, ensure_ascii=False, sort_keys=True)}",
+                            wait=False,
+                        )
+                        self._record_fleet_ceo_wake(
+                            wake_key,
+                            machine=snap.machine,
+                            packet=enriched,
+                        )
+                    except Exception:
+                        pass
             for raw_delta in snap.pending_wiki_deltas:
                 try:
                     payload = raw_delta.get("payload") if isinstance(raw_delta.get("payload"), dict) else raw_delta
@@ -6934,8 +7192,10 @@ class FactoryController:
         fdir: Path,
         blocker: Any,
     ) -> LaneRecord | None:
-        """Auto-park 0-diff `plan` lanes stuck in `NEEDS_USER` on external/cross-repo prerequisites."""
-        if lane.stage != "plan" or lane.status != "NEEDS_USER":
+        """Auto-park 0-diff `plan` lanes stuck in `NEEDS_USER` or stale `NEEDS_CEO` on external/cross-repo prerequisites."""
+        if lane.stage != "plan" or (
+            lane.status != "NEEDS_USER" and not (lane.status == "NEEDS_CEO" and lane.ceo_wakes >= 1)
+        ):
             return None
         blocker_doc = blocker if isinstance(blocker, Mapping) else {}
         files_changed = blocker_doc.get("files_changed")
@@ -7210,6 +7470,11 @@ class FactoryController:
             pass
         if not self.dry_run and self.fleet_config.is_master():
             self._poll_fleet_master()
+        if not self.dry_run:
+            try:
+                self._flush_pending_ceo_session_replay(ceo_status)
+            except Exception:
+                pass
         if not self.dry_run:
             try:
                 self.tick_wiki_hub()
