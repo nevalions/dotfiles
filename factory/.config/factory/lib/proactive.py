@@ -669,6 +669,13 @@ def evaluate_proactive_tick(
         active_issue_keys.add((ln.machine or "", ln.issue_id))
         active_issue_ids.add(ln.issue_id)
 
+    terminal_issue_keys: set[tuple[str, str, str]] = set()
+    for ln in lanes:
+        if ln.status in TERMINAL_LANE_STATUSES and ln.issue_id:
+            ln_mach = (ln.machine or "").strip()
+            ln_repo = canonical_repo_name(ln.repo_name, ln.repo_root, ln_mach)
+            terminal_issue_keys.add((ln_mach, ln_repo, ln.issue_id))
+
     triage_by_key: dict[str, ProactiveTriageRecord] = {}
     for rec in triage_records:
         tkey = canonical_dedupe_key(rec.dedupe_key, repo=rec.repo, issue_id=rec.issue_id)
@@ -680,6 +687,7 @@ def evaluate_proactive_tick(
 
     recent_proposed_keys: set[str] = set()
     recent_spawned_keys: set[str] = set()
+    recent_failed_spawn_keys: set[str] = set()
     recent_release_alert_keys: set[str] = set()
     escalated_proposal_keys: set[str] = {
         canonical_dedupe_key(p.dedupe_key, repo=p.repo, issue_id=p.issue_id)
@@ -701,6 +709,8 @@ def evaluate_proactive_tick(
             recent_proposed_keys.add(key)
         elif ev.kind == "proactive_spawn":
             recent_spawned_keys.add(key)
+        elif ev.kind == "proactive_spawn_failed":
+            recent_failed_spawn_keys.add(key)
         elif ev.kind == "proactive_release_alert":
             recent_release_alert_keys.add(key)
 
@@ -745,6 +755,10 @@ def evaluate_proactive_tick(
                     repo=worker_cand.repo,
                     repo_path=worker_cand.repo_path,
                 )
+        cand_mach = (cand.machine or "").strip()
+        cand_repo = canonical_repo_name(cand.repo, cand.repo_path, cand_mach)
+        if (cand_mach, cand_repo, cand.issue_id) in terminal_issue_keys:
+            continue
         dkey = cand.dedupe_key()
         if dkey in seen_keys:
             continue
@@ -782,7 +796,7 @@ def evaluate_proactive_tick(
             if len(spawn_actions) >= effective_slots:
                 break
             dkey = cand.dedupe_key()
-            if dkey in recent_spawned_keys:
+            if dkey in recent_spawned_keys or dkey in recent_failed_spawn_keys:
                 continue
             cand_is_local = not (cand.machine or "").strip()
             if cand_is_local and not allow_local_spawn:
@@ -1406,6 +1420,18 @@ def execute_proactive_plan(
             )
         except Exception as exc:
             errors.append(f"spawn {cand.dedupe_key()}: {exc}")
+            if not dry_run:
+                ledger.record_event(
+                    "proactive_spawn_failed",
+                    {
+                        "dedupe_key": cand.dedupe_key(),
+                        "issue_id": cand.issue_id,
+                        "repo": cand.repo,
+                        "machine": target_machine or "local",
+                        "execution_mode": plan.execution_mode,
+                        "error": str(exc),
+                    },
+                )
 
     proposed: list[dict[str, Any]] = []
     if plan.proposals or plan.release_alerts:

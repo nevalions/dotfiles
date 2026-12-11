@@ -4943,6 +4943,115 @@ class TestMasterFleetPersistence(unittest.TestCase):
         )
         self.assertEqual(plan.spawn_actions, ())
 
+    def test_proactive_skips_terminal_lanes_and_cools_down_spawn_failures(self) -> None:
+        from lib.ledger import LaneRecord
+
+        cfg = ProactiveConfig(
+            enabled=True,
+            mode="propose_and_labeled",
+            allow_repos=("kube-lvl47", "xls-bridge"),
+            max_auto_lanes=2,
+            cooldown_seconds=3600.0,
+        )
+        c_cancelled = ProactiveCandidate(
+            issue_id="xlsb-bl9",
+            title="Previously cancelled prerequisite",
+            priority=1,
+            status="open",
+            repo="xls-bridge",
+            repo_path="/home/linroot/code/xls-bridge",
+            labels=("auto-factory",),
+        )
+        c_fresh = ProactiveCandidate(
+            issue_id="kube-fresh1",
+            title="Fresh auto-factory work",
+            priority=2,
+            status="open",
+            repo="kube-lvl47",
+            repo_path="/home/linroot/code/kube-lvl47",
+            labels=("auto-factory",),
+        )
+        cancelled_lane = LaneRecord(
+            lane_id="xls-bridge-xlsb-bl9",
+            issue_id="xlsb-bl9",
+            repo_root="/home/linroot/code/xls-bridge",
+            repo_name="xls-bridge",
+            worktree_path="/tmp/wt-xlsb-bl9",
+            branch="factory/xlsb-bl9",
+            base_branch="main",
+            base_sha="abc",
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+            workspace_id=None,
+            orch_pane=None,
+            brain_pane=None,
+            build_pane=None,
+            pi_run_id=None,
+            stage="plan",
+            status="CANCELLED",
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha=None,
+            last_ceo_wake_key=None,
+            blocker_summary="Prerequisite parked",
+            failure_category="prerequisite_parked",
+            created_at=100.0,
+            updated_at=200.0,
+            completed_at=200.0,
+        )
+        expired_triage = [
+            ProactiveTriageRecord(
+                dedupe_key="xls-bridge:xlsb-bl9",
+                issue_id="xlsb-bl9",
+                repo="xls-bridge",
+                machine="",
+                verdict="easy_fix",
+                reason="Re-triaged after snooze",
+                evidence="xlsb-bl9",
+                bead_updated_at="",
+                triaged_at=300.0,
+                snooze_until=400.0,
+            ),
+        ]
+
+        plan = evaluate_proactive_tick(
+            cfg,
+            candidates=[c_cancelled, c_fresh],
+            lanes=[cancelled_lane],
+            triage_records=expired_triage,
+            now=500.0,
+        )
+        self.assertEqual([c.issue_id for c in plan.spawn_actions], ["kube-fresh1"])
+        self.assertEqual(plan.proposals, ())
+
+        # Spawn failures record proactive_spawn_failed and cool down on subsequent ticks.
+        ledger = FactoryLedger(db_path=self.tmp_path / "spawn-fail-cooldown.db")
+        fail_plan = evaluate_proactive_tick(cfg, candidates=[c_fresh], lanes=[], now=500.0)
+        res = execute_proactive_plan(
+            fail_plan,
+            ledger=ledger,
+            spawn_local_fn=lambda _rp, _iid: (_ for _ in ()).throw(RuntimeError("boom")),
+            now=500.0,
+        )
+        self.assertEqual(len(res["errors"]), 1)
+        fail_events = ledger.list_events(kind="proactive_spawn_failed")
+        self.assertEqual(len(fail_events), 1)
+
+        plan_after = evaluate_proactive_tick(
+            cfg,
+            candidates=[c_fresh],
+            lanes=[],
+            recent_events=ledger.list_events(),
+            now=500.0,
+        )
+        self.assertEqual(plan_after.spawn_actions, ())
+
 
 if __name__ == "__main__":
     unittest.main()
