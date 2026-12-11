@@ -19,8 +19,31 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 PI_AGENT = ROOT / 'pi/.pi/agent'
 DIR = PI_AGENT / 'honcho-cli'
-sys.path.insert(0, str(DIR))
-import broker
+def _load_honcho_cli_modules():
+    """Load pi honcho-cli modules without leaking gateway/launch/broker into sys.modules."""
+    names = ('gateway', 'broker', 'launch')
+    saved_modules = {name: sys.modules.pop(name, None) for name in names}
+    saved_path = list(sys.path)
+    sys.path.insert(0, str(DIR))
+    try:
+        loaded = {}
+        for name in names:
+            spec = importlib.util.spec_from_file_location(name, DIR / f'{name}.py')
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+            loaded[name] = module
+        return loaded['gateway'], loaded['broker'], loaded['launch']
+    finally:
+        sys.path[:] = saved_path
+        for name, prev in saved_modules.items():
+            if prev is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = prev
+
+
+gateway, broker, launch = _load_honcho_cli_modules()
 
 SAMPLE_SUBAGENT_INDEX = (
     'import { spawn } from "node:child_process";\n'
@@ -87,7 +110,6 @@ def load_prepare_subagent():
 
 class BrokerTests(unittest.TestCase):
     def test_automatic_targets(self):
-        import launch
         for repo in ('kube-lvl47', 'agent-ui', 'ansible', 'statsboard--statsboards-backend'):
             routes = [repo, 'project-example', 'code-wide']
             self.assertEqual(launch.choose(routes, None), repo)
@@ -142,7 +164,6 @@ class BrokerTests(unittest.TestCase):
 
     def test_relay_disconnect_closes_remote_session(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        import gateway
 
         deletes = []
         active = set()
@@ -233,7 +254,6 @@ class BrokerTests(unittest.TestCase):
 
     def test_malformed_upstream_append_correlated_does_not_drop_broker(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        import gateway
 
         scope = dict(workspace_id='w', peer_id='pi-coordinator', target_peer_id='kube-lvl47', session_id='test', task='test')
         evidence = dict(candidate='rev', checks='pass', verification='review', conclusion='verified')
@@ -470,8 +490,6 @@ class LauncherTests(unittest.TestCase):
             os.close(master)
 
     def restore_baseline(self, argv):
-        import launch
-
         version_file = self.agent / 'install/current-version'
         version_file.unlink(missing_ok=True)
         version_file.write_text('1.6.0\n')
@@ -571,8 +589,6 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(cr_data, lf_data)
 
     def test_real_pi_team_invocation_and_selectors_accepted(self):
-        import launch
-
         argv = self.capture_pi_team_argv()
         self.assertEqual(argv[4], '--append-system-prompt')
         self.assertTrue(argv[5].endswith('/bin/../team/workflow.md'))
@@ -634,8 +650,6 @@ class LauncherTests(unittest.TestCase):
             (self.agent / 'install/current-version').write_text('1.6.0\n')
 
     def test_tampered_variants_rejected_without_creating_or_repairing_cache(self):
-        import launch
-
         argv = self.capture_pi_team_argv()
         dest = Path(argv[1])
         expected = dest.read_bytes()
@@ -861,8 +875,6 @@ class LauncherTests(unittest.TestCase):
 
     def test_run_coordinator_waits_for_ordinary_relay_close_within_timeout(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        import gateway
-        import launch
 
         scope = dict(workspace_id='w', peer_id='pi-coordinator', target_peer_id='kube-lvl47', session_id='test', task='test')
         active = set()
@@ -952,8 +964,6 @@ class LauncherTests(unittest.TestCase):
                 http_thread.join(timeout=2)
 
     def test_run_coordinator_bounds_stuck_relay_shutdown(self):
-        import launch
-
         blocker = threading.Event()
         entered = threading.Event()
 

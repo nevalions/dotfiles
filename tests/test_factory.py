@@ -14221,6 +14221,22 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
                 rc_ok = ctl_mod.main(["--db", str(base / "cli.db"), "honcho-check", "--json", "--alert"])
                 self.assertEqual(rc_ok, 0)
 
+    def test_tracked_codex_and_claude_skills_pass_tier1_static(self) -> None:
+        from lib.skills_eval import run_tier1_static
+        from lib.skills_inventory import _load_skill_entry
+
+        checked = 0
+        for rel_root in ("codex-skills/.agents/skills", "claude-skills/.claude/skills"):
+            root = WORKTREE_ROOT / rel_root
+            for skill_md in sorted(root.rglob("SKILL.md")):
+                checked += 1
+                entry = _load_skill_entry(skill_md, tier="local", source_root=skill_md.parent.parent)
+                self.assertIsNotNone(entry, f"failed to parse {skill_md}")
+                res = run_tier1_static(entry)
+                self.assertEqual(res["verdict"], "pass", f"{skill_md}: {res['findings']}")
+                self.assertEqual(res["findings"], [], f"{skill_md}: {res['findings']}")
+        self.assertGreaterEqual(checked, 30)
+
 
 if __name__ == "__main__":
     unittest.main()

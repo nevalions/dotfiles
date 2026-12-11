@@ -21,19 +21,33 @@ CLI_DIR = ROOT / "pi" / ".pi" / "agent" / "honcho-cli"
 BATCH_PATH = CLI_DIR / "batch.py"
 
 
-def _load_module(name, path):
-    existing = sys.modules.get(name)
-    if existing is not None:
-        return existing
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+def _load_honcho_batch_modules():
+    """Load pi honcho-cli gateway and batch modules without colliding on sys.modules['gateway']."""
+    saved_gateway = sys.modules.pop("gateway", None)
+    saved_batch = sys.modules.pop("batch", None)
+    try:
+        gw_spec = importlib.util.spec_from_file_location("gateway", CLI_DIR / "gateway.py")
+        gw_mod = importlib.util.module_from_spec(gw_spec)
+        sys.modules["gateway"] = gw_mod
+        gw_spec.loader.exec_module(gw_mod)
+
+        batch_spec = importlib.util.spec_from_file_location("batch", BATCH_PATH)
+        batch_mod = importlib.util.module_from_spec(batch_spec)
+        sys.modules["batch"] = batch_mod
+        batch_spec.loader.exec_module(batch_mod)
+        return gw_mod, batch_mod
+    finally:
+        if saved_gateway is None:
+            sys.modules.pop("gateway", None)
+        else:
+            sys.modules["gateway"] = saved_gateway
+        if saved_batch is None:
+            sys.modules.pop("batch", None)
+        else:
+            sys.modules["batch"] = saved_batch
 
 
-gateway = _load_module("gateway", CLI_DIR / "gateway.py")
-batch = _load_module("batch", BATCH_PATH)
+gateway, batch = _load_honcho_batch_modules()
 
 
 def _write_private(path, text, mode=0o600):

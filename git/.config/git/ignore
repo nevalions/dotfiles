@@ -3,4 +3,5 @@
 .claude/worktrees/
 *.gate.lock*
 # Agent Factory task artifacts
-.factory/
+.factory/*
+!.factory/validation.json

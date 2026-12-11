@@ -380,6 +380,12 @@ class TestCopyWorktreeIncludesRecursive(unittest.TestCase):
             self.assertEqual(copied, [".env"])
             self.assertTrue((dst / ".env").is_file())
 
+    def test_dotfiles_validation_manifest_includes_validate_pytest_and_node(self) -> None:
+        pol = resolve_repo_policy(DOTFILES_ROOT)
+        self.assertIn("python3 validate.py", pol.validation_commands)
+        self.assertTrue(any("pytest" in cmd for cmd in pol.validation_commands))
+        self.assertTrue(any("node --test" in cmd for cmd in pol.validation_commands))
+
 
 if __name__ == "__main__":
     unittest.main()

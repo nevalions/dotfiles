@@ -9,9 +9,19 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'codex/.codex/honcho'))
-from gateway import Denied, dispatch
-from rest import RestHoncho, resolve_connection
+_CODEX_HONCHO = Path(__file__).resolve().parents[1] / 'codex/.codex/honcho'
+_saved_path = list(sys.path)
+_saved_gateway = sys.modules.pop('gateway', None)
+sys.path.insert(0, str(_CODEX_HONCHO))
+try:
+    from gateway import Denied, dispatch
+    from rest import RestHoncho, resolve_connection
+finally:
+    sys.path[:] = _saved_path
+    if _saved_gateway is None:
+        sys.modules.pop('gateway', None)
+    else:
+        sys.modules['gateway'] = _saved_gateway
 
 
 class Fixture(RestHoncho):

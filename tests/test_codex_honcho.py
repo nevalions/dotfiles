@@ -5,8 +5,22 @@ import tempfile
 import unittest
 
 MODULE = Path(__file__).resolve().parents[1] / 'codex/.codex/honcho'
+_saved_path = list(sys.path)
+_saved_gateway = sys.modules.pop('gateway', None)
+_saved_rest = sys.modules.pop('rest', None)
 sys.path.insert(0, str(MODULE))
-import server
+try:
+    import server
+finally:
+    sys.path[:] = _saved_path
+    if _saved_gateway is None:
+        sys.modules.pop('gateway', None)
+    else:
+        sys.modules['gateway'] = _saved_gateway
+    if _saved_rest is None:
+        sys.modules.pop('rest', None)
+    else:
+        sys.modules['rest'] = _saved_rest
 
 
 class Remote:

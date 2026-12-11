@@ -1,6 +1,6 @@
 ---
 name: shell-history
-description: "Search what was actually executed on this machine and across the fleet, from the atuin shell-history database via the atuin MCP server. Use before re-running anything with blast radius (has this been run, with what flags, did it exit 0), for post-mortems of a failed command or playbook, to answer 'did we already try this', to separate what a human ran from what an agent ran, and to reconstruct executed commands after a compaction. Do NOT use to read file contents, find code, or inspect commit history — that is Read, Grep and git log."
+description: "Use when checking what was actually executed on this machine or fleet via the atuin MCP server: before re-running risky commands, for post-mortems, 'did we already try this', human-vs-agent attribution, or command reconstruction after compaction. Not for reading files or git history."
 ---
 
 # Shell history (atuin)

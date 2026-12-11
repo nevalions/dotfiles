@@ -1,0 +1,7 @@
+{
+  "validation_commands": [
+    "python3 validate.py",
+    "python3 -m pytest -q --ignore=tests/test_pi_team_mailbox.py --ignore=tests/test_pi_team_run.py",
+    "node --test tests/test_herdr_factory_hq.mjs tests/test_herdr_factory_mods.mjs tests/test_pi_agy_stream.mjs tests/test_pi_honcho_batch_command.mjs tests/test_pi_provider_usage.mjs tests/test_pi_subagent_blockers.mjs tests/test_pi_subagent_integration.mjs tests/test_pi_subagent_watchdog.mjs tests/test_pi_team_health.mjs tests/test_pi_team_task_picker.mjs"
+  ]
+}
