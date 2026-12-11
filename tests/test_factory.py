@@ -733,6 +733,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             )
 
             ctl.up(hq_cwd=base / "hq")
+            herdr.calls.clear()
             lane1 = ctl.spawn(repo, "demo-1", title="Fix greet", worktree_base_dir=wt_dir)
             lane2 = ctl.spawn(repo, "demo-2", title="Add docs", worktree_base_dir=wt_dir)
 
@@ -14889,6 +14890,293 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
             parked = worker_ledger.get_lane(lane.lane_id)
             self.assertEqual(parked.status, "CANCELLED")
             self.assertEqual(parked.failure_category, "prerequisite_parked")
+
+
+class TestStartupBlockedRecovery(unittest.TestCase):
+    def _init_disposable_repo(self, root: Path) -> None:
+        def git(*args: str) -> None:
+            subprocess.run(["git", *args], cwd=str(root), check=True, capture_output=True, text=True)
+
+        root.mkdir(parents=True, exist_ok=True)
+        git("init", "-b", "main")
+        git("config", "user.name", "linroot")
+        git("config", "user.email", "nevalions@gmail.com")
+        (root / "AGENTS.md").write_text("This repo has no CI, intentionally.\n", encoding="utf-8")
+        (root / ".gitignore").write_text(".env.local\n.factory/\n", encoding="utf-8")
+        (root / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+        git("add", "AGENTS.md", ".gitignore", "app.py")
+        git("commit", "-m", "chore: initial commit")
+
+    def _make_ctl(self, base: Path, *, herdr: FakeHerdr | None = None, dry_run: bool = True) -> tuple[FactoryController, FactoryLedger, FakeHerdr]:
+        jev, sink = _make_stub_jev({})
+        h = herdr or FakeHerdr()
+        ledger = FactoryLedger(db_path=base / "state.db")
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=h,
+            jev=FactoryJevRouter(jev_client=jev, sink=sink),
+            prompts_dir=PROMPTS_DIR,
+            dry_run=dry_run,
+        )
+        return ctl, ledger, h
+
+    def test_spawn_startup_blocked_persists_and_recovers_across_restart(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-startup-recover-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+            ctl.up(hq_cwd=base / "hq")
+            herdr.calls.clear()
+
+            orig_start = herdr.agent_start
+
+            def fail_brain_start(name: str, kind: str, pane_id: str, args: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+                if name.startswith("brain-"):
+                    raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+                return orig_start(name, kind=kind, pane_id=pane_id, args=args, **kwargs)
+
+            with mock.patch.object(herdr, "agent_start", side_effect=fail_brain_start):
+                lane = ctl.spawn(repo, "sb-1", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+
+            self.assertEqual(lane.status, "NEEDS_USER")
+            self.assertEqual(lane.failure_category, "startup_blocked")
+            self.assertTrue((lane.pipeline_meta or {}).get("startup_intake_pending"))
+            self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+            self.assertEqual(ledger.list_agent_tasks(lane_id=lane.lane_id), [])
+
+            ledger.open_alert(
+                "Startup alert",
+                body="Startup prompt blocked",
+                lane_id=lane.lane_id,
+                source="await_intake",
+            )
+            ledger.open_alert(
+                "Protected alert",
+                body="Keep me",
+                lane_id=lane.lane_id,
+                source="wiki_queue_failed",
+            )
+
+            fresh_ctl, fresh_ledger, _ = self._make_ctl(base, herdr=herdr)
+            recovered = fresh_ctl.process_lane(
+                fresh_ledger.get_lane(lane.lane_id),
+                agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"},
+            )
+            self.assertEqual(recovered.status, "RUN")
+            self.assertIsNone(recovered.failure_category)
+            self.assertIsNone(recovered.blocker_summary)
+            self.assertNotIn("startup_intake_pending", recovered.pipeline_meta or {})
+
+            prompts = [c for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(prompts[0][1][0], f"brain-{lane.lane_id}")
+            self.assertIn("task.json intake", prompts[0][1][1])
+
+            tasks = fresh_ledger.list_agent_tasks(lane_id=lane.lane_id)
+            self.assertTrue(any(t.stage == "plan" and t.action == "intake" and t.role == "brain" for t in tasks))
+
+            open_alerts = fresh_ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+            self.assertEqual([a.source for a in open_alerts], ["wiki_queue_failed"])
+            events = fresh_ledger.list_events(lane_id=lane.lane_id)
+            self.assertTrue(any(e.kind == "startup_blocked_recovered" for e in events))
+
+    def test_legacy_await_intake_startup_blocked_recovers_without_meta(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-startup-legacy-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+            ctl.up(hq_cwd=base / "hq")
+            herdr.calls.clear()
+            lane = ctl.spawn(repo, "sb-leg", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+
+            with ledger._connect() as conn:
+                conn.execute("DELETE FROM agent_tasks WHERE lane_id = ?", (lane.lane_id,))
+            herdr.calls.clear()
+            lane = ledger.update_lane(
+                lane.lane_id,
+                status="AWAIT_INTAKE",
+                failure_category="startup_blocked",
+                blocker_summary="Startup prompt blocked brain",
+                pipeline_meta={},
+            )
+            ledger.open_alert(
+                "Awaiting intake",
+                body="Startup prompt blocked",
+                lane_id=lane.lane_id,
+                source="await_intake",
+            )
+
+            recovered = ctl.process_lane(
+                lane,
+                agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"},
+            )
+            self.assertEqual(recovered.status, "RUN")
+            self.assertIsNone(recovered.failure_category)
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane.lane_id), [])
+            prompts = [c for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertEqual(len(prompts), 1)
+            self.assertIn("brain.md", prompts[0][1][1])
+
+    def test_three_pane_orch_recovery_and_waits_while_blocked(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-startup-3p-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+            ctl.up(hq_cwd=base / "hq")
+            herdr.calls.clear()
+
+            orig_start = herdr.agent_start
+
+            def fail_orch_start(name: str, kind: str, pane_id: str, args: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+                if name.startswith("orch-"):
+                    raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+                return orig_start(name, kind=kind, pane_id=pane_id, args=args, **kwargs)
+
+            with mock.patch.object(herdr, "agent_start", side_effect=fail_orch_start):
+                lane = ctl.spawn(repo, "sb-3p", title="temp", lanes_opt="3", worktree_base_dir=wt_dir)
+
+            still_blocked = ctl.process_lane(
+                lane,
+                agent_statuses={lane.orch_pane: "blocked", lane.brain_pane: "idle", lane.build_pane: "idle"},
+            )
+            self.assertEqual(still_blocked.status, "NEEDS_USER")
+            self.assertEqual(still_blocked.failure_category, "startup_blocked")
+            self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+
+            recovered = ctl.process_lane(
+                still_blocked,
+                agent_statuses={lane.orch_pane: "idle", lane.brain_pane: "idle", lane.build_pane: "idle"},
+            )
+            self.assertEqual(recovered.status, "RUN")
+            prompts = [c for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(prompts[0][1][0], f"orch-{lane.lane_id}")
+            self.assertIn("orchestrator.md", prompts[0][1][1])
+
+    def test_genuine_await_intake_never_auto_recovers_on_idle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-startup-genuine-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+            ctl.up(hq_cwd=base / "hq")
+            herdr.calls.clear()
+            lane = ctl.spawn(repo, "sb-gen", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+            herdr.calls.clear()
+
+            lane = ledger.update_lane(lane.lane_id, status="AWAIT_INTAKE", blocker_summary="Need clarification")
+            res1 = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+            self.assertEqual(res1.status, "AWAIT_INTAKE")
+            self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+
+            fdir = Path(lane.worktree_path) / ".factory"
+            write_json(fdir / "intake_questions.json", {"questions": ["Which branch?"]})
+            res2 = ctl.process_lane(res1, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+            self.assertEqual(res2.status, "AWAIT_INTAKE")
+            self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+
+    def test_recovery_retries_bounded_with_cooldown_and_max_attempts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-startup-retry-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+            ctl.up(hq_cwd=base / "hq")
+            herdr.calls.clear()
+
+            orig_start = herdr.agent_start
+
+            def fail_brain(name: str, kind: str, pane_id: str, args: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+                if name.startswith("brain-"):
+                    raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+                return orig_start(name, kind=kind, pane_id=pane_id, args=args, **kwargs)
+
+            with mock.patch.object(herdr, "agent_start", side_effect=fail_brain):
+                lane = ctl.spawn(repo, "sb-ret", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "FACTORY_STARTUP_RECOVERY_MAX_ATTEMPTS": "2",
+                    "FACTORY_STARTUP_RECOVERY_COOLDOWN_SECONDS": "30",
+                    "FACTORY_PROMPT_RETRY_ATTEMPTS": "1",
+                    "FACTORY_PROMPT_RETRY_DELAY_SECONDS": "0",
+                },
+            ):
+                with mock.patch.object(herdr, "agent_prompt", return_value={"started": False, "reason": "busy"}):
+                    failed_1 = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+                self.assertEqual(failed_1.status, "NEEDS_USER")
+                self.assertEqual((failed_1.pipeline_meta or {}).get("startup_recovery_attempts"), 1)
+
+                with mock.patch.object(herdr, "agent_prompt", return_value={"ok": True}) as prompt_mock:
+                    cooldown_skip = ctl.process_lane(failed_1, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+                prompt_mock.assert_not_called()
+                self.assertEqual((cooldown_skip.pipeline_meta or {}).get("startup_recovery_attempts"), 1)
+
+                aged_meta = dict(cooldown_skip.pipeline_meta or {})
+                aged_meta["startup_recovery_last_at"] = time.time() - 60.0
+                aged_lane = ledger.update_lane(lane.lane_id, pipeline_meta=aged_meta)
+
+                with mock.patch.object(herdr, "agent_prompt", side_effect=HerdrError("transient")):
+                    failed_2 = ctl.process_lane(aged_lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+                self.assertEqual((failed_2.pipeline_meta or {}).get("startup_recovery_attempts"), 2)
+
+                aged_meta2 = dict(failed_2.pipeline_meta or {})
+                aged_meta2["startup_recovery_last_at"] = time.time() - 60.0
+                capped_lane = ledger.update_lane(lane.lane_id, pipeline_meta=aged_meta2)
+                with mock.patch.object(herdr, "agent_prompt", return_value={"ok": True}) as capped_mock:
+                    capped_res = ctl.process_lane(capped_lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+                capped_mock.assert_not_called()
+                self.assertEqual(capped_res.status, "NEEDS_USER")
+
+                with mock.patch.dict(os.environ, {"FACTORY_STARTUP_RECOVERY_MAX_ATTEMPTS": "3"}):
+                    recovered = ctl.process_lane(capped_res, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+                self.assertEqual(recovered.status, "RUN")
+                self.assertIsNone(recovered.failure_category)
+
+    def test_start_lane_panes_recheck_drops_settled_pane(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-start-recheck-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            self._init_disposable_repo(repo)
+            ctl, _ledger, herdr = self._make_ctl(base, dry_run=False)
+
+            def fake_split(pane_id: str, direction: str = "horizontal", **kwargs: Any) -> dict[str, Any]:
+                return {"pane_id": "p-build"}
+
+            def fake_start(name: str, kind: str, pane_id: str, args: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+                if name.startswith("brain-"):
+                    raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+                return {"ok": True}
+
+            with (
+                mock.patch.object(herdr, "agent_list", return_value=[]),
+                mock.patch.object(herdr, "pane_split", side_effect=fake_split),
+                mock.patch.object(herdr, "agent_start", side_effect=fake_start),
+                mock.patch.object(ctl, "_pane_agent_status", return_value="idle"),
+            ):
+                _orch, brain, build, blocked = ctl._start_lane_panes(
+                    lane_id="repo-recheck",
+                    wt_path=repo,
+                    root_pane="p-brain",
+                    lane_count=2,
+                    builder_model="gemini-4-hydrogen-medium",
+                    builder_effort="medium",
+                    repo_name="repo",
+                    repo_root=repo,
+                )
+
+            self.assertEqual(brain, "p-brain")
+            self.assertEqual(build, "p-build")
+            self.assertEqual(blocked, [])
 
 
 if __name__ == "__main__":

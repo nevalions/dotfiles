@@ -21,6 +21,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, TypeVar
 
 try:
+    from .dashboard import summarize_blocked_pane_output
+except ImportError:
+    from dashboard import summarize_blocked_pane_output
+
+try:
     from .osc7577 import discover_agy_session_for_pid
 except ImportError:
     from osc7577 import discover_agy_session_for_pid
@@ -2253,16 +2258,42 @@ class HerdrAppBackend(HerdrBackend):
                     normalized["agent_session"] = {"kind": "id", "value": sid}
         return normalized
 
+    @staticmethod
+    def _resolve_grace_seconds(explicit: float | None, env_var: str, default: float) -> float:
+        if explicit is not None:
+            return max(0.0, float(explicit))
+        raw = os.environ.get(env_var)
+        if raw is None or not raw.strip():
+            return default
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return default
+
     def _wait_for_agent_ready(
         self,
         name: str,
         term_id: str,
         timeout_ms: int,
         *,
-        blocked_grace_s: float = 2.0,
+        blocked_grace_s: float | None = None,
+        non_genuine_blocked_grace_s: float | None = None,
     ) -> None:
         if timeout_ms <= 0:
             return
+        eff_blocked_grace_s = self._resolve_grace_seconds(
+            blocked_grace_s,
+            "FACTORY_AGENT_START_BLOCKED_GRACE_SECONDS",
+            2.0,
+        )
+        eff_non_genuine_grace_s = min(
+            timeout_ms / 1000.0,
+            self._resolve_grace_seconds(
+                non_genuine_blocked_grace_s,
+                "FACTORY_AGENT_START_NON_GENUINE_BLOCKED_GRACE_SECONDS",
+                10.0,
+            ),
+        )
         deadline = time.monotonic() + (timeout_ms / 1000.0)
         blocked_since: float | None = None
         while time.monotonic() < deadline:
@@ -2270,13 +2301,25 @@ class HerdrAppBackend(HerdrBackend):
                 raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
             except HerdrError:
                 return
-            status = _extract_hc_status(raw.get("status"))
+            status, kind, _msg = _extract_hc_status_details(raw.get("status"))
             if status == "blocked":
                 now = time.monotonic()
                 if blocked_since is None:
                     blocked_since = now
-                if now - blocked_since >= blocked_grace_s:
-                    raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+                if now - blocked_since >= eff_blocked_grace_s:
+                    if str(kind or "").strip().lower() == "permission":
+                        raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+                    raw_out: Any = None
+                    try:
+                        raw_out = self._hc(["read", "--lines", "40", term_id], timeout=5.0, parse_json=False)
+                    except Exception:
+                        raw_out = None
+                    if not isinstance(raw_out, str) or not raw_out.strip():
+                        raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+                    if summarize_blocked_pane_output(raw_out, fallback=""):
+                        raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+                    if now - blocked_since >= eff_non_genuine_grace_s:
+                        raise HerdrError(f"agent_not_ready: {name} blocked during startup")
             elif status is not None:
                 return
             else:

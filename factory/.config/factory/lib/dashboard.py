@@ -289,6 +289,25 @@ _PERMISSION_PROMPT_LINE_MARKERS = (
     "no, cancel",
 )
 
+_AGY_TRUST_OR_QUESTION_MARKERS = (
+    "do you trust the contents of this project?",
+    "yes, i trust this folder",
+    "enter confirm",
+    "esc skip",
+    "do you want to proceed?",
+    "tab amend",
+    "edit command",
+)
+
+_AGY_NON_BLOCKER_CHROME_MARKERS = (
+    "auto is now the default agent mode",
+    "esc to dismiss",
+    "auto mode: edits & safe commands auto-approved",
+    "shift+tab to cycle",
+)
+
+_AGY_CONTEXT_COUNTER_RE = re.compile(r"^\d+/\d+[kKmM]?$")
+
 
 def _clean(text: Any) -> str:
     return str(text or "").replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()
@@ -299,8 +318,8 @@ def is_spinner_or_status_line(text: Any) -> bool:
 
     Factory panes routinely render transient status lines while an agent is
     actually working (braille spinners, ``Editing files...``, Herdr's
-    ``↑/↓ Navigate · tab Amend`` menu). These must never be classified as a
-    blocked prompt.
+    ``↑/↓ Navigate · tab Amend`` menu, or AGY's dismissible auto-mode banner
+    and idle footer). These must never be classified as a blocked prompt.
     """
     line = _clean(text)
     if not line:
@@ -312,7 +331,13 @@ def is_spinner_or_status_line(text: Any) -> bool:
         return True
     if lowered.startswith(("↑/↓", "←/→", "factory | ", "ctrl+o", "working on ")):
         return True
-    return any(marker in lowered for marker in _SPINNER_STATUS_MARKERS)
+    if any(marker in lowered for marker in _SPINNER_STATUS_MARKERS):
+        return True
+    if any(marker in lowered for marker in _AGY_TRUST_OR_QUESTION_MARKERS):
+        return False
+    if _AGY_CONTEXT_COUNTER_RE.match(line):
+        return True
+    return any(marker in lowered for marker in _AGY_NON_BLOCKER_CHROME_MARKERS)
 
 
 def summarize_blocked_pane_output(

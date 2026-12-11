@@ -79,6 +79,24 @@ from .wiki_hub import (
 
 DEFAULT_PREREQ_PARK_SECONDS = 300.0
 DEFAULT_PREREQ_SNOOZE_HOURS = 6.0
+STARTUP_RECOVERY_MAX_ATTEMPTS = 3
+STARTUP_RECOVERY_COOLDOWN_SECONDS = 30.0
+_STARTUP_PENDING_META_KEYS = (
+    "startup_intake_pending",
+    "startup_blocked_panes",
+    "startup_recovery_attempts",
+    "startup_recovery_last_at",
+)
+
+
+def _clear_startup_pending_meta(meta: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
+    cleaned = dict(meta or {})
+    changed = False
+    for key in _STARTUP_PENDING_META_KEYS:
+        if key in cleaned:
+            cleaned.pop(key, None)
+            changed = True
+    return cleaned, changed
 _PREREQUISITE_BLOCKER_RE = re.compile(
     r"(?:"
     r"cross-repo prerequisite"
@@ -2809,11 +2827,17 @@ class FactoryController:
                 f"Startup prompt (e.g. workspace trust) blocked {', '.join(startup_blocked)} in workspace {ws_id or lane_id}. "
                 f"Approve in Herdr, then run: factory-ctl resume {lane_id}"
             )
+            meta = dict(lane.pipeline_meta or {})
+            meta["startup_intake_pending"] = True
+            meta["startup_blocked_panes"] = list(startup_blocked)
+            meta["startup_recovery_attempts"] = 0
+            meta.pop("startup_recovery_last_at", None)
             lane = self.ledger.update_lane(
                 lane_id,
                 status="NEEDS_USER",
                 blocker_summary=msg,
                 failure_category="startup_blocked",
+                pipeline_meta=meta,
             )
             self.ledger.record_event(
                 "lane_failed",
@@ -2895,7 +2919,7 @@ class FactoryController:
         orch_pane: str | None = existing_panes.get("orch") if existing_panes else None
         brain_pane: str | None = existing_panes.get("brain") if existing_panes else None
         build_pane: str | None = existing_panes.get("build") if existing_panes else None
-        blocked: list[str] = []
+        blocked_entries: list[tuple[str, str]] = []
 
         live_by_pane: dict[str, dict[str, Any]] = {}
         open_workspace_panes: set[str] = set()
@@ -3021,16 +3045,25 @@ class FactoryController:
             existing = live_by_pane.get(pane_id)
             if existing is not None:
                 if existing.get("agent_status") == "blocked" or existing.get("status") == "blocked":
-                    blocked.append(name)
+                    blocked_entries.append((pane_id, name))
                 continue
             try:
                 self.herdr.agent_start(name, kind="agy", pane_id=pane_id, args=args)
             except HerdrError as exc:
                 err_text = f"{exc} {exc.stderr}".lower()
                 if "agent_not_ready" in err_text or "blocked during startup" in err_text:
-                    blocked.append(name)
+                    blocked_entries.append((pane_id, name))
                 else:
                     raise
+        if blocked_entries and not self.dry_run:
+            still_blocked: list[tuple[str, str]] = []
+            for pane_id, name in blocked_entries:
+                st = self._pane_agent_status(pane_id, name)
+                if st in ("idle", "working", "done"):
+                    continue
+                still_blocked.append((pane_id, name))
+            blocked_entries = still_blocked
+        blocked = [name for _pane_id, name in blocked_entries]
         return orch_pane, brain_pane, build_pane, blocked
 
     def find_lane(self, target: str, *, repo_root: Path | None = None) -> LaneRecord | None:
@@ -3273,21 +3306,51 @@ class FactoryController:
                         if startup_blocked
                         else None
                     )
-                    lane = self.ledger.update_lane(
-                        lane.lane_id,
-                        workspace_id=ws_id,
-                        orch_pane=orch_p,
-                        brain_pane=brain_p,
-                        build_pane=build_p,
-                        status=next_status,
-                        blocker_summary=blocker_msg,
-                    )
+                    resume_updates: dict[str, Any] = {
+                        "workspace_id": ws_id,
+                        "orch_pane": orch_p,
+                        "brain_pane": brain_p,
+                        "build_pane": build_p,
+                        "status": next_status,
+                        "blocker_summary": blocker_msg,
+                    }
+                    if startup_blocked:
+                        resume_updates["failure_category"] = "startup_blocked"
+                        resume_fdir = factory_dir(wt_path)
+                        if (
+                            lane.stage == "plan"
+                            and not (resume_fdir / "plan.md").exists()
+                            and read_json(resume_fdir / "blocker.json") is None
+                            and self._read_intake_questions(resume_fdir)[0] is None
+                        ):
+                            meta = dict(lane.pipeline_meta or {})
+                            meta["startup_intake_pending"] = True
+                            meta["startup_blocked_panes"] = list(startup_blocked)
+                            meta["startup_recovery_attempts"] = 0
+                            meta.pop("startup_recovery_last_at", None)
+                            resume_updates["pipeline_meta"] = meta
+                    else:
+                        cleaned_meta, meta_changed = _clear_startup_pending_meta(lane.pipeline_meta)
+                        if meta_changed:
+                            resume_updates["pipeline_meta"] = cleaned_meta
+                        if lane.failure_category == "startup_blocked":
+                            resume_updates["failure_category"] = None
+                    lane = self.ledger.update_lane(lane.lane_id, **resume_updates)
                     reopened = True
 
             nudge_target, nudge_text = self._resume_nudge(lane)
             if not startup_blocked and nudge_target and lane.status not in ("DONE", "CLEANED"):
+                clear_updates: dict[str, Any] = {}
                 if lane.status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "WAIT_WIKI_LOCK", "AWAIT_INTAKE"):
-                    lane = self.ledger.update_lane(lane.lane_id, status="RUN", blocker_summary=None)
+                    clear_updates["status"] = "RUN"
+                    clear_updates["blocker_summary"] = None
+                cleaned_meta, meta_changed = _clear_startup_pending_meta(lane.pipeline_meta)
+                if meta_changed:
+                    clear_updates["pipeline_meta"] = cleaned_meta
+                if lane.failure_category == "startup_blocked":
+                    clear_updates["failure_category"] = None
+                if clear_updates:
+                    lane = self.ledger.update_lane(lane.lane_id, **clear_updates)
                     self._lane_idle_since.pop(lane.lane_id, None)
                     self._lane_watchdog_extensions.pop(lane.lane_id, None)
                 target_handle = _lane_prompt_target(lane, nudge_target)
@@ -3393,11 +3456,24 @@ class FactoryController:
                 build_pane=build_p,
             )
             if startup_blocked:
-                lane = self.ledger.update_lane(
-                    lane_id,
-                    status="NEEDS_USER",
-                    blocker_summary=f"Startup prompt blocked {', '.join(startup_blocked)} in workspace {ws_id or lane_id}; approve in Herdr then run factory-ctl resume {lane_id}",
-                )
+                adopt_updates: dict[str, Any] = {
+                    "status": "NEEDS_USER",
+                    "blocker_summary": f"Startup prompt blocked {', '.join(startup_blocked)} in workspace {ws_id or lane_id}; approve in Herdr then run factory-ctl resume {lane_id}",
+                    "failure_category": "startup_blocked",
+                }
+                if (
+                    lane.stage == "plan"
+                    and not (fdir / "plan.md").exists()
+                    and read_json(fdir / "blocker.json") is None
+                    and self._read_intake_questions(fdir)[0] is None
+                ):
+                    meta = dict(lane.pipeline_meta or {})
+                    meta["startup_intake_pending"] = True
+                    meta["startup_blocked_panes"] = list(startup_blocked)
+                    meta["startup_recovery_attempts"] = 0
+                    meta.pop("startup_recovery_last_at", None)
+                    adopt_updates["pipeline_meta"] = meta
+                lane = self.ledger.update_lane(lane_id, **adopt_updates)
             else:
                 nudge_target, nudge_text = self._resume_nudge(lane)
                 if nudge_target:
@@ -3738,8 +3814,21 @@ class FactoryController:
                             break
                 if plan_genuine_block:
                     self._lane_intake_idle_since.pop(lane.lane_id, None)
+                    if lane.status == "NEEDS_USER" and self._is_startup_blocked_pending_intake(lane, fdir):
+                        return lane
                     return self._enter_await_intake(lane, summary=intake_summary, statuses=statuses)
                 blocked_pane = False
+            recovered_lane = self._maybe_recover_startup_blocked_lane(
+                lane,
+                fdir=fdir,
+                statuses=statuses,
+                intake_pane=intake_pane,
+                intake_status=intake_status,
+                blocked_pane=blocked_pane,
+                any_working_pane=any_working_pane,
+            )
+            if recovered_lane is not None:
+                return recovered_lane
             if intake_questions is not None and intake_status != "working" and not any_working_pane:
                 self._lane_intake_idle_since.pop(lane.lane_id, None)
                 return self._enter_await_intake(lane, summary=intake_summary, statuses=statuses)
@@ -3876,6 +3965,11 @@ class FactoryController:
                     updates: dict[str, Any] = {"status": "RUN", "blocker_summary": None}
                     if prev_wake.startswith(("block:", "stale:", "progress_stall:", "cap:")):
                         updates["last_ceo_wake_key"] = None
+                    cleaned_meta, meta_changed = _clear_startup_pending_meta(lane.pipeline_meta)
+                    if meta_changed:
+                        updates["pipeline_meta"] = cleaned_meta
+                    if lane.failure_category == "startup_blocked":
+                        updates["failure_category"] = None
                     lane = self.ledger.update_lane(lane.lane_id, **updates)
                     self._lane_idle_since.pop(lane.lane_id, None)
                     self._lane_watchdog_extensions.pop(lane.lane_id, None)
@@ -3899,7 +3993,17 @@ class FactoryController:
             self._clear_stale_stage_progress(fdir)
             self._clear_intake_tracking(lane.lane_id)
             self.ledger.finish_open_agent_tasks(lane.lane_id, stage="plan", status="completed", outcome="plan_ready")
-            lane = self.ledger.update_lane(lane.lane_id, stage="implement", status="RUN", blocker_summary=None)
+            plan_ready_updates: dict[str, Any] = {
+                "stage": "implement",
+                "status": "RUN",
+                "blocker_summary": None,
+            }
+            cleaned_meta, meta_changed = _clear_startup_pending_meta(lane.pipeline_meta)
+            if meta_changed:
+                plan_ready_updates["pipeline_meta"] = cleaned_meta
+            if lane.failure_category == "startup_blocked":
+                plan_ready_updates["failure_category"] = None
+            lane = self.ledger.update_lane(lane.lane_id, **plan_ready_updates)
             self.ledger.record_event(
                 "stage_transition",
                 {"from_stage": "plan", "to_stage": "implement", "status": "RUN", "reason": "plan_ready"},
@@ -5757,6 +5861,154 @@ class FactoryController:
         self._lane_plan_brain_seen_working.discard(lane_id)
         self._lane_intake_idle_since.pop(lane_id, None)
         self._lane_last_intake_status.pop(lane_id, None)
+
+    def _is_startup_blocked_pending_intake(self, lane: LaneRecord, fdir: Path) -> bool:
+        if lane.stage != "plan" or (fdir / "plan.md").exists():
+            return False
+        if read_json(fdir / "blocker.json") is not None or self._read_intake_questions(fdir)[0] is not None:
+            return False
+        if lane.status not in ("NEEDS_USER", "AWAIT_INTAKE"):
+            return False
+        if lane.lane_id in self._lane_intake_seen_working:
+            return False
+        meta = lane.pipeline_meta or {}
+        explicit_pending = bool(meta.get("startup_intake_pending"))
+        durable_signal = (
+            explicit_pending
+            or lane.failure_category == "startup_blocked"
+            or str(lane.blocker_summary or "").strip().lower().startswith("startup prompt")
+        )
+        if not durable_signal:
+            return False
+        if not explicit_pending:
+            if any(t.stage == "plan" and t.action == "intake" for t in self.ledger.list_agent_tasks(lane_id=lane.lane_id)):
+                return False
+        return True
+
+    def _maybe_recover_startup_blocked_lane(
+        self,
+        lane: LaneRecord,
+        *,
+        fdir: Path,
+        statuses: dict[str, str],
+        intake_pane: str | None,
+        intake_status: str | None,
+        blocked_pane: bool,
+        any_working_pane: bool,
+    ) -> LaneRecord | None:
+        if not self._is_startup_blocked_pending_intake(lane, fdir):
+            return None
+        if blocked_pane or any_working_pane or not intake_pane or intake_status not in ("idle", "done"):
+            return None
+        meta = dict(lane.pipeline_meta or {})
+        max_attempts = self._env_int("FACTORY_STARTUP_RECOVERY_MAX_ATTEMPTS", STARTUP_RECOVERY_MAX_ATTEMPTS, minimum=1)
+        cooldown_s = self._env_float("FACTORY_STARTUP_RECOVERY_COOLDOWN_SECONDS", STARTUP_RECOVERY_COOLDOWN_SECONDS, minimum=0.0)
+        attempts = int(meta.get("startup_recovery_attempts") or 0)
+        if attempts >= max_attempts:
+            return None
+        last_at = meta.get("startup_recovery_last_at")
+        if attempts > 0 and isinstance(last_at, (int, float)) and (time.time() - float(last_at)) < cooldown_s:
+            return None
+
+        task_data = read_json(fdir / "task.json")
+        if not isinstance(task_data, dict):
+            task_data = {}
+        lead_role = "orch" if (lane.orch_pane or lane.lane_count == 3) else "brain"
+        lead_pane = lane.orch_pane if lead_role == "orch" else lane.brain_pane
+        prompt_key = "orchestrator" if lead_role == "orch" else "brain"
+        prompt_file = "orchestrator.md" if lead_role == "orch" else "brain.md"
+        prompts_cfg = task_data.get("prompts") if isinstance(task_data.get("prompts"), dict) else {}
+        prompt_path = str(prompts_cfg.get(prompt_key) or "") or str(
+            resolve_prompt_path(self.prompts_dir, prompt_file, prompt_variant=lane.prompt_variant)
+        )
+        prompt_text = f"Load {prompt_path}. Read {fdir / 'task.json'} intake"
+        lead_model = MODEL_ORCHESTRATOR if lead_role == "orch" else str(task_data.get("brain_model") or MODEL_BRAIN)
+        target_name = _agent_name(lead_role, lane.lane_id)
+
+        delivered = False
+        err_msg: str | None = None
+        try:
+            res = self._prompt_pane(lane, role=lead_role, prompt=prompt_text, wait_ready=False)
+            delivered = not (isinstance(res, dict) and (res.get("started") is False or bool(res.get("skipped"))))
+            if not delivered:
+                err_msg = str(res.get("reason") or "prompt_not_started") if isinstance(res, dict) else "prompt_not_started"
+        except HerdrError as exc:
+            err_msg = str(exc)
+            if lead_pane:
+                try:
+                    fallback_res = self.herdr.agent_prompt(lead_pane, prompt_text, wait=False)
+                    delivered = not (
+                        isinstance(fallback_res, dict)
+                        and (fallback_res.get("started") is False or bool(fallback_res.get("skipped")))
+                    )
+                    if delivered:
+                        err_msg = None
+                except Exception as fallback_exc:
+                    err_msg = str(fallback_exc)
+        except Exception as exc:
+            err_msg = str(exc)
+
+        if not delivered:
+            meta["startup_recovery_attempts"] = attempts + 1
+            meta["startup_recovery_last_at"] = time.time()
+            updated = self.ledger.update_lane(lane.lane_id, pipeline_meta=meta)
+            self.ledger.record_event(
+                "startup_blocked_recovery_failed",
+                {
+                    "previous_status": lane.status,
+                    "stage": lane.stage,
+                    "role": lead_role,
+                    "pane_id": lead_pane,
+                    "target": target_name,
+                    "attempts": attempts + 1,
+                    "error": err_msg or "delivery_failed",
+                },
+                lane_id=lane.lane_id,
+            )
+            return updated
+
+        cleaned_meta, _ = _clear_startup_pending_meta(meta)
+        prev_status = lane.status
+        prev_wake = lane.last_ceo_wake_key or ""
+        updates: dict[str, Any] = {
+            "status": "RUN",
+            "blocker_summary": None,
+            "failure_category": None,
+            "pipeline_meta": cleaned_meta,
+        }
+        if prev_wake.startswith(("block:", "stale:")):
+            updates["last_ceo_wake_key"] = None
+        updated = self.ledger.update_lane(lane.lane_id, **updates)
+        self._lane_idle_since.pop(lane.lane_id, None)
+        self._lane_watchdog_extensions.pop(lane.lane_id, None)
+        self._clear_intake_tracking(lane.lane_id)
+        if not any(t.stage == "plan" and t.action == "intake" for t in self.ledger.list_agent_tasks(lane_id=lane.lane_id)):
+            self.ledger.start_agent_task(
+                lane_id=lane.lane_id,
+                role=lead_role,
+                stage="plan",
+                action="intake",
+                model=lead_model,
+                pane_id=lead_pane,
+            )
+        self._resolve_lane_alerts(lane.lane_id, resolved_by="startup_recovered")
+        self.ledger.record_event(
+            "startup_blocked_recovered",
+            {
+                "previous_status": prev_status,
+                "stage": lane.stage,
+                "role": lead_role,
+                "pane_id": lead_pane,
+                "target": target_name,
+                "attempts": attempts + 1,
+            },
+            lane_id=lane.lane_id,
+        )
+        try:
+            self._publish_sidebar_stats(agent_statuses=statuses)
+        except Exception:
+            pass
+        return updated
 
     def _enter_await_intake(
         self,

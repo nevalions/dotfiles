@@ -1158,6 +1158,95 @@ class TestHerdrAppBackend(unittest.TestCase):
         self.assertTrue(callable(subscribed[0]))
         self.assertEqual(subscribed[0](), ["p1"])
 
+    def test_wait_for_agent_ready_allows_non_genuine_agy_banner_to_settle_idle(self) -> None:
+        polls = iter(
+            [
+                {"address": "t4", "status": {"app": "antigravity", "state": "blocked"}, "state": "live"},
+                {"address": "t4", "status": {"app": "antigravity", "state": "blocked"}, "state": "live"},
+                {"address": "t4", "status": {"app": "antigravity", "state": "idle"}, "state": "live"},
+            ]
+        )
+        banner = (
+            "Auto is now the default agent mode\n"
+            "esc to dismiss\n"
+            "> Auto mode: edits & safe commands auto-approved\n"
+            "0/1048k\n"
+        )
+
+        def fake_hc(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["get", "--json", "t4"]:
+                return {"ok": True, "result": next(polls)}
+            if argv == ["read", "--lines", "40", "t4"]:
+                return banner
+            return {"ok": True}
+
+        clock = iter([0.0, 0.0, 0.0, 3.0, 3.0, 4.0, 4.0, 4.0])
+        with (
+            mock.patch.object(self.backend, "_hc", side_effect=fake_hc),
+            mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(clock, 4.0)),
+            mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+        ):
+            self.backend._wait_for_agent_ready("brain-1", "t4", 30000, blocked_grace_s=2.0, non_genuine_blocked_grace_s=10.0)
+
+    def test_wait_for_agent_ready_fails_fast_on_genuine_trust_or_permission_prompt(self) -> None:
+        trust_prompt = (
+            "Do you trust the contents of this project?\n"
+            "❯ Yes, I trust this folder\n"
+            "↑/↓ navigate · enter confirm\n"
+        )
+
+        def fake_trust_hc(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["get", "--json", "t4"]:
+                return {"ok": True, "result": {"address": "t4", "status": {"app": "antigravity", "state": "blocked"}, "state": "live"}}
+            if argv == ["read", "--lines", "40", "t4"]:
+                return trust_prompt
+            return {"ok": True}
+
+        clock_trust = iter([0.0, 0.0, 0.0, 2.5, 2.5])
+        with (
+            mock.patch.object(self.backend, "_hc", side_effect=fake_trust_hc),
+            mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(clock_trust, 2.5)),
+            mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+        ):
+            with self.assertRaisesRegex(HerdrError, "agent_not_ready.*blocked during startup"):
+                self.backend._wait_for_agent_ready("brain-1", "t4", 30000, blocked_grace_s=2.0, non_genuine_blocked_grace_s=10.0)
+
+        def fake_perm_hc(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["get", "--json", "t4"]:
+                return {
+                    "ok": True,
+                    "result": {"address": "t4", "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "state": "live"},
+                }
+            raise AssertionError("hc read should not be needed for kind=permission")
+
+        clock_perm = iter([0.0, 0.0, 0.0, 2.5, 2.5])
+        with (
+            mock.patch.object(self.backend, "_hc", side_effect=fake_perm_hc),
+            mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(clock_perm, 2.5)),
+            mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+        ):
+            with self.assertRaisesRegex(HerdrError, "agent_not_ready.*blocked during startup"):
+                self.backend._wait_for_agent_ready("brain-1", "t4", 30000, blocked_grace_s=2.0, non_genuine_blocked_grace_s=10.0)
+
+    def test_wait_for_agent_ready_fails_safe_when_non_genuine_banner_never_settles(self) -> None:
+        banner = "Auto is now the default agent mode\nesc to dismiss\n0/1048k\n"
+
+        def fake_hc(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["get", "--json", "t4"]:
+                return {"ok": True, "result": {"address": "t4", "status": {"app": "antigravity", "state": "blocked"}, "state": "live"}}
+            if argv == ["read", "--lines", "40", "t4"]:
+                return banner
+            return {"ok": True}
+
+        clock = iter([0.0, 0.0, 0.0, 3.0, 3.0, 11.0, 11.0])
+        with (
+            mock.patch.object(self.backend, "_hc", side_effect=fake_hc),
+            mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(clock, 11.0)),
+            mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+        ):
+            with self.assertRaisesRegex(HerdrError, "agent_not_ready.*blocked during startup"):
+                self.backend._wait_for_agent_ready("brain-1", "t4", 30000, blocked_grace_s=2.0, non_genuine_blocked_grace_s=10.0)
+
 
 class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
     def test_dry_run_parity_between_app_and_tui_backends(self) -> None:

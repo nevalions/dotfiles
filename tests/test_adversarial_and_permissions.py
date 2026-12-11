@@ -272,6 +272,29 @@ class TestSpinnerOnlyFooterExclusion(unittest.TestCase):
         self.assertTrue(_looks_like_permission_prompt(raw))
         self.assertTrue(summarize_blocked_pane_output(raw, fallback=""))
 
+    def test_agy_auto_mode_banner_and_idle_footer_excluded(self) -> None:
+        raw = (
+            "Auto is now the default agent mode\n"
+            "esc to dismiss\n"
+            "> Auto mode: edits & safe commands auto-approved\n"
+            "shift+tab to cycle\n"
+            "0/1048k\n"
+        )
+        self.assertEqual(summarize_blocked_pane_output(raw, fallback=""), "")
+
+    def test_agy_auto_mode_banner_with_real_trust_prompt_keeps_prompt(self) -> None:
+        raw = (
+            "Auto is now the default agent mode\n"
+            "esc to dismiss\n"
+            "Do you trust the contents of this project?\n"
+            "❯ Yes, I trust this folder\n"
+            "↑/↓ navigate · enter confirm\n"
+            "0/1048k\n"
+        )
+        summary = summarize_blocked_pane_output(raw, fallback="")
+        self.assertIn("Do you trust the contents of this project?", summary)
+        self.assertIn("Yes, I trust this folder", summary)
+
 
 if __name__ == "__main__":
     unittest.main()
