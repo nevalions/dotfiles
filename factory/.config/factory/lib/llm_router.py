@@ -14,6 +14,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
@@ -72,20 +75,97 @@ def _normalize_chat_url(base_url: str) -> str:
     return f"{cleaned}/chat/completions"
 
 
+def _has_socks_proxy(env: Mapping[str, str] | None = None) -> bool:
+    environ = os.environ if env is None else env
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        val = str(environ.get(key) or "").strip().lower()
+        if val.startswith("socks"):
+            return True
+    return False
+
+
+def _curl_escape(value: str) -> str:
+    cleaned = value.replace("\r", "").replace("\n", "")
+    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def post_json_with_socks_fallback(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: float,
+    *,
+    response_label: str = "LLM",
+) -> dict[str, Any]:
+    """POST JSON using urllib, falling back to curl when a SOCKS proxy is configured."""
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if _has_socks_proxy() and shutil.which("curl"):
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="wb", prefix="factory-http-", suffix=".json", delete=False) as tf:
+                tf.write(body_bytes)
+                tmp_path = Path(tf.name)
+            os.chmod(tmp_path, 0o600)
+            cfg_lines = [
+                f'url = "{_curl_escape(url)}"',
+                'request = "POST"',
+                f'data-binary = "@{_curl_escape(str(tmp_path))}"',
+            ]
+            for hk, hv in headers.items():
+                cfg_lines.append(f'header = "{_curl_escape(hk)}: {_curl_escape(hv)}"')
+            proc = subprocess.run(
+                [
+                    "curl",
+                    "-sS",
+                    "--max-time",
+                    str(max(1.0, float(timeout))),
+                    "-K",
+                    "-",
+                    "-w",
+                    "\n%{http_code}",
+                ],
+                input="\n".join(cfg_lines) + "\n",
+                capture_output=True,
+                text=True,
+                timeout=max(2.0, float(timeout) + 5.0),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(str(exc)) from exc
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        if proc.returncode != 0:
+            raise urllib.error.URLError(proc.stderr.strip() or f"curl exited {proc.returncode}")
+        raw_out = proc.stdout
+        raw_body, _, code_str = raw_out.rpartition("\n")
+        try:
+            status_code = int(code_str.strip())
+        except ValueError:
+            status_code = 0
+        if status_code >= 400:
+            raise urllib.error.HTTPError(url, status_code, f"HTTP {status_code}", {}, None)
+        parsed = json.loads(raw_body)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{response_label} response must be a JSON object")
+        return parsed
+
+    req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{response_label} response must be a JSON object")
+    return parsed
+
+
 def _default_transport(
     url: str,
     headers: dict[str, str],
     payload: dict[str, Any],
     timeout: float,
 ) -> dict[str, Any]:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-    parsed = json.loads(raw)
-    if not isinstance(parsed, dict):
-        raise ValueError("LLM response must be a JSON object")
-    return parsed
+    return post_json_with_socks_fallback(url, headers, payload, timeout, response_label="LLM")
 
 
 @dataclass(frozen=True)

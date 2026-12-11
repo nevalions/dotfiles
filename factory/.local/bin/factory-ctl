@@ -1958,7 +1958,9 @@ def cmd_skills(args: argparse.Namespace) -> int:
                     )
                     t3_model = args.model or "opencode-go/deepseek-v4.1-flash"
                 else:
-                    t3_adapter = AgyHeadlessEvalAdapter()
+                    t3_adapter = AgyHeadlessEvalAdapter(
+                        timeout_s=max(60.0, min(180.0, float(args.max_seconds)))
+                    )
                     t3_model = args.model or "gemini-4-hydrogen-medium"
                 results["tier3"] = run_tier3_paired_eval(
                     skill_entry=skill_entry,

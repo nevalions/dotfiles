@@ -4569,6 +4569,100 @@ class TestAdvisorAndGate7(unittest.TestCase):
             self.assertEqual(degraded["status"], "degraded_no_llm")
             self.assertEqual(degraded["filed_beads"], [])
 
+    def test_advisor_surfaces_skill_maintenance_recommendations(self) -> None:
+        from lib.advisor import build_deterministic_recommendations
+
+        report = {"summary": {}, "failures": {}, "pipeline_versions": [], "experiments": [], "tokens": {}}
+        jev = {"decision": {"action": "hold", "reason": "ok"}}
+        skills_report = {
+            "totals": {"distinct_tasks": 10},
+            "skills": [
+                {
+                    "skill_id": "broken-skill",
+                    "observed_loads": 3,
+                    "tier1": {"status": "fail", "finding_codes": ["missing_relative_ref"]},
+                    "tier2": {"candidates": []},
+                    "tier3": {},
+                    "recommendation": {"action": "collect_more_evidence", "reason": "tier3_not_run"},
+                },
+                {
+                    "skill_id": "missed-skill",
+                    "observed_loads": 4,
+                    "tier1": {"status": "ok", "finding_codes": []},
+                    "tier2": {"candidates": [{"peer_skill_id": "peer-skill", "verdict": "overlapping"}]},
+                    "tier3": {"pass_delta_pp": 0.0, "missed_loads": 2},
+                    "recommendation": {"action": "revise_description", "reason": "automatic_routing_misses"},
+                },
+                {
+                    "skill_id": "peer-skill",
+                    "observed_loads": 6,
+                    "tier1": {"status": "ok", "finding_codes": []},
+                    "tier2": {"candidates": [{"peer_skill_id": "missed-skill", "verdict": "overlapping"}]},
+                    "tier3": {},
+                    "recommendation": {"action": "not_evaluated", "reason": "no_evaluations_recorded"},
+                },
+                *[
+                    {
+                        "skill_id": f"busy-{i}",
+                        "observed_loads": 10 + i,
+                        "tier1": {"status": "not_run", "finding_codes": []},
+                        "tier2": {"candidates": []},
+                        "tier3": {},
+                        "recommendation": {"action": "not_evaluated", "reason": "no_evaluations_recorded"},
+                    }
+                    for i in range(4)
+                ],
+            ],
+        }
+        recs = build_deterministic_recommendations(report, jev, skills_report=skills_report)
+        titles = [r["title"] for r in recs]
+        self.assertIn("Fix Tier 1 static errors in skill 'broken-skill'", titles)
+        self.assertIn("Skill 'missed-skill': revise description", titles)
+        overlap_titles = [t for t in titles if t.startswith("Review semantic overlap:")]
+        self.assertEqual(overlap_titles, ["Review semantic overlap: 'missed-skill' vs 'peer-skill'"])
+        eval_titles = [t for t in titles if t.startswith("Evaluate high-use skill ")]
+        self.assertEqual(len(eval_titles), 3)
+        self.assertIn("Evaluate high-use skill 'busy-3' (13 live loads)", eval_titles)
+
+    def test_post_json_with_socks_fallback_uses_curl_config_stdin(self) -> None:
+        import urllib.error
+        from lib.llm_router import post_json_with_socks_fallback
+
+        seen: dict[str, Any] = {}
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            seen["cmd"] = cmd
+            seen["input"] = kwargs.get("input", "")
+            return subprocess.CompletedProcess(cmd, 0, '{"ok": true}\n200', "")
+
+        with (
+            mock.patch.dict(os.environ, {"HTTPS_PROXY": "socks5h://127.0.0.1:1080"}, clear=False),
+            mock.patch("lib.llm_router.shutil.which", return_value="/usr/bin/curl"),
+            mock.patch("lib.llm_router.subprocess.run", side_effect=fake_run),
+        ):
+            out = post_json_with_socks_fallback(
+                "https://opencode.ai/zen/go/v1/chat/completions",
+                {"Authorization": "Bearer secret-tok", "Content-Type": "application/json"},
+                {"model": "deepseek-v4.1-flash"},
+                15.0,
+            )
+        self.assertEqual(out, {"ok": True})
+        self.assertNotIn("secret-tok", " ".join(seen["cmd"]))
+        self.assertIn("Bearer secret-tok", seen["input"])
+        self.assertIn("-K", seen["cmd"])
+
+        def fake_429(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 0, '{"error": "rate"}\n429', "")
+
+        with (
+            mock.patch.dict(os.environ, {"HTTPS_PROXY": "socks5h://127.0.0.1:1080"}, clear=False),
+            mock.patch("lib.llm_router.shutil.which", return_value="/usr/bin/curl"),
+            mock.patch("lib.llm_router.subprocess.run", side_effect=fake_429),
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                post_json_with_socks_fallback("https://example.test", {}, {}, 5.0)
+            self.assertEqual(ctx.exception.code, 429)
+
 
 class TestFactoryCtlCliSmoke(unittest.TestCase):
     @staticmethod

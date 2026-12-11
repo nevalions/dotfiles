@@ -14,7 +14,8 @@ from typing import Any, Callable, Mapping, Sequence
 from .beads import create_bead, list_open_beads
 from .jev_questions import DEFAULT_CONFIG_DIR, FactoryJevRouter, read_secure_env_key
 from .ledger import DEFAULT_STATE_DIR, FactoryLedger
-from .llm_router import FlashRouter
+from .llm_router import FlashRouter, post_json_with_socks_fallback
+from .skills_report import compute_skills_report
 from .stats import compute_stats, parse_since
 from .telemetry import record_opencode_usage
 
@@ -51,14 +52,7 @@ def _strip_code_fences(text: str) -> str:
 
 
 def _default_transport(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float) -> dict[str, Any]:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-    parsed = json.loads(raw)
-    if not isinstance(parsed, dict):
-        raise ValueError("OpenCode Go response must be a JSON object")
-    return parsed
+    return post_json_with_socks_fallback(url, headers, payload, timeout, response_label="OpenCode Go")
 
 
 class OpenCodeGoClient:
@@ -183,9 +177,101 @@ class OpenCodeGoClient:
         }
 
 
+def _append_skill_recommendations(
+    recs: list[dict[str, Any]],
+    skills_report: Mapping[str, Any] | None,
+) -> None:
+    if not isinstance(skills_report, Mapping):
+        return
+    skills = skills_report.get("skills")
+    if not isinstance(skills, Sequence):
+        return
+
+    seen_overlaps: set[tuple[str, str]] = set()
+    eval_candidates: list[tuple[int, str, str, str]] = []
+    for row in skills:
+        if not isinstance(row, Mapping):
+            continue
+        skill_id = str(row.get("skill_id") or "").strip()
+        if not skill_id:
+            continue
+        loads = int(row.get("observed_loads") or 0)
+        tier1 = row.get("tier1") if isinstance(row.get("tier1"), Mapping) else {}
+        tier2 = row.get("tier2") if isinstance(row.get("tier2"), Mapping) else {}
+        tier3 = row.get("tier3") if isinstance(row.get("tier3"), Mapping) else {}
+        rec = row.get("recommendation") if isinstance(row.get("recommendation"), Mapping) else {}
+        action = str(rec.get("action") or "")
+        reason = str(rec.get("reason") or "")
+
+        if str(tier1.get("status") or "") == "fail":
+            codes = ", ".join(str(c) for c in (tier1.get("finding_codes") or [])[:4]) or "tier1_error"
+            recs.append(
+                {
+                    "priority": 1,
+                    "category": "skill_maintenance",
+                    "title": f"Fix Tier 1 static errors in skill '{skill_id}'",
+                    "rationale": f"Tier 1 static preflight failed ({codes}); observed_loads={loads}.",
+                    "proposed_action": f"Inspect '{skill_id}' SKILL.md references/paths and verify with factory-ctl skills eval --tier 1 --skill {skill_id}.",
+                    "source": "skills_report",
+                }
+            )
+        elif action in {"revise_description", "revise_instructions"}:
+            action_label = "revise description" if action == "revise_description" else "revise instructions"
+            delta_pp = tier3.get("pass_delta_pp")
+            missed = int(tier3.get("missed_loads") or 0)
+            recs.append(
+                {
+                    "priority": 2,
+                    "category": "skill_maintenance",
+                    "title": f"Skill '{skill_id}': {action_label}",
+                    "rationale": f"Skill recommendation={action} ({reason}); observed_loads={loads}, pass_delta_pp={delta_pp}, missed_loads={missed}.",
+                    "proposed_action": f"Review '{skill_id}' SKILL.md and re-run factory-ctl skills eval --skill {skill_id} after human review.",
+                    "source": "skills_report",
+                }
+            )
+        elif loads >= 5 and action in {"not_evaluated", "collect_more_evidence"}:
+            eval_candidates.append((loads, skill_id, action, reason))
+
+        for cand in tier2.get("candidates") or []:
+            if not isinstance(cand, Mapping) or str(cand.get("verdict") or "") != "overlapping":
+                continue
+            peer_id = str(cand.get("peer_skill_id") or "").strip()
+            if not peer_id or peer_id == skill_id:
+                continue
+            pair = (min(skill_id, peer_id), max(skill_id, peer_id))
+            if pair in seen_overlaps:
+                continue
+            seen_overlaps.add(pair)
+            recs.append(
+                {
+                    "priority": 3,
+                    "category": "skill_overlap",
+                    "title": f"Review semantic overlap: '{pair[0]}' vs '{pair[1]}'",
+                    "rationale": "Tier 2 semantic overlap flagged both skills as overlapping.",
+                    "proposed_action": "Run a near-miss routing test before any manual consolidation decision.",
+                    "source": "skills_report",
+                }
+            )
+
+    eval_candidates.sort(key=lambda item: (-item[0], item[1]))
+    for loads, skill_id, action, reason in eval_candidates[:3]:
+        recs.append(
+            {
+                "priority": 3,
+                "category": "skill_evaluation",
+                "title": f"Evaluate high-use skill '{skill_id}' ({loads} live loads)",
+                "rationale": f"Skill '{skill_id}' has {loads} observed loads with status {action} ({reason}).",
+                "proposed_action": f"Run factory-ctl skills eval --tier 1 --skill {skill_id} and paired Tier 3 trials.",
+                "source": "skills_report",
+            }
+        )
+
+
 def build_deterministic_recommendations(
     report: Mapping[str, Any],
     jev_decisions: Mapping[str, Any],
+    *,
+    skills_report: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Synthesize ranked, propose-only recommendations from pipeline metrics and Jev Gate 7."""
     recs: list[dict[str, Any]] = []
@@ -272,6 +358,8 @@ def build_deterministic_recommendations(
             }
         )
 
+    _append_skill_recommendations(recs, skills_report)
+
     action = str((jev_decisions.get("decision") or {}).get("action") or "")
     if action in ("investigate_regression", "fix_prompt_or_workflow", "adjust_model_tier") and not recs:
         recs.append(
@@ -289,10 +377,14 @@ def build_deterministic_recommendations(
     return recs
 
 
-def _compact_stats_for_llm(report: Mapping[str, Any]) -> dict[str, Any]:
+def _compact_stats_for_llm(
+    report: Mapping[str, Any],
+    *,
+    skills_report: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     summary = report.get("summary") or {}
     failures = report.get("failures") or {}
-    return {
+    out: dict[str, Any] = {
         "total_lanes": summary.get("total_lanes"),
         "completed_lanes": summary.get("completed_lanes"),
         "completion_rate": summary.get("completion_rate"),
@@ -308,6 +400,25 @@ def _compact_stats_for_llm(report: Mapping[str, Any]) -> dict[str, Any]:
         "experiments": report.get("experiments") or [],
         "tokens": report.get("tokens") or {},
     }
+    if isinstance(skills_report, Mapping):
+        raw_skills = skills_report.get("skills") if isinstance(skills_report.get("skills"), Sequence) else []
+        top_skills = [
+            {
+                "skill_id": s.get("skill_id"),
+                "observed_loads": s.get("observed_loads"),
+                "tier1_status": (s.get("tier1") or {}).get("status"),
+                "tier3_status": (s.get("tier3") or {}).get("status"),
+                "pass_delta_pp": (s.get("tier3") or {}).get("pass_delta_pp"),
+                "recommendation": (s.get("recommendation") or {}).get("action"),
+            }
+            for s in raw_skills[:10]
+            if isinstance(s, Mapping)
+        ]
+        out["skills"] = {
+            "totals": skills_report.get("totals") or {},
+            "top_skills": top_skills,
+        }
+    return out
 
 
 def _normalize_title(title: str) -> str:
@@ -339,6 +450,7 @@ def run_advisor(
     sync_tokens: bool = True,
     use_jev: bool = True,
     use_llm: bool = True,
+    include_skills: bool = True,
     jev_router: FactoryJevRouter | None = None,
     llm_client: OpenCodeGoClient | None = None,
     file_beads: bool = False,
@@ -388,7 +500,18 @@ def run_advisor(
                 "probabilities": {},
             }
 
-    baseline_recs = build_deterministic_recommendations(report, jev_result_dict)
+    skills_report: dict[str, Any] | None = None
+    if include_skills:
+        try:
+            skills_report = compute_skills_report(ledger, since=eff_since)
+        except Exception:
+            skills_report = None
+
+    baseline_recs = build_deterministic_recommendations(
+        report,
+        jev_result_dict,
+        skills_report=skills_report,
+    )
     recommendations = list(baseline_recs)
     status = "ok"
     llm_model: str | None = None
@@ -406,7 +529,7 @@ def run_advisor(
         else:
             try:
                 llm_out = llm_client.summarize(
-                    compact_stats=_compact_stats_for_llm(report),
+                    compact_stats=_compact_stats_for_llm(report, skills_report=skills_report),
                     jev_decision=jev_result_dict,
                     baseline_recommendations=baseline_recs,
                 )
@@ -444,7 +567,7 @@ def run_advisor(
             "Never suggest bypassing safety gates or auto-mutating production configs."
         )
         user_payload = {
-            "stats": _compact_stats_for_llm(report),
+            "stats": _compact_stats_for_llm(report, skills_report=skills_report),
             "jev_gate7": jev_result_dict,
             "baseline_recommendations": list(baseline_recs),
         }
