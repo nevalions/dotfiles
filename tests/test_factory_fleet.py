@@ -2120,10 +2120,23 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
         self.assertEqual(dot_pass.delivery_style, "local_squash_no_ci")
         self.assertEqual(dot_pass.reasons, ())
 
-        kube_repo = self._make_git_repo(
-            "kube-lvl47",
-            with_beads=True,
-            remote_url="https://forgejo.example/linroot/kube-lvl47.git",
+        kube_repo = self.tmp_path / "kube-lvl47"
+        kube_repo.mkdir(parents=True, exist_ok=True)
+        for git_args in (
+            ["init", "-b", "main"],
+            ["config", "user.name", "linroot"],
+            ["config", "user.email", "nevalions@gmail.com"],
+        ):
+            subprocess.run(["git", *git_args], cwd=str(kube_repo), check=True, capture_output=True)
+        (kube_repo / ".beads").mkdir(parents=True, exist_ok=True)
+        (kube_repo / "README.md").write_text("kube\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=str(kube_repo), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(kube_repo), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://forgejo.example/linroot/kube-lvl47.git"],
+            cwd=str(kube_repo),
+            check=True,
+            capture_output=True,
         )
         kube_policy = lambda p: RepoPolicy(
             repo_root=str(p),
@@ -4662,6 +4675,101 @@ class TestMasterFleetPersistence(unittest.TestCase):
         rendered = format_capabilities_text(strict_blocked, [])
         self.assertIn("honcho_plugin=no", rendered)
         self.assertIn("honcho_key=no", rendered)
+
+    def test_semgrep_socks_preflight_and_manual_decision_snooze_in_labeled_mode(self) -> None:
+        from lib.capabilities import probe_semgrep_socks_support
+
+        # No SOCKS proxy configured -> True even if binary missing pysocks.
+        self.assertTrue(probe_semgrep_socks_support(env={}, which_fn=lambda _t: "/usr/bin/semgrep"))
+        # SOCKS proxy active and run_fn fails -> False -> kube-lvl47 repo capability blocked.
+        self.assertFalse(
+            probe_semgrep_socks_support(
+                env={"ALL_PROXY": "socks5h://127.0.0.1:1080"},
+                which_fn=lambda _t: "/usr/bin/semgrep",
+                run_fn=lambda _cmd, _t: subprocess.CompletedProcess([], 1, stdout="", stderr="No module named socks"),
+            )
+        )
+        self.assertTrue(
+            probe_semgrep_socks_support(
+                env={"ALL_PROXY": "socks5h://127.0.0.1:1080"},
+                which_fn=lambda _t: "/usr/bin/semgrep",
+                run_fn=lambda _cmd, _t: subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+            )
+        )
+
+        host_bad_socks = probe_host_capabilities(
+            host_name="bay-claw",
+            env={"FORGEJO_TOKEN": "tok-test"},
+            which_fn=lambda tool: f"/usr/bin/{tool}",
+            hc_probe_fn=lambda _bin: True,
+            ram_gb_fn=lambda: 8.5,
+            disk_gb_fn=lambda _p: 45.0,
+            kube_contexts_fn=lambda: ("bay",),
+            docker_probe_fn=lambda: True,
+            docker_registry_auth_fn=lambda: True,
+            semgrep_socks_probe_fn=lambda: False,
+        )
+        self.assertFalse(host_bad_socks.semgrep_socks_ok)
+        self.assertIn("semgrep_socks=missing_pysocks", format_capabilities_text(host_bad_socks, []))
+
+        kube_repo = self.tmp_path / "kube-lvl47"
+        kube_repo.mkdir(parents=True, exist_ok=True)
+        for git_args in (
+            ["init", "-b", "main"],
+            ["config", "user.name", "linroot"],
+            ["config", "user.email", "nevalions@gmail.com"],
+        ):
+            subprocess.run(["git", *git_args], cwd=str(kube_repo), check=True, capture_output=True)
+        (kube_repo / ".beads").mkdir(parents=True, exist_ok=True)
+        (kube_repo / "README.md").write_text("kube\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=str(kube_repo), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(kube_repo), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://forgejo.example/linroot/kube-lvl47.git"],
+            cwd=str(kube_repo),
+            check=True,
+            capture_output=True,
+        )
+        repo_cap = check_repo_capability(kube_repo, host_bad_socks)
+        self.assertFalse(repo_cap.capable)
+        self.assertIn("missing_semgrep_pysocks", repo_cap.reasons)
+
+        # propose_and_labeled mode must honor manual_decision snoozes even on auto-factory labeled beads.
+        cfg = ProactiveConfig(mode="propose_and_labeled", allow_repos=("kube-lvl47",), max_auto_lanes=2)
+        cands = [
+            ProactiveCandidate(
+                issue_id="kube-50xg",
+                title="Parked prerequisite",
+                priority=1,
+                status="open",
+                repo="kube-lvl47",
+                repo_path=str(kube_repo),
+                labels=("auto-factory",),
+            ),
+        ]
+        triage = [
+            ProactiveTriageRecord(
+                dedupe_key="kube-lvl47:kube-50xg",
+                issue_id="kube-50xg",
+                repo="kube-lvl47",
+                machine="",
+                verdict="manual_decision",
+                reason="Prerequisite parked",
+                evidence="parked:kube-lvl47-kube-50xg",
+                bead_updated_at="",
+                triaged_at=1000.0,
+                snooze_until=2000.0,
+            )
+        ]
+        plan = evaluate_proactive_tick(
+            cfg,
+            candidates=cands,
+            lanes=[],
+            recent_events=[],
+            triage_records=triage,
+            now=1500.0,
+        )
+        self.assertEqual(plan.spawn_actions, ())
 
 
 if __name__ == "__main__":

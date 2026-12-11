@@ -802,20 +802,20 @@ def evaluate_proactive_tick(
             repo_allow = (cfg.master_allow_repos or cfg.allow_repos) if (is_master and cand_is_local) else cfg.allow_repos
             has_label = cfg.auto_spawn_label in cand.labels
             is_verified_easy_fix = dkey in verified_easy_fix_keys
+            triage = triage_by_key.get(dkey)
+            if (
+                triage is not None
+                and triage.verdict == "manual_decision"
+                and _triage_is_current(triage, cand)
+                and (triage.snooze_until <= 0 or ref_now < triage.snooze_until)
+            ):
+                continue
             if cfg.mode == "propose_and_labeled":
                 if not (has_label or is_verified_easy_fix):
                     continue
                 if repo_allow and not _repo_matches_allowlist(cand, repo_allow):
                     continue
             elif cfg.mode == "auto_spawn":
-                triage = triage_by_key.get(dkey)
-                if (
-                    triage is not None
-                    and triage.verdict == "manual_decision"
-                    and _triage_is_current(triage, cand)
-                    and (triage.snooze_until <= 0 or ref_now < triage.snooze_until)
-                ):
-                    continue
                 if not _repo_matches_allowlist(cand, repo_allow):
                     continue
 

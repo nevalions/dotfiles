@@ -38,6 +38,7 @@
       "command(factory-ctl ci-logs)",
       "command(factory-ctl approve-done)",
       "command(factory-ctl cleanup)",
+      "command(factory-ctl cancel)",
       "command(factory-ctl wiki)",
       "command(factory-ctl wiki-lock)",
       "command(factory-ctl drain)",

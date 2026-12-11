@@ -42,6 +42,7 @@ DEFAULT_PROBE_TOOLS: tuple[str, ...] = (
     "go",
     "cargo",
     "gh",
+    "semgrep",
     "markdownlint-cli2",
 )
 
@@ -54,7 +55,8 @@ DEFAULT_REPO_REQUIREMENTS: dict[str, dict[str, Any]] = {
     },
     "kube-lvl47": {
         "required_tools": ("python3",),
-        "optional_tools": ("kubectl", "helm", "flux", "docker"),
+        "optional_tools": ("kubectl", "helm", "flux", "docker", "semgrep"),
+        "require_semgrep_socks": True,
     },
     "ci-images": {
         "required_tools": (),
@@ -89,6 +91,7 @@ class HostCapabilities:
     docker_registry_auth: bool = False
     honcho_key_present: bool = False
     honcho_plugin_present: bool = True
+    semgrep_socks_ok: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -326,6 +329,72 @@ def probe_docker_daemon(
     return proc.returncode == 0
 
 
+def _resolve_script_python(script_path: Path) -> str | None:
+    try:
+        first_line = script_path.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        first_line = ""
+    if first_line.startswith("#!"):
+        interp = first_line[2:].strip().split()
+        if interp:
+            cand = Path(interp[0])
+            if cand.name == "env" and len(interp) > 1:
+                return interp[1]
+            if cand.is_file():
+                return str(cand)
+    for sib in ("python3", "python"):
+        cand = script_path.parent / sib
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def probe_semgrep_socks_support(
+    *,
+    semgrep_binary: str = "semgrep",
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    run_fn: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+) -> bool:
+    """Return False when a SOCKS proxy is configured and semgrep's Python lacks `pysocks` (`socks`)."""
+    active_env = os.environ if env is None else env
+    has_socks_proxy = any(
+        "socks" in str(active_env.get(k) or "").lower()
+        for k in ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+    )
+    if not has_socks_proxy:
+        return True
+    finder = which_fn or shutil.which
+    semgrep_path = finder(semgrep_binary)
+    if not semgrep_path:
+        return True
+    if run_fn is not None:
+        try:
+            proc = run_fn([semgrep_path, "-c", "import socks"], 2.0)
+            return proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    raw_bin = Path(semgrep_path)
+    if not raw_bin.exists():
+        return True
+    resolved_bin = raw_bin.resolve()
+    interp = _resolve_script_python(resolved_bin)
+    if not interp:
+        return True
+    try:
+        proc = subprocess.run(
+            [interp, "-c", "import socks"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
 def _normalize_registry_host(entry: str) -> str:
     raw = (entry or "").strip()
     if not raw:
@@ -426,6 +495,72 @@ def _check_https_git_auth(
             env=active_env,
             check=False,
         )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _resolve_script_python(script_path: Path) -> str | None:
+    try:
+        first_line = script_path.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        first_line = ""
+    if first_line.startswith("#!"):
+        interp = first_line[2:].strip().split()
+        if interp:
+            cand = Path(interp[0])
+            if cand.name == "env" and len(interp) > 1:
+                return interp[1]
+            if cand.is_file():
+                return str(cand)
+    for sib in ("python3", "python"):
+        cand = script_path.parent / sib
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def probe_semgrep_socks_support(
+    *,
+    semgrep_binary: str = "semgrep",
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    run_fn: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+) -> bool:
+    """Return False when a SOCKS proxy is configured and semgrep's Python lacks `pysocks` (`socks`)."""
+    active_env = os.environ if env is None else env
+    has_socks_proxy = any(
+        "socks" in str(active_env.get(k) or "").lower()
+        for k in ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+    )
+    if not has_socks_proxy:
+        return True
+    finder = which_fn or shutil.which
+    semgrep_path = finder(semgrep_binary)
+    if not semgrep_path:
+        return True
+    if run_fn is not None:
+        try:
+            proc = run_fn([semgrep_path, "-c", "import socks"], 2.0)
+            return proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    raw_bin = Path(semgrep_path)
+    if not raw_bin.exists():
+        return True
+    resolved_bin = raw_bin.resolve()
+    interp = _resolve_script_python(resolved_bin)
+    if not interp:
+        return True
+    try:
+        proc = subprocess.run(
+            [interp, "-c", "import socks"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
     if proc.returncode != 0:
@@ -532,6 +667,72 @@ def has_remote_factory_branch(repo_path: str | Path, issue_id: str) -> bool:
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+    return proc.returncode == 0
+
+
+def _resolve_script_python(script_path: Path) -> str | None:
+    try:
+        first_line = script_path.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        first_line = ""
+    if first_line.startswith("#!"):
+        interp = first_line[2:].strip().split()
+        if interp:
+            cand = Path(interp[0])
+            if cand.name == "env" and len(interp) > 1:
+                return interp[1]
+            if cand.is_file():
+                return str(cand)
+    for sib in ("python3", "python"):
+        cand = script_path.parent / sib
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def probe_semgrep_socks_support(
+    *,
+    semgrep_binary: str = "semgrep",
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    run_fn: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
+) -> bool:
+    """Return False when a SOCKS proxy is configured and semgrep's Python lacks `pysocks` (`socks`)."""
+    active_env = os.environ if env is None else env
+    has_socks_proxy = any(
+        "socks" in str(active_env.get(k) or "").lower()
+        for k in ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+    )
+    if not has_socks_proxy:
+        return True
+    finder = which_fn or shutil.which
+    semgrep_path = finder(semgrep_binary)
+    if not semgrep_path:
+        return True
+    if run_fn is not None:
+        try:
+            proc = run_fn([semgrep_path, "-c", "import socks"], 2.0)
+            return proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    raw_bin = Path(semgrep_path)
+    if not raw_bin.exists():
+        return True
+    resolved_bin = raw_bin.resolve()
+    interp = _resolve_script_python(resolved_bin)
+    if not interp:
+        return True
+    try:
+        proc = subprocess.run(
+            [interp, "-c", "import socks"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def probe_host_capabilities(
@@ -558,6 +759,7 @@ def probe_host_capabilities(
     honcho_key_fn: Callable[[], bool] | None = None,
     honcho_plugin_fn: Callable[[], bool] | None = None,
     require_honcho: bool | None = None,
+    semgrep_socks_probe_fn: Callable[[], bool] | None = None,
 ) -> HostCapabilities:
     """Probe local host runtime, tools, resources, and credentials for Master fallback."""
     active_env = os.environ if env is None else env
@@ -587,6 +789,11 @@ def probe_host_capabilities(
         bool(honcho_key_fn())
         if honcho_key_fn is not None
         else has_honcho_api_key(env=active_env, env_files=honcho_env_files, config_path=honcho_config_path)
+    )
+    semgrep_socks_ok = (
+        bool(semgrep_socks_probe_fn())
+        if semgrep_socks_probe_fn is not None
+        else probe_semgrep_socks_support(env=active_env, which_fn=finder)
     )
     cpu_count = os.cpu_count() or 1
 
@@ -637,6 +844,7 @@ def probe_host_capabilities(
         docker_registry_auth=docker_auth_ok,
         honcho_key_present=honcho_key_ok,
         honcho_plugin_present=honcho_plugin_ok,
+        semgrep_socks_ok=semgrep_socks_ok,
     )
 
 
@@ -752,6 +960,11 @@ def check_repo_capability(
         elif not host_caps.docker_daemon_ok:
             reasons.append("docker_daemon_unreachable")
 
+    if (req.get("require_semgrep_socks") or (resolved / "scripts" / "semgrep-scan.sh").is_file()) and (
+        host_caps.tools.get("semgrep", False) and not host_caps.semgrep_socks_ok
+    ):
+        reasons.append("missing_semgrep_pysocks")
+
     deduped_reasons = tuple(dict.fromkeys(reasons))
     return RepoCapability(
         repo_name=repo_name,
@@ -830,7 +1043,7 @@ def format_capabilities_text(
     lines = [
         f"Host: {host_caps.host_name}  |  Status: {status}",
         f"Resources: {host_caps.cpu_count} vCPU, RAM avail {ram_str} (min {host_caps.min_free_ram_gb:.1f}), Disk free {disk_str} (min {host_caps.min_free_disk_gb:.1f})",
-        f"Runtime: hc={'ok' if host_caps.hc_reachable else 'unreachable'}, docker_daemon={'ok' if host_caps.docker_daemon_ok else 'no'}, harbor_auth={'yes' if host_caps.docker_registry_auth else 'no'}, forgejo_token={'yes' if host_caps.forgejo_token_present else 'no'}, honcho_plugin={'yes' if host_caps.honcho_plugin_present else 'no'}, honcho_key={'yes' if host_caps.honcho_key_present else 'no'}, kube_contexts={','.join(host_caps.kube_contexts) or 'none'}",
+        f"Runtime: hc={'ok' if host_caps.hc_reachable else 'unreachable'}, docker_daemon={'ok' if host_caps.docker_daemon_ok else 'no'}, harbor_auth={'yes' if host_caps.docker_registry_auth else 'no'}, forgejo_token={'yes' if host_caps.forgejo_token_present else 'no'}, honcho_plugin={'yes' if host_caps.honcho_plugin_present else 'no'}, honcho_key={'yes' if host_caps.honcho_key_present else 'no'}, semgrep_socks={'ok' if host_caps.semgrep_socks_ok else 'missing_pysocks'}, kube_contexts={','.join(host_caps.kube_contexts) or 'none'}",
         f"Kube-Watch readiness: {kw_str}",
         f"Tools present: {', '.join(present_tools) or 'none'}",
         f"Tools missing: {', '.join(missing_tools) or 'none'}",

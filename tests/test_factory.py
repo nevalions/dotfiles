@@ -14237,6 +14237,139 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
                 self.assertEqual(res["findings"], [], f"{skill_md}: {res['findings']}")
         self.assertGreaterEqual(checked, 30)
 
+    def test_cleanup_preserves_tracked_factory_files_and_parks_prereq_plan_lanes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-root-causes-") as td:
+            base = Path(td)
+            origin = base / "origin.git"
+            repo = base / "kube-lvl47"
+            wt_dir = base / "worktrees"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+            repo.mkdir(parents=True, exist_ok=True)
+            for git_args in (
+                ["init", "-b", "main"],
+                ["config", "user.name", "linroot"],
+                ["config", "user.email", "nevalions@gmail.com"],
+            ):
+                subprocess.run(["git", *git_args], cwd=str(repo), check=True, capture_output=True)
+            (repo / ".factory").mkdir(parents=True, exist_ok=True)
+            (repo / ".factory" / "validation.json").write_text('{"checks": ["true"]}\n', encoding="utf-8")
+            (repo / ".gitignore").write_text(".factory/*\n!.factory/validation.json\n", encoding="utf-8")
+            (repo / "app.py").write_text("v = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitignore", ".factory/validation.json", "app.py"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init with tracked validation.json"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(repo), check=True, capture_output=True)
+
+            jev, sink = _make_stub_jev({})
+            ledger = FactoryLedger(base / "factory.db")
+            herdr = FakeHerdr()
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                dry_run=False,
+            )
+
+            # 1. Tracked .factory/validation.json survives teardown (both intact and if previously deleted).
+            lane1 = ctl.spawn(
+                repo,
+                "kube-jj1",
+                title="Tracked validation cleanup",
+                requested_mode="commit-only",
+                worktree_base_dir=wt_dir,
+                use_herdr_worktree=False,
+            )
+            wt1 = Path(lane1.worktree_path)
+            fdir1 = factory_dir(wt1)
+            self.assertTrue((fdir1 / "validation.json").is_file())
+            (fdir1 / "validation.json").unlink()  # Simulate earlier broken rmtree leaving D .factory/validation.json
+            write_json(fdir1 / "delivery.json", {"status": "delivered", "remote_verified": True})
+            write_json(fdir1 / "closeout.json", {"status": "done", "honcho": "ok"})
+            write_json(fdir1 / "bead_closed.json", {"status": "closed", "issue_id": "kube-jj1"})
+            ledger.update_lane(lane1.lane_id, stage="done", status="DONE", last_candidate_sha="sha-jj1")
+            res1 = ctl.cleanup(lane1.lane_id)
+            self.assertTrue(res1["worktree_removed"])
+            self.assertFalse(wt1.exists())
+            self.assertEqual(ledger.get_lane(lane1.lane_id).status, "CLEANED")
+
+            lane1b = ctl.spawn(
+                repo,
+                "kube-jj2",
+                title="Tracked validation intact cleanup",
+                requested_mode="commit-only",
+                worktree_base_dir=wt_dir,
+                use_herdr_worktree=False,
+            )
+            wt1b = Path(lane1b.worktree_path)
+            fdir1b = factory_dir(wt1b)
+            self.assertTrue((fdir1b / "validation.json").is_file())
+            write_json(fdir1b / "delivery.json", {"status": "delivered", "remote_verified": True})
+            write_json(fdir1b / "closeout.json", {"status": "done", "honcho": "ok"})
+            write_json(fdir1b / "bead_closed.json", {"status": "closed", "issue_id": "kube-jj2"})
+            ledger.update_lane(lane1b.lane_id, stage="done", status="DONE", last_candidate_sha="sha-jj2")
+            res1b = ctl.cleanup(lane1b.lane_id)
+            self.assertTrue(res1b["worktree_removed"])
+            self.assertFalse(wt1b.exists())
+            self.assertEqual(ledger.get_lane(lane1b.lane_id).status, "CLEANED")
+
+            # 2. 0-diff plan lane stuck in NEEDS_USER on cross-repo prerequisite auto-parks and frees slot.
+            lane2 = ctl.spawn(
+                repo,
+                "kube-50x",
+                title="Prereq blocked",
+                requested_mode="commit-only",
+                worktree_base_dir=wt_dir,
+                use_herdr_worktree=False,
+            )
+            wt2 = Path(lane2.worktree_path)
+            fdir2 = factory_dir(wt2)
+            write_json(
+                fdir2 / "blocker.json",
+                {
+                    "goal": "Bump sqlite-libs",
+                    "stage": "plan",
+                    "files_changed": [],
+                    "failure": "Cross-repo prerequisite required: separate Forgejo producer repo must rebuild first",
+                    "needs_human": False,
+                },
+            )
+            ledger.open_alert("Factory decision needed", body="Cross-repo prerequisite required", lane_id=lane2.lane_id, source="ceo_notify")
+            ledger.update_lane(lane2.lane_id, stage="plan", status="NEEDS_USER", blocker_summary="Cross-repo prerequisite required")
+            # Backdate updated_at past DEFAULT_PREREQ_PARK_SECONDS.
+            with ledger._connect() as conn:
+                conn.execute("UPDATE lanes SET updated_at = ? WHERE lane_id = ?", (time.time() - 600.0, lane2.lane_id))
+
+            self.assertEqual(ledger.active_lane_count(), 1)
+            ctl.process_all()
+            self.assertEqual(ledger.active_lane_count(), 0)
+            parked = ledger.get_lane(lane2.lane_id)
+            self.assertEqual(parked.status, "CANCELLED")
+            self.assertEqual(parked.failure_category, "prerequisite_parked")
+            self.assertFalse(wt2.exists())
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane2.lane_id), [])
+            triage = ledger.get_proactive_triage(f"{repo.name}:kube-50x")
+            self.assertIsNotNone(triage)
+            self.assertEqual(triage.verdict, "manual_decision")
+            self.assertGreater(triage.snooze_until, time.time() + 3600.0)
+
+            # 3. A lane with real uncommitted diff is NOT auto-parked even with a prerequisite message.
+            lane3 = ctl.spawn(
+                repo,
+                "kube-50d",
+                title="Prereq with diff",
+                requested_mode="commit-only",
+                worktree_base_dir=wt_dir,
+                use_herdr_worktree=False,
+            )
+            wt3 = Path(lane3.worktree_path)
+            (wt3 / "app.py").write_text("v = 2\n", encoding="utf-8")
+            ledger.update_lane(lane3.lane_id, stage="plan", status="NEEDS_USER", blocker_summary="Cross-repo prerequisite required")
+            with ledger._connect() as conn:
+                conn.execute("UPDATE lanes SET updated_at = ? WHERE lane_id = ?", (time.time() - 600.0, lane3.lane_id))
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane3.lane_id).status, "NEEDS_USER")
+            self.assertTrue(wt3.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

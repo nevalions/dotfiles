@@ -29,6 +29,7 @@ from .artifacts import (
     write_json,
 )
 from .beads import (
+    canonical_repo_name,
     collect_local_beads,
     discover_local_bead_repos,
     format_epoch_timestamp,
@@ -75,6 +76,22 @@ from .wiki_hub import (
     validate_wiki_delta,
 )
 
+DEFAULT_PREREQ_PARK_SECONDS = 300.0
+DEFAULT_PREREQ_SNOOZE_HOURS = 6.0
+_PREREQUISITE_BLOCKER_RE = re.compile(
+    r"(?:"
+    r"cross-repo prerequisite"
+    r"|prerequisite required"
+    r"|prerequisite rebuild"
+    r"|waiting on producer"
+    r"|not onboarded"
+    r"|un-onboarded"
+    r"|no newer fixed tags"
+    r"|must rebuild and publish"
+    r"|separate forgejo producer"
+    r")",
+    re.IGNORECASE,
+)
 LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES: tuple[str, ...] = (
     "wiki_queue_failed",
     "honcho_closeout_failed",
@@ -796,6 +813,58 @@ def _build_agy_pane_args(
     ]
 
 
+def _cleanup_factory_dir_preserving_tracked(wt: Path, lane_id: str) -> None:
+    """Archive `.factory` artifacts and remove untracked files while preserving/restoring git-tracked `.factory/*` paths."""
+    fdir = wt / FACTORY_DIR_NAME
+    if fdir.exists():
+        _archive_lane_artifacts(fdir, lane_id)
+    ls_proc = subprocess.run(
+        ["git", "-C", str(wt), "ls-files", "-z", "--", FACTORY_DIR_NAME],
+        capture_output=True,
+        text=False,
+        check=False,
+    )
+    tracked: list[str] = []
+    if ls_proc.returncode == 0 and ls_proc.stdout:
+        for raw in ls_proc.stdout.split(b"\x00"):
+            rel = raw.decode("utf-8", errors="replace").strip()
+            if rel.startswith("./"):
+                rel = rel[2:]
+            if rel:
+                tracked.append(Path(rel).as_posix())
+    if not tracked:
+        if fdir.exists():
+            shutil.rmtree(fdir)
+        return
+
+    tracked_set = set(tracked)
+    if fdir.exists():
+        for root_str, dirnames, filenames in os.walk(fdir, topdown=False, followlinks=False):
+            root_path = Path(root_str)
+            for fname in filenames:
+                fpath = root_path / fname
+                if fpath.relative_to(wt).as_posix() not in tracked_set:
+                    fpath.unlink(missing_ok=True)
+            for dname in dirnames:
+                dpath = root_path / dname
+                if dpath.is_symlink():
+                    if dpath.relative_to(wt).as_posix() not in tracked_set:
+                        dpath.unlink(missing_ok=True)
+                elif dpath.is_dir() and not any(dpath.iterdir()):
+                    dpath.rmdir()
+        if fdir.is_dir() and not any(fdir.iterdir()):
+            fdir.rmdir()
+
+    missing = [rel for rel in tracked if not (wt / rel).exists() and not (wt / rel).is_symlink()]
+    if missing:
+        subprocess.run(
+            ["git", "-C", str(wt), "checkout", "--", *missing],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+
 class FactoryController:
     def __init__(
         self,
@@ -983,6 +1052,7 @@ class FactoryController:
             "command(factory-ctl ci-logs)",
             "command(factory-ctl approve-done)",
             "command(factory-ctl cleanup)",
+            "command(factory-ctl cancel)",
             "command(factory-ctl wiki)",
             "command(factory-ctl wiki-lock)",
             "command(factory-ctl drain)",
@@ -3465,6 +3535,10 @@ class FactoryController:
             if pid
         )
         blocker = read_json(fdir / "blocker.json")
+        if lane.stage == "plan" and lane.status == "NEEDS_USER" and not any_working_pane:
+            parked = self._maybe_park_prerequisite_plan_lane(lane, fdir=fdir, blocker=blocker)
+            if parked is not None:
+                return parked
         intake_pane = self._intake_pane_id(lane)
         intake_status = str(statuses.get(intake_pane) or "").strip().lower() if intake_pane else ""
         prev_intake_status = self._lane_last_intake_status.get(lane.lane_id)
@@ -6827,6 +6901,111 @@ class FactoryController:
                     pass
         return snapshots
 
+    @staticmethod
+    def _prereq_park_seconds() -> float:
+        raw = os.environ.get("FACTORY_PREREQ_PARK_SECONDS", "").strip()
+        if raw:
+            try:
+                return max(0.0, float(raw))
+            except ValueError:
+                pass
+        return DEFAULT_PREREQ_PARK_SECONDS
+
+    @staticmethod
+    def _prereq_snooze_hours() -> float:
+        raw = os.environ.get("FACTORY_PREREQ_SNOOZE_HOURS", "").strip()
+        if raw:
+            try:
+                return max(0.25, float(raw))
+            except ValueError:
+                pass
+        return DEFAULT_PREREQ_SNOOZE_HOURS
+
+    def _maybe_park_prerequisite_plan_lane(
+        self,
+        lane: LaneRecord,
+        *,
+        fdir: Path,
+        blocker: Any,
+    ) -> LaneRecord | None:
+        """Auto-park 0-diff `plan` lanes stuck in `NEEDS_USER` on external/cross-repo prerequisites."""
+        if lane.stage != "plan" or lane.status != "NEEDS_USER":
+            return None
+        blocker_doc = blocker if isinstance(blocker, Mapping) else {}
+        files_changed = blocker_doc.get("files_changed")
+        if isinstance(files_changed, list) and any(str(f or "").strip() for f in files_changed):
+            return None
+        failure_text = str(blocker_doc.get("failure") or lane.blocker_summary or "").strip()
+        if not failure_text or not _PREREQUISITE_BLOCKER_RE.search(failure_text):
+            return None
+        age_seconds = max(0.0, time.time() - float(lane.updated_at or lane.created_at or 0.0))
+        if age_seconds < self._prereq_park_seconds():
+            return None
+
+        wt = Path(lane.worktree_path)
+        if wt.exists() and (wt / ".git").exists():
+            status_proc = subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=all"],
+                cwd=str(wt),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            dirty = [
+                ln for ln in status_proc.stdout.splitlines()
+                if ln.strip() and not ln[3:].strip().startswith(f"{FACTORY_DIR_NAME}/")
+            ]
+            if dirty:
+                return None
+            if (lane.base_sha or "").strip():
+                head_proc = subprocess.run(
+                    ["git", "rev-parse", "--verify", "HEAD"],
+                    cwd=str(wt),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if head_proc.returncode == 0 and head_proc.stdout.strip() != lane.base_sha.strip():
+                    return None
+
+        short_reason = f"Prerequisite parked (0 diff): {failure_text[:160]}"
+        cancelled = self.cancel_lane(
+            lane.lane_id,
+            reason=short_reason,
+            category="prerequisite_parked",
+        )
+        snooze_hours = self._prereq_snooze_hours()
+        canon_repo = canonical_repo_name(lane.repo_name, lane.repo_root, "")
+        self.ledger.upsert_proactive_triage(
+            dedupe_key=f"{canon_repo}:{lane.issue_id}",
+            issue_id=lane.issue_id,
+            repo=canon_repo,
+            verdict="manual_decision",
+            reason=short_reason,
+            evidence=f"parked:{lane.lane_id}",
+            snooze_until=time.time() + snooze_hours * 3600.0,
+        )
+        self.ledger.record_event(
+            "lane_parked_prerequisite",
+            {
+                "lane_id": lane.lane_id,
+                "issue_id": lane.issue_id,
+                "reason": short_reason,
+                "snooze_hours": snooze_hours,
+            },
+            lane_id=lane.lane_id,
+        )
+        if not self.dry_run:
+            try:
+                self.herdr.notification_show(
+                    f"Parked prerequisite lane: {lane.lane_id}",
+                    body=short_reason[:200],
+                    sound="done",
+                )
+            except Exception:
+                pass
+        return cancelled
+
     def _resolve_lane_alerts(self, lane_id: str, *, resolved_by: str) -> int:
         return self.ledger.resolve_alerts(
             lane_id=lane_id,
@@ -7116,10 +7295,7 @@ class FactoryController:
                         retained_reason = "unmerged_commits"
 
                 if retained_reason is None and repo_root.is_dir():
-                    fdir = wt / FACTORY_DIR_NAME
-                    if fdir.exists():
-                        _archive_lane_artifacts(fdir, lane.lane_id)
-                        shutil.rmtree(fdir)
+                    _cleanup_factory_dir_preserving_tracked(wt, lane.lane_id)
                     rm_proc = subprocess.run(
                         ["git", "worktree", "remove", str(wt)],
                         cwd=str(repo_root),
