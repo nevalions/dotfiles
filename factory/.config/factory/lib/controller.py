@@ -177,6 +177,7 @@ DEFAULT_WIKI_LOCK_STALE_SECONDS = 600.0
 INTAKE_IDLE_GRACE_SECONDS = 15.0
 FLEET_WATCH_REVIVE_COOLDOWN_S = 120.0
 DEFAULT_HQ_ROTATE_CONTEXT_TOKENS = 250_000
+DEFAULT_HQ_ROTATE_MIN_CONTEXT_TOKENS = 90_000
 DEFAULT_HQ_ROTATE_TURNS = 120
 DEFAULT_HQ_ROTATE_AGE_SECONDS = 43_200.0
 HQ_ROTATE_CHECK_INTERVAL_S = 60.0
@@ -6433,6 +6434,16 @@ class FactoryController:
                 pass
         return max_ctx, max_turns, max_age
 
+    @staticmethod
+    def _hq_rotate_min_context_tokens() -> int:
+        raw = os.environ.get("FACTORY_HQ_MIN_CONTEXT_TOKENS", "").strip()
+        if not raw:
+            return DEFAULT_HQ_ROTATE_MIN_CONTEXT_TOKENS
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return DEFAULT_HQ_ROTATE_MIN_CONTEXT_TOKENS
+
     def _read_agy_session_metrics(self, session_id: str | None) -> dict[str, Any]:
         if not is_valid_agy_session_id(session_id):
             return {"context_tokens": None, "session_started_at": None}
@@ -6598,6 +6609,7 @@ class FactoryController:
         *,
         force: bool = False,
         if_due: bool = False,
+        min_context_tokens: int | None = None,
         reason: str = "manual",
         live_agents: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -6634,6 +6646,37 @@ class FactoryController:
             return {"role": norm_role, "rotated": False, "reason": "agent_blocked", "pane_id": pane_id}
 
         metrics = self._singleton_context_metrics(norm_role, pane_id, agent_info)
+        effective_min_ctx = (
+            max(0, int(min_context_tokens))
+            if min_context_tokens is not None
+            else (
+                0
+                if force
+                else (
+                    self._hq_rotate_min_context_tokens()
+                    if (if_due or reason == "scheduled_timer")
+                    else 0
+                )
+            )
+        )
+        if effective_min_ctx > 0:
+            ctx = metrics.get("context_tokens")
+            if not isinstance(ctx, (int, float)) or isinstance(ctx, bool):
+                return {
+                    "role": norm_role,
+                    "rotated": False,
+                    "reason": "context_tokens_unknown",
+                    "pane_id": pane_id,
+                    **metrics,
+                }
+            if ctx < effective_min_ctx:
+                return {
+                    "role": norm_role,
+                    "rotated": False,
+                    "reason": f"context_tokens<{effective_min_ctx}",
+                    "pane_id": pane_id,
+                    **metrics,
+                }
         if if_due:
             due, due_reason = self._is_singleton_rotation_due(metrics)
             if not due:
@@ -6690,6 +6733,7 @@ class FactoryController:
         role: str = "all",
         force: bool = False,
         if_due: bool = False,
+        min_context_tokens: int | None = None,
         reason: str = "manual",
     ) -> dict[str, Any]:
         """Rotate `ceo`, `proactive`, or both in-place to fresh cold AGY sessions."""
@@ -6704,7 +6748,14 @@ class FactoryController:
             except Exception:
                 live_agents = None
         results = [
-            self.rotate_singleton_agent(r, force=force, if_due=if_due, reason=reason, live_agents=live_agents)
+            self.rotate_singleton_agent(
+                r,
+                force=force,
+                if_due=if_due,
+                min_context_tokens=min_context_tokens,
+                reason=reason,
+                live_agents=live_agents,
+            )
             for r in roles
         ]
         return {"roles": results, "rotated_count": sum(1 for r in results if r.get("rotated"))}
@@ -6739,7 +6790,11 @@ class FactoryController:
                 reason="auto_threshold",
                 live_agents=live_agents,
             )
-            if res.get("rotated") or res.get("reason") not in ("not_due", "not_running"):
+            reason_str = str(res.get("reason") or "")
+            if res.get("rotated") or (
+                reason_str not in ("not_due", "not_running", "context_tokens_unknown")
+                and not reason_str.startswith("context_tokens<")
+            ):
                 self._hq_rotate_last_attempt[role] = mono_now
             outcomes.append(res)
         return outcomes

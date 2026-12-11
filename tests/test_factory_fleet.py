@@ -4657,7 +4657,141 @@ class TestMasterFleetPersistence(unittest.TestCase):
         svc_text = (systemd_dir / "factory-hq-rotate.service").read_text(encoding="utf-8")
         tmr_text = (systemd_dir / "factory-hq-rotate.timer").read_text(encoding="utf-8")
         self.assertIn("factory-ctl rotate-hq", svc_text)
+        self.assertIn("--min-tokens 90000", svc_text)
         self.assertIn("OnCalendar=", tmr_text)
+
+    def test_rotate_hq_min_tokens_skips_idle_timer_and_auto_rotation(self) -> None:
+        hq_dir = (self.tmp_path / "hq-min-tok").resolve()
+        hq_dir.mkdir(parents=True, exist_ok=True)
+        ledger = FactoryLedger(db_path=hq_dir / "state.db")
+        agy_home = self.tmp_path / "agy-min"
+        brain_dir = agy_home / "brain"
+
+        def _write_transcript(sid: str, inp: int | None, cache_r: int | None) -> None:
+            log_path = brain_dir / sid / ".system_generated" / "logs" / "transcript.jsonl"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            rows: list[str] = [
+                json.dumps({"step_index": 1, "type": "USER_INPUT", "created_at": "2026-12-10T00:00:00Z"}),
+            ]
+            if inp is not None or cache_r is not None:
+                rows.append(
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "PLANNER_RESPONSE",
+                            "input_tokens": inp or 0,
+                            "cache_read_tokens": cache_r or 0,
+                        }
+                    )
+                )
+            log_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        _write_transcript("sess-ceo-idle", 2000, 30000)  # 32,000 < 90,000
+        _write_transcript("sess-pro-empty", None, None)  # unknown (no PLANNER_RESPONSE)
+        _write_transcript("sess-ceo-busy", 5000, 90000)  # 95,000 >= 90,000
+
+        (hq_dir / "hq-sessions.json").write_text(
+            json.dumps({"ceo": "sess-ceo-idle", "proactive": "sess-pro-empty"}),
+            encoding="utf-8",
+        )
+        herdr = HerdrClient(dry_run=False)
+        prompts_dir = Path(__file__).resolve().parents[1] / "factory" / ".config" / "factory" / "prompts"
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            dry_run=False,
+            prompts_dir=prompts_dir,
+            agy_brain_dir=brain_dir,
+            proactive_config=ProactiveConfig(enabled=True),
+        )
+
+        now_ms = int(time.time() * 1000)
+        workspaces = [
+            {"workspace_id": "ws-hq", "name": "factory-hq"},
+            {"workspace_id": "ws-pro", "name": "factory-proactive"},
+        ]
+        agents_low = [
+            {
+                "name": "ceo",
+                "workspace_id": "ws-hq",
+                "pane_id": "p-ceo",
+                "agent_status": "done",
+                "turn": 2,
+                "created_ms": now_ms - 50_000_000,  # > 12h age, still below min tokens
+                "agent_session": {"kind": "id", "value": "sess-ceo-idle"},
+            },
+            {
+                "name": "proactive",
+                "workspace_id": "ws-pro",
+                "pane_id": "p-pro",
+                "agent_status": "done",
+                "turn": 1,
+                "created_ms": now_ms - 50_000_000,
+                "agent_session": {"kind": "id", "value": "sess-pro-empty"},
+            },
+        ]
+
+        with (
+            mock.patch.dict(os.environ, {"FACTORY_PROACTIVE_KIND": "agy"}),
+            mock.patch.object(herdr, "workspace_list", return_value=workspaces),
+            mock.patch.object(herdr, "agent_list", return_value=agents_low),
+            mock.patch.object(herdr, "pane_is_shell", return_value=False),
+            mock.patch.object(herdr, "stop_pane_agent", return_value=True) as stop_mock,
+            mock.patch.object(herdr, "pane_set_label", return_value=True),
+            mock.patch.object(herdr, "agent_start") as start_mock,
+            mock.patch.object(herdr, "agent_prompt"),
+        ):
+            # Scheduled timer skips both when < 90,000 or unknown.
+            res_timer = ctl.rotate_hq(role="all", min_context_tokens=90_000, reason="scheduled_timer")
+            by_role = {r["role"]: r for r in res_timer["roles"]}
+            self.assertFalse(by_role["ceo"]["rotated"])
+            self.assertEqual(by_role["ceo"]["reason"], "context_tokens<90000")
+            self.assertFalse(by_role["proactive"]["rotated"])
+            self.assertEqual(by_role["proactive"]["reason"], "context_tokens_unknown")
+            self.assertEqual(res_timer["rotated_count"], 0)
+
+            # Auto-rotation (if_due) also skips despite age >= 12h when < 90,000.
+            res_due = ctl.rotate_hq(role="all", if_due=True, reason="auto_threshold")
+            self.assertEqual(res_due["rotated_count"], 0)
+            stop_mock.assert_not_called()
+            start_mock.assert_not_called()
+
+            # Manual rotate-hq without min-tokens still rotates immediately.
+            res_manual = ctl.rotate_hq(role="ceo", reason="manual")
+            self.assertEqual(res_manual["rotated_count"], 1)
+            self.assertTrue(res_manual["roles"][0]["rotated"])
+            stop_mock.assert_called_once_with("p-ceo")
+
+        # When context_tokens >= 90,000, scheduled_timer rotates.
+        agents_busy = [
+            {
+                "name": "ceo",
+                "workspace_id": "ws-hq",
+                "pane_id": "p-ceo",
+                "agent_status": "done",
+                "turn": 20,
+                "created_ms": now_ms - 600_000,
+                "agent_session": {"kind": "id", "value": "sess-ceo-busy"},
+            },
+        ]
+        with (
+            mock.patch.dict(os.environ, {"FACTORY_PROACTIVE_KIND": "agy"}),
+            mock.patch.object(herdr, "workspace_list", return_value=workspaces),
+            mock.patch.object(herdr, "agent_list", return_value=agents_busy),
+            mock.patch.object(herdr, "pane_is_shell", return_value=False),
+            mock.patch.object(herdr, "stop_pane_agent", return_value=True) as stop_busy,
+            mock.patch.object(herdr, "pane_set_label", return_value=True),
+            mock.patch.object(herdr, "agent_start"),
+            mock.patch.object(herdr, "agent_prompt"),
+        ):
+            res_busy = ctl.rotate_hq(role="ceo", reason="scheduled_timer")
+            self.assertEqual(res_busy["rotated_count"], 1)
+            self.assertEqual(res_busy["roles"][0]["reason"], "scheduled_timer")
+            stop_busy.assert_called_once_with("p-ceo")
+
+        ctl_mod = _load_factory_ctl_module()
+        parsed = ctl_mod.build_parser().parse_args(["rotate-hq", "--role", "all", "--min-tokens", "90000", "--json"])
+        self.assertEqual(parsed.min_tokens, 90000)
 
     def test_honcho_capability_probes_and_strict_flag(self) -> None:
         from lib.capabilities import has_honcho_api_key, has_honcho_plugin

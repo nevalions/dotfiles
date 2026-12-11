@@ -2881,6 +2881,7 @@ def cmd_rotate_hq(args: argparse.Namespace) -> int:
         role=str(getattr(args, "role", "all") or "all"),
         force=bool(getattr(args, "force", False)),
         if_due=bool(getattr(args, "if_due", False)),
+        min_context_tokens=getattr(args, "min_tokens", None),
         reason=str(getattr(args, "reason", "manual") or "manual"),
     )
     if args.json:
@@ -3040,6 +3041,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rhq.add_argument("--role", choices=("all", "ceo", "proactive"), default="all")
     p_rhq.add_argument("--force", action="store_true", help="Rotate even if working or blocked")
     p_rhq.add_argument("--if-due", action="store_true", help="Only rotate when context, turn, or age thresholds are exceeded")
+    p_rhq.add_argument(
+        "--min-tokens",
+        type=int,
+        default=None,
+        help="Skip rotation when context_tokens is missing or below this threshold (0 disables)",
+    )
     p_rhq.add_argument("--reason", default="manual", help="Reason recorded in hq_agent_rotated event")
     p_rhq.add_argument("--json", action="store_true", help="Output structured JSON")
     p_rhq.set_defaults(func=cmd_rotate_hq)
