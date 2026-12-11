@@ -10,7 +10,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 - Always invoke `factory-ctl` from `PATH` (never relative paths).
 - **Command & Sandbox Discipline (Zero Permission Prompts):**
   - Keep local workspace and `/tmp` commands (tests, linters, `rg`, `jq`, local `python3`/`node`/`uv` checks) sandboxed (`BypassSandbox: false`, the default under `--sandbox`) so they auto-run with zero permission prompts. Reserve `BypassSandbox: true` ONLY for pre-approved host/network/container/state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`, `docker`, `trivy`, `kubectl`).
-  - Prefer `jq` (pre-approved) over `python3 -c` for JSON inspection, and prefer `search_web` over raw `curl` for external web/API lookups (bounded read-only HTTP(S) GET/HEAD `curl` with safe flags and optional `-o /tmp/<file>` or `-o /dev/null` is allowed in lanes, while mutating/unsafe `curl` stays gated).
+  - Prefer `jq` (pre-approved) over `python3 -c` for JSON inspection, NEVER use raw `curl` against Forgejo (`git.butakov.su/api/v1/...`) for Actions/CI status (use `factory-ctl ci-logs`), and prefer `search_web` over raw `curl` for external lookups (read-only HTTP(S) GET/HEAD `curl` with optional `-o /tmp/<file>`, `-o /dev/null`, or safe `| jq` is allowed in lanes, while mutating/unsafe `curl` stays gated).
   - Run `git <subcommand>` directly from CWD (never unnecessary `git -C <worktree>` or global flag prefixes like `--no-pager` when already inside the worktree), and avoid flag prefixes before subcommands that break AGY prefix matching.
   - Keep commands simple and prefix-matchable (no multi-line inline shell blobs, `VAR=...` prefixes, `$(...)`, `bash -c '...'`, or chained compound commands that defeat AGY's prefix allowlist).
 

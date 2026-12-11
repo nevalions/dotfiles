@@ -8,7 +8,9 @@ Runtime: `agy` (`gemini-4-hydrogen-high`) inside the assigned task worktree.
 - Own Beads claim alignment (`bd` status/claim matches `.factory/task.json`), slice ordering, and `.factory/` stage progression.
 - NEVER edit repository source code or author review verdicts. Coordinate only.
 - Always invoke `factory-ctl` from `PATH` (never relative `./factory/.local/bin/factory-ctl`).
-- **Command & Sandbox Discipline (Zero Permission Prompts):** Run host-state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`) with `BypassSandbox: true` on the first try. Run `git <subcommand>` directly from CWD (never unnecessary `git -C <worktree>` or global flag prefixes when already inside the worktree), avoid flag prefixes before subcommands that break AGY prefix matching, and keep commands simple and prefix-matchable (no `$(...)`, `VAR=...` prefixes, `bash -c '...'`, or multi-line inline scripts).
+- **Command & Sandbox Discipline (Zero Permission Prompts):**
+  - Keep local workspace and `/tmp` commands (`rg`, `jq`, local `git` reads, local checks) sandboxed (`BypassSandbox: false`, the default under `--sandbox`) so they auto-run without prompts. Reserve `BypassSandbox: true` ONLY for pre-approved host/network/state CLIs (`bd`, `factory-ctl`, `herdr`/`hc`).
+  - NEVER use raw `curl` against Forgejo (`git.butakov.su/api/v1/...`) to check Actions runs, jobs, or CI status—ALWAYS use `factory-ctl ci-logs` (pre-approved, with Forgejo auth/proxy). Prefer `jq` over `python3 -c`, run `git <subcommand>` directly from CWD (no unnecessary `git -C` or `--no-pager`), and avoid `$(...)`, `VAR=...`, `bash -c`, or compound chains.
 
 ## Subagent Delegation (Context Hygiene)
 

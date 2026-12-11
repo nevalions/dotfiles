@@ -247,8 +247,14 @@ _CURL_URL_RE = (
     r"""|'https?://[A-Za-z0-9._~:/?#\[\]@!&()*+,=%-]+')"""
 )
 
+_CURL_PIPE_JQ_FLAG_RE = (
+    r"(-[rcSMsenCa]+|--(raw-output|compact-output|slurp|exit-status|sort-keys|monochrome-output|color-output|null-input|tab))"
+)
+_CURL_PIPE_JQ_FILTER_RE = r'''(\.[A-Za-z0-9_.\[\]]*|'[^'\r\n]+'|"[^"$`\\\r\n]+")'''
+_CURL_PIPE_JQ_RE = rf"( *\| *jq( +{_CURL_PIPE_JQ_FLAG_RE})*( +{_CURL_PIPE_JQ_FILTER_RE})?)"
+
 LANE_CURL_READONLY_ALLOW_RULES: tuple[str, ...] = (
-    rf"command(regex:^curl( +{_CURL_OPT_RE})* +{_CURL_URL_RE}( +{_CURL_OPT_RE})*$)",
+    rf"command(regex:^curl( +{_CURL_OPT_RE})* +{_CURL_URL_RE}( +{_CURL_OPT_RE})*({_CURL_PIPE_JQ_RE})?$)",
 )
 
 _GIT_CLONE_OPT_RE = (
