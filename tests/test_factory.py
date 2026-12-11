@@ -11826,6 +11826,11 @@ class TestIntakeAlerting(unittest.TestCase):
                 self.assertIn("jq", prompt_text)
                 self.assertIn("python3 -c", prompt_text)
                 self.assertIn("factory-ctl ci-logs", prompt_text)
+            for prompt_name in ("brain.md", "builder.md"):
+                prompt_text = (PROMPTS_DIR / prompt_name).read_text(encoding="utf-8")
+                self.assertIn("sops", prompt_text)
+                self.assertIn("BypassSandbox: true", prompt_text)
+                self.assertIn("~/.config/sops/age/keys.txt", prompt_text)
 
             for name in ("lane_dotfiles", "lane_kube", "fallback_lane"):
                 for cmd in (
@@ -11955,7 +11960,7 @@ class TestIntakeAlerting(unittest.TestCase):
                 re.compile(pattern)
                 for forbidden_re2 in ("(?=", "(?!", "(?<=", "(?<!", r"\1", r"\2", r"\3", r"\4", r"\5", r"\6", r"\7", r"\8", r"\9"):
                     self.assertNotIn(forbidden_re2, pattern, f"non-RE2 construct in {rule}")
-                if any(tok in pattern for tok in ("scripts/", "curl", "^git", "forgejo-runners", "captcha/image")):
+                if any(tok in pattern for tok in ("scripts/", "curl", "^git", "^sops", "forgejo-runners", "captcha/image")):
                     self.assertTrue(pattern.startswith("^"), f"regex rule must be start-anchored: {rule}")
                     self.assertTrue(pattern.endswith("$"), f"regex rule must be end-anchored: {rule}")
                 if pattern not in regex_patterns:
@@ -12104,6 +12109,19 @@ class TestIntakeAlerting(unittest.TestCase):
                 "bash ./n8n/build.sh",
                 "bash nextcloud-mcp/build.sh",
                 "python3 nextcloud-mcp/check.py",
+                'sops set harbor/secrets/foo.enc.yaml \'["data"]["token"]\' \'"abc"\'',
+                "sops encrypt -i harbor/secrets/foo.enc.yaml",
+                "sops -e -i harbor/secrets/foo.enc.yaml",
+                "sops --encrypt --in-place harbor/secrets/foo.enc.yaml",
+                "sops -i -e harbor/secrets/foo.enc.yaml",
+                "sops --in-place -e harbor/secrets/foo.enc.yaml",
+                "sops --in-place --encrypt harbor/secrets/foo.enc.yaml",
+                "sops updatekeys -y harbor/secrets/foo.enc.yaml",
+                'sops -d --extract \'["data"]["token"]\' harbor/secrets/foo.enc.yaml',
+                'sops --decrypt --output-type yaml --extract=\'["data"]["token"]\' harbor/secrets/foo.enc.yaml',
+                'sops decrypt --extract \'["data"]["token"]\' harbor/secrets/foo.enc.yaml',
+                'sops --extract \'["data"][0]\' -d harbor/secrets/foo.enc.yaml',
+                'sops -d --extract "[\\"data\\"]" harbor/secrets/foo.enc.yaml',
             ]
             for cmd in kube_only_allowed:
                 for use_search in (False, True):
@@ -12166,6 +12184,20 @@ class TestIntakeAlerting(unittest.TestCase):
                 "git clone https://github.com/org/repo.git /tmp/../etc/evil",
                 "git clone https://github.com/org/repo.git ../outside",
                 "git clone https://github.com/org/repo.git /tmp/r; id",
+                "sops -d harbor/secrets/foo.enc.yaml",
+                "sops --decrypt harbor/secrets/foo.enc.yaml",
+                "sops decrypt harbor/secrets/foo.enc.yaml",
+                'sops --extract \'["data"]\' harbor/secrets/foo.enc.yaml',
+                'sops -d --extract "" harbor/secrets/foo.enc.yaml',
+                "sops -d --extract '' harbor/secrets/foo.enc.yaml",
+                "sops -d --extract '[]' harbor/secrets/foo.enc.yaml",
+                'sops -d -i --extract \'["data"]\' harbor/secrets/foo.enc.yaml',
+                'sops -d --in-place --extract \'["data"]\' harbor/secrets/foo.enc.yaml',
+                'sops -d --ignore-mac --extract \'["data"]\' harbor/secrets/foo.enc.yaml',
+                "sops edit harbor/secrets/foo.enc.yaml",
+                "sops exec-env harbor/secrets/foo.enc.yaml env",
+                'sops -d --extract \'["data"]\' harbor/secrets/foo.enc.yaml; id',
+                'sops -d --extract \'["data"]\' harbor/secrets/foo.enc.yaml | cat',
             ]
             for name, cfg in cfgs.items():
                 for cmd in non_allowed:

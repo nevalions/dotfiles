@@ -2542,6 +2542,7 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 "honcho_plugin_present": host_caps.honcho_plugin_present,
                 "honcho_key_present": host_caps.honcho_key_present,
                 "semgrep_socks_ok": host_caps.semgrep_socks_ok,
+                "sops_age_key_present": host_caps.sops_age_key_present,
                 "kube_watch_ready": host_caps.kube_watch_ready,
             },
             "triage_counts": verdict_counts,

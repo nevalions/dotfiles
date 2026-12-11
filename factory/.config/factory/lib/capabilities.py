@@ -43,6 +43,7 @@ DEFAULT_PROBE_TOOLS: tuple[str, ...] = (
     "cargo",
     "gh",
     "semgrep",
+    "sops",
     "markdownlint-cli2",
 )
 
@@ -55,7 +56,7 @@ DEFAULT_REPO_REQUIREMENTS: dict[str, dict[str, Any]] = {
     },
     "kube-lvl47": {
         "required_tools": ("python3",),
-        "optional_tools": ("kubectl", "helm", "flux", "docker", "semgrep"),
+        "optional_tools": ("kubectl", "helm", "flux", "docker", "semgrep", "sops"),
         "require_semgrep_socks": True,
     },
     "ci-images": {
@@ -92,6 +93,7 @@ class HostCapabilities:
     honcho_key_present: bool = False
     honcho_plugin_present: bool = True
     semgrep_socks_ok: bool = True
+    sops_age_key_present: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -163,6 +165,30 @@ def has_forgejo_token(
     if active_env.get("FORGEJO_TOKEN", "").strip():
         return True
     path = token_file or (Path.home() / ".config" / "forgejo" / "token")
+    try:
+        return bool(path.read_text(encoding="utf-8").strip())
+    except OSError:
+        return False
+
+
+def has_sops_age_key(
+    *,
+    key_file: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> bool:
+    """Return True when `SOPS_AGE_KEY`, `SOPS_AGE_KEY_FILE`, or `~/.config/sops/age/keys.txt` is non-empty."""
+    active_env = os.environ if env is None else env
+    if active_env.get("SOPS_AGE_KEY", "").strip():
+        return True
+    env_key_file = active_env.get("SOPS_AGE_KEY_FILE", "").strip()
+    if env_key_file:
+        try:
+            return bool(Path(env_key_file).expanduser().read_text(encoding="utf-8").strip())
+        except OSError:
+            return False
+    base_home = (home or Path.home()).expanduser()
+    path = key_file or (base_home / ".config" / "sops" / "age" / "keys.txt")
     try:
         return bool(path.read_text(encoding="utf-8").strip())
     except OSError:
@@ -760,6 +786,8 @@ def probe_host_capabilities(
     honcho_plugin_fn: Callable[[], bool] | None = None,
     require_honcho: bool | None = None,
     semgrep_socks_probe_fn: Callable[[], bool] | None = None,
+    sops_age_key_file: Path | None = None,
+    sops_age_key_fn: Callable[[], bool] | None = None,
 ) -> HostCapabilities:
     """Probe local host runtime, tools, resources, and credentials for Master fallback."""
     active_env = os.environ if env is None else env
@@ -794,6 +822,11 @@ def probe_host_capabilities(
         bool(semgrep_socks_probe_fn())
         if semgrep_socks_probe_fn is not None
         else probe_semgrep_socks_support(env=active_env, which_fn=finder)
+    )
+    sops_age_key_ok = (
+        bool(sops_age_key_fn())
+        if sops_age_key_fn is not None
+        else has_sops_age_key(key_file=sops_age_key_file, env=active_env)
     )
     cpu_count = os.cpu_count() or 1
 
@@ -845,6 +878,7 @@ def probe_host_capabilities(
         honcho_key_present=honcho_key_ok,
         honcho_plugin_present=honcho_plugin_ok,
         semgrep_socks_ok=semgrep_socks_ok,
+        sops_age_key_present=sops_age_key_ok,
     )
 
 
@@ -1043,7 +1077,7 @@ def format_capabilities_text(
     lines = [
         f"Host: {host_caps.host_name}  |  Status: {status}",
         f"Resources: {host_caps.cpu_count} vCPU, RAM avail {ram_str} (min {host_caps.min_free_ram_gb:.1f}), Disk free {disk_str} (min {host_caps.min_free_disk_gb:.1f})",
-        f"Runtime: hc={'ok' if host_caps.hc_reachable else 'unreachable'}, docker_daemon={'ok' if host_caps.docker_daemon_ok else 'no'}, harbor_auth={'yes' if host_caps.docker_registry_auth else 'no'}, forgejo_token={'yes' if host_caps.forgejo_token_present else 'no'}, honcho_plugin={'yes' if host_caps.honcho_plugin_present else 'no'}, honcho_key={'yes' if host_caps.honcho_key_present else 'no'}, semgrep_socks={'ok' if host_caps.semgrep_socks_ok else 'missing_pysocks'}, kube_contexts={','.join(host_caps.kube_contexts) or 'none'}",
+        f"Runtime: hc={'ok' if host_caps.hc_reachable else 'unreachable'}, docker_daemon={'ok' if host_caps.docker_daemon_ok else 'no'}, harbor_auth={'yes' if host_caps.docker_registry_auth else 'no'}, forgejo_token={'yes' if host_caps.forgejo_token_present else 'no'}, honcho_plugin={'yes' if host_caps.honcho_plugin_present else 'no'}, honcho_key={'yes' if host_caps.honcho_key_present else 'no'}, semgrep_socks={'ok' if host_caps.semgrep_socks_ok else 'missing_pysocks'}, sops_age_key={'yes' if host_caps.sops_age_key_present else 'no'}, kube_contexts={','.join(host_caps.kube_contexts) or 'none'}",
         f"Kube-Watch readiness: {kw_str}",
         f"Tools present: {', '.join(present_tools) or 'none'}",
         f"Tools missing: {', '.join(missing_tools) or 'none'}",

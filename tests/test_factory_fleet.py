@@ -2075,7 +2075,45 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
         rendered = format_capabilities_text(host_no_daemon, [ci_blocked])
         self.assertIn("docker_daemon=no", rendered)
         self.assertIn("harbor_auth=no", rendered)
+        self.assertIn("sops_age_key=no", rendered)
         self.assertIn("docker_daemon_unreachable", rendered)
+
+    def test_sops_capability_and_age_key_probe(self) -> None:
+        from lib.capabilities import DEFAULT_REPO_REQUIREMENTS, has_sops_age_key
+
+        self.assertIn("sops", DEFAULT_PROBE_TOOLS)
+        self.assertIn("sops", DEFAULT_REPO_REQUIREMENTS["kube-lvl47"]["optional_tools"])
+
+        missing_key = self.tmp_path / "missing-keys.txt"
+        self.assertFalse(has_sops_age_key(key_file=missing_key, env={}))
+        self.assertTrue(has_sops_age_key(key_file=missing_key, env={"SOPS_AGE_KEY": "AGE-SECRET-KEY-1TEST"}))
+
+        empty_key = self.tmp_path / "empty-keys.txt"
+        empty_key.write_text("   \n", encoding="utf-8")
+        self.assertFalse(has_sops_age_key(key_file=empty_key, env={}))
+
+        valid_key = self.tmp_path / "keys.txt"
+        valid_key.write_text("AGE-SECRET-KEY-1TEST\n", encoding="utf-8")
+        self.assertTrue(has_sops_age_key(key_file=missing_key, env={"SOPS_AGE_KEY_FILE": str(valid_key)}))
+        self.assertTrue(has_sops_age_key(key_file=valid_key, env={}))
+
+        host_with_sops = probe_host_capabilities(
+            host_name="bay-claw",
+            kube_repo=self.tmp_path / "kube-repo",
+            token_file=self.tmp_path / "missing-token",
+            env={},
+            which_fn=lambda tool: f"/usr/local/bin/{tool}",
+            hc_probe_fn=lambda _bin: True,
+            ram_gb_fn=lambda: 16.0,
+            disk_gb_fn=lambda _p: 80.0,
+            kube_contexts_fn=lambda: ("bay",),
+            docker_probe_fn=lambda: True,
+            docker_registry_auth_fn=lambda: True,
+            sops_age_key_file=valid_key,
+        )
+        self.assertTrue(host_with_sops.tools["sops"])
+        self.assertTrue(host_with_sops.sops_age_key_present)
+        self.assertIn("sops_age_key=yes", format_capabilities_text(host_with_sops, []))
 
     def test_check_repo_capability_dotfiles_kube_ci_images(self) -> None:
         dotfiles_no_beads = self._make_git_repo(
