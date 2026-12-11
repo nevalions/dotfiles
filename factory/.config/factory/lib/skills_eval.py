@@ -39,7 +39,9 @@ FACTORY_AGY_MODELS: tuple[str, ...] = (
 OPENCODE_SKILL_EVAL_MODEL = f"opencode-go/{DEFAULT_OPENCODE_MODEL}"
 
 _MACHINE_ABS_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:\\\\)")
-_REL_REF_RE = re.compile(r"(?<![\w/.-])(?:scripts|references|assets|fixtures)/[A-Za-z0-9._/-]+")
+_REL_REF_RE = re.compile(
+    r"(?<![\w/.-])(?:scripts|references|assets|fixtures)/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.[A-Za-z0-9]+(?![\w/-])"
+)
 _HELPER_CMD_RE = re.compile(r"\b([a-z0-9_-]+\.(?:py|sh|mjs|js))\b")
 _URL_SPAN_RE = re.compile(r"(?:https?://|www\.)\S+")
 _PLACEHOLDER_HOME_USERS = frozenset({"alice", "bob", "example"})

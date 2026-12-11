@@ -9305,6 +9305,32 @@ class TestSkillTier1StaticFalsePositives(unittest.TestCase):
             res_unclosed = self._run_static(root, "```\nassets/logo.svg\n", name="fixture-unclosed")
             self.assertEqual(res_unclosed["verdict"], "pass")
 
+    def test_extensionless_prose_slash_pairs_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = self._run_static(
+                root,
+                "Running scripts/commands at lifecycle points.\n"
+                "Prose pairs like assets/images, references/guides, and scripts/v1.0/commands are not files.\n",
+            )
+            self.assertEqual(res["verdict"], "pass")
+            self.assertEqual(res["findings"], [])
+
+            res_missing = self._run_static(
+                root,
+                "See scripts/sub/missing.sh. Also pack assets/archive.tar.gz for release.\n",
+                name="fixture-nested-missing",
+            )
+            self.assertEqual(res_missing["verdict"], "fail")
+            details = [f["detail"] for f in res_missing["findings"] if f["code"] == "missing_relative_ref"]
+            self.assertEqual(
+                details,
+                [
+                    "missing referenced asset assets/archive.tar.gz",
+                    "missing referenced asset scripts/sub/missing.sh",
+                ],
+            )
+
     def test_placeholder_users_in_machine_paths_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
