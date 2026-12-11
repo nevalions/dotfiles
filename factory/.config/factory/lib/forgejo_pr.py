@@ -22,6 +22,7 @@ from .artifacts import (
     read_json,
     write_json,
 )
+from .llm_router import request_json_with_socks_fallback
 
 DEFAULT_CHECKS_TIMEOUT = 1200.0
 DEFAULT_POLL_INTERVAL = 15.0
@@ -138,13 +139,16 @@ class ForgejoClient:
 
         delay = self.retry_delay
         for attempt in range(1, self.attempts + 1):
-            req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace").strip()
-                    if not raw:
-                        return None
-                    return json.loads(raw)
+                return request_json_with_socks_fallback(
+                    method,
+                    url,
+                    headers,
+                    body_bytes,
+                    self.timeout,
+                    response_label="Forgejo API",
+                    allow_empty=True,
+                )
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", errors="replace")
                 can_retry = (

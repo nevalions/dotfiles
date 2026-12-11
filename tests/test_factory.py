@@ -4663,6 +4663,32 @@ class TestAdvisorAndGate7(unittest.TestCase):
                 post_json_with_socks_fallback("https://example.test", {}, {}, 5.0)
             self.assertEqual(ctx.exception.code, 429)
 
+    def test_forgejo_client_supports_socks_proxy_and_http_error_body(self) -> None:
+        from lib.forgejo_pr import ForgejoAPIError, ForgejoClient
+
+        calls: list[dict[str, Any]] = []
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append({"cmd": cmd, "input": kwargs.get("input", "")})
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(cmd, 0, '[{"number": 655}]\n200', "")
+            return subprocess.CompletedProcess(cmd, 0, '{"message": "not found"}\n404', "")
+
+        client = ForgejoClient("https://git.butakov.su/api/v1", "tok-123", attempts=1)
+        with (
+            mock.patch.dict(os.environ, {"HTTPS_PROXY": "socks5h://127.0.0.1:1080"}, clear=False),
+            mock.patch("lib.llm_router.shutil.which", return_value="/usr/bin/curl"),
+            mock.patch("lib.llm_router.subprocess.run", side_effect=fake_run),
+        ):
+            pulls = client.list_pulls("nevalions/kube-lvl47")
+            self.assertEqual(pulls, [{"number": 655}])
+            self.assertIn('request = "GET"', calls[0]["input"])
+            self.assertNotIn("tok-123", " ".join(calls[0]["cmd"]))
+            with self.assertRaises(ForgejoAPIError) as ctx:
+                client.list_pulls("nevalions/kube-lvl47")
+            self.assertEqual(ctx.exception.status, 404)
+            self.assertIn("not found", str(ctx.exception))
+
 
 class TestFactoryCtlCliSmoke(unittest.TestCase):
     @staticmethod

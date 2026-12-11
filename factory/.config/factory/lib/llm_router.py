@@ -10,6 +10,7 @@ Default provider order (matching Hermes / Pi Team conventions):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import io
 import json
 import os
 from pathlib import Path
@@ -89,28 +90,31 @@ def _curl_escape(value: str) -> str:
     return cleaned.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def post_json_with_socks_fallback(
+def request_json_with_socks_fallback(
+    method: str,
     url: str,
     headers: dict[str, str],
-    payload: dict[str, Any],
+    body_bytes: bytes | None,
     timeout: float,
     *,
-    response_label: str = "LLM",
-) -> dict[str, Any]:
-    """POST JSON using urllib, falling back to curl when a SOCKS proxy is configured."""
-    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    response_label: str = "HTTP",
+    allow_empty: bool = False,
+    require_dict: bool = False,
+) -> Any:
+    """Send an HTTP JSON request via urllib, falling back to curl when a SOCKS proxy is configured."""
     if _has_socks_proxy() and shutil.which("curl"):
         tmp_path: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(mode="wb", prefix="factory-http-", suffix=".json", delete=False) as tf:
-                tf.write(body_bytes)
-                tmp_path = Path(tf.name)
-            os.chmod(tmp_path, 0o600)
             cfg_lines = [
                 f'url = "{_curl_escape(url)}"',
-                'request = "POST"',
-                f'data-binary = "@{_curl_escape(str(tmp_path))}"',
+                f'request = "{_curl_escape(method)}"',
             ]
+            if body_bytes is not None:
+                with tempfile.NamedTemporaryFile(mode="wb", prefix="factory-http-", suffix=".json", delete=False) as tf:
+                    tf.write(body_bytes)
+                    tmp_path = Path(tf.name)
+                os.chmod(tmp_path, 0o600)
+                cfg_lines.append(f'data-binary = "@{_curl_escape(str(tmp_path))}"')
             for hk, hv in headers.items():
                 cfg_lines.append(f'header = "{_curl_escape(hk)}: {_curl_escape(hv)}"')
             proc = subprocess.run(
@@ -144,19 +148,52 @@ def post_json_with_socks_fallback(
         except ValueError:
             status_code = 0
         if status_code >= 400:
-            raise urllib.error.HTTPError(url, status_code, f"HTTP {status_code}", {}, None)
-        parsed = json.loads(raw_body)
-        if not isinstance(parsed, dict):
+            raise urllib.error.HTTPError(
+                url,
+                status_code,
+                f"HTTP {status_code}",
+                {},
+                io.BytesIO(raw_body.encode("utf-8", errors="replace")),
+            )
+        stripped = raw_body.strip()
+        if allow_empty and not stripped:
+            return None
+        parsed = json.loads(stripped)
+        if require_dict and not isinstance(parsed, dict):
             raise ValueError(f"{response_label} response must be a JSON object")
         return parsed
 
-    req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+    req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+    if allow_empty and not raw:
+        return None
     parsed = json.loads(raw)
-    if not isinstance(parsed, dict):
+    if require_dict and not isinstance(parsed, dict):
         raise ValueError(f"{response_label} response must be a JSON object")
     return parsed
+
+
+def post_json_with_socks_fallback(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: float,
+    *,
+    response_label: str = "LLM",
+) -> dict[str, Any]:
+    """POST JSON using urllib, falling back to curl when a SOCKS proxy is configured."""
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return request_json_with_socks_fallback(
+        "POST",
+        url,
+        headers,
+        body_bytes,
+        timeout,
+        response_label=response_label,
+        allow_empty=False,
+        require_dict=True,
+    )
 
 
 def _default_transport(
