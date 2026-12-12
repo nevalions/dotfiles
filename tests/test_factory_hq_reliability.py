@@ -1009,6 +1009,101 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 0.095)
 
+    def test_proactive_busy_inbox_coalescing_and_human_decision_routing(self) -> None:
+        from lib.controller import decision_target_agent
+        from lib.decisions_tui import DecisionsTuiState, render_decisions_tui_frame
+        from lib.hq_snapshot import collect_hq_snapshot
+        from lib.proactive import ProactiveConfig
+
+        self.assertEqual(decision_target_agent("proactive_notify", None), "proactive")
+        self.assertEqual(decision_target_agent("proactive_timeout", ""), "proactive")
+        self.assertEqual(decision_target_agent("proactive_notify", "lane-1"), "ceo")
+        self.assertEqual(decision_target_agent("ceo_notify", ""), "ceo")
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "proactive-inbox.db")
+        herdr = HerdrClient(dry_run=False)
+        pro_cfg = ProactiveConfig(enabled=True)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            dry_run=False,
+            proactive_config=pro_cfg,
+        )
+
+        # Busy proactive agent queues and coalesces PROACTIVE_DIGEST packets without interrupting.
+        ctl._last_collected_agents = [
+            {"name": "ceo", "pane_id": "t37", "agent_status": "done"},
+            {"name": "proactive", "pane_id": "t59", "agent_status": "working"},
+        ]
+        with mock.patch.object(herdr, "agent_prompt") as prompt_mock:
+            r1 = ctl._dispatch_or_queue_proactive_message("PROACTIVE_DIGEST first", key="proactive_digest", priority=2)
+            r2 = ctl._dispatch_or_queue_proactive_message("PROACTIVE_DIGEST fresher", key="proactive_digest", priority=2)
+            self.assertTrue(r1["queued"])
+            self.assertTrue(r2["queued"])
+            self.assertEqual(len(ctl._proactive_inbox), 1)
+            self.assertEqual(ctl._proactive_inbox["proactive_digest"]["message"], "PROACTIVE_DIGEST fresher")
+            prompt_mock.assert_not_called()
+
+        # Proactive manual_decision alert surfaces with target_agent="proactive" and queues when proactive is working.
+        al, _ = ledger.open_alert(
+            title="HostRebootPending on vas",
+            body="Bead: ansible-99 (ansible)\nDecision: Reboot vas now?\nOptions:\n1) (Recommended) Schedule safe reboot\n2) Snooze 24h\nRecommended: Option 1",
+            source="proactive_notify",
+            issue_id="ansible-99",
+            repo="ansible",
+        )
+        snap = collect_hq_snapshot(beads_fn=None, ledger=ledger, stats_with_fleet_fn=None, skills_with_fleet_fn=None)
+        dec_item = next(d for d in snap["decisions"] if d["alert_id"] == al.alert_id)
+        self.assertEqual(dec_item["target_agent"], "proactive")
+        self.assertEqual([o["key"] for o in dec_item["options"]], ["1", "2"])
+
+        # Decisions TUI renders the [PROACTIVE] target badge.
+        tui_state = DecisionsTuiState(open_alerts=[al])
+        rendered_txt = "\n".join(ln.text for ln in render_decisions_tui_frame(tui_state, 120, 30))
+        self.assertIn("[PROACTIVE]", rendered_txt)
+        self.assertIn("→ PROACTIVE", rendered_txt)
+
+        busy_agents = [
+            {"name": "ceo", "pane_id": "t37", "agent_status": "done"},
+            {"name": "proactive", "pane_id": "t59", "agent_status": "working"},
+        ]
+        with (
+            mock.patch.object(herdr, "agent_list", return_value=busy_agents),
+            mock.patch.object(herdr, "agent_prompt") as prompt_mock,
+            mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+        ):
+            res = ctl.record_operator_decision(alert_id=al.alert_id, option="1", decision="proceed")
+        self.assertEqual(res["target_agent"], "proactive")
+        self.assertEqual(res["delivery"], "queued_for_watch")
+        prompt_mock.assert_not_called()
+
+        # Enqueue puts proactive HUMAN_DECISION into _proactive_inbox (NOT _ceo_inbox), priority -1 ahead of digest!
+        self.assertEqual(ctl._enqueue_pending_human_decisions(), 1)
+        self.assertEqual(len(ctl._ceo_inbox), 0)
+        self.assertEqual(len(ctl._proactive_inbox), 2)
+
+        sent: list[tuple[str, str]] = []
+        with mock.patch.object(herdr, "agent_prompt", side_effect=lambda tgt, msg, **kw: sent.append((tgt, msg))):
+            self.assertEqual(ctl._flush_proactive_inbox("working"), 0)
+            flushed = ctl._flush_proactive_inbox("done")
+        self.assertEqual(flushed, 2)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "proactive")
+        lines = sent[0][1].splitlines()
+        self.assertIn('"event": "HUMAN_DECISION"', lines[0])
+        self.assertIn('"target_agent": "proactive"', lines[0])
+        self.assertEqual(lines[1], "PROACTIVE_DIGEST fresher")
+        self.assertEqual(ctl._enqueue_pending_human_decisions(), 0)
+
+        # CLI parser accepts notify --source and decide --target-agent.
+        cli = _load_cli_module()
+        p = cli.build_parser()
+        a_nt = p.parse_args(["notify", "Title", "--source", "proactive_notify", "--sound", "request"])
+        self.assertEqual(a_nt.source, "proactive_notify")
+        a_dec = p.parse_args(["decide", "alert-1", "--option", "1", "--target-agent", "proactive"])
+        self.assertEqual(a_dec.target_agent, "proactive")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2362,7 +2362,7 @@ def cmd_notify(args: argparse.Namespace) -> int:
             body=args.body,
             sound=args.sound,
             lane_id=args.lane,
-            source="ceo_notify",
+            source=(getattr(args, "source", None) or "ceo_notify").strip() or "ceo_notify",
             issue_id=(getattr(args, "issue", None) or "").strip(),
             repo=(getattr(args, "repo", None) or "").strip(),
             dedupe_key=(getattr(args, "dedupe_key", None) or "").strip(),
@@ -3176,6 +3176,8 @@ def cmd_decide(args: argparse.Namespace) -> int:
                 forwarded.append("--no-ack")
             if args.no_notify:
                 forwarded.append("--no-notify")
+            if getattr(args, "target_agent", None):
+                forwarded.extend(["--target-agent", str(args.target_agent)])
             if args.json:
                 forwarded.append("--json")
             proc = run_remote_factory_ctl(fleet_cfg.master, forwarded)
@@ -3193,9 +3195,10 @@ def cmd_decide(args: argparse.Namespace) -> int:
             return 0
         for idx, item in enumerate(items, start=1):
             tid = item.get("alert_id") or item.get("lane_id") or item.get("target") or "?"
+            tgt_agent = str(item.get("target_agent") or "ceo").upper()
             lane_tag = f" lane={item['lane_id']}" if item.get("lane_id") else ""
             opts_tag = f" [{len(item.get('options') or [])} opts]" if item.get("options") else ""
-            print(f"{idx:2d}. {tid}{lane_tag}{opts_tag} — {item.get('title') or ''}")
+            print(f"{idx:2d}. [{tgt_agent}] {tid}{lane_tag}{opts_tag} — {item.get('title') or ''}")
         return 0
 
     def _resolve_target(ref: str) -> dict[str, Any] | None:
@@ -3221,6 +3224,7 @@ def cmd_decide(args: argparse.Namespace) -> int:
             option=option_arg,
             ack_alert=not bool(args.no_ack),
             notify_ceo=not bool(args.no_notify),
+            target_agent=getattr(args, "target_agent", None),
         )
         if args.json:
             print(json.dumps(res, indent=2))
@@ -3854,6 +3858,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_nt.add_argument("--issue", default="", help="Optional bead issue_id associated with this alert")
     p_nt.add_argument("--repo", default="", help="Optional repo name associated with this alert")
     p_nt.add_argument("--dedupe-key", default="", help="Optional deduplication key for this alert")
+    p_nt.add_argument("--source", default="ceo_notify", help="Alert source (e.g. ceo_notify or proactive_notify)")
     p_nt.add_argument("--escalate", action="store_true", help="Record an open human-attention alert in the ledger")
     p_nt.add_argument("--no-escalate", action="store_true", help="Do not record a ledger alert even if sound is request")
     p_nt.set_defaults(func=cmd_notify)
@@ -4188,7 +4193,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_decide.add_argument("--list", action="store_true", help="List pending decisions and exit")
     p_decide.add_argument("--local", action="store_true", help="Skip remote fleet polling / worker proxy")
     p_decide.add_argument("--no-ack", action="store_true", help="Keep the alert open after recording the decision")
-    p_decide.add_argument("--no-notify", action="store_true", help="Record decision without waking CEO")
+    p_decide.add_argument("--no-notify", action="store_true", help="Record decision without waking target agent")
+    p_decide.add_argument("--target-agent", choices=("ceo", "proactive"), default=None, help="Override target agent (default: auto-route by alert source)")
     p_decide.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_decide.set_defaults(func=cmd_decide)
 

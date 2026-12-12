@@ -576,7 +576,7 @@ export default class FactoryDecisions extends View {
             card(t, {
               title: `Pending Operator Decisions (${items.length})`,
               accent: items.length ? c.alert : c.ok,
-              right: div().text_size(11).text_color(t.dim).child("Durable · delivered to CEO even while busy/rotating"),
+              right: div().text_size(11).text_color(t.dim).child("Durable · delivered to CEO / Proactive even while busy/rotating"),
               body: !activeItem
                 ? h_flex().gap(8).items_center().py(8).child(dot(c.ok)).child(div().text_color(t.muted).child("All clear — waiting for operator decisions."))
                 : this.composer(t, c, items, activeItem, allLanes, cx),
@@ -675,6 +675,7 @@ export default class FactoryDecisions extends View {
       .child(
         h_flex().gap(8).items_center().flex_wrap()
           .child(pill(activeItem.alert_id || activeItem.target, c.alert))
+          .child(pill(`→ ${String(activeItem.target_agent || "ceo").toUpperCase()}`, String(activeItem.target_agent || "").toLowerCase() === "proactive" ? c.teal : c.violet))
           .when(Boolean(activeItem.lane_id), (el) => el.child(pill(activeItem.lane_id, c.info)))
           .when(Boolean(activeItem.repo), (el) => el.child(pill(activeItem.repo, t.muted)))
           .when(Boolean(activeItem.created_at), (el) => el.child(div().text_size(10).text_color(t.dim).child(`${fmtAgo(activeItem.created_at)} ago`)))

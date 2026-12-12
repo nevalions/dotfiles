@@ -767,6 +767,28 @@ test("standalone factory-decisions mod renders, submits decisions, and selects f
   await h.settle();
   const decExec = h.sink.execs.find((e) => e.args.includes("decide"));
   assert.deepEqual(decExec.args, ["--on", "bay-claw", "decide", "alert-solo-1", "--json", "--option", "1"]);
+
+  // Proactive-targeted decision renders → PROACTIVE pill cleanly.
+  const proSnap = {
+    ...snap,
+    decisions: [
+      {
+        ...snap.decisions[0],
+        alert_id: "alert-pro-1",
+        target: "alert-pro-1",
+        lane_id: null,
+        source: "proactive_notify",
+        target_agent: "proactive",
+        title: "Schedule host reboot",
+      },
+    ],
+  };
+  const hp = harness(proSnap);
+  const pv = new FactoryDecisions();
+  pv.init({}, hp.cx);
+  await hp.settle();
+  const proOut = text(pv.render(hp.cx)[ELEMENT]);
+  assert.match(proOut, /→ PROACTIVE/);
 });
 
 test("factory-hq uses two-phase paint, lazy tab-scoped merging, since-only reload, and fresh manual refresh", async () => {

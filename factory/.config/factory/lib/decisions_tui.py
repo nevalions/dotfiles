@@ -327,12 +327,14 @@ def render_decisions_tui_frame(
                 is_sel = idx == state.selected_index
                 prefix = "▸" if is_sel else " "
                 tid = str(item.get("alert_id") or item.get("lane_id") or item.get("target") or "?")
+                tgt_agent = str(item.get("target_agent") or "ceo").upper()
+                agent_tag = f" [{tgt_agent}]" if tgt_agent else ""
                 lane_tag = f" [{item['lane_id']}]" if item.get("lane_id") and item["lane_id"] != tid else ""
                 opts = item.get("options") or []
                 opts_tag = f" ({len(opts)} opts)" if opts else ""
                 age = _fmt_age(now - float(item.get("created_at") or now)) if item.get("created_at") else ""
                 title = str(item.get("title") or "").strip()
-                row_txt = f" {prefix} {idx + 1}. {tid}{lane_tag}{opts_tag} — {title}"
+                row_txt = f" {prefix} {idx + 1}.{agent_tag} {tid}{lane_tag}{opts_tag} — {title}"
                 if age and len(row_txt) + len(age) + 2 <= w:
                     row_txt = f"{row_txt}{' ' * (w - len(row_txt) - len(age) - 1)}{age}"
                 lines.append(RenderedLine(clamp_text(row_txt, w), "selected" if is_sel else "warn"))
@@ -340,7 +342,8 @@ def render_decisions_tui_frame(
             sel = items[state.selected_index]
             lines.append(RenderedLine("─" * w, "divider"))
             sel_id = str(sel.get("alert_id") or sel.get("lane_id") or sel.get("target") or "")
-            meta_bits = [str(b) for b in (sel_id, sel.get("repo"), sel.get("lane_status"), sel.get("lane_stage")) if b]
+            sel_agent = str(sel.get("target_agent") or "ceo").upper()
+            meta_bits = [str(b) for b in (f"→ {sel_agent}", sel_id, sel.get("repo"), sel.get("lane_status"), sel.get("lane_stage")) if b]
             lines.append(RenderedLine(clamp_text(f" SELECTED: {' · '.join(meta_bits)}", w), "header"))
             for wl in wrap_lines(str(sel.get("title") or ""), max(10, w - 2)):
                 lines.append(RenderedLine(clamp_text(f"  {wl}", w), "accent"))
@@ -361,7 +364,7 @@ def render_decisions_tui_frame(
                         lead = f" {mark}[{okey}] " if widx == 0 else "       "
                         lines.append(RenderedLine(clamp_text(f"{lead}{wl}", w), "accent" if is_rec else "normal"))
             else:
-                lines.append(RenderedLine(clamp_text(" Press d or Enter to type a decision for CEO, or a to ack.", w), "muted"))
+                lines.append(RenderedLine(clamp_text(f" Press d or Enter to type a decision for {sel_agent}, or a to ack.", w), "muted"))
 
         lines.append(RenderedLine("─" * w, "divider"))
         active_lanes = [ln for ln in state.lanes if is_lane_active(ln) or ln.status == "HELD"]

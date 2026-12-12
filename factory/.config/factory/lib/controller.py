@@ -637,6 +637,20 @@ def extract_recommended_option(text: str | None) -> str:
     return ""
 
 
+PROACTIVE_DECISION_SOURCES: frozenset[str] = frozenset(
+    {"proactive_notify", "proactive_timeout", "proactive", "proactive_proposal"}
+)
+
+
+def decision_target_agent(source: str | None, lane_id: str | None = None) -> str:
+    """Return `'proactive'` for non-lane proactive triage alerts, else `'ceo'`."""
+    if (lane_id or "").strip():
+        return "ceo"
+    if (source or "").strip().lower() in PROACTIVE_DECISION_SOURCES:
+        return "proactive"
+    return "ceo"
+
+
 def read_lane_blocker_context(worktree_path: str | Path | None, *, fallback_summary: str | None = None) -> str:
     """Assemble human-readable blocker context and options from a local lane worktree."""
     parts: list[str] = []
@@ -1111,6 +1125,7 @@ class FactoryController:
         self._hq_rotate_last_attempt: dict[str, float] = {}
         self._singleton_last_prompt_at: dict[str, float] = {}
         self._ceo_inbox: dict[str, dict[str, Any]] = {}
+        self._proactive_inbox: dict[str, dict[str, Any]] = {}
         self._lane_rewake_cooldown: dict[tuple[str, str, str], float] = {}
         self._fleet_poll_thread: threading.Thread | None = None
         self._fleet_poll_result: list[RemoteHostSnapshot] | None = None
@@ -2613,14 +2628,12 @@ class FactoryController:
         def _notify_proactive(msg: str) -> dict[str, Any]:
             if self.dry_run:
                 return {"delivered": True, "target": "proactive"}
-            for target in ("proactive", "ceo"):
-                try:
-                    self.herdr.agent_prompt(target, msg, wait=False)
-                    self._record_singleton_prompt(target)
-                    return {"delivered": True, "target": target}
-                except Exception:
-                    continue
-            return {"delivered": False, "target": "none"}
+            return self._dispatch_or_queue_proactive_message(
+                msg,
+                key="proactive_digest",
+                priority=2,
+                fallback_to_ceo=True,
+            )
 
         def _subagent_tier(cand: Any) -> dict[str, Any]:
             facts = compute_candidate_tier_facts(cand, candidates)
@@ -4059,6 +4072,127 @@ class FactoryController:
             if "blocked" in f"{exc} {exc.stderr}".lower():
                 self._handle_ceo_blocked_transition(None, True)
             return False, f"deferred:{exc}"
+
+    def _singleton_live_status(self, role: str) -> str | None:
+        norm = role.strip().lower()
+        agents = self._last_collected_agents
+        if not agents and not self.dry_run:
+            try:
+                agents = self.herdr.agent_list()
+            except Exception:
+                agents = []
+        for ag in agents or ():
+            if not isinstance(ag, dict):
+                continue
+            if str(ag.get("name") or "").strip().lower() == norm:
+                st = str(ag.get("agent_status") or ag.get("status") or "").strip().lower()
+                return st or None
+        return None
+
+    def _enqueue_proactive_message(
+        self,
+        key: str,
+        message: str,
+        *,
+        priority: int = 2,
+        decision_id: str = "",
+        lane_id: str = "",
+        queued_at: float | None = None,
+    ) -> None:
+        existing = self._proactive_inbox.get(key)
+        ts = float(queued_at) if queued_at is not None else (float(existing["queued_at"]) if existing else time.time())
+        self._proactive_inbox[key] = {
+            "key": key,
+            "message": message,
+            "priority": int(priority),
+            "decision_id": decision_id,
+            "lane_id": lane_id,
+            "queued_at": ts,
+        }
+
+    def _dispatch_or_queue_proactive_message(
+        self,
+        message: str,
+        *,
+        key: str = "proactive_digest",
+        priority: int = 2,
+        decision_id: str = "",
+        lane_id: str = "",
+        fallback_to_ceo: bool = True,
+    ) -> dict[str, Any]:
+        status = self._singleton_live_status("proactive")
+        if status in ("working", "blocked"):
+            self._enqueue_proactive_message(
+                key,
+                message,
+                priority=priority,
+                decision_id=decision_id,
+                lane_id=lane_id,
+            )
+            return {"delivered": False, "queued": True, "target": "proactive", "reason": f"proactive_{status}"}
+        try:
+            self.herdr.agent_prompt("proactive", message, wait=False)
+            self._record_singleton_prompt("proactive")
+            self._proactive_inbox.pop(key, None)
+            return {"delivered": True, "queued": False, "target": "proactive"}
+        except Exception as exc:
+            if status is not None or not fallback_to_ceo:
+                self._enqueue_proactive_message(
+                    key,
+                    message,
+                    priority=priority,
+                    decision_id=decision_id,
+                    lane_id=lane_id,
+                )
+                return {"delivered": False, "queued": True, "target": "proactive", "reason": str(exc)}
+        try:
+            ceo_st = self._singleton_live_status("ceo")
+            if ceo_st in ("working", "blocked"):
+                self._enqueue_proactive_message(
+                    key,
+                    message,
+                    priority=priority,
+                    decision_id=decision_id,
+                    lane_id=lane_id,
+                )
+                return {"delivered": False, "queued": True, "target": "ceo", "reason": f"ceo_{ceo_st}"}
+            self.herdr.agent_prompt("ceo", message, wait=False)
+            self._record_singleton_prompt("ceo")
+            return {"delivered": True, "queued": False, "target": "ceo"}
+        except Exception:
+            self._enqueue_proactive_message(
+                key,
+                message,
+                priority=priority,
+                decision_id=decision_id,
+                lane_id=lane_id,
+            )
+            return {"delivered": False, "queued": True, "target": "none"}
+
+    def _flush_proactive_inbox(self, proactive_status: str | None) -> int:
+        if not self._proactive_inbox or proactive_status in ("working", "blocked"):
+            return 0
+        ordered = sorted(
+            self._proactive_inbox.values(),
+            key=lambda e: (int(e.get("priority", 2)), float(e.get("queued_at", 0.0))),
+        )
+        batch = ordered[:MAX_CEO_INBOX_BATCH]
+        blob = "\n".join(str(item["message"]) for item in batch)
+        try:
+            self.herdr.agent_prompt("proactive", blob, wait=False)
+            self._record_singleton_prompt("proactive")
+        except HerdrError:
+            return 0
+        for item in batch:
+            self._proactive_inbox.pop(str(item["key"]), None)
+            dec_id = str(item.get("decision_id") or "")
+            if dec_id:
+                self.ledger.record_event(
+                    "human_decision_delivered",
+                    {"decision_id": dec_id, "via": "proactive_inbox", "target_agent": "proactive"},
+                    lane_id=str(item.get("lane_id") or "") or None,
+                )
+        return len(batch)
 
     def _flush_ceo_inbox(self, ceo_status: str | None) -> int:
         if not self._ceo_inbox or ceo_status in ("working", "blocked"):
@@ -8557,6 +8691,10 @@ class FactoryController:
                 self._flush_ceo_inbox(ceo_status)
             except Exception:
                 pass
+            try:
+                self._flush_proactive_inbox(self._singleton_live_status("proactive"))
+            except Exception:
+                pass
         if not self.dry_run:
             try:
                 self.tick_wiki_hub()
@@ -8966,11 +9104,15 @@ class FactoryController:
                     "option": ev.payload.get("option") or "",
                     "decision": ev.payload.get("decision") or "",
                 }
+            target_agent = str(ev.payload.get("target_agent") or packet.get("target_agent") or "ceo").strip().lower()
+            if target_agent not in ("ceo", "proactive"):
+                target_agent = "ceo"
             pending.append(
                 {
                     "decision_id": dec_id,
                     "lane_id": str(ev.payload.get("lane_id") or ""),
                     "machine": str(ev.payload.get("machine") or ""),
+                    "target_agent": target_agent,
                     "packet": packet,
                     "created_at": float(ev.created_at or 0.0),
                 }
@@ -8981,10 +9123,24 @@ class FactoryController:
         if self.fleet_config.is_worker():
             return 0
         added = 0
+        proactive_cfg = self._explicit_proactive_config or load_proactive_config()
         for dec in self._collect_undelivered_human_decisions():
             dec_id = str(dec["decision_id"])
             key = f"decision:{dec_id}"
-            if key not in self._ceo_inbox:
+            target_agent = str(dec.get("target_agent") or "ceo")
+            if target_agent == "proactive" and proactive_cfg.enabled:
+                if key not in self._proactive_inbox:
+                    msg = f"FACTORY_EVENT {json.dumps(dec['packet'], ensure_ascii=False, sort_keys=True)}"
+                    self._enqueue_proactive_message(
+                        key,
+                        msg,
+                        priority=-1,
+                        decision_id=dec_id,
+                        lane_id=str(dec.get("lane_id") or ""),
+                        queued_at=dec["created_at"] or time.time(),
+                    )
+                    added += 1
+            elif key not in self._ceo_inbox:
                 self._ceo_inbox[key] = {
                     "key": key,
                     "lane_id": dec["lane_id"],
@@ -9037,6 +9193,7 @@ class FactoryController:
                     "issue_id": al.issue_id or "",
                     "repo": al.repo or "",
                     "source": al.source,
+                    "target_agent": decision_target_agent(al.source, al.lane_id),
                     "title": al.title,
                     "body": body_text,
                     "options": opts,
@@ -9103,6 +9260,7 @@ class FactoryController:
                     "issue_id": ln.issue_id,
                     "repo": ln.repo_name,
                     "source": ln.status.lower(),
+                    "target_agent": "ceo",
                     "title": f"{ln.lane_id} ({ln.stage}/{ln.status})",
                     "body": body_text,
                     "options": opts,
@@ -9122,8 +9280,9 @@ class FactoryController:
         ack_alert: bool = True,
         actor: str = "operator",
         notify_ceo: bool = True,
+        target_agent: str | None = None,
     ) -> dict[str, Any]:
-        """Persist an operator decision for an alert or lane and reliably deliver it to Factory HQ CEO."""
+        """Persist an operator decision for an alert or lane and reliably deliver it to CEO or Proactive."""
         norm_alert_id = (alert_id or "").strip()
         norm_lane_id = (lane_id or "").strip()
         norm_option = (option or "").strip().upper()
@@ -9197,11 +9356,21 @@ class FactoryController:
                 )
                 decision_path = str(dec_file)
 
+        explicit_target = (target_agent or "").strip().lower()
+        if explicit_target in ("ceo", "proactive"):
+            resolved_target = explicit_target
+        else:
+            resolved_target = decision_target_agent(
+                matched_alert.source if matched_alert is not None else "",
+                norm_lane_id,
+            )
+
         packet: dict[str, Any] = {
             "event": "HUMAN_DECISION",
             "decision_id": decision_id,
             "alert_id": norm_alert_id,
             "lane_id": norm_lane_id,
+            "target_agent": resolved_target,
             "title": title,
             "option": norm_option,
             "decision": full_decision,
@@ -9227,6 +9396,7 @@ class FactoryController:
                 "alert_id": norm_alert_id,
                 "lane_id": norm_lane_id,
                 "machine": machine,
+                "target_agent": resolved_target,
                 "title": title,
                 "option": norm_option,
                 "decision": full_decision,
@@ -9247,34 +9417,58 @@ class FactoryController:
         delivery = "not_requested"
         delivery_detail = ""
         if notify_ceo:
-            ceo_live_status: str | None = None
+            target_live_status: str | None = None
+            target_found = False
             if not self.dry_run:
                 try:
                     for ag in self.herdr.agent_list():
-                        if isinstance(ag, dict) and str(ag.get("name") or "").strip().lower() == "ceo":
-                            ceo_live_status = str(ag.get("agent_status") or ag.get("status") or "").strip().lower() or None
+                        if isinstance(ag, dict) and str(ag.get("name") or "").strip().lower() == resolved_target:
+                            target_found = True
+                            target_live_status = str(ag.get("agent_status") or ag.get("status") or "").strip().lower() or None
                             break
                 except Exception:
-                    ceo_live_status = None
-            if not self.dry_run and ceo_live_status in ("working", "blocked"):
+                    target_live_status = None
+            if not self.dry_run and target_live_status in ("working", "blocked"):
                 delivery = "queued_for_watch"
-                delivery_detail = f"ceo is {ceo_live_status}; factory-watch will deliver automatically when idle"
+                delivery_detail = f"{resolved_target} is {target_live_status}; factory-watch will deliver automatically when idle"
             else:
                 text = json.dumps(packet, ensure_ascii=False, sort_keys=True)
+                prompt_target = resolved_target
                 try:
-                    self._ignore_next_ceo_reply_clear = True
-                    self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
-                    self._record_singleton_prompt("ceo")
+                    if prompt_target == "ceo":
+                        self._ignore_next_ceo_reply_clear = True
+                    self.herdr.agent_prompt(prompt_target, f"FACTORY_EVENT {text}", wait=False)
+                    self._record_singleton_prompt(prompt_target)
                     self.ledger.record_event(
                         "human_decision_delivered",
-                        {"decision_id": decision_id, "via": "direct"},
+                        {
+                            "decision_id": decision_id,
+                            "via": "direct" if prompt_target == "ceo" else "direct:proactive",
+                            "target_agent": prompt_target,
+                        },
                         lane_id=local_lane.lane_id if local_lane is not None else (norm_lane_id or None),
                     )
-                    delivery = "sent_to_ceo"
-                    delivery_detail = "delivered directly to CEO"
+                    delivery = f"sent_to_{prompt_target}"
+                    delivery_detail = f"delivered directly to {prompt_target.upper()}"
                 except Exception as exc:
-                    delivery = "queued_for_watch"
-                    delivery_detail = f"queued for factory-watch ({exc})"
+                    if prompt_target == "proactive" and not target_found:
+                        try:
+                            self._ignore_next_ceo_reply_clear = True
+                            self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
+                            self._record_singleton_prompt("ceo")
+                            self.ledger.record_event(
+                                "human_decision_delivered",
+                                {"decision_id": decision_id, "via": "direct:ceo_fallback", "target_agent": "ceo"},
+                                lane_id=local_lane.lane_id if local_lane is not None else (norm_lane_id or None),
+                            )
+                            delivery = "sent_to_ceo"
+                            delivery_detail = "proactive unavailable; delivered directly to CEO"
+                        except Exception as exc2:
+                            delivery = "queued_for_watch"
+                            delivery_detail = f"queued for factory-watch ({exc2})"
+                    else:
+                        delivery = "queued_for_watch"
+                        delivery_detail = f"queued for factory-watch ({exc})"
 
         try:
             self._publish_sidebar_stats()
@@ -9285,6 +9479,7 @@ class FactoryController:
             "alert_id": norm_alert_id,
             "lane_id": norm_lane_id,
             "machine": machine,
+            "target_agent": resolved_target,
             "title": title,
             "option": norm_option,
             "decision": full_decision,

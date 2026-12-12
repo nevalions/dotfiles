@@ -10,7 +10,13 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .artifacts import FACTORY_DIR_NAME
 from .beads import BeadIssue
-from .controller import extract_recommended_option, normalize_decision_text, parse_decision_options, read_lane_blocker_context
+from .controller import (
+    decision_target_agent,
+    extract_recommended_option,
+    normalize_decision_text,
+    parse_decision_options,
+    read_lane_blocker_context,
+)
 from .dashboard import (
     PIPELINE_STAGES,
     AttentionItem,
@@ -163,6 +169,7 @@ def build_pending_decisions(
                 "issue_id": al.issue_id or (lane.issue_id if lane else "") or "",
                 "repo": al.repo or (lane.repo_name if lane else "") or "",
                 "source": al.source,
+                "target_agent": decision_target_agent(al.source, al.lane_id),
                 "lane_status": lane.status if lane else "",
                 "lane_stage": lane.stage if lane else "",
                 "title": al.title,
@@ -193,6 +200,7 @@ def build_pending_decisions(
                 "issue_id": ln.issue_id,
                 "repo": ln.repo_name,
                 "source": ln.status.lower(),
+                "target_agent": "ceo",
                 "lane_status": ln.status,
                 "lane_stage": ln.stage,
                 "title": f"{ln.lane_id} ({ln.status})",
@@ -227,6 +235,7 @@ def build_recent_decisions(events: Sequence[EventRecord], *, limit: int = 12) ->
                 "decision_id": did,
                 "lane_id": ev.lane_id or p.get("lane_id") or "",
                 "alert_id": str(p.get("alert_id") or ""),
+                "target_agent": str(p.get("target_agent") or "ceo"),
                 "option": p.get("option"),
                 "decision": str(p.get("decision") or ""),
                 "title": str(p.get("title") or ""),

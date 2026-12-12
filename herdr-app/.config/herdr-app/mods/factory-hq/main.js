@@ -2606,6 +2606,7 @@ export default class FactoryHq extends View {
             .items_center()
             .flex_wrap()
             .child(pill(activeItem.alert_id || activeItem.target, c.alert))
+            .child(pill(`→ ${String(activeItem.target_agent || "ceo").toUpperCase()}`, String(activeItem.target_agent || "").toLowerCase() === "proactive" ? c.teal : c.violet))
             .when(Boolean(activeItem.lane_id), (el) => el.child(pill(activeItem.lane_id, c.info)))
             .when(Boolean(activeItem.repo), (el) => el.child(pill(activeItem.repo, t.muted)))
             .when(Boolean(activeItem.lane_status), (el) => el.child(pill(`${activeItem.lane_status}${activeItem.lane_stage ? ` · ${activeItem.lane_stage}` : ""}`, c.warn)))
@@ -2740,7 +2741,7 @@ export default class FactoryHq extends View {
         card(t, {
           title: `Operator Decisions (${items.length} pending)`,
           accent: items.length ? c.alert : c.ok,
-          right: div().text_size(11).text_color(t.dim).child("Recorded durably · delivered to CEO even while busy or rotating"),
+          right: div().text_size(11).text_color(t.dim).child("Recorded durably · delivered to CEO / Proactive even while busy or rotating"),
           body: composerBody,
         }),
       )
