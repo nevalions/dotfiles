@@ -637,6 +637,52 @@ def _read_overlay_kustomization(
     return ("", "")
 
 
+_SEMVER_TAG_RE = re.compile(
+    r"^(?P<prefix>[A-Za-z][A-Za-z0-9._-]*-)?v?(?P<maj>\d+)\.(?P<min>\d+)\.(?P<pat>\d+)(?:-(?P<dist>\d+)-g[0-9a-f]+)?$",
+    re.IGNORECASE,
+)
+
+
+def _parse_release_tag_tuple(tag: str) -> tuple[str, int, int, int, int] | None:
+    raw = (tag or "").strip()
+    if not raw:
+        return None
+    m = _SEMVER_TAG_RE.match(raw)
+    if not m:
+        return None
+    prefix = (m.group("prefix") or "").lower()
+    return (
+        prefix,
+        int(m.group("maj")),
+        int(m.group("min")),
+        int(m.group("pat")),
+        int(m.group("dist") or 0),
+    )
+
+
+def _overlay_pins_newer_than_tag(
+    kustomization_text: str,
+    images: Sequence[str],
+    tag: str,
+) -> str | None:
+    """Return the newer pinned tag if every tracked image in the overlay is strictly newer than `tag`."""
+    target_ver = _parse_release_tag_tuple(tag)
+    cleaned_images = [_image_short_name(str(img)) for img in images if str(img or "").strip()]
+    if not kustomization_text or target_ver is None or not cleaned_images:
+        return None
+    pins = _parse_kustomization_image_tags(kustomization_text)
+    newer_tags: list[str] = []
+    for img in cleaned_images:
+        pinned = pins.get(img)
+        if not pinned:
+            return None
+        pinned_ver = _parse_release_tag_tuple(pinned)
+        if pinned_ver is None or pinned_ver[0] != target_ver[0] or pinned_ver[1:] <= target_ver[1:]:
+            return None
+        newer_tags.append(pinned)
+    return newer_tags[0] if newer_tags else None
+
+
 def _overlay_pins_match_tag(
     kustomization_text: str,
     images: Sequence[str],
@@ -1916,6 +1962,27 @@ class ReleaseWatcher:
         if fetched_kube_repos is not None:
             fetched_kube_repos.add(kube_repo)
         kustomize_text, pin_sha = _read_overlay_kustomization(kube_repo, overlay, fetch_origin=do_fetch)
+        newer_pinned = _overlay_pins_newer_than_tag(kustomize_text, images, rel.tag or "")
+        if newer_pinned:
+            detail = f"Superseded: overlay already pinned at newer tag {newer_pinned}"
+            skipped = self.ledger.update_release(
+                rel.release_id,
+                status="skipped",
+                rollout_detail=detail,
+                completed_at=time.time(),
+                error_summary=None,
+            )
+            self.ledger.record_event(
+                "release_superseded",
+                {
+                    "release_id": rel.release_id,
+                    "superseded_by": f"overlay:{newer_pinned}",
+                    "commit_sha": rel.commit_sha,
+                    "pinned_tag": newer_pinned,
+                },
+                lane_id=rel.lane_id,
+            )
+            return skipped
         if not _overlay_pins_match_tag(kustomize_text, images, rel.tag or ""):
             return rel
 
@@ -1950,6 +2017,44 @@ class ReleaseWatcher:
             )
         return rel
 
+    def _tick_rollout_failed(self, rel: ReleaseRecord) -> ReleaseRecord:
+        stage = rel.current_stage
+        if stage is None:
+            return rel
+        if self.dry_run and self._kubectl_runner is None:
+            return rel
+        age_s = time.time() - float(rel.updated_at or rel.created_at or 0.0)
+        if age_s > 86_400.0:
+            return rel
+        target = resolve_deploy_target(
+            rel.repo_name,
+            config_path=self.config_path,
+            kube_repo_override=self.kube_repo_override,
+        )
+        res = verify_stage_rollout(
+            stage,
+            kube_merge_sha=rel.kube_merge_sha or "",
+            kube_repo=target.kube_repo,
+            kubectl_runner=self._kubectl_runner,
+        )
+        if res.state == "ready":
+            self.ledger.record_event(
+                "release_rollout_recovered",
+                {
+                    "release_id": rel.release_id,
+                    "stage_idx": rel.current_stage_idx,
+                    "detail": res.detail,
+                },
+                lane_id=rel.lane_id,
+            )
+            rel = self.ledger.update_release(
+                rel.release_id,
+                rollout_detail=f"Auto-recovered: {res.detail}",
+                error_summary=None,
+            )
+            return self._enter_stage(rel, rel.current_stage_idx + 1)
+        return rel
+
     def _supersede_ci_failed_releases(
         self,
         active: Sequence[ReleaseRecord],
@@ -1965,7 +2070,7 @@ class ReleaseWatcher:
         }
         updated: list[ReleaseRecord] = []
         for rel in active:
-            if rel.status not in ("ci_failed", "deploy_failed"):
+            if rel.status not in ("ci_failed", "deploy_failed", "await_deploy_approval", "rollout_failed"):
                 continue
             eligible_superseder_statuses = (
                 {"deployed"}
@@ -2046,6 +2151,8 @@ class ReleaseWatcher:
             return self._tick_deploying(rel)
         if rel.status == "verifying_rollout":
             return self._tick_verifying_rollout(rel)
+        if rel.status == "rollout_failed":
+            return self._tick_rollout_failed(rel)
         return rel
 
     def tick_all(self, *, force: bool = False) -> list[ReleaseRecord]:
@@ -2071,6 +2178,7 @@ class ReleaseWatcher:
                 "watching_autodeploy",
                 "deploying",
                 "verifying_rollout",
+                "rollout_failed",
             ):
                 updated.append(self.tick_release(rel, fetched_kube_repos=fetched_kube_repos))
         refreshed_active = self.ledger.list_releases(active_only=True)

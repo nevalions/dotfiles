@@ -23,6 +23,7 @@ from .fleet import (
     _event_from_dict,
     _lane_from_dict,
     _progress_from_dict,
+    _release_from_dict,
     resolve_fleet_max_lanes,
 )
 from .hq_snapshot import build_pending_decisions, build_recent_decisions
@@ -36,7 +37,7 @@ from .hq_tui import (
     execute_alert_action,
     wrap_lines,
 )
-from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord
+from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot, _fmt_age, resolve_lane_progress
 
 DECISIONS_EVENT_WINDOW_SECONDS = 7 * 86400
@@ -48,6 +49,7 @@ class DecisionsTuiState:
     """Mutable state for the standalone Operator Decisions console."""
 
     lanes: list[LaneRecord] = field(default_factory=list)
+    releases: list[ReleaseRecord] = field(default_factory=list)
     open_alerts: list[AlertRecord] = field(default_factory=list)
     recent_events: list[EventRecord] = field(default_factory=list)
     lane_progress: dict[str, ProgressSnapshot] = field(default_factory=dict)
@@ -85,7 +87,7 @@ class DecisionsTuiState:
 def pending_decisions(state: DecisionsTuiState) -> list[dict[str, Any]]:
     if state.remote_decisions is not None:
         return list(state.remote_decisions)
-    return build_pending_decisions(alerts=state.open_alerts, lanes=state.lanes)
+    return build_pending_decisions(alerts=state.open_alerts, lanes=state.lanes, releases=state.releases)
 
 
 def recent_decisions(state: DecisionsTuiState) -> list[dict[str, Any]]:
@@ -141,6 +143,15 @@ def hydrate_decisions_from_snapshot(
                 continue
     state.open_alerts = alerts
 
+    releases: list[ReleaseRecord] = []
+    for raw_rel in payload.get("releases") or []:
+        if isinstance(raw_rel, dict):
+            try:
+                releases.append(_release_from_dict(raw_rel, machine=""))
+            except Exception:
+                continue
+    state.releases = releases
+
     events: list[EventRecord] = []
     for raw_ev in payload.get("events") or []:
         if isinstance(raw_ev, dict):
@@ -176,7 +187,7 @@ def _open_composer(state: DecisionsTuiState, item: dict[str, Any], *, preselect_
                 break
 
     state.composer_open = True
-    state.composer_alert_id = str(item.get("alert_id") or "")
+    state.composer_alert_id = str(item.get("alert_id") or item.get("release_id") or "")
     state.composer_lane_id = str(item.get("lane_id") or "")
     state.composer_title = str(item.get("title") or item.get("target") or "")
     state.composer_body = body
@@ -644,6 +655,11 @@ def run_decisions_tui(
                                 state.open_alerts = [a for a in state.open_alerts if a.alert_id != acked]
                                 if state.remote_decisions is not None:
                                     state.remote_decisions = [d for d in state.remote_decisions if d.get("alert_id") != acked]
+                            if res.get("release_id"):
+                                handled_rel = str(res["release_id"])
+                                state.releases = [r for r in state.releases if r.release_id != handled_rel]
+                                if state.remote_decisions is not None:
+                                    state.remote_decisions = [d for d in state.remote_decisions if d.get("release_id") != handled_rel]
                             state.status_message = f"Decision sent ({delivery}): {summary}"
                         force_refresh.set()
                         do_refresh = True
@@ -696,14 +712,16 @@ def run_decisions_tui(
 
                     try:
                         lanes: list[LaneRecord] = []
+                        releases: list[ReleaseRecord] = []
                         open_alerts: list[AlertRecord] = []
                         events: list[EventRecord] = []
                         progress_map: dict[str, ProgressSnapshot] = {}
                         if ledger_factory is not None:
                             ledger = ledger_factory()
                             lanes = [ln for ln in ledger.list_lanes(active_only=False) if ln.status not in ("CLEANED", "CANCELLED")]
+                            releases = [r for r in ledger.list_releases(active_only=True) if r.status == "await_deploy_approval"]
                             open_alerts = ledger.list_alerts(open_only=True)
-                            events = ledger.list_events(since=time.time() - DECISIONS_EVENT_WINDOW_SECONDS)[-DECISIONS_EVENT_LIMIT:]
+                            events = ledger.list_events(since=time.time() - DECISIONS_EVENT_WINDOW_SECONDS, limit=DECISIONS_EVENT_LIMIT)
                             for ln in lanes:
                                 if is_lane_active(ln):
                                     try:
@@ -738,6 +756,7 @@ def run_decisions_tui(
                             if not rsnap.ok:
                                 continue
                             lanes.extend(rsnap.lanes)
+                            releases.extend(r for r in rsnap.releases if r.status == "await_deploy_approval")
                             open_alerts.extend(rsnap.open_alerts)
                             events.extend(rsnap.recent_events)
                             progress_map.update(rsnap.progress)
@@ -747,6 +766,7 @@ def run_decisions_tui(
                         elapsed_ms = int((time.monotonic() - t0) * 1000)
                         with state_lock:
                             state.lanes = lanes
+                            state.releases = releases
                             state.open_alerts = open_alerts
                             state.recent_events = events
                             state.lane_progress = progress_map

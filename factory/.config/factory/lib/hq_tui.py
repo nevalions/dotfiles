@@ -1497,7 +1497,7 @@ def render_decision_modal(state: HqTuiState, width: int, height: int) -> list[Re
 def pending_decisions_list(state: HqTuiState) -> list[dict[str, Any]]:
     if state.remote_decisions is not None:
         return list(state.remote_decisions)
-    return build_pending_decisions(alerts=state.open_alerts, lanes=state.lanes)
+    return build_pending_decisions(alerts=state.open_alerts, lanes=state.lanes, releases=state.releases)
 
 
 def recent_decisions_list(state: HqTuiState) -> list[dict[str, Any]]:
@@ -2362,7 +2362,7 @@ def handle_key(
                 sel = items[max(0, min(state.decisions_selected, len(items) - 1))]
                 _open_decision_modal(
                     state,
-                    alert_id=str(sel.get("alert_id") or ""),
+                    alert_id=str(sel.get("alert_id") or sel.get("release_id") or ""),
                     lane_id=str(sel.get("lane_id") or ""),
                     title=str(sel.get("title") or ""),
                     body=str(sel.get("body") or ""),

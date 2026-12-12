@@ -2485,7 +2485,7 @@ export default class FactoryHq extends View {
 
   submitDecision(item, cx) {
     if (!item || this.busyAction) return;
-    const target = item.alert_id || item.lane_id || item.target;
+    const target = item.release_id || item.alert_id || item.lane_id || item.target;
     const optionKey = this.selectedDecisionOption(item);
     const note = String(this.decisionInput ? this.decisionInput.value() : this.decisionNote ?? "").trim();
     if (!optionKey && !note) {
@@ -2605,8 +2605,8 @@ export default class FactoryHq extends View {
             .gap(8)
             .items_center()
             .flex_wrap()
-            .child(pill(activeItem.alert_id || activeItem.target, c.alert))
-            .child(pill(`→ ${String(activeItem.target_agent || "ceo").toUpperCase()}`, String(activeItem.target_agent || "").toLowerCase() === "proactive" ? c.teal : c.violet))
+            .child(pill(activeItem.release_id || activeItem.alert_id || activeItem.target, String(activeItem.target_agent || "").toLowerCase() === "deploy" ? c.ok : c.alert))
+            .child(pill(`→ ${String(activeItem.target_agent || "ceo").toUpperCase()}`, String(activeItem.target_agent || "").toLowerCase() === "deploy" ? c.ok : String(activeItem.target_agent || "").toLowerCase() === "proactive" ? c.teal : c.violet))
             .when(Boolean(activeItem.lane_id), (el) => el.child(pill(activeItem.lane_id, c.info)))
             .when(Boolean(activeItem.repo), (el) => el.child(pill(activeItem.repo, t.muted)))
             .when(Boolean(activeItem.lane_status), (el) => el.child(pill(`${activeItem.lane_status}${activeItem.lane_stage ? ` · ${activeItem.lane_stage}` : ""}`, c.warn)))

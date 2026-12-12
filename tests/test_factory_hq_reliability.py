@@ -1104,6 +1104,108 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         a_dec = p.parse_args(["decide", "alert-1", "--option", "1", "--target-agent", "proactive"])
         self.assertEqual(a_dec.target_agent, "proactive")
 
+    def test_release_persistence_auto_heal_supersede_and_decisions_deploy_skip(self) -> None:
+        from lib.decisions_tui import DecisionsTuiState, render_decisions_tui_frame
+        from lib.hq_snapshot import collect_hq_snapshot
+        from lib.releases import ReleaseWatcher, RolloutCheckResult, _overlay_pins_newer_than_tag
+
+        # Semver + describe tag comparison for overlay auto-supersession.
+        kust = "images:\n  - name: docker.butakov.su/library/scenario-writer-backend\n    newTag: v0.0.166\n"
+        self.assertEqual(_overlay_pins_newer_than_tag(kust, ["scenario-writer-backend"], "v0.0.165"), "v0.0.166")
+        self.assertIsNone(_overlay_pins_newer_than_tag(kust, ["scenario-writer-backend"], "v0.0.166"))
+        self.assertIsNone(_overlay_pins_newer_than_tag(kust, ["scenario-writer-backend"], "v0.0.167"))
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "rel-persist.db")
+        stage = {"name": "prod-bay", "cluster": "bay", "kustomization": "news-writer", "namespace": "news-writer", "overlay": "news-writer/overlays/prod", "images": ["news-writer-backend"]}
+        rel_old = ledger.create_release(
+            release_id="news-writer-old1",
+            repo_root="/r/news-writer",
+            repo_name="news-writer",
+            commit_sha="a" * 40,
+            tag="v0.2.130",
+            status="await_deploy_approval",
+            ci_state="success",
+            stages=[stage],
+            deploy_mode="manual",
+        )
+        time.sleep(0.01)
+        rel_new = ledger.create_release(
+            release_id="news-writer-new2",
+            repo_root="/r/news-writer",
+            repo_name="news-writer",
+            commit_sha="b" * 40,
+            tag="v0.2.131",
+            status="await_deploy_approval",
+            ci_state="success",
+            stages=[stage],
+            deploy_mode="manual",
+        )
+
+        # Older await_deploy_approval is auto-skipped when a newer green release exists.
+        watcher = ReleaseWatcher(ledger, dry_run=True)
+        sup = watcher._supersede_ci_failed_releases(
+            ledger.list_releases(active_only=True),
+            ledger.list_releases(active_only=False),
+        )
+        self.assertEqual([r.release_id for r in sup], [rel_old.release_id])
+        self.assertEqual(ledger.get_release(rel_old.release_id).status, "skipped")
+        self.assertEqual(ledger.get_release(rel_new.release_id).status, "await_deploy_approval")
+
+        # rollout_failed auto-recovers to deployed on tick when verify_stage_rollout becomes ready.
+        rel_fail = ledger.create_release(
+            release_id="agent-school-fail1",
+            repo_root="/r/agent-school",
+            repo_name="agent-school",
+            commit_sha="c" * 40,
+            tag="v0.17.1-9-g7c67ae5",
+            status="rollout_failed",
+            ci_state="success",
+            stages=[{"name": "agent-school-bay", "cluster": "bay", "kustomization": "agent-school", "namespace": "agent-school"}],
+            deploy_mode="auto_watch",
+        )
+        watcher_live = ReleaseWatcher(ledger, dry_run=False)
+        with mock.patch("lib.releases.verify_stage_rollout", return_value=RolloutCheckResult("ready", "bay/agent-school OK")):
+            rec = watcher_live.tick_release(rel_fail)
+        self.assertEqual(rec.status, "deployed")
+        self.assertIsNone(rec.error_summary)
+
+        # Remaining await_deploy_approval surfaces persistently in hq_snapshot + Decisions TUI with Deploy/Skip options.
+        snap = collect_hq_snapshot(beads_fn=None, ledger=ledger, stats_with_fleet_fn=None, skills_with_fleet_fn=None)
+        rel_dec = next(d for d in snap["decisions"] if d.get("release_id") == rel_new.release_id)
+        self.assertEqual(rel_dec["kind"], "release")
+        self.assertEqual(rel_dec["target_agent"], "deploy")
+        self.assertEqual([o["key"] for o in rel_dec["options"]], ["1", "2"])
+        self.assertEqual(rel_dec["recommended_key"], "1")
+
+        tui_state = DecisionsTuiState(releases=[ledger.get_release(rel_new.release_id)])
+        txt = "\n".join(ln.text for ln in render_decisions_tui_frame(tui_state, 120, 30))
+        self.assertIn("[DEPLOY]", txt)
+        self.assertIn("Deploy news-writer v0.2.131", txt)
+
+        # Choosing Option 2 skips the release directly and records durable decision events.
+        herdr = HerdrClient(dry_run=True)
+        ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=True)
+        res_skip = ctl.record_operator_decision(release_id=rel_new.release_id, option="2", decision="hold for tomorrow")
+        self.assertEqual(res_skip["delivery"], "release_skip")
+        self.assertEqual(ledger.get_release(rel_new.release_id).status, "skipped")
+
+        # Choosing Option 1 on another release approves deploy via ReleaseWatcher.approve_deploy.
+        rel_dep = ledger.create_release(
+            release_id="news-backend-dep3",
+            repo_root="/r/news-backend",
+            repo_name="news-backend",
+            commit_sha="d" * 40,
+            tag="v1.2.1-10-ga42396e",
+            status="await_deploy_approval",
+            ci_state="success",
+            stages=[stage],
+            deploy_mode="manual",
+        )
+        with mock.patch("lib.controller.ReleaseWatcher.approve_deploy", return_value=rel_dep) as approve_mock:
+            res_dep = ctl.record_operator_decision(alert_id=rel_dep.release_id, option="1")
+        self.assertEqual(res_dep["delivery"], "release_deploy")
+        approve_mock.assert_called_once_with(rel_dep.release_id)
+
 
 if __name__ == "__main__":
     unittest.main()

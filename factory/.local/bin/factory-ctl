@@ -3205,22 +3205,24 @@ def cmd_decide(args: argparse.Namespace) -> int:
         if not ref:
             return None
         for it in items:
-            if ref in (it.get("target"), it.get("alert_id"), it.get("lane_id")):
+            if ref in (it.get("target"), it.get("alert_id"), it.get("release_id"), it.get("lane_id")):
                 return it
         for it in items:
-            for field in (it.get("alert_id"), it.get("lane_id"), it.get("issue_id")):
+            for field in (it.get("alert_id"), it.get("release_id"), it.get("lane_id"), it.get("issue_id")):
                 if field and (str(field).startswith(ref) or str(field).endswith(ref)):
                     return it
         return None
 
     if target_arg and (decision_text or option_arg):
         matched = _resolve_target(target_arg)
-        alert_id = matched["alert_id"] if matched else (target_arg if target_arg.startswith("alert-") else None)
-        lane_id = matched["lane_id"] if matched else (None if target_arg.startswith("alert-") else target_arg)
+        release_id = (matched.get("release_id") or None) if (matched and matched.get("kind") == "release") else None
+        alert_id = matched["alert_id"] if (matched and not release_id) else (target_arg if target_arg.startswith("alert-") else None)
+        lane_id = matched["lane_id"] if (matched and not release_id) else (None if (target_arg.startswith("alert-") or release_id) else target_arg)
         res = ctl.record_operator_decision(
             decision=decision_text,
             alert_id=alert_id,
             lane_id=lane_id,
+            release_id=release_id,
             option=option_arg,
             ack_alert=not bool(args.no_ack),
             notify_ceo=not bool(args.no_notify),

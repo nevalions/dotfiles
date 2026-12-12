@@ -129,6 +129,7 @@ def build_pending_decisions(
     *,
     alerts: Sequence[AlertRecord],
     lanes: Sequence[LaneRecord],
+    releases: Sequence[ReleaseRecord] = (),
 ) -> list[dict[str, Any]]:
     lane_by_id = {ln.lane_id: ln for ln in lanes}
     rich_ceo_lanes: set[str] = {
@@ -212,7 +213,70 @@ def build_pending_decisions(
             }
         )
 
-    items.sort(key=lambda d: (0 if d.get("lane_id") else 1, -(float(d.get("created_at") or 0.0))))
+    # Surface manual deploy approvals (`await_deploy_approval`) persistently in Decisions,
+    # keeping only the newest release per `(repo_name, base_branch)` across the fleet.
+    latest_release_by_repo: dict[tuple[str, str], ReleaseRecord] = {}
+    for rel in releases:
+        if rel.status != "await_deploy_approval":
+            continue
+        rkey = (
+            (rel.repo_name or "").strip(),
+            (rel.base_branch or "main").strip() or "main",
+        )
+        prev = latest_release_by_repo.get(rkey)
+        if prev is None or float(rel.updated_at or rel.created_at or 0.0) > float(prev.updated_at or prev.created_at or 0.0):
+            latest_release_by_repo[rkey] = rel
+
+    for rel in latest_release_by_repo.values():
+        stage = rel.current_stage
+        stage_name = str((stage or {}).get("name") or (stage or {}).get("overlay") or "prod").strip()
+        tag_label = (rel.tag or rel.commit_sha[:10] or rel.release_id).strip()
+        risk_str = ", ".join(rel.risk_flags) if rel.risk_flags else ""
+        rec_prefix = "" if rel.risk_flags else "(Recommended) "
+        opt1_label = f"{rec_prefix}Deploy {tag_label} to {stage_name}"
+        opt2_label = f"Skip release {tag_label}"
+        body_lines = [
+            f"Decision: Approve manual deployment of {rel.repo_name} {tag_label} to {stage_name}?",
+            f"Commit: {rel.commit_sha[:12]} ({rel.base_branch})",
+            f"CI: {rel.ci_state}",
+        ]
+        if rel.rollout_detail:
+            body_lines.append(f"Detail: {rel.rollout_detail}")
+        if risk_str:
+            body_lines.append(f"Risk flags: {risk_str}")
+        body_lines.append("Options:")
+        body_lines.append(f"1) {opt1_label}")
+        body_lines.append(f"2) {opt2_label}")
+        if not rel.risk_flags:
+            body_lines.append("Recommended: Option 1")
+        body_text = "\n".join(body_lines)
+        items.append(
+            {
+                "target": rel.release_id,
+                "kind": "release",
+                "alert_id": None,
+                "release_id": rel.release_id,
+                "lane_id": None,
+                "machine": rel.machine or "",
+                "issue_id": rel.issue_id or "",
+                "repo": rel.repo_name,
+                "source": "await_deploy_approval",
+                "target_agent": "deploy",
+                "lane_status": rel.status,
+                "lane_stage": stage_name,
+                "title": f"Deploy {rel.repo_name} {tag_label} → {stage_name}",
+                "body": body_text,
+                "options": [
+                    {"key": "1", "label": opt1_label},
+                    {"key": "2", "label": opt2_label},
+                ],
+                "recommended": None if rel.risk_flags else "Option 1",
+                "recommended_key": None if rel.risk_flags else "1",
+                "created_at": rel.updated_at or rel.created_at,
+            }
+        )
+
+    items.sort(key=lambda d: (0 if d.get("lane_id") else (1 if d.get("kind") == "alert" else 2), -(float(d.get("created_at") or 0.0))))
     return items
 
 
@@ -357,7 +421,7 @@ def build_hq_snapshot(
     if isinstance(proactive_out, dict):
         proactive_out.setdefault("pending_proposals", len(active_proposals))
 
-    decisions_rows = build_pending_decisions(alerts=alerts, lanes=lanes)
+    decisions_rows = build_pending_decisions(alerts=alerts, lanes=lanes, releases=releases)
     recent_decisions_rows = build_recent_decisions(events)
 
     return {

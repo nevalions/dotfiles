@@ -789,6 +789,31 @@ test("standalone factory-decisions mod renders, submits decisions, and selects f
   await hp.settle();
   const proOut = text(pv.render(hp.cx)[ELEMENT]);
   assert.match(proOut, /→ PROACTIVE/);
+
+  // Release deploy approval decision renders → DEPLOY pill and submits release_id cleanly.
+  const relSnap = {
+    ...snap,
+    decisions: [
+      {
+        ...snap.decisions[0],
+        alert_id: null,
+        release_id: "news-writer-801af2b6",
+        target: "news-writer-801af2b6",
+        kind: "release",
+        lane_id: null,
+        source: "await_deploy_approval",
+        target_agent: "deploy",
+        title: "Deploy news-writer v0.2.131 → prod-bay",
+      },
+    ],
+  };
+  const hr = harness(relSnap);
+  const rv = new FactoryDecisions();
+  rv.init({}, hr.cx);
+  await hr.settle();
+  const relOut = text(rv.render(hr.cx)[ELEMENT]);
+  assert.match(relOut, /→ DEPLOY/);
+  assert.match(relOut, /news-writer-801af2b6/);
 });
 
 test("factory-hq uses two-phase paint, lazy tab-scoped merging, since-only reload, and fresh manual refresh", async () => {

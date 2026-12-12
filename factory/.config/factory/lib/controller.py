@@ -7002,8 +7002,19 @@ class FactoryController:
                 _send(hq_ws, hq_tok, hq_text)
             dec_ws = self._find_existing_decisions()
             if dec_ws:
-                if attention_count > 0:
-                    _send(dec_ws, "factory_alert", f"▲{attention_count} DECIDE")
+                approval_keys: set[tuple[str, str]] = set()
+                for rel in self.ledger.list_releases(active_only=True):
+                    if rel.status == "await_deploy_approval":
+                        approval_keys.add(((rel.repo_name or "").strip(), (rel.base_branch or "main").strip() or "main"))
+                for snap in self._fleet_snapshots:
+                    if not snap.ok:
+                        continue
+                    for rrel in snap.releases:
+                        if rrel.status == "await_deploy_approval":
+                            approval_keys.add(((rrel.repo_name or "").strip(), (rrel.base_branch or "main").strip() or "main"))
+                decisions_count = attention_count + len(approval_keys)
+                if decisions_count > 0:
+                    _send(dec_ws, "factory_alert", f"▲{decisions_count} DECIDE")
                 elif ceo_blocked:
                     _send(dec_ws, "factory_alert", "▲CEO BLOCKED")
                 else:
@@ -9203,6 +9214,7 @@ class FactoryController:
             )
 
         all_lanes = list(self.ledger.list_lanes(active_only=True))
+        all_releases = list(self.ledger.list_releases(active_only=True))
         if include_remote and self.fleet_config.is_master() and not self.dry_run:
             try:
                 snaps = self._fleet_snapshots or collect_fleet_snapshots(
@@ -9215,6 +9227,7 @@ class FactoryController:
                 for snap in snaps:
                     if snap.ok:
                         all_lanes.extend(snap.lanes)
+                        all_releases.extend(snap.releases)
             except Exception:
                 pass
 
@@ -9268,7 +9281,72 @@ class FactoryController:
                     "created_at": ln.updated_at or ln.created_at,
                 }
             )
+
+        latest_rel_by_repo: dict[tuple[str, str], Any] = {}
+        for rel in all_releases:
+            if rel.status != "await_deploy_approval":
+                continue
+            rkey = ((rel.repo_name or "").strip(), (rel.base_branch or "main").strip() or "main")
+            prev = latest_rel_by_repo.get(rkey)
+            if prev is None or float(rel.updated_at or rel.created_at or 0.0) > float(prev.updated_at or prev.created_at or 0.0):
+                latest_rel_by_repo[rkey] = rel
+        for rel in latest_rel_by_repo.values():
+            stage = rel.current_stage
+            stage_name = str((stage or {}).get("name") or (stage or {}).get("overlay") or "prod").strip()
+            tag_label = (rel.tag or rel.commit_sha[:10] or rel.release_id).strip()
+            rec_prefix = "" if rel.risk_flags else "(Recommended) "
+            opt1_label = f"{rec_prefix}Deploy {tag_label} to {stage_name}"
+            opt2_label = f"Skip release {tag_label}"
+            body_lines = [
+                f"Decision: Approve manual deployment of {rel.repo_name} {tag_label} to {stage_name}?",
+                f"Commit: {rel.commit_sha[:12]} ({rel.base_branch})",
+                f"CI: {rel.ci_state}",
+            ]
+            if rel.rollout_detail:
+                body_lines.append(f"Detail: {rel.rollout_detail}")
+            if rel.risk_flags:
+                body_lines.append(f"Risk flags: {', '.join(rel.risk_flags)}")
+            body_lines.extend(["Options:", f"1) {opt1_label}", f"2) {opt2_label}"])
+            if not rel.risk_flags:
+                body_lines.append("Recommended: Option 1")
+            items.append(
+                {
+                    "target": rel.release_id,
+                    "kind": "release",
+                    "alert_id": "",
+                    "release_id": rel.release_id,
+                    "lane_id": "",
+                    "machine": rel.machine or "",
+                    "issue_id": rel.issue_id or "",
+                    "repo": rel.repo_name,
+                    "source": "await_deploy_approval",
+                    "target_agent": "deploy",
+                    "title": f"Deploy {rel.repo_name} {tag_label} → {stage_name}",
+                    "body": "\n".join(body_lines),
+                    "options": [{"key": "1", "label": opt1_label}, {"key": "2", "label": opt2_label}],
+                    "recommended": "" if rel.risk_flags else "Option 1",
+                    "created_at": rel.updated_at or rel.created_at,
+                }
+            )
         return items
+
+    def _resolve_release_decision_target(self, candidate_id: str) -> tuple[str, str, Any | None]:
+        raw = (candidate_id or "").strip()
+        if not raw:
+            return ("", "", None)
+        local_rel = self.ledger.get_release(raw)
+        if local_rel is not None:
+            return ("", local_rel.release_id, local_rel)
+        rem_m, raw_rid = split_machine_key(raw)
+        if rem_m and raw_rid:
+            for snap in self._fleet_snapshots:
+                if snap.ok and snap.machine == rem_m:
+                    for rrel in snap.releases:
+                        if rrel.release_id in (raw, raw_rid):
+                            return (rem_m, raw_rid, rrel)
+            if not raw_rid.startswith("alert-"):
+                return (rem_m, raw_rid, None)
+        return ("", "", None)
 
     def record_operator_decision(
         self,
@@ -9276,17 +9354,100 @@ class FactoryController:
         decision: str = "",
         alert_id: str | None = None,
         lane_id: str | None = None,
+        release_id: str | None = None,
         option: str | None = None,
         ack_alert: bool = True,
         actor: str = "operator",
         notify_ceo: bool = True,
         target_agent: str | None = None,
     ) -> dict[str, Any]:
-        """Persist an operator decision for an alert or lane and reliably deliver it to CEO or Proactive."""
+        """Persist an operator decision for an alert, lane, or manual release approval."""
         norm_alert_id = (alert_id or "").strip()
         norm_lane_id = (lane_id or "").strip()
+        norm_release_id = (release_id or "").strip()
         norm_option = (option or "").strip().upper()
         norm_decision = (decision or "").strip()
+
+        # Check if target resolves to a manual release approval (`await_deploy_approval` / `deploy_failed`).
+        rel_machine = ""
+        raw_rel_id = ""
+        matched_rel = None
+        for cand in (norm_release_id, norm_alert_id, norm_lane_id):
+            if not cand:
+                continue
+            rm, rid, rrec = self._resolve_release_decision_target(cand)
+            if rrec is not None or (cand == norm_release_id and rid):
+                rel_machine, raw_rel_id, matched_rel = rm, rid, rrec
+                break
+        if matched_rel is not None or (norm_release_id and raw_rel_id):
+            rel_full_id = matched_rel.release_id if matched_rel is not None else norm_release_id
+            low_dec = norm_decision.lower()
+            if norm_option == "1" or (not norm_option and low_dec.startswith(("deploy", "approve", "yes", "ship"))):
+                action = "deploy"
+            elif norm_option == "2" or (not norm_option and low_dec.startswith(("skip", "cancel", "no", "dismiss"))):
+                action = "skip"
+            else:
+                raise ValueError("Release decision requires option 1 (deploy) or 2 (skip).")
+            decision_id = f"dec-{uuid.uuid4().hex[:12]}"
+            tag_label = (getattr(matched_rel, "tag", None) or raw_rel_id) if matched_rel is not None else raw_rel_id
+            repo_name = getattr(matched_rel, "repo_name", "") if matched_rel is not None else ""
+            title = f"Deploy {repo_name} {tag_label}".strip() if repo_name else f"Release {rel_full_id}"
+            full_decision = (
+                f"Option 1: Deploy {tag_label}" + (f" — {norm_decision}" if norm_decision else "")
+                if action == "deploy"
+                else f"Option 2: Skip {tag_label}" + (f" — {norm_decision}" if norm_decision else "")
+            )
+            if rel_machine:
+                rem_args = ["release", action, raw_rel_id]
+                if action == "skip":
+                    rem_args.extend(["--reason", norm_decision or f"operator_decision:{decision_id}"])
+                run_remote_factory_json(rel_machine, rem_args, hc_binary=self.herdr.hc_binary, timeout_s=30.0)
+            else:
+                watcher = ReleaseWatcher(self.ledger, herdr=self.herdr, dry_run=self.dry_run)
+                if action == "deploy":
+                    watcher.approve_deploy(raw_rel_id)
+                else:
+                    watcher.skip_release(raw_rel_id, reason=norm_decision or f"operator_decision:{decision_id}")
+            via = f"release_{action}"
+            self.ledger.record_event(
+                "human_decision",
+                {
+                    "decision_id": decision_id,
+                    "alert_id": "",
+                    "release_id": rel_full_id,
+                    "lane_id": "",
+                    "machine": rel_machine,
+                    "target_agent": "deploy",
+                    "title": title,
+                    "option": norm_option or ("1" if action == "deploy" else "2"),
+                    "decision": full_decision,
+                    "actor": actor,
+                    "notify_ceo": False,
+                },
+            )
+            self.ledger.record_event(
+                "human_decision_delivered",
+                {"decision_id": decision_id, "via": via, "target_agent": "deploy", "release_id": rel_full_id},
+            )
+            try:
+                self._publish_sidebar_stats()
+            except Exception:
+                pass
+            return {
+                "decision_id": decision_id,
+                "alert_id": "",
+                "release_id": rel_full_id,
+                "lane_id": "",
+                "machine": rel_machine,
+                "target_agent": "deploy",
+                "title": title,
+                "option": norm_option or ("1" if action == "deploy" else "2"),
+                "decision": full_decision,
+                "decision_path": "",
+                "alert_acked": True,
+                "delivery": via,
+                "delivery_detail": f"executed release {action} for {rel_full_id}",
+            }
 
         matched_alert = None
         open_alerts = self.ledger.list_alerts(open_only=True)
