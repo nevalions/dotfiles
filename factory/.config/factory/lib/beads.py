@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -1808,3 +1809,108 @@ def file_bead(
         "labels": cleaned_labels,
         "dolt_pushed": dolt_pushed,
     }
+
+
+_TITLE_NOISE_TOKENS: frozenset[str] = frozenset({"available", "new", "release", "line", "update"})
+_SEMANTIC_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "kube",
+        "alert",
+        "alerts",
+        "update",
+        "updated",
+        "available",
+        "release",
+        "line",
+        "check",
+        "checks",
+        "failed",
+        "failing",
+        "error",
+        "warning",
+        "critical",
+        "info",
+        "cluster",
+        "monitoring",
+        "namespace",
+        "default",
+        "proactive",
+        "factory",
+        "renovate",
+        "chore",
+        "deps",
+        "docker",
+        "digest",
+        "bump",
+        "from",
+        "with",
+        "this",
+        "that",
+        "into",
+        "high",
+        "full",
+        "usage",
+        "pending",
+        "archlinux",
+        "bay",
+        "vas",
+        "claw",
+        "prod",
+        "main",
+        "master",
+        "bead",
+        "issue",
+        "decision",
+        "needed",
+        "operator",
+    }
+)
+_HOST_PREFIX_RE = re.compile(r"^\s*\[(?:archlinux|bay-claw|asus-nix|proactive)\]\s*", re.IGNORECASE)
+
+
+def normalize_issue_title_key(title: str) -> str:
+    """Normalize an issue/alert title for deterministic duplicate grouping."""
+    cleaned = _HOST_PREFIX_RE.sub("", str(title or "").strip()).lower()
+    cleaned = cleaned.replace("→", " ").replace("->", " ")
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", cleaned) if tok]
+    filtered = [tok for tok in tokens if tok not in _TITLE_NOISE_TOKENS]
+    return " ".join(filtered or tokens)
+
+
+def extract_semantic_tokens(text: str) -> set[str]:
+    """Extract meaningful domain/resource tokens for semantic duplicate candidate pre-filtering."""
+    raw = str(text or "").lower().replace("→", " ").replace("->", " ")
+    tokens = re.split(r"[^a-z0-9]+", raw)
+    return {
+        tok
+        for tok in tokens
+        if len(tok) >= 4 and not tok.isdigit() and tok not in _SEMANTIC_STOPWORDS
+    }
+
+
+def select_semantic_dedupe_candidates(
+    incoming_text: str,
+    pool: Iterable[tuple[str, str, str]],
+    *,
+    exclude_ids: set[str] | frozenset[str] = frozenset(),
+    max_candidates: int = 5,
+) -> dict[str, dict[str, str]]:
+    """Pre-filter same-repo open items by meaningful token overlap for Jev Gate 11."""
+    inc_tokens = extract_semantic_tokens(incoming_text)
+    if not inc_tokens or max_candidates <= 0:
+        return {}
+    scored: list[tuple[int, int, str, str, str]] = []
+    for cid, ctitle, csummary in pool:
+        if not cid or cid in exclude_ids:
+            continue
+        ctoks = extract_semantic_tokens(f"{ctitle} {csummary}")
+        overlap = len(inc_tokens & ctoks)
+        if overlap <= 0:
+            continue
+        title_overlap = len(inc_tokens & extract_semantic_tokens(ctitle))
+        scored.append((overlap, title_overlap, cid, ctitle, csummary))
+    scored.sort(key=lambda row: (-row[0], -row[1], row[2]))
+    out: dict[str, dict[str, str]] = {}
+    for _ov, _tov, cid, ctitle, csummary in scored[:max_candidates]:
+        out[cid] = {"title": ctitle[:180], "summary": csummary[:240]}
+    return out

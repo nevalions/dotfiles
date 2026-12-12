@@ -670,10 +670,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 agent_statuses_fn=hooks["agent_statuses_fn"],
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
-                fleet_snapshots_for_tab_fn=hooks["fleet_snapshots_for_tab_fn"],
+                fleet_snapshots_for_tab_fn=hooks.get("fleet_snapshots_for_tab_fn"),
                 remote_release_action_fn=hooks["remote_release_action_fn"],
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
-                decision_action_fn=hooks["decision_action_fn"],
+                decision_action_fn=hooks.get("decision_action_fn"),
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 watch_tick_fn=_watch_tick,
@@ -973,10 +973,10 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 agent_statuses_fn=hooks["agent_statuses_fn"],
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
-                fleet_snapshots_for_tab_fn=hooks["fleet_snapshots_for_tab_fn"],
+                fleet_snapshots_for_tab_fn=hooks.get("fleet_snapshots_for_tab_fn"),
                 remote_release_action_fn=hooks["remote_release_action_fn"],
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
-                decision_action_fn=hooks["decision_action_fn"],
+                decision_action_fn=hooks.get("decision_action_fn"),
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 beads_interval=max(60.0, float(args.interval) * 4.0),
@@ -1046,7 +1046,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
     local_only = bool(getattr(args, "local", False))
     if fleet_cfg.is_worker() and fleet_cfg.master and not local_only and not getattr(args, "db", None):
         remote_argv = ["hq-snapshot", "--since", args.since]
-        if args.no_beads:
+        if bool(getattr(args, "no_beads", False)):
             remote_argv.append("--no-beads")
         if args.no_stats:
             remote_argv.append("--no-stats")
@@ -1129,11 +1129,11 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         (
             lambda: collect_fleet_snapshots(
                 fleet_cfg,
-                include_beads=not bool(args.no_beads),
+                include_beads=not bool(getattr(args, "no_beads", False)),
                 include_labeled=False,
                 include_tokens=not bool(args.no_stats),
                 include_skills=not bool(args.no_skills),
-                active_only_lanes=bool(args.active_only),
+                active_only_lanes=bool(getattr(args, "active_only", False)),
                 max_cache_age_s=25.0 if use_cache else None,
                 beads_cache_age_s=60.0 if use_cache else None,
                 tokens_cache_age_s=60.0 if use_cache else None,
@@ -1179,7 +1179,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         }
 
     snapshot = collect_hq_snapshot(
-        beads_fn=None if args.no_beads else (lambda: collect_local_beads(_resolve_beads_watch_repos(args), use_cache=not fresh_mode)),
+        beads_fn=None if bool(getattr(args, "no_beads", False)) else (lambda: collect_local_beads(_resolve_beads_watch_repos(args), use_cache=not fresh_mode)),
         ledger=ledger,
         since=args.since,
         stats_with_fleet_fn=None if args.no_stats else _stats_with_fleet,
@@ -1187,13 +1187,13 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         gates_fn=load_gate_modes,
         agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend)),
         fleet_snapshots_fn=fleet_snaps_fn,
-        proactive_fn=None if (args.no_beads and args.no_stats) else _proactive_summary,
+        proactive_fn=None if (bool(getattr(args, "no_beads", False)) and bool(getattr(args, "no_stats", False))) else _proactive_summary,
         wiki_queue_fn=ro_ledger.wiki_queue_summary,
-        wiki_hub_fn=None if (args.no_beads and args.no_stats) else (lambda: inspect_wiki_hub(load_wiki_config())),
+        wiki_hub_fn=None if (bool(getattr(args, "no_beads", False)) and bool(getattr(args, "no_stats", False))) else (lambda: inspect_wiki_hub(load_wiki_config())),
         parse_since_fn=parse_since,
         max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
         is_master=fleet_cfg.is_master() and not local_only,
-        active_only_lanes=bool(args.active_only),
+        active_only_lanes=bool(getattr(args, "active_only", False)),
     )
     print(json.dumps(snapshot, indent=2 if args.pretty else None, separators=None if args.pretty else (",", ":")))
     return 0
@@ -1783,10 +1783,10 @@ def _run_report_view(
                 agent_statuses_fn=hooks["agent_statuses_fn"],
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
-                fleet_snapshots_for_tab_fn=hooks["fleet_snapshots_for_tab_fn"],
+                fleet_snapshots_for_tab_fn=hooks.get("fleet_snapshots_for_tab_fn"),
                 remote_release_action_fn=hooks["remote_release_action_fn"],
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
-                decision_action_fn=hooks["decision_action_fn"],
+                decision_action_fn=hooks.get("decision_action_fn"),
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 beads_interval=120.0,

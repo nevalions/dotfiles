@@ -18,7 +18,16 @@ import subprocess
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from .beads import BeadDetail, BeadIssue, close_bead, create_bead, get_bead_detail, list_open_beads
+from .beads import (
+    BeadDetail,
+    BeadIssue,
+    close_bead,
+    create_bead,
+    get_bead_detail,
+    list_open_beads,
+    normalize_issue_title_key,
+    select_semantic_dedupe_candidates,
+)
 from .forgejo_pr import (
     ForgejoAPIError,
     ForgejoClient,
@@ -102,14 +111,19 @@ DEFAULT_RENOVATE_BLOCKED_PATHS: tuple[str, ...] = (
 _VERSION_ALERT_RE = re.compile(
     r".*(Outdated|LineAvailable|VersionCheckFailing|EOLApproaching|EndOfLife)$"
 )
+_PVC_USAGE_ALERT_RE = re.compile(
+    r"^(?:.*PVCUsageHigh|PersistentVolumeFillingUp|PersistentVolumeUsage.*)$",
+    re.IGNORECASE,
+)
 _CVE_ALERT_RE = re.compile(
     r"^(Harbor.*Vulnerabilit|CriticalVulnerabilities|HighVulnerabilityCount)"
 )
 _SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)(?:\.(\d+))?")
 _TO_VERSION_RE = re.compile(
-    r"(?:from\s+)?v?(\d+\.\d+(?:\.\d+)?)\s*(?:->|→|to)\s*v?(\d+\.\d+(?:\.\d+)?)",
+    r"(?:from\s+)?v?(\d+\.\d+(?:\.(?:\d+|x))?)\s*(?:->|→|to)\s*v?(\d+\.\d+(?:\.(?:\d+|x))?)",
     re.IGNORECASE,
 )
+_DUPLICATE_OF_RE = re.compile(r"\bduplicate_of:([A-Za-z0-9][A-Za-z0-9._-]*)", re.IGNORECASE)
 _WIP_PREFIX_RE = re.compile(r"^\s*(?:wip|draft)(?:\s*:|\s+)", re.IGNORECASE)
 _DIGEST_RE = re.compile(r"\bdigest\b|sha256:[0-9a-f]{12,}", re.IGNORECASE)
 
@@ -433,6 +447,62 @@ def _alert_target_label(labels: Mapping[str, Any]) -> str:
     return "cluster"
 
 
+def canonical_alert_condition_key(
+    *,
+    cluster: str = "",
+    alertname: str = "",
+    namespace: str = "",
+    target: str = "",
+    source_type: str = "",
+    title: str = "",
+    summary: str = "",
+    labels: Mapping[str, Any] | None = None,
+) -> str:
+    """Return a canonical condition key collapsing overlapping Alertmanager rules for the same resource/upgrade."""
+    c_low = (cluster or "").strip().lower()
+    aname = (alertname or "").strip()
+    ns_low = (namespace or "cluster").strip().lower()
+    lbls = labels or {}
+    pvc = str(lbls.get("persistentvolumeclaim") or "").strip().lower()
+    tgt_low = (pvc or target or "").strip().lower()
+
+    if aname and _PVC_USAGE_ALERT_RE.match(aname) and tgt_low:
+        return f"pvc_usage:{c_low}:{ns_low}:{tgt_low}"
+
+    if source_type == "version_freshness" or (aname and _VERSION_ALERT_RE.match(aname)):
+        raw_app = str(lbls.get("app") or target or "").strip().lower()
+        app_norm = re.sub(r"[^a-z0-9]+", "", raw_app)
+        m_ver = _TO_VERSION_RE.search(f"{title} {summary}")
+        ver_key = f"{m_ver.group(1).lower()}->{m_ver.group(2).lower()}" if m_ver else ""
+        if app_norm and ver_key:
+            return f"version_freshness:{c_low}:{app_norm}:{ver_key}"
+        if app_norm:
+            return f"version_freshness:{c_low}:{app_norm}"
+    return ""
+
+
+def _signal_condition_key(signal: WatchSignal) -> str:
+    payload = signal.payload if isinstance(signal.payload, Mapping) else {}
+    return canonical_alert_condition_key(
+        cluster=signal.cluster or str(payload.get("cluster") or ""),
+        alertname=str(payload.get("alertname") or ""),
+        namespace=str(payload.get("namespace") or ""),
+        target=str(payload.get("target") or ""),
+        source_type=signal.source_type,
+        title=signal.title,
+        summary=signal.summary,
+        labels=payload.get("labels") if isinstance(payload.get("labels"), Mapping) else None,
+    )
+
+
+def _signal_canonical_rank(signal: WatchSignal) -> tuple[int, int, int, str]:
+    payload = signal.payload if isinstance(signal.payload, Mapping) else {}
+    aname = str(payload.get("alertname") or "")
+    sev_rank = {"critical": 0, "warning": 1, "info": 2}.get((signal.severity or "").lower(), 3)
+    prefer_rule = 0 if aname in ("PersistentVolumeFillingUp", "AppNewReleaseLineAvailable", "AppImageOutdated") else 1
+    return (sev_rank, int(signal.priority), prefer_rule, signal.fingerprint)
+
+
 def _kubectl_error_line(proc: subprocess.CompletedProcess[str], *, limit: int = 180) -> str:
     msg = (proc.stderr or "").strip() or (proc.stdout or "").strip() or f"exit {proc.returncode}"
     return msg.splitlines()[-1][:limit]
@@ -486,6 +556,7 @@ def collect_alertmanager_signals(
     ok_clusters: list[str] = []
     errors: list[str] = []
     seen_fps: set[str] = set()
+    condition_idx: dict[str, int] = {}
 
     for cluster in cfg.clusters:
         alerts, err = fetch_alertmanager_alerts(cfg, cluster, kubectl_runner=kubectl_runner)
@@ -534,36 +605,43 @@ def collect_alertmanager_signals(
                 policy_allow = False
                 title = f"[kube/{cluster}] {alertname} ({namespace}/{target})"
 
-            signals.append(
-                WatchSignal(
-                    fingerprint=fp,
-                    source_type=source_type,
-                    cluster=cluster,
-                    repo_name=kube_name,
-                    repo_root=kube_root,
-                    title=title[:140],
-                    summary=summary,
-                    severity=severity,
-                    priority=priority,
-                    policy_allowlisted=policy_allow,
-                    force_human=force_human,
-                    deterministic_action=det_action,
-                    reason=f"alertmanager:{severity}",
-                    labels=("kube-watch", source_type.replace("_", "-"), f"cluster:{cluster}"),
-                    base_sha=kube_base_sha if source_type == "version_freshness" else "",
-                    payload={
-                        "cluster": cluster,
-                        "alertname": alertname,
-                        "namespace": namespace,
-                        "target": target,
-                        "severity": severity,
-                        "summary": summary,
-                        "description": description[:1500],
-                        "labels": dict(labels),
-                        "startsAt": str(alert.get("startsAt") or ""),
-                    },
-                )
+            sig = WatchSignal(
+                fingerprint=fp,
+                source_type=source_type,
+                cluster=cluster,
+                repo_name=kube_name,
+                repo_root=kube_root,
+                title=title[:140],
+                summary=summary,
+                severity=severity,
+                priority=priority,
+                policy_allowlisted=policy_allow,
+                force_human=force_human,
+                deterministic_action=det_action,
+                reason=f"alertmanager:{severity}",
+                labels=("kube-watch", source_type.replace("_", "-"), f"cluster:{cluster}"),
+                base_sha=kube_base_sha if source_type == "version_freshness" else "",
+                payload={
+                    "cluster": cluster,
+                    "alertname": alertname,
+                    "namespace": namespace,
+                    "target": target,
+                    "severity": severity,
+                    "summary": summary,
+                    "description": description[:1500],
+                    "labels": dict(labels),
+                    "startsAt": str(alert.get("startsAt") or ""),
+                },
             )
+            ckey = _signal_condition_key(sig)
+            if ckey and ckey in condition_idx:
+                prev_idx = condition_idx[ckey]
+                if _signal_canonical_rank(sig) < _signal_canonical_rank(signals[prev_idx]):
+                    signals[prev_idx] = sig
+                continue
+            if ckey:
+                condition_idx[ckey] = len(signals)
+            signals.append(sig)
     return signals, ok_clusters, errors
 
 
@@ -2037,6 +2115,7 @@ class KubeWatcher:
 
         open_beads_by_repo: dict[str, dict[str, BeadIssue]] = {}
         open_titles_by_repo: dict[str, dict[str, str]] = {}
+        open_norm_titles_by_repo: dict[str, dict[str, str]] = {}
         open_beads_ok_repos: set[str] = set()
         open_beads_errors_by_repo: dict[str, str] = {}
         pulled_repos: set[str] = set()
@@ -2055,16 +2134,66 @@ class KubeWatcher:
                 open_beads_errors_by_repo[repo_root] = err
             open_beads_by_repo[repo_root] = {b.id: b for b in issues}
             open_titles_by_repo[repo_root] = {b.title.strip().lower(): b.id for b in issues}
+            norm_map: dict[str, str] = {}
+            for b in issues:
+                nk = normalize_issue_title_key(b.title)
+                if nk and nk not in norm_map:
+                    norm_map[nk] = b.id
+            open_norm_titles_by_repo[repo_root] = norm_map
+
+        triage_by_issue: dict[str, Any] = {}
+        try:
+            for rec in self.ledger.list_proactive_triage():
+                if not rec.issue_id:
+                    continue
+                prev = triage_by_issue.get(rec.issue_id)
+                if prev is None or rec.triaged_at >= prev.triaged_at:
+                    triage_by_issue[rec.issue_id] = rec
+        except Exception:
+            triage_by_issue = {}
+
+        def _item_condition_key(item: KubeWatchItem) -> str:
+            meta_ck = str((item.meta or {}).get("condition_key") or "").strip()
+            if meta_ck:
+                return meta_ck
+            parts = (item.fingerprint or "").split(":")
+            if len(parts) >= 5 and parts[0] == "kube-alert":
+                return canonical_alert_condition_key(
+                    cluster=parts[1],
+                    alertname=parts[2],
+                    namespace=parts[3],
+                    target=":".join(parts[4:]),
+                    source_type=item.source_type,
+                    title=item.title,
+                    summary=str((item.meta or {}).get("last_summary") or ""),
+                )
+            return ""
+
+        open_condition_beads: dict[str, str] = {}
+        try:
+            for tracked in self.ledger.list_kube_watch_items(status="open"):
+                if not tracked.bead_id:
+                    continue
+                tck = _item_condition_key(tracked)
+                if tck and tck not in open_condition_beads:
+                    open_condition_beads[tck] = tracked.bead_id
+        except Exception:
+            open_condition_beads = {}
 
         created: list[dict[str, Any]] = []
         updated: list[dict[str, Any]] = []
         escalated: list[dict[str, Any]] = []
         seen_fingerprints: set[str] = set()
+        seen_condition_keys: set[str] = set()
+        seen_bead_ids: set[str] = set()
 
         all_signals.sort(key=lambda s: (s.priority, s.fingerprint))
 
         for signal in all_signals:
             seen_fingerprints.add(signal.fingerprint)
+            cond_key = _signal_condition_key(signal)
+            if cond_key:
+                seen_condition_keys.add(cond_key)
             existing = self.ledger.get_kube_watch_item(signal.fingerprint)
             _ensure_repo_beads(signal.repo_root)
             repo_open_beads = open_beads_by_repo[signal.repo_root]
@@ -2093,7 +2222,14 @@ class KubeWatcher:
             )
 
             if (already_tracked_open or already_handled_same_renovate_sha) and not sha_changed:
+                if existing.bead_id:
+                    seen_bead_ids.add(existing.bead_id)
+                    if cond_key:
+                        open_condition_beads.setdefault(cond_key, existing.bead_id)
                 if not dry_run:
+                    meta_out = {**existing.meta, "last_summary": signal.summary}
+                    if cond_key:
+                        meta_out["condition_key"] = cond_key
                     self.ledger.upsert_kube_watch_item(
                         fingerprint=signal.fingerprint,
                         source_type=signal.source_type,
@@ -2107,15 +2243,86 @@ class KubeWatcher:
                         head_sha=signal.head_sha,
                         triage_action=existing.triage_action,
                         status="open",
-                        meta={**existing.meta, "last_summary": signal.summary},
+                        meta=meta_out,
                         now=now,
                     )
                 updated.append({"fingerprint": signal.fingerprint, "bead_id": existing.bead_id, "action": "deduped"})
                 continue
 
+            if not already_tracked_open and existing is not None and existing.bead_id:
+                prev_triage = triage_by_issue.get(existing.bead_id)
+                if prev_triage is not None:
+                    dup_match = _DUPLICATE_OF_RE.search(f"{prev_triage.evidence or ''} {prev_triage.reason or ''}")
+                    if dup_match:
+                        canon_id = dup_match.group(1).strip()
+                        if canon_id and (canon_id in repo_open_beads or canon_id in active_issue_ids):
+                            seen_bead_ids.add(canon_id)
+                            if cond_key:
+                                open_condition_beads[cond_key] = canon_id
+                            if not dry_run:
+                                meta_out = {**existing.meta, "last_summary": signal.summary, "linked_duplicate_of": canon_id}
+                                if cond_key:
+                                    meta_out["condition_key"] = cond_key
+                                self.ledger.upsert_kube_watch_item(
+                                    fingerprint=signal.fingerprint,
+                                    source_type=signal.source_type,
+                                    cluster=signal.cluster,
+                                    repo_name=signal.repo_name,
+                                    repo_root=signal.repo_root,
+                                    title=signal.title,
+                                    severity=signal.severity,
+                                    bead_id=canon_id,
+                                    pr_number=signal.pr_number,
+                                    head_sha=signal.head_sha,
+                                    triage_action=existing.triage_action,
+                                    status="open",
+                                    meta=meta_out,
+                                    now=now,
+                                )
+                            updated.append({"fingerprint": signal.fingerprint, "bead_id": canon_id, "action": "triage_duplicate_linked"})
+                            continue
+                    if prev_triage.verdict == "stale" and prev_triage.snooze_until > now:
+                        updated.append({"fingerprint": signal.fingerprint, "bead_id": existing.bead_id, "action": "triage_snoozed"})
+                        continue
+
+            if not already_tracked_open and cond_key:
+                cond_bead = open_condition_beads.get(cond_key, "")
+                if cond_bead and (cond_bead in repo_open_beads or cond_bead in active_issue_ids):
+                    seen_bead_ids.add(cond_bead)
+                    if not dry_run:
+                        meta_out = {**(existing.meta if existing is not None else {}), "last_summary": signal.summary, "condition_key": cond_key}
+                        self.ledger.upsert_kube_watch_item(
+                            fingerprint=signal.fingerprint,
+                            source_type=signal.source_type,
+                            cluster=signal.cluster,
+                            repo_name=signal.repo_name,
+                            repo_root=signal.repo_root,
+                            title=signal.title,
+                            severity=signal.severity,
+                            bead_id=cond_bead,
+                            pr_number=signal.pr_number,
+                            head_sha=signal.head_sha,
+                            triage_action=existing.triage_action if existing is not None else signal.deterministic_action,
+                            status="open",
+                            meta=meta_out,
+                            now=now,
+                        )
+                    updated.append({"fingerprint": signal.fingerprint, "bead_id": cond_bead, "action": "condition_deduped"})
+                    continue
+
             existing_title_bead = open_titles_by_repo[signal.repo_root].get(signal.title.strip().lower(), "")
+            if not existing_title_bead:
+                nk = normalize_issue_title_key(signal.title)
+                if nk:
+                    existing_title_bead = open_norm_titles_by_repo[signal.repo_root].get(nk, "")
             if not already_tracked_open and existing_title_bead:
+                seen_bead_ids.add(existing_title_bead)
+                if cond_key:
+                    open_condition_beads.setdefault(cond_key, existing_title_bead)
                 if not dry_run:
+                    meta_out = {**(existing.meta if existing is not None else {}), "last_summary": signal.summary}
+                    if cond_key:
+                        meta_out["condition_key"] = cond_key
                     self.ledger.upsert_kube_watch_item(
                         fingerprint=signal.fingerprint,
                         source_type=signal.source_type,
@@ -2129,11 +2336,66 @@ class KubeWatcher:
                         head_sha=signal.head_sha,
                         triage_action=existing.triage_action if existing is not None else signal.deterministic_action,
                         status="open",
-                        meta={**(existing.meta if existing is not None else {}), "last_summary": signal.summary},
+                        meta=meta_out,
                         now=now,
                     )
                 updated.append({"fingerprint": signal.fingerprint, "bead_id": existing_title_bead, "action": "title_deduped"})
                 continue
+
+            if not already_tracked_open and jev is not None and cfg.use_jev and repo_open_beads:
+                sem_pool = [(b.id, b.title, b.description) for b in repo_open_beads.values()]
+                sem_cands = select_semantic_dedupe_candidates(
+                    f"{signal.title} {signal.summary}",
+                    sem_pool,
+                    max_candidates=5,
+                )
+                if sem_cands:
+                    try:
+                        sem_res = jev.gate11_semantic_dedupe(
+                            incoming={
+                                "fingerprint": signal.fingerprint,
+                                "source_type": signal.source_type,
+                                "cluster": signal.cluster,
+                                "title": signal.title,
+                                "summary": signal.summary,
+                            },
+                            candidates=sem_cands,
+                            repo=signal.repo_name,
+                        )
+                        if sem_res.decision.get("is_duplicate"):
+                            canon_id = str(sem_res.decision.get("canonical_id") or "").strip()
+                            if canon_id and canon_id in repo_open_beads:
+                                seen_bead_ids.add(canon_id)
+                                if cond_key:
+                                    open_condition_beads.setdefault(cond_key, canon_id)
+                                if not dry_run:
+                                    meta_out = {
+                                        **(existing.meta if existing is not None else {}),
+                                        "last_summary": signal.summary,
+                                        "semantic_dedupe": sem_res.to_dict(),
+                                    }
+                                    if cond_key:
+                                        meta_out["condition_key"] = cond_key
+                                    self.ledger.upsert_kube_watch_item(
+                                        fingerprint=signal.fingerprint,
+                                        source_type=signal.source_type,
+                                        cluster=signal.cluster,
+                                        repo_name=signal.repo_name,
+                                        repo_root=signal.repo_root,
+                                        title=signal.title,
+                                        severity=signal.severity,
+                                        bead_id=canon_id,
+                                        pr_number=signal.pr_number,
+                                        head_sha=signal.head_sha,
+                                        triage_action=existing.triage_action if existing is not None else signal.deterministic_action,
+                                        status="open",
+                                        meta=meta_out,
+                                        now=now,
+                                    )
+                                updated.append({"fingerprint": signal.fingerprint, "bead_id": canon_id, "action": "jev_semantic_deduped"})
+                                continue
+                    except Exception:
+                        pass
 
             if not already_tracked_open and signal.repo_root not in open_beads_ok_repos:
                 err_msg = open_beads_errors_by_repo.get(signal.repo_root) or "open_beads_unavailable"
@@ -2209,11 +2471,26 @@ class KubeWatcher:
                     bead_id = created_issue.id
                     repo_open_beads[bead_id] = created_issue
                     open_titles_by_repo[signal.repo_root][created_issue.title.strip().lower()] = bead_id
+                    nk_created = normalize_issue_title_key(created_issue.title)
+                    if nk_created:
+                        open_norm_titles_by_repo[signal.repo_root].setdefault(nk_created, bead_id)
                     dirty_dolt_repos.add(signal.repo_root)
                 except Exception as exc:
                     errors.append(f"create_bead:{signal.fingerprint}:{exc}")
                     continue
 
+            if bead_id:
+                seen_bead_ids.add(bead_id)
+                if cond_key:
+                    open_condition_beads[cond_key] = bead_id
+            meta_created: dict[str, Any] = {
+                "reason": signal.reason,
+                "auto_labeled": auto_labeled,
+                "jev": jev_meta,
+                "flash": flash_meta,
+            }
+            if cond_key:
+                meta_created["condition_key"] = cond_key
             self.ledger.upsert_kube_watch_item(
                 fingerprint=signal.fingerprint,
                 source_type=signal.source_type,
@@ -2227,12 +2504,7 @@ class KubeWatcher:
                 head_sha=signal.head_sha,
                 triage_action=triage_action,
                 status="open",
-                meta={
-                    "reason": signal.reason,
-                    "auto_labeled": auto_labeled,
-                    "jev": jev_meta,
-                    "flash": flash_meta,
-                },
+                meta=meta_created,
                 now=now,
             )
             self.ledger.record_event(
@@ -2281,6 +2553,11 @@ class KubeWatcher:
             auto_close_dirty_repos: set[str] = set()
             for item in self.ledger.list_kube_watch_items(status="open"):
                 if item.fingerprint in seen_fingerprints:
+                    continue
+                item_ck = _item_condition_key(item)
+                if item_ck and item_ck in seen_condition_keys:
+                    continue
+                if item.bead_id and item.bead_id in seen_bead_ids:
                     continue
                 can_resolve = False
                 is_alert_origin = False

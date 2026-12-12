@@ -19,7 +19,9 @@ from .beads import (
     choose_authoritative_record,
     is_epic_issue,
     list_labeled_ready_beads,
+    normalize_issue_title_key,
     parse_iso_timestamp,
+    select_semantic_dedupe_candidates,
 )
 from .capabilities import (
     DEFAULT_MIN_FREE_DISK_GB,
@@ -913,6 +915,33 @@ def evaluate_proactive_tick(
 
     proposals: list[ProactiveCandidate] = []
     if cfg.max_proposals_per_tick > 0:
+        covered_norm_titles: set[tuple[str, str]] = set()
+        for prop in pending_proposals:
+            if prop.status == "pending" and prop.title:
+                nk = normalize_issue_title_key(prop.title)
+                if nk:
+                    covered_norm_titles.add((canonical_repo_name(prop.repo, prop.repo_path, prop.machine), nk))
+        for cand in eligible:
+            dkey = cand.dedupe_key()
+            triage = triage_by_key.get(dkey)
+            is_covered = (
+                dkey in spawned_keys
+                or dkey in recent_spawned_keys
+                or dkey in recent_proposed_keys
+                or dkey in verified_easy_fix_keys
+                or dkey in escalated_proposal_keys
+                or (
+                    triage is not None
+                    and triage.verdict in ("manual_decision", "work")
+                    and _triage_is_current(triage, cand)
+                    and ref_now < triage.snooze_until
+                )
+            )
+            if is_covered:
+                nk = normalize_issue_title_key(cand.title)
+                if nk:
+                    covered_norm_titles.add((canonical_repo_name(cand.repo, cand.repo_path, cand.machine), nk))
+
         for max_prio in (2, 3):
             if len(proposals) >= cfg.max_proposals_per_tick:
                 break
@@ -938,6 +967,12 @@ def evaluate_proactive_tick(
                     and ref_now < triage.snooze_until
                 ):
                     continue
+                canon_repo = canonical_repo_name(cand.repo, cand.repo_path, cand.machine)
+                norm_t = normalize_issue_title_key(cand.title)
+                if norm_t and (canon_repo, norm_t) in covered_norm_titles:
+                    continue
+                if norm_t:
+                    covered_norm_titles.add((canon_repo, norm_t))
                 proposals.append(cand)
 
     release_alerts: list[dict[str, Any]] = []
@@ -1258,14 +1293,16 @@ def reconcile_proactive_proposals(
     releases: Sequence[ReleaseRecord] = (),
     triage_records: Sequence[ProactiveTriageRecord] = (),
     escalation_timeout_s: float = DEFAULT_PROPOSAL_ESCALATION_S,
+    renudge_fn: Callable[[Sequence[ProactiveProposalRecord]], bool] | None = None,
+    max_renudge_multiplier: float = 4.0,
     now: float | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Sync pending proactive proposals with lanes/releases/triages and escalate unattended proposals to alerts."""
+    """Sync pending proactive proposals with lanes/releases/triages and re-nudge or escalate unattended proposals."""
     ref_now = time.time() if now is None else float(now)
     pending = ledger.list_proactive_proposals(status="pending")
     if not pending:
-        return {"checked": 0, "resolved": [], "escalated": []}
+        return {"checked": 0, "resolved": [], "escalated": [], "renudged": []}
 
     active_lanes = [ln for ln in lanes if ln.status not in TERMINAL_LANE_STATUSES]
     lane_by_issue: dict[str, LaneRecord] = {}
@@ -1296,6 +1333,8 @@ def reconcile_proactive_proposals(
     open_alert_ids = {a.alert_id for a in ledger.list_alerts(open_only=True)}
     resolved: list[str] = []
     escalated: list[dict[str, Any]] = []
+    renudge_due: list[ProactiveProposalRecord] = []
+    renudged: list[dict[str, Any]] = []
 
     for prop in pending:
         dkey = canonical_dedupe_key(prop.dedupe_key, repo=prop.repo, issue_id=prop.issue_id)
@@ -1376,6 +1415,9 @@ def reconcile_proactive_proposals(
 
         age_s = max(0.0, ref_now - prop.proposed_at)
         if escalation_timeout_s > 0 and age_s >= escalation_timeout_s and not has_open_alert:
+            if renudge_fn is not None and age_s < escalation_timeout_s * max(1.0, float(max_renudge_multiplier)):
+                renudge_due.append(prop)
+                continue
             if dry_run:
                 escalated.append({"dedupe_key": prop.dedupe_key, "issue_id": prop.issue_id, "dry_run": True})
                 continue
@@ -1408,7 +1450,44 @@ def reconcile_proactive_proposals(
                 )
             escalated.append({"dedupe_key": prop.dedupe_key, "issue_id": prop.issue_id, "alert_id": alert_id})
 
-    return {"checked": len(pending), "resolved": resolved, "escalated": escalated}
+    if renudge_due and renudge_fn is not None:
+        if dry_run:
+            renudged = [{"dedupe_key": p.dedupe_key, "issue_id": p.issue_id, "dry_run": True} for p in renudge_due]
+        else:
+            delivered_renudge = False
+            try:
+                delivered_renudge = bool(renudge_fn(renudge_due))
+            except Exception:
+                delivered_renudge = False
+            if delivered_renudge:
+                for p in renudge_due:
+                    renudged.append({"dedupe_key": p.dedupe_key, "issue_id": p.issue_id})
+                ledger.record_event(
+                    "proactive_renudge",
+                    {
+                        "count": len(renudge_due),
+                        "issue_ids": [p.issue_id for p in renudge_due],
+                    },
+                )
+            else:
+                # Proactive itself is unreachable; raise ONE consolidated health alert rather than N raw bead alerts.
+                alert, created = ledger.open_alert(
+                    "[proactive] Coordinator unresponsive — pending proposals awaiting triage",
+                    body=(
+                        f"{len(renudge_due)} pending proposal(s) could not be re-nudged to proactive: "
+                        + ", ".join(p.issue_id for p in renudge_due[:6])
+                        + "\nDecision: Restart or resume the proactive coordinator?"
+                        + "\nOptions:\n1) (Recommended) Restart/check factory-proactive pane\n2) Pause proactive coordinator"
+                        + "\nRecommended: Option 1"
+                    ),
+                    source="proactive_stalled",
+                    dedupe_key="proactive:stalled",
+                    now=ref_now,
+                )
+                if created:
+                    escalated.append({"dedupe_key": "proactive:stalled", "issue_id": "", "alert_id": alert.alert_id})
+
+    return {"checked": len(pending), "resolved": resolved, "escalated": escalated, "renudged": renudged}
 
 
 def _collect_beads_resolution_index(
@@ -1519,6 +1598,19 @@ def reconcile_stale_alerts(
     else:
         clean_open_by_repo, all_open_ids, closed_map, closed_issue_ids = ({}, set(), {}, set())
 
+    rich_alert_issues: set[tuple[str, str]] = set()
+    for al in open_alerts:
+        if al.source in ("proactive_notify", "ceo_notify") and not al.lane_id:
+            pids, prepo = extract_alert_bead_refs(al.body, title=al.title)
+            iids = [al.issue_id.strip()] if (al.issue_id and al.issue_id.strip()) else []
+            for bid in pids:
+                if bid not in iids:
+                    iids.append(bid)
+            cr = canonical_repo_name((al.repo or prepo or "").strip(), al.repo_path, al.machine) if (al.repo or prepo or al.repo_path) else ""
+            for bid in iids:
+                rich_alert_issues.add((cr, bid))
+                rich_alert_issues.add(("", bid))
+
     resolved: list[dict[str, str]] = []
     for al in open_alerts:
         if al.source in _PROTECTED_ALERT_SOURCES or al.lane_id:
@@ -1590,7 +1682,7 @@ def reconcile_stale_alerts(
             if (ref_now - al.created_at) >= proposal_alert_ttl_s:
                 resolved_by = "proposal_expired"
 
-        if not resolved_by and al.source == "ceo_notify" and not is_proposal_notify and len(all_bead_ids) == 1:
+        if not resolved_by and al.source in ("ceo_notify", "proactive_notify", "kube_watch") and not is_proposal_notify and len(all_bead_ids) == 1:
             iid = all_bead_ids[0]
             matched_lanes = lanes_by_issue.get(iid) or []
             if any(
@@ -1600,6 +1692,10 @@ def reconcile_stale_alerts(
                 for ln in matched_lanes
             ):
                 resolved_by = "lane_spawned"
+
+        if not resolved_by and al.source == "kube_watch" and all_bead_ids:
+            if any((canon_repo, iid) in rich_alert_issues or ("", iid) in rich_alert_issues for iid in all_bead_ids):
+                resolved_by = "superseded_by_rich_alert"
 
         if resolved_by:
             if not dry_run:

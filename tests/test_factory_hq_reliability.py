@@ -1206,6 +1206,317 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertEqual(res_dep["delivery"], "release_deploy")
         approve_mock.assert_called_once_with(rel_dep.release_id)
 
+    def test_jev_gates_11_12_semantic_dedupe_and_decision_readiness(self) -> None:
+        from lib.jev_questions import DEFAULT_ACTIVE_GATES, FactoryJevRouter, load_jevgate
+
+        self.assertTrue(DEFAULT_ACTIVE_GATES["semantic_dedupe"])
+        self.assertTrue(DEFAULT_ACTIVE_GATES["decision_readiness"])
+        jg = load_jevgate()
+
+        class _FakeJev:
+            def __init__(self, answers: dict[str, object]) -> None:
+                self.answers = answers
+                self.calls = 0
+
+            def ask(self, _state: object, _qs: object, **_kw: object) -> dict[str, object]:
+                self.calls += 1
+                return self.answers
+
+        # Gate 11: empty candidates short-circuits without calling Jev.
+        fj_empty = _FakeJev({})
+        router_empty = FactoryJevRouter(jev_client=fj_empty, sink=jg.NullSink(), active_gates={"semantic_dedupe": True})
+        r0 = router_empty.gate11_semantic_dedupe(incoming={"title": "Bulwark 1.22"}, candidates={}, repo="kube-lvl47")
+        self.assertFalse(r0.decision["is_duplicate"])
+        self.assertEqual(fj_empty.calls, 0)
+
+        # Gate 11: high-confidence Noul + Choice links to canonical_id.
+        fj_dup = _FakeJev(
+            {
+                "is_same_underlying_issue": jg.Noul(0.92),
+                "canonical_match": jg.Choice("kube-2qeto", {"kube-2qeto": 0.88, "kube-other": 0.12}, 0.85),
+            }
+        )
+        router_dup = FactoryJevRouter(jev_client=fj_dup, sink=jg.NullSink(), active_gates={"semantic_dedupe": True})
+        r1 = router_dup.gate11_semantic_dedupe(
+            incoming={"title": "Upgrade Bulwark 1.19 to 1.22"},
+            candidates={
+                "kube-2qeto": {"title": "[kube/bay] New bulwark release line: 1.19.x → 1.22.x"},
+                "kube-other": {"title": "[kube/bay] Flannel update 0.28.11"},
+            },
+            repo="kube-lvl47",
+        )
+        self.assertTrue(r1.decision["is_duplicate"])
+        self.assertEqual(r1.decision["canonical_id"], "kube-2qeto")
+
+        # Gate 11: unsure Noul fails safe (not duplicate).
+        fj_unsure = _FakeJev(
+            {
+                "is_same_underlying_issue": jg.Noul(0.55),
+                "canonical_match": jg.Choice("kube-2qeto", {"kube-2qeto": 0.90}, 0.85),
+            }
+        )
+        router_unsure = FactoryJevRouter(jev_client=fj_unsure, sink=jg.NullSink(), active_gates={"semantic_dedupe": True})
+        r2 = router_unsure.gate11_semantic_dedupe(
+            incoming={"title": "Different task"},
+            candidates={"kube-2qeto": {"title": "Bulwark"}},
+            repo="kube-lvl47",
+        )
+        self.assertFalse(r2.decision["is_duplicate"])
+
+        # Gate 12: deterministic fast-paths skip Jev; raw unverified backlog routes to proactive.
+        fj_raw = _FakeJev(
+            {
+                "needs_human_judgment": jg.Noul(0.20),
+                "has_clear_options_or_action": jg.Noul(0.15),
+                "is_raw_unverified_backlog": jg.Noul(0.91),
+            }
+        )
+        router_g12 = FactoryJevRouter(jev_client=fj_raw, sink=jg.NullSink(), active_gates={"decision_readiness": True})
+        self.assertEqual(
+            router_g12.gate12_decision_readiness(
+                alert_id="a1", title="T", body="Options:\n1) Do A", source="proactive_notify", has_parsed_options=True
+            ).decision["action"],
+            "show_human",
+        )
+        self.assertEqual(
+            router_g12.gate12_decision_readiness(
+                alert_id="a2", title="T", body="No triage verdict", source="proactive_timeout"
+            ).decision["action"],
+            "route_to_proactive",
+        )
+        self.assertEqual(fj_raw.calls, 0)
+        res_raw = router_g12.gate12_decision_readiness(
+            alert_id="a3", title="Raw backlog dump", body="untriaged alert", source="kube_watch"
+        )
+        self.assertEqual(res_raw.decision["action"], "route_to_proactive")
+        self.assertEqual(fj_raw.calls, 1)
+
+    def test_upstream_canonical_dedupe_kube_watch_proactive_and_decisions(self) -> None:
+        from lib.beads import BeadIssue
+        from lib.hq_snapshot import build_pending_decisions
+        from lib.kube_watch import KubeWatchConfig, KubeWatcher, collect_alertmanager_signals
+        from lib.proactive import (
+            ProactiveCandidate,
+            ProactiveConfig,
+            evaluate_proactive_tick,
+            reconcile_proactive_proposals,
+            reconcile_stale_alerts,
+        )
+
+        # 1) Overlapping Alertmanager rules (3 PVC rules + 2 Bulwark rules) collapse to 1 signal each.
+        kube_repo = self.tmp_path / "kube-lvl47"
+        kube_repo.mkdir()
+        cfg_kw = KubeWatchConfig(
+            enabled=True,
+            kube_repo=str(kube_repo),
+            clusters=("bay",),
+            watch_alerts=True,
+            watch_renovate=False,
+            watch_cves=False,
+            use_jev=True,
+            use_flash=False,
+            sync_dolt=False,
+            auto_close_resolved_alerts=True,
+        )
+        am_payload = [
+            {
+                "labels": {"alertname": "PVCUsageHigh", "namespace": "forgejo", "persistentvolumeclaim": "forgejo-data-pvc", "severity": "warning"},
+                "annotations": {"summary": "PVC forgejo/forgejo-data-pvc 85% full"},
+            },
+            {
+                "labels": {"alertname": "ForgejoPVCUsageHigh", "namespace": "forgejo", "persistentvolumeclaim": "forgejo-data-pvc", "severity": "warning"},
+                "annotations": {"summary": "Forgejo PVC high"},
+            },
+            {
+                "labels": {"alertname": "PersistentVolumeFillingUp", "namespace": "forgejo", "persistentvolumeclaim": "forgejo-data-pvc", "severity": "warning"},
+                "annotations": {"summary": "PersistentVolumeFillingUp forgejo-data-pvc"},
+            },
+            {
+                "labels": {"alertname": "AppNewReleaseLineAvailable", "namespace": "monitoring", "app": "bulwark", "severity": "info"},
+                "annotations": {"summary": "New bulwark release line: 1.19.x → 1.22.x"},
+            },
+            {
+                "labels": {"alertname": "BulwarkNewReleaseLineAvailable", "namespace": "monitoring", "app": "bulwark", "severity": "info"},
+                "annotations": {"summary": "New Bulwark release line available: 1.19.x → 1.22.x"},
+            },
+        ]
+        sigs, ok_c, errs = collect_alertmanager_signals(
+            cfg_kw,
+            kubectl_runner=lambda _a: subprocess.CompletedProcess([], 0, stdout=json.dumps(am_payload), stderr=""),
+        )
+        self.assertEqual(ok_c, ["bay"])
+        self.assertEqual(errs, [])
+        self.assertEqual(len(sigs), 2)
+        self.assertEqual({s.payload["alertname"] for s in sigs}, {"PersistentVolumeFillingUp", "AppNewReleaseLineAvailable"})
+
+        # 2) KubeWatcher re-links triage `duplicate_of:<canon>` and Jev Gate 11 semantic duplicates instead of minting beads.
+        ledger = FactoryLedger(db_path=self.tmp_path / "dedupe.db")
+        ledger.upsert_kube_watch_item(
+            fingerprint="kube-alert:bay:AppNewReleaseLineAvailable:monitoring:bulwark",
+            source_type="version_freshness",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(kube_repo),
+            title="[kube/bay] New bulwark release line: 1.19.x → 1.22.x",
+            severity="info",
+            bead_id="kube-closed-dup",
+            triage_action="propose",
+            status="open",
+            now=1000.0,
+        )
+        ledger.upsert_proactive_triage(
+            dedupe_key="kube-lvl47:kube-closed-dup",
+            issue_id="kube-closed-dup",
+            repo="kube-lvl47",
+            verdict="stale",
+            reason="Duplicate of kube-canon-bulwark",
+            evidence="duplicate_of:kube-canon-bulwark",
+            snooze_until=9999999999.0,
+            now=1005.0,
+        )
+        open_beads = [
+            BeadIssue(
+                id="kube-canon-bulwark",
+                title="[kube/bay] Upgrade Bulwark on bay",
+                status="open",
+                priority=3,
+                repo="kube-lvl47",
+                repo_path=str(kube_repo),
+            ),
+            BeadIssue(
+                id="kube-forgejo-disk",
+                title="Forgejo storage volume nearly full on bay",
+                status="open",
+                priority=2,
+                description="forgejo-data-pvc at 85% capacity",
+                repo="kube-lvl47",
+                repo_path=str(kube_repo),
+            ),
+        ]
+
+        class _FakeRouter:
+            def gate11_semantic_dedupe(self, *, incoming, candidates, repo=""):
+                if "forgejo-data-pvc" in str(incoming.get("title") or "").lower() or "forgejo" in str(incoming.get("summary") or "").lower():
+                    return mock.Mock(
+                        decision={"is_duplicate": True, "canonical_id": "kube-forgejo-disk", "reason": "jev_semantic_duplicate"},
+                        to_dict=lambda: {"gate": "semantic_dedupe", "decision": {"is_duplicate": True, "canonical_id": "kube-forgejo-disk"}},
+                    )
+                return mock.Mock(decision={"is_duplicate": False, "canonical_id": ""}, to_dict=lambda: {})
+
+            def gate8_kube_alert_triage(self, **_kw):
+                return mock.Mock(decision={"action": "propose"}, to_dict=lambda: {})
+
+        created_beads: list[str] = []
+        kw = KubeWatcher(
+            ledger,
+            jev_router=_FakeRouter(),  # type: ignore[arg-type]
+            kubectl_runner=lambda _a: subprocess.CompletedProcess([], 0, stdout=json.dumps(am_payload), stderr=""),
+            list_open_beads_fn=lambda _rp: (list(open_beads), None),
+            create_bead_fn=lambda _rp, title, **_kw: created_beads.append(title) or BeadIssue(id="kube-new", title=title, status="open", priority=2),
+            now_fn=lambda: 2000.0,
+        )
+        tick_res = kw.tick(cfg_override=cfg_kw, force=True)
+        self.assertEqual(created_beads, [])
+        actions = {u["action"] for u in tick_res["updated"]}
+        self.assertIn("triage_duplicate_linked", actions)
+        self.assertIn("jev_semantic_deduped", actions)
+
+        # 3) Proactive collapses duplicate-title candidates and re-nudges on timeout instead of dumping raw timeout alerts.
+        cfg_p = ProactiveConfig(enabled=True, mode="propose", max_proposals_per_tick=5)
+        c_dup1 = ProactiveCandidate(issue_id="kube-1", title="[kube/bay] New bulwark release line: 1.19.x → 1.22.x", priority=3, status="open", repo="kube-lvl47", repo_path="/r/kube-lvl47")
+        c_dup2 = ProactiveCandidate(issue_id="kube-2", title="[kube/bay] New Bulwark release line available: 1.19.x → 1.22.x", priority=3, status="open", repo="kube-lvl47", repo_path="/r/kube-lvl47")
+        plan = evaluate_proactive_tick(cfg_p, candidates=[c_dup1, c_dup2], lanes=[], now=3000.0)
+        self.assertEqual(len(plan.proposals), 1)
+
+        ledger.upsert_proactive_proposal(
+            dedupe_key="kube-lvl47:kube-1",
+            issue_id="kube-1",
+            title=c_dup1.title,
+            priority=3,
+            repo="kube-lvl47",
+            repo_path="/r/kube-lvl47",
+            now=1000.0,
+        )
+        nudged: list[str] = []
+        rec = reconcile_proactive_proposals(
+            ledger=ledger,
+            escalation_timeout_s=900.0,
+            renudge_fn=lambda props: nudged.extend(p.issue_id for p in props) or True,
+            now=2100.0,
+        )
+        self.assertEqual(nudged, ["kube-1"])
+        self.assertEqual(len(rec["renudged"]), 1)
+        self.assertEqual(rec["escalated"], [])
+        self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+        # 4) build_pending_decisions dedupes cross-source/cross-title/timeout/active/closed alerts and record_operator_decision resolves siblings.
+        al_raw, _ = ledger.open_alert(
+            "[archlinux] [kube/bay] PersistentVolumeFillingUp (forgejo/forgejo-data-pvc)",
+            body="Bead: kube-5ef8z (kube-lvl47)\nRaw alert",
+            source="kube_watch",
+            issue_id="kube-5ef8z",
+            repo="kube-lvl47",
+            dedupe_key="kube-lvl47:kube-5ef8z",
+            now=2000.0,
+        )
+        al_rich, _ = ledger.open_alert(
+            "Forgejo PVC forgejo-data-pvc 85.02% full on bay",
+            body="Bead: kube-5ef8z (kube-lvl47)\nDecision: Remediate PVC?\nOptions:\n1) (Recommended) Raise ZFS refquota\n2) Cleanup",
+            source="proactive_notify",
+            issue_id="kube-5ef8z",
+            repo="kube-lvl47",
+            dedupe_key="kube-lvl47:forgejo-pvc",
+            now=2010.0,
+        )
+        al_timeout, _ = ledger.open_alert(
+            "[proactive] P3 kube-lvl47 kube-99: raw timeout",
+            body="Bead: kube-99 (kube-lvl47)\nNo triage verdict recorded after 18m",
+            source="proactive_timeout",
+            issue_id="kube-99",
+            repo="kube-lvl47",
+            dedupe_key="kube-lvl47:kube-99",
+            now=2020.0,
+        )
+        al_closed, _ = ledger.open_alert(
+            "Already closed bead alert",
+            body="Bead: kube-closed (kube-lvl47)\nOptions:\n1) Do A",
+            source="proactive_notify",
+            issue_id="kube-closed",
+            repo="kube-lvl47",
+            dedupe_key="kube-lvl47:kube-closed",
+            now=2025.0,
+        )
+        decs = build_pending_decisions(
+            alerts=[al_raw, al_rich, al_timeout, al_closed],
+            lanes=[],
+            releases=[],
+            closed_issues={"kube-lvl47:kube-closed": "2026-12-12T16:00:00Z"},
+        )
+        self.assertEqual(len(decs), 1)
+        self.assertEqual(decs[0]["alert_id"], al_rich.alert_id)
+        self.assertEqual(decs[0]["sibling_alert_ids"], [al_raw.alert_id])
+
+        # reconcile_stale_alerts also resolves raw kube_watch superseded by proactive_notify.
+        res_stale = reconcile_stale_alerts(ledger=ledger, lanes=[], triage_records=[], now=2030.0)
+        self.assertTrue(any(r["alert_id"] == al_raw.alert_id and r["resolved_by"] == "superseded_by_rich_alert" for r in res_stale))
+
+        # Deciding on one alert also resolves sibling open alerts for the same issue_id.
+        al_sib, _ = ledger.open_alert(
+            "Duplicate alert for kube-5ef8z",
+            body="Bead: kube-5ef8z (kube-lvl47)",
+            source="kube_watch",
+            issue_id="kube-5ef8z",
+            repo="kube-lvl47",
+            dedupe_key="kube-lvl47:dup-5ef8z",
+            now=2040.0,
+        )
+        herdr = HerdrClient(dry_run=True)
+        ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=True)
+        ctl.record_operator_decision(alert_id=al_rich.alert_id, option="1")
+        remaining_ids = {a.alert_id for a in ledger.list_alerts(open_only=True)}
+        self.assertNotIn(al_rich.alert_id, remaining_ids)
+        self.assertNotIn(al_sib.alert_id, remaining_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

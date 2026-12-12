@@ -34,6 +34,8 @@ DEFAULT_ACTIVE_GATES: dict[str, bool] = {
     "kube_alert_triage": False,
     "renovate_pr_safety": False,
     "subagent_tier": False,
+    "semantic_dedupe": True,
+    "decision_readiness": True,
 }
 
 MODEL_CEO = "gemini-4-neon-high"
@@ -288,6 +290,32 @@ def _questions_renovate_pr_safety(jg: Any) -> dict[str, Any]:
     }
 
 
+def _questions_semantic_dedupe(jg: Any, candidate_criteria: Mapping[str, str]) -> dict[str, Any]:
+    return {
+        "is_same_underlying_issue": jg.noul(
+            "Does `incoming` describe the exact same underlying incident, alert, version upgrade, or engineering task as one of the open items in `candidates` (even if worded differently)?"
+        ),
+        "canonical_match": jg.choice(
+            "Which item in `candidates` is the closest canonical match to `incoming`?",
+            candidate_criteria,
+        ),
+    }
+
+
+def _questions_decision_readiness(jg: Any) -> dict[str, Any]:
+    return {
+        "needs_human_judgment": jg.noul(
+            "Does `alert` describe a verified issue that genuinely requires a human operator decision, approval, or manual intervention rather than automated agent triage?"
+        ),
+        "has_clear_options_or_action": jg.noul(
+            "Does `alert` give the operator concrete options or a clear, specific question to decide?"
+        ),
+        "is_raw_unverified_backlog": jg.noul(
+            "Is `alert` just a raw unverified backlog bead, timeout reminder, or generic automated alert dumped without investigation or decision choices?"
+        ),
+    }
+
+
 @dataclass(frozen=True)
 class GateResult:
     gate: str
@@ -382,7 +410,7 @@ class FactoryJevRouter:
         probs: dict[str, float | None] = {}
         for k in keys:
             ans = verdict[k]
-            if isinstance(ans, self.jg.Noul):
+            if isinstance(ans, (self.jg.Noul, self.jg.Choice)):
                 probs[k] = round(ans.p, 4)
             else:
                 probs[k] = None
@@ -1006,5 +1034,140 @@ class FactoryJevRouter:
             incumbent,
             evaluate,
             {"issue_id": issue_id, "repo": repo},
+            active_override=active_override,
+        )
+
+    def gate11_semantic_dedupe(
+        self,
+        *,
+        incoming: Mapping[str, Any],
+        candidates: Mapping[str, Mapping[str, Any]],
+        repo: str = "",
+        active_override: bool | None = None,
+    ) -> GateResult:
+        incumbent = lambda: {
+            "is_duplicate": False,
+            "canonical_id": "",
+            "reason": "incumbent_no_semantic_match",
+        }
+        cand_map = {str(k): dict(v) for k, v in candidates.items() if str(k).strip()}
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            if not cand_map:
+                return {"is_duplicate": False, "canonical_id": "", "reason": "no_candidates"}, (), {}
+            criteria = {
+                cid: (
+                    f"{str(info.get('title') or cid)[:140]}"
+                    + (f" — {str(info.get('summary') or '')[:160]}" if info.get("summary") else "")
+                )
+                for cid, info in cand_map.items()
+            }
+            qs = _questions_semantic_dedupe(self.jg, criteria)
+            state = {
+                "repo": repo,
+                "incoming": dict(incoming),
+                "candidates": cand_map,
+            }
+            v = self._ask(
+                state,
+                qs,
+                context={
+                    "gate": "semantic_dedupe",
+                    "repo": repo,
+                    "incoming_id": str(incoming.get("id") or incoming.get("alert_id") or incoming.get("fingerprint") or ""),
+                },
+            )
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, 0.70)
+            same = v["is_same_underlying_issue"].at(0.75)
+            match_ans = v["canonical_match"]
+            picked = match_ans.at(0.70)
+            picked_p = float(getattr(match_ans, "p", 0.0) or 0.0)
+
+            if same is True and isinstance(picked, str) and picked in cand_map and picked_p >= 0.65:
+                cand = {
+                    "is_duplicate": True,
+                    "canonical_id": picked,
+                    "reason": "jev_semantic_duplicate",
+                }
+            else:
+                cand = {
+                    "is_duplicate": False,
+                    "canonical_id": "",
+                    "reason": "jev_distinct_or_unsure",
+                }
+            return cand, unsure, probs
+
+        return self._apply_mode(
+            "semantic_dedupe",
+            incumbent,
+            evaluate,
+            {
+                "repo": repo,
+                "incoming_id": str(incoming.get("id") or incoming.get("alert_id") or incoming.get("fingerprint") or ""),
+            },
+            active_override=active_override,
+        )
+
+    def gate12_decision_readiness(
+        self,
+        *,
+        alert_id: str,
+        title: str,
+        body: str,
+        source: str = "",
+        repo: str = "",
+        issue_id: str = "",
+        has_parsed_options: bool = False,
+        active_override: bool | None = None,
+    ) -> GateResult:
+        incumbent = lambda: {
+            "action": "show_human",
+            "reason": "incumbent_show_human",
+        }
+        src = (source or "").strip().lower()
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            if src in ("ceo_notify", "blocker", "await_deploy_approval", "proactive_stalled"):
+                return {"action": "show_human", "reason": "deterministic_lane_or_deploy"}, (), {}
+            if src == "proactive_notify" and has_parsed_options:
+                return {"action": "show_human", "reason": "deterministic_structured_proactive"}, (), {}
+            if src in ("proactive_timeout", "proactive_fallback", "proactive_undelivered"):
+                return {"action": "route_to_proactive", "reason": "deterministic_raw_proactive_timeout"}, (), {}
+
+            qs = _questions_decision_readiness(self.jg)
+            state = {
+                "alert": {
+                    "alert_id": alert_id,
+                    "source": src,
+                    "repo": repo,
+                    "issue_id": issue_id,
+                    "title": title[:200],
+                    "body": body[:1600],
+                    "has_parsed_options": bool(has_parsed_options),
+                }
+            }
+            v = self._ask(
+                state,
+                qs,
+                context={"gate": "decision_readiness", "alert_id": alert_id, "source": src, "repo": repo},
+            )
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, 0.75)
+            raw_backlog = v["is_raw_unverified_backlog"].at(0.75)
+            needs_human = v["needs_human_judgment"].at(0.75)
+            has_clear = v["has_clear_options_or_action"].at(0.75)
+
+            if raw_backlog is True or (needs_human is False and has_clear is False):
+                cand = {"action": "route_to_proactive", "reason": "jev_unverified_or_non_human_alert"}
+            else:
+                cand = {"action": "show_human", "reason": "jev_human_decision_ready"}
+            return cand, unsure, probs
+
+        return self._apply_mode(
+            "decision_readiness",
+            incumbent,
+            evaluate,
+            {"alert_id": alert_id, "source": src, "repo": repo},
             active_override=active_override,
         )

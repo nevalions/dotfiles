@@ -773,6 +773,7 @@ class HqTuiReadOnlyTests(unittest.TestCase):
                 outcome = hq_tui.run_hq_tui(
                     None,
                     ledger_factory=lambda: ledger,
+                    initial_tab="dash",
                     sync_tokens="incremental",
                     interval=0.05,
                 )

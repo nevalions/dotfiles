@@ -2560,12 +2560,40 @@ class FactoryController:
         )
         recent_events = self.ledger.list_events(since=time.time() - cfg.cooldown_seconds)
         triage_records = self.ledger.list_proactive_triage()
+        def _renudge_proactive(due_proposals: Sequence[Any]) -> bool:
+            if dry_run or self.dry_run:
+                return True
+            payload = {
+                "event": "PROACTIVE_RENUDGE",
+                "pending_proposals": [
+                    {
+                        "dedupe_key": p.dedupe_key,
+                        "issue_id": p.issue_id,
+                        "repo": p.repo,
+                        "repo_path": p.repo_path,
+                        "machine": p.machine,
+                        "priority": p.priority,
+                        "title": p.title,
+                    }
+                    for p in due_proposals
+                ],
+                "instruction": "Verify each pending proposal via read-only subagent, close duplicates/stale beads, record proactive triage verdicts, and emit structured proactive_notify cards only for verified human blockers.",
+            }
+            res = self._dispatch_or_queue_proactive_message(
+                f"PROACTIVE_DIGEST {json.dumps(payload, ensure_ascii=False, sort_keys=True)}",
+                key="proactive_renudge",
+                priority=1,
+                fallback_to_ceo=False,
+            )
+            return bool(res.get("delivered") or res.get("queued"))
+
         reconcile_res = reconcile_proactive_proposals(
             ledger=self.ledger,
             lanes=all_lanes,
             releases=all_releases,
             triage_records=triage_records,
             escalation_timeout_s=cfg.proposal_escalation_seconds,
+            renudge_fn=_renudge_proactive,
             dry_run=dry_run or self.dry_run,
         )
         alerts_resolved = reconcile_stale_alerts(
@@ -9166,54 +9194,11 @@ class FactoryController:
         return added
 
     def list_pending_decisions(self, *, include_remote: bool = False) -> list[dict[str, Any]]:
-        """List open alerts and NEEDS_USER/AWAIT_INTAKE lanes requiring human decisions."""
-        items: list[dict[str, Any]] = []
-        covered_lanes: set[str] = set()
-        open_alerts = self.ledger.list_alerts(open_only=True)
-        rich_ceo_lanes = {
-            al.lane_id
-            for al in open_alerts
-            if al.lane_id and al.source == "ceo_notify"
-        }
-        lanes_by_id = {ln.lane_id: ln for ln in self.ledger.list_lanes(active_only=False)}
-        for al in sorted(open_alerts, key=lambda a: (0 if a.lane_id else 1, -float(a.updated_at or a.created_at or 0.0))):
-            if al.source == "ceo_blocked":
-                continue
-            if al.source == "blocker" and al.lane_id and al.lane_id in rich_ceo_lanes:
-                continue
-            if al.lane_id:
-                covered_lanes.add(al.lane_id)
-            body_text = normalize_decision_text(al.body or "")
-            if body_text.lower() in ("", "blocked", "needs_user", "needs_ceo", "await_intake") and al.lane_id:
-                ln_match = lanes_by_id.get(al.lane_id)
-                if ln_match is not None:
-                    enriched = read_lane_blocker_context(
-                        None if ln_match.machine else ln_match.worktree_path,
-                        fallback_summary=ln_match.blocker_summary,
-                    )
-                    if enriched:
-                        body_text = enriched
-            opts = [{"key": k, "label": lbl} for k, lbl in parse_decision_options(body_text)]
-            items.append(
-                {
-                    "target": al.alert_id,
-                    "kind": "alert",
-                    "alert_id": al.alert_id,
-                    "lane_id": al.lane_id or "",
-                    "machine": al.machine or "",
-                    "issue_id": al.issue_id or "",
-                    "repo": al.repo or "",
-                    "source": al.source,
-                    "target_agent": decision_target_agent(al.source, al.lane_id),
-                    "title": al.title,
-                    "body": body_text,
-                    "options": opts,
-                    "recommended": extract_recommended_option(body_text),
-                    "created_at": al.created_at,
-                }
-            )
+        """List deduplicated canonical open alerts, NEEDS_USER/AWAIT_INTAKE lanes, and manual deploy approvals."""
+        from .hq_snapshot import build_pending_decisions
 
-        all_lanes = list(self.ledger.list_lanes(active_only=True))
+        all_alerts = list(self.ledger.list_alerts(open_only=True))
+        all_lanes = list(self.ledger.list_lanes(active_only=False))
         all_releases = list(self.ledger.list_releases(active_only=True))
         if include_remote and self.fleet_config.is_master() and not self.dry_run:
             try:
@@ -9222,113 +9207,38 @@ class FactoryController:
                     include_beads=False,
                     include_skills=False,
                     include_tokens=False,
+                    max_cache_age_s=60.0,
                     hc_binary=self.herdr.hc_binary,
                 )
+                if not self._fleet_snapshots and snaps:
+                    self._fleet_snapshots = list(snaps)
                 for snap in snaps:
                     if snap.ok:
+                        all_alerts.extend(snap.open_alerts)
                         all_lanes.extend(snap.lanes)
                         all_releases.extend(snap.releases)
             except Exception:
                 pass
 
-        for ln in all_lanes:
-            if ln.status not in ("NEEDS_USER", "AWAIT_INTAKE"):
-                continue
-            _, raw_lid = split_machine_key(ln.lane_id)
-            if ln.lane_id in covered_lanes or raw_lid in covered_lanes:
-                continue
-            body_parts: list[str] = []
-            if ln.blocker_summary:
-                body_parts.append(ln.blocker_summary)
-            opts: list[dict[str, str]] = []
-            recommended = ""
-            if not ln.machine:
-                fdir = Path(ln.worktree_path) / FACTORY_DIR_NAME
-                blk = read_json(fdir / "blocker.json")
-                if isinstance(blk, dict):
-                    if blk.get("summary") or blk.get("reason") or blk.get("failure"):
-                        body_parts.append(str(blk.get("summary") or blk.get("reason") or blk.get("failure")))
-                    raw_opts = blk.get("options")
-                    if isinstance(raw_opts, list):
-                        opts = [{"key": str(idx + 1), "label": str(o)} for idx, o in enumerate(raw_opts) if str(o).strip()]
-                    if blk.get("recommended"):
-                        recommended = str(blk["recommended"])
-                iq = read_json(fdir / "intake_questions.json")
-                if isinstance(iq, dict):
-                    qs = iq.get("questions") or []
-                    if qs:
-                        body_parts.append("\n".join(f"{i + 1}) {q}" for i, q in enumerate(qs)))
-            body_text = "\n".join(p for p in body_parts if p).strip()
-            if not opts:
-                opts = [{"key": k, "label": lbl} for k, lbl in parse_decision_options(body_text)]
-            if not recommended:
-                recommended = extract_recommended_option(body_text)
-            items.append(
-                {
-                    "target": ln.lane_id,
-                    "kind": "lane",
-                    "alert_id": "",
-                    "lane_id": ln.lane_id,
-                    "machine": ln.machine or "",
-                    "issue_id": ln.issue_id,
-                    "repo": ln.repo_name,
-                    "source": ln.status.lower(),
-                    "target_agent": "ceo",
-                    "title": f"{ln.lane_id} ({ln.stage}/{ln.status})",
-                    "body": body_text,
-                    "options": opts,
-                    "recommended": recommended,
-                    "created_at": ln.updated_at or ln.created_at,
-                }
-            )
+        sem_fn = None
+        ready_fn = None
+        if self.jev is not None and not self.dry_run:
+            def _sem_dedupe(*, incoming: Mapping[str, Any], candidates: Mapping[str, Mapping[str, Any]], repo: str = "") -> Mapping[str, Any]:
+                return self.jev.gate11_semantic_dedupe(incoming=incoming, candidates=candidates, repo=repo).decision
 
-        latest_rel_by_repo: dict[tuple[str, str], Any] = {}
-        for rel in all_releases:
-            if rel.status != "await_deploy_approval":
-                continue
-            rkey = ((rel.repo_name or "").strip(), (rel.base_branch or "main").strip() or "main")
-            prev = latest_rel_by_repo.get(rkey)
-            if prev is None or float(rel.updated_at or rel.created_at or 0.0) > float(prev.updated_at or prev.created_at or 0.0):
-                latest_rel_by_repo[rkey] = rel
-        for rel in latest_rel_by_repo.values():
-            stage = rel.current_stage
-            stage_name = str((stage or {}).get("name") or (stage or {}).get("overlay") or "prod").strip()
-            tag_label = (rel.tag or rel.commit_sha[:10] or rel.release_id).strip()
-            rec_prefix = "" if rel.risk_flags else "(Recommended) "
-            opt1_label = f"{rec_prefix}Deploy {tag_label} to {stage_name}"
-            opt2_label = f"Skip release {tag_label}"
-            body_lines = [
-                f"Decision: Approve manual deployment of {rel.repo_name} {tag_label} to {stage_name}?",
-                f"Commit: {rel.commit_sha[:12]} ({rel.base_branch})",
-                f"CI: {rel.ci_state}",
-            ]
-            if rel.rollout_detail:
-                body_lines.append(f"Detail: {rel.rollout_detail}")
-            if rel.risk_flags:
-                body_lines.append(f"Risk flags: {', '.join(rel.risk_flags)}")
-            body_lines.extend(["Options:", f"1) {opt1_label}", f"2) {opt2_label}"])
-            if not rel.risk_flags:
-                body_lines.append("Recommended: Option 1")
-            items.append(
-                {
-                    "target": rel.release_id,
-                    "kind": "release",
-                    "alert_id": "",
-                    "release_id": rel.release_id,
-                    "lane_id": "",
-                    "machine": rel.machine or "",
-                    "issue_id": rel.issue_id or "",
-                    "repo": rel.repo_name,
-                    "source": "await_deploy_approval",
-                    "target_agent": "deploy",
-                    "title": f"Deploy {rel.repo_name} {tag_label} → {stage_name}",
-                    "body": "\n".join(body_lines),
-                    "options": [{"key": "1", "label": opt1_label}, {"key": "2", "label": opt2_label}],
-                    "recommended": "" if rel.risk_flags else "Option 1",
-                    "created_at": rel.updated_at or rel.created_at,
-                }
-            )
-        return items
+            def _dec_ready(**kwargs: Any) -> Mapping[str, Any]:
+                return self.jev.gate12_decision_readiness(**kwargs).decision
+
+            sem_fn = _sem_dedupe
+            ready_fn = _dec_ready
+
+        return build_pending_decisions(
+            alerts=all_alerts,
+            lanes=all_lanes,
+            releases=all_releases,
+            semantic_dedupe_fn=sem_fn,
+            decision_readiness_fn=ready_fn,
+        )
 
     def _resolve_release_decision_target(self, candidate_id: str) -> tuple[str, str, Any | None]:
         raw = (candidate_id or "").strip()
@@ -9451,8 +9361,15 @@ class FactoryController:
 
         matched_alert = None
         open_alerts = self.ledger.list_alerts(open_only=True)
+        remote_open_alerts: list[Any] = []
+        if self.fleet_config.is_master():
+            for snap in self._fleet_snapshots:
+                if snap.ok:
+                    remote_open_alerts.extend(snap.open_alerts)
         if norm_alert_id:
             matched_alert = next((a for a in open_alerts if a.alert_id == norm_alert_id), None)
+            if matched_alert is None:
+                matched_alert = next((a for a in remote_open_alerts if a.alert_id == norm_alert_id), None)
             if matched_alert is None:
                 all_alerts = self.ledger.list_alerts(open_only=False)
                 matched_alert = next((a for a in all_alerts if a.alert_id == norm_alert_id), None)
@@ -9462,6 +9379,11 @@ class FactoryController:
                 (a for a in open_alerts if a.lane_id in (norm_lane_id, raw_target_lid)),
                 None,
             )
+            if matched_alert is None:
+                matched_alert = next(
+                    (a for a in remote_open_alerts if a.lane_id in (norm_lane_id, raw_target_lid)),
+                    None,
+                )
 
         if matched_alert is not None:
             norm_alert_id = matched_alert.alert_id
@@ -9570,9 +9492,50 @@ class FactoryController:
 
         alert_acked = False
         if ack_alert and norm_alert_id:
+            rem_alert_machine, raw_alert_id = split_machine_key(norm_alert_id)
+            if rem_alert_machine and raw_alert_id and not self.dry_run:
+                try:
+                    run_remote_factory_json(
+                        rem_alert_machine,
+                        ["alert", "ack", "--id", raw_alert_id],
+                        hc_binary=self.herdr.hc_binary,
+                        timeout_s=15.0,
+                    )
+                    alert_acked = True
+                except Exception:
+                    pass
             count = self.ledger.resolve_alerts(alert_id=norm_alert_id, resolved_by="operator_decision")
-            alert_acked = count > 0
+            if count > 0:
+                alert_acked = True
+            matched_issue_id = (
+                (matched_alert.issue_id or "").strip()
+                if matched_alert is not None
+                else (local_lane.issue_id if local_lane is not None else "")
+            )
+            if matched_issue_id:
+                sib_count = self.ledger.resolve_alerts(issue_id=matched_issue_id, resolved_by="operator_decision")
+                if sib_count > 0:
+                    alert_acked = True
+                self.ledger.resolve_proactive_proposals(issue_id=matched_issue_id, status="dismissed")
+                if self.fleet_config.is_master() and not self.dry_run:
+                    remote_machines_with_issue = {
+                        a.machine
+                        for a in remote_open_alerts
+                        if a.machine and (a.issue_id or "").strip() == matched_issue_id
+                    }
+                    for rmach in sorted(remote_machines_with_issue):
+                        try:
+                            run_remote_factory_json(
+                                rmach,
+                                ["alert", "ack", "--issue", matched_issue_id],
+                                hc_binary=self.herdr.hc_binary,
+                                timeout_s=15.0,
+                            )
+                            alert_acked = True
+                        except Exception:
+                            pass
             if matched_alert and matched_alert.dedupe_key:
+                self.ledger.resolve_alerts(dedupe_key=matched_alert.dedupe_key, resolved_by="operator_decision")
                 self.ledger.resolve_proactive_proposals(dedupe_key=matched_alert.dedupe_key, status="dismissed")
 
         delivery = "not_requested"

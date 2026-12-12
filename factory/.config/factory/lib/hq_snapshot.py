@@ -9,7 +9,12 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from .artifacts import FACTORY_DIR_NAME
-from .beads import BeadIssue
+from .beads import (
+    BeadIssue,
+    canonical_repo_name,
+    normalize_issue_title_key,
+    select_semantic_dedupe_candidates,
+)
 from .controller import (
     decision_target_agent,
     extract_recommended_option,
@@ -27,7 +32,7 @@ from .dashboard import (
     summarize_event,
     summarize_lane_statuses,
 )
-from .fleet import DEFAULT_MAX_LANES, RemoteHostSnapshot, merge_beads_snapshots, resolve_fleet_max_lanes
+from .fleet import DEFAULT_MAX_LANES, RemoteHostSnapshot, _normalize_closed_map, merge_beads_snapshots, resolve_fleet_max_lanes
 from .ledger import (
     AlertRecord,
     EventRecord,
@@ -39,6 +44,7 @@ from .ledger import (
     SkillEvaluationRecord,
     SkillObservationRecord,
     TokenUsageRecord,
+    extract_alert_bead_refs,
 )
 from .progress import ProgressSnapshot, resolve_lane_progress
 
@@ -125,11 +131,33 @@ def _recommended_option_key(recommended: str | None, options: Sequence[tuple[str
     return None
 
 
+_UNVERIFIED_TIMEOUT_SOURCES: frozenset[str] = frozenset(
+    {
+        "proactive_timeout",
+        "proactive_fallback",
+        "proactive_undelivered",
+    }
+)
+
+
+def _alert_decision_richness(source: str, has_options: bool) -> int:
+    src = (source or "").strip().lower()
+    if src in ("ceo_notify", "proactive_notify") and has_options:
+        return 0
+    if src in ("ceo_notify", "proactive_notify", "proactive_stalled", "blocker"):
+        return 1
+    return 2
+
+
 def build_pending_decisions(
     *,
     alerts: Sequence[AlertRecord],
     lanes: Sequence[LaneRecord],
     releases: Sequence[ReleaseRecord] = (),
+    closed_issues: Mapping[str, str] | None = None,
+    include_unverified_timeouts: bool = False,
+    semantic_dedupe_fn: Callable[..., Mapping[str, Any]] | None = None,
+    decision_readiness_fn: Callable[..., Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     lane_by_id = {ln.lane_id: ln for ln in lanes}
     rich_ceo_lanes: set[str] = {
@@ -137,13 +165,29 @@ def build_pending_decisions(
         for al in alerts
         if al.status == "open" and al.lane_id and al.source == "ceo_notify"
     }
+    active_running_issues: set[tuple[str, str]] = set()
+    for ln in lanes:
+        if is_lane_active(ln) and ln.status not in ("NEEDS_USER", "AWAIT_INTAKE") and ln.issue_id:
+            cr = canonical_repo_name(ln.repo_name, ln.repo_root, ln.machine)
+            active_running_issues.add((cr, ln.issue_id))
+            active_running_issues.add(("", ln.issue_id))
+
+    norm_closed = _normalize_closed_map(closed_issues) if closed_issues else {}
+    closed_ids: set[str] = {
+        ck.split(":", 1)[1] if ":" in ck else ck
+        for ck in norm_closed
+    }
+
     covered_lanes: set[str] = set()
-    items: list[dict[str, Any]] = []
+    lane_alert_items: list[dict[str, Any]] = []
+    raw_non_lane: list[tuple[int, float, AlertRecord, str, list[tuple[str, str]], str | None, str, str]] = []
 
     for al in alerts:
         if al.status != "open":
             continue
         if al.source == "ceo_blocked":
+            continue
+        if not include_unverified_timeouts and al.source in _UNVERIFIED_TIMEOUT_SOURCES:
             continue
         if al.source == "blocker" and al.lane_id and al.lane_id in rich_ceo_lanes:
             continue
@@ -160,27 +204,137 @@ def build_pending_decisions(
                 body_text = enriched
         parsed_opts = parse_decision_options(body_text)
         recommended = extract_recommended_option(body_text)
-        items.append(
-            {
-                "target": al.alert_id,
-                "kind": "alert",
-                "alert_id": al.alert_id,
-                "lane_id": al.lane_id,
-                "machine": al.machine or (lane.machine if lane else "") or "",
-                "issue_id": al.issue_id or (lane.issue_id if lane else "") or "",
-                "repo": al.repo or (lane.repo_name if lane else "") or "",
-                "source": al.source,
-                "target_agent": decision_target_agent(al.source, al.lane_id),
-                "lane_status": lane.status if lane else "",
-                "lane_stage": lane.stage if lane else "",
-                "title": al.title,
-                "body": body_text,
-                "options": [{"key": k, "label": lbl} for k, lbl in parsed_opts],
-                "recommended": recommended,
-                "recommended_key": _recommended_option_key(recommended, parsed_opts),
-                "created_at": al.created_at,
-            }
-        )
+        parsed_ids, parsed_repo = extract_alert_bead_refs(al.body or "", title=al.title or "")
+        eff_issue_id = (al.issue_id or (lane.issue_id if lane else "") or (parsed_ids[0] if parsed_ids else "")).strip()
+        eff_repo = (al.repo or (lane.repo_name if lane else "") or parsed_repo or "").strip()
+        canon_repo = canonical_repo_name(eff_repo, al.repo_path, al.machine) if (eff_repo or al.repo_path) else ""
+
+        if al.lane_id:
+            lane_alert_items.append(
+                {
+                    "target": al.alert_id,
+                    "kind": "alert",
+                    "alert_id": al.alert_id,
+                    "sibling_alert_ids": [],
+                    "lane_id": al.lane_id,
+                    "machine": al.machine or (lane.machine if lane else "") or "",
+                    "issue_id": eff_issue_id,
+                    "repo": eff_repo,
+                    "source": al.source,
+                    "target_agent": decision_target_agent(al.source, al.lane_id),
+                    "lane_status": lane.status if lane else "",
+                    "lane_stage": lane.stage if lane else "",
+                    "title": al.title,
+                    "body": body_text,
+                    "options": [{"key": k, "label": lbl} for k, lbl in parsed_opts],
+                    "recommended": recommended,
+                    "recommended_key": _recommended_option_key(recommended, parsed_opts),
+                    "created_at": al.created_at,
+                }
+            )
+            continue
+
+        if eff_issue_id:
+            if (canon_repo, eff_issue_id) in active_running_issues or ("", eff_issue_id) in active_running_issues:
+                continue
+            if norm_closed:
+                if canon_repo and f"{canon_repo}:{eff_issue_id}" in norm_closed:
+                    continue
+                if not canon_repo and eff_issue_id in closed_ids:
+                    continue
+
+        richness = _alert_decision_richness(al.source, bool(parsed_opts))
+        raw_non_lane.append((richness, -float(al.created_at or 0.0), al, body_text, parsed_opts, recommended, eff_issue_id, canon_repo))
+
+    raw_non_lane.sort(key=lambda row: (row[0], row[1], row[2].alert_id))
+
+    non_lane_items: list[dict[str, Any]] = []
+    by_issue_key: dict[tuple[str, str], dict[str, Any]] = {}
+    by_title_key: dict[tuple[str, str], dict[str, Any]] = {}
+    by_repo_items: dict[str, list[dict[str, Any]]] = {}
+
+    for _rich, _neg_ts, al, body_text, parsed_opts, recommended, eff_issue_id, canon_repo in raw_non_lane:
+        norm_t = normalize_issue_title_key(al.title or "")
+        matched_parent: dict[str, Any] | None = None
+        if eff_issue_id:
+            matched_parent = by_issue_key.get((canon_repo, eff_issue_id)) or by_issue_key.get(("", eff_issue_id))
+        if matched_parent is None and norm_t:
+            matched_parent = by_title_key.get((canon_repo, norm_t))
+        if matched_parent is None and semantic_dedupe_fn is not None:
+            same_repo = by_repo_items.get(canon_repo) or []
+            if same_repo:
+                pool = [(it["alert_id"], it["title"], it["body"][:240]) for it in same_repo]
+                sem_cands = select_semantic_dedupe_candidates(f"{al.title} {body_text[:240]}", pool, max_candidates=5)
+                if sem_cands:
+                    try:
+                        sem_dec = semantic_dedupe_fn(
+                            incoming={
+                                "alert_id": al.alert_id,
+                                "issue_id": eff_issue_id,
+                                "source": al.source,
+                                "title": al.title,
+                                "summary": body_text[:240],
+                            },
+                            candidates=sem_cands,
+                            repo=canon_repo or (al.repo or ""),
+                        )
+                        if isinstance(sem_dec, Mapping) and sem_dec.get("is_duplicate"):
+                            cid = str(sem_dec.get("canonical_id") or "").strip()
+                            matched_parent = next((it for it in same_repo if it["alert_id"] == cid), None)
+                    except Exception:
+                        matched_parent = None
+
+        if matched_parent is not None:
+            sibs = matched_parent.setdefault("sibling_alert_ids", [])
+            if al.alert_id not in sibs:
+                sibs.append(al.alert_id)
+            continue
+
+        if decision_readiness_fn is not None and not parsed_opts and al.source not in ("ceo_notify", "blocker", "proactive_stalled"):
+            try:
+                ready_dec = decision_readiness_fn(
+                    alert_id=al.alert_id,
+                    title=al.title,
+                    body=body_text,
+                    source=al.source,
+                    repo=al.repo or canon_repo,
+                    issue_id=eff_issue_id,
+                    has_parsed_options=bool(parsed_opts),
+                )
+                if isinstance(ready_dec, Mapping) and str(ready_dec.get("action") or "") == "route_to_proactive":
+                    continue
+            except Exception:
+                pass
+
+        item = {
+            "target": al.alert_id,
+            "kind": "alert",
+            "alert_id": al.alert_id,
+            "sibling_alert_ids": [],
+            "lane_id": None,
+            "machine": al.machine or "",
+            "issue_id": eff_issue_id,
+            "repo": al.repo or "",
+            "source": al.source,
+            "target_agent": decision_target_agent(al.source, None),
+            "lane_status": "",
+            "lane_stage": "",
+            "title": al.title,
+            "body": body_text,
+            "options": [{"key": k, "label": lbl} for k, lbl in parsed_opts],
+            "recommended": recommended,
+            "recommended_key": _recommended_option_key(recommended, parsed_opts),
+            "created_at": al.created_at,
+        }
+        non_lane_items.append(item)
+        if eff_issue_id:
+            by_issue_key[(canon_repo, eff_issue_id)] = item
+            by_issue_key.setdefault(("", eff_issue_id), item)
+        if norm_t:
+            by_title_key[(canon_repo, norm_t)] = item
+        by_repo_items.setdefault(canon_repo, []).append(item)
+
+    items: list[dict[str, Any]] = list(lane_alert_items) + list(non_lane_items)
 
     for ln in lanes:
         if ln.status not in ("NEEDS_USER", "AWAIT_INTAKE") or ln.lane_id in covered_lanes:
@@ -421,7 +575,12 @@ def build_hq_snapshot(
     if isinstance(proactive_out, dict):
         proactive_out.setdefault("pending_proposals", len(active_proposals))
 
-    decisions_rows = build_pending_decisions(alerts=alerts, lanes=lanes, releases=releases)
+    decisions_rows = build_pending_decisions(
+        alerts=alerts,
+        lanes=lanes,
+        releases=releases,
+        closed_issues=beads_snapshot.get("closed_issues"),
+    )
     recent_decisions_rows = build_recent_decisions(events)
 
     return {
