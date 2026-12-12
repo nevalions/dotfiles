@@ -2178,7 +2178,7 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertEqual(launched, [])
         self.assertEqual(build_pending_decisions(lanes=[], releases=[r_cool], alerts=[]), [])
 
-        # 2) Past cooldown -> automatically resumes scripts/ship.sh inside the existing worktree!
+        # 2) Past cooldown -> cleans stale feature/bump-* branch/worktree and retries fresh bump-image.sh!
         with ledger._connect() as conn:
             conn.execute("UPDATE releases SET updated_at = ? WHERE release_id = ?", (time.time() - DEPLOY_AUTO_RETRY_COOLDOWN_S - 10.0, rel.release_id))
         rel_aged = ledger.get_release(rel.release_id)
@@ -2186,14 +2186,14 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
             r_resumed = watcher.tick_release(rel_aged)
         self.assertEqual(r_resumed.status, "deploying")
         self.assertEqual(r_resumed.deploy_pid, 7777)
-        self.assertIn("Auto-resuming ship.sh (1/2", r_resumed.rollout_detail or "")
-        self.assertEqual(launched, [(rel.release_id, wt.resolve())])
+        self.assertIn("Auto-retrying bump-image.sh (1/2", r_resumed.rollout_detail or "")
+        self.assertEqual(launched, [(rel.release_id, kube_repo)])
 
         # 3) Exhausting MAX_DEPLOY_AUTO_RETRIES escalates cleanly into Decisions with Retry / Skip options.
         for attempt in range(2, MAX_DEPLOY_AUTO_RETRIES + 1):
             ledger.record_event(
                 "release_deploy_auto_retry",
-                {"release_id": rel.release_id, "stage_idx": 0, "attempt": attempt, "mode": "resume_ship_worktree"},
+                {"release_id": rel.release_id, "stage_idx": 0, "attempt": attempt, "mode": "fresh_bump_after_cleanup"},
             )
         rel_exh = ledger.update_release(rel.release_id, status="deploy_failed", deploy_pid=None, error_summary=f"bump-image.sh exited 1: Fix, then: cd {wt} && bash scripts/ship.sh")
         with mock.patch("lib.releases._read_overlay_kustomization", return_value=(unpinned, "a" * 40)):
@@ -2206,10 +2206,17 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertEqual(decs[0]["target_agent"], "deploy")
         self.assertIn("Retry deploy 44fe9b4", decs[0]["options"][0]["label"])
 
-        # 4) Non-retryable failure (non-fast-forward push blocked) never auto-retries and escalates immediately.
-        ok_nff, reason_nff = classify_deploy_failure_transient("git-freshness: BLOCKED: Non-fast-forward push blocked: refs/heads/feature/bump-x")
-        self.assertFalse(ok_nff)
-        self.assertEqual(reason_nff, "non_fast_forward")
+        # 4) Stale feature/bump-* non-fast-forward is auto-retryable via fresh cleanup; non-bump branch is NOT retryable.
+        ok_bump_nff, reason_bump_nff = classify_deploy_failure_transient(
+            "git-freshness: BLOCKED: Non-fast-forward push blocked: refs/heads/feature/bump-government-tenders-prod-44fe9b4"
+        )
+        self.assertTrue(ok_bump_nff)
+        self.assertEqual(reason_bump_nff, "stale_bump_branch_non_ff")
+        ok_main_nff, reason_main_nff = classify_deploy_failure_transient(
+            "git-freshness: BLOCKED: Non-fast-forward push blocked: refs/heads/master"
+        )
+        self.assertFalse(ok_main_nff)
+        self.assertEqual(reason_main_nff, "non_fast_forward")
 
 
 if __name__ == "__main__":

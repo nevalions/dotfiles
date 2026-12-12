@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,11 +37,11 @@ _SEMVER_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 _PR_LINE_RE = re.compile(r"PR\s+#(\d+):\s*(https?://\S+)")
 _MERGED_SHA_RE = re.compile(r"merged as\s+([0-9a-f]{7,40})\s+on\s+\S+", re.IGNORECASE)
 _SHIP_WORKTREE_RE = re.compile(r"cd\s+(/[^\s&;]+/\.claude/worktrees/bump-[^\s&;]+)\s+&&\s+bash\s+scripts/ship\.sh")
+_BUMP_BRANCH_RE = re.compile(r"(?:refs/heads/)?(feature/bump-[A-Za-z0-9._-]+)")
 MAX_DEPLOY_AUTO_RETRIES = 2
 DEPLOY_AUTO_RETRY_COOLDOWN_S = 45.0
 DEPLOY_FAILED_ESCALATED_PREFIX = "deploy_failed_escalated:"
 _NON_RETRYABLE_DEPLOY_PATTERNS: tuple[tuple[str, str], ...] = (
-    ("non-fast-forward push blocked", "non_fast_forward"),
     ("[fail] gitleaks", "security_gitleaks"),
     ("gitleaks failed", "security_gitleaks"),
     ("[fail] semgrep", "security_semgrep"),
@@ -92,10 +93,24 @@ def classify_deploy_failure_transient(error_summary: str | None, log_tail: str =
     for needle, reason in _NON_RETRYABLE_DEPLOY_PATTERNS:
         if needle in combined:
             return (False, reason)
+    if "non-fast-forward push blocked" in combined:
+        if _BUMP_BRANCH_RE.search(f"{error_summary or ''}\n{log_tail or ''}"):
+            return (True, "stale_bump_branch_non_ff")
+        return (False, "non_fast_forward")
     for needle, reason in _TRANSIENT_DEPLOY_PATTERNS:
         if needle in combined:
             return (True, reason)
     return (False, "non_transient_failure")
+
+
+def extract_bump_branch_name(error_summary: str | None, log_tail: str = "", *, worktree: Path | None = None) -> str:
+    combined = f"{error_summary or ''}\n{log_tail or ''}"
+    match = _BUMP_BRANCH_RE.search(combined)
+    if match:
+        return match.group(1)
+    if worktree is not None and worktree.name.startswith("bump-"):
+        return f"feature/{worktree.name}"
+    return ""
 
 
 def extract_resumable_ship_worktree(
@@ -2287,6 +2302,46 @@ class ReleaseWatcher:
                 count += 1
         return count
 
+    def _cleanup_stale_bump_branch_and_worktree(
+        self,
+        kube_repo: Path,
+        *,
+        branch: str = "",
+        worktree: Path | None = None,
+    ) -> dict[str, Any]:
+        cleaned: dict[str, Any] = {"branch": branch, "worktree": str(worktree) if worktree else ""}
+        if not branch.startswith("feature/bump-"):
+            return cleaned
+        wt = worktree
+        if wt is None:
+            cand_wt = (kube_repo.resolve() / ".claude" / "worktrees" / branch.removeprefix("feature/")).resolve()
+            if cand_wt.is_dir():
+                wt = cand_wt
+                cleaned["worktree"] = str(wt)
+        if not self.dry_run and self._deploy_launcher is None:
+            try:
+                api_base, slug = self._resolve_repo_api(kube_repo)
+                client = self._get_client(api_base)
+                open_prs = client.request("GET", f"/repos/{slug}/pulls?state=open&limit=50")
+                if isinstance(open_prs, list):
+                    for pr in open_prs:
+                        head = pr.get("head") if isinstance(pr, Mapping) else None
+                        if isinstance(head, Mapping) and str(head.get("ref") or "") == branch:
+                            client.request("PATCH", f"/repos/{slug}/pulls/{int(pr['number'])}", {"state": "closed"})
+                            cleaned["closed_pr"] = int(pr["number"])
+                try:
+                    client.request("DELETE", f"/repos/{slug}/branches/{urllib.parse.quote(branch, safe='/')}")
+                    cleaned["deleted_remote_branch"] = True
+                except Exception:
+                    _git(kube_repo, "push", "origin", "--delete", branch)
+            except Exception:
+                pass
+            if wt is not None and wt.is_dir():
+                _git(kube_repo, "worktree", "remove", "--force", str(wt))
+                cleaned["removed_worktree"] = True
+            _git(kube_repo, "branch", "-D", branch)
+        return cleaned
+
     def _maybe_auto_retry_deploy_failed(
         self,
         rel: ReleaseRecord,
@@ -2328,20 +2383,16 @@ class ReleaseWatcher:
         out_log = self._state_logs_dir() / f"{rel.release_id}-stage{rel.current_stage_idx}-retry{attempt}.log"
         out_exit = Path(str(out_log) + ".exit")
         worktree = extract_resumable_ship_worktree(rel.error_summary, log_tail, kube_repo=kube_repo)
-        if worktree is not None:
-            mode = "resume_ship_worktree"
-            detail = f"Auto-resuming ship.sh ({attempt}/{MAX_DEPLOY_AUTO_RETRIES}, {reason}) for {overlay} ({rel.tag})"
-            if self._deploy_launcher is not None:
-                pid: int | None = self._deploy_launcher(rel, stage, worktree, out_log)
-            else:
-                pid = self._spawn_resume_ship_script(rel, worktree, kube_repo, out_log, out_exit)
+        bump_branch = extract_bump_branch_name(rel.error_summary, log_tail, worktree=worktree)
+        cleaned: dict[str, Any] = {}
+        if bump_branch:
+            cleaned = self._cleanup_stale_bump_branch_and_worktree(kube_repo, branch=bump_branch, worktree=worktree)
+        mode = "fresh_bump_after_cleanup" if bump_branch else "retry_bump"
+        detail = f"Auto-retrying bump-image.sh ({attempt}/{MAX_DEPLOY_AUTO_RETRIES}, {reason}) for {overlay} ({rel.tag})"
+        if self._deploy_launcher is not None:
+            pid: int | None = self._deploy_launcher(rel, stage, kube_repo, out_log)
         else:
-            mode = "retry_bump"
-            detail = f"Auto-retrying bump-image.sh ({attempt}/{MAX_DEPLOY_AUTO_RETRIES}, {reason}) for {overlay} ({rel.tag})"
-            if self._deploy_launcher is not None:
-                pid = self._deploy_launcher(rel, stage, kube_repo, out_log)
-            else:
-                pid = self._spawn_bump_script(rel, stage, kube_repo, out_log, out_exit)
+            pid = self._spawn_bump_script(rel, stage, kube_repo, out_log, out_exit)
 
         if pid is None:
             return rel
@@ -2357,7 +2408,8 @@ class ReleaseWatcher:
                 "attempt": attempt,
                 "mode": mode,
                 "reason": reason,
-                "worktree": str(worktree) if worktree is not None else "",
+                "bump_branch": bump_branch,
+                "cleaned": cleaned,
                 "pid": pid,
                 "log_path": str(out_log),
             },
