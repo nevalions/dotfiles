@@ -641,7 +641,7 @@ export default class FactoryDecisions extends View {
     const selOpt = this.selectedDecisionOption(activeItem);
     const linkedLane = activeItem.lane_id ? allLanes.find((l) => l.lane_id === activeItem.lane_id) : null;
     const linkedSpace = linkedLane ? this.laneSpace(linkedLane) : null;
-    const bodyLines = String(activeItem.body ?? "").split("\n").map((ln) => ln.trimEnd()).filter((ln, i, arr) => ln.length > 0 || (i > 0 && arr[i - 1].length > 0));
+    const bodyLines = String(activeItem.body ?? "").replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").split("\n").map((ln) => ln.trimEnd()).filter((ln, i, arr) => ln.length > 0 || (i > 0 && arr[i - 1].length > 0));
     const busyKey = `submit-${activeItem.alert_id || activeItem.lane_id || activeItem.target}`;
     const isBusy = this.busyAction === busyKey;
 

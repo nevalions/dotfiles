@@ -823,6 +823,72 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertTrue(parsed_hs.no_beads)
         self.assertTrue(parsed_hs.active_only)
 
+        # Literal \n in alert bodies unescapes cleanly, bare "blocked" worker alert is enriched
+        # from worktree blocker.json, and generic blocker alerts are suppressed by rich ceo_notify alerts.
+        wt_enrich = self.tmp_path / "wt-enrich"
+        fdir_e = wt_enrich / ".factory"
+        fdir_e.mkdir(parents=True, exist_ok=True)
+        write_json(
+            fdir_e / "blocker.json",
+            {
+                "summary": "Missing Gcore DNS token on worker",
+                "options": ["Close lane and file manual follow-up", "Hold until token applied"],
+                "recommended": "Option 1",
+            },
+        )
+        ledger.create_lane(
+            lane_id="kube-lvl47-enrich",
+            issue_id="enrich-1",
+            repo_root="/r/kube-lvl47",
+            repo_name="kube-lvl47",
+            worktree_path=str(wt_enrich),
+            branch="factory/enrich-1",
+            base_branch="main",
+            base_sha="e" * 40,
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="m",
+        )
+        ledger.update_lane("kube-lvl47-enrich", stage="deliver", status="NEEDS_USER", blocker_summary="blocked")
+        ledger.open_alert(
+            title="Factory decision needed: kube-lvl47-enrich",
+            body="blocked",
+            lane_id="kube-lvl47-enrich",
+            source="blocker",
+        )
+        snap_enr = collect_hq_snapshot(
+            beads_fn=None,
+            ledger=ledger,
+            stats_with_fleet_fn=None,
+            skills_with_fleet_fn=None,
+            active_only_lanes=True,
+        )
+        enr_item = next(d for d in snap_enr["decisions"] if d["lane_id"] == "kube-lvl47-enrich")
+        self.assertIn("Missing Gcore DNS token", enr_item["body"])
+        self.assertEqual([o["key"] for o in enr_item["options"]], ["1", "2"])
+        self.assertEqual(enr_item["recommended_key"], "1")
+
+        # Opening a rich ceo_notify alert (even with literal \n) supersedes the generic blocker alert.
+        ledger.open_alert(
+            title="Rich CEO escalation",
+            body="Decision: Choose path\\nOptions:\\n1) Close now\\n2) Hold\\nRecommended: Option 1",
+            lane_id="kube-lvl47-enrich",
+            source="ceo_notify",
+        )
+        snap_dedup = collect_hq_snapshot(
+            beads_fn=None,
+            ledger=ledger,
+            stats_with_fleet_fn=None,
+            skills_with_fleet_fn=None,
+            active_only_lanes=True,
+        )
+        enrich_items = [d for d in snap_dedup["decisions"] if d["lane_id"] == "kube-lvl47-enrich"]
+        self.assertEqual(len(enrich_items), 1)
+        self.assertEqual(enrich_items[0]["source"], "ceo_notify")
+        self.assertNotIn("\\n", enrich_items[0]["body"])
+        self.assertEqual([o["key"] for o in enrich_items[0]["options"]], ["1", "2"])
+
 
 if __name__ == "__main__":
     unittest.main()

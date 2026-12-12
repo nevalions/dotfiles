@@ -2462,6 +2462,8 @@ export default class FactoryHq extends View {
       const linkedSpace = linkedLane ? this.laneSpace(linkedLane) : null;
       const linkedAlert = activeItem.alert_id ? (d.alerts ?? []).find((x) => x.alert_id === activeItem.alert_id) : null;
       const bodyLines = String(activeItem.body ?? "")
+        .replace(/\\r\\n/g, "\n")
+        .replace(/\\n/g, "\n")
         .split("\n")
         .map((ln) => ln.trimEnd())
         .filter((ln, idx, arr) => ln.length > 0 || (idx > 0 && arr[idx - 1].length > 0));

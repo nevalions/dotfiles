@@ -580,13 +580,26 @@ _DECISION_OPTION_RE = re.compile(
 _DECISION_RECOMMENDED_RE = re.compile(r"^\s*recommended\s*:\s*(.+?)\s*$", re.IGNORECASE)
 
 
+def normalize_decision_text(text: str | None) -> str:
+    """Normalize literal escaped newlines (`\\n`) in alert/blocker bodies into real newlines."""
+    if not text:
+        return ""
+    s = str(text)
+    if "\\n" in s:
+        s = s.replace("\\r\\n", "\n").replace("\\n", "\n")
+    if "\\t" in s:
+        s = s.replace("\\t", "  ")
+    return s.strip()
+
+
 def parse_decision_options(text: str | None) -> list[tuple[str, str]]:
     """Extract numbered or lettered decision options (e.g. `1) ...`, `Option 2: ...`) from an alert or blocker body."""
-    if not text:
+    cleaned = normalize_decision_text(text)
+    if not cleaned:
         return []
     seen: set[str] = set()
     options: list[tuple[str, str]] = []
-    for raw_line in str(text).replace("\\n", "\n").splitlines():
+    for raw_line in cleaned.splitlines():
         m = _DECISION_OPTION_RE.match(raw_line)
         if not m:
             continue
@@ -601,16 +614,66 @@ def parse_decision_options(text: str | None) -> list[tuple[str, str]]:
 
 def extract_recommended_option(text: str | None) -> str:
     """Extract the `Recommended: ...` line (or `(Recommended)` option) from an alert body."""
-    if not text:
+    cleaned = normalize_decision_text(text)
+    if not cleaned:
         return ""
-    for raw_line in str(text).replace("\\n", "\n").splitlines():
+    for raw_line in cleaned.splitlines():
         m = _DECISION_RECOMMENDED_RE.match(raw_line)
         if m:
             return m.group(1).strip()
-    for key, label in parse_decision_options(text):
+    for key, label in parse_decision_options(cleaned):
         if "(recommended)" in label.lower():
             return f"Option {key}: {label}"
     return ""
+
+
+def read_lane_blocker_context(worktree_path: str | Path | None, *, fallback_summary: str | None = None) -> str:
+    """Assemble human-readable blocker context and options from a local lane worktree."""
+    parts: list[str] = []
+
+    def _add(txt: str | None) -> None:
+        val = normalize_decision_text(txt)
+        if not val or val.lower() in ("blocked", "needs_user", "needs_ceo", "await_intake"):
+            return
+        if val not in parts:
+            parts.append(val)
+
+    _add(fallback_summary)
+    if worktree_path:
+        fdir = Path(worktree_path) / FACTORY_DIR_NAME
+        if fdir.is_dir():
+            blk = read_json(fdir / "blocker.json")
+            if isinstance(blk, dict):
+                for key in ("decision", "summary", "reason", "failure", "error", "detail", "context"):
+                    if blk.get(key):
+                        _add(str(blk[key]))
+                raw_opts = blk.get("options")
+                if isinstance(raw_opts, list) and raw_opts:
+                    opt_lines = [f"{i + 1}) {o}" for i, o in enumerate(raw_opts) if str(o).strip()]
+                    if opt_lines:
+                        _add("Options:\n" + "\n".join(opt_lines))
+                if blk.get("recommended"):
+                    _add(f"Recommended: {blk['recommended']}")
+            for fname in ("blocker.md", "intake_questions.md"):
+                p = fdir / fname
+                try:
+                    if p.exists():
+                        _add(p.read_text(encoding="utf-8", errors="replace")[:2000])
+                except Exception:
+                    pass
+            iq = read_json(fdir / "intake_questions.json")
+            if isinstance(iq, dict) and isinstance(iq.get("questions"), list) and iq["questions"]:
+                q_lines = [f"{i + 1}) {q}" for i, q in enumerate(iq["questions"]) if str(q).strip()]
+                if q_lines:
+                    _add("Questions:\n" + "\n".join(q_lines))
+            deliv = read_json(fdir / "delivery.json")
+            if isinstance(deliv, dict) and str(deliv.get("status") or "").lower() in ("blocked", "failed", "error", "needs_user"):
+                for key in ("summary", "reason", "error", "detail", "blocker"):
+                    if deliv.get(key):
+                        _add(str(deliv[key]))
+                if deliv.get("pr_url"):
+                    _add(f"PR: {deliv['pr_url']}")
+    return "\n\n".join(parts).strip()
 
 
 def _excerpt_hash(excerpt: str) -> str:
@@ -4080,7 +4143,23 @@ class FactoryController:
             "last_ceo_wake_key": wake_key,
         }
         if notify_user:
-            notify_body = str(packet.get("failure") or packet.get("summary") or wake_key)
+            pkt_parts: list[str] = []
+            for key in ("decision", "failure", "summary", "reason", "blocker_summary", "detail", "context"):
+                val = normalize_decision_text(str(packet.get(key) or ""))
+                if val and val.lower() not in ("blocked", "needs_user", "needs_ceo") and val not in pkt_parts:
+                    pkt_parts.append(val)
+            raw_opts = packet.get("options")
+            if isinstance(raw_opts, list) and raw_opts:
+                pkt_parts.append("Options:\n" + "\n".join(f"{i + 1}) {o}" for i, o in enumerate(raw_opts) if str(o).strip()))
+            if packet.get("recommended"):
+                pkt_parts.append(f"Recommended: {packet['recommended']}")
+            artifact_ctx = read_lane_blocker_context(
+                None if lane.machine else lane.worktree_path,
+                fallback_summary=lane.blocker_summary,
+            )
+            if artifact_ctx and artifact_ctx not in "\n".join(pkt_parts):
+                pkt_parts.append(artifact_ctx)
+            notify_body = "\n\n".join(p for p in pkt_parts if p).strip() or str(packet.get("failure") or packet.get("summary") or wake_key)
             open_alerts = self.ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
             has_non_intake_alert = any(
                 a.source != "await_intake" and a.source not in LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES
@@ -7770,6 +7849,7 @@ class FactoryController:
         dedupe_key: str = "",
     ) -> dict[str, Any]:
         """Record a human-attention alert, optionally binding and escalating a matching active lane."""
+        body = normalize_decision_text(body) if body else body
         active_lanes = self.ledger.list_lanes(active_only=True)
         matched_lane: LaneRecord | None = None
         matched_remote: tuple[str, LaneRecord] | None = None
@@ -8913,10 +8993,29 @@ class FactoryController:
         items: list[dict[str, Any]] = []
         covered_lanes: set[str] = set()
         open_alerts = self.ledger.list_alerts(open_only=True)
+        rich_ceo_lanes = {
+            al.lane_id
+            for al in open_alerts
+            if al.lane_id and al.source == "ceo_notify"
+        }
+        lanes_by_id = {ln.lane_id: ln for ln in self.ledger.list_lanes(active_only=False)}
         for al in sorted(open_alerts, key=lambda a: (0 if a.lane_id else 1, -float(a.updated_at or a.created_at or 0.0))):
+            if al.source == "ceo_blocked":
+                continue
+            if al.source == "blocker" and al.lane_id and al.lane_id in rich_ceo_lanes:
+                continue
             if al.lane_id:
                 covered_lanes.add(al.lane_id)
-            body_text = (al.body or "").replace("\\n", "\n")
+            body_text = normalize_decision_text(al.body or "")
+            if body_text.lower() in ("", "blocked", "needs_user", "needs_ceo", "await_intake") and al.lane_id:
+                ln_match = lanes_by_id.get(al.lane_id)
+                if ln_match is not None:
+                    enriched = read_lane_blocker_context(
+                        None if ln_match.machine else ln_match.worktree_path,
+                        fallback_summary=ln_match.blocker_summary,
+                    )
+                    if enriched:
+                        body_text = enriched
             opts = [{"key": k, "label": lbl} for k, lbl in parse_decision_options(body_text)]
             items.append(
                 {

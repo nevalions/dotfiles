@@ -9,7 +9,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .artifacts import FACTORY_DIR_NAME
 from .beads import BeadIssue
-from .controller import extract_recommended_option, parse_decision_options
+from .controller import extract_recommended_option, normalize_decision_text, parse_decision_options, read_lane_blocker_context
 from .dashboard import (
     PIPELINE_STAGES,
     AttentionItem,
@@ -124,6 +124,11 @@ def build_pending_decisions(
     lanes: Sequence[LaneRecord],
 ) -> list[dict[str, Any]]:
     lane_by_id = {ln.lane_id: ln for ln in lanes}
+    rich_ceo_lanes: set[str] = {
+        al.lane_id
+        for al in alerts
+        if al.status == "open" and al.lane_id and al.source == "ceo_notify"
+    }
     covered_lanes: set[str] = set()
     items: list[dict[str, Any]] = []
 
@@ -132,10 +137,19 @@ def build_pending_decisions(
             continue
         if al.source == "ceo_blocked":
             continue
+        if al.source == "blocker" and al.lane_id and al.lane_id in rich_ceo_lanes:
+            continue
         lane = lane_by_id.get(al.lane_id) if al.lane_id else None
         if al.lane_id:
             covered_lanes.add(al.lane_id)
-        body_text = al.body or ""
+        body_text = normalize_decision_text(al.body or "")
+        if body_text.lower() in ("", "blocked", "needs_user", "needs_ceo", "await_intake") and lane is not None:
+            enriched = read_lane_blocker_context(
+                None if lane.machine else lane.worktree_path,
+                fallback_summary=lane.blocker_summary,
+            )
+            if enriched:
+                body_text = enriched
         parsed_opts = parse_decision_options(body_text)
         recommended = extract_recommended_option(body_text)
         items.append(
@@ -162,21 +176,10 @@ def build_pending_decisions(
     for ln in lanes:
         if ln.status not in ("NEEDS_USER", "AWAIT_INTAKE") or ln.lane_id in covered_lanes:
             continue
-        body_parts: list[str] = []
-        if ln.blocker_summary:
-            body_parts.append(ln.blocker_summary)
-        if not ln.machine and ln.worktree_path:
-            fdir = Path(ln.worktree_path) / FACTORY_DIR_NAME
-            for fname in ("blocker.md", "intake_questions.md"):
-                p = fdir / fname
-                try:
-                    if p.exists():
-                        txt = p.read_text(encoding="utf-8", errors="replace").strip()
-                        if txt and txt not in body_parts:
-                            body_parts.append(txt)
-                except Exception:
-                    pass
-        body_text = "\n\n".join(body_parts).strip()
+        body_text = read_lane_blocker_context(
+            None if ln.machine else ln.worktree_path,
+            fallback_summary=ln.blocker_summary,
+        ) or normalize_decision_text(ln.blocker_summary or "")
         parsed_opts = parse_decision_options(body_text)
         recommended = extract_recommended_option(body_text)
         items.append(
