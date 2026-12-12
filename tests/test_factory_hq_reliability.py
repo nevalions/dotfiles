@@ -1611,6 +1611,7 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
 
         # 1) Safe reload fingerprint suppresses os.execv on transient broken edits and reloads once valid.
         cli = _load_cli_module()
+        self.assertTrue(cli._reload_smoke_ok())
         state = {"fp": ("a", 1), "ok": False}
         smoke_calls = 0
 
