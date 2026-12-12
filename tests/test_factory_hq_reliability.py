@@ -1746,6 +1746,109 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         tui_state = DecisionsTuiState(releases=[remote_rel], recently_handled_targets={remote_rel.release_id: time.time()})
         self.assertEqual(pending_decisions(tui_state), [])
 
+    def test_gate11_high_choice_calibration_and_ephemeral_pod_normalization(self) -> None:
+        from lib.jev_questions import FactoryJevRouter
+        from lib.kube_watch import (
+            KubeWatchConfig,
+            canonical_alert_condition_key,
+            collect_alertmanager_signals,
+            normalize_k8s_ephemeral_target,
+        )
+
+        class _FakeNoul:
+            def __init__(self, p: float) -> None:
+                self.p = p
+
+            def at(self, threshold: float) -> bool | None:
+                if self.p >= threshold:
+                    return True
+                if (1.0 - self.p) >= threshold:
+                    return False
+                return None
+
+        class _FakeChoice:
+            def __init__(self, option: str, p: float) -> None:
+                self.option = option
+                self.p = p
+
+            def at(self, threshold: float) -> str | None:
+                return self.option if self.p >= threshold else None
+
+        class _StubJev:
+            def __init__(self, noul_p: float, choice_opt: str, choice_p: float) -> None:
+                self.noul_p = noul_p
+                self.choice_opt = choice_opt
+                self.choice_p = choice_p
+
+            def ask(self, _state, _qs, **_kw):
+                return {
+                    "is_same_underlying_issue": _FakeNoul(self.noul_p),
+                    "canonical_match": _FakeChoice(self.choice_opt, self.choice_p),
+                }
+
+        cands = {"kube-l3kut": {"title": "[kube/bay] ForgejoNotReady (forgejo/forgejo-actions-refs-check-29951657-pxrkp)"}}
+        inc = {"id": "kube-wked0", "title": "[kube/bay] ForgejoNotReady (forgejo/forgejo-actions-refs-check-29951657-vwkbd)"}
+
+        r_high = FactoryJevRouter(
+            jev_client=_StubJev(0.72, "kube-l3kut", 1.0),
+            calibration_log=self.tmp_path / "cal1.jsonl",
+        ).gate11_semantic_dedupe(incoming=inc, candidates=cands, repo="kube-lvl47", active_override=True)
+        self.assertTrue(r_high.decision["is_duplicate"])
+        self.assertEqual(r_high.decision["canonical_id"], "kube-l3kut")
+
+        r_low_noul = FactoryJevRouter(
+            jev_client=_StubJev(0.03, "kube-l3kut", 1.0),
+            calibration_log=self.tmp_path / "cal2.jsonl",
+        ).gate11_semantic_dedupe(incoming=inc, candidates=cands, repo="kube-lvl47", active_override=True)
+        self.assertFalse(r_low_noul.decision["is_duplicate"])
+
+        r_mid_choice = FactoryJevRouter(
+            jev_client=_StubJev(0.72, "kube-l3kut", 0.80),
+            calibration_log=self.tmp_path / "cal3.jsonl",
+        ).gate11_semantic_dedupe(incoming=inc, candidates=cands, repo="kube-lvl47", active_override=True)
+        self.assertFalse(r_mid_choice.decision["is_duplicate"])
+
+        self.assertEqual(normalize_k8s_ephemeral_target("forgejo-actions-refs-check-29951657-vwkbd"), "forgejo-actions-refs-check")
+        self.assertEqual(normalize_k8s_ephemeral_target("forgejo-actions-refs-check-29951657-pxrkp"), "forgejo-actions-refs-check")
+        self.assertEqual(normalize_k8s_ephemeral_target("forgejo-fc9594865-hcwx9"), "forgejo")
+        self.assertEqual(normalize_k8s_ephemeral_target("100.64.0.16:9100"), "100.64.0.16:9100")
+        self.assertEqual(normalize_k8s_ephemeral_target("forgejo-data-pvc"), "forgejo-data-pvc")
+
+        k_pvc1 = canonical_alert_condition_key(cluster="bay", alertname="KubePersistentVolumeFillingUp", namespace="forgejo", target="forgejo-data-pvc")
+        k_pvc2 = canonical_alert_condition_key(cluster="bay", alertname="ForgejoPVCWillFillIn24h", namespace="forgejo", target="forgejo-data-pvc")
+        k_pvc3 = canonical_alert_condition_key(cluster="bay", alertname="PVCWillFillIn24h", namespace="forgejo", target="forgejo-data-pvc")
+        self.assertEqual(k_pvc1, "pvc_usage:bay:forgejo:forgejo-data-pvc")
+        self.assertEqual(k_pvc1, k_pvc2)
+        self.assertEqual(k_pvc1, k_pvc3)
+
+        cfg = KubeWatchConfig(enabled=True, kube_repo=str(self.tmp_path), clusters=("bay",))
+        raw_alerts = json.dumps([
+            {
+                "labels": {"alertname": "ForgejoNotReady", "severity": "warning", "namespace": "forgejo", "pod": "forgejo-actions-refs-check-29951657-vwkbd"},
+                "annotations": {"summary": "Forgejo pod not ready"},
+            },
+            {
+                "labels": {"alertname": "ForgejoNotReady", "severity": "warning", "namespace": "forgejo", "pod": "forgejo-actions-refs-check-29951657-pxrkp"},
+                "annotations": {"summary": "Forgejo pod not ready"},
+            },
+            {
+                "labels": {"alertname": "KubePersistentVolumeFillingUp", "severity": "warning", "namespace": "forgejo", "persistentvolumeclaim": "forgejo-data-pvc"},
+                "annotations": {"summary": "PVC filling up"},
+            },
+            {
+                "labels": {"alertname": "ForgejoPVCWillFillIn24h", "severity": "warning", "namespace": "forgejo", "persistentvolumeclaim": "forgejo-data-pvc"},
+                "annotations": {"summary": "Forgejo PVC will fill in 24h"},
+            },
+        ])
+        signals, ok_clusters, errs = collect_alertmanager_signals(
+            cfg,
+            kubectl_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_alerts, stderr=""),
+        )
+        self.assertEqual(ok_clusters, ["bay"])
+        self.assertEqual(errs, [])
+        self.assertEqual(len(signals), 2)
+        self.assertEqual(sorted(s.payload["alertname"] for s in signals), ["ForgejoNotReady", "KubePersistentVolumeFillingUp"])
+
 
 if __name__ == "__main__":
     unittest.main()

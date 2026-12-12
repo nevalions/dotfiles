@@ -1080,11 +1080,20 @@ class FactoryJevRouter:
             keys = tuple(qs.keys())
             unsure, probs = self._extract_meta(v, keys, 0.70)
             same = v["is_same_underlying_issue"].at(0.75)
+            same_high_choice = v["is_same_underlying_issue"].at(0.70)
             match_ans = v["canonical_match"]
             picked = match_ans.at(0.70)
             picked_p = float(getattr(match_ans, "p", 0.0) or 0.0)
 
-            if same is True and isinstance(picked, str) and picked in cand_map and picked_p >= 0.65:
+            is_match = (
+                isinstance(picked, str)
+                and picked in cand_map
+                and (
+                    (same is True and picked_p >= 0.65)
+                    or (same_high_choice is True and picked_p >= 0.90)
+                )
+            )
+            if is_match:
                 cand = {
                     "is_duplicate": True,
                     "canonical_id": picked,

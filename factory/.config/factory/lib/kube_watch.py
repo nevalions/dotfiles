@@ -112,9 +112,11 @@ _VERSION_ALERT_RE = re.compile(
     r".*(Outdated|LineAvailable|VersionCheckFailing|EOLApproaching|EndOfLife)$"
 )
 _PVC_USAGE_ALERT_RE = re.compile(
-    r"^(?:.*PVCUsageHigh|PersistentVolumeFillingUp|PersistentVolumeUsage.*)$",
+    r"^(?:.*PVCUsageHigh|.*PVCWillFillIn\d+h|.*PersistentVolumeFillingUp|.*PersistentVolumeUsage.*)$",
     re.IGNORECASE,
 )
+_CRONJOB_POD_SUFFIX_RE = re.compile(r"-\d{7,10}(?:-[a-z0-9]{5})?$")
+_DEPLOY_RS_POD_SUFFIX_RE = re.compile(r"-(?=[a-z0-9]*\d)[a-z0-9]{8,10}-[a-z0-9]{5}$")
 _CVE_ALERT_RE = re.compile(
     r"^(Harbor.*Vulnerabilit|CriticalVulnerabilities|HighVulnerabilityCount)"
 )
@@ -447,6 +449,20 @@ def _alert_target_label(labels: Mapping[str, Any]) -> str:
     return "cluster"
 
 
+def normalize_k8s_ephemeral_target(target: str) -> str:
+    """Strip ephemeral Kubernetes CronJob/Job/ReplicaSet pod suffixes to a stable workload name."""
+    raw = (target or "").strip().lower()
+    if not raw or ":" in raw:
+        return raw
+    stripped = _CRONJOB_POD_SUFFIX_RE.sub("", raw)
+    if stripped != raw and stripped:
+        return stripped
+    stripped = _DEPLOY_RS_POD_SUFFIX_RE.sub("", raw)
+    if stripped != raw and stripped:
+        return stripped
+    return raw
+
+
 def canonical_alert_condition_key(
     *,
     cluster: str = "",
@@ -478,6 +494,11 @@ def canonical_alert_condition_key(
             return f"version_freshness:{c_low}:{app_norm}:{ver_key}"
         if app_norm:
             return f"version_freshness:{c_low}:{app_norm}"
+
+    if aname and tgt_low:
+        norm_target = normalize_k8s_ephemeral_target(tgt_low)
+        if norm_target and norm_target != tgt_low:
+            return f"alert_workload:{c_low}:{aname.lower()}:{ns_low}:{norm_target}"
     return ""
 
 
@@ -499,7 +520,7 @@ def _signal_canonical_rank(signal: WatchSignal) -> tuple[int, int, int, str]:
     payload = signal.payload if isinstance(signal.payload, Mapping) else {}
     aname = str(payload.get("alertname") or "")
     sev_rank = {"critical": 0, "warning": 1, "info": 2}.get((signal.severity or "").lower(), 3)
-    prefer_rule = 0 if aname in ("PersistentVolumeFillingUp", "AppNewReleaseLineAvailable", "AppImageOutdated") else 1
+    prefer_rule = 0 if aname in ("PersistentVolumeFillingUp", "KubePersistentVolumeFillingUp", "AppNewReleaseLineAvailable", "AppImageOutdated") else 1
     return (sev_rank, int(signal.priority), prefer_rule, signal.fingerprint)
 
 
