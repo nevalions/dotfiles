@@ -5440,7 +5440,7 @@ class TestMasterFleetPersistence(unittest.TestCase):
         prompt_text = (FACTORY_CFG_DIR / "prompts" / "proactive.md").read_text(encoding="utf-8")
         for token in (
             "kube-watch verify",
-            "factory-ctl --on <node> kube-watch verify <issue_id> --json",
+            "factory-ctl kube-watch verify <issue_id> --json",
             "Alertmanager / `kube-watch` Bead Live Verification",
             "NEVER pass `--auto-close` inside subagents",
         ):

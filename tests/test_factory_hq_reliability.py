@@ -1605,6 +1605,65 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertEqual(rec.status, "deployed")
         self.assertIsNone(rec.error_summary)
 
+    def test_safe_reload_guard_and_persistent_work_autospawn(self) -> None:
+        from lib.ledger import ProactiveTriageRecord
+        from lib.proactive import ProactiveCandidate, ProactiveConfig, evaluate_proactive_tick
+
+        # 1) Safe reload fingerprint suppresses os.execv on transient broken edits and reloads once valid.
+        cli = _load_cli_module()
+        state = {"fp": ("a", 1), "ok": False}
+        smoke_calls = 0
+
+        def _smoke() -> bool:
+            nonlocal smoke_calls
+            smoke_calls += 1
+            return bool(state["ok"])
+
+        safe_fp = cli._make_safe_reload_fingerprint_fn(raw_fp_fn=lambda: state["fp"], smoke_fn=_smoke)
+        self.assertEqual(safe_fp(), ("a", 1))
+        self.assertEqual(smoke_calls, 0)
+
+        # Mid-edit broken source -> stays at initial fp; cached so repeated ticks don't re-run smoke check.
+        state["fp"] = ("a", 2)
+        self.assertEqual(safe_fp(), ("a", 1))
+        self.assertEqual(safe_fp(), ("a", 1))
+        self.assertEqual(smoke_calls, 1)
+
+        # Valid edit arrives -> smoke passes -> returns new fp to trigger clean os.execv.
+        state["fp"] = ("a", 3)
+        state["ok"] = True
+        self.assertEqual(safe_fp(), ("a", 3))
+        self.assertEqual(smoke_calls, 2)
+
+        # 2) Persistent idle-slot work autospawn fills remaining slots with verified P0-P2 work beads (easy_fix first).
+        cfg = ProactiveConfig(
+            enabled=True,
+            mode="propose_and_labeled",
+            max_auto_lanes=2,
+            auto_spawn_work=True,
+            auto_spawn_work_max_priority=2,
+        )
+        c_easy = ProactiveCandidate(issue_id="k-easy", title="Easy fix", priority=2, status="open", repo="kube-lvl47", repo_path="/r/kube-lvl47")
+        c_work1 = ProactiveCandidate(issue_id="k-work1", title="Dedup rules", priority=2, status="open", repo="kube-lvl47", repo_path="/r/kube-lvl47")
+        c_work_dup = ProactiveCandidate(issue_id="k-work2", title="Dedup rules", priority=2, status="open", repo="kube-lvl47", repo_path="/r/kube-lvl47")
+        c_work_p3 = ProactiveCandidate(issue_id="k-p3", title="Low prio work", priority=3, status="open", repo="kube-lvl47", repo_path="/r/kube-lvl47")
+        c_manual = ProactiveCandidate(issue_id="k-man", title="Reboot host", priority=1, status="open", repo="kube-lvl47", repo_path="/r/kube-lvl47")
+        triages = [
+            ProactiveTriageRecord(dedupe_key="kube-lvl47:k-easy", issue_id="k-easy", repo="kube-lvl47", machine="", verdict="easy_fix", reason="easy", evidence="", bead_updated_at="", triaged_at=100.0, snooze_until=999999.0),
+            ProactiveTriageRecord(dedupe_key="kube-lvl47:k-work1", issue_id="k-work1", repo="kube-lvl47", machine="", verdict="work", reason="real work", evidence="", bead_updated_at="", triaged_at=100.0, snooze_until=999999.0),
+            ProactiveTriageRecord(dedupe_key="kube-lvl47:k-work2", issue_id="k-work2", repo="kube-lvl47", machine="", verdict="work", reason="dup work", evidence="", bead_updated_at="", triaged_at=100.0, snooze_until=999999.0),
+            ProactiveTriageRecord(dedupe_key="kube-lvl47:k-p3", issue_id="k-p3", repo="kube-lvl47", machine="", verdict="work", reason="p3 work", evidence="", bead_updated_at="", triaged_at=100.0, snooze_until=999999.0),
+            ProactiveTriageRecord(dedupe_key="kube-lvl47:k-man", issue_id="k-man", repo="kube-lvl47", machine="", verdict="manual_decision", reason="manual", evidence="", bead_updated_at="", triaged_at=100.0, snooze_until=999999.0),
+        ]
+        plan = evaluate_proactive_tick(
+            cfg,
+            candidates=[c_manual, c_work_p3, c_work1, c_work_dup, c_easy],
+            lanes=[],
+            triage_records=triages,
+            now=200.0,
+        )
+        self.assertEqual([c.issue_id for c in plan.spawn_actions], ["k-easy", "k-work1"])
+
 
 if __name__ == "__main__":
     unittest.main()

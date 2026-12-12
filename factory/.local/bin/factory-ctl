@@ -518,6 +518,48 @@ def _source_fingerprint() -> tuple[tuple[str, int], ...]:
     return tuple(fp)
 
 
+def _reload_smoke_ok(script_path: Path | None = None) -> bool:
+    """Verify the updated factory-ctl + lib imports cleanly before calling os.execv."""
+    target = str((script_path or Path(__file__)).resolve())
+    try:
+        proc = subprocess.run(
+            [sys.executable, target, "--help"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _make_safe_reload_fingerprint_fn(
+    *,
+    raw_fp_fn: Callable[[], Any] | None = None,
+    smoke_fn: Callable[[], bool] | None = None,
+) -> Callable[[], Any]:
+    """Return a fingerprint callback that suppresses reload while edited source fails import smoke check."""
+    fp_fn = raw_fp_fn or _source_fingerprint
+    check_fn = smoke_fn or _reload_smoke_ok
+    initial_fp = fp_fn()
+    checked_bad: dict[Any, bool] = {}
+
+    def _safe_fp() -> Any:
+        cur = fp_fn()
+        if cur == initial_fp:
+            return cur
+        if checked_bad.get(cur) is True:
+            return initial_fp
+        if check_fn():
+            return cur
+        checked_bad[cur] = True
+        return initial_fp
+
+    return _safe_fp
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
     sort_by = getattr(args, "sort", "urgency")
@@ -531,6 +573,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
         return 0
 
     initial_fp = _source_fingerprint()
+    plain_safe_fp_fn = _make_safe_reload_fingerprint_fn()
+    safe_fp_fn = _make_safe_reload_fingerprint_fn()
     stop = threading.Event()
     wake = threading.Event()
     resized = threading.Event()
@@ -663,7 +707,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 active_gates_fn=load_gate_modes,
                 interval=args.interval,
                 limit=getattr(args, "limit", None),
-                source_fingerprint_fn=_source_fingerprint,
+                source_fingerprint_fn=safe_fp_fn,
                 initial_tab=getattr(args, "tab", "lanes"),
                 initial_lanes_filter=filter_mode,
                 initial_lanes_sort=sort_by,
@@ -712,7 +756,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     try:
         while not stop.is_set():
             wake.clear()
-            if _source_fingerprint() != initial_fp:
+            if safe_fp_fn() != initial_fp:
                 stop.set()
                 release_watch_lock(ctl.ledger.db_path, watch_fd)
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
@@ -967,7 +1011,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 active_gates_fn=load_gate_modes,
                 interval=args.interval,
                 limit=args.limit,
-                source_fingerprint_fn=_source_fingerprint,
+                source_fingerprint_fn=_make_safe_reload_fingerprint_fn(),
                 initial_tab=getattr(args, "tab", "dash"),
                 sync_tokens=False,
                 agent_statuses_fn=hooks["agent_statuses_fn"],
@@ -989,6 +1033,8 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
             pass
 
     initial_fp = _source_fingerprint()
+    plain_safe_fp_fn = _make_safe_reload_fingerprint_fn()
+    safe_fp_fn = _make_safe_reload_fingerprint_fn()
     stop = threading.Event()
     wake = threading.Event()
     resized = threading.Event()
@@ -1010,7 +1056,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
     try:
         while not stop.is_set():
             wake.clear()
-            if _source_fingerprint() != initial_fp:
+            if plain_safe_fp_fn() != initial_fp:
                 stop.set()
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
             now = time.monotonic()
@@ -1771,7 +1817,7 @@ def _run_report_view(
                 ledger_factory=lambda: FactoryLedger(db_path=db_path),
                 active_gates_fn=load_gate_modes,
                 interval=args.interval,
-                source_fingerprint_fn=_source_fingerprint,
+                source_fingerprint_fn=_make_safe_reload_fingerprint_fn(),
                 initial_tab=initial_tab,
                 initial_since=args.since,
                 initial_group_by=initial_group_by,
@@ -1799,6 +1845,8 @@ def _run_report_view(
             pass
 
     initial_fp = _source_fingerprint()
+    plain_safe_fp_fn = _make_safe_reload_fingerprint_fn()
+    safe_fp_fn = _make_safe_reload_fingerprint_fn()
     stop = threading.Event()
     wake = threading.Event()
     resized = threading.Event()
@@ -1820,7 +1868,7 @@ def _run_report_view(
     try:
         while not stop.is_set():
             wake.clear()
-            if _source_fingerprint() != initial_fp:
+            if plain_safe_fp_fn() != initial_fp:
                 stop.set()
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
             now = time.monotonic()
@@ -1938,7 +1986,7 @@ def cmd_skills(args: argparse.Namespace) -> int:
                     interval=args.interval,
                     initial_since=args.since,
                     initial_source=args.source,
-                    source_fingerprint_fn=_source_fingerprint,
+                    source_fingerprint_fn=_make_safe_reload_fingerprint_fn(),
                     fleet_snapshots_fn=fleet_snaps_fn,
                 )
                 if outcome == "reload":
@@ -2635,6 +2683,17 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 if getattr(args, "min_free_disk", None) is not None
                 else existing.min_free_disk_gb
             ),
+            proposal_escalation_seconds=existing.proposal_escalation_seconds,
+            auto_spawn_work=(
+                bool(args.auto_spawn_work)
+                if getattr(args, "auto_spawn_work", None) is not None
+                else existing.auto_spawn_work
+            ),
+            auto_spawn_work_max_priority=(
+                max(0, min(4, int(args.work_max_priority)))
+                if getattr(args, "work_max_priority", None) is not None
+                else existing.auto_spawn_work_max_priority
+            ),
         )
         saved = save_proactive_config(cfg, config_path=cfg_path)
         print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
@@ -3073,7 +3132,7 @@ def _run_decide_watch(args: argparse.Namespace) -> int:
             outcome = run_decisions_tui(
                 ledger_factory=None,
                 interval=interval,
-                source_fingerprint_fn=_source_fingerprint,
+                source_fingerprint_fn=_make_safe_reload_fingerprint_fn(),
                 remote_snapshot_fn=_remote_snapshot,
                 remote_alert_action_fn=_remote_alert,
                 decision_action_fn=_remote_decide,
@@ -3131,7 +3190,7 @@ def _run_decide_watch(args: argparse.Namespace) -> int:
             fleet_snapshots_fn=_poll_slim_fleet if (fleet_cfg.is_master() and not local_only) else None,
             remote_alert_action_fn=_remote_alert if fleet_cfg.is_master() else None,
             decision_action_fn=_decide_local,
-            source_fingerprint_fn=_source_fingerprint,
+            source_fingerprint_fn=_make_safe_reload_fingerprint_fn(),
             interval=interval,
             max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
             is_master=fleet_cfg.is_master() and not local_only,

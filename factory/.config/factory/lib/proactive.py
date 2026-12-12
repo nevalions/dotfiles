@@ -97,6 +97,8 @@ class ProactiveConfig:
     min_free_ram_gb: float = DEFAULT_MIN_FREE_RAM_GB
     min_free_disk_gb: float = DEFAULT_MIN_FREE_DISK_GB
     proposal_escalation_seconds: float = DEFAULT_PROPOSAL_ESCALATION_S
+    auto_spawn_work: bool = False
+    auto_spawn_work_max_priority: int = 2
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -120,6 +122,8 @@ class ProactiveConfig:
             "min_free_ram_gb": self.min_free_ram_gb,
             "min_free_disk_gb": self.min_free_disk_gb,
             "proposal_escalation_seconds": self.proposal_escalation_seconds,
+            "auto_spawn_work": self.auto_spawn_work,
+            "auto_spawn_work_max_priority": self.auto_spawn_work_max_priority,
         }
 
 
@@ -378,6 +382,16 @@ def load_proactive_config(
         )
     except (TypeError, ValueError):
         proposal_escalation_s = DEFAULT_PROPOSAL_ESCALATION_S
+    auto_spawn_work = bool(data.get("auto_spawn_work", False))
+    env_work = active_env.get("FACTORY_PROACTIVE_AUTO_SPAWN_WORK", "").strip().lower()
+    if env_work in ("1", "true", "yes", "on"):
+        auto_spawn_work = True
+    elif env_work in ("0", "false", "no", "off"):
+        auto_spawn_work = False
+    try:
+        auto_spawn_work_max_priority = max(0, min(4, int(data.get("auto_spawn_work_max_priority", 2))))
+    except (TypeError, ValueError):
+        auto_spawn_work_max_priority = 2
 
     return ProactiveConfig(
         enabled=enabled,
@@ -400,6 +414,8 @@ def load_proactive_config(
         min_free_ram_gb=min_free_ram_gb,
         min_free_disk_gb=min_free_disk_gb,
         proposal_escalation_seconds=proposal_escalation_s,
+        auto_spawn_work=auto_spawn_work,
+        auto_spawn_work_max_priority=auto_spawn_work_max_priority,
     )
 
 
@@ -817,6 +833,7 @@ def evaluate_proactive_tick(
     spawned_keys: set[str] = set()
     skipped_incapable: list[dict[str, Any]] = []
     verified_easy_fix_keys: set[str] = set()
+    verified_work_keys: set[str] = set()
     for cand in eligible:
         dkey = cand.dedupe_key()
         triage = triage_by_key.get(dkey)
@@ -827,91 +844,117 @@ def evaluate_proactive_tick(
             and (triage.snooze_until <= 0 or ref_now < triage.snooze_until)
         ):
             verified_easy_fix_keys.add(dkey)
+        elif (
+            cfg.auto_spawn_work
+            and triage is not None
+            and triage.verdict == "work"
+            and _triage_is_current(triage, cand)
+            and cand.priority <= cfg.auto_spawn_work_max_priority
+        ):
+            verified_work_keys.add(dkey)
 
     local_spawned_count = 0
+    spawned_norm_titles: set[tuple[str, str]] = set()
     if effective_slots > 0 and cfg.mode in ("propose_and_labeled", "auto_spawn"):
-        for cand in eligible:
-            if len(spawn_actions) >= effective_slots:
-                break
-            dkey = cand.dedupe_key()
-            if dkey in recent_spawned_keys or dkey in recent_failed_spawn_keys:
-                continue
-            cand_is_local = not (cand.machine or "").strip()
-            if cand_is_local and not allow_local_spawn:
-                if is_master and workers_tuple:
-                    skipped_incapable.append(
-                        {
-                            "issue_id": cand.issue_id,
-                            "repo": cand.repo,
-                            "repo_path": cand.repo_path,
-                            "reasons": ["waiting_for_worker"],
-                        }
-                    )
-                continue
-            if not cand_is_local and not allow_remote_spawn:
-                continue
-
-            repo_allow = (cfg.master_allow_repos or cfg.allow_repos) if (is_master and cand_is_local) else cfg.allow_repos
-            has_label = cfg.auto_spawn_label in cand.labels
-            is_verified_easy_fix = dkey in verified_easy_fix_keys
-            triage = triage_by_key.get(dkey)
-            if (
-                triage is not None
-                and triage.verdict == "manual_decision"
-                and _triage_is_current(triage, cand)
-                and (triage.snooze_until <= 0 or ref_now < triage.snooze_until)
-            ):
-                continue
-            if cfg.mode == "propose_and_labeled":
-                if not (has_label or is_verified_easy_fix):
+        spawn_passes = (False, True) if (cfg.auto_spawn_work and verified_work_keys) else (False,)
+        for work_pass in spawn_passes:
+            for cand in eligible:
+                if len(spawn_actions) >= effective_slots:
+                    break
+                dkey = cand.dedupe_key()
+                if dkey in spawned_keys or dkey in recent_spawned_keys or dkey in recent_failed_spawn_keys:
                     continue
-                if repo_allow and not _repo_matches_allowlist(cand, repo_allow):
-                    continue
-            elif cfg.mode == "auto_spawn":
-                if not _repo_matches_allowlist(cand, repo_allow):
-                    continue
-
-            if is_master and cand_is_local:
-                if local_active_count + local_spawned_count >= cfg.master_max_auto_lanes:
-                    if not allow_remote_spawn:
-                        break
-                    continue
-                if host_capabilities is not None and not host_capabilities.capable:
-                    skipped_incapable.append(
-                        {
-                            "issue_id": cand.issue_id,
-                            "repo": cand.repo,
-                            "repo_path": cand.repo_path,
-                            "reasons": list(host_capabilities.reasons),
-                        }
-                    )
-                    continue
-                if repo_capability_fn is not None:
-                    cap_ok, cap_reasons = _extract_capability_verdict(repo_capability_fn(cand))
-                    if not cap_ok:
+                cand_is_local = not (cand.machine or "").strip()
+                if cand_is_local and not allow_local_spawn:
+                    if not work_pass and is_master and workers_tuple:
                         skipped_incapable.append(
                             {
                                 "issue_id": cand.issue_id,
                                 "repo": cand.repo,
                                 "repo_path": cand.repo_path,
-                                "reasons": list(cap_reasons or ("repo_incapable",)),
+                                "reasons": ["waiting_for_worker"],
                             }
                         )
-                        continue
-                local_spawned_count += 1
-            elif not cand_is_local and cfg.worker_max_auto_lanes is not None:
-                cand_mach = (cand.machine or "").strip()
-                if (
-                    worker_active_counts.get(cand_mach, 0) + worker_spawned_counts.get(cand_mach, 0)
-                    >= cfg.worker_max_auto_lanes
-                ):
+                    continue
+                if not cand_is_local and not allow_remote_spawn:
                     continue
 
-            if not cand_is_local:
-                cand_mach = (cand.machine or "").strip()
-                worker_spawned_counts[cand_mach] = worker_spawned_counts.get(cand_mach, 0) + 1
-            spawn_actions.append(cand)
-            spawned_keys.add(dkey)
+                repo_allow = (cfg.master_allow_repos or cfg.allow_repos) if (is_master and cand_is_local) else cfg.allow_repos
+                has_label = cfg.auto_spawn_label in cand.labels
+                is_verified_easy_fix = dkey in verified_easy_fix_keys
+                is_verified_work = dkey in verified_work_keys
+                triage = triage_by_key.get(dkey)
+                if (
+                    triage is not None
+                    and triage.verdict == "manual_decision"
+                    and _triage_is_current(triage, cand)
+                    and (triage.snooze_until <= 0 or ref_now < triage.snooze_until)
+                ):
+                    continue
+                if cfg.mode == "propose_and_labeled":
+                    if work_pass:
+                        if not is_verified_work:
+                            continue
+                    elif not (has_label or is_verified_easy_fix):
+                        continue
+                    if repo_allow and not _repo_matches_allowlist(cand, repo_allow):
+                        continue
+                elif cfg.mode == "auto_spawn":
+                    if work_pass:
+                        continue
+                    if not _repo_matches_allowlist(cand, repo_allow):
+                        continue
+
+                canon_repo = canonical_repo_name(cand.repo, cand.repo_path, cand.machine)
+                norm_t = normalize_issue_title_key(cand.title)
+                if norm_t and (canon_repo, norm_t) in spawned_norm_titles:
+                    continue
+
+                if is_master and cand_is_local:
+                    if local_active_count + local_spawned_count >= cfg.master_max_auto_lanes:
+                        if not allow_remote_spawn:
+                            break
+                        continue
+                    if host_capabilities is not None and not host_capabilities.capable:
+                        if not work_pass:
+                            skipped_incapable.append(
+                                {
+                                    "issue_id": cand.issue_id,
+                                    "repo": cand.repo,
+                                    "repo_path": cand.repo_path,
+                                    "reasons": list(host_capabilities.reasons),
+                                }
+                            )
+                        continue
+                    if repo_capability_fn is not None:
+                        cap_ok, cap_reasons = _extract_capability_verdict(repo_capability_fn(cand))
+                        if not cap_ok:
+                            if not work_pass:
+                                skipped_incapable.append(
+                                    {
+                                        "issue_id": cand.issue_id,
+                                        "repo": cand.repo,
+                                        "repo_path": cand.repo_path,
+                                        "reasons": list(cap_reasons or ("repo_incapable",)),
+                                    }
+                                )
+                            continue
+                    local_spawned_count += 1
+                elif not cand_is_local and cfg.worker_max_auto_lanes is not None:
+                    cand_mach = (cand.machine or "").strip()
+                    if (
+                        worker_active_counts.get(cand_mach, 0) + worker_spawned_counts.get(cand_mach, 0)
+                        >= cfg.worker_max_auto_lanes
+                    ):
+                        continue
+
+                if not cand_is_local:
+                    cand_mach = (cand.machine or "").strip()
+                    worker_spawned_counts[cand_mach] = worker_spawned_counts.get(cand_mach, 0) + 1
+                spawn_actions.append(cand)
+                spawned_keys.add(dkey)
+                if norm_t:
+                    spawned_norm_titles.add((canon_repo, norm_t))
 
     proposals: list[ProactiveCandidate] = []
     if cfg.max_proposals_per_tick > 0:
