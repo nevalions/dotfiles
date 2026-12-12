@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .advisor import DEFAULT_OPENCODE_MODEL, OpenCodeGoClient, load_opencode_go_api_key
+from .artifacts import apply_agy_proxy_env
 from .jev_questions import (
     MODEL_BRAIN,
     MODEL_BUILDER_DEFAULT,
@@ -260,7 +261,7 @@ class AgyHeadlessEvalAdapter:
             cmd.append("--disable-slash-commands")
         cmd.extend(["--print", prompt])
 
-        env = dict(os.environ)
+        env = apply_agy_proxy_env(os.environ, zshrc_local_path=Path.home() / ".zshrc.local")
         env["HOME"] = str(home_dir)
         effective_timeout = float(timeout_s if timeout_s is not None else self.timeout_s)
         t0 = time.monotonic()

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { runAgyStream, stepProgress } from "../pi/.pi/agent/team/agy-stream.mjs";
+import { resolveAgyProxyEnv, runAgyStream, stepProgress } from "../pi/.pi/agent/team/agy-stream.mjs";
 
 const run = (source, options = {}) => runAgyStream(process.execPath, ["-e", source], { timeout: 5000, ...options });
 const response = (index, state) => ({step_index: index, step_type: "agent_response", state, text_delta: "private model output"});
@@ -99,4 +99,24 @@ test("plain timeout stops a silent child; pre-aborted call does not start", asyn
   const r = await run("setInterval(()=>{},1000)", {timeout:50});
   assert.equal(r.killed,true);
   await assert.rejects(run("process.exit(0)",{signal:AbortSignal.abort()}),/abort/i);
+});
+
+test("resolveAgyProxyEnv resolves SOCKS5h proxy and NO_PROXY and passes env into child spawn", async () => {
+  const resolved = resolveAgyProxyEnv({ PATH: process.env.PATH, AGY_PROXY_URL: "socks5://100.64.0.32:1080" });
+  assert.equal(resolved.HTTPS_PROXY, "socks5h://100.64.0.32:1080");
+  assert.equal(resolved.all_proxy, "socks5h://100.64.0.32:1080");
+  assert.ok(resolved.NO_PROXY.split(",").includes("100.64.0.0/10"));
+
+  const r = await run(
+    `console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",response:process.env.HTTPS_PROXY + "|" + process.env.NO_PROXY}}))`,
+    { env: resolved },
+  );
+  assert.equal(r.code, 0);
+  const parsed = JSON.parse(r.stdout);
+  assert.match(parsed.response, /^socks5h:\/\/100\.64\.0\.32:1080\|.*100\.64\.0\.0\/10/);
+
+  assert.throws(
+    () => resolveAgyProxyEnv({ PATH: process.env.PATH, AGY_PROXY_URL: "http://127.0.0.1:8080" }),
+    /AGY_PROXY_URL must be a socks5:\/\/ or socks5h:\/\/ URL/,
+  );
 });

@@ -79,6 +79,33 @@ test('plain Pi does not touch Beads and removes its write probe', async t => {
   assert(calls.some(([command, args]) => command === 'flock' && args.includes('--unshare-pid') && args.includes('accept-edits')));
 });
 
+test('agy_worker injects resolved proxy env into stream without mutating parent process.env', async t => {
+  const prevProxy = process.env.AGY_PROXY_URL;
+  const prevHttps = process.env.HTTPS_PROXY;
+  delete process.env.HTTPS_PROXY;
+  process.env.AGY_PROXY_URL = 'socks5://100.64.0.32:1080';
+  t.after(() => {
+    if (prevProxy === undefined) delete process.env.AGY_PROXY_URL;
+    else process.env.AGY_PROXY_URL = prevProxy;
+    if (prevHttps === undefined) delete process.env.HTTPS_PROXY;
+    else process.env.HTTPS_PROXY = prevHttps;
+  });
+
+  let capturedEnv;
+  const { execute } = await fixture(t, {
+    team: false,
+    launch: async (_signal, options) => {
+      capturedEnv = options.env;
+      return success;
+    },
+  });
+  await execute();
+  assert.equal(capturedEnv.HTTPS_PROXY, 'socks5h://100.64.0.32:1080');
+  assert.equal(capturedEnv.ALL_PROXY, 'socks5h://100.64.0.32:1080');
+  assert.ok(capturedEnv.NO_PROXY.split(',').includes('100.64.0.0/10'));
+  assert.equal(process.env.HTTPS_PROXY, undefined);
+});
+
 for (const team of [true, false]) test(`AGY progress reaches onUpdate before the worker finishes (team=${team})`, async t => {
   const updates = [];
   const {execute} = await fixture(t, {team, launch: async (_, {onProgress, record}) => {

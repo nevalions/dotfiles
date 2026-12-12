@@ -171,6 +171,9 @@ def sanitize_agy_resume_argv(cmdline: Sequence[str], session_id: str | None) -> 
     exe = str(cmdline[0]).strip()
     if not exe:
         return []
+    base = os.path.basename(exe)
+    if base in _AGY_BIN_NAMES:
+        exe = base
 
     args = list(cmdline[1:])
     for arg in args:

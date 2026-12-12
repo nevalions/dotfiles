@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -576,6 +577,36 @@ def parse_cleanup_verdict(text: str) -> str:
     return m.group(1).upper() if m else "HOLD"
 
 
+def _load_agy_proxy_module() -> Any | None:
+    resolved_parents = Path(__file__).resolve().parents
+    candidates = [Path.home() / ".gemini" / "antigravity-cli" / "agy_proxy.py"]
+    if len(resolved_parents) > 4:
+        candidates.append(resolved_parents[4] / "agy" / ".gemini" / "antigravity-cli" / "agy_proxy.py")
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        spec = importlib.util.spec_from_file_location("_dotfiles_agy_proxy", candidate)
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    return None
+
+
+def apply_agy_proxy_env(
+    env: Mapping[str, str],
+    *,
+    zshrc_local_path: Path | None = None,
+) -> dict[str, str]:
+    """Backfill AGY proxy and NO_PROXY defaults when no proxy URL is already configured."""
+    out = dict(env)
+    mod = _load_agy_proxy_module()
+    if mod is None:
+        return out
+    return mod.build_agy_proxy_env(out, force=False, zshrc_local_path=zshrc_local_path)
+
+
 def _cleanup_audit_env(*, env_path: Path | None = None) -> dict[str, str]:
     """Build subprocess env for cleanup audit, backfilling proxy/CA vars from 0600 .env."""
     env = dict(os.environ)
@@ -585,7 +616,7 @@ def _cleanup_audit_env(*, env_path: Path | None = None) -> dict[str, str]:
         val = read_secure_env_key(key, env_path=env_path)
         if val:
             env[key] = val
-    return env
+    return apply_agy_proxy_env(env)
 
 
 def run_cleanup_audit(

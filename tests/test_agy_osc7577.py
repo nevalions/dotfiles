@@ -110,6 +110,10 @@ class AgyOsc7577Tests(unittest.TestCase):
             osc7577.sanitize_agy_resume_argv(["agy", "--project", "help", "--agent", "models"], "sess-2"),
             ["agy", "--project", "help", "--agent", "models", "--resume", "sess-2"],
         )
+        self.assertEqual(
+            osc7577.sanitize_agy_resume_argv(["/home/linroot/.local/bin/agy", "--model", "gemini-4-neon-high"], "sess-3"),
+            ["agy", "--model", "gemini-4-neon-high", "--resume", "sess-3"],
+        )
 
     def test_extract_session_id_from_cmdline(self):
         self.assertEqual(osc7577.extract_session_id_from_cmdline(["agy", "--resume", "conv-1234"]), "conv-1234")

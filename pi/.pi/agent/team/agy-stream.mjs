@@ -1,6 +1,10 @@
 import { routeIssue } from "./team-health.mjs";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 
 const lineLimit = 2 * 1024 * 1024;
 const streamLimit = 64 * 1024 * 1024;
@@ -41,9 +45,39 @@ export function stepProgress(record, start = performance.now()) {
   };
 }
 
-export async function runAgyStream(command, args, { cwd, signal, timeout, onProgress, record }) {
+const proxyHelperCandidates = () => [
+  join(homedir(), ".gemini", "antigravity-cli", "agy_proxy.py"),
+  fileURLToPath(new URL("../../../../agy/.gemini/antigravity-cli/agy_proxy.py", import.meta.url)),
+];
+
+export function resolveAgyProxyEnv(baseEnv = process.env) {
+  const out = { ...baseEnv };
+  const helper = proxyHelperCandidates().find(candidate => existsSync(candidate));
+  if (!helper) return out;
+  try {
+    const raw = execFileSync("/usr/bin/python3", ["-S", helper, "--json"], {
+      env: out,
+      encoding: "utf8",
+      timeout: 3000,
+    });
+    const resolved = JSON.parse(raw);
+    if (resolved && typeof resolved === "object" && !Array.isArray(resolved)) {
+      for (const [key, value] of Object.entries(resolved)) {
+        if (typeof value === "string" && value.length > 0) out[key] = value;
+      }
+    }
+  } catch (err) {
+    if (err && typeof err === "object" && err.status === 2) {
+      const msg = typeof err.stderr === "string" && err.stderr.trim() ? err.stderr.trim() : "Invalid AGY_PROXY_URL";
+      throw new Error(msg);
+    }
+  }
+  return out;
+}
+
+export async function runAgyStream(command, args, { cwd, env, signal, timeout, onProgress, record }) {
   signal?.throwIfAborted();
-  const child = spawn(command, args, { cwd, shell: false, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(command, args, { cwd, env: env ?? process.env, shell: false, stdio: ["ignore", "pipe", "pipe"] });
   const steps = stepProgress(record);
   let killed = false, truncated = false, protocolError = false, spawnFailed = false;
   let stdout = "", stderr = "", pending = [], pendingBytes = 0, total = 0, lastUpdate = -Infinity, dirty = false;

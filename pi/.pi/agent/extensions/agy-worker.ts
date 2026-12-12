@@ -5,7 +5,7 @@ import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import { activityLease, flashWriterModel, routeIssue, warn, writeAlternate } from "../team/team-health.mjs";
-import { runAgyStream } from "../team/agy-stream.mjs";
+import { resolveAgyProxyEnv, runAgyStream } from "../team/agy-stream.mjs";
 import { teamTaskPicker } from "../team/task-picker.mjs";
 import { worktreeSampler } from "../team/worktree-activity.mjs";
 import { Type } from "typebox";
@@ -467,8 +467,9 @@ export default function (pi: ExtensionAPI, stream = runAgyStream) {
           const args = ["--no-fork", "--nonblock", "--conflict-exit-code", "73", cwd, ...(team ? runnerArgs : ["bwrap", ...sandbox, ...writerArgs])];
           if (switchFrom) return await pi.exec(runnerArgs[0], runnerArgs.slice(1), { cwd, signal: runningSignal, maxBuffer: 256 * 1024 });
           if (restricted) return await pi.exec(flockBin, args, { cwd, signal: runningSignal, maxBuffer: 256 * 1024 });
+          const workerEnv = resolveAgyProxyEnv();
           return await stream(flockBin, args, {
-            cwd, signal: runningSignal, timeout: team ? undefined : timeoutMs,
+            cwd, env: workerEnv, signal: runningSignal, timeout: team ? undefined : timeoutMs,
             onProgress: onUpdate && ((summary: string) => onUpdate({ content: [{ type: "text", text: `AGY · ${summary}` }], details })),
             record: (kind: string) => lease?.record(kind),
           });
