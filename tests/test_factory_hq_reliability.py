@@ -1517,6 +1517,94 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertNotIn(al_rich.alert_id, remaining_ids)
         self.assertNotIn(al_sib.alert_id, remaining_ids)
 
+    def test_release_describe_always_serialized_deploy_and_deploy_failed_recovery(self) -> None:
+        from lib.releases import (
+            QUEUED_DETAIL_PREFIX,
+            ReleaseWatcher,
+            RolloutCheckResult,
+            resolve_release_tag,
+        )
+
+        # 1) Untagged repo resolves short SHA via `git describe --tags --always` for strategy="describe".
+        untagged = self.tmp_path / "gov-tenders"
+        untagged.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=untagged, check=True)
+        subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=untagged, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=untagged, check=True)
+        (untagged / "a.txt").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "add", "a.txt"], cwd=untagged, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=untagged, check=True)
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=untagged, capture_output=True, text=True, check=True).stdout.strip()
+        resolved_tag = resolve_release_tag(untagged, sha, strategy="describe")
+        self.assertIsNotNone(resolved_tag)
+        self.assertTrue(sha.startswith(str(resolved_tag)))
+
+        # 2) approve_deploy queues instead of racing when another release has a live deploying PID.
+        ledger = FactoryLedger(db_path=self.tmp_path / "rel-serial.db")
+        stage = {"name": "lensignal-bay", "cluster": "bay", "kustomization": "lensignal", "namespace": "lensignal-news", "overlay": "news/overlays/lensignal", "images": ["news-backend"]}
+        kube_dir = self.tmp_path / "kube-lvl47"
+        (kube_dir / "news/overlays/lensignal").mkdir(parents=True)
+        (kube_dir / "news/overlays/lensignal/kustomization.yaml").write_text(
+            "images:\n  - name: docker.butakov.su/library/news-backend\n    newTag: v1.2.1-5-g88966e9\n",
+            encoding="utf-8",
+        )
+        rel_act = ledger.create_release(
+            release_id="news-writer-active",
+            repo_root="/r/news-writer",
+            repo_name="news-writer",
+            commit_sha="a" * 40,
+            tag="v0.2.131",
+            status="deploying",
+            stages=[stage],
+            deploy_mode="manual",
+        )
+        ledger.update_release(rel_act.release_id, deploy_pid=os.getpid())
+        rel_nb = ledger.create_release(
+            release_id="news-backend-q",
+            repo_root="/r/news-backend",
+            repo_name="news-backend",
+            commit_sha="b" * 40,
+            tag="v1.2.1-10-ga42396e",
+            status="await_deploy_approval",
+            ci_state="success",
+            stages=[stage],
+            deploy_mode="manual",
+        )
+        launched: list[str] = []
+        watcher = ReleaseWatcher(
+            ledger,
+            kube_repo_override=kube_dir,
+            deploy_launcher=lambda r, *_a: launched.append(r.release_id) or 999999,
+            dry_run=False,
+        )
+        res_q = watcher.approve_deploy(rel_nb.release_id)
+        self.assertEqual(res_q.status, "deploying")
+        self.assertIsNone(res_q.deploy_pid)
+        self.assertTrue((res_q.rollout_detail or "").startswith(QUEUED_DETAIL_PREFIX))
+        self.assertEqual(launched, [])
+
+        # 3) deploy_failed auto-recovers when kube-lvl47 overlay already pins rel.tag (PR merged before git fetch lock race).
+        rel_df = ledger.create_release(
+            release_id="news-backend-df",
+            repo_root="/r/news-backend",
+            repo_name="news-backend",
+            commit_sha="c" * 40,
+            tag="v1.2.1-10-ga42396e",
+            status="deploy_failed",
+            ci_state="success",
+            stages=[stage],
+            deploy_mode="manual",
+        )
+        rel_df = ledger.update_release(rel_df.release_id, error_summary="cannot lock ref refs/remotes/origin/master")
+        kust_pinned = "images:\n  - name: docker.butakov.su/library/news-backend\n    newTag: v1.2.1-10-ga42396e\n"
+        with (
+            mock.patch("lib.releases._read_overlay_kustomization", return_value=(kust_pinned, "9d86020f1234")),
+            mock.patch("lib.releases.verify_stage_rollout", return_value=RolloutCheckResult("ready", "bay/lensignal OK")),
+        ):
+            rec = watcher.tick_release(rel_df)
+        self.assertEqual(rec.status, "deployed")
+        self.assertIsNone(rec.error_summary)
+
 
 if __name__ == "__main__":
     unittest.main()

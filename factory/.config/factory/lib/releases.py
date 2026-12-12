@@ -512,6 +512,9 @@ def resolve_release_tag(
                 base_tag = val.rsplit("-0-g", 1)[0]
                 return f"{tag_prefix}{base_tag}"
             return f"{tag_prefix}{val}"
+        desc_always = _git(repo_root, "describe", "--tags", "--always", commit_sha)
+        if desc_always.returncode == 0 and desc_always.stdout.strip():
+            return f"{tag_prefix}{desc_always.stdout.strip()}"
     return None
 
 
@@ -1083,6 +1086,14 @@ class ReleaseWatcher:
                 return rel
         return None
 
+    def _has_other_running_deploy(self, exclude_release_id: str) -> bool:
+        for other in self.ledger.list_releases(active_only=True):
+            if other.release_id == exclude_release_id:
+                continue
+            if other.status == "deploying" and _pid_alive(other.deploy_pid):
+                return True
+        return False
+
     def approve_deploy(self, target: str) -> ReleaseRecord:
         """Start background kube-lvl47 bump-image.sh deployment for the release's current stage."""
         rel = self.find_release(target)
@@ -1125,6 +1136,31 @@ class ReleaseWatcher:
             exit_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+        if self._has_other_running_deploy(rel.release_id):
+            rel = self.ledger.update_release(
+                rel.release_id,
+                status="deploying",
+                deploy_pid=None,
+                deploy_log_path=str(log_path),
+                previous_pins=prev_pins,
+                rollback_cmd=rollback_cmd,
+                error_summary=None,
+                rollout_detail=f"{QUEUED_DETAIL_PREFIX}{overlay} ({rel.tag})",
+            )
+            self.ledger.record_event(
+                "release_deploy_queued",
+                {
+                    "release_id": rel.release_id,
+                    "stage": stage.get("name"),
+                    "overlay": overlay,
+                    "tag": rel.tag,
+                    "log_path": str(log_path),
+                    "reason": "serialized_kube_repo_deploy",
+                },
+                lane_id=rel.lane_id,
+            )
+            return rel
 
         if self._deploy_launcher is not None:
             pid: int | None = self._deploy_launcher(rel, stage, kube_repo, log_path)
@@ -1743,6 +1779,8 @@ class ReleaseWatcher:
             and exit_code is None
             and (rel.rollout_detail or "").startswith(QUEUED_DETAIL_PREFIX)
         ):
+            if self._has_other_running_deploy(rel.release_id):
+                return rel
             stage = rel.current_stage
             target = resolve_deploy_target(
                 rel.repo_name,
@@ -2017,6 +2055,92 @@ class ReleaseWatcher:
             )
         return rel
 
+    def _tick_deploy_failed(
+        self,
+        rel: ReleaseRecord,
+        *,
+        fetched_kube_repos: set[Path] | None = None,
+    ) -> ReleaseRecord:
+        stage = rel.current_stage
+        if stage is None or not (rel.tag or "").strip():
+            return rel
+        if self.dry_run and self._kubectl_runner is None:
+            return rel
+        age_s = time.time() - float(rel.updated_at or rel.created_at or 0.0)
+        if age_s > 86_400.0:
+            return rel
+        overlay = str(stage.get("overlay") or "").strip()
+        images = [str(i) for i in (stage.get("images") or []) if str(i).strip()]
+        if not overlay or not images:
+            return rel
+
+        target = resolve_deploy_target(
+            rel.repo_name,
+            config_path=self.config_path,
+            kube_repo_override=self.kube_repo_override,
+        )
+        kube_repo = target.kube_repo
+        do_fetch = fetched_kube_repos is None or kube_repo not in fetched_kube_repos
+        if fetched_kube_repos is not None:
+            fetched_kube_repos.add(kube_repo)
+        kustomize_text, pin_sha = _read_overlay_kustomization(kube_repo, overlay, fetch_origin=do_fetch)
+        newer_pinned = _overlay_pins_newer_than_tag(kustomize_text, images, rel.tag or "")
+        if newer_pinned:
+            detail = f"Superseded: overlay already pinned at newer tag {newer_pinned}"
+            skipped = self.ledger.update_release(
+                rel.release_id,
+                status="skipped",
+                rollout_detail=detail,
+                completed_at=time.time(),
+                error_summary=None,
+            )
+            self.ledger.record_event(
+                "release_superseded",
+                {
+                    "release_id": rel.release_id,
+                    "superseded_by": f"overlay:{newer_pinned}",
+                    "commit_sha": rel.commit_sha,
+                    "pinned_tag": newer_pinned,
+                },
+                lane_id=rel.lane_id,
+            )
+            return skipped
+        if not _overlay_pins_match_tag(kustomize_text, images, rel.tag or ""):
+            return rel
+
+        res = verify_stage_rollout(
+            stage,
+            kube_merge_sha=pin_sha or (rel.kube_merge_sha or ""),
+            kube_repo=kube_repo,
+            kubectl_runner=self._kubectl_runner,
+        )
+        self.ledger.record_event(
+            "release_deploy_recovered",
+            {
+                "release_id": rel.release_id,
+                "stage_idx": rel.current_stage_idx,
+                "kube_merge_sha": pin_sha or rel.kube_merge_sha or "",
+                "rollout_state": res.state,
+                "detail": res.detail,
+            },
+            lane_id=rel.lane_id,
+        )
+        if res.state == "ready":
+            updated = self.ledger.update_release(
+                rel.release_id,
+                kube_merge_sha=pin_sha or rel.kube_merge_sha,
+                rollout_detail=f"Auto-recovered deploy (overlay pinned at {rel.tag}); {res.detail}",
+                error_summary=None,
+            )
+            return self._enter_stage(updated, rel.current_stage_idx + 1)
+        return self.ledger.update_release(
+            rel.release_id,
+            status="verifying_rollout",
+            kube_merge_sha=pin_sha or rel.kube_merge_sha,
+            rollout_detail=f"Auto-recovered deploy (overlay pinned at {rel.tag}); verifying Flux & workloads",
+            error_summary=None,
+        )
+
     def _tick_rollout_failed(self, rel: ReleaseRecord) -> ReleaseRecord:
         stage = rel.current_stage
         if stage is None:
@@ -2151,6 +2275,8 @@ class ReleaseWatcher:
             return self._tick_deploying(rel)
         if rel.status == "verifying_rollout":
             return self._tick_verifying_rollout(rel)
+        if rel.status == "deploy_failed":
+            return self._tick_deploy_failed(rel, fetched_kube_repos=fetched_kube_repos)
         if rel.status == "rollout_failed":
             return self._tick_rollout_failed(rel)
         return rel
@@ -2178,6 +2304,7 @@ class ReleaseWatcher:
                 "watching_autodeploy",
                 "deploying",
                 "verifying_rollout",
+                "deploy_failed",
                 "rollout_failed",
             ):
                 updated.append(self.tick_release(rel, fetched_kube_repos=fetched_kube_repos))
