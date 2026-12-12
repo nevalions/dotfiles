@@ -426,9 +426,57 @@ fi
 # Not stowed, so a dotfiles re-run never touches it.
 [[ -r ~/.zshrc.local ]] && source ~/.zshrc.local
 
+_agy_default_proxy() {
+  emulate -L zsh
+  local host=${HOST:-$(hostname 2>/dev/null)}
+  host=${${host%%.*}:l}
+  local mesh_proxy=${AGY_MESH_PROXY_URL:-socks5h://100.64.0.32:1080}
+  local local_proxy='socks5h://127.0.0.1:1080'
+
+  # bay-claw uses local xray on 127.0.0.1:1080 and cannot reach the mesh proxy.
+  if [[ $host == bay-claw ]] || {
+    command -v systemctl >/dev/null 2>&1 &&
+    systemctl is-active --quiet xray.service 2>/dev/null
+  }; then
+    print -r -- "$local_proxy"
+    return 0
+  fi
+
+  local mesh_endpoint=${mesh_proxy#*://}
+  mesh_endpoint=${mesh_endpoint%%/*}
+  local mesh_host=${mesh_endpoint%:*}
+  local mesh_port=1080
+  if [[ $mesh_endpoint == *:* ]]; then
+    mesh_port=${mesh_endpoint##*:}
+  fi
+
+  # Prefer the mesh SOCKS proxy when reachable so hosts like archlinux avoid
+  # clashing with k8s-tunnel.service on local port 1080.
+  if [[ -n $mesh_host && $mesh_port == <-> ]] &&
+    command timeout 0.5 zsh -fc 'zmodload zsh/net/tcp && ztcp "$1" "$2" && ztcp -c "$REPLY"' _ "$mesh_host" "$mesh_port" 2>/dev/null; then
+    print -r -- "$mesh_proxy"
+    return 0
+  fi
+
+  if [[ $host == archlinux ]] || {
+    command -v systemctl >/dev/null 2>&1 && {
+      systemctl is-enabled --quiet k8s-tunnel.service 2>/dev/null ||
+      systemctl --user is-enabled --quiet k8s-tunnel.service 2>/dev/null ||
+      systemctl is-active --quiet k8s-tunnel.service 2>/dev/null ||
+      systemctl --user is-active --quiet k8s-tunnel.service 2>/dev/null
+    }
+  }; then
+    print -r -- "$mesh_proxy"
+    return 0
+  fi
+
+  print -r -- "$local_proxy"
+}
+
 agy() {
-  local proxy=${AGY_PROXY_URL:-socks5h://127.0.0.1:1080}
-  local bypass=localhost,127.0.0.1,::1
+  emulate -L zsh
+  local proxy=${AGY_PROXY_URL:-}
+  [[ -n $proxy ]] || proxy=$(_agy_default_proxy)
 
   case $proxy in
     socks5://?*) proxy="socks5h://${proxy#socks5://}" ;;
@@ -438,6 +486,20 @@ agy() {
       return 2
       ;;
   esac
+
+  local -a bypass_entries=(
+    localhost 127.0.0.1 ::1 127.0.0.0/8
+    10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+    100.64.0.0/10 .local
+  )
+  local existing_no_proxy="${NO_PROXY:-},${no_proxy:-}"
+  local cleaned=${existing_no_proxy//[[:space:]]/}
+  if [[ -n $cleaned ]]; then
+    bypass_entries+=(${(s:,:)cleaned})
+  fi
+  bypass_entries=(${bypass_entries:#})
+  typeset -U bypass_entries
+  local bypass=${(j:,:)bypass_entries}
 
   HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy" \
     http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy" \

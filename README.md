@@ -154,11 +154,16 @@ stow -t ~ -v
 
 ### Antigravity CLI proxy
 
-The shared `agy` wrapper routes the CLI through a SOCKS proxy by default:
-`socks5h://127.0.0.1:1080` (proxy-side DNS, loopback bypassed, proxy variables
-set only for `agy` and its children). Hosts running a local SOCKS listener on
-port 1080 need no extra configuration. If nothing listens there, `agy` fails
-to connect rather than falling back to a direct connection.
+The shared `agy` wrapper routes the CLI through a SOCKS5h proxy (proxy-side DNS,
+proxy variables set only for `agy` and its children, and `NO_PROXY`/`no_proxy`
+bypassing loopback, RFC1918 private ranges, `100.64.0.0/10` tailnet, and
+`.local` merged with any existing `NO_PROXY`/`no_proxy`). When `AGY_PROXY_URL`
+is unset, the wrapper chooses a conflict-free default:
+
+- `socks5h://127.0.0.1:1080` on `bay-claw` or when `xray.service` is active.
+- `socks5h://100.64.0.32:1080` when that mesh SOCKS endpoint is reachable, on
+  `archlinux`, or when `k8s-tunnel.service` owns local port `1080`.
+- `socks5h://127.0.0.1:1080` otherwise (failing closed if nothing listens there).
 
 To use a different endpoint, set only the variable in your untracked
 `~/.zshrc.local` (sourced before the wrapper):
