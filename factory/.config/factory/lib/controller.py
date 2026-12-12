@@ -417,6 +417,15 @@ KUBECTL_MUTATING_DENY_RULES: tuple[str, ...] = (
     "command(regex:kubectl .* rollout .* (restart|undo|pause|resume) .*)",
 )
 
+KUBECTL_SECRET_DENY_RULES: tuple[str, ...] = (
+    "command(kubectl get secret)",
+    "command(kubectl get secrets)",
+    "command(kubectl describe secret)",
+    "command(kubectl describe secrets)",
+    "command(regex:^kubectl( +(?:--context(?:=[^ ]+| +[^ ]+)|-n +[^ ]+|--namespace(?:=[^ ]+| +[^ ]+)|--request-timeout(?:=[^ ]+| +[^ ]+)|--kubeconfig(?:=[^ ]+| +[^ ]+)|--all-namespaces|-A))* +(get|describe)( +(?:--context(?:=[^ ]+| +[^ ]+)|-n +[^ ]+|--namespace(?:=[^ ]+| +[^ ]+)|--request-timeout(?:=[^ ]+| +[^ ]+)|--kubeconfig(?:=[^ ]+| +[^ ]+)|--all-namespaces|-A))* +([^ ]*,)?secrets?(?:\\.[A-Za-z0-9._-]+)?([,/ ].*)?$)",
+    "command(regex:^kubectl( +(?:--context(?:=[^ ]+| +[^ ]+)|-n +[^ ]+|--namespace(?:=[^ ]+| +[^ ]+)|--request-timeout(?:=[^ ]+| +[^ ]+)|--kubeconfig(?:=[^ ]+| +[^ ]+)|--all-namespaces|-A))* +get( +(?:--context(?:=[^ ]+| +[^ ]+)|-n +[^ ]+|--namespace(?:=[^ ]+| +[^ ]+)|--request-timeout(?:=[^ ]+| +[^ ]+)|--kubeconfig(?:=[^ ]+| +[^ ]+)|--all-namespaces|-A))* +--raw(?:=| +)[^ ]*/secrets([/?].*)?$)",
+)
+
 CEO_HARD_DENY: tuple[str, ...] = (
     "write_file(*)",
     "command(ssh)",
@@ -431,6 +440,7 @@ CEO_HARD_DENY: tuple[str, ...] = (
     "command(cp)",
     "command(chmod)",
     *KUBECTL_MUTATING_DENY_RULES,
+    *KUBECTL_SECRET_DENY_RULES,
     "command(herdr server stop)",
     "command(hc exec)",
     "command(hc run)",

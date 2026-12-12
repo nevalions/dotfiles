@@ -11307,7 +11307,7 @@ class TestIntakeAlerting(unittest.TestCase):
     def test_permissions_include_flag_aware_kubectl_allow_and_deny_rules(self) -> None:
         import re
 
-        from lib.controller import KUBECTL_MUTATING_DENY_RULES, KUBECTL_READONLY_ALLOW_RULES
+        from lib.controller import KUBECTL_MUTATING_DENY_RULES, KUBECTL_READONLY_ALLOW_RULES, KUBECTL_SECRET_DENY_RULES, CEO_HARD_DENY
 
         perms = json.loads((PROMPTS_DIR.parent / "permissions.json").read_text(encoding="utf-8"))
         lane_allow = perms["lane"]["allow"]
@@ -11321,7 +11321,9 @@ class TestIntakeAlerting(unittest.TestCase):
             self.assertIn(rule, lane_allow)
         for rule in KUBECTL_MUTATING_DENY_RULES:
             self.assertIn(rule, lane_deny)
+        for rule in KUBECTL_SECRET_DENY_RULES:
             self.assertIn(rule, ceo_deny)
+            self.assertIn(rule, CEO_HARD_DENY)
 
         all_rules = (
             list(KUBECTL_READONLY_ALLOW_RULES)
@@ -11858,6 +11860,7 @@ class TestIntakeAlerting(unittest.TestCase):
             GIT_LANE_HARD_DENY_RULES,
             KUBECTL_MUTATING_DENY_RULES,
             KUBECTL_READONLY_ALLOW_RULES,
+            KUBECTL_SECRET_DENY_RULES,
             LANE_CURL_READONLY_ALLOW_RULES,
             LANE_GIT_CLONE_ALLOW_RULES,
             LANE_HARD_DENY,
@@ -11891,6 +11894,9 @@ class TestIntakeAlerting(unittest.TestCase):
             self.assertIn(rule, lane_allow)
         for rule in KUBECTL_MUTATING_DENY_RULES:
             self.assertIn(rule, lane_deny)
+        for rule in KUBECTL_SECRET_DENY_RULES:
+            self.assertIn(rule, ceo_deny)
+            self.assertIn(rule, CEO_HARD_DENY)
 
         def _check_no_trailing_slash(rules: list[str] | tuple[str, ...], source: str) -> None:
             for rule in rules:
@@ -11919,6 +11925,7 @@ class TestIntakeAlerting(unittest.TestCase):
             ("GIT_CEO_HARD_DENY_RULES", GIT_CEO_HARD_DENY_RULES),
             ("KUBECTL_READONLY_ALLOW_RULES", KUBECTL_READONLY_ALLOW_RULES),
             ("KUBECTL_MUTATING_DENY_RULES", KUBECTL_MUTATING_DENY_RULES),
+            ("KUBECTL_SECRET_DENY_RULES", KUBECTL_SECRET_DENY_RULES),
             ("CEO_HARD_DENY", CEO_HARD_DENY),
             ("LANE_HARD_DENY", LANE_HARD_DENY),
         ):

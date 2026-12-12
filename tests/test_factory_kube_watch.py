@@ -21,19 +21,23 @@ FACTORY_CTL_PATH = DOTFILES_ROOT / "factory" / ".local" / "bin" / "factory-ctl"
 if str(FACTORY_CFG_DIR) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG_DIR))
 
-from lib.beads import BeadIssue  # noqa: E402
+from lib.beads import BeadDetail, BeadIssue  # noqa: E402
 from lib.jev_questions import DEFAULT_ACTIVE_GATES, FactoryJevRouter, load_jevgate  # noqa: E402
 from lib.kube_watch import (  # noqa: E402
     KubeWatchConfig,
     KubeWatcher,
     RenovateRepoTarget,
+    WatchSignal,
+    _format_bead_description,
     classify_semver_delta,
     collect_alertmanager_signals,
     collect_cve_triage_signals,
     collect_renovate_pr_signals,
     evaluate_raw_statuses_strict,
     load_kube_watch_config,
+    parse_alert_fingerprint,
     save_kube_watch_config,
+    verify_kube_alert,
 )
 from lib.ledger import FactoryLedger  # noqa: E402
 from lib.llm_router import FlashRouter, LLMProviderSpec  # noqa: E402
@@ -1050,6 +1054,564 @@ class TestKubeWatcher(unittest.TestCase):
         pulls[0]["head"]["sha"] = "sha-rebased-2"
         r3 = watcher.tick(cfg_override=cfg, force=True, sources=("renovate",))
         self.assertEqual(len(r3["created"]), 1)
+
+    def test_verify_kube_alert_live_firing_and_workload_inspection(self) -> None:
+        cfg = KubeWatchConfig(
+            enabled=True,
+            kube_repo=str(self.kube_repo),
+            clusters=("bay", "vas"),
+            sync_dolt=False,
+        )
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-alert:bay:NewsWriterSourcesSpoiled:news-writer:news-writer",
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] NewsWriterSourcesSpoiled (news-writer/news-writer)",
+            severity="warning",
+            bead_id="kube-bwps",
+            status="open",
+        )
+        kubectl_calls: list[list[str]] = []
+
+        def fake_kubectl(args: list[str]) -> subprocess.CompletedProcess[str]:
+            kubectl_calls.append(list(args))
+            if "--raw" in args:
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout=json.dumps([
+                        {
+                            "labels": {
+                                "alertname": "NewsWriterSourcesSpoiled",
+                                "namespace": "news-writer",
+                                "app": "news-writer",
+                                "severity": "warning",
+                            },
+                            "annotations": {"summary": "NewsWriter sources spoiled"},
+                            "startsAt": "2026-12-12T10:00:00Z",
+                        }
+                    ]),
+                    stderr="",
+                )
+            if "pods" in args:
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout=json.dumps({
+                        "items": [
+                            {
+                                "metadata": {"name": "news-writer-123", "labels": {"app": "news-writer"}},
+                                "spec": {"nodeName": "bay-1", "containers": [{"name": "app", "env": [{"name": "SECRET_KEY", "value": "should_never_leak"}]}]},
+                                "status": {
+                                    "phase": "Running",
+                                    "containerStatuses": [
+                                        {
+                                            "name": "app",
+                                            "ready": False,
+                                            "restartCount": 2,
+                                            "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                                            "lastState": {"terminated": {"reason": "Error", "exitCode": 1}},
+                                        }
+                                    ],
+                                },
+                            }
+                        ]
+                    }),
+                    stderr="",
+                )
+            if "jobs" in args:
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"items": []}), stderr="")
+            if "cronjobs" in args:
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"items": []}), stderr="")
+            if "events" in args:
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout=json.dumps({
+                        "items": [
+                            {
+                                "reason": "BackOff",
+                                "message": "Back-off restarting failed container",
+                                "involvedObject": {"kind": "Pod", "name": "news-writer-123"},
+                                "count": 4,
+                                "lastTimestamp": "2026-12-12T10:05:00Z",
+                            }
+                        ]
+                    }),
+                    stderr="",
+                )
+            if "logs" in args:
+                return subprocess.CompletedProcess(args, 0, stdout="ERR: source feed timeout\n", stderr="")
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="unexpected")
+
+        closed_calls: list[str] = []
+        res = verify_kube_alert(
+            ledger=self.ledger,
+            cfg_override=cfg,
+            issue_id="kube-bwps",
+            tail_lines=999,
+            auto_close=True,
+            kubectl_runner=fake_kubectl,
+            close_bead_fn=lambda _r, iid, **kw: closed_calls.append(iid) or {"ok": True},
+            now_fn=lambda: 1700000000.0,
+        )
+        self.assertTrue(res["verified"])
+        self.assertTrue(res["firing"])
+        self.assertEqual(res["recommended_verdict"], "investigate")
+        self.assertFalse(res["auto_closed"])
+        self.assertEqual(res["auto_close_reason"], "alert_still_firing")
+        self.assertEqual(closed_calls, [])
+        self.assertIsNotNone(res["workload_inspection"])
+        self.assertEqual(len(res["workload_inspection"]["pods"]), 1)
+        self.assertEqual(res["workload_inspection"]["pods"][0]["restarts"], 2)
+        self.assertNotIn("should_never_leak", json.dumps(res))
+        # Verify --tail was clamped to 200 and --previous was fetched.
+        log_cmds = [c for c in kubectl_calls if "logs" in c]
+        self.assertEqual(len(log_cmds), 2)
+        self.assertTrue(all("--tail=200" in c for c in log_cmds))
+        self.assertTrue(any("--previous" in c for c in log_cmds))
+        # Verify zero secrets/configmaps/mutating verbs were invoked.
+        for cmd in kubectl_calls:
+            for forbidden in ("secret", "secrets", "configmap", "exec", "apply", "delete", "patch"):
+                self.assertNotIn(forbidden, cmd)
+
+        # Ad-hoc invocation without issue_id also works.
+        adhoc = verify_kube_alert(
+            cfg_override=cfg,
+            cluster="bay",
+            alertname="NewsWriterSourcesSpoiled",
+            namespace="news-writer",
+            tail_lines=0,
+            kubectl_runner=fake_kubectl,
+            now_fn=lambda: 1700000000.0,
+        )
+        self.assertTrue(adhoc["verified"])
+        self.assertTrue(adhoc["firing"])
+        self.assertTrue(any("--tail=1" in c for c in kubectl_calls if "logs" in c))
+
+    def test_verify_kube_alert_cleared_read_only_and_auto_close(self) -> None:
+        cfg = KubeWatchConfig(enabled=True, kube_repo=str(self.kube_repo), clusters=("bay",), sync_dolt=False)
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-alert:bay:CronJobFailing:media:sync-job",
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] CronJobFailing (media/sync-job)",
+            severity="warning",
+            bead_id="kube-cj1",
+            status="open",
+        )
+        self.ledger.open_alert(
+            "[kube/bay] CronJobFailing (media/sync-job)",
+            body="Bead: kube-cj1 (kube-lvl47)",
+            source="kube_watch",
+            issue_id="kube-cj1",
+            repo="kube-lvl47",
+            repo_path=str(self.kube_repo),
+        )
+        self.ledger.upsert_proactive_proposal(
+            dedupe_key="kube-lvl47:kube-cj1",
+            issue_id="kube-cj1",
+            repo="kube-lvl47",
+            repo_path=str(self.kube_repo),
+            machine="master",
+            title="[kube/bay] CronJobFailing (media/sync-job)",
+        )
+
+        closed_calls: list[tuple[str, str, bool]] = []
+        kubectl_empty = lambda args: subprocess.CompletedProcess(args, 0, stdout="[]", stderr="")
+        bead_open = BeadDetail(
+            id="kube-cj1",
+            title="[kube/bay] CronJobFailing (media/sync-job)",
+            status="open",
+            priority=2,
+            repo="kube-lvl47",
+            repo_path=str(self.kube_repo),
+        )
+
+        # Read-only check (auto_close=False): zero mutations.
+        ro = verify_kube_alert(
+            ledger=self.ledger,
+            cfg_override=cfg,
+            issue_id="kube-cj1",
+            auto_close=False,
+            kubectl_runner=kubectl_empty,
+            get_bead_detail_fn=lambda _r, _id: (bead_open, None),
+            close_bead_fn=lambda _r, iid, **kw: closed_calls.append((iid, kw["reason"], kw["push_dolt"])) or {"ok": True},
+            now_fn=lambda: 1700000100.0,
+        )
+        self.assertTrue(ro["verified"])
+        self.assertFalse(ro["firing"])
+        self.assertEqual(ro["recommended_verdict"], "stale")
+        self.assertFalse(ro["auto_closed"])
+        self.assertIsNone(ro["workload_inspection"])
+        self.assertEqual(closed_calls, [])
+        self.assertEqual(self.ledger.get_kube_watch_item("kube-alert:bay:CronJobFailing:media:sync-job").status, "open")
+        self.assertEqual(len(self.ledger.list_alerts(open_only=True)), 1)
+
+        # Auto-close check: resolves SQLite + closes bead with UTC timestamp & evidence.
+        ac = verify_kube_alert(
+            ledger=self.ledger,
+            cfg_override=cfg,
+            issue_id="kube-cj1",
+            auto_close=True,
+            no_push=True,
+            kubectl_runner=kubectl_empty,
+            get_bead_detail_fn=lambda _r, _id: (bead_open, None),
+            close_bead_fn=lambda _r, iid, **kw: closed_calls.append((iid, kw["reason"], kw["push_dolt"])) or {"ok": True},
+            now_fn=lambda: 1700000100.0,
+        )
+        self.assertTrue(ac["verified"])
+        self.assertFalse(ac["firing"])
+        self.assertTrue(ac["auto_closed"])
+        self.assertEqual(ac["auto_close_reason"], "verified_cleared")
+        self.assertEqual(len(closed_calls), 1)
+        self.assertEqual(closed_calls[0][0], "kube-cj1")
+        self.assertIn(ac["checked_at"], closed_calls[0][1])
+        self.assertFalse(closed_calls[0][2])
+        item = self.ledger.get_kube_watch_item("kube-alert:bay:CronJobFailing:media:sync-job")
+        self.assertEqual(item.status, "resolved")
+        self.assertEqual(item.meta.get("verified_cleared_at"), ac["checked_at"])
+        self.assertEqual(self.ledger.list_alerts(open_only=True), [])
+        self.assertEqual(self.ledger.list_proactive_proposals(status="pending"), [])
+        triage = self.ledger.get_proactive_triage("kube-lvl47:kube-cj1")
+        self.assertIsNotNone(triage)
+        self.assertEqual(triage.verdict, "stale")
+
+    def test_verify_kube_alert_related_firing_and_lane_and_dry_run_guards(self) -> None:
+        cfg = KubeWatchConfig(enabled=True, kube_repo=str(self.kube_repo), clusters=("bay",), sync_dolt=False)
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-alert:bay:StaleFailedPods:media:pod-a",
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] StaleFailedPods (media/pod-a)",
+            severity="warning",
+            bead_id="kube-sfp1",
+            status="open",
+        )
+        # Same alertname + namespace firing on pod-b.
+        related_payload = json.dumps([
+            {"labels": {"alertname": "StaleFailedPods", "namespace": "media", "pod": "pod-b", "severity": "warning"}}
+        ])
+        kubectl_rel = lambda args: subprocess.CompletedProcess(
+            args,
+            0,
+            stdout=related_payload if "--raw" in args else json.dumps({"items": []}),
+            stderr="",
+        )
+        res = verify_kube_alert(
+            ledger=self.ledger,
+            cfg_override=cfg,
+            issue_id="kube-sfp1",
+            auto_close=True,
+            kubectl_runner=kubectl_rel,
+            close_bead_fn=lambda *_a, **_kw: self.fail("should not close"),
+        )
+        self.assertTrue(res["verified"])
+        self.assertFalse(res["firing"])
+        self.assertEqual(len(res["related_firing_alerts"]), 1)
+        self.assertFalse(res["auto_closed"])
+        self.assertEqual(res["auto_close_reason"], "related_alert_still_firing")
+        self.assertEqual(res["recommended_verdict"], "investigate")
+        self.assertIsNotNone(res["workload_inspection"])
+
+        # Dry-run guard when cleared.
+        kubectl_empty = lambda args: subprocess.CompletedProcess(args, 0, stdout="[]", stderr="")
+        dr = verify_kube_alert(
+            ledger=self.ledger,
+            cfg_override=cfg,
+            issue_id="kube-sfp1",
+            auto_close=True,
+            dry_run=True,
+            kubectl_runner=kubectl_empty,
+            close_bead_fn=lambda *_a, **_kw: self.fail("should not close in dry_run"),
+        )
+        self.assertFalse(dr["auto_closed"])
+        self.assertEqual(dr["auto_close_reason"], "dry_run")
+
+        # Active lane guard when cleared.
+        self.ledger.create_lane(
+            lane_id="lane-sfp1",
+            issue_id="kube-sfp1",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            worktree_path=str(self.tmp_dir / "wt"),
+            branch="factory/kube-sfp1",
+            base_branch="master",
+            base_sha="abc123",
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+        )
+        al = verify_kube_alert(
+            ledger=self.ledger,
+            cfg_override=cfg,
+            issue_id="kube-sfp1",
+            auto_close=True,
+            kubectl_runner=kubectl_empty,
+            close_bead_fn=lambda *_a, **_kw: self.fail("should not close with active lane"),
+        )
+        self.assertFalse(al["auto_closed"])
+        self.assertEqual(al["auto_close_reason"], "active_lane_running")
+
+    def test_verify_kube_alert_fail_closed_and_bead_fallback_colon_target(self) -> None:
+        cfg = KubeWatchConfig(enabled=True, kube_repo=str(self.kube_repo), clusters=("bay", "vas"), sync_dolt=False)
+        # Fail-closed on Forbidden.
+        err_res = verify_kube_alert(
+            cfg_override=cfg,
+            cluster="bay",
+            alertname="NewsWriterSourcesSpoiled",
+            auto_close=True,
+            kubectl_runner=lambda args: subprocess.CompletedProcess(args, 1, stdout="", stderr="Error from server (Forbidden)"),
+        )
+        self.assertFalse(err_res["verified"])
+        self.assertIsNone(err_res["firing"])
+        self.assertEqual(err_res["status"], "error")
+        self.assertFalse(err_res["auto_closed"])
+
+        # Unknown cluster rejected fail-closed.
+        unk_res = verify_kube_alert(
+            cfg_override=cfg,
+            cluster="prod-unknown",
+            alertname="NewsWriterSourcesSpoiled",
+        )
+        self.assertFalse(unk_res["verified"])
+        self.assertIn("unknown_cluster", unk_res["error"])
+
+        # Bead fallback with colons in target (instance=192.168.10.13:2381).
+        parsed_fp = parse_alert_fingerprint("kube-alert:bay:EtcdHighCommitDurations:kube-system:192.168.10.13:2381")
+        self.assertIsNotNone(parsed_fp)
+        self.assertEqual(parsed_fp["target"], "192.168.10.13:2381")
+
+        bead = BeadDetail(
+            id="kube-etcd1",
+            title="[kube/bay] EtcdHighCommitDurations (kube-system/192.168.10.13:2381)",
+            description="Source: alertmanager\nCluster: bay\nFingerprint: kube-alert:bay:EtcdHighCommitDurations:kube-system:192.168.10.13:2381\n",
+            status="open",
+            priority=2,
+            repo="kube-lvl47",
+            repo_path=str(self.kube_repo),
+        )
+        fb = verify_kube_alert(
+            cfg_override=cfg,
+            issue_id="kube-etcd1",
+            get_bead_detail_fn=lambda _r, _id: (bead, None),
+            kubectl_runner=lambda args: subprocess.CompletedProcess(
+                args,
+                0,
+                stdout=json.dumps([
+                    {"labels": {"alertname": "EtcdHighCommitDurations", "namespace": "kube-system", "instance": "192.168.10.13:2381"}}
+                ]),
+                stderr="",
+            ),
+        )
+        self.assertTrue(fb["verified"])
+        self.assertTrue(fb["firing"])
+        self.assertEqual(fb["target"], "192.168.10.13:2381")
+
+    def test_cli_kube_watch_verify_and_remote_sync(self) -> None:
+        mod = _load_factory_ctl_module()
+        db_path = self.tmp_dir / "cli.db"
+        cfg_path = self.tmp_dir / "kw.json"
+        save_kube_watch_config(
+            KubeWatchConfig(enabled=True, kube_repo=str(self.kube_repo), clusters=("bay",), sync_dolt=False),
+            config_path=cfg_path,
+        )
+        ledger = FactoryLedger(db_path=db_path)
+        ledger.open_alert("Alert", body="Bead: kube-cli1", source="kube_watch", issue_id="kube-cli1", repo="kube-lvl47")
+        ledger.upsert_proactive_proposal(
+            dedupe_key="kube-lvl47:kube-cli1",
+            issue_id="kube-cli1",
+            repo="kube-lvl47",
+            repo_path=str(self.kube_repo),
+            machine="master",
+            title="Alert",
+        )
+
+        # CLI returns 0 when verified=True, 1 when verified=False.
+        buf = io.StringIO()
+        with mock.patch.object(mod, "verify_kube_alert", return_value={"verified": True, "firing": False}), mock.patch("sys.stdout", buf):
+            rc_ok = mod.main(["--db", str(db_path), "kube-watch", "verify", "kube-cli1", "--config", str(cfg_path), "--json"])
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(json.loads(buf.getvalue())["verified"])
+
+        buf_err = io.StringIO()
+        with mock.patch.object(mod, "verify_kube_alert", return_value={"verified": False, "firing": None}), mock.patch("sys.stdout", buf_err):
+            rc_err = mod.main(["--db", str(db_path), "kube-watch", "verify", "kube-cli1", "--config", str(cfg_path)])
+        self.assertEqual(rc_err, 1)
+
+        # Remote sync must NOT resolve local state when auto_closed is false.
+        mod._sync_local_after_remote_bead_action(
+            ["--db", str(db_path), "kube-watch", "verify", "kube-cli1", "--auto-close"],
+            stdout=json.dumps({"verified": True, "firing": True, "auto_closed": False, "issue_id": "kube-cli1"}),
+        )
+        self.assertEqual(len(ledger.list_alerts(open_only=True)), 1)
+        self.assertEqual(len(ledger.list_proactive_proposals(status="pending")), 1)
+
+        # Remote sync resolves local state when auto_closed is true.
+        mod._sync_local_after_remote_bead_action(
+            ["--db", str(db_path), "kube-watch", "verify", "kube-cli1", "--auto-close"],
+            stdout=json.dumps({"verified": True, "firing": False, "auto_closed": True, "issue_id": "kube-cli1"}),
+        )
+        self.assertEqual(ledger.list_alerts(open_only=True), [])
+        self.assertEqual(ledger.list_proactive_proposals(status="pending"), [])
+
+    def test_tick_verified_clear_metadata_and_opt_in_auto_close(self) -> None:
+        cfg = KubeWatchConfig(
+            enabled=True,
+            kube_repo=str(self.kube_repo),
+            clusters=("bay",),
+            watch_renovate=False,
+            watch_cves=False,
+            use_jev=False,
+            use_flash=False,
+            sync_dolt=False,
+            auto_close_resolved_alerts=True,
+        )
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-alert:bay:WarnAlert:ns:app1",
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] WarnAlert (ns/app1)",
+            severity="warning",
+            bead_id="kube-w1",
+            status="open",
+        )
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-alert:bay:CritAlert:ns:app2",
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] CritAlert (ns/app2)",
+            severity="critical",
+            bead_id="kube-c1",
+            status="open",
+        )
+        open_beads = [
+            BeadIssue(id="kube-w1", title="[kube/bay] WarnAlert (ns/app1)", status="open", priority=2, repo="kube-lvl47", repo_path=str(self.kube_repo)),
+            BeadIssue(id="kube-c1", title="[kube/bay] CritAlert (ns/app2)", status="open", priority=1, repo="kube-lvl47", repo_path=str(self.kube_repo)),
+        ]
+        closed_beads: list[str] = []
+        watcher = KubeWatcher(
+            self.ledger,
+            kubectl_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout="[]", stderr=""),
+            list_open_beads_fn=lambda _r: (list(open_beads), None),
+            close_bead_fn=lambda _r, iid, **kw: closed_beads.append(iid) or {"ok": True},
+            now_fn=lambda: 1700000200.0,
+        )
+        res = watcher.tick(cfg_override=cfg, force=True, sources=("alerts",))
+        self.assertEqual(closed_beads, ["kube-w1"])
+        self.assertEqual([b["bead_id"] for b in res["beads_auto_closed"]], ["kube-w1"])
+        warn_item = self.ledger.get_kube_watch_item("kube-alert:bay:WarnAlert:ns:app1")
+        self.assertIsNotNone(warn_item.meta.get("verified_cleared_at"))
+        self.assertIn("Alertmanager on bay", warn_item.meta.get("verified_cleared_evidence", ""))
+        crit_item = self.ledger.get_kube_watch_item("kube-alert:bay:CritAlert:ns:app2")
+        self.assertIsNotNone(crit_item.meta.get("verified_cleared_at"))
+
+    def test_verify_bead_description_backticks_close_failure_and_empty_stderr(self) -> None:
+        cfg = KubeWatchConfig(enabled=True, kube_repo=str(self.kube_repo), clusters=("bay",), sync_dolt=False)
+        sig = WatchSignal(
+            fingerprint="kube-alert:bay:NewsWriterSourcesSpoiled:news-writer:news-writer",
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] NewsWriterSourcesSpoiled (news-writer/news-writer)",
+            summary="NewsWriter sources spoiled",
+            severity="warning",
+            priority=2,
+            policy_allowlisted=False,
+            force_human=False,
+            deterministic_action="propose",
+            reason="alertmanager:warning",
+        )
+        desc, _acc = _format_bead_description(
+            sig,
+            triage_action="propose",
+            jev_meta=None,
+            flash_text="",
+            flash_model="",
+        )
+        bead = BeadDetail(
+            id="kube-bt1",
+            title=sig.title,
+            description=desc,
+            status="open",
+            priority=2,
+            repo="kube-lvl47",
+            repo_path=str(self.kube_repo),
+            labels=("kube-watch", "alertmanager", "cluster:bay"),
+        )
+
+        # Track item + alert + proposal locally, then simulate close_bead failure -> zero SQLite mutations.
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=sig.fingerprint,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title=sig.title,
+            severity="warning",
+            bead_id="kube-bt1",
+            status="open",
+        )
+        self.ledger.open_alert(sig.title, body="Bead: kube-bt1", source="kube_watch", issue_id="kube-bt1", repo="kube-lvl47")
+        self.ledger.upsert_proactive_proposal(
+            dedupe_key="kube-lvl47:kube-bt1",
+            issue_id="kube-bt1",
+            repo="kube-lvl47",
+            repo_path=str(self.kube_repo),
+            machine="master",
+            title=sig.title,
+        )
+
+        with self.assertRaises(RuntimeError):
+            verify_kube_alert(
+                ledger=self.ledger,
+                cfg_override=cfg,
+                issue_id="kube-bt1",
+                auto_close=True,
+                kubectl_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout="[]", stderr=""),
+                get_bead_detail_fn=lambda _r, _id: (bead, None),
+                close_bead_fn=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("dolt lock failed")),
+            )
+
+        self.assertEqual(self.ledger.get_kube_watch_item(sig.fingerprint).status, "open")
+        self.assertEqual(len(self.ledger.list_alerts(open_only=True)), 1)
+        self.assertEqual(len(self.ledger.list_proactive_proposals(status="pending")), 1)
+        self.assertIsNone(self.ledger.get_proactive_triage("kube-lvl47:kube-bt1"))
+
+        # Verify _format_bead_description backticked Fingerprint/Cluster parse cleanly even without ledger row.
+        empty_ledger = FactoryLedger(db_path=self.tmp_dir / "empty-bt.db")
+        res_bt = verify_kube_alert(
+            ledger=empty_ledger,
+            cfg_override=cfg,
+            issue_id="kube-bt1",
+            get_bead_detail_fn=lambda _r, _id: (bead, None),
+            kubectl_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout="[]", stderr=""),
+        )
+        self.assertTrue(res_bt["verified"])
+        self.assertEqual(res_bt["fingerprint"], sig.fingerprint)
+        self.assertEqual(res_bt["cluster"], "bay")
+
+        # Verify whitespace-only stderr/stdout does not raise IndexError.
+        res_ws = verify_kube_alert(
+            cfg_override=cfg,
+            cluster="bay",
+            alertname="NewsWriterSourcesSpoiled",
+            kubectl_runner=lambda args: subprocess.CompletedProcess(args, 1, stdout="   \n", stderr="\n"),
+        )
+        self.assertFalse(res_ws["verified"])
+        self.assertIn("exit 1", res_ws["error"])
 
 
 if __name__ == "__main__":

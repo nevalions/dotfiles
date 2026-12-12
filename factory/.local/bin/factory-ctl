@@ -115,6 +115,7 @@ from lib.kube_watch import (  # noqa: E402
     discover_default_renovate_repos,
     load_kube_watch_config,
     save_kube_watch_config,
+    verify_kube_alert,
 )
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
@@ -2901,6 +2902,11 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
             use_flash=not bool(args.no_flash) if args.no_flash else existing.use_flash,
             max_beads_per_tick=int(args.max_beads) if args.max_beads is not None else existing.max_beads_per_tick,
             sync_dolt=not bool(args.no_dolt_sync) if args.no_dolt_sync else existing.sync_dolt,
+            auto_close_resolved_alerts=(
+                bool(args.auto_close_resolved_alerts)
+                if getattr(args, "auto_close_resolved_alerts", None) is not None
+                else existing.auto_close_resolved_alerts
+            ),
             flash_providers=existing.flash_providers,
         )
         saved = save_kube_watch_config(cfg, config_path=cfg_path)
@@ -2933,6 +2939,7 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
             use_flash=existing.use_flash,
             max_beads_per_tick=existing.max_beads_per_tick,
             sync_dolt=existing.sync_dolt,
+            auto_close_resolved_alerts=existing.auto_close_resolved_alerts,
             flash_providers=existing.flash_providers,
         )
         saved = save_kube_watch_config(cfg, config_path=cfg_path)
@@ -2965,6 +2972,27 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
         )
         print(json.dumps(res, indent=2))
         return 0
+
+    if action == "verify":
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        res = verify_kube_alert(
+            ledger=ledger,
+            config_path=cfg_path,
+            issue_id=getattr(args, "issue_id", None),
+            cluster=getattr(args, "cluster", None),
+            alertname=getattr(args, "alert", None),
+            namespace=getattr(args, "namespace", None),
+            target=getattr(args, "target", None),
+            label_selector=getattr(args, "label", None),
+            repo_root=getattr(args, "repo", None),
+            inspect=getattr(args, "inspect", None),
+            tail_lines=int(getattr(args, "tail", 40) or 40),
+            auto_close=bool(getattr(args, "auto_close", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            no_push=bool(getattr(args, "no_push", False)),
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("verified") else 1
 
     raise RuntimeError(f"Unknown kube-watch subcommand: {action}")
 
@@ -4101,6 +4129,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_kw_init.add_argument("--no-jev", action="store_true", help="Disable Jev Gates 8/9 evaluation")
     p_kw_init.add_argument("--no-flash", action="store_true", help="Disable FlashRouter enrichment")
     p_kw_init.add_argument("--no-dolt-sync", action="store_true", help="Disable best-effort bd dolt pull/push")
+    kw_ac_grp = p_kw_init.add_mutually_exclusive_group()
+    kw_ac_grp.add_argument("--auto-close-resolved-alerts", action="store_true", dest="auto_close_resolved_alerts", default=None, help="Auto-close non-critical alertmanager beads when cleared in tick()")
+    kw_ac_grp.add_argument("--no-auto-close-resolved-alerts", action="store_false", dest="auto_close_resolved_alerts", help="Keep alertmanager beads open when cleared in tick()")
     p_kw_init.add_argument("--paused", action="store_true", help="Initialize paused")
     p_kw_init.add_argument("--disabled", action="store_true", help="Initialize disabled")
     p_kw_init.add_argument("--config", default=None, help="Override path to kube-watch.json")
@@ -4125,6 +4156,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_kw_rs = kw_sub.add_parser("resume", help="Resume paused kube-watch ticks")
     p_kw_rs.add_argument("--config", default=None, help="Override path to kube-watch.json")
     p_kw_rs.set_defaults(func=cmd_kube_watch)
+
+    p_kw_vf = kw_sub.add_parser("verify", help="Verify live Alertmanager firing state (and optional read-only workload context)")
+    p_kw_vf.add_argument("issue_id", nargs="?", default=None, help="Optional Bead ID to resolve cluster/alert/namespace/target")
+    p_kw_vf.add_argument("--cluster", default=None, help="Cluster kubectl context (e.g. bay, vas)")
+    p_kw_vf.add_argument("--alert", default=None, help="Alertmanager alertname")
+    p_kw_vf.add_argument("--namespace", default=None, help="Kubernetes namespace")
+    p_kw_vf.add_argument("--target", default=None, help="Alert target label")
+    p_kw_vf.add_argument("--label", default=None, help="Optional K8s workload label selector (for workload inspection only)")
+    p_kw_vf.add_argument("--repo", default=None, help="Override kube-lvl47 repo root for bead lookup/close")
+    vf_inspect_grp = p_kw_vf.add_mutually_exclusive_group()
+    vf_inspect_grp.add_argument("--inspect", action="store_true", dest="inspect", default=None, help="Force read-only workload inspection")
+    vf_inspect_grp.add_argument("--no-inspect", action="store_false", dest="inspect", help="Skip workload inspection even when firing")
+    p_kw_vf.add_argument("--tail", type=int, default=40, help="Log tail lines per container (clamped 1..200, default 40)")
+    p_kw_vf.add_argument("--auto-close", action="store_true", help="Auto-close cleared bead and resolve local alert/proposal records")
+    p_kw_vf.add_argument("--dry-run", action="store_true", help="Verify without mutating SQLite or closing beads")
+    p_kw_vf.add_argument("--no-push", action="store_true", help="Skip bd dolt push when closing bead")
+    p_kw_vf.add_argument("--json", action="store_true", help="Output JSON (always JSON; accepted for CLI consistency)")
+    p_kw_vf.add_argument("--config", default=None, help="Override path to kube-watch.json")
+    p_kw_vf.set_defaults(func=cmd_kube_watch)
 
     p_decide = sub.add_parser("decide", help="Interactive, persistent watch TUI, or CLI operator decision UI for pending alerts and NEEDS_USER lanes")
     p_decide.add_argument("target", nargs="?", default=None, help="Optional alert ID or lane ID (omit for interactive picker)")
@@ -4167,8 +4217,8 @@ def _extract_remote_machine(argv: list[str]) -> tuple[str | None, list[str]]:
     return (None, argv)
 
 
-def _sync_local_after_remote_bead_action(argv: list[str]) -> None:
-    """Resolve matching local proposals/alerts after a remote `--on` spawn or bead close succeeds."""
+def _sync_local_after_remote_bead_action(argv: list[str], stdout: str = "") -> None:
+    """Resolve matching local proposals/alerts after a remote `--on` spawn, bead close, or verified auto-close succeeds."""
     if "--dry-run" in argv:
         return
     try:
@@ -4192,6 +4242,16 @@ def _sync_local_after_remote_bead_action(argv: list[str]) -> None:
         issue_id = str(getattr(args, "issue_id", "") or "").strip()
         status = "closed"
         resolved_by = "remote_bead_closed"
+    elif args.cmd == "kube-watch" and getattr(args, "kube_watch_cmd", None) == "verify" and getattr(args, "auto_close", False):
+        try:
+            payload = json.loads(stdout or "{}")
+        except ValueError:
+            return
+        if not isinstance(payload, dict) or payload.get("auto_closed") is not True:
+            return
+        issue_id = str(payload.get("issue_id") or getattr(args, "issue_id", "") or "").strip()
+        status = "closed"
+        resolved_by = "kube_watch_verified_cleared"
     if not issue_id:
         return
     try:
@@ -4202,6 +4262,24 @@ def _sync_local_after_remote_bead_action(argv: list[str]) -> None:
         pass
 
 
+def _strip_leading_global_flags(argv: list[str]) -> list[str]:
+    value_flags = {"--db", "--max-lanes", "--backend"}
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok in value_flags:
+            idx += 2
+            continue
+        if any(tok.startswith(f"{f}=") for f in value_flags):
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        break
+    return argv[idx:]
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     remote_machine, forwarded_argv = _extract_remote_machine(raw_argv)
@@ -4209,9 +4287,23 @@ def main(argv: list[str] | None = None) -> int:
         if not forwarded_argv:
             print("factory-ctl error: --on requires a subcommand", file=sys.stderr)
             return 2
-        proc = run_remote_factory_ctl(remote_machine, forwarded_argv)
+        sub_argv = _strip_leading_global_flags(forwarded_argv)
+        need_capture = (
+            len(sub_argv) >= 2
+            and sub_argv[0] == "kube-watch"
+            and sub_argv[1] == "verify"
+            and "--auto-close" in forwarded_argv
+        )
+        proc = run_remote_factory_ctl(remote_machine, forwarded_argv, capture_output=need_capture)
+        if need_capture:
+            if proc.stdout:
+                sys.stdout.write(proc.stdout)
+                sys.stdout.flush()
+            if proc.stderr:
+                sys.stderr.write(proc.stderr)
+                sys.stderr.flush()
         if proc.returncode == 0:
-            _sync_local_after_remote_bead_action(forwarded_argv)
+            _sync_local_after_remote_bead_action(forwarded_argv, stdout=proc.stdout or "")
         return int(proc.returncode)
     parser = build_parser()
     args = parser.parse_args(raw_argv)

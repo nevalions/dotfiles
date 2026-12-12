@@ -5434,6 +5434,67 @@ class TestMasterFleetPersistence(unittest.TestCase):
         )
         self.assertEqual(plan_after.spawn_actions, ())
 
+    def test_proactive_prompt_and_settings_kube_watch_verify_and_secret_deny(self) -> None:
+        import re
+
+        prompt_text = (FACTORY_CFG_DIR / "prompts" / "proactive.md").read_text(encoding="utf-8")
+        for token in (
+            "kube-watch verify",
+            "factory-ctl --on <node> kube-watch verify <issue_id> --json",
+            "Alertmanager / `kube-watch` Bead Live Verification",
+            "NEVER pass `--auto-close` inside subagents",
+        ):
+            self.assertIn(token, prompt_text)
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "kw-verify-settings.db")
+        ctl = FactoryController(ledger=ledger, herdr=HerdrClient(dry_run=True), dry_run=True)
+        hq_dir = self.tmp_path / "hq-kw"
+        hq_dir.mkdir()
+        settings = json.loads(ctl._write_proactive_settings(hq_dir).read_text(encoding="utf-8"))
+        allow = settings["permissions"]["allow"]
+        deny = settings["permissions"]["deny"]
+
+        self.assertIn("command(factory-ctl kube-watch)", allow)
+        on_patterns = [
+            re.compile(r[len("command(regex:") : -1])
+            for r in allow
+            if r.startswith("command(regex:") and "kube-watch" in r
+        ]
+        self.assertTrue(
+            any(p.match("factory-ctl --on bay-claw kube-watch verify kube-123 --json") for p in on_patterns)
+        )
+
+        def _denied(cmd: str) -> bool:
+            for r in deny:
+                if r.startswith("command(regex:") and r.endswith(")"):
+                    if re.search(r[len("command(regex:") : -1], cmd):
+                        return True
+                elif r.startswith("command(") and r.endswith(")"):
+                    prefix = r[len("command(") : -1]
+                    if cmd == prefix or cmd.startswith(f"{prefix} "):
+                        return True
+            return False
+
+        for blocked in (
+            "kubectl get secret",
+            "kubectl --context bay -n default get secrets",
+            "kubectl --context bay get pods,secrets",
+            "kubectl --context bay describe secret/foo",
+            "kubectl --context bay get --raw /api/v1/namespaces/default/secrets",
+            "kubectl --context bay get -n default secret",
+            "kubectl --context bay get -A secrets",
+            "kubectl --context bay get --raw=/api/v1/namespaces/default/secrets",
+            "kubectl --context bay -n default get --raw /api/v1/namespaces/default/secrets",
+            "kubectl --context bay get secret.v1.core",
+        ):
+            self.assertTrue(_denied(blocked), f"expected secret command to be denied: {blocked}")
+
+        self.assertFalse(
+            _denied(
+                "kubectl --context bay --request-timeout=10s get --raw /api/v1/namespaces/monitoring/services/http:kube-prometheus-stack-alertmanager:9093/proxy/api/v2/alerts?active=true&silenced=false&inhibited=false"
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

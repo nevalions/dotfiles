@@ -8,6 +8,7 @@ while escalating critical cluster/infra/data alerts to the human operator.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 import fnmatch
 import json
 import os
@@ -17,7 +18,7 @@ import subprocess
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from .beads import BeadIssue, create_bead, list_open_beads
+from .beads import BeadDetail, BeadIssue, close_bead, create_bead, get_bead_detail, list_open_beads
 from .forgejo_pr import (
     ForgejoAPIError,
     ForgejoClient,
@@ -27,7 +28,7 @@ from .forgejo_pr import (
 from .jev_questions import FactoryJevRouter
 from .ledger import FactoryLedger, KubeWatchItem, LaneRecord
 from .llm_router import FlashRouter, load_flash_providers_from_config
-from .proactive import DEFAULT_AUTO_SPAWN_LABEL, TERMINAL_LANE_STATUSES
+from .proactive import DEFAULT_AUTO_SPAWN_LABEL, TERMINAL_LANE_STATUSES, canonical_dedupe_key
 from .releases import load_deploy_targets_config
 
 VALID_KUBE_WATCH_MODES: frozenset[str] = frozenset({"propose", "propose_and_renovate", "auto_safe"})
@@ -167,6 +168,7 @@ class KubeWatchConfig:
     use_flash: bool = True
     max_beads_per_tick: int = 5
     sync_dolt: bool = True
+    auto_close_resolved_alerts: bool = False
     flash_providers: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -194,6 +196,7 @@ class KubeWatchConfig:
             "use_flash": self.use_flash,
             "max_beads_per_tick": self.max_beads_per_tick,
             "sync_dolt": self.sync_dolt,
+            "auto_close_resolved_alerts": self.auto_close_resolved_alerts,
             "flash_providers": list(self.flash_providers),
         }
 
@@ -345,6 +348,7 @@ def load_kube_watch_config(
         use_flash=bool(data.get("use_flash", True)),
         max_beads_per_tick=max_beads,
         sync_dolt=bool(data.get("sync_dolt", True)),
+        auto_close_resolved_alerts=bool(data.get("auto_close_resolved_alerts", False)),
         flash_providers=flash_providers,
     )
 
@@ -429,6 +433,40 @@ def _alert_target_label(labels: Mapping[str, Any]) -> str:
     return "cluster"
 
 
+def _kubectl_error_line(proc: subprocess.CompletedProcess[str], *, limit: int = 180) -> str:
+    msg = (proc.stderr or "").strip() or (proc.stdout or "").strip() or f"exit {proc.returncode}"
+    return msg.splitlines()[-1][:limit]
+
+
+def fetch_alertmanager_alerts(
+    cfg: KubeWatchConfig,
+    cluster: str,
+    *,
+    kubectl_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Query Alertmanager v2 active alerts on a single cluster via read-only `kubectl get --raw`."""
+    run = kubectl_runner or (lambda args: _default_cmd_runner(["kubectl", *args], timeout=15.0))
+    raw_path = (
+        f"/api/v1/namespaces/{cfg.alertmanager_namespace}/services/"
+        f"{cfg.alertmanager_service}/proxy/api/v2/alerts"
+        "?active=true&silenced=false&inhibited=false"
+    )
+    args = ["--context", cluster, f"--request-timeout={DEFAULT_KUBECTL_TIMEOUT}", "get", "--raw", raw_path]
+    try:
+        proc = run(args)
+    except Exception as exc:
+        return (None, f"alertmanager:{cluster}:{exc}")
+    if proc.returncode != 0:
+        return (None, f"alertmanager:{cluster}:{_kubectl_error_line(proc, limit=180)}")
+    try:
+        alerts = json.loads(proc.stdout or "[]")
+    except ValueError as exc:
+        return (None, f"alertmanager:{cluster}:invalid JSON ({exc})")
+    if not isinstance(alerts, list):
+        return (None, f"alertmanager:{cluster}:unexpected payload type")
+    return ([dict(a) for a in alerts if isinstance(a, Mapping)], None)
+
+
 def collect_alertmanager_signals(
     cfg: KubeWatchConfig,
     *,
@@ -438,17 +476,11 @@ def collect_alertmanager_signals(
 
     Returns `(signals, ok_clusters, errors)`.
     """
-    run = kubectl_runner or (lambda args: _default_cmd_runner(["kubectl", *args], timeout=15.0))
     kube_root = str(Path(cfg.kube_repo).expanduser().resolve())
     kube_name = Path(kube_root).name
     kube_base_sha = _repo_head_short(kube_root)
     ignored = set(cfg.ignored_alerts)
     critical_human = set(cfg.critical_human_alerts)
-    raw_path = (
-        f"/api/v1/namespaces/{cfg.alertmanager_namespace}/services/"
-        f"{cfg.alertmanager_service}/proxy/api/v2/alerts"
-        "?active=true&silenced=false&inhibited=false"
-    )
 
     signals: list[WatchSignal] = []
     ok_clusters: list[str] = []
@@ -456,29 +488,13 @@ def collect_alertmanager_signals(
     seen_fps: set[str] = set()
 
     for cluster in cfg.clusters:
-        args = ["--context", cluster, f"--request-timeout={DEFAULT_KUBECTL_TIMEOUT}", "get", "--raw", raw_path]
-        try:
-            proc = run(args)
-        except Exception as exc:
-            errors.append(f"alertmanager:{cluster}:{exc}")
-            continue
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1][:180]
-            errors.append(f"alertmanager:{cluster}:{err}")
-            continue
-        try:
-            alerts = json.loads(proc.stdout or "[]")
-        except ValueError as exc:
-            errors.append(f"alertmanager:{cluster}:invalid JSON ({exc})")
-            continue
-        if not isinstance(alerts, list):
-            errors.append(f"alertmanager:{cluster}:unexpected payload type")
+        alerts, err = fetch_alertmanager_alerts(cfg, cluster, kubectl_runner=kubectl_runner)
+        if err is not None or alerts is None:
+            errors.append(err or f"alertmanager:{cluster}:unknown_error")
             continue
 
         ok_clusters.append(cluster)
         for alert in alerts:
-            if not isinstance(alert, Mapping):
-                continue
             labels = alert.get("labels") if isinstance(alert.get("labels"), Mapping) else {}
             annotations = alert.get("annotations") if isinstance(alert.get("annotations"), Mapping) else {}
             alertname = str(labels.get("alertname") or "").strip()
@@ -1145,6 +1161,693 @@ def _best_effort_dolt_sync(repo_root: Path, direction: str) -> None:
         pass
 
 
+_SAFE_KUBE_IDENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_ALERTNAME_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_SAFE_LABEL_SELECTOR_RE = re.compile(r"^[A-Za-z0-9._/,=!()\s-]+$")
+_FINGERPRINT_LINE_RE = re.compile(r"(?mi)^\s*Fingerprint:\s*`?([^\s`]+)`?")
+_CLUSTER_LINE_RE = re.compile(r"(?mi)^\s*Cluster:\s*`?([A-Za-z0-9._-]+)`?")
+_KUBE_TITLE_RE = re.compile(r"^\[kube/([A-Za-z0-9._-]+)\]\s+([A-Za-z0-9_.:-]+)\s*(?:\(([^)]+)\))?")
+
+
+def parse_alert_fingerprint(fingerprint: str) -> dict[str, str] | None:
+    """Parse `kube-alert:<cluster>:<alertname>:<namespace>:<target>` preserving colons in target."""
+    fp = str(fingerprint or "").strip()
+    if not fp.startswith("kube-alert:"):
+        return None
+    parts = fp.split(":", 4)
+    if len(parts) != 5:
+        return None
+    _, cluster, alertname, namespace, target = parts
+    return {
+        "fingerprint": fp,
+        "cluster": cluster.strip(),
+        "alertname": alertname.strip(),
+        "namespace": namespace.strip(),
+        "target": target.strip(),
+    }
+
+
+def parse_alert_metadata_from_bead(bead: BeadIssue | BeadDetail) -> dict[str, str]:
+    """Extract cluster, alertname, namespace, target, and fingerprint from a kube-watch bead."""
+    out: dict[str, str] = {}
+    desc = str(getattr(bead, "description", "") or "")
+    fp_match = _FINGERPRINT_LINE_RE.search(desc)
+    if fp_match:
+        parsed_fp = parse_alert_fingerprint(fp_match.group(1))
+        if parsed_fp:
+            for k, v in parsed_fp.items():
+                if v:
+                    out[k] = v
+
+    if "cluster" not in out:
+        cl_match = _CLUSTER_LINE_RE.search(desc)
+        if cl_match:
+            out["cluster"] = cl_match.group(1).strip()
+
+    if "cluster" not in out:
+        for lbl in getattr(bead, "labels", ()) or ():
+            s = str(lbl or "").strip()
+            if s.startswith("cluster:") and len(s) > len("cluster:"):
+                out["cluster"] = s.split(":", 1)[1].strip()
+                break
+
+    title = str(getattr(bead, "title", "") or "").strip()
+    t_match = _KUBE_TITLE_RE.match(title)
+    if t_match:
+        t_cluster, t_alert, t_paren = t_match.group(1), t_match.group(2), t_match.group(3)
+        if "cluster" not in out and t_cluster:
+            out["cluster"] = t_cluster.strip()
+        if "alertname" not in out and t_alert:
+            out["alertname"] = t_alert.strip()
+        if t_paren:
+            if "/" in t_paren:
+                t_ns, t_target = t_paren.split("/", 1)
+                if "namespace" not in out and t_ns.strip():
+                    out["namespace"] = t_ns.strip()
+                if "target" not in out and t_target.strip():
+                    out["target"] = t_target.strip()
+            elif "target" not in out and t_paren.strip():
+                out["target"] = t_paren.strip()
+
+    return out
+
+
+def _safe_match_tokens(target: str, alert_labels: Mapping[str, Any] | None) -> list[str]:
+    tokens: list[str] = []
+    if target and target.strip().lower() != "cluster":
+        tokens.append(target.strip().lower())
+    if alert_labels:
+        for key in ("pod", "job_name", "cronjob", "app", "deployment", "statefulset", "daemonset"):
+            val = str(alert_labels.get(key) or "").strip().lower()
+            if val and val not in tokens:
+                tokens.append(val)
+    return tokens
+
+
+def _item_matches_tokens(item: Mapping[str, Any], tokens: Sequence[str]) -> bool:
+    if not tokens:
+        return False
+    meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+    name = str(meta.get("name") or "").strip().lower()
+    labels = meta.get("labels") if isinstance(meta.get("labels"), Mapping) else {}
+    owners = meta.get("ownerReferences") if isinstance(meta.get("ownerReferences"), Sequence) else []
+    candidates = [name]
+    for lbl_key in ("app", "app.kubernetes.io/name", "job-name", "batch.kubernetes.io/job-name"):
+        v = str(labels.get(lbl_key) or "").strip().lower()
+        if v:
+            candidates.append(v)
+    for owner in owners:
+        if isinstance(owner, Mapping):
+            oname = str(owner.get("name") or "").strip().lower()
+            if oname:
+                candidates.append(oname)
+    for tok in tokens:
+        for cand in candidates:
+            if cand and (cand == tok or cand.startswith(f"{tok}-") or tok in cand):
+                return True
+    return False
+
+
+def _project_pod_status(item: Mapping[str, Any]) -> dict[str, Any]:
+    meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+    spec = item.get("spec") if isinstance(item.get("spec"), Mapping) else {}
+    status = item.get("status") if isinstance(item.get("status"), Mapping) else {}
+    c_statuses = status.get("containerStatuses") if isinstance(status.get("containerStatuses"), Sequence) else []
+    restarts = 0
+    ready_count = 0
+    waiting_reasons: list[str] = []
+    terminated_reasons: list[str] = []
+    has_last_terminated = False
+    for cs in c_statuses:
+        if not isinstance(cs, Mapping):
+            continue
+        restarts += int(cs.get("restartCount") or 0)
+        if cs.get("ready"):
+            ready_count += 1
+        state = cs.get("state") if isinstance(cs.get("state"), Mapping) else {}
+        waiting = state.get("waiting") if isinstance(state.get("waiting"), Mapping) else {}
+        if waiting.get("reason"):
+            waiting_reasons.append(f"{cs.get('name', '?')}:{waiting.get('reason')}")
+        terminated = state.get("terminated") if isinstance(state.get("terminated"), Mapping) else {}
+        if terminated.get("reason") or terminated.get("exitCode") is not None:
+            terminated_reasons.append(f"{cs.get('name', '?')}:{terminated.get('reason') or 'exit'}:{terminated.get('exitCode')}")
+        last_state = cs.get("lastState") if isinstance(cs.get("lastState"), Mapping) else {}
+        last_term = last_state.get("terminated") if isinstance(last_state.get("terminated"), Mapping) else {}
+        if last_term:
+            has_last_terminated = True
+            if last_term.get("reason") or last_term.get("exitCode") is not None:
+                terminated_reasons.append(f"{cs.get('name', '?')}(prev):{last_term.get('reason') or 'exit'}:{last_term.get('exitCode')}")
+
+    owners = meta.get("ownerReferences") if isinstance(meta.get("ownerReferences"), Sequence) else []
+    owner_str = ""
+    if owners and isinstance(owners[0], Mapping):
+        owner_str = f"{owners[0].get('kind', '')}/{owners[0].get('name', '')}".strip("/")
+
+    return {
+        "name": str(meta.get("name") or ""),
+        "phase": str(status.get("phase") or ""),
+        "ready": f"{ready_count}/{len(c_statuses)}",
+        "restarts": restarts,
+        "node": str(spec.get("nodeName") or ""),
+        "owner": owner_str,
+        "waiting_reasons": waiting_reasons,
+        "terminated_reasons": terminated_reasons,
+        "_has_last_terminated": has_last_terminated,
+        "_unhealthy": (
+            str(status.get("phase") or "") not in ("Running", "Succeeded")
+            or (len(c_statuses) > 0 and ready_count < len(c_statuses))
+            or restarts > 0
+            or bool(waiting_reasons)
+        ),
+    }
+
+
+def _project_job_status(item: Mapping[str, Any]) -> dict[str, Any]:
+    meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+    status = item.get("status") if isinstance(item.get("status"), Mapping) else {}
+    raw_conds = status.get("conditions") if isinstance(status.get("conditions"), Sequence) else []
+    conds = [
+        {
+            "type": str(c.get("type") or ""),
+            "status": str(c.get("status") or ""),
+            "reason": str(c.get("reason") or ""),
+            "message": str(c.get("message") or "")[:240],
+        }
+        for c in raw_conds
+        if isinstance(c, Mapping)
+    ]
+    return {
+        "name": str(meta.get("name") or ""),
+        "active": int(status.get("active") or 0),
+        "succeeded": int(status.get("succeeded") or 0),
+        "failed": int(status.get("failed") or 0),
+        "conditions": conds,
+    }
+
+
+def _project_cronjob_status(item: Mapping[str, Any]) -> dict[str, Any]:
+    meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+    spec = item.get("spec") if isinstance(item.get("spec"), Mapping) else {}
+    status = item.get("status") if isinstance(item.get("status"), Mapping) else {}
+    return {
+        "name": str(meta.get("name") or ""),
+        "schedule": str(spec.get("schedule") or ""),
+        "suspend": bool(spec.get("suspend", False)),
+        "last_schedule_time": str(status.get("lastScheduleTime") or ""),
+        "last_successful_time": str(status.get("lastSuccessfulTime") or ""),
+    }
+
+
+def inspect_kube_workload(
+    cluster: str,
+    namespace: str,
+    *,
+    target: str = "",
+    label_selector: str = "",
+    alert_labels: Mapping[str, Any] | None = None,
+    tail_lines: int = 40,
+    kubectl_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Strictly read-only namespace workload inspection (pods/jobs/cronjobs/warning events/bounded logs)."""
+    clean_ns = str(namespace or "").strip()
+    if not clean_ns or clean_ns.lower() == "cluster":
+        return {
+            "skipped": True,
+            "reason": "cluster_scoped_alert_no_namespace",
+            "read_only": True,
+            "secrets_excluded": True,
+        }
+    clean_cluster = str(cluster or "").strip()
+    if not _SAFE_KUBE_IDENT_RE.match(clean_cluster):
+        return {"skipped": True, "reason": "invalid_cluster", "read_only": True, "secrets_excluded": True}
+    if not _SAFE_KUBE_IDENT_RE.match(clean_ns):
+        return {"skipped": True, "reason": "invalid_namespace", "read_only": True, "secrets_excluded": True}
+    clean_selector = str(label_selector or "").strip()
+    if clean_selector and (not _SAFE_LABEL_SELECTOR_RE.match(clean_selector) or "\n" in clean_selector or "\r" in clean_selector):
+        return {"skipped": True, "reason": "invalid_label_selector", "read_only": True, "secrets_excluded": True}
+
+    clamped_tail = max(1, min(200, int(tail_lines)))
+    run = kubectl_runner or (lambda args: _default_cmd_runner(["kubectl", *args], timeout=15.0))
+    tokens = _safe_match_tokens(target, alert_labels)
+    errors: list[str] = []
+
+    def _get_kind(kind: str, extra: list[str] | None = None) -> list[dict[str, Any]]:
+        args = ["--context", clean_cluster, f"--request-timeout={DEFAULT_KUBECTL_TIMEOUT}", "-n", clean_ns, "get", kind]
+        if extra:
+            args.extend(extra)
+        args.extend(["-o", "json"])
+        try:
+            proc = run(args)
+        except Exception as exc:
+            errors.append(f"{kind}:{exc}")
+            return []
+        if proc.returncode != 0:
+            errors.append(f"{kind}:{_kubectl_error_line(proc, limit=160)}")
+            return []
+        try:
+            payload = json.loads(proc.stdout or "{}")
+        except ValueError as exc:
+            errors.append(f"{kind}:invalid JSON ({exc})")
+            return []
+        items = payload.get("items") if isinstance(payload, Mapping) else None
+        return [dict(it) for it in items if isinstance(it, Mapping)] if isinstance(items, Sequence) else []
+
+    sel_args = ["-l", clean_selector] if clean_selector else None
+    raw_pods = _get_kind("pods", sel_args)
+    raw_jobs = _get_kind("jobs", sel_args)
+    raw_cronjobs = _get_kind("cronjobs", sel_args)
+    raw_events = _get_kind("events", ["--field-selector", "type!=Normal"])
+
+    if clean_selector:
+        matched_pods = raw_pods[:10]
+        matched_jobs = raw_jobs[:10]
+        matched_cronjobs = raw_cronjobs[:10]
+    else:
+        matched_pods = [p for p in raw_pods if _item_matches_tokens(p, tokens)][:10]
+        if not matched_pods:
+            matched_pods = [p for p in raw_pods if _project_pod_status(p)["_unhealthy"]][:10]
+        matched_jobs = [j for j in raw_jobs if _item_matches_tokens(j, tokens)][:10]
+        if not matched_jobs:
+            matched_jobs = [j for j in raw_jobs if int((j.get("status") or {}).get("failed") or 0) > 0 or int((j.get("status") or {}).get("active") or 0) > 0][:10]
+        matched_cronjobs = [cj for cj in raw_cronjobs if _item_matches_tokens(cj, tokens)][:10]
+        if not matched_cronjobs and not tokens:
+            matched_cronjobs = raw_cronjobs[:10]
+
+    pods_out: list[dict[str, Any]] = []
+    pod_log_candidates: list[tuple[str, bool]] = []
+    for p in matched_pods:
+        proj = _project_pod_status(p)
+        has_prev = bool(proj.pop("_has_last_terminated", False) or proj.get("restarts", 0) > 0)
+        proj.pop("_unhealthy", None)
+        pods_out.append(proj)
+        if proj["name"]:
+            pod_log_candidates.append((proj["name"], has_prev))
+
+    jobs_out = [_project_job_status(j) for j in matched_jobs]
+    cronjobs_out = [_project_cronjob_status(cj) for cj in matched_cronjobs]
+
+    events_sorted = sorted(
+        raw_events,
+        key=lambda ev: str(ev.get("lastTimestamp") or ev.get("eventTime") or ""),
+        reverse=True,
+    )
+    if tokens and not clean_selector:
+        tok_events = [
+            ev
+            for ev in events_sorted
+            if any(
+                tok in str((ev.get("involvedObject") or {}).get("name") or "").lower()
+                for tok in tokens
+            )
+        ]
+        if tok_events:
+            events_sorted = tok_events
+    events_out = [
+        {
+            "reason": str(ev.get("reason") or ""),
+            "message": str(ev.get("message") or "")[:300],
+            "involved_object": f"{(ev.get('involvedObject') or {}).get('kind', '')}/{(ev.get('involvedObject') or {}).get('name', '')}".strip("/"),
+            "count": int(ev.get("count") or 1),
+            "last_timestamp": str(ev.get("lastTimestamp") or ev.get("eventTime") or ""),
+        }
+        for ev in events_sorted[:10]
+    ]
+
+    logs_out: list[dict[str, Any]] = []
+    for pod_name, include_prev in pod_log_candidates[:2]:
+        for prev_flag in ([False, True] if include_prev else [False]):
+            log_args = [
+                "--context",
+                clean_cluster,
+                f"--request-timeout={DEFAULT_KUBECTL_TIMEOUT}",
+                "-n",
+                clean_ns,
+                "logs",
+                pod_name,
+                f"--tail={clamped_tail}",
+                "--limit-bytes=16384",
+                "--all-containers=true",
+            ]
+            if prev_flag:
+                log_args.append("--previous")
+            try:
+                proc = run(log_args)
+            except Exception as exc:
+                errors.append(f"logs:{pod_name}:{'prev:' if prev_flag else ''}{exc}")
+                continue
+            if proc.returncode != 0:
+                errors.append(f"logs:{pod_name}:{'prev:' if prev_flag else ''}{_kubectl_error_line(proc, limit=160)}")
+                continue
+            text = (proc.stdout or "")[-4000:]
+            logs_out.append(
+                {
+                    "pod": pod_name,
+                    "previous": prev_flag,
+                    "tail_lines": clamped_tail,
+                    "text": text,
+                }
+            )
+
+    return {
+        "skipped": False,
+        "cluster": clean_cluster,
+        "namespace": clean_ns,
+        "label_selector": clean_selector,
+        "pods": pods_out,
+        "jobs": jobs_out,
+        "cronjobs": cronjobs_out,
+        "warning_events": events_out,
+        "logs": logs_out,
+        "errors": errors,
+        "read_only": True,
+        "secrets_excluded": True,
+    }
+
+
+def verify_kube_alert(
+    *,
+    ledger: FactoryLedger | None = None,
+    config_path: Path | None = None,
+    cfg_override: KubeWatchConfig | None = None,
+    issue_id: str | None = None,
+    cluster: str | None = None,
+    alertname: str | None = None,
+    namespace: str | None = None,
+    target: str | None = None,
+    label_selector: str | None = None,
+    repo_root: str | Path | None = None,
+    inspect: bool | None = None,
+    tail_lines: int = 40,
+    auto_close: bool = False,
+    dry_run: bool = False,
+    no_push: bool = False,
+    kubectl_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+    get_bead_detail_fn: Callable[[str | Path, str], tuple[BeadDetail | None, str | None]] | None = None,
+    close_bead_fn: Callable[..., dict[str, Any]] | None = None,
+    now_fn: Callable[[], float] | None = None,
+) -> dict[str, Any]:
+    """Verify live Alertmanager firing state (and optional read-only workload context) for an alert or bead."""
+    cfg = cfg_override or load_kube_watch_config(config_path=config_path)
+    now_val = float((now_fn or time.time)())
+    checked_at = datetime.fromtimestamp(now_val, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    clean_issue = str(issue_id or "").strip() or None
+    eff_cluster = str(cluster or "").strip()
+    eff_alertname = str(alertname or "").strip()
+    eff_namespace = str(namespace or "").strip()
+    eff_target = str(target or "").strip()
+    eff_selector = str(label_selector or "").strip()
+    eff_repo_root = str(Path(repo_root).expanduser().resolve()) if repo_root else ""
+    eff_fingerprint = ""
+    matched_items: list[KubeWatchItem] = []
+
+    if clean_issue and ledger is not None:
+        matched_items = ledger.get_kube_watch_items_by_bead(clean_issue)
+        if matched_items:
+            preferred = next((it for it in matched_items if it.status == "open"), matched_items[0])
+            if not eff_repo_root and preferred.repo_root:
+                eff_repo_root = preferred.repo_root
+            if not eff_fingerprint and preferred.fingerprint.startswith("kube-alert:"):
+                eff_fingerprint = preferred.fingerprint
+            parsed = parse_alert_fingerprint(preferred.fingerprint)
+            if parsed:
+                if not eff_cluster:
+                    eff_cluster = parsed["cluster"]
+                if not eff_alertname:
+                    eff_alertname = parsed["alertname"]
+                if not eff_namespace:
+                    eff_namespace = parsed["namespace"]
+                if not eff_target:
+                    eff_target = parsed["target"]
+            elif not eff_cluster and preferred.cluster:
+                eff_cluster = preferred.cluster
+
+    if not eff_repo_root:
+        eff_repo_root = str(Path(cfg.kube_repo).expanduser().resolve())
+
+    bead_detail: BeadDetail | None = None
+    bead_err: str | None = None
+    if clean_issue and (not eff_cluster or not eff_alertname or not eff_fingerprint):
+        detail_fn = get_bead_detail_fn or get_bead_detail
+        bead_detail, bead_err = detail_fn(eff_repo_root, clean_issue)
+        if bead_detail is not None:
+            parsed_bead = parse_alert_metadata_from_bead(bead_detail)
+            if not eff_fingerprint and parsed_bead.get("fingerprint"):
+                eff_fingerprint = parsed_bead["fingerprint"]
+            if not eff_cluster and parsed_bead.get("cluster"):
+                eff_cluster = parsed_bead["cluster"]
+            if not eff_alertname and parsed_bead.get("alertname"):
+                eff_alertname = parsed_bead["alertname"]
+            if not eff_namespace and parsed_bead.get("namespace"):
+                eff_namespace = parsed_bead["namespace"]
+            if not eff_target and parsed_bead.get("target"):
+                eff_target = parsed_bead["target"]
+
+    if eff_fingerprint:
+        parsed_eff = parse_alert_fingerprint(eff_fingerprint)
+        if parsed_eff and (
+            (cluster and cluster.strip() != parsed_eff["cluster"])
+            or (alertname and alertname.strip() != parsed_eff["alertname"])
+            or (namespace and namespace.strip() != parsed_eff["namespace"])
+            or (target and target.strip() != parsed_eff["target"])
+        ):
+            eff_fingerprint = ""
+
+    def _fail(err_msg: str) -> dict[str, Any]:
+        return {
+            "status": "error",
+            "verified": False,
+            "firing": None,
+            "auto_closed": False,
+            "auto_close_reason": "",
+            "recommended_verdict": "error",
+            "issue_id": clean_issue,
+            "cluster": eff_cluster,
+            "alertname": eff_alertname,
+            "namespace": eff_namespace,
+            "target": eff_target,
+            "fingerprint": eff_fingerprint,
+            "repo_root": eff_repo_root,
+            "checked_at": checked_at,
+            "checked_at_epoch": now_val,
+            "alertmanager_total_active": None,
+            "matching_alerts": [],
+            "related_firing_alerts": [],
+            "workload_inspection": None,
+            "evidence": err_msg,
+            "error": err_msg,
+            "read_only": True,
+            "secrets_excluded": True,
+        }
+
+    if not eff_cluster or not _SAFE_KUBE_IDENT_RE.match(eff_cluster):
+        extra = f" ({bead_err})" if bead_err else ""
+        return _fail(f"missing_or_invalid_cluster:{eff_cluster or 'none'}{extra}")
+    if cfg.clusters and eff_cluster not in cfg.clusters:
+        return _fail(f"unknown_cluster:{eff_cluster}:allowed={','.join(cfg.clusters)}")
+    if not eff_alertname or not _SAFE_ALERTNAME_RE.match(eff_alertname):
+        return _fail(f"missing_or_invalid_alertname:{eff_alertname or 'none'}")
+    if eff_namespace and not _SAFE_KUBE_IDENT_RE.match(eff_namespace):
+        return _fail(f"invalid_namespace:{eff_namespace}")
+    if eff_selector and (not _SAFE_LABEL_SELECTOR_RE.match(eff_selector) or "\n" in eff_selector or "\r" in eff_selector):
+        return _fail("invalid_label_selector")
+
+    alerts, fetch_err = fetch_alertmanager_alerts(cfg, eff_cluster, kubectl_runner=kubectl_runner)
+    if fetch_err is not None or alerts is None:
+        return _fail(fetch_err or f"alertmanager:{eff_cluster}:unknown_error")
+
+    matching_alerts: list[dict[str, Any]] = []
+    related_firing_alerts: list[dict[str, Any]] = []
+    for raw_alert in alerts:
+        labels = raw_alert.get("labels") if isinstance(raw_alert.get("labels"), Mapping) else {}
+        annotations = raw_alert.get("annotations") if isinstance(raw_alert.get("annotations"), Mapping) else {}
+        a_name = str(labels.get("alertname") or "").strip()
+        if not a_name:
+            continue
+        a_ns = str(labels.get("namespace") or "cluster").strip()
+        a_target = _alert_target_label(labels)
+        a_fp = f"kube-alert:{eff_cluster}:{a_name}:{a_ns}:{a_target}"
+        alert_entry = {
+            "fingerprint": a_fp,
+            "alertname": a_name,
+            "namespace": a_ns,
+            "target": a_target,
+            "severity": str(labels.get("severity") or "warning").strip().lower(),
+            "summary": str(annotations.get("summary") or annotations.get("description") or a_name).strip(),
+            "startsAt": str(raw_alert.get("startsAt") or ""),
+            "labels": dict(labels),
+        }
+
+        if eff_fingerprint:
+            if a_fp == eff_fingerprint:
+                matching_alerts.append(alert_entry)
+            elif a_name == eff_alertname and (not eff_namespace or eff_namespace == "cluster" or a_ns == eff_namespace):
+                related_firing_alerts.append(alert_entry)
+        else:
+            if a_name != eff_alertname:
+                continue
+            if eff_namespace and a_ns != eff_namespace:
+                continue
+            if eff_target and a_target != eff_target:
+                related_firing_alerts.append(alert_entry)
+            else:
+                matching_alerts.append(alert_entry)
+
+    firing = len(matching_alerts) > 0
+    status = "firing" if firing else "cleared"
+    recommended_verdict = "investigate" if (firing or related_firing_alerts) else "stale"
+    should_inspect = inspect if inspect is not None else bool(firing or related_firing_alerts)
+
+    workload_inspection: dict[str, Any] | None = None
+    if should_inspect:
+        inspect_ns = eff_namespace
+        inspect_target = eff_target
+        inspect_labels: Mapping[str, Any] | None = None
+        if matching_alerts:
+            inspect_labels = matching_alerts[0].get("labels")
+            if not inspect_ns:
+                inspect_ns = str(matching_alerts[0].get("namespace") or "")
+            if not inspect_target:
+                inspect_target = str(matching_alerts[0].get("target") or "")
+        elif related_firing_alerts:
+            inspect_labels = related_firing_alerts[0].get("labels")
+            if not inspect_ns:
+                inspect_ns = str(related_firing_alerts[0].get("namespace") or "")
+        workload_inspection = inspect_kube_workload(
+            eff_cluster,
+            inspect_ns,
+            target=inspect_target,
+            label_selector=eff_selector,
+            alert_labels=inspect_labels,
+            tail_lines=tail_lines,
+            kubectl_runner=kubectl_runner,
+        )
+
+    target_desc = eff_fingerprint or f"{eff_alertname}/{eff_namespace or '*'}/{eff_target or '*'}"
+    evidence = (
+        f"Alertmanager on {eff_cluster} checked at {checked_at}: "
+        f"{len(alerts)} active total, {len(matching_alerts)} matching "
+        f"({target_desc}), "
+        f"{len(related_firing_alerts)} related firing"
+    )
+
+    auto_closed = False
+    auto_close_reason = ""
+    if auto_close:
+        if dry_run:
+            auto_close_reason = "dry_run"
+        elif not clean_issue:
+            auto_close_reason = "missing_issue_id"
+        elif firing:
+            auto_close_reason = "alert_still_firing"
+        elif related_firing_alerts:
+            auto_close_reason = "related_alert_still_firing"
+        else:
+            active_lane = False
+            if ledger is not None:
+                for ln in ledger.list_lanes(active_only=False):
+                    if ln.issue_id == clean_issue and ln.status not in TERMINAL_LANE_STATUSES:
+                        active_lane = True
+                        break
+            if active_lane:
+                auto_close_reason = "active_lane_running"
+            else:
+                detail_fn = get_bead_detail_fn or get_bead_detail
+                if bead_detail is None:
+                    bead_detail, _ = detail_fn(eff_repo_root, clean_issue)
+                already_closed = bead_detail is not None and str(bead_detail.status or "").strip().lower() == "closed"
+                if not already_closed:
+                    close_fn = close_bead_fn or close_bead
+                    close_reason = f"Verified cleared on {eff_cluster} at {checked_at}: {evidence}"
+                    try:
+                        close_fn(eff_repo_root, clean_issue, reason=close_reason, push_dolt=not no_push)
+                    except RuntimeError as exc:
+                        if "already closed" not in str(exc).lower():
+                            raise
+
+                meta_update = {
+                    "verified_cleared_at": checked_at,
+                    "verified_cleared_epoch": now_val,
+                    "verified_cleared_evidence": evidence,
+                }
+                repo_name = Path(eff_repo_root).name
+                if ledger is not None:
+                    resolved_fps: set[str] = set()
+                    if eff_fingerprint:
+                        if ledger.mark_kube_watch_resolved(eff_fingerprint, now=now_val, meta_update=meta_update) is not None:
+                            resolved_fps.add(eff_fingerprint)
+                    for item in matched_items:
+                        if item.fingerprint not in resolved_fps and item.status != "resolved":
+                            if ledger.mark_kube_watch_resolved(item.fingerprint, now=now_val, meta_update=meta_update) is not None:
+                                resolved_fps.add(item.fingerprint)
+                        if item.repo_name:
+                            repo_name = item.repo_name
+                    ledger.resolve_alerts(
+                        issue_id=clean_issue,
+                        source="kube_watch",
+                        resolved_by="kube_watch_verified_cleared",
+                        now=now_val,
+                    )
+                    ledger.resolve_proactive_proposals(
+                        issue_id=clean_issue,
+                        status="closed",
+                        verdict="stale",
+                        reason=evidence,
+                        now=now_val,
+                    )
+                    dkey = canonical_dedupe_key("", repo=repo_name, issue_id=clean_issue)
+                    ledger.upsert_proactive_triage(
+                        dedupe_key=dkey,
+                        issue_id=clean_issue,
+                        repo=repo_name,
+                        verdict="stale",
+                        reason=f"verified_cleared:{eff_cluster}:{eff_alertname}",
+                        evidence=evidence,
+                        now=now_val,
+                    )
+                    ledger.record_event(
+                        "kube_watch_verified",
+                        {
+                            "issue_id": clean_issue,
+                            "cluster": eff_cluster,
+                            "alertname": eff_alertname,
+                            "fingerprint": eff_fingerprint,
+                            "firing": False,
+                            "auto_closed": True,
+                            "checked_at": checked_at,
+                            "evidence": evidence,
+                        },
+                    )
+                auto_closed = True
+                auto_close_reason = "verified_cleared"
+
+    return {
+        "status": status,
+        "verified": True,
+        "firing": firing,
+        "auto_closed": auto_closed,
+        "auto_close_reason": auto_close_reason,
+        "recommended_verdict": recommended_verdict,
+        "issue_id": clean_issue,
+        "cluster": eff_cluster,
+        "alertname": eff_alertname,
+        "namespace": eff_namespace,
+        "target": eff_target,
+        "fingerprint": eff_fingerprint,
+        "repo_root": eff_repo_root,
+        "checked_at": checked_at,
+        "checked_at_epoch": now_val,
+        "alertmanager_total_active": len(alerts),
+        "matching_alerts": matching_alerts,
+        "related_firing_alerts": related_firing_alerts,
+        "workload_inspection": workload_inspection,
+        "evidence": evidence,
+        "error": None,
+        "read_only": True,
+        "secrets_excluded": True,
+    }
+
+
 class KubeWatcher:
     """Coordinated cluster/CVE/Renovate watcher integrated into Factory HQ."""
 
@@ -1160,6 +1863,7 @@ class KubeWatcher:
         forgejo_client_factory: Callable[[str], ForgejoClient] | None = None,
         create_bead_fn: Callable[..., BeadIssue] | None = None,
         list_open_beads_fn: Callable[[str | Path], tuple[list[BeadIssue], str | None]] | None = None,
+        close_bead_fn: Callable[..., dict[str, Any]] | None = None,
         notify_human_fn: Callable[[str, str], None] | None = None,
         now_fn: Callable[[], float] | None = None,
     ) -> None:
@@ -1172,6 +1876,7 @@ class KubeWatcher:
         self.forgejo_client_factory = forgejo_client_factory
         self._create_bead = create_bead_fn or create_bead
         self._list_open_beads = list_open_beads_fn or list_open_beads
+        self._close_bead = close_bead_fn or close_bead
         self._notify_human = notify_human_fn
         self._now = now_fn or time.time
         self._last_alert_poll: float = 0.0
@@ -1280,6 +1985,7 @@ class KubeWatcher:
         errors: list[str] = []
         polled_sources: list[str] = []
         ok_alert_clusters: set[str] = set()
+        active_alert_counts_by_cluster: dict[str, int] = {}
         ok_renovate_repos: set[str] = set()
         cve_ok = False
 
@@ -1289,6 +1995,8 @@ class KubeWatcher:
             sigs, ok_c, errs = collect_alertmanager_signals(cfg, kubectl_runner=self.kubectl_runner)
             all_signals.extend(sigs)
             ok_alert_clusters.update(ok_c)
+            for c_name in ok_c:
+                active_alert_counts_by_cluster[c_name] = sum(1 for s in sigs if s.cluster == c_name)
             errors.extend(errs)
 
         if "renovate" in requested and cfg.watch_renovate and (force or now - self._last_renovate_poll >= cfg.renovate_poll_interval_s):
@@ -1567,15 +2275,21 @@ class KubeWatcher:
 
         resolved: list[dict[str, Any]] = []
         alerts_resolved: list[dict[str, Any]] = []
+        beads_auto_closed: list[dict[str, Any]] = []
         if not dry_run:
+            checked_at = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            auto_close_dirty_repos: set[str] = set()
             for item in self.ledger.list_kube_watch_items(status="open"):
                 if item.fingerprint in seen_fingerprints:
                     continue
                 can_resolve = False
+                is_alert_origin = False
                 if item.source_type in ("alertmanager", "version_freshness") and item.cluster in ok_alert_clusters:
                     can_resolve = True
+                    is_alert_origin = True
                 elif item.source_type == "cve_lever" and item.fingerprint.startswith("kube-alert:") and item.cluster in ok_alert_clusters:
                     can_resolve = True
+                    is_alert_origin = True
                 elif item.source_type == "renovate_pr":
                     pr_repo = item.fingerprint.removeprefix("renovate:").split("#", 1)[0]
                     if pr_repo in ok_renovate_repos:
@@ -1584,9 +2298,68 @@ class KubeWatcher:
                     can_resolve = True
 
                 if can_resolve:
-                    marked = self.ledger.mark_kube_watch_resolved(item.fingerprint, now=now)
+                    meta_update: dict[str, Any] | None = None
+                    clear_evidence = ""
+                    if is_alert_origin:
+                        active_cnt = active_alert_counts_by_cluster.get(item.cluster, 0)
+                        clear_evidence = (
+                            f"Alertmanager on {item.cluster} checked at {checked_at}: "
+                            f"{active_cnt} active non-ignored alerts, {item.fingerprint} cleared"
+                        )
+                        meta_update = {
+                            "verified_cleared_at": checked_at,
+                            "verified_cleared_epoch": now,
+                            "verified_cleared_evidence": clear_evidence,
+                        }
+                    marked = self.ledger.mark_kube_watch_resolved(item.fingerprint, now=now, meta_update=meta_update)
                     if marked is not None:
                         resolved.append({"fingerprint": item.fingerprint, "bead_id": item.bead_id})
+                        if (
+                            cfg.auto_close_resolved_alerts
+                            and item.source_type == "alertmanager"
+                            and item.severity != "critical"
+                            and item.bead_id
+                            and item.bead_id not in active_issue_ids
+                            and item.repo_root
+                        ):
+                            _ensure_repo_beads(item.repo_root)
+                            if item.bead_id in open_beads_by_repo.get(item.repo_root, {}):
+                                close_reason = f"Verified cleared on {item.cluster} at {checked_at}: {clear_evidence}"
+                                try:
+                                    self._close_bead(item.repo_root, item.bead_id, reason=close_reason, push_dolt=False)
+                                    auto_close_dirty_repos.add(item.repo_root)
+                                    repo_name = item.repo_name or Path(item.repo_root).name
+                                    dkey = canonical_dedupe_key("", repo=repo_name, issue_id=item.bead_id)
+                                    self.ledger.upsert_proactive_triage(
+                                        dedupe_key=dkey,
+                                        issue_id=item.bead_id,
+                                        repo=repo_name,
+                                        verdict="stale",
+                                        reason=f"verified_cleared:{item.cluster}:{item.fingerprint}",
+                                        evidence=clear_evidence,
+                                        now=now,
+                                    )
+                                    self.ledger.resolve_proactive_proposals(
+                                        issue_id=item.bead_id,
+                                        status="closed",
+                                        verdict="stale",
+                                        reason=clear_evidence,
+                                        now=now,
+                                    )
+                                    beads_auto_closed.append(
+                                        {
+                                            "fingerprint": item.fingerprint,
+                                            "bead_id": item.bead_id,
+                                            "checked_at": checked_at,
+                                            "evidence": clear_evidence,
+                                        }
+                                    )
+                                except Exception as exc:
+                                    errors.append(f"auto_close:{item.bead_id}:{exc}")
+
+            if cfg.sync_dolt and auto_close_dirty_repos:
+                for rpath in sorted(auto_close_dirty_repos):
+                    _best_effort_dolt_sync(Path(rpath), "push")
 
             open_kube_alerts = [
                 a for a in self.ledger.list_alerts(open_only=True) if a.source == "kube_watch"
@@ -1654,5 +2427,6 @@ class KubeWatcher:
             "escalated": escalated,
             "resolved": resolved,
             "alerts_resolved": alerts_resolved,
+            "beads_auto_closed": beads_auto_closed,
             "errors": errors,
         }

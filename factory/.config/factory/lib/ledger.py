@@ -3088,6 +3088,20 @@ class FactoryLedger:
             ).fetchone()
         return self._row_to_kube_watch_item(row) if row is not None else None
 
+    def get_kube_watch_items_by_bead(self, bead_id: str, *, status: str | None = None) -> list[KubeWatchItem]:
+        clauses = ["bead_id = ?"]
+        params: list[Any] = [bead_id]
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = " AND ".join(clauses)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM kube_watch_items WHERE {where} ORDER BY last_seen_at DESC",
+                tuple(params),
+            ).fetchall()
+        return [self._row_to_kube_watch_item(row) for row in rows]
+
     def upsert_kube_watch_item(
         self,
         *,
@@ -3157,17 +3171,47 @@ class FactoryLedger:
         assert row is not None
         return self._row_to_kube_watch_item(row)
 
-    def mark_kube_watch_resolved(self, fingerprint: str, *, now: float | None = None) -> KubeWatchItem | None:
+    def mark_kube_watch_resolved(
+        self,
+        fingerprint: str,
+        *,
+        now: float | None = None,
+        meta_update: Mapping[str, Any] | None = None,
+    ) -> KubeWatchItem | None:
         ts = time.time() if now is None else float(now)
         with self._connect() as conn:
-            cur = conn.execute(
-                """
-                UPDATE kube_watch_items
-                SET status = 'resolved', resolved_at = ?, last_seen_at = ?
-                WHERE fingerprint = ? AND status != 'resolved'
-                """,
-                (ts, ts, fingerprint),
-            )
+            if meta_update:
+                existing = conn.execute(
+                    "SELECT meta_json FROM kube_watch_items WHERE fingerprint = ? AND status != 'resolved'",
+                    (fingerprint,),
+                ).fetchone()
+                if existing is None:
+                    return None
+                try:
+                    merged_meta = json.loads(existing["meta_json"] or "{}")
+                    if not isinstance(merged_meta, dict):
+                        merged_meta = {}
+                except (TypeError, ValueError):
+                    merged_meta = {}
+                merged_meta.update(dict(meta_update))
+                meta_json = json.dumps(merged_meta, sort_keys=True, ensure_ascii=False)
+                cur = conn.execute(
+                    """
+                    UPDATE kube_watch_items
+                    SET status = 'resolved', resolved_at = ?, last_seen_at = ?, meta_json = ?
+                    WHERE fingerprint = ? AND status != 'resolved'
+                    """,
+                    (ts, ts, meta_json, fingerprint),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE kube_watch_items
+                    SET status = 'resolved', resolved_at = ?, last_seen_at = ?
+                    WHERE fingerprint = ? AND status != 'resolved'
+                    """,
+                    (ts, ts, fingerprint),
+                )
             if cur.rowcount == 0:
                 return None
             row = conn.execute(
