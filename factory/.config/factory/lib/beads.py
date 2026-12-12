@@ -760,10 +760,10 @@ def _fingerprint_beads_dir(beads_dir: Path, parts: list[str], prefix: str) -> No
             if not dolt_dir.is_dir():
                 continue
             manifest = dolt_dir / "noms" / "manifest"
-            m_mark = _stat_marker(manifest, content_only_max=4096)
+            m_mark = _stat_marker(manifest, content_only_max=262144)
             if m_mark is not None:
                 parts.append(f"{prefix}{engine}/{child.name}/manifest={m_mark}")
-            state_mark = _stat_marker(dolt_dir / "repo_state.json", content_only_max=8192)
+            state_mark = _stat_marker(dolt_dir / "repo_state.json", content_only_max=65536)
             if state_mark is not None:
                 parts.append(f"{prefix}{engine}/{child.name}/state={state_mark}")
 
