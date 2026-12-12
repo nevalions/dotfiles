@@ -723,22 +723,25 @@ def default_beads_cache_path() -> Path:
     return base / "factory" / "beads-cache.json"
 
 
-def _stat_marker(path: Path, *, read_content_max: int = 0) -> str | None:
+def _stat_marker(path: Path, *, content_only_max: int = 0) -> str | None:
     try:
         st = path.stat()
     except OSError:
         return None
-    if read_content_max > 0 and st.st_size <= read_content_max:
+    if content_only_max > 0 and st.st_size <= content_only_max:
         try:
             digest = hashlib.sha1(path.read_bytes()).hexdigest()[:16]
-            return f"{st.st_mtime_ns}:{st.st_size}:{digest}"
+            return f"{st.st_size}:{digest}"
         except OSError:
             pass
     return f"{st.st_mtime_ns}:{st.st_size}"
 
 
 def _fingerprint_beads_dir(beads_dir: Path, parts: list[str], prefix: str) -> None:
-    for rel in ("last-touched", "issues.jsonl", "beads.db", "beads.db-wal", "beads.db-shm"):
+    lt_mark = _stat_marker(beads_dir / "last-touched", content_only_max=256)
+    if lt_mark is not None:
+        parts.append(f"{prefix}last-touched={lt_mark}")
+    for rel in ("issues.jsonl", "beads.db", "beads.db-wal", "beads.db-shm"):
         mark = _stat_marker(beads_dir / rel)
         if mark is not None:
             parts.append(f"{prefix}{rel}={mark}")
@@ -757,10 +760,10 @@ def _fingerprint_beads_dir(beads_dir: Path, parts: list[str], prefix: str) -> No
             if not dolt_dir.is_dir():
                 continue
             manifest = dolt_dir / "noms" / "manifest"
-            m_mark = _stat_marker(manifest, read_content_max=4096)
+            m_mark = _stat_marker(manifest, content_only_max=4096)
             if m_mark is not None:
                 parts.append(f"{prefix}{engine}/{child.name}/manifest={m_mark}")
-            state_mark = _stat_marker(dolt_dir / "repo_state.json")
+            state_mark = _stat_marker(dolt_dir / "repo_state.json", content_only_max=8192)
             if state_mark is not None:
                 parts.append(f"{prefix}{engine}/{child.name}/state={state_mark}")
 

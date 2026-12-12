@@ -927,6 +927,13 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
             self.assertEqual(snap1["issues"][0].id, "b-1")
             self.assertEqual(snap2["issues"][0].id, "b-1")
 
+            # Read-only Dolt open rewrites manifest with identical bytes + newer mtime -> must still hit cache!
+            os.utime(manifest, (time.time() + 10.0, time.time() + 10.0))
+            self.assertEqual(repo_beads_fingerprint(repo), fp1)
+            snap2b = collect_local_beads([repo], use_cache=True, cache_path=cache_file)
+            self.assertEqual(call_count, 1)
+            self.assertEqual(snap2b["issues"][0].id, "b-1")
+
             manifest.write_text("v2-changed", encoding="utf-8")
             fp2 = repo_beads_fingerprint(repo)
             self.assertNotEqual(fp1, fp2)
