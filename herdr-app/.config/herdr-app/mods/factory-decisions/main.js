@@ -201,7 +201,7 @@ export default class FactoryDecisions extends View {
       for (;;) {
         const cmd = await nextCommand();
         if (cmd === "focus") this.focus.focus();
-        else if (cmd === "refresh") this.refresh(cx);
+        else if (cmd === "refresh") this.refresh(cx, { fresh: true });
         cx.notify();
       }
     });
@@ -222,13 +222,15 @@ export default class FactoryDecisions extends View {
     return hq ? ["--on", hq, ...subArgs] : subArgs;
   }
 
-  refresh(cx) {
+  refresh(cx, { fresh = false } = {}) {
     if (this.loading) return;
     this.loading = true;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await exec(this.command(), ["hq-snapshot", "--no-beads", "--no-stats", "--no-skills", "--no-sync-tokens", "--active-only"], {
+        const args = ["hq-snapshot", "--no-beads", "--no-stats", "--no-skills", "--no-sync-tokens", "--active-only"];
+        args.push(fresh ? "--fresh" : "--cached");
+        const r = await exec(this.command(), args, {
           on: this.machine(),
           timeout: 30000,
         });
@@ -354,7 +356,7 @@ export default class FactoryDecisions extends View {
       } finally {
         this.busyAction = null;
         cx.notify();
-        this.refresh(cx);
+        this.refresh(cx, { fresh: true });
       }
     });
   }
@@ -402,7 +404,7 @@ export default class FactoryDecisions extends View {
       } finally {
         this.busyAction = null;
         cx.notify();
-        this.refresh(cx);
+        this.refresh(cx, { fresh: true });
       }
     });
   }
@@ -447,7 +449,7 @@ export default class FactoryDecisions extends View {
       return;
     }
     if (key === "r") {
-      this.refresh(cx);
+      this.refresh(cx, { fresh: true });
       cx.stop_propagation();
     }
   }
@@ -526,7 +528,7 @@ export default class FactoryDecisions extends View {
           .child(div().text_size(11).text_color(t.dim).child(this.loading ? "syncing…" : this.lastOk ? `updated ${fmtAgo(this.lastOk / 1000)} ago` : ""))
           .child(this.button(t, "fd-cli", "CLI Session", { tone: c.teal, onClick: () => this.openCliSession() }))
           .child(this.button(t, "fd-hq", "Factory HQ", { tone: c.violet, onClick: () => run("mod.open", { name: "factory-hq" }) }))
-          .child(this.button(t, "fd-refresh", "Refresh", { onClick: (_e, cx) => this.refresh(cx), disabled: this.loading })),
+          .child(this.button(t, "fd-refresh", "Refresh", { onClick: (_e, cx) => this.refresh(cx, { fresh: true }), disabled: this.loading })),
       )
       .when(Boolean(this.error), (el) =>
         el.child(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import curses
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
@@ -2620,6 +2621,7 @@ def run_hq_tui(
     agent_statuses_fn: Callable[[], dict[str, str]] | None = None,
     ceo_status_fn: Callable[[], tuple[bool, str]] | None = None,
     fleet_snapshots_fn: Callable[[], list[RemoteHostSnapshot]] | None = None,
+    fleet_snapshots_for_tab_fn: Callable[[str, bool], Sequence[RemoteHostSnapshot]] | None = None,
     remote_release_action_fn: Callable[[str, str, str], str] | None = None,
     remote_alert_action_fn: Callable[[str, str, str], str] | None = None,
     decision_action_fn: Callable[[str | None, str | None, str | None, str], dict[str, Any]] | None = None,
@@ -2775,7 +2777,7 @@ def run_hq_tui(
                     except Exception:
                         pass
             try:
-                events = ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS)[-EVENT_FEED_LIMIT:]
+                events = ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS, limit=EVENT_FEED_LIMIT)
             except Exception:
                 events = []
             try:
@@ -2954,14 +2956,6 @@ def run_hq_tui(
                                 state.status_message = f"HQ sync error: {exc}"
                         last_full_refresh = time.monotonic()
                         continue
-                    watch_ctx: dict[str, Any] = {}
-                    if watch_tick_fn is not None:
-                        try:
-                            tick_res = watch_tick_fn()
-                            if isinstance(tick_res, dict):
-                                watch_ctx = tick_res
-                        except Exception:
-                            watch_ctx = {}
                     tab_wants_beads = active_tab_now in ("beads", "dash")
                     need_beads = tab_wants_beads and (
                         beads_interval is None
@@ -2971,11 +2965,58 @@ def run_hq_tui(
                     )
                     need_stats = active_tab_now in ("dash", "stats", "graphs")
                     need_skills = active_tab_now == "skills"
-                    if collect_beads_fn is not None and need_beads:
+                    has_remote_fleet = fleet_snapshots_for_tab_fn is not None or fleet_snapshots_fn is not None
+                    if (
+                        last_full_refresh == 0.0
+                        and ledger_factory is not None
+                        and ((collect_beads_fn is not None and need_beads) or has_remote_fleet)
+                    ):
                         try:
-                            snap = collect_beads_fn()
+                            f_statuses = _load_agent_statuses()
+                            f_ceo = _load_ceo_status()
+                            f_lanes, f_wlock, f_wqueue, f_gates, f_stats, f_rels, f_prog, f_evs, f_sk, f_alerts, f_props = _load_ledger_and_stats(
+                                since_spec,
+                                skills_source,
+                                include_stats=need_stats,
+                                include_skills=need_skills,
+                            )
+                            with state_lock:
+                                state.lanes = f_lanes
+                                state.releases = f_rels
+                                state.wiki_lock = f_wlock
+                                state.wiki_queue = f_wqueue
+                                state.active_gates = f_gates
+                                state.lane_progress = f_prog
+                                state.recent_events = f_evs
+                                state.open_alerts = f_alerts
+                                state.proactive_proposals = f_props
+                                if f_stats is not None:
+                                    state.stats_report = f_stats
+                                if f_sk is not None:
+                                    state.skills_report = f_sk
+                                if f_statuses is not None:
+                                    state.agent_statuses = f_statuses
+                                if f_ceo is not None:
+                                    state.ceo_blocked, state.ceo_detail = f_ceo
+                                sync_lanes_selection(state)
+                                sync_releases_selection(state)
+                        except Exception:
+                            pass
+
+                    watch_ctx: dict[str, Any] = {}
+                    if watch_tick_fn is not None:
+                        try:
+                            tick_res = watch_tick_fn()
+                            if isinstance(tick_res, dict):
+                                watch_ctx = tick_res
+                        except Exception:
+                            watch_ctx = {}
+
+                    def _run_beads_fetch() -> dict[str, Any]:
+                        try:
+                            return collect_beads_fn()  # type: ignore[misc]
                         except Exception as exc:
-                            snap = {
+                            return {
                                 "repos_scanned": 0,
                                 "repos_with_beads": 0,
                                 "repo_paths": [],
@@ -2983,19 +3024,47 @@ def run_hq_tui(
                                 "status_counts": {},
                                 "errors": {"beads": str(exc)},
                             }
+
+                    def _run_fleet_fetch() -> list[RemoteHostSnapshot]:
+                        try:
+                            if fleet_snapshots_for_tab_fn is not None:
+                                return list(fleet_snapshots_for_tab_fn(active_tab_now, manual_refresh) or [])
+                            if fleet_snapshots_fn is not None:
+                                return list(fleet_snapshots_fn() or [])
+                        except Exception:
+                            return []
+                        return []
+
+                    use_watch_fleet = (
+                        "fleet_snapshots" in watch_ctx
+                        and watch_ctx["fleet_snapshots"] is not None
+                        and active_tab_now not in ("dash", "beads", "stats", "graphs", "skills")
+                    )
+                    want_fleet_call = (not use_watch_fleet) and (fleet_snapshots_for_tab_fn is not None or fleet_snapshots_fn is not None)
+                    want_beads_call = collect_beads_fn is not None and need_beads
+
+                    if want_beads_call and want_fleet_call:
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            b_fut = pool.submit(_run_beads_fetch)
+                            f_fut = pool.submit(_run_fleet_fetch)
+                            snap = b_fut.result()
+                            fleet_snaps = f_fut.result()
                         last_beads_snap = dict(snap)
                         last_beads_refresh = time.monotonic()
-                    elif collect_beads_fn is not None:
-                        snap = dict(last_beads_snap)
                     else:
-                        snap = _empty_beads_snapshot()
-                    fleet_snaps: list[RemoteHostSnapshot] = []
-                    if "fleet_snapshots" in watch_ctx and watch_ctx["fleet_snapshots"] is not None:
-                        fleet_snaps = list(watch_ctx["fleet_snapshots"])
-                    elif fleet_snapshots_fn is not None:
-                        try:
-                            fleet_snaps = list(fleet_snapshots_fn() or [])
-                        except Exception:
+                        if want_beads_call:
+                            snap = _run_beads_fetch()
+                            last_beads_snap = dict(snap)
+                            last_beads_refresh = time.monotonic()
+                        elif collect_beads_fn is not None:
+                            snap = dict(last_beads_snap)
+                        else:
+                            snap = _empty_beads_snapshot()
+                        if use_watch_fleet:
+                            fleet_snaps = list(watch_ctx["fleet_snapshots"])
+                        elif want_fleet_call:
+                            fleet_snaps = _run_fleet_fetch()
+                        else:
                             fleet_snaps = []
                     last_fleet_snaps = fleet_snaps
                     if fleet_snaps:
@@ -3223,19 +3292,33 @@ def run_hq_tui(
                 with state_lock:
                     prev_tab = state.active_tab
                     should_quit, actions = handle_key(state, ch, page_size=max(1, height - 6))
+                    tab_changed = state.active_tab != prev_tab
                     switched_to_unloaded_beads = (
-                        state.active_tab != prev_tab
+                        tab_changed
                         and state.active_tab in ("beads", "dash")
                         and int(state.beads_snapshot.get("repos_scanned") or 0) == 0
+                    )
+                    switched_to_unloaded_stats = (
+                        tab_changed
+                        and state.active_tab in ("stats", "graphs", "dash")
+                        and state.stats_report is None
+                    )
+                    switched_to_unloaded_skills = (
+                        tab_changed
+                        and state.active_tab == "skills"
+                        and state.skills_report is None
                     )
                 if should_quit:
                     result_holder[0] = "quit"
                     break
                 if "refresh" in actions or switched_to_unloaded_beads:
                     force_refresh.set()
-                if "reload_stats" in actions:
-                    force_stats.set()
-                if actions or switched_to_unloaded_beads:
+                if "reload_stats" in actions or switched_to_unloaded_stats or switched_to_unloaded_skills:
+                    if fleet_snapshots_for_tab_fn is not None and (switched_to_unloaded_stats or switched_to_unloaded_skills):
+                        force_refresh.set()
+                    else:
+                        force_stats.set()
+                if actions or switched_to_unloaded_beads or switched_to_unloaded_stats or switched_to_unloaded_skills:
                     worker_wake.set()
         finally:
             stop_event.set()

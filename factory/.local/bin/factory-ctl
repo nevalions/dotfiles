@@ -637,6 +637,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                         sync_incremental_skills(ctl.ledger, agy_brain_dir=DEFAULT_AGY_BRAIN_DIR, herdr_agents=agents)
                     except Exception:
                         pass
+                    try:
+                        collect_local_beads(_resolve_beads_watch_repos(args))
+                    except Exception:
+                        pass
             try:
                 statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend)
                 ceo_status = (ceo_blocked, ceo_detail)
@@ -665,6 +669,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 agent_statuses_fn=hooks["agent_statuses_fn"],
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
+                fleet_snapshots_for_tab_fn=hooks["fleet_snapshots_for_tab_fn"],
                 remote_release_action_fn=hooks["remote_release_action_fn"],
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
                 decision_action_fn=hooks["decision_action_fn"],
@@ -810,8 +815,29 @@ def _make_hq_tui_hooks(
         return collect_fleet_snapshots(
             cur_cfg,
             include_beads=fleet_include_beads,
+            include_labeled=False,
             include_tokens=fleet_include_tokens,
             include_skills=fleet_include_skills,
+            max_cache_age_s=25.0,
+        )
+
+    def _poll_fleet_for_tab(tab: str, fresh: bool = False) -> list:
+        cur_cfg = load_fleet_config()
+        if not cur_cfg.is_master():
+            return []
+        want_beads = tab in ("dash", "beads")
+        want_tokens = tab in ("dash", "stats", "graphs")
+        want_skills = tab == "skills"
+        return collect_fleet_snapshots(
+            cur_cfg,
+            include_beads=want_beads,
+            include_labeled=False,
+            include_tokens=want_tokens,
+            include_skills=want_skills,
+            max_cache_age_s=None if fresh else 25.0,
+            beads_cache_age_s=None if fresh else 60.0,
+            tokens_cache_age_s=None if fresh else 60.0,
+            skills_cache_age_s=None if fresh else 120.0,
         )
 
     def _fetch_bead_detail(repo_path: str, issue_id: str):
@@ -847,6 +873,7 @@ def _make_hq_tui_hooks(
         "agent_statuses_fn": _poll_agent_statuses,
         "ceo_status_fn": lambda: last_ceo_status["val"],
         "fleet_snapshots_fn": _poll_fleet if fleet_cfg.is_master() else None,
+        "fleet_snapshots_for_tab_fn": _poll_fleet_for_tab if fleet_cfg.is_master() else None,
         "remote_release_action_fn": _remote_release_action if fleet_cfg.is_master() else None,
         "remote_alert_action_fn": _remote_alert_action if fleet_cfg.is_master() else None,
         "decision_action_fn": _decision_action,
@@ -945,6 +972,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 agent_statuses_fn=hooks["agent_statuses_fn"],
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
+                fleet_snapshots_for_tab_fn=hooks["fleet_snapshots_for_tab_fn"],
                 remote_release_action_fn=hooks["remote_release_action_fn"],
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
                 decision_action_fn=hooks["decision_action_fn"],
@@ -1027,6 +1055,10 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
             remote_argv.append("--no-agents")
         if args.active_only:
             remote_argv.append("--active-only")
+        if getattr(args, "cached", False):
+            remote_argv.append("--cached")
+        if getattr(args, "fresh", False):
+            remote_argv.append("--fresh")
         if args.sync_tokens is True:
             remote_argv.append("--sync-tokens")
         elif args.sync_tokens is False:
@@ -1089,14 +1121,22 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
             extra_skill_evaluations=extra_skill_evaluations or None,
         )
 
+    use_cache = bool(getattr(args, "cached", False)) and not bool(getattr(args, "fresh", False))
+    fresh_mode = bool(getattr(args, "fresh", False))
+
     fleet_snaps_fn = (
         (
             lambda: collect_fleet_snapshots(
                 fleet_cfg,
                 include_beads=not bool(args.no_beads),
+                include_labeled=False,
                 include_tokens=not bool(args.no_stats),
                 include_skills=not bool(args.no_skills),
                 active_only_lanes=bool(args.active_only),
+                max_cache_age_s=25.0 if use_cache else None,
+                beads_cache_age_s=60.0 if use_cache else None,
+                tokens_cache_age_s=60.0 if use_cache else None,
+                skills_cache_age_s=120.0 if use_cache else None,
             )
         )
         if (fleet_cfg.is_master() and not local_only)
@@ -1138,7 +1178,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         }
 
     snapshot = collect_hq_snapshot(
-        beads_fn=None if args.no_beads else (lambda: collect_local_beads(_resolve_beads_watch_repos(args))),
+        beads_fn=None if args.no_beads else (lambda: collect_local_beads(_resolve_beads_watch_repos(args), use_cache=not fresh_mode)),
         ledger=ledger,
         since=args.since,
         stats_with_fleet_fn=None if args.no_stats else _stats_with_fleet,
@@ -1742,6 +1782,7 @@ def _run_report_view(
                 agent_statuses_fn=hooks["agent_statuses_fn"],
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
+                fleet_snapshots_for_tab_fn=hooks["fleet_snapshots_for_tab_fn"],
                 remote_release_action_fn=hooks["remote_release_action_fn"],
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
                 decision_action_fn=hooks["decision_action_fn"],
@@ -2397,15 +2438,17 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                     statuses[str(agent["pane_id"])] = str(st)
         include_tokens = not bool(getattr(args, "no_tokens", False))
         include_skills = not bool(getattr(args, "no_skills", False))
+        include_labeled = not bool(getattr(args, "no_labeled", False))
         active_only_lanes = bool(getattr(args, "active_only", False))
-        if include_tokens:
+        run_sync = bool(getattr(args, "sync", False))
+        if run_sync and include_tokens:
             sync_incremental_tokens(
                 ctl.ledger,
                 calibration_log=DEFAULT_CALIBRATION_LOG,
                 agy_brain_dir=ctl.agy_brain_dir,
                 herdr_agents=herdr_agents,
             )
-        if include_skills:
+        if run_sync and include_skills:
             sync_incremental_skills(
                 ctl.ledger,
                 agy_brain_dir=ctl.agy_brain_dir,
@@ -2418,6 +2461,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             agent_statuses=statuses,
             pending_ceo_packets=pending_packets,
             include_beads=not bool(args.no_beads),
+            include_labeled=include_labeled,
             include_tokens=include_tokens,
             include_skills=include_skills,
             active_only_lanes=active_only_lanes,
@@ -2975,7 +3019,7 @@ def _run_decide_watch(args: argparse.Namespace) -> int:
         def _remote_snapshot() -> dict[str, Any]:
             return run_remote_factory_json(
                 master,
-                ["hq-snapshot", "--no-beads", "--no-stats", "--no-skills", "--no-sync-tokens", "--active-only"],
+                ["hq-snapshot", "--no-beads", "--no-stats", "--no-skills", "--no-sync-tokens", "--active-only", "--cached"],
                 timeout_s=timeout_s,
             )
 
@@ -3031,6 +3075,7 @@ def _run_decide_watch(args: argparse.Namespace) -> int:
             include_tokens=False,
             include_skills=False,
             active_only_lanes=True,
+            max_cache_age_s=10.0,
         )
 
     def _remote_alert(machine: str, verb: str, raw_alert_id: str) -> str:
@@ -3434,6 +3479,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hs.add_argument("--no-skills", action="store_true", help="Skip the Skills report")
     p_hs.add_argument("--no-agents", action="store_true", help="Skip Herdr agent status polling")
     p_hs.add_argument("--active-only", action="store_true", help="Omit CLEANED/CANCELLED lanes from snapshot")
+    p_hs.add_argument("--cached", action="store_true", help="Use daemon-maintained fleet cache when fresh (fast)")
+    p_hs.add_argument("--fresh", action="store_true", help="Bypass local beads and fleet caches for a full live scan")
     p_hs.add_argument("--sync-tokens", dest="sync_tokens", action="store_true", default=None, help="Sync all AGY/Jev tokens before reporting (slower)")
     p_hs.add_argument("--no-sync-tokens", dest="sync_tokens", action="store_false", help="Skip syncing AGY/Jev tokens")
     p_hs.add_argument("--local", action="store_true", help="Build snapshot strictly from this host (skip fleet federation/master proxy)")
@@ -3898,9 +3945,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_sn = fl_sub.add_parser("snapshot", help="Emit JSON snapshot of this host for Master HQ federation")
     p_fl_sn.add_argument("--json", action="store_true", default=True)
     p_fl_sn.add_argument("--no-beads", action="store_true", help="Omit local beads scan")
+    p_fl_sn.add_argument("--no-labeled", action="store_true", help="Omit per-repo auto-factory label scan")
     p_fl_sn.add_argument("--no-skills", action="store_true", help="Omit local skill telemetry")
     p_fl_sn.add_argument("--no-tokens", action="store_true", help="Omit token usage telemetry")
     p_fl_sn.add_argument("--active-only", action="store_true", help="Only include non-terminal lanes")
+    p_fl_sn.add_argument("--sync", action="store_true", help="Run incremental token/skill sync before emitting snapshot")
     p_fl_sn.add_argument("--config", default=None, help="Override path to fleet.json")
     p_fl_sn.set_defaults(func=cmd_fleet)
 

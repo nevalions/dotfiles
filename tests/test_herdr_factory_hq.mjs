@@ -197,7 +197,8 @@ for (const [name, snap] of Object.entries(snapshots)) {
     const { view, cx, sink } = await boot(snap, { spaces: [{ id: "sp-demo-1", tabs: [] }], panes: [{ pane: "pb-demo-1", tab: "t", status: "working", cwd: "/w/demo-1" }] });
     assert.ok(view.data, "snapshot loaded");
     assert.equal(view.error, null);
-    assert.deepEqual(sink.execs[0].args, ["hq-snapshot", "--since", "all", "--no-sync-tokens"]);
+    assert.deepEqual(sink.execs[0].args, ["hq-snapshot", "--since", "all", "--no-sync-tokens", "--no-beads", "--no-stats", "--no-skills", "--cached"]);
+    assert.deepEqual(sink.execs[1].args, ["hq-snapshot", "--since", "all", "--no-sync-tokens", "--no-skills", "--cached"]);
     for (const tab of TABS) {
       view.tab = tab;
       view.expanded = new Set();
@@ -245,7 +246,8 @@ test("remote machine and custom command props are honoured", async () => {
   const { sink } = await boot(SNAPSHOT, { props: { machine: "bay" } });
   assert.equal(sink.execs[0].cmd, "factory-ctl");
   assert.equal(sink.execs[0].opts.on, "bay");
-  assert.deepEqual(sink.execs[0].args, ["hq-snapshot", "--since", "all", "--no-sync-tokens"]);
+  assert.deepEqual(sink.execs[0].args, ["hq-snapshot", "--since", "all", "--no-sync-tokens", "--no-beads", "--no-stats", "--no-skills", "--cached"]);
+  assert.deepEqual(sink.execs[1].args, ["hq-snapshot", "--since", "all", "--no-sync-tokens", "--no-skills", "--cached"]);
   const custom = await boot(SNAPSHOT, { props: { command: "/opt/fctl" } });
   assert.equal(custom.sink.execs[0].cmd, "/opt/fctl");
   assert.ok(custom.sink.execs[0].args.includes("--no-sync-tokens"), "GUI polling never syncs tokens");
@@ -765,4 +767,37 @@ test("standalone factory-decisions mod renders, submits decisions, and selects f
   await h.settle();
   const decExec = h.sink.execs.find((e) => e.args.includes("decide"));
   assert.deepEqual(decExec.args, ["--on", "bay-claw", "decide", "alert-solo-1", "--json", "--option", "1"]);
+});
+
+test("factory-hq uses two-phase paint, lazy tab-scoped merging, since-only reload, and fresh manual refresh", async () => {
+  const { view, cx, sink, settle } = await boot(SNAPSHOT, { props: { tab: "lanes" } });
+  assert.equal(sink.execs.length, 1, "lightweight tab loads in a single fast call");
+  assert.deepEqual(sink.execs[0].args, ["hq-snapshot", "--since", "all", "--no-sync-tokens", "--no-beads", "--no-stats", "--no-skills", "--cached"]);
+
+  sink.execs.length = 0;
+  view.setTab("skills", cx);
+  await settle();
+  assert.equal(sink.execs.length, 1);
+  assert.deepEqual(sink.execs[0].args, ["hq-snapshot", "--since", "all", "--no-sync-tokens", "--no-beads", "--no-stats", "--cached"]);
+
+  sink.execs.length = 0;
+  view.setTab("beads", cx);
+  await settle();
+  assert.equal(sink.execs.length, 1);
+  assert.deepEqual(sink.execs[0].args, ["hq-snapshot", "--since", "all", "--no-sync-tokens", "--no-stats", "--no-skills", "--cached"]);
+  assert.ok(view.data.skills, "switching to beads preserves already-loaded skills");
+
+  sink.execs.length = 0;
+  view.setTab("stats", cx);
+  await settle();
+  assert.equal(sink.execs.length, 1);
+  assert.deepEqual(sink.execs[0].args, ["hq-snapshot", "--since", "all", "--no-sync-tokens", "--no-beads", "--no-skills", "--cached"]);
+  assert.ok(view.data.beads, "switching to stats preserves already-loaded beads");
+
+  sink.execs.length = 0;
+  view.onKey({ key: "r" }, cx);
+  await settle();
+  assert.equal(sink.execs.length, 1);
+  assert.ok(sink.execs[0].args.includes("--fresh"), "manual r refresh bypasses cache");
+  assert.ok(sink.execs[0].args.includes("--no-beads"), "manual r on stats still skips beads");
 });

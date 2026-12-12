@@ -498,6 +498,9 @@ export default class FactoryHq extends View {
     this.error = null;
     this.loading = false;
     this.lastOk = 0;
+    this.loaded = { core: false, beads: false, stats: false, skills: false };
+    this.loadedSince = { stats: null, skills: null };
+    this.pendingRefresh = null;
     this.expanded = new Set();
     this.beadStatus = "open";
     this.beadRepo = null;
@@ -544,8 +547,8 @@ export default class FactoryHq extends View {
       for (;;) {
         const cmd = await nextCommand();
         if (cmd === "focus") this.focus.focus();
-        else if (cmd === "refresh") this.refresh(cx);
-        else if (TAB_IDS.includes(cmd)) this.tab = cmd;
+        else if (cmd === "refresh") this.refresh(cx, { fresh: true });
+        else if (TAB_IDS.includes(cmd)) this.setTab(cmd, cx);
         cx.notify();
       }
     });
@@ -569,24 +572,117 @@ export default class FactoryHq extends View {
     return this.machine() ? "factory-ctl" : `${home()}/.local/bin/factory-ctl`;
   }
 
-  refresh(cx) {
-    if (this.loading) return;
+  tabNeeds(tab = this.tab) {
+    if (tab === "dash") return { beads: true, stats: true, skills: false };
+    if (tab === "beads") return { beads: true, stats: false, skills: false };
+    if (tab === "stats" || tab === "graphs") return { beads: false, stats: true, skills: false };
+    if (tab === "skills") return { beads: false, stats: false, skills: true };
+    return { beads: false, stats: false, skills: false };
+  }
+
+  snapshotArgs({ beads = false, stats = false, skills = false, cached = true, fresh = false } = {}) {
+    const args = ["hq-snapshot", "--since", this.since, "--no-sync-tokens"];
+    if (!beads) args.push("--no-beads");
+    if (!stats) args.push("--no-stats");
+    if (!skills) args.push("--no-skills");
+    if (fresh) args.push("--fresh");
+    else if (cached) args.push("--cached");
+    return args;
+  }
+
+  mergeSnapshot(parsed, { beads = false, stats = false, skills = false } = {}) {
+    const prev = this.data;
+    if (!prev) {
+      this.data = parsed;
+    } else {
+      const merged = { ...parsed };
+      const prevKpis = prev.kpis ?? {};
+      const nextKpis = { ...(parsed.kpis ?? {}) };
+      if (!beads && this.loaded.beads && prev.beads) {
+        merged.beads = prev.beads;
+        nextKpis.open_beads = prevKpis.open_beads;
+        nextKpis.in_progress_beads = prevKpis.in_progress_beads;
+        nextKpis.blocked_beads = prevKpis.blocked_beads;
+      }
+      if (!stats && this.loaded.stats && prev.stats) {
+        merged.stats = prev.stats;
+        for (const k of [
+          "total_lanes",
+          "completed_lanes",
+          "completion_rate",
+          "first_pass_rate",
+          "avg_repair_rounds",
+          "lead_time_p50",
+          "ceo_wakes",
+          "human_escalations",
+          "tokens_total",
+          "cost_usd",
+          "failure_rate",
+        ]) {
+          if (prevKpis[k] !== undefined) nextKpis[k] = prevKpis[k];
+        }
+      }
+      if (!skills && this.loaded.skills && prev.skills) {
+        merged.skills = prev.skills;
+      }
+      if (!prev.proactive && parsed.proactive) merged.proactive = parsed.proactive;
+      else if (!parsed.proactive && prev.proactive) merged.proactive = prev.proactive;
+      if (!parsed.wiki_hub && prev.wiki_hub) merged.wiki_hub = prev.wiki_hub;
+      merged.kpis = nextKpis;
+      this.data = merged;
+    }
+    this.loaded.core = true;
+    if (beads) this.loaded.beads = true;
+    if (stats) {
+      this.loaded.stats = true;
+      this.loadedSince.stats = this.since;
+    }
+    if (skills) {
+      this.loaded.skills = true;
+      this.loadedSince.skills = this.since;
+    }
+  }
+
+  async _fetchSection(opts) {
+    const args = this.snapshotArgs(opts);
+    const r = await exec(this.command(), args, { on: this.machine(), timeout: 120000 });
+    if (r.code !== 0) throw new Error(String(r.stderr || r.stdout || `exit ${r.code}`).trim().split("\n").slice(-2).join(" "));
+    const parsed = JSON.parse(r.stdout);
+    if (!parsed || typeof parsed !== "object") throw new Error("hq-snapshot returned no object");
+    this.mergeSnapshot(parsed, opts);
+    this.error = null;
+    this.lastOk = Date.now();
+  }
+
+  refresh(cx, { fresh = false, sections = null } = {}) {
+    if (this.loading) {
+      this.pendingRefresh = { fresh: Boolean(fresh || this.pendingRefresh?.fresh), sections: sections ?? this.pendingRefresh?.sections ?? null };
+      return;
+    }
     this.loading = true;
+    this.pendingRefresh = null;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await exec(this.command(), ["hq-snapshot", "--since", this.since, "--no-sync-tokens"], { on: this.machine(), timeout: 120000 });
-        if (r.code !== 0) throw new Error(String(r.stderr || r.stdout || `exit ${r.code}`).trim().split("\n").slice(-2).join(" "));
-        const parsed = JSON.parse(r.stdout);
-        if (!parsed || typeof parsed !== "object") throw new Error("hq-snapshot returned no object");
-        this.data = parsed;
-        this.error = null;
-        this.lastOk = Date.now();
+        const needs = sections ?? this.tabNeeds(this.tab);
+        const wantsHeavy = Boolean(needs.beads || needs.stats || needs.skills);
+        if (!this.data && wantsHeavy) {
+          await this._fetchSection({ beads: false, stats: false, skills: false, cached: !fresh, fresh: false });
+          cx.notify();
+          await this._fetchSection({ ...needs, cached: !fresh, fresh });
+        } else {
+          await this._fetchSection({ ...needs, cached: !fresh, fresh });
+        }
       } catch (e) {
         this.error = String(e?.message ?? e);
       } finally {
         this.loading = false;
         cx.notify();
+        if (this.pendingRefresh) {
+          const next = this.pendingRefresh;
+          this.pendingRefresh = null;
+          this.refresh(cx, next);
+        }
       }
     });
   }
@@ -620,14 +716,25 @@ export default class FactoryHq extends View {
       } finally {
         this.busyAction = null;
         cx.notify();
-        this.refresh(cx);
+        this.refresh(cx, { fresh: true });
       }
     });
   }
 
-  setTab(id) {
+  setTab(id, cx = null) {
     this.tab = id;
     this.pending = null;
+    if (!cx || !this.data) return;
+    const needs = this.tabNeeds(id);
+    const missingBeads = needs.beads && !this.loaded.beads;
+    const missingStats = needs.stats && (!this.loaded.stats || this.loadedSince.stats !== this.since);
+    const missingSkills = needs.skills && (!this.loaded.skills || this.loadedSince.skills !== this.since);
+    if (missingBeads || missingStats || missingSkills) {
+      this.refresh(cx, {
+        fresh: false,
+        sections: { beads: missingBeads, stats: missingStats, skills: missingSkills },
+      });
+    }
   }
 
   toggle(key) {
@@ -803,16 +910,16 @@ export default class FactoryHq extends View {
       return;
     }
     const tab = TABS.find((x) => x.key === key);
-    if (tab) this.setTab(tab.id);
-    else if (key === "r") this.refresh(cx);
+    if (tab) this.setTab(tab.id, cx);
+    else if (key === "r") this.refresh(cx, { fresh: true });
     else if (this.tab === "lanes" && key === "f") {
       const idx = LANE_FILTERS.indexOf(this.lanesFilter);
       this.lanesFilter = LANE_FILTERS[(idx + 1) % LANE_FILTERS.length];
     } else if (this.tab === "lanes" && key === "s") {
       const idx = LANE_SORTS.indexOf(this.lanesSort);
       this.lanesSort = LANE_SORTS[(idx + 1) % LANE_SORTS.length];
-    } else if (key === "right" || key === "l" || key === "tab") this.setTab(TAB_IDS[(TAB_IDS.indexOf(this.tab) + 1) % TAB_IDS.length]);
-    else if (key === "left" || key === "h") this.setTab(TAB_IDS[(TAB_IDS.indexOf(this.tab) + TAB_IDS.length - 1) % TAB_IDS.length]);
+    } else if (key === "right" || key === "l" || key === "tab") this.setTab(TAB_IDS[(TAB_IDS.indexOf(this.tab) + 1) % TAB_IDS.length], cx);
+    else if (key === "left" || key === "h") this.setTab(TAB_IDS[(TAB_IDS.indexOf(this.tab) + TAB_IDS.length - 1) % TAB_IDS.length], cx);
     else return;
     cx.stop_propagation();
     cx.notify();
@@ -891,11 +998,15 @@ export default class FactoryHq extends View {
       .child(h_flex().gap(4).children(SINCE.map((s) => this.chip(t, `since-${s}`, s, this.since === s, (_e, cx) => {
         if (this.since === s) return;
         this.since = s;
-        this.refresh(cx);
+        const needs = this.tabNeeds(this.tab);
+        this.refresh(cx, {
+          fresh: false,
+          sections: { beads: false, stats: needs.stats || this.tab === "dash", skills: needs.skills },
+        });
       }))))
       .child(status)
       .child(this.button(t, "open-cli-decisions", "CLI", { tone: c.teal, onClick: () => this.openDecisionsCli() }))
-      .child(this.button(t, "refresh", "Refresh", { onClick: (_e, cx) => this.refresh(cx), disabled: this.loading }));
+      .child(this.button(t, "refresh", "Refresh", { onClick: (_e, cx) => this.refresh(cx, { fresh: true }), disabled: this.loading }));
   }
 
   tabBar(t, c) {
@@ -934,7 +1045,7 @@ export default class FactoryHq extends View {
             .text_color(active ? t.foreground : t.muted)
             .hover((s) => s.text_color(t.foreground))
             .on_click((_e, cx) => {
-              this.setTab(tb.id);
+              this.setTab(tb.id, cx);
               cx.notify();
             })
             .child(div().text_size(10).text_color(t.dim).child(tb.key))
@@ -2417,7 +2528,7 @@ export default class FactoryHq extends View {
       } finally {
         this.busyAction = null;
         cx.notify();
-        this.refresh(cx);
+        this.refresh(cx, { fresh: true });
       }
     });
   }

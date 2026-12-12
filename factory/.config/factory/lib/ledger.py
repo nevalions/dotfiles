@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS events (
     created_at REAL NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at, id);
+
 CREATE TABLE IF NOT EXISTS agent_tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     lane_id TEXT NOT NULL,
@@ -1504,6 +1506,7 @@ class FactoryLedger:
         lane_id: str | None = None,
         kind: str | None = None,
         since: float | None = None,
+        limit: int | None = None,
     ) -> list[EventRecord]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -1519,6 +1522,13 @@ class FactoryLedger:
         query = "SELECT id, lane_id, kind, payload_json, created_at FROM events"
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
+        if limit is not None and limit > 0:
+            query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+            params.append(int(limit))
+            with self._connect() as conn:
+                rows = conn.execute(query, params).fetchall()
+            rows.reverse()
+            return [self._row_to_event(r) for r in rows]
         query += " ORDER BY created_at ASC, id ASC"
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()

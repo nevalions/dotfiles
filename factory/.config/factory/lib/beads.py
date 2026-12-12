@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone, tzinfo
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import Any, Iterable, Sequence
+import threading
+import time
+from typing import Any, Callable, Iterable, Sequence
 
 
 EXCLUDED_STATUSES: frozenset[str] = frozenset({"closed", "tombstone"})
@@ -705,12 +709,221 @@ def get_bead_detail(
     return (detail, None)
 
 
+_BEADS_CACHE_VERSION = 1
+_BEADS_CACHE_LOCK = threading.Lock()
+_BEADS_MEM_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+
+
+def default_beads_cache_path() -> Path:
+    env_path = os.environ.get("FACTORY_BEADS_CACHE", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local/state")
+    return base / "factory" / "beads-cache.json"
+
+
+def _stat_marker(path: Path, *, read_content_max: int = 0) -> str | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if read_content_max > 0 and st.st_size <= read_content_max:
+        try:
+            digest = hashlib.sha1(path.read_bytes()).hexdigest()[:16]
+            return f"{st.st_mtime_ns}:{st.st_size}:{digest}"
+        except OSError:
+            pass
+    return f"{st.st_mtime_ns}:{st.st_size}"
+
+
+def _fingerprint_beads_dir(beads_dir: Path, parts: list[str], prefix: str) -> None:
+    for rel in ("last-touched", "issues.jsonl", "beads.db", "beads.db-wal", "beads.db-shm"):
+        mark = _stat_marker(beads_dir / rel)
+        if mark is not None:
+            parts.append(f"{prefix}{rel}={mark}")
+    for engine in ("embeddeddolt", "dolt"):
+        eng_dir = beads_dir / engine
+        if not eng_dir.is_dir():
+            continue
+        try:
+            children = sorted(eng_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir():
+                continue
+            dolt_dir = child / ".dolt"
+            if not dolt_dir.is_dir():
+                continue
+            manifest = dolt_dir / "noms" / "manifest"
+            m_mark = _stat_marker(manifest, read_content_max=4096)
+            if m_mark is not None:
+                parts.append(f"{prefix}{engine}/{child.name}/manifest={m_mark}")
+            state_mark = _stat_marker(dolt_dir / "repo_state.json")
+            if state_mark is not None:
+                parts.append(f"{prefix}{engine}/{child.name}/state={state_mark}")
+
+
+def repo_beads_fingerprint(repo_root: str | Path) -> str:
+    """Return a fast mtime/manifest fingerprint for `repo_root/.beads`, or `""` if uncacheable."""
+    root = Path(repo_root).expanduser()
+    beads_dir = root / ".beads"
+    if not beads_dir.is_dir():
+        return ""
+    parts: list[str] = []
+    _fingerprint_beads_dir(beads_dir, parts, "")
+    redirect_file = beads_dir / "redirect"
+    if redirect_file.is_file():
+        try:
+            raw_target = redirect_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            raw_target = ""
+        if raw_target:
+            target = Path(raw_target).expanduser()
+            if not target.is_absolute():
+                target = (beads_dir / target).resolve()
+            if target.is_dir() and target != beads_dir:
+                _fingerprint_beads_dir(target, parts, "redir:")
+    if not parts:
+        return ""
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
+def _load_beads_cache(cache_path: Path) -> dict[str, Any]:
+    key = str(cache_path)
+    try:
+        mtime_ns = cache_path.stat().st_mtime_ns
+    except OSError:
+        return {"version": _BEADS_CACHE_VERSION, "repos": {}, "labeled": {}}
+    with _BEADS_CACHE_LOCK:
+        cached = _BEADS_MEM_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1]
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw.get("version") == _BEADS_CACHE_VERSION:
+            raw.setdefault("repos", {})
+            raw.setdefault("labeled", {})
+            with _BEADS_CACHE_LOCK:
+                _BEADS_MEM_CACHE[key] = (mtime_ns, raw)
+            return raw
+    except (OSError, ValueError):
+        pass
+    return {"version": _BEADS_CACHE_VERSION, "repos": {}, "labeled": {}}
+
+
+def _save_beads_cache(cache_path: Path, data: dict[str, Any]) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, cache_path)
+        mtime_ns = cache_path.stat().st_mtime_ns
+        with _BEADS_CACHE_LOCK:
+            _BEADS_MEM_CACHE[str(cache_path)] = (mtime_ns, data)
+    except OSError:
+        pass
+
+
+def _bead_issue_from_cache(raw: dict[str, Any]) -> BeadIssue:
+    return BeadIssue(
+        id=str(raw.get("id") or ""),
+        title=str(raw.get("title") or ""),
+        status=str(raw.get("status") or ""),
+        priority=_parse_priority(raw.get("priority"), 2),
+        updated_at=str(raw.get("updated_at") or ""),
+        created_at=str(raw.get("created_at") or ""),
+        description=str(raw.get("description") or ""),
+        issue_type=str(raw.get("issue_type") or "task"),
+        assignee=str(raw.get("assignee") or ""),
+        repo=str(raw.get("repo") or ""),
+        repo_path=str(raw.get("repo_path") or ""),
+        machine=str(raw.get("machine") or ""),
+    )
+
+
+def collect_labeled_ready_beads(
+    repos: Iterable[str | Path],
+    label: str,
+    *,
+    reader: Callable[[str | Path, str], list[BeadIssue]] | None = None,
+    max_workers: int = 8,
+    use_cache: bool = True,
+    cache_path: Path | None = None,
+) -> dict[str, list[str]]:
+    """Concurrently collect ready bead IDs carrying `label` across `repos` with fingerprint caching."""
+    lbl = str(label or "").strip()
+    if not lbl:
+        return {}
+    unique_repos: list[Path] = []
+    seen: set[Path] = set()
+    for repo in repos:
+        raw_path = Path(repo).expanduser()
+        try:
+            resolved = raw_path.resolve()
+        except OSError:
+            resolved = raw_path
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        unique_repos.append(resolved)
+    if not unique_repos:
+        return {}
+
+    fn = reader or list_labeled_ready_beads
+    allow_cache = bool(use_cache and reader is None)
+    cpath = cache_path if cache_path is not None else default_beads_cache_path()
+    cache_doc = _load_beads_cache(cpath) if allow_cache else {"version": _BEADS_CACHE_VERSION, "repos": {}, "labeled": {}}
+    labeled_cache: dict[str, Any] = dict(cache_doc.get("labeled") or {})
+
+    out: dict[str, list[str]] = {}
+    to_scan: list[tuple[Path, str]] = []
+    for rpath in unique_repos:
+        fp = repo_beads_fingerprint(rpath) if allow_cache else ""
+        ckey = f"{rpath}::{lbl}"
+        if fp:
+            entry = labeled_cache.get(ckey)
+            if isinstance(entry, dict) and entry.get("fp") == fp and isinstance(entry.get("ids"), list):
+                ids = [str(i) for i in entry["ids"] if i]
+                if ids:
+                    out[str(rpath)] = ids
+                continue
+        to_scan.append((rpath, fp))
+
+    dirty = False
+    if to_scan:
+        workers = max(1, min(max_workers, len(to_scan)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [(rpath, fp, pool.submit(fn, str(rpath), lbl)) for rpath, fp in to_scan]
+            for rpath, fp, fut in futures:
+                try:
+                    found = fut.result() or []
+                except Exception:
+                    found = []
+                ids = sorted({b.id for b in found if getattr(b, "id", "")})
+                if ids:
+                    out[str(rpath)] = ids
+                if fp:
+                    labeled_cache[f"{rpath}::{lbl}"] = {"fp": fp, "ts": time.time(), "ids": ids}
+                    dirty = True
+
+    if allow_cache and dirty:
+        updated_doc = dict(cache_doc)
+        updated_doc["labeled"] = labeled_cache
+        _save_beads_cache(cpath, updated_doc)
+
+    return out
+
+
 def collect_local_beads(
     repos: Iterable[str | Path],
     *,
     max_workers: int = 8,
     limit_per_repo: int = 0,
     timeout: float = 10.0,
+    use_cache: bool = True,
+    cache_path: Path | None = None,
 ) -> dict[str, Any]:
     """Concurrently collect and globally sort all non-closed beads across `repos`."""
     unique_repos: list[Path] = []
@@ -726,17 +939,52 @@ def collect_local_beads(
         seen_repos.add(resolved)
         unique_repos.append(resolved)
 
+    cpath = cache_path if cache_path is not None else default_beads_cache_path()
+    cache_doc = _load_beads_cache(cpath) if use_cache else {"version": _BEADS_CACHE_VERSION, "repos": {}, "labeled": {}}
+    repos_cache: dict[str, Any] = dict(cache_doc.get("repos") or {})
+
     errors: dict[str, str] = {}
     by_key: dict[tuple[str, str], BeadIssue] = {}
     closed_issues: dict[str, str] = {}
-    if unique_repos:
-        workers = max(1, min(max_workers, len(unique_repos)))
+    to_scan: list[tuple[Path, str]] = []
+    cache_dirty = False
+
+    def _merge_repo(repo_path: Path, repo_issues: Sequence[BeadIssue], repo_closed: dict[str, str]) -> None:
+        for closed_key, closed_ts in repo_closed.items():
+            closed_issues[closed_key] = _fresher_timestamp(closed_issues.get(closed_key, ""), closed_ts)
+        for issue in repo_issues:
+            if issue.status.strip().lower() in EXCLUDED_STATUSES:
+                continue
+            dedup_key = (issue.repo_path or str(repo_path), issue.id)
+            existing = by_key.get(dedup_key)
+            if existing is None or issue.sort_key() < existing.sort_key():
+                by_key[dedup_key] = issue
+
+    for repo_path in unique_repos:
+        fp = repo_beads_fingerprint(repo_path) if use_cache else ""
+        ckey = f"{repo_path}::{limit_per_repo}"
+        if fp:
+            entry = repos_cache.get(ckey)
+            if (
+                isinstance(entry, dict)
+                and entry.get("fp") == fp
+                and isinstance(entry.get("issues"), list)
+                and isinstance(entry.get("closed_issues"), dict)
+            ):
+                cached_issues = [_bead_issue_from_cache(item) for item in entry["issues"] if isinstance(item, dict)]
+                cached_closed = {str(k): str(v) for k, v in entry["closed_issues"].items()}
+                _merge_repo(repo_path, cached_issues, cached_closed)
+                continue
+        to_scan.append((repo_path, fp))
+
+    if to_scan:
+        workers = max(1, min(max_workers, len(to_scan)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
-                (repo_path, pool.submit(_list_repo_beads_with_closed, repo_path, limit=limit_per_repo, timeout=timeout))
-                for repo_path in unique_repos
+                (repo_path, fp, pool.submit(_list_repo_beads_with_closed, repo_path, limit=limit_per_repo, timeout=timeout))
+                for repo_path, fp in to_scan
             ]
-            for repo_path, future in futures:
+            for repo_path, fp, future in futures:
                 try:
                     repo_issues, repo_closed, err = future.result()
                 except Exception as exc:
@@ -744,15 +992,21 @@ def collect_local_beads(
                     continue
                 if err:
                     errors[repo_path.name or str(repo_path)] = err
-                for closed_key, closed_ts in repo_closed.items():
-                    closed_issues[closed_key] = _fresher_timestamp(closed_issues.get(closed_key, ""), closed_ts)
-                for issue in repo_issues:
-                    if issue.status.strip().lower() in EXCLUDED_STATUSES:
-                        continue
-                    dedup_key = (issue.repo_path or str(repo_path), issue.id)
-                    existing = by_key.get(dedup_key)
-                    if existing is None or issue.sort_key() < existing.sort_key():
-                        by_key[dedup_key] = issue
+                else:
+                    if fp:
+                        repos_cache[f"{repo_path}::{limit_per_repo}"] = {
+                            "fp": fp,
+                            "ts": time.time(),
+                            "issues": [asdict(i) for i in repo_issues],
+                            "closed_issues": dict(repo_closed),
+                        }
+                        cache_dirty = True
+                _merge_repo(repo_path, repo_issues, repo_closed)
+
+    if use_cache and cache_dirty:
+        updated_doc = dict(cache_doc)
+        updated_doc["repos"] = repos_cache
+        _save_beads_cache(cpath, updated_doc)
 
     sorted_issues = sorted(by_key.values(), key=lambda issue: (*issue.sort_key(), issue.repo))
     status_counts: dict[str, int] = {}

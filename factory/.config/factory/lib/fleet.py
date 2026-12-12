@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -20,6 +21,7 @@ from .beads import (
     _fresher_timestamp,
     canonical_repo_name,
     choose_authoritative_record,
+    collect_labeled_ready_beads,
     collect_local_beads,
     discover_local_bead_repos,
     list_labeled_ready_beads,
@@ -908,6 +910,7 @@ def build_local_snapshot(
     agent_statuses: Mapping[str, str] | None = None,
     pending_ceo_packets: Sequence[Mapping[str, Any]] = (),
     include_beads: bool = True,
+    include_labeled: bool = True,
     include_tokens: bool = True,
     include_skills: bool = True,
     active_only_lanes: bool = False,
@@ -926,7 +929,7 @@ def build_local_snapshot(
         lanes = [ln for ln in lanes if ln.status not in ("CLEANED", "CANCELLED")]
     releases = ledger.list_releases(active_only=False)
     open_alerts = ledger.list_alerts(open_only=True)
-    recent_events = ledger.list_events(since=ref_now - 7 * 86400)[-40:]
+    recent_events = ledger.list_events(since=ref_now - 7 * 86400, limit=40)
     wiki_lock = ledger.lock_status("wiki")
     pending_wiki_deltas = [
         item.to_dict() for item in ledger.list_wiki_queue(status="pending_relay", limit=100)
@@ -964,14 +967,24 @@ def build_local_snapshot(
         else:
             repos = list(beads_repos)
         snap = collect_local_beads(repos)
-        reader = labeled_reader or list_labeled_ready_beads
         labeled_map: dict[str, list[str]] = {}
         lbl = str(auto_spawn_label or "").strip()
-        if lbl:
-            for rpath in snap.get("repo_paths") or []:
-                found = reader(str(rpath), lbl)
-                if found:
-                    labeled_map[str(rpath)] = sorted({b.id for b in found if b.id})
+        if include_labeled and lbl:
+            if labeled_reader is not None:
+                candidate_repos = list(snap.get("repo_paths") or [])
+            else:
+                open_repo_paths = {
+                    str(issue.repo_path)
+                    for issue in (snap.get("issues") or [])
+                    if getattr(issue, "repo_path", "")
+                }
+                candidate_repos = [r for r in (snap.get("repo_paths") or []) if str(r) in open_repo_paths]
+            if candidate_repos:
+                labeled_map = collect_labeled_ready_beads(
+                    candidate_repos,
+                    lbl,
+                    reader=labeled_reader,
+                )
         beads_payload = {
             "repos_scanned": snap.get("repos_scanned", 0),
             "repos_with_beads": snap.get("repos_with_beads", 0),
@@ -1150,10 +1163,158 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
     )
 
 
+_FLEET_CACHE_VERSION = 1
+_FLEET_CACHE_LOCK = threading.Lock()
+_HEAVY_SNAPSHOT_KEYS: tuple[str, ...] = (
+    "beads_snapshot",
+    "token_usage",
+    "skill_observations",
+    "skill_attempt_totals",
+    "skill_evaluations",
+)
+
+
+def default_fleet_cache_path() -> Path:
+    env_path = os.environ.get("FACTORY_FLEET_CACHE", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local/state")
+    return base / "factory" / "fleet-cache.json"
+
+
+def _core_fleet_cache_path(cache_path: Path) -> Path:
+    return cache_path.with_name(f"{cache_path.stem}.core{cache_path.suffix}")
+
+
+def _strip_heavy_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in payload.items() if k not in _HEAVY_SNAPSHOT_KEYS}
+
+
+def _load_fleet_cache_doc(cache_path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw.get("version") == _FLEET_CACHE_VERSION and isinstance(raw.get("machines"), dict):
+            return raw
+    except (OSError, ValueError):
+        pass
+    return {"version": _FLEET_CACHE_VERSION, "machines": {}}
+
+
+def _save_fleet_cache_doc(cache_path: Path, doc: dict[str, Any]) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(doc, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+
+
+def _merge_fleet_cache_entry(
+    existing: Mapping[str, Any] | None,
+    payload: Mapping[str, Any],
+    *,
+    now_ts: float,
+    include_beads: bool,
+    include_labeled: bool,
+    include_tokens: bool,
+    include_skills: bool,
+    active_only_lanes: bool,
+) -> dict[str, Any]:
+    prev_payload = dict(existing.get("payload") or {}) if isinstance(existing, Mapping) else {}
+    prev_ts = dict(existing.get("section_ts") or {}) if isinstance(existing, Mapping) else {}
+    merged = dict(prev_payload)
+    for k, v in payload.items():
+        if k == "beads_snapshot" and not include_beads:
+            continue
+        if k == "token_usage" and not include_tokens:
+            continue
+        if k in ("skill_observations", "skill_attempt_totals", "skill_evaluations") and not include_skills:
+            continue
+        if k == "lanes" and active_only_lanes and prev_payload.get("lanes"):
+            merged[k] = v
+            continue
+        merged[k] = v
+    section_ts = dict(prev_ts)
+    section_ts["core"] = now_ts
+    if not active_only_lanes:
+        section_ts["all_lanes"] = now_ts
+    if include_beads:
+        section_ts["beads"] = now_ts
+        if include_labeled:
+            section_ts["labeled"] = now_ts
+    if include_tokens:
+        section_ts["tokens"] = now_ts
+    if include_skills:
+        section_ts["skills"] = now_ts
+    return {"payload": merged, "section_ts": section_ts, "updated_at": now_ts}
+
+
+def _cache_entry_satisfies(
+    entry: Mapping[str, Any] | None,
+    *,
+    now_ts: float,
+    max_cache_age_s: float,
+    beads_cache_age_s: float,
+    tokens_cache_age_s: float,
+    skills_cache_age_s: float,
+    include_beads: bool,
+    include_labeled: bool,
+    include_tokens: bool,
+    include_skills: bool,
+    active_only_lanes: bool,
+) -> dict[str, Any] | None:
+    if not isinstance(entry, Mapping):
+        return None
+    payload = entry.get("payload")
+    section_ts = entry.get("section_ts")
+    if not isinstance(payload, Mapping) or not isinstance(section_ts, Mapping):
+        return None
+    core_ts = float(section_ts.get("core") or 0.0)
+    if core_ts <= 0.0 or (now_ts - core_ts) > max_cache_age_s:
+        return None
+    if not active_only_lanes:
+        all_lanes_ts = float(section_ts.get("all_lanes") or 0.0)
+        if all_lanes_ts <= 0.0 or (now_ts - all_lanes_ts) > max_cache_age_s:
+            return None
+    if include_beads:
+        b_ts = float(section_ts.get("beads") or 0.0)
+        if b_ts <= 0.0 or (now_ts - b_ts) > beads_cache_age_s:
+            return None
+        if include_labeled:
+            l_ts = float(section_ts.get("labeled") or 0.0)
+            if l_ts <= 0.0 or (now_ts - l_ts) > beads_cache_age_s:
+                return None
+    if include_tokens:
+        t_ts = float(section_ts.get("tokens") or 0.0)
+        if t_ts <= 0.0 or (now_ts - t_ts) > tokens_cache_age_s:
+            return None
+    if include_skills:
+        s_ts = float(section_ts.get("skills") or 0.0)
+        if s_ts <= 0.0 or (now_ts - s_ts) > skills_cache_age_s:
+            return None
+    out = dict(payload)
+    if active_only_lanes and isinstance(out.get("lanes"), list):
+        out["lanes"] = [
+            ln for ln in out["lanes"] if isinstance(ln, Mapping) and ln.get("status") not in ("CLEANED", "CANCELLED")
+        ]
+    if not include_beads:
+        out["beads_snapshot"] = {}
+    if not include_tokens:
+        out["token_usage"] = []
+    if not include_skills:
+        out["skill_observations"] = []
+        out["skill_attempt_totals"] = []
+        out["skill_evaluations"] = []
+    return out
+
+
 def collect_fleet_snapshots(
     cfg: FleetConfig,
     *,
     include_beads: bool = True,
+    include_labeled: bool = True,
     include_skills: bool = True,
     include_tokens: bool = True,
     active_only_lanes: bool = False,
@@ -1162,6 +1323,11 @@ def collect_fleet_snapshots(
     machines_override: Sequence[FleetMachine] | None = None,
     fetch_fn: Callable[[str, Sequence[str], float], dict[str, Any]] | None = None,
     max_workers: int = 4,
+    max_cache_age_s: float | None = None,
+    beads_cache_age_s: float | None = None,
+    tokens_cache_age_s: float | None = None,
+    skills_cache_age_s: float | None = None,
+    cache_path: Path | None = None,
 ) -> list[RemoteHostSnapshot]:
     """Poll all connected remote machines in parallel, degrading gracefully on offline hosts."""
     machines = (
@@ -1175,6 +1341,8 @@ def collect_fleet_snapshots(
     snapshot_argv = ["fleet", "snapshot", "--json"]
     if not include_beads:
         snapshot_argv.append("--no-beads")
+    elif not include_labeled:
+        snapshot_argv.append("--no-labeled")
     if not include_skills:
         snapshot_argv.append("--no-skills")
     if not include_tokens:
@@ -1182,7 +1350,27 @@ def collect_fleet_snapshots(
     if active_only_lanes:
         snapshot_argv.append("--active-only")
 
-    fallback_argv = [a for a in snapshot_argv if a not in ("--no-tokens", "--active-only")]
+    fallback_argv = [a for a in snapshot_argv if a not in ("--no-tokens", "--active-only", "--no-labeled")]
+
+    use_disk_cache = (fetch_fn is None and machines_override is None) or cache_path is not None
+    cpath = cache_path if cache_path is not None else default_fleet_cache_path()
+    core_cpath = _core_fleet_cache_path(cpath)
+    core_only = not include_beads and not include_tokens and not include_skills
+    now_ts = time.time()
+    if use_disk_cache and max_cache_age_s is not None and max_cache_age_s > 0.0:
+        if core_only and core_cpath.is_file():
+            cache_doc = _load_fleet_cache_doc(core_cpath)
+        else:
+            cache_doc = _load_fleet_cache_doc(cpath)
+    else:
+        cache_doc = {"version": _FLEET_CACHE_VERSION, "machines": {}}
+    cached_machines: dict[str, Any] = dict(cache_doc.get("machines") or {})
+    fresh_payloads: dict[str, dict[str, Any]] = {}
+    fresh_lock = threading.Lock()
+
+    eff_beads_age = float(beads_cache_age_s) if beads_cache_age_s is not None else max(60.0, float(max_cache_age_s or 0.0))
+    eff_tokens_age = float(tokens_cache_age_s) if tokens_cache_age_s is not None else max(60.0, float(max_cache_age_s or 0.0))
+    eff_skills_age = float(skills_cache_age_s) if skills_cache_age_s is not None else max(60.0, float(max_cache_age_s or 0.0))
 
     def _call_snapshot(machine_name: str, argv: list[str]) -> dict[str, Any]:
         if fetch_fn is not None:
@@ -1203,6 +1391,22 @@ def collect_fleet_snapshots(
                 ok=False,
                 error=m.why or m.state,
             )
+        if use_disk_cache and max_cache_age_s is not None and max_cache_age_s > 0.0:
+            hit = _cache_entry_satisfies(
+                cached_machines.get(m.name),
+                now_ts=now_ts,
+                max_cache_age_s=float(max_cache_age_s),
+                beads_cache_age_s=eff_beads_age,
+                tokens_cache_age_s=eff_tokens_age,
+                skills_cache_age_s=eff_skills_age,
+                include_beads=include_beads,
+                include_labeled=include_labeled,
+                include_tokens=include_tokens,
+                include_skills=include_skills,
+                active_only_lanes=active_only_lanes,
+            )
+            if hit is not None:
+                return deserialize_remote_snapshot(m.name, hit, state=m.state)
         try:
             try:
                 payload = _call_snapshot(m.name, snapshot_argv)
@@ -1211,6 +1415,9 @@ def collect_fleet_snapshots(
                     payload = _call_snapshot(m.name, fallback_argv)
                 else:
                     raise
+            if use_disk_cache and isinstance(payload, Mapping):
+                with fresh_lock:
+                    fresh_payloads[m.name] = dict(payload)
             return deserialize_remote_snapshot(m.name, payload, state=m.state)
         except Exception as exc:
             return RemoteHostSnapshot(
@@ -1221,10 +1428,45 @@ def collect_fleet_snapshots(
             )
 
     if len(machines) == 1:
-        return [_poll_one(machines[0])]
+        results = [_poll_one(machines[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(machines))) as pool:
+            results = list(pool.map(_poll_one, machines))
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(machines))) as pool:
-        return list(pool.map(_poll_one, machines))
+    if use_disk_cache and fresh_payloads:
+        with _FLEET_CACHE_LOCK:
+            save_ts = time.time()
+            core_doc = _load_fleet_cache_doc(core_cpath)
+            core_map = dict(core_doc.get("machines") or {})
+            for m_name, payload in fresh_payloads.items():
+                core_map[m_name] = _merge_fleet_cache_entry(
+                    core_map.get(m_name),
+                    _strip_heavy_payload(payload),
+                    now_ts=save_ts,
+                    include_beads=False,
+                    include_labeled=False,
+                    include_tokens=False,
+                    include_skills=False,
+                    active_only_lanes=active_only_lanes,
+                )
+            _save_fleet_cache_doc(core_cpath, {"version": _FLEET_CACHE_VERSION, "machines": core_map})
+
+            latest_doc = _load_fleet_cache_doc(cpath)
+            machines_map = dict(latest_doc.get("machines") or {})
+            for m_name, payload in fresh_payloads.items():
+                machines_map[m_name] = _merge_fleet_cache_entry(
+                    machines_map.get(m_name),
+                    payload,
+                    now_ts=save_ts,
+                    include_beads=include_beads,
+                    include_labeled=include_labeled,
+                    include_tokens=include_tokens,
+                    include_skills=include_skills,
+                    active_only_lanes=active_only_lanes,
+                )
+            _save_fleet_cache_doc(cpath, {"version": _FLEET_CACHE_VERSION, "machines": machines_map})
+
+    return results
 
 
 def _is_superseded_by_closed(issue: BeadIssue, closed_ts_str: str | None) -> bool:

@@ -889,6 +889,119 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertNotIn("\\n", enrich_items[0]["body"])
         self.assertEqual([o["key"] for o in enrich_items[0]["options"]], ["1", "2"])
 
+    def test_fast_hq_caches_event_limit_and_parallel_snapshot(self) -> None:
+        from lib.beads import BeadIssue, collect_local_beads, repo_beads_fingerprint
+        from lib.fleet import FleetConfig, FleetMachine, build_local_snapshot, collect_fleet_snapshots
+        from lib.hq_snapshot import collect_hq_snapshot
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "perf.db")
+        for i in range(15):
+            ledger.record_event("test_evt", {"i": i})
+        last_five = ledger.list_events(limit=5)
+        self.assertEqual(len(last_five), 5)
+        self.assertEqual([e.payload["i"] for e in last_five], [10, 11, 12, 13, 14])
+
+        # Per-repo beads fingerprint cache hits when unchanged and invalidates on manifest update.
+        repo = self.tmp_path / "cached-repo"
+        manifest = repo / ".beads" / "embeddeddolt" / "cached-repo" / ".dolt" / "noms" / "manifest"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text("v1", encoding="utf-8")
+        fp1 = repo_beads_fingerprint(repo)
+        self.assertTrue(bool(fp1))
+        cache_file = self.tmp_path / "beads-cache.json"
+        call_count = 0
+
+        def fake_list(_repo: Path, *, limit: int = 0, timeout: float = 10.0):
+            nonlocal call_count
+            call_count += 1
+            return (
+                [BeadIssue(id=f"b-{call_count}", title="Task", status="open", repo="cached-repo", repo_path=str(repo))],
+                {},
+                None,
+            )
+
+        with mock.patch("lib.beads._list_repo_beads_with_closed", side_effect=fake_list):
+            snap1 = collect_local_beads([repo], use_cache=True, cache_path=cache_file)
+            snap2 = collect_local_beads([repo], use_cache=True, cache_path=cache_file)
+            self.assertEqual(call_count, 1)
+            self.assertEqual(snap1["issues"][0].id, "b-1")
+            self.assertEqual(snap2["issues"][0].id, "b-1")
+
+            manifest.write_text("v2-changed", encoding="utf-8")
+            fp2 = repo_beads_fingerprint(repo)
+            self.assertNotEqual(fp1, fp2)
+            snap3 = collect_local_beads([repo], use_cache=True, cache_path=cache_file)
+            self.assertEqual(call_count, 2)
+            self.assertEqual(snap3["issues"][0].id, "b-2")
+
+        # Fleet snapshot disk cache merges sections and serves hits without invoking fetch_fn.
+        fleet_cache = self.tmp_path / "fleet-cache.json"
+        cfg = FleetConfig(role="master", host_name="bay-claw", machines=("archlinux",))
+        raw_core = build_local_snapshot(ledger, cfg=cfg, include_beads=False, include_tokens=False, include_skills=False)
+        fleet_calls: list[list[str]] = []
+
+        def fake_fleet_fetch(_m: str, argv: list[str], _t: float) -> dict[str, Any]:
+            fleet_calls.append(list(argv))
+            return dict(raw_core)
+
+        snaps_live = collect_fleet_snapshots(
+            cfg,
+            include_beads=False,
+            include_labeled=False,
+            include_tokens=False,
+            include_skills=False,
+            machines_override=[FleetMachine(name="archlinux", state="connected")],
+            fetch_fn=fake_fleet_fetch,
+            max_cache_age_s=60.0,
+            cache_path=fleet_cache,
+        )
+        self.assertEqual(len(fleet_calls), 1)
+        self.assertTrue(snaps_live[0].ok)
+        snaps_cached = collect_fleet_snapshots(
+            cfg,
+            include_beads=False,
+            include_labeled=False,
+            include_tokens=False,
+            include_skills=False,
+            machines_override=[FleetMachine(name="archlinux", state="connected")],
+            fetch_fn=fake_fleet_fetch,
+            max_cache_age_s=60.0,
+            cache_path=fleet_cache,
+        )
+        self.assertEqual(len(fleet_calls), 1)
+        self.assertTrue(snaps_cached[0].ok)
+
+        # CLI parser accepts hq-snapshot --cached/--fresh and fleet snapshot --sync/--no-labeled.
+        cli = _load_cli_module()
+        p = cli.build_parser()
+        a_hs = p.parse_args(["hq-snapshot", "--cached", "--no-beads"])
+        self.assertTrue(a_hs.cached)
+        self.assertFalse(a_hs.fresh)
+        a_fl = p.parse_args(["fleet", "snapshot", "--no-labeled", "--sync"])
+        self.assertTrue(a_fl.no_labeled)
+        self.assertTrue(a_fl.sync)
+
+        # Parallel collect_hq_snapshot runs beads + fleet concurrently.
+        started: list[float] = []
+        done: list[float] = []
+
+        def slow_beads():
+            started.append(time.monotonic())
+            time.sleep(0.05)
+            done.append(time.monotonic())
+            return {"repos_scanned": 1, "repos_with_beads": 0, "issues": [], "status_counts": {}, "errors": {}}
+
+        def slow_fleet():
+            started.append(time.monotonic())
+            time.sleep(0.05)
+            done.append(time.monotonic())
+            return []
+
+        t0 = time.monotonic()
+        collect_hq_snapshot(beads_fn=slow_beads, fleet_snapshots_fn=slow_fleet, ledger=ledger)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.095)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 import time
@@ -427,19 +428,44 @@ def collect_hq_snapshot(
             return default
 
     since_ts = parse_since_fn(since) if parse_since_fn is not None else None
-    beads_snapshot = _try("beads", beads_fn, {}) if beads_fn is not None else {}
+
+    async_tasks: dict[str, Callable[[], Any]] = {}
+    if beads_fn is not None:
+        async_tasks["beads"] = beads_fn
+    if fleet_snapshots_fn is not None:
+        async_tasks["fleet"] = lambda: list(fleet_snapshots_fn() or [])
+    if agents_fn is not None:
+        async_tasks["agents"] = agents_fn
+    if wiki_hub_fn is not None:
+        async_tasks["wiki_hub"] = wiki_hub_fn
+
+    async_results: dict[str, Any] = {}
+    if len(async_tasks) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(async_tasks))) as pool:
+            futs = {name: pool.submit(_try, name, fn, None) for name, fn in async_tasks.items()}
+            for name, fut in futs.items():
+                async_results[name] = fut.result()
+    else:
+        for name, fn in async_tasks.items():
+            async_results[name] = _try(name, fn, None)
+
+    beads_snapshot = async_results.get("beads") if isinstance(async_results.get("beads"), Mapping) else {}
     lanes = list(_try("lanes", lambda: ledger.list_lanes(active_only=False), []))
     if active_only_lanes:
         lanes = [ln for ln in lanes if ln.status not in ("CLEANED", "CANCELLED")]
     releases = list(_try("releases", lambda: ledger.list_releases(active_only=False), []))
-    events = list(_try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS)[-EVENT_FEED_LIMIT:], []))
+    events = list(_try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS, limit=EVENT_FEED_LIMIT), []))
     alerts = list(_try("alerts", lambda: ledger.list_alerts(open_only=True), []))
     proactive_proposals = list(_try("proactive_proposals", lambda: ledger.list_proactive_proposals(status="pending"), []))
     wiki_lock = _try("wiki_lock", lambda: ledger.lock_status("wiki"), None)
     wiki_queue = _try("wiki_queue", wiki_queue_fn, None) if wiki_queue_fn is not None else _try("wiki_queue", ledger.wiki_queue_summary, None)
-    wiki_hub = _try("wiki_hub", wiki_hub_fn, None) if wiki_hub_fn is not None else None
+    wiki_hub = async_results.get("wiki_hub") if wiki_hub_fn is not None else None
     gates = _try("gates", gates_fn, {}) if gates_fn is not None else {}
-    statuses_raw, ceo_blocked, ceo_detail = _try("agents", agents_fn, ({}, False, "")) if agents_fn is not None else ({}, False, "")
+    agents_res = async_results.get("agents")
+    if isinstance(agents_res, tuple) and len(agents_res) == 3:
+        statuses_raw, ceo_blocked, ceo_detail = agents_res
+    else:
+        statuses_raw, ceo_blocked, ceo_detail = ({}, False, "")
     statuses = dict(statuses_raw)
 
     progress: dict[str, ProgressSnapshot] = {}
@@ -462,7 +488,7 @@ def collect_hq_snapshot(
     remote_skill_attempt_totals: list[SkillAttemptTotalRecord] = []
     remote_skill_evaluations: list[SkillEvaluationRecord] = []
     if fleet_snapshots_fn is not None:
-        fleet_snaps = list(_try("fleet", lambda: list(fleet_snapshots_fn() or []), []))
+        fleet_snaps = list(async_results.get("fleet") or [])
         if fleet_snaps:
             beads_snapshot = merge_beads_snapshots(beads_snapshot, fleet_snaps)
             for rsnap in fleet_snaps:
