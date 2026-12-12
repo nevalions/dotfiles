@@ -2038,6 +2038,69 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         )
         self.assertEqual([c.machine for c in plan_local_first.spawn_actions], ["archlinux", "", ""])
 
+    def test_ceo_reply_isolated_across_processes_worker_relays_and_proactive_alerts(self) -> None:
+        class _FakeHerdr:
+            dry_run = False
+            hc_binary = "hc"
+
+            def __init__(self) -> None:
+                self.ceo_status = "idle"
+                self.ceo_read_text = ""
+                self.prompts: list[tuple[str, str]] = []
+
+            def agent_list(self):
+                return [{"name": "ceo", "agent_status": self.ceo_status, "pane_id": "p-ceo"}]
+
+            def agent_prompt(self, name: str, text: str, wait: bool = False):
+                self.prompts.append((name, text))
+                if name == "ceo":
+                    self.ceo_status = "working"
+                    self.ceo_read_text = f"> {text}\n"
+
+            def agent_read(self, name: str, lines: int = 30) -> str:
+                return self.ceo_read_text if name == "ceo" else ""
+
+            def notification_show(self, *_a, **_kw) -> None:
+                pass
+
+            def workspace_report_metadata(self, *_a, **_kw) -> None:
+                pass
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "ceo-reply-isolation.db")
+        herdr = _FakeHerdr()
+        ctl_watch = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=False)
+        ctl_tui = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=False)
+
+        al_ceo1, _ = ledger.open_alert("CEO decision 1", body="Options:\n1) Run\n2) Skip", source="ceo_notify")
+        al_ceo2, _ = ledger.open_alert("CEO decision 2", body="Options:\n1) Patch\n2) Defer", source="ceo_notify")
+        al_pro, _ = ledger.open_alert("Proactive host reboot", body="Options:\n1) Reboot\n2) Snooze", source="proactive_notify")
+
+        ctl_watch._handle_ceo_state_transitions("p-ceo", "idle")
+
+        # 1) Separate TUI process submits decision for al_ceo1 and prompts CEO directly.
+        ctl_tui.record_operator_decision(alert_id=al_ceo1.alert_id, option="1")
+        ctl_watch._handle_ceo_state_transitions("p-ceo", "working")
+        open_after_tui = {a.alert_id for a in ledger.list_alerts(open_only=True)}
+        self.assertEqual(open_after_tui, {al_ceo2.alert_id, al_pro.alert_id})
+
+        # 2) CEO returns to idle, then receives a worker hc-send FACTORY_EVENT relay (no local ceo_prompted row).
+        herdr.ceo_status = "idle"
+        ctl_watch._handle_ceo_state_transitions("p-ceo", "idle")
+        herdr.ceo_read_text = '> FACTORY_EVENT {"event":"BLOCKED","lane_id":"archlinux:kube-1","machine":"archlinux"}\n\nThinking...\n>\n'
+        herdr.ceo_status = "working"
+        ctl_watch._handle_ceo_state_transitions("p-ceo", "working")
+        open_after_relay = {a.alert_id for a in ledger.list_alerts(open_only=True)}
+        self.assertEqual(open_after_relay, {al_ceo2.alert_id, al_pro.alert_id})
+
+        # 3) Genuine human reply in CEO pane resolves only ceo_notify (al_ceo2), never proactive_notify (al_pro).
+        herdr.ceo_status = "idle"
+        ctl_watch._handle_ceo_state_transitions("p-ceo", "idle")
+        herdr.ceo_read_text = "> Please defer decision 2 until tonight\n\nWorking...\n>\n"
+        herdr.ceo_status = "working"
+        ctl_watch._handle_ceo_state_transitions("p-ceo", "working")
+        open_after_human = {a.alert_id for a in ledger.list_alerts(open_only=True)}
+        self.assertEqual(open_after_human, {al_pro.alert_id})
+
 
 if __name__ == "__main__":
     unittest.main()

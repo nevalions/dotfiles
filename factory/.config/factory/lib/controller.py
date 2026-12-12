@@ -1109,6 +1109,7 @@ class FactoryController:
         self._last_ceo_status: str | None = None
         self._ceo_settled_at: float | None = None
         self._ignore_next_ceo_reply_clear: bool = False
+        self._last_consumed_ceo_prompt_id: int = self._load_latest_ceo_prompt_event_id()
         self._pending_ceo_session_replay: tuple[str, str] | None = None
         self._fleet_last_poll: float = 0.0
         self._fleet_snapshots: list[RemoteHostSnapshot] = []
@@ -1471,6 +1472,77 @@ class FactoryController:
     def _load_last_ceo_session_epoch_ts(self) -> float:
         epoch_events = self.ledger.list_events(kind="ceo_session_epoch")
         return max((float(ev.created_at or 0.0) for ev in epoch_events), default=0.0)
+
+    def _load_latest_ceo_prompt_event_id(self) -> int:
+        try:
+            prompt_evs = self.ledger.list_events(kind="ceo_prompted", limit=1)
+            dec_evs = self.ledger.list_events(kind="human_decision_delivered", limit=5)
+            ids = [int(ev.id) for ev in prompt_evs]
+            for ev in dec_evs:
+                p = ev.payload or {}
+                if p.get("target_agent") == "ceo" or p.get("via") in ("direct", "direct:ceo_fallback", "launch_ceo", "ceo_inbox"):
+                    ids.append(int(ev.id))
+            return max(ids, default=0)
+        except Exception:
+            return 0
+
+    def _prepare_ceo_prompt(self, *, source: str = "controller") -> None:
+        self._ignore_next_ceo_reply_clear = True
+        self._record_singleton_prompt("ceo")
+        try:
+            self.ledger.record_event("ceo_prompted", {"role": "ceo", "source": source})
+            latest = self.ledger.list_events(kind="ceo_prompted", limit=1)
+            if latest:
+                self._last_consumed_ceo_prompt_id = max(self._last_consumed_ceo_prompt_id, int(latest[-1].id))
+        except Exception:
+            pass
+
+    def _consume_cross_process_ceo_prompt(self, *, max_age_s: float = 60.0) -> bool:
+        now = time.time()
+        matched_id = 0
+        try:
+            for ev in self.ledger.list_events(kind="ceo_prompted", limit=5):
+                if int(ev.id) > self._last_consumed_ceo_prompt_id and (now - float(ev.created_at or 0.0)) <= max_age_s:
+                    matched_id = max(matched_id, int(ev.id))
+            for ev in self.ledger.list_events(kind="human_decision_delivered", limit=8):
+                p = ev.payload or {}
+                if p.get("target_agent") != "ceo" and p.get("via") not in ("direct", "direct:ceo_fallback", "launch_ceo", "ceo_inbox"):
+                    continue
+                if int(ev.id) > self._last_consumed_ceo_prompt_id and (now - float(ev.created_at or 0.0)) <= max_age_s:
+                    matched_id = max(matched_id, int(ev.id))
+        except Exception:
+            return False
+        if matched_id > self._last_consumed_ceo_prompt_id:
+            self._last_consumed_ceo_prompt_id = matched_id
+            return True
+        return False
+
+    def _ceo_last_prompt_is_programmatic(self) -> bool:
+        if self.dry_run or getattr(self.herdr, "dry_run", False):
+            return False
+        try:
+            raw = self.herdr.agent_read("ceo", lines=80)
+        except Exception:
+            return False
+        if not raw:
+            return False
+        last_prompt = ""
+        for line in raw.splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith("> "):
+                body = stripped[2:].strip()
+                if body:
+                    last_prompt = body
+        if not last_prompt:
+            return False
+        return last_prompt.startswith(
+            (
+                "FACTORY_EVENT ",
+                "PROACTIVE_DIGEST ",
+                "Load role instructions from ",
+                "Process these pending factory events",
+            )
+        )
 
     def _record_singleton_prompt(self, role: str) -> None:
         norm = str(role or "").strip().lower()
@@ -1948,9 +2020,8 @@ class FactoryController:
                     f"Process these pending factory events immediately:\n{events_blob}"
                 )
                 try:
-                    self._ignore_next_ceo_reply_clear = True
+                    self._prepare_ceo_prompt(source="launch_ceo_pending")
                     self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
-                    self._record_singleton_prompt("ceo")
                     for dec in pending_decisions:
                         self.ledger.record_event(
                             "human_decision_delivered",
@@ -1969,7 +2040,7 @@ class FactoryController:
                     "Stay idle until factory-ctl sends a BLOCKED, STALE, CONFLICT, or DONE packet."
                 )
                 try:
-                    self._ignore_next_ceo_reply_clear = True
+                    self._prepare_ceo_prompt(source="launch_ceo_idle")
                     self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
                 except HerdrError as exc:
                     if "blocked" in f"{exc} {exc.stderr}".lower():
@@ -2011,9 +2082,8 @@ class FactoryController:
             )
             prompt = f"Process these pending factory events immediately:\n{events_blob}"
             try:
-                self._ignore_next_ceo_reply_clear = True
+                self._prepare_ceo_prompt(source="replay_ceo_session")
                 self.herdr.agent_prompt("ceo", prompt, wait=False)
-                self._record_singleton_prompt("ceo")
             except Exception:
                 pass
         return replayed_lanes
@@ -4098,9 +4168,8 @@ class FactoryController:
             return False, f"queued:{eff_status}"
         text = json.dumps(dict(packet), ensure_ascii=False, sort_keys=True)
         try:
-            self._ignore_next_ceo_reply_clear = True
+            self._prepare_ceo_prompt(source="dispatch_ceo_packet")
             self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
-            self._record_singleton_prompt("ceo")
             return True, "sent"
         except HerdrError as exc:
             self._enqueue_ceo_packet(packet, lane_id=lane_id, machine=machine, wake_key=wake_key, is_fleet=is_fleet)
@@ -4191,8 +4260,8 @@ class FactoryController:
                     lane_id=lane_id,
                 )
                 return {"delivered": False, "queued": True, "target": "ceo", "reason": f"ceo_{ceo_st}"}
+            self._prepare_ceo_prompt(source="proactive_fallback_ceo")
             self.herdr.agent_prompt("ceo", message, wait=False)
-            self._record_singleton_prompt("ceo")
             return {"delivered": True, "queued": False, "target": "ceo"}
         except Exception:
             self._enqueue_proactive_message(
@@ -4259,9 +4328,8 @@ class FactoryController:
             for item in batch
         )
         try:
-            self._ignore_next_ceo_reply_clear = True
+            self._prepare_ceo_prompt(source="flush_ceo_inbox")
             self.herdr.agent_prompt("ceo", blob, wait=False)
-            self._record_singleton_prompt("ceo")
         except HerdrError as exc:
             if "blocked" in f"{exc} {exc.stderr}".lower():
                 self._handle_ceo_blocked_transition(None, True)
@@ -4293,9 +4361,8 @@ class FactoryController:
         deferred_reason = ""
         if self.fleet_config.is_worker() and self.fleet_config.master:
             if self.dry_run or getattr(self.herdr, "dry_run", False):
-                self._ignore_next_ceo_reply_clear = True
+                self._prepare_ceo_prompt(source="wake_ceo_worker_dry")
                 self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
-                self._record_singleton_prompt("ceo")
             else:
                 ok, detail = relay_ceo_packet_to_master(
                     self.fleet_config.master,
@@ -7963,11 +8030,15 @@ class FactoryController:
             self._ceo_settled_at = time.time()
         elif ceo_status == "working":
             if self._last_ceo_status in ("idle", "blocked", "done"):
+                consumed_cross_proc = self._consume_cross_process_ceo_prompt()
                 if self._ignore_next_ceo_reply_clear:
                     self._ignore_next_ceo_reply_clear = False
+                elif consumed_cross_proc or self._ceo_last_prompt_is_programmatic():
+                    pass
                 else:
                     self.ledger.resolve_alerts(
                         hq_only=True,
+                        source="ceo_notify",
                         resolved_by="ceo_reply",
                         created_before=self._ceo_settled_at,
                     )
@@ -9654,9 +9725,10 @@ class FactoryController:
                 prompt_target = resolved_target
                 try:
                     if prompt_target == "ceo":
-                        self._ignore_next_ceo_reply_clear = True
+                        self._prepare_ceo_prompt(source="operator_decision")
+                    else:
+                        self._record_singleton_prompt(prompt_target)
                     self.herdr.agent_prompt(prompt_target, f"FACTORY_EVENT {text}", wait=False)
-                    self._record_singleton_prompt(prompt_target)
                     self.ledger.record_event(
                         "human_decision_delivered",
                         {
@@ -9671,9 +9743,8 @@ class FactoryController:
                 except Exception as exc:
                     if prompt_target == "proactive" and not target_found:
                         try:
-                            self._ignore_next_ceo_reply_clear = True
+                            self._prepare_ceo_prompt(source="operator_decision_fallback")
                             self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
-                            self._record_singleton_prompt("ceo")
                             self.ledger.record_event(
                                 "human_decision_delivered",
                                 {"decision_id": decision_id, "via": "direct:ceo_fallback", "target_agent": "ceo"},
