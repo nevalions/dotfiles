@@ -77,6 +77,7 @@ class DecisionsTuiState:
 
     pending_decision_action: tuple[str, str, str, str] | None = None
     pending_alert_action: tuple[str, str] | None = None
+    recently_handled_targets: dict[str, float] = field(default_factory=dict)
 
     last_refreshed_at: datetime | None = None
     last_refresh_ms: int = 0
@@ -85,9 +86,31 @@ class DecisionsTuiState:
 
 
 def pending_decisions(state: DecisionsTuiState) -> list[dict[str, Any]]:
-    if state.remote_decisions is not None:
-        return list(state.remote_decisions)
-    return build_pending_decisions(alerts=state.open_alerts, lanes=state.lanes, releases=state.releases)
+    raw = (
+        list(state.remote_decisions)
+        if state.remote_decisions is not None
+        else build_pending_decisions(alerts=state.open_alerts, lanes=state.lanes, releases=state.releases)
+    )
+    if not state.recently_handled_targets:
+        return raw
+    now = time.time()
+    active_handled = {k: ts for k, ts in state.recently_handled_targets.items() if now - ts < 90.0}
+    if len(active_handled) != len(state.recently_handled_targets):
+        state.recently_handled_targets = active_handled
+    if not active_handled:
+        return raw
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        keys = {
+            str(item.get("target") or ""),
+            str(item.get("alert_id") or ""),
+            str(item.get("release_id") or ""),
+        }
+        keys.discard("")
+        if keys & active_handled.keys():
+            continue
+        out.append(item)
+    return out
 
 
 def recent_decisions(state: DecisionsTuiState) -> list[dict[str, Any]]:
@@ -650,13 +673,18 @@ def run_decisions_tui(
                         delivery = str(res.get("delivery") or "recorded")
                         summary = str(res.get("decision") or dec_txt or opt_k)[:60]
                         with state_lock:
+                            handled_ts = time.time()
+                            if al_id:
+                                state.recently_handled_targets[al_id] = handled_ts
                             if res.get("alert_acked") and res.get("alert_id"):
                                 acked = str(res["alert_id"])
+                                state.recently_handled_targets[acked] = handled_ts
                                 state.open_alerts = [a for a in state.open_alerts if a.alert_id != acked]
                                 if state.remote_decisions is not None:
                                     state.remote_decisions = [d for d in state.remote_decisions if d.get("alert_id") != acked]
                             if res.get("release_id"):
                                 handled_rel = str(res["release_id"])
+                                state.recently_handled_targets[handled_rel] = handled_ts
                                 state.releases = [r for r in state.releases if r.release_id != handled_rel]
                                 if state.remote_decisions is not None:
                                     state.remote_decisions = [d for d in state.remote_decisions if d.get("release_id") != handled_rel]

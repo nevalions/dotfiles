@@ -1665,6 +1665,87 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         )
         self.assertEqual([c.issue_id for c in plan.spawn_actions], ["k-easy", "k-work1"])
 
+    def test_remote_release_decision_resolution_and_duplicate_suppression(self) -> None:
+        from lib.decisions_tui import DecisionsTuiState, pending_decisions
+        from lib.fleet import FleetConfig, RemoteHostSnapshot
+        from lib.ledger import ReleaseRecord
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "remote-rel-dec.db")
+        herdr = HerdrClient(dry_run=True)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            fleet_config=FleetConfig(role="master", host_name="bay-claw"),
+            prompts_dir=PROMPTS_DIR,
+            dry_run=False,
+        )
+        remote_rel = ReleaseRecord(
+            release_id="archlinux:government-tenders-fa9d1255",
+            lane_id="archlinux:government-tenders-tenders-80m",
+            issue_id="tenders-80m",
+            repo_root="/home/linroot/code/government-tenders",
+            repo_name="government-tenders",
+            repo_slug="nevalions/government-tenders",
+            base_branch="main",
+            commit_sha="fa9d1255" + "0" * 32,
+            pr_number=1,
+            pr_url=None,
+            tag="fa9d125",
+            status="await_deploy_approval",
+            ci_state="success",
+            ci_checks={},
+            failed_checks=[],
+            risk_flags=[],
+            stages=[{"name": "government-tenders-bay", "overlay": "government-tenders/overlays/prod", "images": ["government-tenders"]}],
+            current_stage_idx=0,
+            deploy_mode="manual",
+            deploy_pid=None,
+            deploy_log_path=None,
+            kube_pr_number=None,
+            kube_pr_url=None,
+            kube_merge_sha=None,
+            previous_pins={},
+            rollback_cmd=None,
+            rollout_detail="Ready",
+            last_notified_key=None,
+            error_summary=None,
+            created_at=1000.0,
+            updated_at=1000.0,
+            completed_at=None,
+            machine="archlinux",
+        )
+        remote_snap = RemoteHostSnapshot(
+            machine="archlinux",
+            host_name="archlinux",
+            role="worker",
+            state="connected",
+            ok=True,
+            releases=[remote_rel],
+        )
+
+        # Fresh controller (empty _fleet_snapshots) resolves remote release passed via alert_id and deploys on archlinux.
+        remote_calls: list[tuple[str, list[str]]] = []
+        with (
+            mock.patch("lib.controller.collect_fleet_snapshots", return_value=[remote_snap]),
+            mock.patch("lib.controller.run_remote_factory_json", side_effect=lambda m, a, **_kw: remote_calls.append((m, list(a))) or {}),
+        ):
+            res1 = ctl.record_operator_decision(alert_id="archlinux:government-tenders-fa9d1255", option="1")
+            res2 = ctl.record_operator_decision(alert_id="archlinux:government-tenders-fa9d1255", option="1")
+
+        self.assertEqual(res1["delivery"], "release_deploy")
+        self.assertEqual(res1["target_agent"], "deploy")
+        self.assertEqual(res1["release_id"], "archlinux:government-tenders-fa9d1255")
+        self.assertEqual(remote_calls, [("archlinux", ["release", "deploy", "government-tenders-fa9d1255"])])
+        # Second identical keypress within 30s is suppressed cleanly without recording a duplicate event!
+        self.assertEqual(res2["delivery"], "duplicate_suppressed")
+        self.assertEqual(res2["decision_id"], res1["decision_id"])
+        hd_events = [e for e in ledger.list_events(limit=20) if e.kind == "human_decision"]
+        self.assertEqual(len(hd_events), 1)
+
+        # Decisions TUI hides recently handled release immediately even before stale fleet cache expires.
+        tui_state = DecisionsTuiState(releases=[remote_rel], recently_handled_targets={remote_rel.release_id: time.time()})
+        self.assertEqual(pending_decisions(tui_state), [])
+
 
 if __name__ == "__main__":
     unittest.main()

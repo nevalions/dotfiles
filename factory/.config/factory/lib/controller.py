@@ -9249,6 +9249,20 @@ class FactoryController:
             return ("", local_rel.release_id, local_rel)
         rem_m, raw_rid = split_machine_key(raw)
         if rem_m and raw_rid:
+            if not self._fleet_snapshots and self.fleet_config.is_master() and not self.dry_run:
+                try:
+                    snaps = collect_fleet_snapshots(
+                        self.fleet_config,
+                        include_beads=False,
+                        include_skills=False,
+                        include_tokens=False,
+                        max_cache_age_s=300.0,
+                        hc_binary=self.herdr.hc_binary,
+                    )
+                    if snaps:
+                        self._fleet_snapshots = list(snaps)
+                except Exception:
+                    pass
             for snap in self._fleet_snapshots:
                 if snap.ok and snap.machine == rem_m:
                     for rrel in snap.releases:
@@ -9257,6 +9271,35 @@ class FactoryController:
             if not raw_rid.startswith("alert-"):
                 return (rem_m, raw_rid, None)
         return ("", "", None)
+
+    def _find_recent_duplicate_decision(
+        self,
+        *,
+        target_key: str,
+        option: str,
+        decision: str,
+        window_s: float = 30.0,
+    ) -> dict[str, Any] | None:
+        if not target_key:
+            return None
+        cutoff = time.time() - max(1.0, float(window_s))
+        for ev in reversed(self.ledger.list_events(since=cutoff, limit=30)):
+            if ev.kind != "human_decision" or not isinstance(ev.payload, dict):
+                continue
+            p = ev.payload
+            ev_targets = {
+                str(p.get("release_id") or "").strip(),
+                str(p.get("alert_id") or "").strip(),
+                str(p.get("lane_id") or "").strip(),
+            }
+            ev_targets.discard("")
+            if target_key not in ev_targets:
+                continue
+            ev_opt = str(p.get("option") or "").strip().upper()
+            ev_dec = str(p.get("decision") or "").strip()
+            if (option and ev_opt == option) or (decision and ev_dec == decision):
+                return p
+        return None
 
     def record_operator_decision(
         self,
@@ -9298,6 +9341,28 @@ class FactoryController:
                 action = "skip"
             else:
                 raise ValueError("Release decision requires option 1 (deploy) or 2 (skip).")
+            eff_opt = norm_option or ("1" if action == "deploy" else "2")
+            dup_rel = self._find_recent_duplicate_decision(
+                target_key=rel_full_id,
+                option=eff_opt,
+                decision=norm_decision,
+            )
+            if dup_rel is not None:
+                return {
+                    "decision_id": str(dup_rel.get("decision_id") or ""),
+                    "alert_id": "",
+                    "release_id": rel_full_id,
+                    "lane_id": "",
+                    "machine": rel_machine,
+                    "target_agent": "deploy",
+                    "title": str(dup_rel.get("title") or f"Release {rel_full_id}"),
+                    "option": eff_opt,
+                    "decision": str(dup_rel.get("decision") or ""),
+                    "decision_path": "",
+                    "alert_acked": True,
+                    "delivery": "duplicate_suppressed",
+                    "delivery_detail": f"already submitted {dup_rel.get('decision_id') or ''} for {rel_full_id}",
+                }
             decision_id = f"dec-{uuid.uuid4().hex[:12]}"
             tag_label = (getattr(matched_rel, "tag", None) or raw_rel_id) if matched_rel is not None else raw_rel_id
             repo_name = getattr(matched_rel, "repo_name", "") if matched_rel is not None else ""
@@ -9413,6 +9478,28 @@ class FactoryController:
 
         if not full_decision:
             raise ValueError("Decision text or --option is required.")
+
+        dup_target = norm_alert_id or norm_lane_id
+        dup_prev = self._find_recent_duplicate_decision(
+            target_key=dup_target,
+            option=norm_option,
+            decision=full_decision,
+        )
+        if dup_prev is not None:
+            return {
+                "decision_id": str(dup_prev.get("decision_id") or ""),
+                "alert_id": norm_alert_id,
+                "lane_id": norm_lane_id,
+                "machine": machine,
+                "target_agent": str(dup_prev.get("target_agent") or "ceo"),
+                "title": str(dup_prev.get("title") or ""),
+                "option": norm_option,
+                "decision": str(dup_prev.get("decision") or full_decision),
+                "decision_path": "",
+                "alert_acked": True,
+                "delivery": "duplicate_suppressed",
+                "delivery_detail": f"already submitted {dup_prev.get('decision_id') or ''} for {dup_target}",
+            }
 
         decision_id = f"dec-{uuid.uuid4().hex[:12]}"
         decided_at = time.time()
