@@ -932,8 +932,8 @@ def build_local_snapshot(
         item.to_dict() for item in ledger.list_wiki_queue(status="pending_relay", limit=100)
     ]
     wiki_queue = ledger.wiki_queue_summary()
-    token_usage = [t.to_dict() for t in ledger.list_token_usage()] if include_tokens else []
-    skill_observations = [r.to_dict() for r in ledger.list_skill_observations()] if include_skills else []
+    token_usage = [t.to_dict() for t in ledger.list_token_usage()[-1500:]] if include_tokens else []
+    skill_observations = [r.to_dict() for r in ledger.list_skill_observations()[-1500:]] if include_skills else []
     skill_attempt_totals = [r.to_dict() for r in ledger.list_skill_attempt_totals()] if include_skills else []
     skill_evaluations = [r.to_dict() for r in ledger.list_skill_evaluations()] if include_skills else []
 

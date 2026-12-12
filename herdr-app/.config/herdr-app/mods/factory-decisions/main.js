@@ -228,9 +228,9 @@ export default class FactoryDecisions extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await exec(this.command(), ["hq-snapshot", "--no-stats", "--no-skills", "--no-sync-tokens"], {
+        const r = await exec(this.command(), ["hq-snapshot", "--no-beads", "--no-stats", "--no-skills", "--no-sync-tokens", "--active-only"], {
           on: this.machine(),
-          timeout: 60000,
+          timeout: 30000,
         });
         if (r.code !== 0) throw new Error(String(r.stderr || r.stdout || `exit ${r.code}`).trim().split("\n").slice(-2).join(" "));
         const parsed = JSON.parse(r.stdout);

@@ -739,6 +739,90 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertTrue(p_up.up)
         self.assertTrue(p_up.no_focus)
 
+    def test_standalone_decisions_tui_direct_option_hotkeys_and_fast_snapshot_flags(self) -> None:
+        from lib.decisions_tui import (
+            DecisionsTuiState,
+            handle_decisions_key,
+            hydrate_decisions_from_snapshot,
+            render_decisions_tui_frame,
+        )
+        from lib.hq_snapshot import collect_hq_snapshot
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "fast-dec.db")
+        ledger.create_lane(
+            lane_id="kube-lvl47-kube-62erh",
+            issue_id="kube-62erh",
+            repo_root="/r/kube-lvl47",
+            repo_name="kube-lvl47",
+            worktree_path="/w/kube-62erh",
+            branch="factory/kube-62erh",
+            base_branch="main",
+            base_sha="c" * 40,
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="m",
+        )
+        ledger.update_lane("kube-lvl47-kube-62erh", stage="deliver", status="NEEDS_USER", blocker_summary="Apply CNAME?")
+        ledger.create_lane(
+            lane_id="kube-lvl47-cleaned-old",
+            issue_id="old-1",
+            repo_root="/r/kube-lvl47",
+            repo_name="kube-lvl47",
+            worktree_path="/w/old-1",
+            branch="factory/old-1",
+            base_branch="main",
+            base_sha="d" * 40,
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="m",
+        )
+        ledger.update_lane("kube-lvl47-cleaned-old", stage="done", status="CLEANED")
+        al, _ = ledger.open_alert(
+            dedupe_key="lane:kube-lvl47-kube-62erh:dns",
+            title="Apply Gcore DNS CNAME",
+            body="Options:\n1) Apply now\n2) Hold\nRecommended: Option 1",
+            source="ceo_notify",
+            lane_id="kube-lvl47-kube-62erh",
+        )
+
+        # Fast snapshot with beads_fn=None and active_only_lanes=True excludes CLEANED lanes and never calls beads.
+        snap = collect_hq_snapshot(
+            beads_fn=None,
+            ledger=ledger,
+            stats_with_fleet_fn=None,
+            skills_with_fleet_fn=None,
+            active_only_lanes=True,
+        )
+        self.assertEqual([ln["lane_id"] for ln in snap["lanes"]], ["kube-lvl47-kube-62erh"])
+        self.assertEqual(len(snap["decisions"]), 1)
+
+        # Standalone DecisionsTuiState renders without 8-tab bar and lets '2' pick Option 2 directly.
+        state = DecisionsTuiState()
+        hydrate_decisions_from_snapshot(state, snap, hq_machine="bay-claw")
+        frame_txt = "\n".join(ln.text for ln in render_decisions_tui_frame(state, 110, 28))
+        self.assertIn("FACTORY DECISIONS [HQ:bay-claw]", frame_txt)
+        self.assertNotIn("[1] Beads", frame_txt)
+        self.assertIn("Apply Gcore DNS CNAME", frame_txt)
+
+        quit_flag, actions = handle_decisions_key(state, "2")
+        self.assertFalse(quit_flag)
+        self.assertTrue(state.composer_open)
+        self.assertEqual(state.composer_selected_option, 1)
+        for ch in "later":
+            handle_decisions_key(state, ch)
+        quit_flag, actions = handle_decisions_key(state, "\n")
+        self.assertFalse(quit_flag)
+        self.assertFalse(state.composer_open)
+        self.assertIn("decision_action", actions)
+        self.assertEqual(state.pending_decision_action, (al.alert_id, "kube-lvl47-kube-62erh", "2", "later"))
+
+        cli = _load_cli_module()
+        parsed_hs = cli.build_parser().parse_args(["hq-snapshot", "--no-beads", "--no-stats", "--no-skills", "--active-only"])
+        self.assertTrue(parsed_hs.no_beads)
+        self.assertTrue(parsed_hs.active_only)
+
 
 if __name__ == "__main__":
     unittest.main()

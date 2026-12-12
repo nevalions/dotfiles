@@ -411,6 +411,7 @@ def collect_hq_snapshot(
     parse_since_fn: Callable[[str], float | None] | None = None,
     max_lanes: int = DEFAULT_MAX_LANES,
     is_master: bool = False,
+    active_only_lanes: bool = False,
 ) -> dict[str, Any]:
     """Gather live sources best-effort, recording failures in `errors` instead of raising."""
     errors: dict[str, str] = {}
@@ -423,8 +424,10 @@ def collect_hq_snapshot(
             return default
 
     since_ts = parse_since_fn(since) if parse_since_fn is not None else None
-    beads_snapshot = _try("beads", beads_fn, {})
+    beads_snapshot = _try("beads", beads_fn, {}) if beads_fn is not None else {}
     lanes = list(_try("lanes", lambda: ledger.list_lanes(active_only=False), []))
+    if active_only_lanes:
+        lanes = [ln for ln in lanes if ln.status not in ("CLEANED", "CANCELLED")]
     releases = list(_try("releases", lambda: ledger.list_releases(active_only=False), []))
     events = list(_try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS)[-EVENT_FEED_LIMIT:], []))
     alerts = list(_try("alerts", lambda: ledger.list_alerts(open_only=True), []))

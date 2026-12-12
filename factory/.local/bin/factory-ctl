@@ -118,6 +118,7 @@ from lib.kube_watch import (  # noqa: E402
 )
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
+from lib.decisions_tui import run_decisions_tui  # noqa: E402
 from lib.hq_snapshot import collect_hq_snapshot  # noqa: E402
 from lib.hq_tui import TABS as HQ_TABS, _live_terminal_size, run_hq_tui, run_skills_tui  # noqa: E402
 from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
@@ -590,7 +591,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
     interactive_tui = sys.stdout.isatty() and sys.stdin.isatty() and not args.quiet and not getattr(args, "plain", False)
     if interactive_tui:
         db_path = Path(args.db) if getattr(args, "db", None) else None
-        hooks = _make_hq_tui_hooks(args)
+        hooks = _make_hq_tui_hooks(
+            args,
+            fleet_include_beads=False,
+            fleet_include_tokens=False,
+            fleet_include_skills=False,
+        )
 
         def _collect_beads() -> dict:
             return collect_local_beads(_resolve_beads_watch_repos(args))
@@ -777,7 +783,13 @@ def _resolve_beads_watch_repos(args: argparse.Namespace) -> list[Path]:
     return discover_local_bead_repos(extra_repos=extra_repos)
 
 
-def _make_hq_tui_hooks(args: argparse.Namespace) -> dict[str, object]:
+def _make_hq_tui_hooks(
+    args: argparse.Namespace,
+    *,
+    fleet_include_beads: bool = True,
+    fleet_include_tokens: bool = True,
+    fleet_include_skills: bool = True,
+) -> dict[str, object]:
     backend = getattr(args, "backend", None)
     last_ceo_status: dict[str, tuple[bool, str]] = {"val": (False, "")}
 
@@ -795,7 +807,12 @@ def _make_hq_tui_hooks(args: argparse.Namespace) -> dict[str, object]:
         cur_cfg = load_fleet_config()
         if not cur_cfg.is_master():
             return []
-        return collect_fleet_snapshots(cur_cfg, include_beads=True)
+        return collect_fleet_snapshots(
+            cur_cfg,
+            include_beads=fleet_include_beads,
+            include_tokens=fleet_include_tokens,
+            include_skills=fleet_include_skills,
+        )
 
     def _fetch_bead_detail(repo_path: str, issue_id: str):
         remote_machine, raw_path = split_machine_key(repo_path)
@@ -913,7 +930,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
 
     if sys.stdout.isatty() and sys.stdin.isatty() and not getattr(args, "plain", False):
         db_path = Path(args.db) if getattr(args, "db", None) else None
-        hooks = _make_hq_tui_hooks(args)
+        hooks = _make_hq_tui_hooks(args, fleet_include_skills=False)
         try:
             outcome = run_hq_tui(
                 _collect,
@@ -933,6 +950,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 decision_action_fn=hooks["decision_action_fn"],
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
+                beads_interval=max(60.0, float(args.interval) * 4.0),
             )
             if outcome == "reload":
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
@@ -999,12 +1017,16 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
     local_only = bool(getattr(args, "local", False))
     if fleet_cfg.is_worker() and fleet_cfg.master and not local_only and not getattr(args, "db", None):
         remote_argv = ["hq-snapshot", "--since", args.since]
+        if args.no_beads:
+            remote_argv.append("--no-beads")
         if args.no_stats:
             remote_argv.append("--no-stats")
         if args.no_skills:
             remote_argv.append("--no-skills")
         if args.no_agents:
             remote_argv.append("--no-agents")
+        if args.active_only:
+            remote_argv.append("--active-only")
         if args.sync_tokens is True:
             remote_argv.append("--sync-tokens")
         elif args.sync_tokens is False:
@@ -1068,7 +1090,15 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         )
 
     fleet_snaps_fn = (
-        (lambda: collect_fleet_snapshots(fleet_cfg, include_beads=True))
+        (
+            lambda: collect_fleet_snapshots(
+                fleet_cfg,
+                include_beads=not bool(args.no_beads),
+                include_tokens=not bool(args.no_stats),
+                include_skills=not bool(args.no_skills),
+                active_only_lanes=bool(args.active_only),
+            )
+        )
         if (fleet_cfg.is_master() and not local_only)
         else None
     )
@@ -1108,7 +1138,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         }
 
     snapshot = collect_hq_snapshot(
-        beads_fn=lambda: collect_local_beads(_resolve_beads_watch_repos(args)),
+        beads_fn=None if args.no_beads else (lambda: collect_local_beads(_resolve_beads_watch_repos(args))),
         ledger=ledger,
         since=args.since,
         stats_with_fleet_fn=None if args.no_stats else _stats_with_fleet,
@@ -1116,12 +1146,13 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         gates_fn=load_gate_modes,
         agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend)),
         fleet_snapshots_fn=fleet_snaps_fn,
-        proactive_fn=_proactive_summary,
+        proactive_fn=None if (args.no_beads and args.no_stats) else _proactive_summary,
         wiki_queue_fn=ro_ledger.wiki_queue_summary,
-        wiki_hub_fn=lambda: inspect_wiki_hub(load_wiki_config()),
+        wiki_hub_fn=None if (args.no_beads and args.no_stats) else (lambda: inspect_wiki_hub(load_wiki_config())),
         parse_since_fn=parse_since,
         max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
         is_master=fleet_cfg.is_master() and not local_only,
+        active_only_lanes=bool(args.active_only),
     )
     print(json.dumps(snapshot, indent=2 if args.pretty else None, separators=None if args.pretty else (",", ":")))
     return 0
@@ -1687,7 +1718,11 @@ def _run_report_view(
     emit_self_resume([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], cwd=os.getcwd())
 
     if sys.stdout.isatty() and sys.stdin.isatty() and not getattr(args, "plain", False) and not args.json:
-        hooks = _make_hq_tui_hooks(args)
+        hooks = _make_hq_tui_hooks(
+            args,
+            fleet_include_beads=False,
+            fleet_include_skills=(initial_tab == "skills"),
+        )
         try:
             outcome = run_hq_tui(
                 hooks["collect_beads_fn"],
@@ -1712,6 +1747,7 @@ def _run_report_view(
                 decision_action_fn=hooks["decision_action_fn"],
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
+                beads_interval=120.0,
             )
             if outcome == "reload":
                 os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
@@ -2388,7 +2424,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             watch_running=is_watch_running(ctl.ledger.db_path),
             max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=cfg),
         )
-        print(json.dumps(snap, indent=2))
+        print(json.dumps(snap, separators=(",", ":")))
         return 0
 
     if action == "status":
@@ -2930,16 +2966,16 @@ def _print_decision_card(item: dict[str, Any], *, index: int | None = None, tota
 def _run_decide_watch(args: argparse.Namespace) -> int:
     fleet_cfg = load_fleet_config()
     local_only = bool(getattr(args, "local", False))
-    interval = max(1.0, float(getattr(args, "interval", 10.0) or 10.0))
+    interval = max(1.0, float(getattr(args, "interval", 6.0) or 6.0))
     use_remote_hq = bool(fleet_cfg.is_worker() and fleet_cfg.master and not local_only and not getattr(args, "db", None))
     if use_remote_hq:
         master = str(fleet_cfg.master)
-        timeout_s = max(30.0, fleet_cfg.poll_timeout_s * 3.0)
+        timeout_s = max(20.0, fleet_cfg.poll_timeout_s)
 
         def _remote_snapshot() -> dict[str, Any]:
             return run_remote_factory_json(
                 master,
-                ["hq-snapshot", "--no-stats", "--no-skills", "--no-sync-tokens"],
+                ["hq-snapshot", "--no-beads", "--no-stats", "--no-skills", "--no-sync-tokens", "--active-only"],
                 timeout_s=timeout_s,
             )
 
@@ -2962,12 +2998,10 @@ def _run_decide_watch(args: argparse.Namespace) -> int:
             raise RuntimeError(f"Unsupported alert action: {verb}")
 
         while True:
-            outcome = run_hq_tui(
-                None,
+            outcome = run_decisions_tui(
                 ledger_factory=None,
                 interval=interval,
                 source_fingerprint_fn=_source_fingerprint,
-                initial_tab="decisions",
                 remote_snapshot_fn=_remote_snapshot,
                 remote_alert_action_fn=_remote_alert,
                 decision_action_fn=_remote_decide,
@@ -2979,24 +3013,55 @@ def _run_decide_watch(args: argparse.Namespace) -> int:
             return 0
 
     db_path = Path(args.db) if getattr(args, "db", None) else None
-    hooks = _make_hq_tui_hooks(args)
+    backend = getattr(args, "backend", None)
+    last_ceo_status: dict[str, tuple[bool, str]] = {"val": (False, "")}
+
+    def _poll_agents() -> dict[str, str]:
+        statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend)
+        last_ceo_status["val"] = (ceo_blocked, ceo_detail)
+        return statuses
+
+    def _poll_slim_fleet() -> list:
+        cur_cfg = load_fleet_config()
+        if not cur_cfg.is_master() or local_only:
+            return []
+        return collect_fleet_snapshots(
+            cur_cfg,
+            include_beads=False,
+            include_tokens=False,
+            include_skills=False,
+            active_only_lanes=True,
+        )
+
+    def _remote_alert(machine: str, verb: str, raw_alert_id: str) -> str:
+        if verb == "ack":
+            run_remote_factory_json(machine, ["alert", "ack", "--id", raw_alert_id], timeout_s=30.0)
+            return f"[{machine}] acked {raw_alert_id}"
+        raise RuntimeError(f"Unsupported alert action: {verb}")
+
+    def _decide_local(alert_id: str | None, lane_id: str | None, option: str | None, decision: str) -> dict[str, Any]:
+        ctl = _make_controller(args)
+        return ctl.record_operator_decision(
+            decision=decision,
+            alert_id=alert_id or None,
+            lane_id=lane_id or None,
+            option=option or None,
+            ack_alert=True,
+            notify_ceo=True,
+        )
+
     while True:
-        outcome = run_hq_tui(
-            hooks["collect_beads_fn"],  # type: ignore[arg-type]
-            fetch_bead_detail_fn=hooks["fetch_bead_detail_fn"],  # type: ignore[arg-type]
+        outcome = run_decisions_tui(
             ledger_factory=lambda: FactoryLedger(db_path=db_path),
-            active_gates_fn=load_gate_modes,
-            interval=interval,
+            agent_statuses_fn=_poll_agents,
+            ceo_status_fn=lambda: last_ceo_status["val"],
+            fleet_snapshots_fn=_poll_slim_fleet if (fleet_cfg.is_master() and not local_only) else None,
+            remote_alert_action_fn=_remote_alert if fleet_cfg.is_master() else None,
+            decision_action_fn=_decide_local,
             source_fingerprint_fn=_source_fingerprint,
-            initial_tab="decisions",
-            agent_statuses_fn=hooks["agent_statuses_fn"],  # type: ignore[arg-type]
-            ceo_status_fn=hooks["ceo_status_fn"],  # type: ignore[arg-type]
-            fleet_snapshots_fn=hooks["fleet_snapshots_fn"],  # type: ignore[arg-type]
-            remote_release_action_fn=hooks["remote_release_action_fn"],  # type: ignore[arg-type]
-            remote_alert_action_fn=hooks["remote_alert_action_fn"],  # type: ignore[arg-type]
-            decision_action_fn=hooks["decision_action_fn"],  # type: ignore[arg-type]
-            max_lanes=hooks["max_lanes"],  # type: ignore[arg-type]
-            is_master=hooks["is_master"],  # type: ignore[arg-type]
+            interval=interval,
+            max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
+            is_master=fleet_cfg.is_master() and not local_only,
         )
         if outcome == "reload":
             os.execv(sys.executable, [sys.executable, *sys.argv])
@@ -3364,9 +3429,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_hs = sub.add_parser("hq-snapshot", help="Print a JSON snapshot of every factory-hq tab for GUI clients (herdr-app factory-hq mod)")
     p_hs.add_argument("--since", default="all", help="Stats/Skills window (today, 24h, 7d, 30d, all)")
     p_hs.add_argument("--repo", action="append", help="Explicit repository path to scan for beads (repeatable)")
+    p_hs.add_argument("--no-beads", action="store_true", help="Skip local and remote beads scanning (much faster)")
     p_hs.add_argument("--no-stats", action="store_true", help="Skip the Stats/Graphs report")
     p_hs.add_argument("--no-skills", action="store_true", help="Skip the Skills report")
     p_hs.add_argument("--no-agents", action="store_true", help="Skip Herdr agent status polling")
+    p_hs.add_argument("--active-only", action="store_true", help="Omit CLEANED/CANCELLED lanes from snapshot")
     p_hs.add_argument("--sync-tokens", dest="sync_tokens", action="store_true", default=None, help="Sync all AGY/Jev tokens before reporting (slower)")
     p_hs.add_argument("--no-sync-tokens", dest="sync_tokens", action="store_false", help="Skip syncing AGY/Jev tokens")
     p_hs.add_argument("--local", action="store_true", help="Build snapshot strictly from this host (skip fleet federation/master proxy)")
@@ -4016,7 +4083,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_decide.add_argument("--option", "-o", default=None, help="Select a parsed option key (e.g. 1, 2, A)")
     p_decide.add_argument("--note", "-m", default="", help="Optional decision note or freeform text")
     p_decide.add_argument("--watch", "-w", action="store_true", help="Run persistent live CLI Decisions dashboard (like watch / beads-watch)")
-    p_decide.add_argument("--interval", type=float, default=10.0, help="Refresh interval seconds in --watch mode (default: 10.0)")
+    p_decide.add_argument("--interval", type=float, default=6.0, help="Refresh interval seconds in --watch mode (default: 6.0)")
     p_decide.add_argument("--up", action="store_true", help="Create or focus the dedicated `factory-decisions` Herdr space running `decide --watch`")
     p_decide.add_argument("--no-focus", action="store_true", help="With --up, do not switch focus to `factory-decisions`")
     p_decide.add_argument("--list", action="store_true", help="List pending decisions and exit")

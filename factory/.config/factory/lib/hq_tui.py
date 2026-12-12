@@ -2708,6 +2708,8 @@ def run_hq_tui(
             extra_skill_observations: Sequence[SkillObservationRecord] | None = None,
             extra_skill_attempt_totals: Sequence[SkillAttemptTotalRecord] | None = None,
             extra_skill_evaluations: Sequence[SkillEvaluationRecord] | None = None,
+            include_stats: bool = True,
+            include_skills: bool = True,
         ) -> tuple[
             list[LaneRecord],
             dict[str, Any] | None,
@@ -2726,13 +2728,17 @@ def run_hq_tui(
             ledger = ledger_factory()
             since_ts = parse_since(since_spec)
             ro_ledger = ledger if ledger.read_only else FactoryLedger(db_path=ledger.db_path, read_only=True)
-            skills_report = compute_skills_report(
-                ro_ledger,
-                since=since_ts,
-                source=skills_source,
-                extra_skill_observations=extra_skill_observations,
-                extra_skill_attempt_totals=extra_skill_attempt_totals,
-                extra_skill_evaluations=extra_skill_evaluations,
+            skills_report = (
+                compute_skills_report(
+                    ro_ledger,
+                    since=since_ts,
+                    source=skills_source,
+                    extra_skill_observations=extra_skill_observations,
+                    extra_skill_attempt_totals=extra_skill_attempt_totals,
+                    extra_skill_evaluations=extra_skill_evaluations,
+                )
+                if (include_skills or ledger.read_only)
+                else None
             )
             if ledger.read_only:
                 return ([], None, None, {}, None, [], {}, [], skills_report, [], [])
@@ -2741,22 +2747,24 @@ def run_hq_tui(
             wiki_lock = ledger.lock_status("wiki")
             wiki_queue = ledger.wiki_queue_summary()
             gates = active_gates_fn() if active_gates_fn is not None else {}
-            exp_cfg = load_experiments_config(experiments_config_path)
-            cal_log = calibration_log if calibration_log is not None else DEFAULT_CALIBRATION_LOG
-            brain_dir = agy_brain_dir if agy_brain_dir is not None else DEFAULT_AGY_BRAIN_DIR
-            stats_report = compute_stats(
-                ledger,
-                since=since_ts,
-                repo=repo_filter,
-                calibration_log=cal_log,
-                active_gates=gates,
-                include_jev=True,
-                experiments_config=exp_cfg,
-                agy_brain_dir=brain_dir,
-                sync_tokens=False,
-                extra_lanes=extra_lanes,
-                extra_token_usage=extra_token_usage,
-            )
+            stats_report = None
+            if include_stats:
+                exp_cfg = load_experiments_config(experiments_config_path)
+                cal_log = calibration_log if calibration_log is not None else DEFAULT_CALIBRATION_LOG
+                brain_dir = agy_brain_dir if agy_brain_dir is not None else DEFAULT_AGY_BRAIN_DIR
+                stats_report = compute_stats(
+                    ledger,
+                    since=since_ts,
+                    repo=repo_filter,
+                    calibration_log=cal_log,
+                    active_gates=gates,
+                    include_jev=True,
+                    experiments_config=exp_cfg,
+                    agy_brain_dir=brain_dir,
+                    sync_tokens=False,
+                    extra_lanes=extra_lanes,
+                    extra_token_usage=extra_token_usage,
+                )
             progress_map: dict[str, ProgressSnapshot] = {}
             for ln in lanes:
                 if _is_lane_active(ln):
@@ -2954,13 +2962,15 @@ def run_hq_tui(
                                 watch_ctx = tick_res
                         except Exception:
                             watch_ctx = {}
-                    need_beads = (
+                    tab_wants_beads = active_tab_now in ("beads", "dash")
+                    need_beads = tab_wants_beads and (
                         beads_interval is None
                         or manual_refresh
-                        or active_tab_now == "beads"
                         or last_beads_refresh == 0.0
                         or (now - last_beads_refresh >= beads_interval)
                     )
+                    need_stats = active_tab_now in ("dash", "stats", "graphs")
+                    need_skills = active_tab_now == "skills"
                     if collect_beads_fn is not None and need_beads:
                         try:
                             snap = collect_beads_fn()
@@ -3011,6 +3021,8 @@ def run_hq_tui(
                             extra_skill_observations=remote_sk_obs or None,
                             extra_skill_attempt_totals=remote_sk_totals or None,
                             extra_skill_evaluations=remote_sk_evals or None,
+                            include_stats=need_stats,
+                            include_skills=need_skills,
                         )
                     except Exception:
                         ledger_ok = False
@@ -3066,6 +3078,8 @@ def run_hq_tui(
                     last_full_refresh = time.monotonic()
                 elif do_stats:
                     force_stats.clear()
+                    need_stats = active_tab_now in ("dash", "stats", "graphs")
+                    need_skills = active_tab_now == "skills"
                     remote_lanes, remote_tokens, remote_sk_obs, remote_sk_totals, remote_sk_evals = _extract_remote_fleet_records(
                         last_fleet_snaps
                     )
@@ -3081,6 +3095,8 @@ def run_hq_tui(
                             extra_skill_observations=remote_sk_obs or None,
                             extra_skill_attempt_totals=remote_sk_totals or None,
                             extra_skill_evaluations=remote_sk_evals or None,
+                            include_stats=need_stats,
+                            include_skills=need_skills,
                         )
                     except Exception:
                         ledger_ok = False
@@ -3205,15 +3221,21 @@ def run_hq_tui(
                     continue
 
                 with state_lock:
+                    prev_tab = state.active_tab
                     should_quit, actions = handle_key(state, ch, page_size=max(1, height - 6))
+                    switched_to_unloaded_beads = (
+                        state.active_tab != prev_tab
+                        and state.active_tab in ("beads", "dash")
+                        and int(state.beads_snapshot.get("repos_scanned") or 0) == 0
+                    )
                 if should_quit:
                     result_holder[0] = "quit"
                     break
-                if "refresh" in actions:
+                if "refresh" in actions or switched_to_unloaded_beads:
                     force_refresh.set()
                 if "reload_stats" in actions:
                     force_stats.set()
-                if actions:
+                if actions or switched_to_unloaded_beads:
                     worker_wake.set()
         finally:
             stop_event.set()
