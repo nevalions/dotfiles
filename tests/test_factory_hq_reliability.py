@@ -1849,6 +1849,195 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertEqual(len(signals), 2)
         self.assertEqual(sorted(s.payload["alertname"] for s in signals), ["ForgejoNotReady", "KubePersistentVolumeFillingUp"])
 
+    def test_proactive_overflow_fills_1_arch_and_2_bay_from_shared_beads(self) -> None:
+        from dataclasses import replace
+        from lib.beads import BeadIssue
+        from lib.fleet import RemoteHostSnapshot
+        from lib.ledger import ProactiveTriageRecord
+        from lib.proactive import (
+            HostCapabilities,
+            ProactiveConfig,
+            evaluate_proactive_tick,
+            gather_proactive_candidates,
+            gather_proactive_host_issue_paths,
+        )
+
+        cfg = ProactiveConfig(
+            enabled=True,
+            mode="propose_and_labeled",
+            max_auto_lanes=3,
+            master_max_auto_lanes=2,
+            worker_max_auto_lanes=1,
+            master_spawn_policy="always",
+            master_allow_repos=("kube-lvl47",),
+            preferred_worker="archlinux",
+            auto_spawn_work=True,
+            auto_spawn_work_max_priority=2,
+        )
+        host_ok = HostCapabilities(
+            host_name="bay-claw",
+            capable=True,
+            reasons=(),
+            hc_reachable=True,
+            tools={},
+            free_ram_gb=12.0,
+            free_disk_gb=80.0,
+            cpu_count=4,
+            forgejo_token_present=True,
+            kube_contexts=("bay", "vas"),
+            kube_watch_ready={"alerts": True, "renovate": True, "cves": True},
+        )
+        issue_ids = ("kube-w1", "kube-w2", "kube-w3", "kube-w4")
+        local_beads = {
+            "repo_paths": ["/home/linroot/code/kube-lvl47"],
+            "issues": [
+                BeadIssue(id=iid, title=f"Work item {iid}", status="open", priority=2, repo="kube-lvl47", repo_path="/home/linroot/code/kube-lvl47")
+                for iid in issue_ids
+            ],
+        }
+        remote_snap = RemoteHostSnapshot(
+            machine="archlinux",
+            host_name="archlinux",
+            role="worker",
+            state="connected",
+            ok=True,
+            beads_snapshot={
+                "issues": [
+                    BeadIssue(
+                        id=iid,
+                        title=f"Work item {iid}",
+                        status="open",
+                        priority=2,
+                        repo="archlinux/kube-lvl47",
+                        repo_path="archlinux:/home/linroot/code/kube-lvl47",
+                    )
+                    for iid in issue_ids
+                ]
+            },
+        )
+        cands = gather_proactive_candidates(
+            local_beads,
+            [remote_snap],
+            labeled_reader=lambda _p, _l: [],
+            preferred_worker="archlinux",
+            prefer_remote=False,
+        )
+        local_paths, worker_paths = gather_proactive_host_issue_paths(local_beads, [remote_snap])
+        triages = [
+            ProactiveTriageRecord(
+                dedupe_key=f"kube-lvl47:{iid}",
+                issue_id=iid,
+                repo="archlinux/kube-lvl47",
+                machine="",
+                verdict="work",
+                reason="verified",
+                evidence="ev",
+                bead_updated_at="",
+                triaged_at=100.0,
+                snooze_until=999999.0,
+            )
+            for iid in issue_ids
+        ]
+
+        plan_empty = evaluate_proactive_tick(
+            cfg,
+            candidates=cands,
+            lanes=[],
+            triage_records=triages,
+            now=200.0,
+            fleet_role="master",
+            online_workers=("archlinux",),
+            host_capabilities=host_ok,
+            repo_capability_fn=lambda _c: True,
+            local_issue_paths=local_paths,
+            worker_issue_paths=worker_paths,
+        )
+        self.assertEqual(len(plan_empty.spawn_actions), 3)
+        self.assertEqual([c.machine for c in plan_empty.spawn_actions], ["archlinux", "", ""])
+        self.assertEqual([c.repo_path for c in plan_empty.spawn_actions], [
+            "archlinux:/home/linroot/code/kube-lvl47",
+            "/home/linroot/code/kube-lvl47",
+            "/home/linroot/code/kube-lvl47",
+        ])
+
+        ledger_ov = FactoryLedger(db_path=self.tmp_path / "ov-lanes.db")
+        arch_busy = replace(
+            ledger_ov.create_lane(
+                lane_id="kube-lvl47-kube-active",
+                issue_id="kube-active",
+                repo_root="/home/linroot/code/kube-lvl47",
+                repo_name="kube-lvl47",
+                worktree_path="/w/a",
+                branch="factory/kube-active",
+                base_branch="master",
+                base_sha="a" * 40,
+                delivery_mode="deliver",
+                delivery_style="pr_ci",
+                lane_count=2,
+                builder_model="m",
+            ),
+            lane_id="archlinux:kube-lvl47-kube-active",
+            stage="implement",
+            status="RUN",
+            machine="archlinux",
+        )
+        arch_cancelled_w1 = replace(
+            ledger_ov.create_lane(
+                lane_id="kube-lvl47-kube-w1",
+                issue_id="kube-w1",
+                repo_root="/home/linroot/code/kube-lvl47",
+                repo_name="kube-lvl47",
+                worktree_path="/w/c",
+                branch="factory/kube-w1",
+                base_branch="master",
+                base_sha="a" * 40,
+                delivery_mode="deliver",
+                delivery_style="pr_ci",
+                lane_count=2,
+                builder_model="m",
+            ),
+            lane_id="archlinux:kube-lvl47-kube-w1",
+            stage="plan",
+            status="CANCELLED",
+            machine="archlinux",
+        )
+        plan_busy = evaluate_proactive_tick(
+            cfg,
+            candidates=cands,
+            lanes=[arch_busy, arch_cancelled_w1],
+            triage_records=triages,
+            now=200.0,
+            fleet_role="master",
+            online_workers=("archlinux",),
+            host_capabilities=host_ok,
+            repo_capability_fn=lambda _c: True,
+            local_issue_paths=local_paths,
+            worker_issue_paths=worker_paths,
+        )
+        self.assertEqual([(c.issue_id, c.machine) for c in plan_busy.spawn_actions], [("kube-w2", ""), ("kube-w3", "")])
+
+        local_only_cands = gather_proactive_candidates(
+            local_beads,
+            [],
+            labeled_reader=lambda _p, _l: [],
+            preferred_worker="archlinux",
+            prefer_remote=False,
+        )
+        plan_local_first = evaluate_proactive_tick(
+            cfg,
+            candidates=local_only_cands,
+            lanes=[],
+            triage_records=triages,
+            now=200.0,
+            fleet_role="master",
+            online_workers=("archlinux",),
+            host_capabilities=host_ok,
+            repo_capability_fn=lambda _c: True,
+            local_issue_paths=local_paths,
+            worker_issue_paths=worker_paths,
+        )
+        self.assertEqual([c.machine for c in plan_local_first.spawn_actions], ["archlinux", "", ""])
+
 
 if __name__ == "__main__":
     unittest.main()

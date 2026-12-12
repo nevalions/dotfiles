@@ -136,6 +136,7 @@ from .proactive import (
     evaluate_proactive_tick,
     execute_proactive_plan,
     gather_proactive_candidates,
+    gather_proactive_host_issue_paths,
     load_proactive_config,
     reconcile_proactive_proposals,
     reconcile_stale_alerts,
@@ -2558,6 +2559,10 @@ class FactoryController:
             preferred_worker=cfg.preferred_worker,
             prefer_remote=prefer_remote,
         )
+        local_issue_paths, worker_issue_paths = gather_proactive_host_issue_paths(
+            local_beads,
+            remote_snaps,
+        )
         recent_events = self.ledger.list_events(since=time.time() - cfg.cooldown_seconds)
         triage_records = self.ledger.list_proactive_triage()
         def _renudge_proactive(due_proposals: Sequence[Any]) -> bool:
@@ -2642,6 +2647,8 @@ class FactoryController:
             online_workers=online_workers,
             host_capabilities=host_caps,
             repo_capability_fn=repo_cap_fn,
+            local_issue_paths=local_issue_paths,
+            worker_issue_paths=worker_issue_paths,
         )
 
         def _spawn_local(repo_path: str, issue_id: str) -> dict[str, Any]:
