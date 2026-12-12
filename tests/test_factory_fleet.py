@@ -2315,6 +2315,121 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
             ),
         )
 
+    def test_worker_max_auto_lanes_caps_per_worker_spawns(self) -> None:
+        host_ok = self._host_caps()
+        cfg = ProactiveConfig(
+            enabled=True,
+            mode="auto_spawn",
+            allow_repos=("dotfiles",),
+            master_allow_repos=("dotfiles",),
+            master_spawn_policy="always",
+            max_auto_lanes=3,
+            master_max_auto_lanes=2,
+            worker_max_auto_lanes=1,
+        )
+        cands = [
+            ProactiveCandidate(
+                issue_id="a-1",
+                title="Arch 1",
+                priority=1,
+                status="open",
+                repo="archlinux/dotfiles",
+                repo_path="archlinux:/home/linroot/dotfiles",
+                machine="archlinux",
+            ),
+            ProactiveCandidate(
+                issue_id="a-2",
+                title="Arch 2",
+                priority=1,
+                status="open",
+                repo="archlinux/dotfiles",
+                repo_path="archlinux:/home/linroot/dotfiles",
+                machine="archlinux",
+            ),
+            ProactiveCandidate(
+                issue_id="o-1",
+                title="Other worker 1",
+                priority=1,
+                status="open",
+                repo="vas/dotfiles",
+                repo_path="vas:/home/linroot/dotfiles",
+                machine="vas",
+            ),
+            ProactiveCandidate(
+                issue_id="m-1",
+                title="Master 1",
+                priority=2,
+                status="open",
+                repo="dotfiles",
+                repo_path="/home/linroot/dotfiles",
+                machine="",
+            ),
+            ProactiveCandidate(
+                issue_id="m-2",
+                title="Master 2",
+                priority=2,
+                status="open",
+                repo="dotfiles",
+                repo_path="/home/linroot/dotfiles",
+                machine="",
+            ),
+        ]
+        plan = evaluate_proactive_tick(
+            cfg,
+            candidates=cands,
+            lanes=[],
+            fleet_role="master",
+            online_workers=("archlinux", "vas"),
+            host_capabilities=host_ok,
+            repo_capability_fn=lambda _c: True,
+        )
+        self.assertEqual([c.issue_id for c in plan.spawn_actions], ["a-1", "o-1", "m-1"])
+
+        existing_arch_lane = LaneRecord(
+            lane_id="dotfiles-a-0",
+            issue_id="a-0",
+            repo_root="/home/linroot/dotfiles",
+            repo_name="dotfiles",
+            worktree_path="/tmp/wt/a-0",
+            branch="factory/a-0",
+            base_branch="main",
+            base_sha="abc",
+            delivery_mode="deliver",
+            delivery_style="local_squash",
+            lane_count=2,
+            builder_model="gemini-4-hydrogen-medium",
+            workspace_id="ws1",
+            orch_pane=None,
+            brain_pane="p1",
+            build_pane="p2",
+            pi_run_id=None,
+            stage="plan",
+            status="RUN",
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha=None,
+            last_ceo_wake_key=None,
+            blocker_summary=None,
+            created_at=100.0,
+            updated_at=100.0,
+            completed_at=None,
+            machine="archlinux",
+        )
+        plan_with_existing = evaluate_proactive_tick(
+            cfg,
+            candidates=[cands[0], cands[1], cands[3], cands[4]],
+            lanes=[existing_arch_lane],
+            fleet_role="master",
+            online_workers=("archlinux",),
+            host_capabilities=host_ok,
+            repo_capability_fn=lambda _c: True,
+        )
+        self.assertEqual([c.issue_id for c in plan_with_existing.spawn_actions], ["m-1", "m-2"])
+
     def test_master_fallback_auto_spawn_when_no_workers_and_capable(self) -> None:
         host_ok = self._host_caps()
         c1 = ProactiveCandidate(
@@ -2702,6 +2817,8 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
                     "when_no_workers",
                     "--master-max-lanes",
                     "1",
+                    "--worker-max-lanes",
+                    "1",
                     "--master-allow-repo",
                     "dotfiles",
                     "--master-allow-repo",
@@ -2714,6 +2831,7 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
         init_cfg = json.loads(init_out.getvalue())["config"]
         self.assertEqual(init_cfg["master_spawn_policy"], "when_no_workers")
         self.assertEqual(init_cfg["master_max_auto_lanes"], 1)
+        self.assertEqual(init_cfg["worker_max_auto_lanes"], 1)
         self.assertEqual(init_cfg["master_allow_repos"], ["dotfiles", "kube-lvl47"])
 
         pause_out = io.StringIO()
@@ -2724,6 +2842,7 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
         self.assertTrue(pause_data["paused"])
         self.assertEqual(pause_data["config"]["master_spawn_policy"], "when_no_workers")
         self.assertEqual(pause_data["config"]["master_max_auto_lanes"], 1)
+        self.assertEqual(pause_data["config"]["worker_max_auto_lanes"], 1)
         self.assertEqual(pause_data["config"]["master_allow_repos"], ["dotfiles", "kube-lvl47"])
 
         resume_out = io.StringIO()
@@ -2734,7 +2853,23 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
         self.assertFalse(resume_data["paused"])
         self.assertEqual(resume_data["config"]["master_spawn_policy"], "when_no_workers")
         self.assertEqual(resume_data["config"]["master_max_auto_lanes"], 1)
+        self.assertEqual(resume_data["config"]["worker_max_auto_lanes"], 1)
         self.assertEqual(resume_data["config"]["master_allow_repos"], ["dotfiles", "kube-lvl47"])
+
+        clear_out = io.StringIO()
+        with contextlib.redirect_stdout(clear_out):
+            rc_clear = ctl_mod.main(
+                [
+                    "proactive",
+                    "init",
+                    "--worker-max-lanes",
+                    "-1",
+                    "--config",
+                    str(proactive_cfg_path),
+                ]
+            )
+        self.assertEqual(rc_clear, 0)
+        self.assertIsNone(json.loads(clear_out.getvalue())["config"]["worker_max_auto_lanes"])
 
     def test_master_poll_auto_revives_dead_worker_watch_with_cooldown(self) -> None:
         worker_ledger = FactoryLedger(db_path=self.tmp_path / "worker-dead-watch.db")
@@ -3327,6 +3462,46 @@ class TestProactiveReleaseAlerts(unittest.TestCase):
         self.assertFalse(plan_missing_root.release_alerts[0]["can_auto_spawn"])
         self.assertFalse(plan_missing_root.release_alerts[0]["can_label_auto_factory"])
         self.assertEqual(plan_missing_root.release_alerts[0]["auto_spawn_block_reason"], "missing_repo_root")
+
+    def test_worker_max_auto_lanes_gates_ci_failed_release_alerts(self) -> None:
+        r1 = self._make_release(
+            release_id="arch-r1",
+            commit_sha="aaaa1111bbbb",
+            status="ci_failed",
+            repo_name="repo1",
+            repo_root="/tmp/repo1",
+            machine="archlinux",
+            updated_at=1060.0,
+        )
+        r2 = self._make_release(
+            release_id="arch-r2",
+            commit_sha="cccc2222dddd",
+            status="ci_failed",
+            repo_name="repo2",
+            repo_root="/tmp/repo2",
+            machine="archlinux",
+            updated_at=1050.0,
+        )
+        plan = evaluate_proactive_tick(
+            ProactiveConfig(
+                enabled=True,
+                mode="auto_spawn",
+                allow_repos=("repo1", "repo2"),
+                max_auto_lanes=3,
+                master_max_auto_lanes=2,
+                worker_max_auto_lanes=1,
+            ),
+            candidates=[],
+            lanes=[],
+            releases=[r1, r2],
+            fleet_role="master",
+            online_workers=("archlinux",),
+            now=1200.0,
+        )
+        self.assertEqual([a["raw_release_id"] for a in plan.release_alerts], ["arch-r1", "arch-r2"])
+        self.assertTrue(plan.release_alerts[0]["can_auto_spawn"])
+        self.assertFalse(plan.release_alerts[1]["can_auto_spawn"])
+        self.assertEqual(plan.release_alerts[1]["auto_spawn_block_reason"], "no_available_slots")
 
     def test_file_bead_and_cli_bead_create(self) -> None:
         repo = self.tmp_path / "repo"

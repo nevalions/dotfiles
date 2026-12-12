@@ -2485,6 +2485,11 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 if getattr(args, "master_max_lanes", None) is not None
                 else existing.master_max_auto_lanes
             ),
+            worker_max_auto_lanes=(
+                (None if int(args.worker_max_lanes) < 0 else int(args.worker_max_lanes))
+                if getattr(args, "worker_max_lanes", None) is not None
+                else existing.worker_max_auto_lanes
+            ),
             master_allow_repos=master_allow_repos,
             min_free_ram_gb=(
                 max(0.0, float(args.min_free_ram))
@@ -3520,6 +3525,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_init.add_argument("--model", default=None, help="Model for proactive coordinator pane")
     p_pr_init.add_argument("--master-spawn", choices=("never", "when_no_workers", "always"), default=None, help="Master HQ local spawn policy (default: when_no_workers)")
     p_pr_init.add_argument("--master-max-lanes", type=int, default=None, help="Max concurrent local lanes on Master HQ fallback (default: 1)")
+    p_pr_init.add_argument("--worker-max-lanes", type=int, default=None, help="Max concurrent auto-spawned active lanes per worker node (-1 for unlimited)")
     p_pr_init.add_argument("--master-allow-repo", action="append", default=None, help="Repo name or path allowed for Master HQ fallback (repeatable)")
     p_pr_init.add_argument("--min-free-ram", type=float, default=None, help="Min available RAM GiB required for Master fallback (default: 3.0)")
     p_pr_init.add_argument("--min-free-disk", type=float, default=None, help="Min free disk GiB required for Master fallback (default: 10.0)")

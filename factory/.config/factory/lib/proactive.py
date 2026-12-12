@@ -90,6 +90,7 @@ class ProactiveConfig:
     model: str = "gemini-4-hydrogen-medium"
     master_spawn_policy: str = "when_no_workers"
     master_max_auto_lanes: int = 1
+    worker_max_auto_lanes: int | None = None
     master_allow_repos: tuple[str, ...] = ()
     min_free_ram_gb: float = DEFAULT_MIN_FREE_RAM_GB
     min_free_disk_gb: float = DEFAULT_MIN_FREE_DISK_GB
@@ -112,6 +113,7 @@ class ProactiveConfig:
             "model": self.model,
             "master_spawn_policy": self.master_spawn_policy,
             "master_max_auto_lanes": self.master_max_auto_lanes,
+            "worker_max_auto_lanes": self.worker_max_auto_lanes,
             "master_allow_repos": list(self.master_allow_repos),
             "min_free_ram_gb": self.min_free_ram_gb,
             "min_free_disk_gb": self.min_free_disk_gb,
@@ -349,6 +351,14 @@ def load_proactive_config(
         master_max_auto_lanes = max(0, int(data.get("master_max_auto_lanes", 1)))
     except (TypeError, ValueError):
         master_max_auto_lanes = 1
+    raw_worker_max = data.get("worker_max_auto_lanes")
+    if raw_worker_max is None or raw_worker_max == "":
+        worker_max_auto_lanes: int | None = None
+    else:
+        try:
+            worker_max_auto_lanes = max(0, int(raw_worker_max))
+        except (TypeError, ValueError):
+            worker_max_auto_lanes = None
     master_allow_repos = _norm_repos(data.get("master_allow_repos"))
     try:
         min_free_ram_gb = max(0.0, float(data.get("min_free_ram_gb", DEFAULT_MIN_FREE_RAM_GB)))
@@ -383,6 +393,7 @@ def load_proactive_config(
         model=model,
         master_spawn_policy=master_spawn_policy,
         master_max_auto_lanes=master_max_auto_lanes,
+        worker_max_auto_lanes=worker_max_auto_lanes,
         master_allow_repos=master_allow_repos,
         min_free_ram_gb=min_free_ram_gb,
         min_free_disk_gb=min_free_disk_gb,
@@ -651,6 +662,12 @@ def evaluate_proactive_tick(
     active_count = len(active_lanes_list)
     available_slots = max(0, cfg.max_auto_lanes - active_count)
     local_active_count = sum(1 for ln in active_lanes_list if not (ln.machine or "").strip())
+    worker_active_counts: dict[str, int] = {}
+    for ln in active_lanes_list:
+        mach = (ln.machine or "").strip()
+        if mach:
+            worker_active_counts[mach] = worker_active_counts.get(mach, 0) + 1
+    worker_spawned_counts: dict[str, int] = {}
 
     host_capable: bool | None = host_capabilities.capable if host_capabilities is not None else None
     host_block_reasons: tuple[str, ...] = tuple(host_capabilities.reasons) if host_capabilities is not None else ()
@@ -879,7 +896,17 @@ def evaluate_proactive_tick(
                         )
                         continue
                 local_spawned_count += 1
+            elif not cand_is_local and cfg.worker_max_auto_lanes is not None:
+                cand_mach = (cand.machine or "").strip()
+                if (
+                    worker_active_counts.get(cand_mach, 0) + worker_spawned_counts.get(cand_mach, 0)
+                    >= cfg.worker_max_auto_lanes
+                ):
+                    continue
 
+            if not cand_is_local:
+                cand_mach = (cand.machine or "").strip()
+                worker_spawned_counts[cand_mach] = worker_spawned_counts.get(cand_mach, 0) + 1
             spawn_actions.append(cand)
             spawned_keys.add(dkey)
 
@@ -1004,12 +1031,21 @@ def evaluate_proactive_tick(
 
                     if not block_reason:
                         can_label_auto_factory = True
-                        avail = min(remaining_slots, remaining_local_slots) if (is_master and rel_is_local) else remaining_slots
+                        rel_machine = (rel.machine or "").strip()
+                        if is_master and rel_is_local:
+                            avail = min(remaining_slots, remaining_local_slots)
+                        elif not rel_is_local and cfg.worker_max_auto_lanes is not None:
+                            worker_used = worker_active_counts.get(rel_machine, 0) + worker_spawned_counts.get(rel_machine, 0)
+                            avail = min(remaining_slots, max(0, cfg.worker_max_auto_lanes - worker_used))
+                        else:
+                            avail = remaining_slots
                         if avail > 0:
                             can_auto_spawn = True
                             remaining_slots -= 1
                             if is_master and rel_is_local:
                                 remaining_local_slots -= 1
+                            elif not rel_is_local and rel_machine:
+                                worker_spawned_counts[rel_machine] = worker_spawned_counts.get(rel_machine, 0) + 1
                         else:
                             block_reason = "no_available_slots"
 
