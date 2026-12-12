@@ -35,6 +35,89 @@ QUEUED_DETAIL_PREFIX = "Queued bump-image.sh for "
 _SEMVER_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 _PR_LINE_RE = re.compile(r"PR\s+#(\d+):\s*(https?://\S+)")
 _MERGED_SHA_RE = re.compile(r"merged as\s+([0-9a-f]{7,40})\s+on\s+\S+", re.IGNORECASE)
+_SHIP_WORKTREE_RE = re.compile(r"cd\s+(/[^\s&;]+/\.claude/worktrees/bump-[^\s&;]+)\s+&&\s+bash\s+scripts/ship\.sh")
+MAX_DEPLOY_AUTO_RETRIES = 2
+DEPLOY_AUTO_RETRY_COOLDOWN_S = 45.0
+DEPLOY_FAILED_ESCALATED_PREFIX = "deploy_failed_escalated:"
+_NON_RETRYABLE_DEPLOY_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("non-fast-forward push blocked", "non_fast_forward"),
+    ("[fail] gitleaks", "security_gitleaks"),
+    ("gitleaks failed", "security_gitleaks"),
+    ("[fail] semgrep", "security_semgrep"),
+    ("semgrep failed", "security_semgrep"),
+    ("[fail] trivy", "security_trivy"),
+    ("trivy-fs — found", "security_trivy"),
+    ("[fail] yamllint", "lint_yamllint"),
+    ("[fail] kubeconform", "lint_kubeconform"),
+    ("[fail] shellcheck", "lint_shellcheck"),
+    ("manifest unknown", "image_missing"),
+    ("not found in harbor", "image_missing"),
+)
+_LEAKS_FOUND_RE = re.compile(r"(?<!no )\bleaks found\b", re.IGNORECASE)
+_TRANSIENT_DEPLOY_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("rerun ship.sh, it resumes", "ship_resumable"),
+    ("could not open a pr", "forgejo_pr_open_lag"),
+    ("opening the pr failed", "forgejo_pr_open_lag"),
+    ("the target couldn't be found", "forgejo_branch_index_lag"),
+    ("http 404", "forgejo_http_404"),
+    ("http 500", "forgejo_http_5xx"),
+    ("http 502", "forgejo_http_5xx"),
+    ("http 503", "forgejo_http_5xx"),
+    ("http 504", "forgejo_http_5xx"),
+    ("connection reset", "connection_reset"),
+    ("gnutls_handshake", "tls_handshake_flake"),
+    ("cannot lock ref", "git_ref_lock_race"),
+    ("unable to create", "git_lock_race"),
+    ("could not read from remote", "git_remote_flake"),
+    ("timed out", "timeout"),
+    ("temporary failure", "temporary_failure"),
+    ("terminated before writing exit status", "process_terminated"),
+)
+
+
+def is_release_needs_operator_decision(rel: ReleaseRecord) -> bool:
+    if rel.status == "await_deploy_approval":
+        return True
+    if rel.status == "deploy_failed" and (rel.last_notified_key or "").startswith(DEPLOY_FAILED_ESCALATED_PREFIX):
+        return True
+    return False
+
+
+def classify_deploy_failure_transient(error_summary: str | None, log_tail: str = "") -> tuple[bool, str]:
+    combined = f"{error_summary or ''}\n{log_tail or ''}".lower()
+    if not combined.strip():
+        return (False, "unknown_failure")
+    if _LEAKS_FOUND_RE.search(combined):
+        return (False, "security_gitleaks")
+    for needle, reason in _NON_RETRYABLE_DEPLOY_PATTERNS:
+        if needle in combined:
+            return (False, reason)
+    for needle, reason in _TRANSIENT_DEPLOY_PATTERNS:
+        if needle in combined:
+            return (True, reason)
+    return (False, "non_transient_failure")
+
+
+def extract_resumable_ship_worktree(
+    error_summary: str | None,
+    log_tail: str = "",
+    *,
+    kube_repo: Path | None = None,
+) -> Path | None:
+    combined = f"{error_summary or ''}\n{log_tail or ''}"
+    match = _SHIP_WORKTREE_RE.search(combined)
+    if not match:
+        return None
+    wt = Path(match.group(1)).resolve()
+    if kube_repo is not None:
+        expected_parent = (kube_repo.resolve() / ".claude" / "worktrees").resolve()
+        try:
+            wt.relative_to(expected_parent)
+        except ValueError:
+            return None
+    if not wt.is_dir() or not (wt / "scripts" / "ship.sh").is_file():
+        return None
+    return wt
 _BAD_POD_WAITING_REASONS = frozenset(
     {
         "CrashLoopBackOff",
@@ -1219,30 +1302,15 @@ class ReleaseWatcher:
         )
         return rel
 
-    def _spawn_bump_script(
+    def _spawn_release_command(
         self,
         rel: ReleaseRecord,
-        stage: Mapping[str, Any],
-        kube_repo: Path,
+        *,
+        shell_cmd: str,
+        cwd: Path,
         log_path: Path,
         exit_path: Path,
     ) -> int | None:
-        script = kube_repo / "scripts/bump-image.sh"
-        if not script.is_file():
-            raise RuntimeError(f"kube-lvl47 bump script not found: {script}")
-        overlay = str(stage["overlay"])
-        images = [str(i) for i in stage["images"]]
-        note = f"factory release {rel.release_id}: {rel.repo_name}@{rel.commit_sha[:12]} ({rel.tag})"
-        cmd_parts = [
-            "bash",
-            str(script),
-            "--overlay",
-            overlay,
-            *[f"{img}={rel.tag}" for img in images],
-            "--note",
-            note,
-        ]
-        quoted_cmd = " ".join(shlex.quote(p) for p in cmd_parts)
         pid_path = Path(str(log_path) + ".pid")
         for stale_path in (pid_path, exit_path):
             try:
@@ -1252,7 +1320,7 @@ class ReleaseWatcher:
         wrapper = (
             f"exec > {shlex.quote(str(log_path))} 2>&1; "
             f"printf '%s\\n' \"$$\" > {shlex.quote(str(pid_path))}; "
-            f"{quoted_cmd}; rc=$?; "
+            f"{shell_cmd}; rc=$?; "
             f"printf '%s\\n' \"$rc\" > {shlex.quote(str(exit_path))}; "
             f"exit \"$rc\""
         )
@@ -1273,7 +1341,7 @@ class ReleaseWatcher:
                     unit_name,
                     "--collect",
                     "--working-directory",
-                    str(kube_repo),
+                    str(cwd),
                     "--",
                     "bash",
                     "-c",
@@ -1315,13 +1383,67 @@ class ReleaseWatcher:
 
         proc = subprocess.Popen(
             ["bash", "-c", wrapper],
-            cwd=str(kube_repo),
+            cwd=str(cwd),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
         return int(proc.pid)
+
+    def _spawn_bump_script(
+        self,
+        rel: ReleaseRecord,
+        stage: Mapping[str, Any],
+        kube_repo: Path,
+        log_path: Path,
+        exit_path: Path,
+    ) -> int | None:
+        script = kube_repo / "scripts/bump-image.sh"
+        if not script.is_file():
+            raise RuntimeError(f"kube-lvl47 bump script not found: {script}")
+        overlay = str(stage["overlay"])
+        images = [str(i) for i in stage["images"]]
+        note = f"factory release {rel.release_id}: {rel.repo_name}@{rel.commit_sha[:12]} ({rel.tag})"
+        cmd_parts = [
+            "bash",
+            str(script),
+            "--overlay",
+            overlay,
+            *[f"{img}={rel.tag}" for img in images],
+            "--note",
+            note,
+        ]
+        quoted_cmd = " ".join(shlex.quote(p) for p in cmd_parts)
+        return self._spawn_release_command(
+            rel,
+            shell_cmd=quoted_cmd,
+            cwd=kube_repo,
+            log_path=log_path,
+            exit_path=exit_path,
+        )
+
+    def _spawn_resume_ship_script(
+        self,
+        rel: ReleaseRecord,
+        worktree_path: Path,
+        kube_repo: Path,
+        log_path: Path,
+        exit_path: Path,
+    ) -> int | None:
+        cmd = (
+            f"bash scripts/ship.sh; ship_rc=$?; "
+            f"if [ \"$ship_rc\" -eq 0 ]; then "
+            f"git -C {shlex.quote(str(kube_repo))} worktree remove --force {shlex.quote(str(worktree_path))} >/dev/null 2>&1 || true; "
+            f"fi; (exit \"$ship_rc\")"
+        )
+        return self._spawn_release_command(
+            rel,
+            shell_cmd=cmd,
+            cwd=worktree_path,
+            log_path=log_path,
+            exit_path=exit_path,
+        )
 
     def skip_release(self, target: str, *, reason: str = "skipped_by_user") -> ReleaseRecord:
         rel = self.find_release(target)
@@ -2022,7 +2144,7 @@ class ReleaseWatcher:
             )
             return skipped
         if not _overlay_pins_match_tag(kustomize_text, images, rel.tag or ""):
-            return rel
+            return self._maybe_auto_retry_deploy_failed(rel, stage=stage, kube_repo=kube_repo, overlay=overlay)
 
         res = verify_stage_rollout(
             stage,
@@ -2106,7 +2228,7 @@ class ReleaseWatcher:
             )
             return skipped
         if not _overlay_pins_match_tag(kustomize_text, images, rel.tag or ""):
-            return rel
+            return self._maybe_auto_retry_deploy_failed(rel, stage=stage, kube_repo=kube_repo, overlay=overlay)
 
         res = verify_stage_rollout(
             stage,
@@ -2139,6 +2261,115 @@ class ReleaseWatcher:
             kube_merge_sha=pin_sha or rel.kube_merge_sha,
             rollout_detail=f"Auto-recovered deploy (overlay pinned at {rel.tag}); verifying Flux & workloads",
             error_summary=None,
+        )
+
+    def _stage_deploy_authorized(self, rel: ReleaseRecord, stage: Mapping[str, Any], overlay: str) -> bool:
+        if rel.deploy_mode == "auto_watch" or bool(stage.get("auto_deploy")):
+            return True
+        stage_name = str(stage.get("name") or "")
+        for ev in self.ledger.list_events(kind="release_deploy_started", limit=60):
+            p = ev.payload or {}
+            if p.get("release_id") != rel.release_id:
+                continue
+            if (
+                p.get("stage_idx") == rel.current_stage_idx
+                or (stage_name and p.get("stage") == stage_name)
+                or (overlay and p.get("overlay") == overlay)
+            ):
+                return True
+        return False
+
+    def _count_stage_auto_retries(self, rel: ReleaseRecord) -> int:
+        count = 0
+        for ev in self.ledger.list_events(kind="release_deploy_auto_retry", limit=60):
+            p = ev.payload or {}
+            if p.get("release_id") == rel.release_id and int(p.get("stage_idx", -1)) == rel.current_stage_idx:
+                count += 1
+        return count
+
+    def _maybe_auto_retry_deploy_failed(
+        self,
+        rel: ReleaseRecord,
+        *,
+        stage: Mapping[str, Any],
+        kube_repo: Path,
+        overlay: str,
+    ) -> ReleaseRecord:
+        if not self._stage_deploy_authorized(rel, stage, overlay):
+            return rel
+        log_tail = ""
+        log_path = Path(rel.deploy_log_path) if rel.deploy_log_path else None
+        if log_path is not None and log_path.is_file():
+            try:
+                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                log_tail = "\n".join(lines[-60:])
+            except OSError:
+                log_tail = ""
+
+        is_transient, reason = classify_deploy_failure_transient(rel.error_summary, log_tail)
+        prior_retries = self._count_stage_auto_retries(rel)
+        if not is_transient or prior_retries >= MAX_DEPLOY_AUTO_RETRIES:
+            esc_key = f"{DEPLOY_FAILED_ESCALATED_PREFIX}{rel.current_stage_idx}:{reason}"
+            return self._notify_once(
+                rel,
+                esc_key,
+                f"Deploy needs decision: {rel.repo_name} {rel.tag or ''}".strip(),
+                f"{rel.error_summary or reason} (auto-retries: {prior_retries}/{MAX_DEPLOY_AUTO_RETRIES})",
+                sound="request",
+            )
+
+        if self._has_other_running_deploy(rel.release_id):
+            return rel
+        since_fail = time.time() - float(rel.updated_at or 0.0)
+        if since_fail < DEPLOY_AUTO_RETRY_COOLDOWN_S:
+            return rel
+
+        attempt = prior_retries + 1
+        out_log = self._state_logs_dir() / f"{rel.release_id}-stage{rel.current_stage_idx}-retry{attempt}.log"
+        out_exit = Path(str(out_log) + ".exit")
+        worktree = extract_resumable_ship_worktree(rel.error_summary, log_tail, kube_repo=kube_repo)
+        if worktree is not None:
+            mode = "resume_ship_worktree"
+            detail = f"Auto-resuming ship.sh ({attempt}/{MAX_DEPLOY_AUTO_RETRIES}, {reason}) for {overlay} ({rel.tag})"
+            if self._deploy_launcher is not None:
+                pid: int | None = self._deploy_launcher(rel, stage, worktree, out_log)
+            else:
+                pid = self._spawn_resume_ship_script(rel, worktree, kube_repo, out_log, out_exit)
+        else:
+            mode = "retry_bump"
+            detail = f"Auto-retrying bump-image.sh ({attempt}/{MAX_DEPLOY_AUTO_RETRIES}, {reason}) for {overlay} ({rel.tag})"
+            if self._deploy_launcher is not None:
+                pid = self._deploy_launcher(rel, stage, kube_repo, out_log)
+            else:
+                pid = self._spawn_bump_script(rel, stage, kube_repo, out_log, out_exit)
+
+        if pid is None:
+            return rel
+
+        self.ledger.record_event(
+            "release_deploy_auto_retry",
+            {
+                "release_id": rel.release_id,
+                "stage_idx": rel.current_stage_idx,
+                "stage": stage.get("name"),
+                "overlay": overlay,
+                "tag": rel.tag,
+                "attempt": attempt,
+                "mode": mode,
+                "reason": reason,
+                "worktree": str(worktree) if worktree is not None else "",
+                "pid": pid,
+                "log_path": str(out_log),
+            },
+            lane_id=rel.lane_id,
+        )
+        return self.ledger.update_release(
+            rel.release_id,
+            status="deploying",
+            deploy_pid=pid,
+            deploy_log_path=str(out_log),
+            error_summary=None,
+            rollout_detail=detail,
         )
 
     def _tick_rollout_failed(self, rel: ReleaseRecord) -> ReleaseRecord:

@@ -47,6 +47,7 @@ from .ledger import (
     extract_alert_bead_refs,
 )
 from .progress import ProgressSnapshot, resolve_lane_progress
+from .releases import is_release_needs_operator_decision
 
 SCHEMA_VERSION = 1
 EVENT_FEED_WINDOW_SECONDS = 7 * 86400
@@ -371,7 +372,7 @@ def build_pending_decisions(
     # keeping only the newest release per `(repo_name, base_branch)` across the fleet.
     latest_release_by_repo: dict[tuple[str, str], ReleaseRecord] = {}
     for rel in releases:
-        if rel.status != "await_deploy_approval":
+        if not is_release_needs_operator_decision(rel):
             continue
         rkey = (
             (rel.repo_name or "").strip(),
@@ -385,15 +386,26 @@ def build_pending_decisions(
         stage = rel.current_stage
         stage_name = str((stage or {}).get("name") or (stage or {}).get("overlay") or "prod").strip()
         tag_label = (rel.tag or rel.commit_sha[:10] or rel.release_id).strip()
+        is_failed = rel.status == "deploy_failed"
         risk_str = ", ".join(rel.risk_flags) if rel.risk_flags else ""
-        rec_prefix = "" if rel.risk_flags else "(Recommended) "
-        opt1_label = f"{rec_prefix}Deploy {tag_label} to {stage_name}"
+        rec_prefix = "" if (rel.risk_flags or is_failed) else "(Recommended) "
+        opt1_label = (
+            f"Retry deploy {tag_label} to {stage_name}"
+            if is_failed
+            else f"{rec_prefix}Deploy {tag_label} to {stage_name}"
+        )
         opt2_label = f"Skip release {tag_label}"
         body_lines = [
-            f"Decision: Approve manual deployment of {rel.repo_name} {tag_label} to {stage_name}?",
+            (
+                f"Decision: Deploy of {rel.repo_name} {tag_label} to {stage_name} failed after automatic recovery checks — retry or skip?"
+                if is_failed
+                else f"Decision: Approve manual deployment of {rel.repo_name} {tag_label} to {stage_name}?"
+            ),
             f"Commit: {rel.commit_sha[:12]} ({rel.base_branch})",
             f"CI: {rel.ci_state}",
         ]
+        if is_failed and rel.error_summary:
+            body_lines.append(f"Error: {rel.error_summary}")
         if rel.rollout_detail:
             body_lines.append(f"Detail: {rel.rollout_detail}")
         if risk_str:
@@ -401,7 +413,7 @@ def build_pending_decisions(
         body_lines.append("Options:")
         body_lines.append(f"1) {opt1_label}")
         body_lines.append(f"2) {opt2_label}")
-        if not rel.risk_flags:
+        if not rel.risk_flags and not is_failed:
             body_lines.append("Recommended: Option 1")
         body_text = "\n".join(body_lines)
         items.append(
@@ -414,18 +426,22 @@ def build_pending_decisions(
                 "machine": rel.machine or "",
                 "issue_id": rel.issue_id or "",
                 "repo": rel.repo_name,
-                "source": "await_deploy_approval",
+                "source": "deploy_failed" if is_failed else "await_deploy_approval",
                 "target_agent": "deploy",
                 "lane_status": rel.status,
                 "lane_stage": stage_name,
-                "title": f"Deploy {rel.repo_name} {tag_label} → {stage_name}",
+                "title": (
+                    f"Retry deploy {rel.repo_name} {tag_label} → {stage_name}"
+                    if is_failed
+                    else f"Deploy {rel.repo_name} {tag_label} → {stage_name}"
+                ),
                 "body": body_text,
                 "options": [
                     {"key": "1", "label": opt1_label},
                     {"key": "2", "label": opt2_label},
                 ],
-                "recommended": None if rel.risk_flags else "Option 1",
-                "recommended_key": None if rel.risk_flags else "1",
+                "recommended": None if (rel.risk_flags or is_failed) else "Option 1",
+                "recommended_key": None if (rel.risk_flags or is_failed) else "1",
                 "created_at": rel.updated_at or rel.created_at,
             }
         )

@@ -2101,6 +2101,116 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         open_after_human = {a.alert_id for a in ledger.list_alerts(open_only=True)}
         self.assertEqual(open_after_human, {al_pro.alert_id})
 
+    def test_deploy_failed_auto_resumes_transient_ship_and_escalates_exhausted_or_blocked(self) -> None:
+        from lib.hq_snapshot import build_pending_decisions
+        from lib.releases import (
+            DEPLOY_AUTO_RETRY_COOLDOWN_S,
+            DEPLOY_FAILED_ESCALATED_PREFIX,
+            MAX_DEPLOY_AUTO_RETRIES,
+            ReleaseWatcher,
+            classify_deploy_failure_transient,
+        )
+
+        kube_repo = self.tmp_path / "kube-lvl47"
+        wt = kube_repo / ".claude" / "worktrees" / "bump-government-tenders-prod-44fe9b4"
+        (wt / "scripts").mkdir(parents=True)
+        (wt / "scripts" / "ship.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        log_path = self.tmp_path / "gt-stage0.log"
+        log_path.write_text(
+            "\n".join(
+                [
+                    "[OK] gitleaks — no secrets detected.",
+                    "[OK] semgrep — 0 findings.",
+                    "[OK] trivy-fs — no HIGH/CRITICAL issues found.",
+                    "[ship] POST repos/nevalions/kube-lvl47/pulls: HTTP 404 {\"message\":\"The target couldn't be found.\"}",
+                    "[ship] could not open a PR for feature/bump-government-tenders-prod-44fe9b4; rerun ship.sh, it resumes",
+                    f"       Fix, then: cd {wt} && bash scripts/ship.sh",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        ok_trans, reason = classify_deploy_failure_transient(f"bump-image.sh exited 1: Fix, then: cd {wt} && bash scripts/ship.sh", log_path.read_text(encoding="utf-8"))
+        self.assertTrue(ok_trans, reason)
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "rel-autoretry.db")
+        stage = {
+            "name": "government-tenders-bay",
+            "overlay": "government-tenders/overlays/prod",
+            "images": ["government-tenders"],
+            "cluster": "bay",
+            "namespace": "government-tenders",
+            "kustomization": "government-tenders",
+        }
+        rel = ledger.create_release(
+            release_id="government-tenders-44fe9b40",
+            repo_root="/r/government-tenders",
+            repo_name="government-tenders",
+            commit_sha="4" * 40,
+            tag="44fe9b4",
+            status="deploy_failed",
+            ci_state="success",
+            stages=[stage],
+            deploy_mode="manual",
+        )
+        rel = ledger.update_release(
+            rel.release_id,
+            deploy_log_path=str(log_path),
+            error_summary=f"bump-image.sh exited 1: Fix, then: cd {wt} && bash scripts/ship.sh",
+        )
+        ledger.record_event(
+            "release_deploy_started",
+            {"release_id": rel.release_id, "stage": "government-tenders-bay", "overlay": stage["overlay"]},
+        )
+
+        launched: list[tuple[str, Path]] = []
+        watcher = ReleaseWatcher(
+            ledger,
+            herdr=HerdrClient(dry_run=True),
+            kube_repo_override=kube_repo,
+            deploy_launcher=lambda r, _s, cwd_path, _lp: launched.append((r.release_id, cwd_path)) or 7777,
+        )
+        unpinned = "images:\n  - name: docker.butakov.su/library/government-tenders\n    newTag: 3572a63\n"
+
+        # 1) Within cooldown -> waits without launching or surfacing decision spam.
+        with mock.patch("lib.releases._read_overlay_kustomization", return_value=(unpinned, "a" * 40)):
+            r_cool = watcher.tick_release(rel)
+        self.assertEqual(r_cool.status, "deploy_failed")
+        self.assertEqual(launched, [])
+        self.assertEqual(build_pending_decisions(lanes=[], releases=[r_cool], alerts=[]), [])
+
+        # 2) Past cooldown -> automatically resumes scripts/ship.sh inside the existing worktree!
+        with ledger._connect() as conn:
+            conn.execute("UPDATE releases SET updated_at = ? WHERE release_id = ?", (time.time() - DEPLOY_AUTO_RETRY_COOLDOWN_S - 10.0, rel.release_id))
+        rel_aged = ledger.get_release(rel.release_id)
+        with mock.patch("lib.releases._read_overlay_kustomization", return_value=(unpinned, "a" * 40)):
+            r_resumed = watcher.tick_release(rel_aged)
+        self.assertEqual(r_resumed.status, "deploying")
+        self.assertEqual(r_resumed.deploy_pid, 7777)
+        self.assertIn("Auto-resuming ship.sh (1/2", r_resumed.rollout_detail or "")
+        self.assertEqual(launched, [(rel.release_id, wt.resolve())])
+
+        # 3) Exhausting MAX_DEPLOY_AUTO_RETRIES escalates cleanly into Decisions with Retry / Skip options.
+        for attempt in range(2, MAX_DEPLOY_AUTO_RETRIES + 1):
+            ledger.record_event(
+                "release_deploy_auto_retry",
+                {"release_id": rel.release_id, "stage_idx": 0, "attempt": attempt, "mode": "resume_ship_worktree"},
+            )
+        rel_exh = ledger.update_release(rel.release_id, status="deploy_failed", deploy_pid=None, error_summary=f"bump-image.sh exited 1: Fix, then: cd {wt} && bash scripts/ship.sh")
+        with mock.patch("lib.releases._read_overlay_kustomization", return_value=(unpinned, "a" * 40)):
+            r_esc = watcher.tick_release(rel_exh)
+        self.assertEqual(r_esc.status, "deploy_failed")
+        self.assertTrue((r_esc.last_notified_key or "").startswith(DEPLOY_FAILED_ESCALATED_PREFIX))
+        decs = build_pending_decisions(lanes=[], releases=[r_esc], alerts=[])
+        self.assertEqual(len(decs), 1)
+        self.assertEqual(decs[0]["source"], "deploy_failed")
+        self.assertEqual(decs[0]["target_agent"], "deploy")
+        self.assertIn("Retry deploy 44fe9b4", decs[0]["options"][0]["label"])
+
+        # 4) Non-retryable failure (non-fast-forward push blocked) never auto-retries and escalates immediately.
+        ok_nff, reason_nff = classify_deploy_failure_transient("git-freshness: BLOCKED: Non-fast-forward push blocked: refs/heads/feature/bump-x")
+        self.assertFalse(ok_nff)
+        self.assertEqual(reason_nff, "non_fast_forward")
+
 
 if __name__ == "__main__":
     unittest.main()

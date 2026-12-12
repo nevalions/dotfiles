@@ -165,7 +165,7 @@ from .ledger import (
     write_watch_pid,
 )
 from .progress import ProgressSnapshot, resolve_lane_progress
-from .releases import ReleaseWatcher
+from .releases import ReleaseWatcher, is_release_needs_operator_decision
 from .repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy
 from .stats import (
     SIDEBAR_STALE_IDLE_SECONDS,
@@ -7106,13 +7106,13 @@ class FactoryController:
             if dec_ws:
                 approval_keys: set[tuple[str, str]] = set()
                 for rel in self.ledger.list_releases(active_only=True):
-                    if rel.status == "await_deploy_approval":
+                    if is_release_needs_operator_decision(rel):
                         approval_keys.add(((rel.repo_name or "").strip(), (rel.base_branch or "main").strip() or "main"))
                 for snap in self._fleet_snapshots:
                     if not snap.ok:
                         continue
                     for rrel in snap.releases:
-                        if rrel.status == "await_deploy_approval":
+                        if is_release_needs_operator_decision(rrel):
                             approval_keys.add(((rrel.repo_name or "").strip(), (rrel.base_branch or "main").strip() or "main"))
                 decisions_count = attention_count + len(approval_keys)
                 if decisions_count > 0:

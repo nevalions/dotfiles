@@ -39,6 +39,7 @@ from .hq_tui import (
 )
 from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot, _fmt_age, resolve_lane_progress
+from .releases import is_release_needs_operator_decision
 
 DECISIONS_EVENT_WINDOW_SECONDS = 7 * 86400
 DECISIONS_EVENT_LIMIT = 40
@@ -747,7 +748,7 @@ def run_decisions_tui(
                         if ledger_factory is not None:
                             ledger = ledger_factory()
                             lanes = [ln for ln in ledger.list_lanes(active_only=False) if ln.status not in ("CLEANED", "CANCELLED")]
-                            releases = [r for r in ledger.list_releases(active_only=True) if r.status == "await_deploy_approval"]
+                            releases = [r for r in ledger.list_releases(active_only=True) if is_release_needs_operator_decision(r)]
                             open_alerts = ledger.list_alerts(open_only=True)
                             events = ledger.list_events(since=time.time() - DECISIONS_EVENT_WINDOW_SECONDS, limit=DECISIONS_EVENT_LIMIT)
                             for ln in lanes:
@@ -784,7 +785,7 @@ def run_decisions_tui(
                             if not rsnap.ok:
                                 continue
                             lanes.extend(rsnap.lanes)
-                            releases.extend(r for r in rsnap.releases if r.status == "await_deploy_approval")
+                            releases.extend(r for r in rsnap.releases if is_release_needs_operator_decision(r))
                             open_alerts.extend(rsnap.open_alerts)
                             events.extend(rsnap.recent_events)
                             progress_map.update(rsnap.progress)
