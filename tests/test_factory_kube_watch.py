@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.machinery
 import importlib.util
 import io
@@ -10,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 import urllib.error
@@ -21,9 +23,14 @@ FACTORY_CTL_PATH = DOTFILES_ROOT / "factory" / ".local" / "bin" / "factory-ctl"
 if str(FACTORY_CFG_DIR) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG_DIR))
 
+from lib.alert_reader_kubeconfig import (  # noqa: E402
+    render_alert_reader_kubeconfig,
+    write_kubeconfig_atomic,
+)
 from lib.beads import BeadDetail, BeadIssue  # noqa: E402
 from lib.jev_questions import DEFAULT_ACTIVE_GATES, FactoryJevRouter, load_jevgate  # noqa: E402
 from lib.kube_watch import (  # noqa: E402
+    AlertmanagerClusterAuth,
     KubeWatchConfig,
     KubeWatcher,
     RenovateRepoTarget,
@@ -34,6 +41,7 @@ from lib.kube_watch import (  # noqa: E402
     collect_cve_triage_signals,
     collect_renovate_pr_signals,
     evaluate_raw_statuses_strict,
+    fetch_alertmanager_alerts,
     load_kube_watch_config,
     parse_alert_fingerprint,
     save_kube_watch_config,
@@ -1612,6 +1620,395 @@ class TestKubeWatcher(unittest.TestCase):
         )
         self.assertFalse(res_ws["verified"])
         self.assertIn("exit 1", res_ws["error"])
+
+
+def _make_test_jwt(sub: str, exp: int, iat: int = 1_700_000_000) -> str:
+    header = base64.urlsafe_b64encode(json.dumps({"alg": "RS256", "typ": "JWT"}).encode()).decode().rstrip("=")
+    payload = base64.urlsafe_b64encode(json.dumps({"sub": sub, "exp": exp, "iat": iat}).encode()).decode().rstrip("=")
+    return f"{header}.{payload}.sig"
+
+
+class TestAlertmanagerClusterAuth(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self._tmp.name)
+        self.ledger = FactoryLedger(db_path=self.tmp_dir / "factory.db")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_kc(self, cluster: str, context: str, token: str, *, name: str | None = None) -> Path:
+        kc_path = self.tmp_dir / (name or f"{cluster}-alert-reader.kubeconfig")
+        content = render_alert_reader_kubeconfig(
+            cluster_name=cluster,
+            context_name=context,
+            user_name=f"{cluster}-factory-alert-reader",
+            namespace="monitoring",
+            server=f"https://{cluster}.example.invalid:6443",
+            token=token,
+        )
+        return write_kubeconfig_atomic(kc_path, content)
+
+    def test_config_roundtrip_and_malformed_fail_closed(self) -> None:
+        cfg_path = self.tmp_dir / "kube-watch.json"
+        cfg_path.write_text(json.dumps({"enabled": True, "clusters": ["bay", "vas"]}), encoding="utf-8")
+        loaded_compat = load_kube_watch_config(config_path=cfg_path)
+        self.assertEqual(loaded_compat.alertmanager_clusters, {})
+
+        cfg_rt = KubeWatchConfig(
+            enabled=True,
+            clusters=("bay", "vas"),
+            alertmanager_clusters={
+                "bay": AlertmanagerClusterAuth(kubeconfig="/tmp/bay.kubeconfig", context="bay-alert-reader"),
+            },
+        )
+        save_kube_watch_config(cfg_rt, config_path=cfg_path)
+        loaded_rt = load_kube_watch_config(config_path=cfg_path)
+        self.assertEqual(loaded_rt.alertmanager_clusters["bay"].kubeconfig, "/tmp/bay.kubeconfig")
+        self.assertEqual(loaded_rt.alertmanager_clusters["bay"].context, "bay-alert-reader")
+        self.assertEqual(loaded_rt.alertmanager_clusters["bay"].error, "")
+
+        cfg_path.write_text(
+            json.dumps({"clusters": ["bay", "vas"], "alertmanager_clusters": ["bad"]}),
+            encoding="utf-8",
+        )
+        loaded_non_dict = load_kube_watch_config(config_path=cfg_path)
+        self.assertTrue(loaded_non_dict.alertmanager_clusters["bay"].error)
+        self.assertTrue(loaded_non_dict.alertmanager_clusters["vas"].error)
+
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "clusters": ["bay", "vas"],
+                    "alertmanager_clusters": {
+                        "bay": {},
+                        "vas": {"kubeconfig": "/tmp/vas.kubeconfig", "context": "bad ctx!"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded_bad = load_kube_watch_config(config_path=cfg_path)
+        self.assertEqual(loaded_bad.alertmanager_clusters["bay"].error, "empty_override")
+        self.assertEqual(loaded_bad.alertmanager_clusters["vas"].error, "invalid_context_name")
+
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "clusters": ["bay", "vas"],
+                    "alertmanager_clusters": {
+                        "bay": {"kubeconfig": "", "context": "bay"},
+                        "vas": {"kubeconfig": "/tmp/vas.kubeconfig", "context": "   "},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded_empty_fields = load_kube_watch_config(config_path=cfg_path)
+        self.assertEqual(loaded_empty_fields.alertmanager_clusters["bay"].error, "empty_kubeconfig")
+        self.assertEqual(loaded_empty_fields.alertmanager_clusters["vas"].error, "empty_context")
+        with mock.patch("lib.kube_watch.subprocess.run") as m_run:
+            alerts_bay, err_bay = fetch_alertmanager_alerts(loaded_empty_fields, "bay")
+            alerts_vas, err_vas = fetch_alertmanager_alerts(loaded_empty_fields, "vas")
+        self.assertIsNone(alerts_bay)
+        self.assertIn("empty_kubeconfig", err_bay or "")
+        self.assertIsNone(alerts_vas)
+        self.assertIn("empty_context", err_vas or "")
+        m_run.assert_not_called()
+
+    def test_fetch_alertmanager_alerts_uses_isolated_kubeconfig_and_env(self) -> None:
+        now = 1_700_010_000.0
+        kc = self._write_kc("bay", "bay-alert-reader", _make_test_jwt("sa:monitoring:factory-alert-reader", int(now + 3600)))
+        cfg = KubeWatchConfig(
+            clusters=("bay",),
+            alertmanager_clusters={
+                "bay": AlertmanagerClusterAuth(kubeconfig=str(kc), context="bay-alert-reader"),
+            },
+        )
+        seen_calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+        def fake_run(argv, **kwargs):
+            seen_calls.append((list(argv), kwargs.get("env")))
+            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+        with mock.patch("lib.kube_watch.subprocess.run", side_effect=fake_run):
+            alerts, err = fetch_alertmanager_alerts(cfg, "bay", now_fn=lambda: now)
+
+        self.assertIsNone(err)
+        self.assertEqual(alerts, [])
+        self.assertEqual(len(seen_calls), 1)
+        argv, env = seen_calls[0]
+        self.assertEqual(argv[:5], ["kubectl", "--kubeconfig", str(kc), "--context", "bay-alert-reader"])
+        self.assertIsNotNone(env)
+        assert env is not None
+        self.assertEqual(env.get("KUBECONFIG"), str(kc))
+
+    def test_fail_closed_on_missing_empty_expired_and_403_no_fallback(self) -> None:
+        now = 1_700_010_000.0
+        missing_kc = self.tmp_dir / "missing.kubeconfig"
+        empty_kc = self.tmp_dir / "empty.kubeconfig"
+        empty_kc.write_text("", encoding="utf-8")
+        expired_kc = self._write_kc("bay", "bay-alert-reader", _make_test_jwt("sa", int(now - 60)), name="bay-expired.kubeconfig")
+        valid_kc = self._write_kc("bay", "bay-alert-reader", _make_test_jwt("sa", int(now + 3600)), name="bay-valid.kubeconfig")
+
+        for bad_kc, expected_substr in (
+            (missing_kc, "kubeconfig_missing"),
+            (empty_kc, "kubeconfig_empty"),
+            (expired_kc, "kubeconfig_token_expired"),
+        ):
+            cfg = KubeWatchConfig(
+                clusters=("bay",),
+                alertmanager_clusters={"bay": AlertmanagerClusterAuth(kubeconfig=str(bad_kc), context="bay-alert-reader")},
+            )
+            with mock.patch("lib.kube_watch.subprocess.run") as m_run:
+                alerts, err = fetch_alertmanager_alerts(cfg, "bay", now_fn=lambda: now)
+            self.assertIsNone(alerts)
+            self.assertIsNotNone(err)
+            self.assertIn(expected_substr, err or "")
+            m_run.assert_not_called()
+
+        cfg_ok = KubeWatchConfig(
+            clusters=("bay",),
+            alertmanager_clusters={"bay": AlertmanagerClusterAuth(kubeconfig=str(valid_kc), context="bay-alert-reader")},
+        )
+        calls = 0
+
+        def fail_403(argv, **_kwargs):
+            nonlocal calls
+            calls += 1
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="Error from server (Forbidden): 403")
+
+        with mock.patch("lib.kube_watch.subprocess.run", side_effect=fail_403):
+            alerts, err = fetch_alertmanager_alerts(cfg_ok, "bay", now_fn=lambda: now)
+        self.assertIsNone(alerts)
+        self.assertIn("Forbidden", err or "")
+        self.assertEqual(calls, 1)
+
+        cfg_nul = KubeWatchConfig(
+            clusters=("bay",),
+            alertmanager_clusters={"bay": AlertmanagerClusterAuth(kubeconfig="bad\x00path", context="bay-alert-reader")},
+        )
+        with mock.patch("lib.kube_watch.subprocess.run") as m_run:
+            alerts_nul, err_nul = fetch_alertmanager_alerts(cfg_nul, "bay", now_fn=lambda: now)
+        self.assertIsNone(alerts_nul)
+        self.assertIn("invalid_kubeconfig_path", err_nul or "")
+        m_run.assert_not_called()
+
+        locked_dir = self.tmp_dir / "locked_dir"
+        locked_dir.mkdir()
+        locked_kc = self._write_kc("bay", "bay-alert-reader", _make_test_jwt("sa", int(now + 3600)), name="locked_dir/bay.kubeconfig")
+        locked_dir.chmod(0o000)
+        try:
+            cfg_unreadable = KubeWatchConfig(
+                clusters=("bay",),
+                alertmanager_clusters={"bay": AlertmanagerClusterAuth(kubeconfig=str(locked_kc), context="bay-alert-reader")},
+            )
+            with mock.patch("lib.kube_watch.subprocess.run") as m_run:
+                alerts_unr, err_unr = fetch_alertmanager_alerts(cfg_unreadable, "bay", now_fn=lambda: now)
+        finally:
+            locked_dir.chmod(0o700)
+        self.assertIsNone(alerts_unr)
+        self.assertTrue(
+            "kubeconfig_unreadable" in (err_unr or "") or "kubeconfig_missing" in (err_unr or ""),
+            msg=f"Unexpected error: {err_unr!r}",
+        )
+        m_run.assert_not_called()
+
+    def test_tick_preserves_open_bay_alerts_on_expired_kubeconfig_while_vas_polls(self) -> None:
+        now = 1_700_010_000.0
+        bay_expired = self._write_kc("bay", "bay-alert-reader", _make_test_jwt("sa", int(now - 10)))
+        vas_valid = self._write_kc("vas", "vas-alert-reader", _make_test_jwt("sa", int(now + 3600)))
+
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-alert:bay:KubePodCrashLooping:default:app",
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            title="[kube/bay] CrashLoop",
+            bead_id="kube-open-1",
+            status="open",
+        )
+        closed_calls: list[str] = []
+
+        def fake_kubectl(args):
+            if "vas-alert-reader" in args:
+                payload = [
+                    {
+                        "labels": {
+                            "alertname": "KubeDeploymentReplicasMismatch",
+                            "namespace": "apps",
+                            "deployment": "web",
+                            "severity": "warning",
+                        },
+                        "annotations": {"summary": "Replicas mismatch"},
+                    }
+                ]
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
+            raise AssertionError(f"Unexpected kubectl call: {args}")
+
+        cfg = KubeWatchConfig(
+            enabled=True,
+            clusters=("bay", "vas"),
+            watch_alerts=True,
+            watch_renovate=False,
+            watch_cves=False,
+            use_jev=False,
+            use_flash=False,
+            auto_close_resolved_alerts=True,
+            alertmanager_clusters={
+                "bay": AlertmanagerClusterAuth(kubeconfig=str(bay_expired), context="bay-alert-reader"),
+                "vas": AlertmanagerClusterAuth(kubeconfig=str(vas_valid), context="vas-alert-reader"),
+            },
+        )
+        watcher = KubeWatcher(
+            self.ledger,
+            kubectl_runner=fake_kubectl,
+            create_bead_fn=lambda _r, title, **_kw: BeadIssue(id="kube-new-1", title=title, status="open", priority=2),
+            list_open_beads_fn=lambda _r: ([], None),
+            close_bead_fn=lambda _r, issue_id, **_kw: closed_calls.append(issue_id) or {"closed": True},
+            now_fn=lambda: now,
+        )
+        res = watcher.tick(cfg_override=cfg, force=True)
+        self.assertEqual(res["resolved"], [])
+        self.assertEqual(closed_calls, [])
+        self.assertEqual(self.ledger.get_kube_watch_item("kube-alert:bay:KubePodCrashLooping:default:app").status, "open")
+        self.assertTrue(any("bay" in e and "kubeconfig_token_expired" in e for e in res["errors"]))
+        vas_item = self.ledger.get_kube_watch_item("kube-alert:vas:KubeDeploymentReplicasMismatch:apps:web")
+        self.assertIsNotNone(vas_item)
+        assert vas_item is not None
+        self.assertEqual(vas_item.cluster, "vas")
+        self.assertTrue(vas_item.title.startswith("[kube/vas]"))
+
+    def test_verify_kube_alert_uses_override_for_am_and_logical_context_for_workload(self) -> None:
+        now = 1_700_010_000.0
+        bay_kc = self._write_kc("bay", "bay-alert-reader", _make_test_jwt("sa", int(now + 3600)), name="bay-verify-valid.kubeconfig")
+        bay_expired = self._write_kc("bay", "bay-alert-reader", _make_test_jwt("sa", int(now - 5)), name="bay-verify-expired.kubeconfig")
+        calls: list[list[str]] = []
+
+        def fake_kubectl(args):
+            calls.append(list(args))
+            if "get" in args and "--raw" in args:
+                payload = [
+                    {
+                        "labels": {
+                            "alertname": "KubePodCrashLooping",
+                            "namespace": "apps",
+                            "pod": "api-0",
+                            "severity": "warning",
+                        },
+                        "annotations": {"summary": "Pod crash looping"},
+                    }
+                ]
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"items": []}), stderr="")
+
+        cfg = KubeWatchConfig(
+            clusters=("bay",),
+            alertmanager_clusters={
+                "bay": AlertmanagerClusterAuth(kubeconfig=str(bay_kc), context="bay-alert-reader"),
+            },
+        )
+        res = verify_kube_alert(
+            cfg_override=cfg,
+            cluster="bay",
+            alertname="KubePodCrashLooping",
+            namespace="apps",
+            target="api-0",
+            inspect=True,
+            kubectl_runner=fake_kubectl,
+            now_fn=lambda: now,
+        )
+        self.assertTrue(res["verified"])
+        self.assertEqual(res["status"], "firing")
+        self.assertTrue(res["firing"])
+        self.assertEqual(calls[0][:4], ["--kubeconfig", str(bay_kc), "--context", "bay-alert-reader"])
+        self.assertGreater(len(calls), 1)
+        for workload_call in calls[1:]:
+            self.assertNotIn("--kubeconfig", workload_call)
+            self.assertEqual(workload_call[:2], ["--context", "bay"])
+
+        cfg_exp = KubeWatchConfig(
+            clusters=("bay",),
+            alertmanager_clusters={
+                "bay": AlertmanagerClusterAuth(kubeconfig=str(bay_expired), context="bay-alert-reader"),
+            },
+        )
+        res_err = verify_kube_alert(
+            cfg_override=cfg_exp,
+            cluster="bay",
+            alertname="KubePodCrashLooping",
+            kubectl_runner=lambda _args: (_ for _ in ()).throw(AssertionError("should not invoke kubectl")),
+            now_fn=lambda: now,
+        )
+        self.assertFalse(res_err["verified"])
+        self.assertEqual(res_err["status"], "error")
+        self.assertIsNone(res_err["firing"])
+        self.assertFalse(res_err["auto_closed"])
+
+    def test_factory_ctl_kube_watch_init_pause_resume_status_preserves_and_redacts(self) -> None:
+        now = time.time()
+        secret_tok = _make_test_jwt("system:serviceaccount:monitoring:factory-alert-reader", int(now + 7200))
+        bay_kc = self._write_kc("bay", "bay-alert-reader", secret_tok)
+        cfg_path = self.tmp_dir / "kube-watch.json"
+        db_path = self.tmp_dir / "factory.db"
+        mod = _load_factory_ctl_module()
+
+        def _run_cli(argv: list[str]) -> dict:
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = mod.main(argv)
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertNotIn(secret_tok, out)
+            return json.loads(out)
+
+        init_res = _run_cli(
+            [
+                "--db",
+                str(db_path),
+                "kube-watch",
+                "init",
+                "--config",
+                str(cfg_path),
+                "--cluster",
+                "bay",
+                "--cluster",
+                "vas",
+                "--alertmanager-kubeconfig",
+                f"bay={bay_kc}",
+                "--alertmanager-context",
+                "bay=bay-alert-reader",
+            ]
+        )
+        self.assertEqual(init_res["config"]["alertmanager_clusters"]["bay"]["kubeconfig"], str(bay_kc))
+        self.assertEqual(init_res["config"]["alertmanager_clusters"]["bay"]["context"], "bay-alert-reader")
+
+        pause_res = _run_cli(["--db", str(db_path), "kube-watch", "pause", "--config", str(cfg_path)])
+        self.assertTrue(pause_res["paused"])
+        self.assertEqual(pause_res["config"]["alertmanager_clusters"]["bay"]["kubeconfig"], str(bay_kc))
+
+        resume_res = _run_cli(["--db", str(db_path), "kube-watch", "resume", "--config", str(cfg_path)])
+        self.assertFalse(resume_res["paused"])
+        self.assertEqual(resume_res["config"]["alertmanager_clusters"]["bay"]["context"], "bay-alert-reader")
+
+        status_res = _run_cli(["--db", str(db_path), "kube-watch", "status", "--config", str(cfg_path)])
+        self.assertIn("alertmanager_auth_status", status_res)
+        self.assertTrue(status_res["alertmanager_auth_status"]["bay"]["ok"])
+        self.assertTrue(status_res["alertmanager_auth_status"]["bay"]["token_status"]["has_token"])
+
+        clear_res = _run_cli(
+            [
+                "--db",
+                str(db_path),
+                "kube-watch",
+                "init",
+                "--config",
+                str(cfg_path),
+                "--clear-alertmanager-auth",
+                "bay",
+            ]
+        )
+        self.assertNotIn("bay", clear_res["config"]["alertmanager_clusters"])
 
 
 if __name__ == "__main__":

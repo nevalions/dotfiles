@@ -18,6 +18,7 @@ import subprocess
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from .alert_reader_kubeconfig import inspect_kubeconfig_token_expiry
 from .beads import (
     BeadDetail,
     BeadIssue,
@@ -158,6 +159,25 @@ class RenovateRepoTarget:
 
 
 @dataclass(frozen=True)
+class AlertmanagerClusterAuth:
+    """Optional per-cluster Alertmanager kubeconfig/context override."""
+
+    kubeconfig: str = ""
+    context: str = ""
+    error: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        if self.kubeconfig:
+            out["kubeconfig"] = self.kubeconfig
+        if self.context:
+            out["context"] = self.context
+        if self.error:
+            out["error"] = self.error
+        return out
+
+
+@dataclass(frozen=True)
 class KubeWatchConfig:
     """Standing configuration for Kubernetes alerts, CVE triage, and Renovate PR watching."""
 
@@ -186,6 +206,7 @@ class KubeWatchConfig:
     sync_dolt: bool = True
     auto_close_resolved_alerts: bool = False
     flash_providers: tuple[dict[str, Any], ...] = ()
+    alertmanager_clusters: dict[str, AlertmanagerClusterAuth] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -214,6 +235,7 @@ class KubeWatchConfig:
             "sync_dolt": self.sync_dolt,
             "auto_close_resolved_alerts": self.auto_close_resolved_alerts,
             "flash_providers": list(self.flash_providers),
+            "alertmanager_clusters": {k: v.to_dict() for k, v in self.alertmanager_clusters.items()},
         }
 
 
@@ -298,6 +320,55 @@ def discover_default_renovate_repos(
     return tuple(found)
 
 
+def _parse_alertmanager_clusters(
+    raw: Any,
+    clusters: Sequence[str],
+) -> dict[str, AlertmanagerClusterAuth]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        return {
+            c: AlertmanagerClusterAuth(error="alertmanager_clusters_must_be_object")
+            for c in clusters
+            if c
+        }
+    out: dict[str, AlertmanagerClusterAuth] = {}
+    for raw_key, val in raw.items():
+        cluster_key = str(raw_key or "").strip()
+        if not cluster_key:
+            continue
+        if not isinstance(val, Mapping):
+            out[cluster_key] = AlertmanagerClusterAuth(error="entry_must_be_object")
+            continue
+        kc_raw = val.get("kubeconfig")
+        ctx_raw = val.get("context")
+        if kc_raw is not None and not isinstance(kc_raw, str):
+            out[cluster_key] = AlertmanagerClusterAuth(error="invalid_kubeconfig_type")
+            continue
+        if ctx_raw is not None and not isinstance(ctx_raw, str):
+            out[cluster_key] = AlertmanagerClusterAuth(error="invalid_context_type")
+            continue
+        kc = (kc_raw or "").strip()
+        ctx = (ctx_raw or "").strip()
+        if not kc and not ctx:
+            out[cluster_key] = AlertmanagerClusterAuth(error="empty_override")
+            continue
+        if "kubeconfig" in val and not kc:
+            out[cluster_key] = AlertmanagerClusterAuth(error="empty_kubeconfig")
+            continue
+        if "context" in val and not ctx:
+            out[cluster_key] = AlertmanagerClusterAuth(error="empty_context")
+            continue
+        if kc and ("\x00" in kc or "\n" in kc or "\r" in kc):
+            out[cluster_key] = AlertmanagerClusterAuth(error="invalid_kubeconfig_path")
+            continue
+        if ctx and not _SAFE_KUBE_IDENT_RE.match(ctx):
+            out[cluster_key] = AlertmanagerClusterAuth(error="invalid_context_name")
+            continue
+        out[cluster_key] = AlertmanagerClusterAuth(kubeconfig=kc, context=ctx)
+    return out
+
+
 def load_kube_watch_config(
     config_path: Path | None = None,
     *,
@@ -339,6 +410,8 @@ def load_kube_watch_config(
 
     raw_fp = data.get("flash_providers")
     flash_providers = tuple(dict(x) for x in raw_fp if isinstance(x, Mapping)) if isinstance(raw_fp, list) else ()
+    clusters = _norm_str_tuple(data.get("clusters"), ("bay", "vas"))
+    alertmanager_clusters = _parse_alertmanager_clusters(data.get("alertmanager_clusters"), clusters)
 
     return KubeWatchConfig(
         enabled=enabled,
@@ -346,7 +419,7 @@ def load_kube_watch_config(
         mode=mode,
         auto_spawn_label=str(data.get("auto_spawn_label") or DEFAULT_AUTO_SPAWN_LABEL).strip() or DEFAULT_AUTO_SPAWN_LABEL,
         kube_repo=str(data.get("kube_repo") or "~/code/kube-lvl47").strip() or "~/code/kube-lvl47",
-        clusters=_norm_str_tuple(data.get("clusters"), ("bay", "vas")),
+        clusters=clusters,
         alertmanager_namespace=str(data.get("alertmanager_namespace") or DEFAULT_ALERTMANAGER_NAMESPACE).strip() or DEFAULT_ALERTMANAGER_NAMESPACE,
         alertmanager_service=str(data.get("alertmanager_service") or DEFAULT_ALERTMANAGER_SERVICE).strip() or DEFAULT_ALERTMANAGER_SERVICE,
         alert_poll_interval_s=_flt("alert_poll_interval_s", DEFAULT_ALERT_POLL_S, 30.0),
@@ -366,6 +439,7 @@ def load_kube_watch_config(
         sync_dolt=bool(data.get("sync_dolt", True)),
         auto_close_resolved_alerts=bool(data.get("auto_close_resolved_alerts", False)),
         flash_providers=flash_providers,
+        alertmanager_clusters=alertmanager_clusters,
     )
 
 
@@ -411,6 +485,7 @@ def _default_cmd_runner(
     *,
     cwd: Path | None = None,
     timeout: float = 20.0,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         argv,
@@ -420,6 +495,7 @@ def _default_cmd_runner(
         text=True,
         timeout=timeout,
         check=False,
+        env=dict(env) if env is not None else None,
     )
 
 
@@ -529,20 +605,118 @@ def _kubectl_error_line(proc: subprocess.CompletedProcess[str], *, limit: int = 
     return msg.splitlines()[-1][:limit]
 
 
+def resolve_alertmanager_kubectl_auth(
+    cfg: KubeWatchConfig,
+    cluster: str,
+    *,
+    now: float | None = None,
+) -> tuple[list[str], Path | None, str | None]:
+    """Resolve kubectl auth args (`--kubeconfig`/`--context`) for Alertmanager queries, failing closed."""
+    override = cfg.alertmanager_clusters.get(cluster)
+    if override is None:
+        if not cluster or not _SAFE_KUBE_IDENT_RE.match(cluster):
+            return ([], None, f"alertmanager:{cluster}:invalid_cluster_context")
+        return (["--context", cluster], None, None)
+
+    if override.error:
+        return ([], None, f"alertmanager:{cluster}:invalid_auth_config:{override.error}")
+
+    effective_context = override.context or cluster
+    if not effective_context or not _SAFE_KUBE_IDENT_RE.match(effective_context):
+        return ([], None, f"alertmanager:{cluster}:invalid_auth_config:invalid_context_name")
+
+    if override.kubeconfig:
+        raw_kc = override.kubeconfig
+        if not raw_kc.strip() or "\x00" in raw_kc or "\n" in raw_kc or "\r" in raw_kc:
+            return ([], None, f"alertmanager:{cluster}:invalid_auth_config:invalid_kubeconfig_path")
+        kc_path = Path(raw_kc).expanduser()
+        try:
+            exists = kc_path.exists()
+            is_file = kc_path.is_file() if exists else False
+            size = kc_path.stat().st_size if is_file else 0
+        except (OSError, ValueError):
+            return ([], None, f"alertmanager:{cluster}:kubeconfig_unreadable:{kc_path}")
+        if not exists:
+            return ([], None, f"alertmanager:{cluster}:kubeconfig_missing:{kc_path}")
+        if not is_file:
+            return ([], None, f"alertmanager:{cluster}:kubeconfig_not_file:{kc_path}")
+        if size == 0:
+            return ([], None, f"alertmanager:{cluster}:kubeconfig_empty:{kc_path}")
+
+        info = inspect_kubeconfig_token_expiry(kc_path, context=effective_context, now=now)
+        if info.get("error"):
+            return ([], None, f"alertmanager:{cluster}:{info['error']}:{kc_path}")
+        if info.get("expired") is True:
+            return ([], None, f"alertmanager:{cluster}:kubeconfig_token_expired:{kc_path}")
+        return (["--kubeconfig", str(kc_path), "--context", effective_context], kc_path, None)
+
+    return (["--context", effective_context], None, None)
+
+
+def inspect_alertmanager_auth_status(
+    cfg: KubeWatchConfig,
+    *,
+    now: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return redacted per-cluster Alertmanager auth readiness and token expiry status."""
+    seen: list[str] = list(cfg.clusters)
+    for extra in cfg.alertmanager_clusters:
+        if extra not in seen:
+            seen.append(extra)
+
+    out: dict[str, dict[str, Any]] = {}
+    for cluster in seen:
+        override = cfg.alertmanager_clusters.get(cluster)
+        _args, kc_path, err = resolve_alertmanager_kubectl_auth(cfg, cluster, now=now)
+        token_status: dict[str, Any] | None = None
+        eff_ctx = (override.context or cluster) if override is not None else cluster
+        if override is not None and override.kubeconfig and not override.error:
+            token_status = inspect_kubeconfig_token_expiry(
+                override.kubeconfig,
+                context=eff_ctx,
+                now=now,
+            )
+        out[cluster] = {
+            "configured": override is not None,
+            "context": eff_ctx,
+            "kubeconfig": str(kc_path) if kc_path is not None else (override.kubeconfig if override is not None else ""),
+            "ok": err is None,
+            "error": err,
+            "token_status": token_status,
+        }
+    return out
+
+
 def fetch_alertmanager_alerts(
     cfg: KubeWatchConfig,
     cluster: str,
     *,
     kubectl_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+    now_fn: Callable[[], float] | None = None,
 ) -> tuple[list[dict[str, Any]] | None, str | None]:
     """Query Alertmanager v2 active alerts on a single cluster via read-only `kubectl get --raw`."""
-    run = kubectl_runner or (lambda args: _default_cmd_runner(["kubectl", *args], timeout=15.0))
+    now_val = float(now_fn()) if now_fn is not None else None
+    try:
+        auth_args, kc_path, auth_err = resolve_alertmanager_kubectl_auth(cfg, cluster, now=now_val)
+    except Exception as exc:
+        return (None, f"alertmanager:{cluster}:{exc}")
+    if auth_err is not None:
+        return (None, auth_err)
+
+    if kubectl_runner is not None:
+        run = kubectl_runner
+    elif kc_path is not None:
+        isolated_env = {**os.environ, "KUBECONFIG": str(kc_path)}
+        run = lambda args: _default_cmd_runner(["kubectl", *args], timeout=15.0, env=isolated_env)
+    else:
+        run = lambda args: _default_cmd_runner(["kubectl", *args], timeout=15.0)
+
     raw_path = (
         f"/api/v1/namespaces/{cfg.alertmanager_namespace}/services/"
         f"{cfg.alertmanager_service}/proxy/api/v2/alerts"
         "?active=true&silenced=false&inhibited=false"
     )
-    args = ["--context", cluster, f"--request-timeout={DEFAULT_KUBECTL_TIMEOUT}", "get", "--raw", raw_path]
+    args = [*auth_args, f"--request-timeout={DEFAULT_KUBECTL_TIMEOUT}", "get", "--raw", raw_path]
     try:
         proc = run(args)
     except Exception as exc:
@@ -562,6 +736,7 @@ def collect_alertmanager_signals(
     cfg: KubeWatchConfig,
     *,
     kubectl_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+    now_fn: Callable[[], float] | None = None,
 ) -> tuple[list[WatchSignal], list[str], list[str]]:
     """Query Alertmanager v2 API on configured clusters via read-only `kubectl get --raw`.
 
@@ -580,7 +755,7 @@ def collect_alertmanager_signals(
     condition_idx: dict[str, int] = {}
 
     for cluster in cfg.clusters:
-        alerts, err = fetch_alertmanager_alerts(cfg, cluster, kubectl_runner=kubectl_runner)
+        alerts, err = fetch_alertmanager_alerts(cfg, cluster, kubectl_runner=kubectl_runner, now_fn=now_fn)
         if err is not None or alerts is None:
             errors.append(err or f"alertmanager:{cluster}:unknown_error")
             continue
@@ -1751,7 +1926,7 @@ def verify_kube_alert(
     if eff_selector and (not _SAFE_LABEL_SELECTOR_RE.match(eff_selector) or "\n" in eff_selector or "\r" in eff_selector):
         return _fail("invalid_label_selector")
 
-    alerts, fetch_err = fetch_alertmanager_alerts(cfg, eff_cluster, kubectl_runner=kubectl_runner)
+    alerts, fetch_err = fetch_alertmanager_alerts(cfg, eff_cluster, kubectl_runner=kubectl_runner, now_fn=now_fn)
     if fetch_err is not None or alerts is None:
         return _fail(fetch_err or f"alertmanager:{eff_cluster}:unknown_error")
 
@@ -2091,7 +2266,7 @@ class KubeWatcher:
         if "alerts" in requested and cfg.watch_alerts and (force or now - self._last_alert_poll >= cfg.alert_poll_interval_s):
             self._last_alert_poll = now
             polled_sources.append("alerts")
-            sigs, ok_c, errs = collect_alertmanager_signals(cfg, kubectl_runner=self.kubectl_runner)
+            sigs, ok_c, errs = collect_alertmanager_signals(cfg, kubectl_runner=self.kubectl_runner, now_fn=self._now)
             all_signals.extend(sigs)
             ok_alert_clusters.update(ok_c)
             for c_name in ok_c:

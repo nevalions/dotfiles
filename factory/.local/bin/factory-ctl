@@ -111,9 +111,12 @@ from lib.proactive import (  # noqa: E402
     save_proactive_config,
 )
 from lib.kube_watch import (  # noqa: E402
+    AlertmanagerClusterAuth,
     KubeWatchConfig,
     VALID_KUBE_WATCH_MODES,
+    _SAFE_KUBE_IDENT_RE,
     discover_default_renovate_repos,
+    inspect_alertmanager_auth_status,
     load_kube_watch_config,
     save_kube_watch_config,
     verify_kube_alert,
@@ -2923,6 +2926,51 @@ def cmd_bead(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unknown bead subcommand: {action}")
 
 
+def _apply_alertmanager_auth_cli_overrides(
+    existing: dict[str, AlertmanagerClusterAuth],
+    *,
+    kubeconfigs: list[str] | None = None,
+    contexts: list[str] | None = None,
+    clears: list[str] | None = None,
+) -> dict[str, AlertmanagerClusterAuth]:
+    updated = dict(existing)
+    for raw_cluster in clears or ():
+        c = str(raw_cluster or "").strip()
+        if not c or not _SAFE_KUBE_IDENT_RE.match(c):
+            raise ValueError(f"Invalid cluster name for --clear-alertmanager-auth: {raw_cluster!r}")
+        updated.pop(c, None)
+
+    for raw_item in kubeconfigs or ():
+        s = str(raw_item or "").strip()
+        if "=" not in s:
+            raise ValueError(f"Expected CLUSTER=PATH for --alertmanager-kubeconfig, got {raw_item!r}")
+        c, path_val = s.split("=", 1)
+        c = c.strip()
+        path_val = path_val.strip()
+        if not c or not _SAFE_KUBE_IDENT_RE.match(c):
+            raise ValueError(f"Invalid cluster name in --alertmanager-kubeconfig: {raw_item!r}")
+        if not path_val or "\x00" in path_val or "\n" in path_val or "\r" in path_val:
+            raise ValueError(f"Invalid kubeconfig path in --alertmanager-kubeconfig: {raw_item!r}")
+        prev = updated.get(c, AlertmanagerClusterAuth())
+        updated[c] = AlertmanagerClusterAuth(kubeconfig=path_val, context=prev.context)
+
+    for raw_item in contexts or ():
+        s = str(raw_item or "").strip()
+        if "=" not in s:
+            raise ValueError(f"Expected CLUSTER=CONTEXT for --alertmanager-context, got {raw_item!r}")
+        c, ctx_val = s.split("=", 1)
+        c = c.strip()
+        ctx_val = ctx_val.strip()
+        if not c or not _SAFE_KUBE_IDENT_RE.match(c):
+            raise ValueError(f"Invalid cluster name in --alertmanager-context: {raw_item!r}")
+        if not ctx_val or not _SAFE_KUBE_IDENT_RE.match(ctx_val):
+            raise ValueError(f"Invalid context name in --alertmanager-context: {raw_item!r}")
+        prev = updated.get(c, AlertmanagerClusterAuth())
+        updated[c] = AlertmanagerClusterAuth(kubeconfig=prev.kubeconfig, context=ctx_val)
+
+    return updated
+
+
 def cmd_kube_watch(args: argparse.Namespace) -> int:
     action = args.kube_watch_cmd
     cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
@@ -2938,6 +2986,12 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
             discovered = discover_default_renovate_repos(kube_repo=Path(kube_repo).expanduser())
             if discovered:
                 renovate_repos = discovered
+        alertmanager_clusters = _apply_alertmanager_auth_cli_overrides(
+            existing.alertmanager_clusters,
+            kubeconfigs=getattr(args, "alertmanager_kubeconfig", None),
+            contexts=getattr(args, "alertmanager_context", None),
+            clears=getattr(args, "clear_alertmanager_auth", None),
+        )
         cfg = KubeWatchConfig(
             enabled=not bool(args.disabled),
             paused=bool(args.paused),
@@ -2968,6 +3022,7 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
                 else existing.auto_close_resolved_alerts
             ),
             flash_providers=existing.flash_providers,
+            alertmanager_clusters=alertmanager_clusters,
         )
         saved = save_kube_watch_config(cfg, config_path=cfg_path)
         print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
@@ -2975,33 +3030,7 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
 
     if action in ("pause", "resume"):
         existing = load_kube_watch_config(config_path=cfg_path)
-        cfg = KubeWatchConfig(
-            enabled=existing.enabled,
-            paused=(action == "pause"),
-            mode=existing.mode,
-            auto_spawn_label=existing.auto_spawn_label,
-            kube_repo=existing.kube_repo,
-            clusters=existing.clusters,
-            alertmanager_namespace=existing.alertmanager_namespace,
-            alertmanager_service=existing.alertmanager_service,
-            alert_poll_interval_s=existing.alert_poll_interval_s,
-            renovate_poll_interval_s=existing.renovate_poll_interval_s,
-            cve_poll_interval_s=existing.cve_poll_interval_s,
-            watch_alerts=existing.watch_alerts,
-            watch_renovate=existing.watch_renovate,
-            watch_cves=existing.watch_cves,
-            ignored_alerts=existing.ignored_alerts,
-            critical_human_alerts=existing.critical_human_alerts,
-            renovate_repos=existing.renovate_repos,
-            renovate_safe_paths=existing.renovate_safe_paths,
-            renovate_blocked_paths=existing.renovate_blocked_paths,
-            use_jev=existing.use_jev,
-            use_flash=existing.use_flash,
-            max_beads_per_tick=existing.max_beads_per_tick,
-            sync_dolt=existing.sync_dolt,
-            auto_close_resolved_alerts=existing.auto_close_resolved_alerts,
-            flash_providers=existing.flash_providers,
-        )
+        cfg = replace(existing, paused=(action == "pause"))
         saved = save_kube_watch_config(cfg, config_path=cfg_path)
         print(json.dumps({"saved": str(saved), "paused": cfg.paused, "config": cfg.to_dict()}, indent=2))
         return 0
@@ -3013,6 +3042,7 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
         providers = [p.to_dict() for p in ledger.list_provider_health()]
         payload = {
             "config": cfg.to_dict(),
+            "alertmanager_auth_status": inspect_alertmanager_auth_status(cfg),
             "tracked_items": [i.to_dict() for i in items],
             "flash_providers_health": providers,
         }
@@ -4185,6 +4215,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_kw_init.add_argument("--label", default=None, help="Auto-spawn bead label (default: auto-factory)")
     p_kw_init.add_argument("--kube-repo", default=None, help="Path to kube-lvl47 checkout")
     p_kw_init.add_argument("--cluster", action="append", default=None, help="Cluster kubectl context to watch (repeatable)")
+    p_kw_init.add_argument(
+        "--alertmanager-kubeconfig",
+        action="append",
+        default=None,
+        help="Per-cluster Alertmanager kubeconfig override CLUSTER=PATH (repeatable)",
+    )
+    p_kw_init.add_argument(
+        "--alertmanager-context",
+        action="append",
+        default=None,
+        help="Per-cluster Alertmanager context override CLUSTER=CONTEXT (repeatable)",
+    )
+    p_kw_init.add_argument(
+        "--clear-alertmanager-auth",
+        action="append",
+        default=None,
+        help="Remove per-cluster Alertmanager auth override for CLUSTER (repeatable)",
+    )
     p_kw_init.add_argument("--discover-repos", action="store_true", help="Re-discover Forgejo Renovate repos from deploy-targets.json")
     p_kw_init.add_argument("--alert-interval", type=float, default=None, help="Alertmanager poll interval seconds")
     p_kw_init.add_argument("--renovate-interval", type=float, default=None, help="Renovate PR poll interval seconds")

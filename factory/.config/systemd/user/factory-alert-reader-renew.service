@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew factory-alert-reader TokenRequest kubeconfigs
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=%h/.local/bin/factory-alert-reader-kubeconfig renew --from-config --duration 24h
