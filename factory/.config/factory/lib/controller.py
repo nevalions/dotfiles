@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import replace
 from datetime import tzinfo
 from pathlib import Path
@@ -570,6 +571,46 @@ _VOLATILE_EXCERPT_RE = re.compile(
 def _normalize_excerpt_for_hash(excerpt: str) -> str:
     cleaned = _VOLATILE_EXCERPT_RE.sub(" ", excerpt or "")
     return " ".join(cleaned.split())
+
+
+_DECISION_OPTION_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?(?:option\s+)?([1-9]|[A-D])[\)\.:]\s+(.+?)\s*$",
+    re.IGNORECASE,
+)
+_DECISION_RECOMMENDED_RE = re.compile(r"^\s*recommended\s*:\s*(.+?)\s*$", re.IGNORECASE)
+
+
+def parse_decision_options(text: str | None) -> list[tuple[str, str]]:
+    """Extract numbered or lettered decision options (e.g. `1) ...`, `Option 2: ...`) from an alert or blocker body."""
+    if not text:
+        return []
+    seen: set[str] = set()
+    options: list[tuple[str, str]] = []
+    for raw_line in str(text).replace("\\n", "\n").splitlines():
+        m = _DECISION_OPTION_RE.match(raw_line)
+        if not m:
+            continue
+        key = m.group(1).strip().upper()
+        label = m.group(2).strip()
+        if not label or key in seen:
+            continue
+        seen.add(key)
+        options.append((key, label))
+    return options
+
+
+def extract_recommended_option(text: str | None) -> str:
+    """Extract the `Recommended: ...` line (or `(Recommended)` option) from an alert body."""
+    if not text:
+        return ""
+    for raw_line in str(text).replace("\\n", "\n").splitlines():
+        m = _DECISION_RECOMMENDED_RE.match(raw_line)
+        if m:
+            return m.group(1).strip()
+    for key, label in parse_decision_options(text):
+        if "(recommended)" in label.lower():
+            return f"Option {key}: {label}"
+    return ""
 
 
 def _excerpt_hash(excerpt: str) -> str:
@@ -1793,12 +1834,14 @@ class FactoryController:
                     self._write_hq_sessions(sessions)
                 self._pending_ceo_session_replay = None
                 self._record_ceo_session_epoch(reason="launch_cold")
+            pending_decisions = self._collect_undelivered_human_decisions()
             pending_packets = self._collect_pending_ceo_packets()
             fleet_pairs = self._collect_fleet_pending_ceo_packets(
                 include_already_relayed=not resumed,
                 force_refresh=not resumed,
             )
-            clean_packets = [self._clean_ceo_packet(p) for p in pending_packets]
+            clean_packets = [dict(d["packet"]) for d in pending_decisions]
+            clean_packets.extend(self._clean_ceo_packet(p) for p in pending_packets)
             replayed_lanes = [str(p["lane_id"]) for p in pending_packets]
             for wake_key, machine, fpkt in fleet_pairs:
                 clean_packets.append(fpkt)
@@ -1819,6 +1862,12 @@ class FactoryController:
                     self._ignore_next_ceo_reply_clear = True
                     self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
                     self._record_singleton_prompt("ceo")
+                    for dec in pending_decisions:
+                        self.ledger.record_event(
+                            "human_decision_delivered",
+                            {"decision_id": dec["decision_id"], "via": "launch_ceo"},
+                            lane_id=dec.get("lane_id") or None,
+                        )
                 except HerdrError as exc:
                     if "blocked" in f"{exc} {exc.stderr}".lower():
                         ceo_blocked = True
@@ -2202,6 +2251,57 @@ class FactoryController:
         self.ledger.record_event("proactive_up", payload)
         return payload
 
+    def _find_existing_decisions(self) -> str | None:
+        if not self.dry_run and not self.herdr.is_inside_herdr():
+            return None
+        try:
+            for ws in self.herdr.workspace_list():
+                if not isinstance(ws, dict):
+                    continue
+                label = str(ws.get("label") or ws.get("name") or "").strip().lower()
+                if label == "factory-decisions" and ws.get("workspace_id"):
+                    return str(ws["workspace_id"])
+        except Exception:
+            pass
+        return None
+
+    def up_decisions(self, hq_cwd: str | Path | None = None, *, focus: bool = True) -> dict[str, Any]:
+        """Ensure the singleton `factory-decisions` Herdr space running `factory-ctl decide --watch` is up."""
+        hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
+        hq_dir.mkdir(parents=True, exist_ok=True)
+        cwd = str(hq_dir)
+        existing_ws = self._find_existing_decisions()
+        if existing_ws:
+            if focus:
+                try:
+                    self.herdr.workspace_focus(existing_ws)
+                except Exception:
+                    pass
+            return {
+                "action": "already_running",
+                "workspace_id": existing_ws,
+            }
+        ws = self.herdr.workspace_create("factory-decisions", cwd=cwd, focus=focus)
+        ws_id = _extract_workspace_id(ws)
+        pinned = False
+        if ws_id:
+            try:
+                existing_hq, _ = self._find_existing_hq()
+                pinned = self.herdr.workspace_move(ws_id, insert_index=1 if existing_hq else 0)
+            except Exception:
+                pinned = False
+        pane_id = _extract_pane_id(ws)
+        if pane_id:
+            self.herdr.pane_run(pane_id, self._hq_command("decide --watch"))
+        payload = {
+            "action": "started",
+            "workspace_id": ws_id,
+            "decisions_pane": pane_id,
+            "pinned": pinned,
+        }
+        self.ledger.record_event("decisions_up", payload)
+        return payload
+
     def _notify_kube_escalation(self, title: str, body: str) -> None:
         if not self.dry_run:
             try:
@@ -2478,7 +2578,14 @@ class FactoryController:
             exec_res["alerts_resolved"] = alerts_resolved
         return exec_res
 
-    def up(self, hq_cwd: str | Path | None = None, *, worker: bool = False, with_proactive: bool = False) -> dict[str, Any]:
+    def up(
+        self,
+        hq_cwd: str | Path | None = None,
+        *,
+        worker: bool = False,
+        with_proactive: bool = False,
+        with_decisions: bool = False,
+    ) -> dict[str, Any]:
         """Initialize singleton factory-hq workspace at top of list with CEO + live boards (or headless worker)."""
         self._refresh_fleet_config()
         hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
@@ -2632,6 +2739,8 @@ class FactoryController:
                 pass
         if with_proactive or self.proactive_config.enabled:
             result["proactive"] = self.up_proactive(hq_dir)
+        if with_decisions:
+            result["decisions"] = self.up_decisions(hq_dir, focus=False)
         return result
 
     @staticmethod
@@ -3809,6 +3918,8 @@ class FactoryController:
     @staticmethod
     def _ceo_packet_priority(packet: Mapping[str, Any]) -> int:
         ev = str(packet.get("event") or "").strip().upper()
+        if ev == "HUMAN_DECISION":
+            return -1
         if ev == "BLOCKED":
             return 0
         if ev == "CONFLICT":
@@ -3882,6 +3993,8 @@ class FactoryController:
         # Prune local lanes that progressed or were held/approved while queued.
         for key in list(self._ceo_inbox.keys()):
             entry = self._ceo_inbox[key]
+            if str(entry["packet"].get("event") or "").upper() == "HUMAN_DECISION":
+                continue
             if not entry.get("machine") and entry.get("lane_id"):
                 ln = self.ledger.get_lane(str(entry["lane_id"]))
                 if ln is None or ln.status in ("RUN", "CLEANED", "CANCELLED", "HELD"):
@@ -3913,7 +4026,15 @@ class FactoryController:
             return 0
         for item in batch:
             self._ceo_inbox.pop(str(item["key"]), None)
-            if item.get("is_fleet") and item.get("wake_key") and item.get("machine"):
+            if str(item["packet"].get("event") or "").upper() == "HUMAN_DECISION":
+                dec_id = str(item["packet"].get("decision_id") or "")
+                if dec_id:
+                    self.ledger.record_event(
+                        "human_decision_delivered",
+                        {"decision_id": dec_id, "via": "ceo_inbox"},
+                        lane_id=str(item.get("lane_id") or "") or None,
+                    )
+            elif item.get("is_fleet") and item.get("wake_key") and item.get("machine"):
                 self._record_fleet_ceo_wake(
                     str(item["wake_key"]),
                     machine=str(item["machine"]),
@@ -6656,6 +6777,14 @@ class FactoryController:
                     ceo_blocked=ceo_blocked,
                 )
                 _send(hq_ws, hq_tok, hq_text)
+            dec_ws = self._find_existing_decisions()
+            if dec_ws:
+                if attention_count > 0:
+                    _send(dec_ws, "factory_alert", f"▲{attention_count} DECIDE")
+                elif ceo_blocked:
+                    _send(dec_ws, "factory_alert", "▲CEO BLOCKED")
+                else:
+                    _send(dec_ws, "factory_stats", "✓ clear")
         except Exception:
             pass
 
@@ -8331,6 +8460,10 @@ class FactoryController:
             except Exception:
                 pass
             try:
+                self._enqueue_pending_human_decisions()
+            except Exception:
+                pass
+            try:
                 self._flush_ceo_inbox(ceo_status)
             except Exception:
                 pass
@@ -8714,6 +8847,343 @@ class FactoryController:
         if trigger is None:
             return lane
         return self.unhold_lane(lane.lane_id, reason=trigger, wake_ceo=True)
+
+    def _collect_undelivered_human_decisions(self, *, since_seconds: float = 86_400.0) -> list[dict[str, Any]]:
+        since = time.time() - max(60.0, float(since_seconds))
+        delivered_ids = {
+            str(ev.payload.get("decision_id"))
+            for ev in self.ledger.list_events(kind="human_decision_delivered", since=since)
+            if isinstance(ev.payload, dict) and ev.payload.get("decision_id")
+        }
+        pending: list[dict[str, Any]] = []
+        for ev in self.ledger.list_events(kind="human_decision", since=since):
+            if not isinstance(ev.payload, dict):
+                continue
+            dec_id = str(ev.payload.get("decision_id") or "")
+            if not dec_id or dec_id in delivered_ids:
+                continue
+            if not ev.payload.get("notify_ceo", True):
+                continue
+            packet = ev.payload.get("packet")
+            if not isinstance(packet, dict):
+                packet = {
+                    "event": "HUMAN_DECISION",
+                    "decision_id": dec_id,
+                    "alert_id": ev.payload.get("alert_id") or "",
+                    "lane_id": ev.payload.get("lane_id") or "",
+                    "machine": ev.payload.get("machine") or "",
+                    "title": ev.payload.get("title") or "",
+                    "option": ev.payload.get("option") or "",
+                    "decision": ev.payload.get("decision") or "",
+                }
+            pending.append(
+                {
+                    "decision_id": dec_id,
+                    "lane_id": str(ev.payload.get("lane_id") or ""),
+                    "machine": str(ev.payload.get("machine") or ""),
+                    "packet": packet,
+                    "created_at": float(ev.created_at or 0.0),
+                }
+            )
+        return pending
+
+    def _enqueue_pending_human_decisions(self) -> int:
+        if self.fleet_config.is_worker():
+            return 0
+        added = 0
+        for dec in self._collect_undelivered_human_decisions():
+            dec_id = str(dec["decision_id"])
+            key = f"decision:{dec_id}"
+            if key not in self._ceo_inbox:
+                self._ceo_inbox[key] = {
+                    "key": key,
+                    "lane_id": dec["lane_id"],
+                    "machine": dec["machine"],
+                    "wake_key": key,
+                    "is_fleet": False,
+                    "priority": -1,
+                    "queued_at": dec["created_at"] or time.time(),
+                    "packet": dec["packet"],
+                }
+                added += 1
+        return added
+
+    def list_pending_decisions(self, *, include_remote: bool = False) -> list[dict[str, Any]]:
+        """List open alerts and NEEDS_USER/AWAIT_INTAKE lanes requiring human decisions."""
+        items: list[dict[str, Any]] = []
+        covered_lanes: set[str] = set()
+        open_alerts = self.ledger.list_alerts(open_only=True)
+        for al in sorted(open_alerts, key=lambda a: (0 if a.lane_id else 1, -float(a.updated_at or a.created_at or 0.0))):
+            if al.lane_id:
+                covered_lanes.add(al.lane_id)
+            body_text = (al.body or "").replace("\\n", "\n")
+            opts = [{"key": k, "label": lbl} for k, lbl in parse_decision_options(body_text)]
+            items.append(
+                {
+                    "target": al.alert_id,
+                    "kind": "alert",
+                    "alert_id": al.alert_id,
+                    "lane_id": al.lane_id or "",
+                    "machine": al.machine or "",
+                    "issue_id": al.issue_id or "",
+                    "repo": al.repo or "",
+                    "source": al.source,
+                    "title": al.title,
+                    "body": body_text,
+                    "options": opts,
+                    "recommended": extract_recommended_option(body_text),
+                    "created_at": al.created_at,
+                }
+            )
+
+        all_lanes = list(self.ledger.list_lanes(active_only=True))
+        if include_remote and self.fleet_config.is_master() and not self.dry_run:
+            try:
+                snaps = self._fleet_snapshots or collect_fleet_snapshots(
+                    self.fleet_config,
+                    include_beads=False,
+                    include_skills=False,
+                    include_tokens=False,
+                    hc_binary=self.herdr.hc_binary,
+                )
+                for snap in snaps:
+                    if snap.ok:
+                        all_lanes.extend(snap.lanes)
+            except Exception:
+                pass
+
+        for ln in all_lanes:
+            if ln.status not in ("NEEDS_USER", "AWAIT_INTAKE"):
+                continue
+            _, raw_lid = split_machine_key(ln.lane_id)
+            if ln.lane_id in covered_lanes or raw_lid in covered_lanes:
+                continue
+            body_parts: list[str] = []
+            if ln.blocker_summary:
+                body_parts.append(ln.blocker_summary)
+            opts: list[dict[str, str]] = []
+            recommended = ""
+            if not ln.machine:
+                fdir = Path(ln.worktree_path) / FACTORY_DIR_NAME
+                blk = read_json(fdir / "blocker.json")
+                if isinstance(blk, dict):
+                    if blk.get("summary") or blk.get("reason") or blk.get("failure"):
+                        body_parts.append(str(blk.get("summary") or blk.get("reason") or blk.get("failure")))
+                    raw_opts = blk.get("options")
+                    if isinstance(raw_opts, list):
+                        opts = [{"key": str(idx + 1), "label": str(o)} for idx, o in enumerate(raw_opts) if str(o).strip()]
+                    if blk.get("recommended"):
+                        recommended = str(blk["recommended"])
+                iq = read_json(fdir / "intake_questions.json")
+                if isinstance(iq, dict):
+                    qs = iq.get("questions") or []
+                    if qs:
+                        body_parts.append("\n".join(f"{i + 1}) {q}" for i, q in enumerate(qs)))
+            body_text = "\n".join(p for p in body_parts if p).strip()
+            if not opts:
+                opts = [{"key": k, "label": lbl} for k, lbl in parse_decision_options(body_text)]
+            if not recommended:
+                recommended = extract_recommended_option(body_text)
+            items.append(
+                {
+                    "target": ln.lane_id,
+                    "kind": "lane",
+                    "alert_id": "",
+                    "lane_id": ln.lane_id,
+                    "machine": ln.machine or "",
+                    "issue_id": ln.issue_id,
+                    "repo": ln.repo_name,
+                    "source": ln.status.lower(),
+                    "title": f"{ln.lane_id} ({ln.stage}/{ln.status})",
+                    "body": body_text,
+                    "options": opts,
+                    "recommended": recommended,
+                    "created_at": ln.updated_at or ln.created_at,
+                }
+            )
+        return items
+
+    def record_operator_decision(
+        self,
+        *,
+        decision: str = "",
+        alert_id: str | None = None,
+        lane_id: str | None = None,
+        option: str | None = None,
+        ack_alert: bool = True,
+        actor: str = "operator",
+        notify_ceo: bool = True,
+    ) -> dict[str, Any]:
+        """Persist an operator decision for an alert or lane and reliably deliver it to Factory HQ CEO."""
+        norm_alert_id = (alert_id or "").strip()
+        norm_lane_id = (lane_id or "").strip()
+        norm_option = (option or "").strip().upper()
+        norm_decision = (decision or "").strip()
+
+        matched_alert = None
+        open_alerts = self.ledger.list_alerts(open_only=True)
+        if norm_alert_id:
+            matched_alert = next((a for a in open_alerts if a.alert_id == norm_alert_id), None)
+            if matched_alert is None:
+                all_alerts = self.ledger.list_alerts(open_only=False)
+                matched_alert = next((a for a in all_alerts if a.alert_id == norm_alert_id), None)
+        elif norm_lane_id:
+            _, raw_target_lid = split_machine_key(norm_lane_id)
+            matched_alert = next(
+                (a for a in open_alerts if a.lane_id in (norm_lane_id, raw_target_lid)),
+                None,
+            )
+
+        if matched_alert is not None:
+            norm_alert_id = matched_alert.alert_id
+            if not norm_lane_id and matched_alert.lane_id:
+                norm_lane_id = matched_alert.lane_id
+
+        machine = matched_alert.machine if (matched_alert and matched_alert.machine) else ""
+        if norm_lane_id:
+            rem_m, raw_lid = split_machine_key(norm_lane_id)
+            if rem_m:
+                machine = machine or rem_m
+                norm_lane_id = raw_lid
+
+        local_lane = (self.find_lane(norm_lane_id) or self.ledger.get_lane(norm_lane_id)) if (norm_lane_id and not machine) else None
+        if local_lane is not None:
+            norm_lane_id = local_lane.lane_id
+
+        body_text = (matched_alert.body or "").replace("\\n", "\n") if matched_alert is not None else ""
+        parsed_opts = dict(parse_decision_options(body_text))
+        if norm_option and norm_option in parsed_opts:
+            opt_text = f"Option {norm_option}: {parsed_opts[norm_option]}"
+            full_decision = f"{opt_text} — {norm_decision}" if norm_decision else opt_text
+        elif norm_option:
+            full_decision = f"Option {norm_option}: {norm_decision}" if norm_decision else f"Option {norm_option}"
+        else:
+            full_decision = norm_decision
+
+        if not full_decision:
+            raise ValueError("Decision text or --option is required.")
+
+        decision_id = f"dec-{uuid.uuid4().hex[:12]}"
+        decided_at = time.time()
+        title = matched_alert.title if matched_alert is not None else (
+            f"Decision for {norm_lane_id}" if norm_lane_id else "Operator decision"
+        )
+        decision_path = ""
+        if local_lane is not None:
+            wt = Path(local_lane.worktree_path)
+            if wt.exists():
+                fdir = factory_dir(wt)
+                dec_file = fdir / "operator_decision.json"
+                write_json(
+                    dec_file,
+                    {
+                        "decision_id": decision_id,
+                        "alert_id": norm_alert_id,
+                        "lane_id": local_lane.lane_id,
+                        "option": norm_option,
+                        "decision": full_decision,
+                        "actor": actor,
+                        "decided_at": decided_at,
+                    },
+                )
+                decision_path = str(dec_file)
+
+        packet: dict[str, Any] = {
+            "event": "HUMAN_DECISION",
+            "decision_id": decision_id,
+            "alert_id": norm_alert_id,
+            "lane_id": norm_lane_id,
+            "title": title,
+            "option": norm_option,
+            "decision": full_decision,
+            "actor": actor,
+        }
+        if machine:
+            packet["machine"] = machine
+        if matched_alert is not None:
+            if matched_alert.issue_id:
+                packet["issue_id"] = matched_alert.issue_id
+            if matched_alert.repo:
+                packet["repo"] = matched_alert.repo
+        elif local_lane is not None:
+            packet["issue_id"] = local_lane.issue_id
+            packet["repo"] = local_lane.repo_name
+        if decision_path:
+            packet["decision_path"] = decision_path
+
+        self.ledger.record_event(
+            "human_decision",
+            {
+                "decision_id": decision_id,
+                "alert_id": norm_alert_id,
+                "lane_id": norm_lane_id,
+                "machine": machine,
+                "title": title,
+                "option": norm_option,
+                "decision": full_decision,
+                "actor": actor,
+                "notify_ceo": notify_ceo,
+                "packet": packet,
+            },
+            lane_id=local_lane.lane_id if local_lane is not None else (norm_lane_id or None),
+        )
+
+        alert_acked = False
+        if ack_alert and norm_alert_id:
+            count = self.ledger.resolve_alerts(alert_id=norm_alert_id, resolved_by="operator_decision")
+            alert_acked = count > 0
+            if matched_alert and matched_alert.dedupe_key:
+                self.ledger.resolve_proactive_proposals(dedupe_key=matched_alert.dedupe_key, status="dismissed")
+
+        delivery = "not_requested"
+        delivery_detail = ""
+        if notify_ceo:
+            ceo_live_status: str | None = None
+            if not self.dry_run:
+                try:
+                    for ag in self.herdr.agent_list():
+                        if isinstance(ag, dict) and str(ag.get("name") or "").strip().lower() == "ceo":
+                            ceo_live_status = str(ag.get("agent_status") or ag.get("status") or "").strip().lower() or None
+                            break
+                except Exception:
+                    ceo_live_status = None
+            if not self.dry_run and ceo_live_status in ("working", "blocked"):
+                delivery = "queued_for_watch"
+                delivery_detail = f"ceo is {ceo_live_status}; factory-watch will deliver automatically when idle"
+            else:
+                text = json.dumps(packet, ensure_ascii=False, sort_keys=True)
+                try:
+                    self._ignore_next_ceo_reply_clear = True
+                    self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
+                    self._record_singleton_prompt("ceo")
+                    self.ledger.record_event(
+                        "human_decision_delivered",
+                        {"decision_id": decision_id, "via": "direct"},
+                        lane_id=local_lane.lane_id if local_lane is not None else (norm_lane_id or None),
+                    )
+                    delivery = "sent_to_ceo"
+                    delivery_detail = "delivered directly to CEO"
+                except Exception as exc:
+                    delivery = "queued_for_watch"
+                    delivery_detail = f"queued for factory-watch ({exc})"
+
+        try:
+            self._publish_sidebar_stats()
+        except Exception:
+            pass
+        return {
+            "decision_id": decision_id,
+            "alert_id": norm_alert_id,
+            "lane_id": norm_lane_id,
+            "machine": machine,
+            "title": title,
+            "option": norm_option,
+            "decision": full_decision,
+            "decision_path": decision_path,
+            "alert_acked": alert_acked,
+            "delivery": delivery,
+            "delivery_detail": delivery_detail,
+        }
 
     @staticmethod
     def _clamp_board_line(line: str, width: int | None) -> str:

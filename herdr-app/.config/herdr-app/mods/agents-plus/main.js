@@ -23,7 +23,7 @@ function toggleSidebar() {
 const clean = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
 const FACTORY_AGENT_NAME_RE = /^(?:brain|build|orch)-|^(?:ceo|proactive)$/i;
-const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker"]);
+const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker", "factory-decisions"]);
 
 export function isFactoryTerminal(addr, termMap, spaceName = null, paneName = null) {
   let cur = addr ? termMap.get(addr) : null;
@@ -229,9 +229,14 @@ export default class AgentsPlus extends View {
     const eff = a.effectiveStatus ?? a.status;
     const color = statusTone(t, eff);
     if (eff === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
+    if (eff === "blocked" && a.isDecisionSession && !compact) return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child(a.decisionBadge || "DECIDE");
     if (eff === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
-    if (eff === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you");
+    if (eff === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child(a.decisionBadge || "Needs you");
     if (eff === "factory") {
+      if (a.isDecisionSession) {
+        if (compact) return div().size(7).mx(3).flex_none().rounded(4).bg(color);
+        return div().flex_none().px(6).h(18).rounded(5).bg(color + "20").text_size(10.5).font_medium().text_color(color).flex().items_center().child(a.decisionBadge || "CLI");
+      }
       if (a.status === "working") {
         const spin = svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
         if (compact) return spin;
@@ -256,10 +261,41 @@ export default class AgentsPlus extends View {
     const sort = sortOf();
     const all = terminals();
     this.termMap = new Map(all.map((term) => [term.address, term]));
+    const allSpaces = spaces();
+    const allPanes = panes();
+    const spaceBadges = shared("spaces-plus.badges") ?? {};
     let list = agents().map((a) => {
       const factory = isFactoryTerminal(a.address, this.termMap, a.space_name, a.pane_name);
       return { ...a, isFactory: factory, effectiveStatus: displayStatus(a.status, factory) };
     });
+    const coveredSpaces = new Set(list.map((a) => a.space));
+    for (const sp of allSpaces) {
+      if (String(sp?.name ?? "").trim().toLowerCase() !== "factory-decisions" || coveredSpaces.has(sp.id)) continue;
+      const tabIds = new Set((sp.tabs ?? []).map((tb) => tb.id));
+      const decPane = allPanes.find((p) => tabIds.has(p.tab)) ?? null;
+      const badge = spaceBadges[sp.id] ?? null;
+      const isAlert = badge?.key === "factory_alert";
+      const mach = sp.machine || (String(sp.id ?? "").includes("/") ? String(sp.id).split("/", 1)[0] : null);
+      const addr = decPane?.terminal || (mach ? `${mach}/decisions` : "decisions");
+      list.push({
+        address: addr,
+        pane: decPane?.pane ?? null,
+        tab: decPane?.tab ?? sp.tabs?.[0]?.id ?? null,
+        space: sp.id,
+        space_name: sp.name || "factory-decisions",
+        pane_name: "decisions",
+        title: "Decisions CLI",
+        status: isAlert ? "blocked" : "idle",
+        effectiveStatus: isAlert ? "blocked" : "factory",
+        focused: Boolean(sp.active || decPane?.focused),
+        pinned: false,
+        seq: 0,
+        isFactory: true,
+        isDecisionSession: true,
+        decisionBadge: badge?.text || (isAlert ? "DECIDE" : "CLI"),
+        program: null,
+      });
+    }
     this.listedEff = new Map(list.map((a) => [a.address, a.effectiveStatus]));
     this.migratePins(all);
     const shown = focused()?.agent;
@@ -281,7 +317,7 @@ export default class AgentsPlus extends View {
     const pinned = list.filter((a) => a.pinned);
     const rest = list.filter((a) => !a.pinned);
     list = [...pinned, ...rest];
-    setAgentOrder(list.map((a) => a.address));
+    setAgentOrder(list.filter((a) => !a.isDecisionSession).map((a) => a.address));
 
     const withKids = (a, i) => {
       const subs = collapsed ? [] : this.tree(all, a.address);
@@ -315,8 +351,8 @@ export default class AgentsPlus extends View {
         .when(!open, (el) => el.child(String(subs.length)));
     };
 
-    const leads = leadPanes(panes());
-    const tabs = new Map(spaces().flatMap((s) => s.tabs).map((tab) => [tab.id, tab]));
+    const leads = leadPanes(allPanes);
+    const tabs = new Map(allSpaces.flatMap((s) => s.tabs).map((tab) => [tab.id, tab]));
     const labels = new Map(list.map((a) => {
       const tab = tabs.get(a.tab);
       const many = tabCounts.get(a.tab) > 1;
@@ -387,7 +423,23 @@ export default class AgentsPlus extends View {
           else if (this.hovered === a.address) this.hovered = null;
           cx.notify();
         })
-        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_click(() => (a.isDecisionSession ? run("space.select", { id: a.space }) : run("pane.focus", { pane: a.pane })))
+        .when(a.isDecisionSession && !pic, (el) =>
+          el.child(
+            div()
+              .size(16)
+              .flex_none()
+              .rounded(4)
+              .bg((a.effectiveStatus === "blocked" ? t.blocked : t.ansi6 ?? "#94e2d5") + "28")
+              .text_size(10)
+              .font_bold()
+              .text_color(a.effectiveStatus === "blocked" ? t.blocked : t.ansi6 ?? "#94e2d5")
+              .flex()
+              .items_center()
+              .justify_center()
+              .child("D"),
+          ),
+        )
         .when(Boolean(pic), (el) => el.child(div().id(`agent-fold-${a.address}`)
           .when(subs.length > 0, (el) => el.on_click((_e, cx) => {
             cx.stop_propagation();
@@ -399,9 +451,32 @@ export default class AgentsPlus extends View {
           .when(full && Boolean(more), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`))))
         .when(Boolean(machine), (el) => el.child(div().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, (el) => el.child(fold(a, subs)))
-        .when(this.hovered === a.address, (el) => el.child(pin))
-        .when(this.hovered !== a.address && Boolean(when), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
-        .child(this.status(t, a, byPriority && !isPinned));
+        .when(this.hovered === a.address && !a.isDecisionSession, (el) => el.child(pin))
+        .when(this.hovered === a.address && a.isDecisionSession, (el) =>
+          el.child(
+            div()
+              .id(`dec-gui-${a.space}`)
+              .flex_none()
+              .px(5)
+              .h(18)
+              .rounded(4)
+              .bg(t.raised)
+              .text_size(10)
+              .text_color(t.foreground)
+              .flex()
+              .items_center()
+              .cursor_pointer()
+              .hover((s) => s.bg(t.accent).text_color(t.solid_foreground ?? "#11111b"))
+              .tooltip("Open Factory Decisions GUI")
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                run("mod.open", { name: "factory-decisions" });
+              })
+              .child("GUI"),
+          ),
+        )
+        .when(this.hovered !== a.address && Boolean(when) && !a.isDecisionSession, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
+        .child(this.status(t, a, a.isDecisionSession ? false : (byPriority && !isPinned)));
     };
 
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];

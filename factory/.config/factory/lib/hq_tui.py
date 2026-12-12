@@ -13,6 +13,9 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
+from .artifacts import FACTORY_DIR_NAME, read_json
+from .controller import parse_decision_options
+from .hq_snapshot import build_pending_decisions, build_recent_decisions
 from .beads import (
     BeadDetail,
     BeadIssue,
@@ -39,7 +42,19 @@ from .dashboard import (
     summarize_lane_statuses,
 )
 from .experiments import load_experiments_config
-from .fleet import DEFAULT_MAX_LANES, RemoteHostSnapshot, merge_beads_snapshots, resolve_fleet_max_lanes, split_machine_key
+from .fleet import (
+    DEFAULT_MAX_LANES,
+    RemoteHostSnapshot,
+    _alert_from_dict,
+    _bead_from_dict,
+    _event_from_dict,
+    _lane_from_dict,
+    _progress_from_dict,
+    _release_from_dict,
+    merge_beads_snapshots,
+    resolve_fleet_max_lanes,
+    split_machine_key,
+)
 from .graphs import render_graphs_segments
 from .jev_questions import DEFAULT_CALIBRATION_LOG
 from .ledger import (
@@ -62,7 +77,7 @@ from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_comp
 from .stats_view import render_stats_segments
 from .telemetry import DEFAULT_AGY_BRAIN_DIR
 
-TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills")
+TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions")
 TAB_KEYS: dict[str, str] = {
     "0": "dash",
     "1": "beads",
@@ -71,6 +86,7 @@ TAB_KEYS: dict[str, str] = {
     "4": "graphs",
     "5": "releases",
     "6": "skills",
+    "7": "decisions",
 }
 EVENT_FEED_WINDOW_SECONDS = 7 * 86400
 EVENT_FEED_LIMIT = 40
@@ -164,6 +180,21 @@ class HqTuiState:
     dash_scroll: int = 0
     expanded_attention: set[str] = field(default_factory=set)
     pending_alert_action: tuple[str, str] | None = None
+    decision_mode: bool = False
+    decision_target_alert_id: str = ""
+    decision_target_lane_id: str = ""
+    decision_title: str = ""
+    decision_body: str = ""
+    decision_options: list[tuple[str, str]] = field(default_factory=list)
+    decision_selected_option: int | None = None
+    decision_input: str = ""
+    decision_scroll: int = 0
+    pending_decision_action: tuple[str, str, str, str] | None = None
+    decisions_selected: int = 0
+    decisions_scroll: int = 0
+    remote_decisions: list[dict[str, Any]] | None = None
+    remote_recent_decisions: list[dict[str, Any]] | None = None
+    hq_machine: str = ""
     recent_events: list[EventRecord] = field(default_factory=list)
     open_alerts: list[AlertRecord] = field(default_factory=list)
     proactive_proposals: list[ProactiveProposalRecord] = field(default_factory=list)
@@ -355,6 +386,8 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
     attention = dashboard_attention(state)
     alerts = sum(1 for it in attention if it.severity == "alert")
     dash_badge = f"▲{alerts}" if alerts else (f"⏱{len(attention)}" if attention else "")
+    pending_dec = len(pending_decisions_list(state))
+    dec_badge = f"▲{pending_dec}" if pending_dec else ""
     if width >= 92:
         labels = [
             ("dash", f"[0] Dash{dash_badge}"),
@@ -364,6 +397,7 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
             ("graphs", "[4] Graphs"),
             ("releases", f"[5] Releases{rel_badge}"),
             ("skills", "[6] Skills"),
+            ("decisions", f"[7] Dec{dec_badge}"),
         ]
     else:
         labels = [
@@ -374,6 +408,7 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
             ("graphs", "[4]G"),
             ("releases", f"[5]R{rel_badge}"),
             ("skills", "[6]K"),
+            ("decisions", f"[7]Dec{dec_badge}"),
         ]
     parts: list[str] = []
     for tab_id, label in labels:
@@ -393,6 +428,13 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
 
 
 def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
+    if state.decision_mode:
+        hint = "1-9:opt  Up/Down:select  Type:note/custom  Enter:submit  PgUp/PgDn:scroll  Esc:cancel"
+        if width < 82:
+            hint = "1-9/Up/Dn:opt  Type:note  Enter:send  Esc:cancel"
+        if state.status_message:
+            hint = f"{state.status_message} | {hint}"
+        return RenderedLine(clamp_text(hint, width), "accent")
     if state.search_mode and state.active_tab == "beads":
         prompt = f"Search: /{state.search_query}_  (Enter=keep, Esc=clear)"
         return RenderedLine(clamp_text(prompt, width), "accent")
@@ -406,12 +448,12 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
         return RenderedLine(clamp_text(state.status_message, width), "accent")
 
     if state.active_tab == "dash":
-        if width >= 96:
-            hint = "j/k:attention  Enter:jump  a:ack  PgUp/PgDn:scroll  w:window  r:refresh  0-6/Tab:view  q:quit"
-        elif width >= 58:
-            hint = "j/k:attn Enter:jump a:ack PgDn:scroll w:win r:ref 0-6:tab q:quit"
+        if width >= 100:
+            hint = "j/k:attention  d:decide  Enter:jump  a:ack  PgUp/PgDn:scroll  w:window  r:refresh  0-6/Tab:view  q:quit"
+        elif width >= 66:
+            hint = "j/k:attn d:decide Enter:jump a:ack PgDn:scr w:win r:ref 0-6:tab q:quit"
         else:
-            hint = "j/k Enter a w r 0-6 q"
+            hint = "j/k d Enter a w r 0-6 q"
     elif state.active_tab == "beads":
         if width >= 96:
             hint = "j/k:nav  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  0-6/Tab:view  q:quit"
@@ -447,13 +489,20 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
             hint = "j/k Enter s:sort f:src /:find w:win r:ref 0-6:tab q:quit"
         else:
             hint = "j/k Enter s f / w r 0-6 q"
-    else:
+    elif state.active_tab == "decisions":
         if width >= 96:
-            hint = "j/k:nav  Enter/Space:details  s:sort  f:filter  R:repo  /:search  c:clear  r:refresh  0-6/Tab:view  q:quit"
+            hint = "j/k:select  d/Enter:decide  a:ack  o:lane  PgUp/PgDn:scroll  r:refresh  0-7/Tab:view  q:quit"
         elif width >= 58:
-            hint = "j/k:nav Enter:detail s:sort f:flt R:repo /:find r:ref 0-6:tab q:quit"
+            hint = "j/k:sel d/Enter:decide a:ack o:lane r:ref 0-7:tab q:quit"
         else:
-            hint = "j/k Enter s f R / r 0-6 q"
+            hint = "j/k d/Enter a o r 0-7 q"
+    else:
+        if width >= 100:
+            hint = "j/k:nav  d:decide  Enter/Space:details  s:sort  f:filter  R:repo  /:search  c:clear  r:refresh  0-7/Tab:view  q:quit"
+        elif width >= 66:
+            hint = "j/k:nav d:decide Enter:detail s:sort f:flt R:repo /:find r:ref 0-7:tab q:quit"
+        else:
+            hint = "j/k d Enter s f R / r 0-7 q"
     return RenderedLine(clamp_text(hint, width), "muted")
 
 
@@ -1346,6 +1395,294 @@ def render_dash_view(
     return body[scroll : scroll + h]
 
 
+def _open_decision_modal(
+    state: HqTuiState,
+    *,
+    alert_id: str = "",
+    lane_id: str = "",
+    title: str = "",
+    body: str = "",
+) -> None:
+    matched_alert: AlertRecord | None = None
+    if alert_id:
+        matched_alert = next((a for a in state.open_alerts if a.alert_id == alert_id), None)
+    elif lane_id:
+        _, raw_lid = split_machine_key(lane_id)
+        matched_alert = next((a for a in state.open_alerts if a.lane_id in (lane_id, raw_lid)), None)
+
+    eff_alert_id = matched_alert.alert_id if matched_alert is not None else alert_id
+    eff_lane_id = lane_id or (matched_alert.lane_id or "" if matched_alert is not None else "")
+    eff_title = (matched_alert.title if matched_alert is not None else "") or title or eff_lane_id or eff_alert_id or "Decision"
+    eff_body = (matched_alert.body or "").replace("\\n", "\n") if matched_alert is not None else body.replace("\\n", "\n")
+
+    if not eff_body and eff_lane_id:
+        matched_lane = next((ln for ln in state.lanes if ln.lane_id == eff_lane_id), None)
+        if matched_lane is not None:
+            parts: list[str] = []
+            if matched_lane.blocker_summary:
+                parts.append(matched_lane.blocker_summary)
+            if not matched_lane.machine:
+                fdir = Path(matched_lane.worktree_path) / FACTORY_DIR_NAME
+                blk = read_json(fdir / "blocker.json")
+                if isinstance(blk, dict):
+                    for k in ("summary", "reason", "failure"):
+                        if blk.get(k):
+                            parts.append(str(blk[k]))
+                            break
+                    raw_opts = blk.get("options")
+                    if isinstance(raw_opts, list) and raw_opts:
+                        parts.append("\n".join(f"{i + 1}) {o}" for i, o in enumerate(raw_opts)))
+                    if blk.get("recommended"):
+                        parts.append(f"Recommended: {blk['recommended']}")
+                iq = read_json(fdir / "intake_questions.json")
+                if isinstance(iq, dict) and iq.get("questions"):
+                    parts.append("\n".join(f"{i + 1}) {q}" for i, q in enumerate(iq["questions"])))
+            eff_body = "\n".join(p for p in parts if p).strip()
+
+    options = parse_decision_options(eff_body)
+    state.decision_mode = True
+    state.decision_target_alert_id = eff_alert_id
+    state.decision_target_lane_id = eff_lane_id
+    state.decision_title = eff_title
+    state.decision_body = eff_body
+    state.decision_options = options
+    state.decision_selected_option = 0 if options else None
+    state.decision_input = ""
+    state.decision_scroll = 0
+    state.status_message = ""
+
+
+def render_decision_modal(state: HqTuiState, width: int, height: int) -> list[RenderedLine]:
+    w = max(20, width)
+    h = max(4, height)
+    target_bits = [b for b in (state.decision_target_alert_id, state.decision_target_lane_id) if b]
+    target_tag = f" [{' · '.join(target_bits)}]" if target_bits else ""
+    header_lines: list[RenderedLine] = [
+        RenderedLine(clamp_text(f" OPERATOR DECISION{target_tag}", w), "tab_active"),
+        RenderedLine(clamp_text(f" {state.decision_title}", w), "header"),
+        RenderedLine("─" * w, "divider"),
+    ]
+
+    bottom_lines: list[RenderedLine] = [RenderedLine("─" * w, "divider")]
+    if state.decision_options:
+        bottom_lines.append(RenderedLine(clamp_text(" Options (press 1-9 or Up/Down to select; Up past 1 = custom only):", w), "header"))
+        for idx, (opt_key, opt_label) in enumerate(state.decision_options):
+            is_sel = state.decision_selected_option == idx
+            prefix = " > " if is_sel else "   "
+            style = "selected" if is_sel else "normal"
+            bottom_lines.append(RenderedLine(clamp_text(f"{prefix}[{opt_key}] {opt_label}", w), style))
+    sel_preview = ""
+    if state.decision_selected_option is not None and 0 <= state.decision_selected_option < len(state.decision_options):
+        ok, _ol = state.decision_options[state.decision_selected_option]
+        sel_preview = f"[Option {ok}] "
+    bottom_lines.append(
+        RenderedLine(clamp_text(f" Decision: {sel_preview}{state.decision_input}_", w), "accent")
+    )
+
+    body_budget = max(1, h - len(header_lines) - len(bottom_lines))
+    wrapped_body: list[RenderedLine] = []
+    for raw_ln in (state.decision_body or "(no additional alert details)").splitlines():
+        for wl in wrap_lines(raw_ln, max(10, w - 2)):
+            wrapped_body.append(RenderedLine(clamp_text(f" {wl}", w), "detail"))
+    max_scroll = max(0, len(wrapped_body) - body_budget)
+    scroll = max(0, min(state.decision_scroll, max_scroll))
+    state.decision_scroll = scroll
+    visible_body = wrapped_body[scroll : scroll + body_budget]
+    while len(visible_body) < body_budget:
+        visible_body.append(RenderedLine("", "normal"))
+    return [*header_lines, *visible_body, *bottom_lines][:h]
+
+
+def pending_decisions_list(state: HqTuiState) -> list[dict[str, Any]]:
+    if state.remote_decisions is not None:
+        return list(state.remote_decisions)
+    return build_pending_decisions(alerts=state.open_alerts, lanes=state.lanes)
+
+
+def recent_decisions_list(state: HqTuiState) -> list[dict[str, Any]]:
+    if state.remote_recent_decisions is not None:
+        return list(state.remote_recent_decisions)
+    return build_recent_decisions(state.recent_events, limit=6)
+
+
+def render_decisions_view(
+    state: HqTuiState,
+    width: int,
+    height: int,
+    *,
+    tz: tzinfo | None = None,
+) -> list[RenderedLine]:
+    w = max(20, width)
+    h = max(4, height)
+    now = time.time()
+    lines: list[RenderedLine] = []
+
+    lane_sum = summarize_lane_statuses(
+        state.lanes,
+        progress=state.lane_progress,
+        agent_statuses=state.agent_statuses,
+        now=now,
+    )
+    active_n = int(lane_sum.get("active", 0))
+    attn_n = int(lane_sum.get("attention", 0))
+    wait_n = int(lane_sum.get("waiting", 0))
+    work_n = int(lane_sum.get("working", 0))
+    held_n = sum(1 for ln in state.lanes if ln.status == "HELD")
+    hq_tag = f" [HQ:{state.hq_machine}]" if state.hq_machine else ""
+    ceo_seg = ("▲ CEO BLOCKED", "error") if state.ceo_blocked else ("● CEO ok", "accent")
+    status_segs: list[tuple[str, str]] = [
+        (f" DECISIONS{hq_tag}  ", "header"),
+        ceo_seg,
+        (f"   Active {active_n}/{state.max_lanes}", "normal"),
+        (f"  ▲Attn {attn_n}", "error" if attn_n else "muted"),
+        (f"  ⏸Held {held_n}", "warn" if held_n else "muted"),
+        (f"  ●Work {work_n}", "accent" if work_n else "muted"),
+        (f"  ⏱Wait {wait_n}", "warn" if wait_n else "muted"),
+    ]
+    lines.append(RenderedLine("".join(t for t, _ in status_segs), "header", tuple(status_segs)))
+
+    if state.fleet_hosts:
+        fleet_segs: list[tuple[str, str]] = [(" FLEET: ", "header")]
+        for idx, host in enumerate(state.fleet_hosts):
+            if idx:
+                fleet_segs.append((" · ", "muted"))
+            m = str(host.get("machine") or "?")
+            ok = bool(host.get("ok"))
+            act = int(host.get("active_lanes") or 0)
+            iss = int(host.get("open_alerts") or 0) + int(host.get("blocked_lanes") or 0)
+            if not ok:
+                fleet_segs.append((f"{m}(offline)", "warn"))
+            elif iss > 0:
+                fleet_segs.append((f"{m}({act}L ▲{iss})", "error"))
+            else:
+                fleet_segs.append((f"{m}({act}L)", "accent" if act else "muted"))
+        lines.append(RenderedLine("".join(t for t, _ in fleet_segs), "normal", tuple(fleet_segs)))
+
+    lines.append(RenderedLine("─" * w, "divider"))
+
+    items = pending_decisions_list(state)
+    if items:
+        state.decisions_selected = max(0, min(state.decisions_selected, len(items) - 1))
+    else:
+        state.decisions_selected = 0
+
+    lines.append(
+        RenderedLine(
+            clamp_text(f" PENDING HUMAN DECISIONS ({len(items)})", w),
+            "error" if items else "accent",
+        )
+    )
+    if not items:
+        lines.append(
+            RenderedLine(
+                clamp_text("  ✓ All clear — waiting for operator decisions (auto-refreshing; press r to refresh)", w),
+                "muted",
+            )
+        )
+    else:
+        for idx, item in enumerate(items):
+            is_sel = idx == state.decisions_selected
+            prefix = "▸" if is_sel else " "
+            tid = str(item.get("alert_id") or item.get("lane_id") or item.get("target") or "?")
+            lane_tag = f" [{item['lane_id']}]" if item.get("lane_id") and item["lane_id"] != tid else ""
+            opts = item.get("options") or []
+            opts_tag = f" ({len(opts)} opts)" if opts else ""
+            age = _fmt_age(now - float(item.get("created_at") or now)) if item.get("created_at") else ""
+            title = str(item.get("title") or "").strip()
+            row_txt = f" {prefix} {idx + 1}. {tid}{lane_tag}{opts_tag} — {title}"
+            if age and len(row_txt) + len(age) + 2 <= w:
+                row_txt = f"{row_txt}{' ' * (w - len(row_txt) - len(age) - 1)}{age}"
+            lines.append(RenderedLine(clamp_text(row_txt, w), "selected" if is_sel else "warn"))
+
+        sel = items[state.decisions_selected]
+        lines.append(RenderedLine("─" * w, "divider"))
+        sel_id = str(sel.get("alert_id") or sel.get("lane_id") or sel.get("target") or "")
+        sel_meta_bits = [b for b in (sel_id, sel.get("repo"), sel.get("lane_status"), sel.get("lane_stage")) if b]
+        lines.append(RenderedLine(clamp_text(f" SELECTED: {' · '.join(str(b) for b in sel_meta_bits)}", w), "header"))
+        for wl in wrap_lines(str(sel.get("title") or ""), max(10, w - 2)):
+            lines.append(RenderedLine(clamp_text(f"  {wl}", w), "accent"))
+        for raw_ln in str(sel.get("body") or "(no details)").splitlines():
+            style = "accent" if raw_ln.strip().lower().startswith("recommended:") else "detail"
+            for wl in wrap_lines(raw_ln, max(10, w - 2)):
+                lines.append(RenderedLine(clamp_text(f"  {wl}", w), style))
+        sel_opts = sel.get("options") or []
+        if sel_opts:
+            lines.append(RenderedLine(clamp_text(" Options (press d or Enter to pick & add optional note):", w), "header"))
+            rec_key = sel.get("recommended_key")
+            for opt in sel_opts:
+                okey = str(opt.get("key") or "")
+                olbl = str(opt.get("label") or "")
+                mark = "★ " if rec_key and okey == str(rec_key) else "  "
+                opt_style = "accent" if rec_key and okey == str(rec_key) else "normal"
+                for widx, wl in enumerate(wrap_lines(olbl, max(10, w - 9))):
+                    lead = f" {mark}[{okey}] " if widx == 0 else "       "
+                    lines.append(RenderedLine(clamp_text(f"{lead}{wl}", w), opt_style))
+        else:
+            lines.append(RenderedLine(clamp_text(" Press d or Enter to type a decision for CEO, or a to ack.", w), "muted"))
+
+    lines.append(RenderedLine("─" * w, "divider"))
+    active_lanes = [ln for ln in state.lanes if is_lane_active(ln) or ln.status == "HELD"]
+    active_lanes.sort(
+        key=lambda ln: (
+            describe_lane_status(
+                ln,
+                progress=state.lane_progress.get(ln.lane_id),
+                panes=lane_pane_statuses(ln, state.agent_statuses),
+                now=now,
+            ).urgency,
+            -(ln.updated_at or ln.created_at or 0.0),
+        )
+    )
+    lines.append(RenderedLine(clamp_text(f" LIVE LANES & WATCHERS ({len(active_lanes)} active/held)", w), "header"))
+    if not active_lanes:
+        lines.append(RenderedLine(clamp_text("  (no active lanes)", w), "muted"))
+    else:
+        for ln in active_lanes[:8]:
+            panes_st = lane_pane_statuses(ln, state.agent_statuses)
+            meta = describe_lane_status(ln, progress=state.lane_progress.get(ln.lane_id), panes=panes_st, now=now)
+            stage_s = STAGE_SHORT.get(ln.stage, ln.stage)[:5]
+            age_s = _fmt_age(now - (ln.updated_at or ln.created_at or now))
+            note = (ln.blocker_summary or "").splitlines()[0] if ln.blocker_summary else ""
+            row_segs: list[tuple[str, str]] = [
+                (f"  {ln.lane_id[:28]:<28} ", "normal"),
+                (f"{stage_s:<5} ", "muted"),
+                (f"{meta.icon} {meta.label:<12} ", meta.tui_style),
+                (f"{age_s:>5} ", "muted"),
+            ]
+            if note:
+                row_segs.append((note, "detail"))
+            lines.append(RenderedLine("".join(t for t, _ in row_segs), meta.tui_style, tuple(row_segs)))
+
+    recent_decs = recent_decisions_list(state)
+    if recent_decs:
+        lines.append(RenderedLine("─" * w, "divider"))
+        lines.append(RenderedLine(clamp_text(f" RECENT DECISIONS ({len(recent_decs)})", w), "header"))
+        for rd in recent_decs[:5]:
+            ts_str = format_epoch_timestamp(rd.get("created_at"), tz=tz) if rd.get("created_at") else ""
+            tgt = str(rd.get("lane_id") or rd.get("alert_id") or rd.get("decision_id") or "?")
+            delivered = bool(rd.get("delivered"))
+            via = str(rd.get("delivery_via") or "")
+            badge = f"✓ {via}" if delivered else f"⏳ {via}"
+            badge_style = "accent" if delivered else "warn"
+            opt_s = f"[Opt {rd['option']}] " if rd.get("option") else ""
+            dec_s = str(rd.get("decision") or "").splitlines()[0]
+            segs = (
+                (f"  {ts_str} ", "muted"),
+                (f"{badge:<12} ", badge_style),
+                (f"{tgt[:24]:<24} ", "normal"),
+                (f"{opt_s}{dec_s}", "detail"),
+            )
+            lines.append(RenderedLine("".join(t for t, _ in segs), "normal", segs))
+
+    max_scroll = max(0, len(lines) - h)
+    scroll = max(0, min(state.decisions_scroll, max_scroll))
+    state.decisions_scroll = scroll
+    visible = lines[scroll : scroll + h]
+    while len(visible) < h:
+        visible.append(RenderedLine("", "normal"))
+    return visible[:h]
+
+
 def render_hq_tui_frame(
     state: HqTuiState,
     width: int,
@@ -1368,7 +1705,9 @@ def render_hq_tui_frame(
     footer_line = _render_footer(state, w)
     body_height = max(1, h - 2)
 
-    if state.active_tab == "dash":
+    if state.decision_mode:
+        body = render_decision_modal(state, w, body_height)
+    elif state.active_tab == "dash":
         body = render_dash_view(state, w, body_height, tz=tz)
     elif state.active_tab == "stats":
         body = render_stats_view(state, w, body_height)
@@ -1380,6 +1719,8 @@ def render_hq_tui_frame(
         body = render_releases_view(state, w, body_height, tz=tz)
     elif state.active_tab == "skills":
         body = render_skills_view(state, w, body_height)
+    elif state.active_tab == "decisions":
+        body = render_decisions_view(state, w, body_height, tz=tz)
     else:
         body = render_beads_view(state, w, body_height, tz=tz)
 
@@ -1522,6 +1863,64 @@ def handle_key(
 
     actions: set[str] = set()
     step = max(1, page_size)
+
+    if state.decision_mode:
+        if k == "\x1b":
+            state.decision_mode = False
+            state.decision_input = ""
+            state.status_message = "Decision cancelled"
+        elif k in ("KEY_UP", "KEY_BTAB"):
+            if state.decision_options:
+                if state.decision_selected_option is None:
+                    state.decision_selected_option = len(state.decision_options) - 1
+                elif state.decision_selected_option == 0:
+                    state.decision_selected_option = None
+                else:
+                    state.decision_selected_option -= 1
+        elif k in ("KEY_DOWN", "\t"):
+            if state.decision_options:
+                if state.decision_selected_option is None:
+                    state.decision_selected_option = 0
+                elif state.decision_selected_option + 1 < len(state.decision_options):
+                    state.decision_selected_option += 1
+                else:
+                    state.decision_selected_option = None
+        elif k in ("KEY_NPAGE", "\x04"):
+            state.decision_scroll += step
+        elif k in ("KEY_PPAGE", "\x15"):
+            state.decision_scroll = max(0, state.decision_scroll - step)
+        elif k in ("\n", "\r", "KEY_ENTER"):
+            opt_key = ""
+            if state.decision_selected_option is not None and 0 <= state.decision_selected_option < len(state.decision_options):
+                opt_key = state.decision_options[state.decision_selected_option][0]
+            note = state.decision_input.strip()
+            if not opt_key and not note:
+                state.status_message = "Select an option or type a decision before Enter"
+            else:
+                state.pending_decision_action = (
+                    state.decision_target_alert_id,
+                    state.decision_target_lane_id,
+                    opt_key,
+                    note,
+                )
+                state.decision_mode = False
+                state.decision_input = ""
+                state.status_message = "Submitting operator decision..."
+                actions.add("decision_action")
+        elif k in ("\x7f", "\b", "KEY_BACKSPACE"):
+            state.decision_input = state.decision_input[:-1]
+        elif len(k) == 1 and k.isprintable():
+            matched_opt = None
+            if not state.decision_input and k.isdigit() and state.decision_options:
+                for idx, (okey, _olbl) in enumerate(state.decision_options):
+                    if okey == k:
+                        matched_opt = idx
+                        break
+            if matched_opt is not None:
+                state.decision_selected_option = matched_opt
+            else:
+                state.decision_input += k
+        return (False, actions)
 
     if state.search_mode and state.active_tab == "beads":
         if k == "\x1b":
@@ -1723,6 +2122,14 @@ def handle_key(
                 actions.add("alert_action")
             else:
                 state.status_message = f"Cannot ack {item.kind} item (select an alert)"
+        elif k == "d" and attention:
+            item = attention[max(0, min(state.dash_selected, len(attention) - 1))]
+            if item.kind == "alert":
+                _open_decision_modal(state, alert_id=item.target_id, title=item.label, body=item.detail)
+            elif item.kind == "lane":
+                _open_decision_modal(state, lane_id=item.target_id, title=item.label, body=item.detail)
+            else:
+                state.status_message = f"Select an alert or lane to decide ({item.kind})"
         return (False, actions)
 
     if state.active_tab == "stats":
@@ -1809,6 +2216,16 @@ def handle_key(
             sync_lanes_selection(state)
         elif k == "/":
             state.lanes_search_mode = True
+        elif k == "d":
+            lanes = sync_lanes_selection(state)
+            sel_lane = next((ln for ln in lanes if ln.lane_id == state.selected_lane_id), None)
+            if sel_lane is not None:
+                _open_decision_modal(
+                    state,
+                    lane_id=sel_lane.lane_id,
+                    title=f"{sel_lane.lane_id} ({sel_lane.stage}/{sel_lane.status})",
+                    body=sel_lane.blocker_summary or "",
+                )
         elif k == "c":
             state.lanes_search_query = ""
             state.lanes_search_mode = False
@@ -1916,6 +2333,65 @@ def handle_key(
                 state.skills_expanded.clear()
             elif state.skills_search_query:
                 state.skills_search_query = ""
+        return (False, actions)
+
+    if state.active_tab == "decisions":
+        items = pending_decisions_list(state)
+        if k in ("j", "KEY_DOWN"):
+            if items:
+                state.decisions_selected = min(len(items) - 1, state.decisions_selected + 1)
+                state.decisions_scroll = 0
+        elif k in ("k", "KEY_UP"):
+            if items:
+                state.decisions_selected = max(0, state.decisions_selected - 1)
+                state.decisions_scroll = 0
+        elif k in ("KEY_NPAGE", "\x04"):
+            state.decisions_scroll += step
+        elif k in ("KEY_PPAGE", "\x15"):
+            state.decisions_scroll = max(0, state.decisions_scroll - step)
+        elif k in ("g", "KEY_HOME"):
+            state.decisions_selected = 0
+            state.decisions_scroll = 0
+        elif k in ("G", "KEY_END"):
+            if items:
+                state.decisions_selected = len(items) - 1
+                state.decisions_scroll = 0
+        elif k in ("d", "\n", "\r", "KEY_ENTER", " "):
+            if items:
+                sel = items[max(0, min(state.decisions_selected, len(items) - 1))]
+                _open_decision_modal(
+                    state,
+                    alert_id=str(sel.get("alert_id") or ""),
+                    lane_id=str(sel.get("lane_id") or ""),
+                    title=str(sel.get("title") or ""),
+                    body=str(sel.get("body") or ""),
+                )
+                rec_key = sel.get("recommended_key")
+                if rec_key and state.decision_options:
+                    for idx, (okey, _olbl) in enumerate(state.decision_options):
+                        if str(okey) == str(rec_key):
+                            state.decision_selected_option = idx
+                            break
+            else:
+                state.status_message = "No pending decisions right now"
+        elif k == "a":
+            if items:
+                sel = items[max(0, min(state.decisions_selected, len(items) - 1))]
+                al_id = str(sel.get("alert_id") or "")
+                if al_id:
+                    state.pending_alert_action = ("ack", al_id)
+                    state.status_message = f"Acking {al_id}..."
+                    actions.add("alert_action")
+                else:
+                    state.status_message = "Selected item has no alert to ack; press d to submit decision"
+        elif k == "o":
+            if items:
+                sel = items[max(0, min(state.decisions_selected, len(items) - 1))]
+                lid = str(sel.get("lane_id") or "")
+                if lid and any(ln.lane_id == lid for ln in state.lanes):
+                    state.active_tab = "lanes"
+                    state.selected_lane_id = lid
+                    state.expanded_lanes.add(lid)
         return (False, actions)
 
     return (False, actions)
@@ -2031,6 +2507,98 @@ def execute_alert_action(
     return (False, f"Alert {raw_alert_id} already resolved")
 
 
+def hydrate_state_from_hq_snapshot(state: HqTuiState, payload: dict[str, Any], *, hq_machine: str = "") -> None:
+    """Populate `HqTuiState` from a `factory-ctl hq-snapshot` JSON payload (used on workers proxying Master HQ)."""
+    if not isinstance(payload, dict):
+        return
+    state.hq_machine = str(payload.get("hq_machine") or hq_machine or "")
+    ceo = payload.get("ceo") if isinstance(payload.get("ceo"), dict) else {}
+    state.ceo_blocked = bool(ceo.get("blocked"))
+    state.ceo_detail = str(ceo.get("detail") or "")
+    state.max_lanes = max(1, int(payload.get("max_lanes") or state.max_lanes or DEFAULT_MAX_LANES))
+    state.fleet_hosts = list(payload.get("fleet") or []) if isinstance(payload.get("fleet"), list) else []
+
+    lanes: list[LaneRecord] = []
+    progress_map: dict[str, ProgressSnapshot] = {}
+    statuses: dict[str, str] = {}
+    for raw_ln in payload.get("lanes") or []:
+        if not isinstance(raw_ln, dict):
+            continue
+        try:
+            ln = _lane_from_dict(raw_ln, machine="")
+            lanes.append(ln)
+            raw_prog = raw_ln.get("progress")
+            if isinstance(raw_prog, dict):
+                progress_map[ln.lane_id] = _progress_from_dict(raw_prog)
+            for pinfo in raw_ln.get("panes") or []:
+                if isinstance(pinfo, dict) and pinfo.get("status"):
+                    role = str(pinfo.get("role") or "")
+                    pid = {"orch": ln.orch_pane, "brain": ln.brain_pane, "build": ln.build_pane}.get(role)
+                    if pid:
+                        statuses[pid] = str(pinfo["status"])
+        except Exception:
+            continue
+    state.lanes = lanes
+    state.lane_progress = progress_map
+    state.agent_statuses = statuses
+
+    alerts: list[AlertRecord] = []
+    for raw_al in payload.get("alerts") or []:
+        if isinstance(raw_al, dict):
+            try:
+                alerts.append(_alert_from_dict(raw_al, machine=""))
+            except Exception:
+                continue
+    state.open_alerts = alerts
+
+    releases: list[ReleaseRecord] = []
+    for raw_rel in payload.get("releases") or []:
+        if isinstance(raw_rel, dict):
+            try:
+                releases.append(_release_from_dict(raw_rel, machine=""))
+            except Exception:
+                continue
+    state.releases = releases
+
+    events: list[EventRecord] = []
+    for raw_ev in payload.get("events") or []:
+        if isinstance(raw_ev, dict):
+            try:
+                events.append(_event_from_dict(raw_ev, machine=""))
+            except Exception:
+                continue
+    state.recent_events = events
+
+    raw_beads = payload.get("beads") if isinstance(payload.get("beads"), dict) else {}
+    issues: list[BeadIssue] = []
+    for raw_iss in raw_beads.get("issues") or []:
+        if isinstance(raw_iss, dict):
+            try:
+                issues.append(_bead_from_dict(raw_iss, machine=""))
+            except Exception:
+                continue
+    state.beads_snapshot = {
+        "repos_scanned": int(raw_beads.get("repos_scanned") or 0),
+        "repos_with_beads": int(raw_beads.get("repos_with_beads") or 0),
+        "repo_paths": [],
+        "issues": issues,
+        "status_counts": dict(raw_beads.get("status_counts") or {}),
+        "errors": dict(raw_beads.get("errors") or {}),
+    }
+
+    if isinstance(payload.get("decisions"), list):
+        state.remote_decisions = list(payload["decisions"])
+    if isinstance(payload.get("recent_decisions"), list):
+        state.remote_recent_decisions = list(payload["recent_decisions"])
+    state.wiki_lock = payload.get("wiki_lock") if isinstance(payload.get("wiki_lock"), dict) else None
+    state.wiki_queue = payload.get("wiki_queue") if isinstance(payload.get("wiki_queue"), dict) else None
+    state.active_gates = dict(payload.get("gates") or {}) if isinstance(payload.get("gates"), dict) else {}
+    if isinstance(payload.get("stats"), dict):
+        state.stats_report = payload["stats"]
+    if isinstance(payload.get("skills"), dict):
+        state.skills_report = payload["skills"]
+
+
 def run_hq_tui(
     collect_beads_fn: Callable[[], dict[str, Any]] | None,
     *,
@@ -2054,6 +2622,9 @@ def run_hq_tui(
     fleet_snapshots_fn: Callable[[], list[RemoteHostSnapshot]] | None = None,
     remote_release_action_fn: Callable[[str, str, str], str] | None = None,
     remote_alert_action_fn: Callable[[str, str, str], str] | None = None,
+    decision_action_fn: Callable[[str | None, str | None, str | None, str], dict[str, Any]] | None = None,
+    remote_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
+    hq_machine: str = "",
     max_lanes: int = DEFAULT_MAX_LANES,
     is_master: bool = False,
     watch_tick_fn: Callable[[], dict[str, Any] | None] | None = None,
@@ -2095,6 +2666,7 @@ def run_hq_tui(
             lanes_sort_index=start_lanes_sort_idx,
             limit=limit,
             max_lanes=base_max_lanes,
+            hq_machine=hq_machine,
         )
         state_lock = threading.Lock()
         stop_event = threading.Event()
@@ -2279,8 +2851,29 @@ def run_hq_tui(
                     state.pending_release_action = None
                     pending_alert_act = state.pending_alert_action
                     state.pending_alert_action = None
+                    pending_dec_act = state.pending_decision_action
+                    state.pending_decision_action = None
                     since_spec = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
                     skills_source = state.skills_source_filter
+
+                if pending_dec_act is not None:
+                    dec_alert_id, dec_lane_id, dec_opt, dec_text = pending_dec_act
+                    try:
+                        if decision_action_fn is None:
+                            raise RuntimeError("decision handler unavailable")
+                        res = decision_action_fn(dec_alert_id or None, dec_lane_id or None, dec_opt or None, dec_text)
+                        delivery = str(res.get("delivery") or "recorded")
+                        summary = str(res.get("decision") or dec_text or dec_opt)[:60]
+                        with state_lock:
+                            if res.get("alert_acked") and res.get("alert_id"):
+                                acked_id = str(res["alert_id"])
+                                state.open_alerts = [a for a in state.open_alerts if a.alert_id != acked_id]
+                                state.expanded_attention.discard(f"alert:{acked_id}")
+                            state.status_message = f"Decision recorded ({delivery}): {summary}"
+                        force_refresh.set()
+                    except Exception as exc:
+                        with state_lock:
+                            state.status_message = f"Decision failed: {exc}"
 
                 if pending_alert_act is not None:
                     verb, alert_id = pending_alert_act
@@ -2337,6 +2930,22 @@ def run_hq_tui(
                     force_stats.clear()
                     with state_lock:
                         state.refresh_in_flight = True
+                    if remote_snapshot_fn is not None:
+                        try:
+                            remote_payload = remote_snapshot_fn()
+                            with state_lock:
+                                hydrate_state_from_hq_snapshot(state, remote_payload, hq_machine=hq_machine)
+                                state.last_refreshed_at = datetime.now()
+                                state.refresh_in_flight = False
+                                sync_beads_selection(state)
+                                sync_lanes_selection(state)
+                                sync_releases_selection(state)
+                        except Exception as exc:
+                            with state_lock:
+                                state.refresh_in_flight = False
+                                state.status_message = f"HQ sync error: {exc}"
+                        last_full_refresh = time.monotonic()
+                        continue
                     watch_ctx: dict[str, Any] = {}
                     if watch_tick_fn is not None:
                         try:

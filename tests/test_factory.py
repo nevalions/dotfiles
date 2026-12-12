@@ -2854,18 +2854,20 @@ class TestHqTui(unittest.TestCase):
 
     def test_graphs_tab_navigation_window_and_scroll(self) -> None:
         state = self._sample_state()
-        self.assertEqual(TABS, ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills"))
+        self.assertEqual(TABS, ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions"))
 
         visited = [state.active_tab]
-        for _ in range(7):
+        for _ in range(8):
             _quit, actions = handle_key(state, "\t")
             visited.append(state.active_tab)
             if state.active_tab in ("stats", "graphs", "skills"):
                 self.assertIn("reload_stats", actions)
-        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "skills", "dash", "beads"])
+        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "dash", "beads"])
 
         _quit, actions = handle_key(state, "h")
         self.assertEqual(state.active_tab, "dash")
+        _quit, actions = handle_key(state, "h")
+        self.assertEqual(state.active_tab, "decisions")
         _quit, actions = handle_key(state, "h")
         self.assertEqual(state.active_tab, "skills")
         _quit, actions = handle_key(state, "h")

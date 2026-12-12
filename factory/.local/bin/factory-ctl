@@ -273,6 +273,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         hq_cwd=args.cwd,
         worker=bool(getattr(args, "worker", False)),
         with_proactive=bool(getattr(args, "with_proactive", False)),
+        with_decisions=bool(getattr(args, "with_decisions", False)),
     )
     res["honcho"] = honcho_status
     print(json.dumps(res, indent=2))
@@ -660,6 +661,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
                 remote_release_action_fn=hooks["remote_release_action_fn"],
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
+                decision_action_fn=hooks["decision_action_fn"],
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 watch_tick_fn=_watch_tick,
@@ -811,6 +813,17 @@ def _make_hq_tui_hooks(args: argparse.Namespace) -> dict[str, object]:
             return f"[{machine}] acked {raw_alert_id}"
         raise RuntimeError(f"Unsupported remote alert action: {verb}")
 
+    def _decision_action(alert_id: str | None, lane_id: str | None, option: str | None, decision: str) -> dict[str, Any]:
+        ctl = _make_controller(args)
+        return ctl.record_operator_decision(
+            decision=decision,
+            alert_id=alert_id or None,
+            lane_id=lane_id or None,
+            option=option or None,
+            ack_alert=True,
+            notify_ceo=True,
+        )
+
     return {
         "collect_beads_fn": _collect_beads,
         "fetch_bead_detail_fn": _fetch_bead_detail,
@@ -819,6 +832,7 @@ def _make_hq_tui_hooks(args: argparse.Namespace) -> dict[str, object]:
         "fleet_snapshots_fn": _poll_fleet if fleet_cfg.is_master() else None,
         "remote_release_action_fn": _remote_release_action if fleet_cfg.is_master() else None,
         "remote_alert_action_fn": _remote_alert_action if fleet_cfg.is_master() else None,
+        "decision_action_fn": _decision_action,
         "max_lanes": resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
         "is_master": fleet_cfg.is_master(),
     }
@@ -916,6 +930,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
                 remote_release_action_fn=hooks["remote_release_action_fn"],
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
+                decision_action_fn=hooks["decision_action_fn"],
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
             )
@@ -1694,6 +1709,7 @@ def _run_report_view(
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
                 remote_release_action_fn=hooks["remote_release_action_fn"],
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
+                decision_action_fn=hooks["decision_action_fn"],
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
             )
@@ -2873,6 +2889,288 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unknown kube-watch subcommand: {action}")
 
 
+def _parse_interactive_decision_input(raw: str, options: list[dict[str, str]]) -> tuple[str | None, str]:
+    text = raw.strip()
+    if not text:
+        return None, ""
+    valid_keys = {str(o.get("key") or "").upper() for o in options}
+    if text.upper() in valid_keys:
+        return text.upper(), ""
+    for sep in (":", "-", " "):
+        if sep in text:
+            head, tail = text.split(sep, 1)
+            head_clean = head.strip().rstrip(").").upper()
+            if head_clean in valid_keys:
+                return head_clean, tail.strip()
+    return None, text
+
+
+def _print_decision_card(item: dict[str, Any], *, index: int | None = None, total: int | None = None) -> None:
+    hdr_prefix = f"[{index}/{total}] " if (index is not None and total is not None) else ""
+    target = item.get("alert_id") or item.get("lane_id") or item.get("target") or "?"
+    meta_bits = [b for b in (item.get("lane_id"), item.get("repo"), item.get("machine")) if b]
+    meta_str = f" ({' · '.join(meta_bits)})" if meta_bits else ""
+    print(f"\n{'=' * 78}")
+    print(f"{hdr_prefix}{target}{meta_str}")
+    print(f"Title: {item.get('title') or ''}")
+    print(f"{'-' * 78}")
+    body = str(item.get("body") or "").strip()
+    if body:
+        print(body)
+    opts = item.get("options") or []
+    if opts:
+        print("\nParsed options:")
+        for opt in opts:
+            print(f"  [{opt['key']}] {opt['label']}")
+    if item.get("recommended"):
+        print(f"\nRecommended: {item['recommended']}")
+    print(f"{'=' * 78}")
+
+
+def _run_decide_watch(args: argparse.Namespace) -> int:
+    fleet_cfg = load_fleet_config()
+    local_only = bool(getattr(args, "local", False))
+    interval = max(1.0, float(getattr(args, "interval", 10.0) or 10.0))
+    use_remote_hq = bool(fleet_cfg.is_worker() and fleet_cfg.master and not local_only and not getattr(args, "db", None))
+    if use_remote_hq:
+        master = str(fleet_cfg.master)
+        timeout_s = max(30.0, fleet_cfg.poll_timeout_s * 3.0)
+
+        def _remote_snapshot() -> dict[str, Any]:
+            return run_remote_factory_json(
+                master,
+                ["hq-snapshot", "--no-stats", "--no-skills", "--no-sync-tokens"],
+                timeout_s=timeout_s,
+            )
+
+        def _remote_decide(alert_id: str | None, lane_id: str | None, option: str | None, decision: str) -> dict[str, Any]:
+            target = (alert_id or lane_id or "").strip()
+            if not target:
+                raise RuntimeError("decision target is required")
+            argv = ["decide", target, "--json"]
+            if option:
+                argv.extend(["--option", option])
+            if decision:
+                argv.extend(["--note", decision])
+            return run_remote_factory_json(master, argv, timeout_s=30.0)
+
+        def _remote_alert(machine: str, verb: str, raw_alert_id: str) -> str:
+            target_host = machine or master
+            if verb == "ack":
+                run_remote_factory_json(target_host, ["alert", "ack", "--id", raw_alert_id], timeout_s=30.0)
+                return f"[{target_host}] acked {raw_alert_id}"
+            raise RuntimeError(f"Unsupported alert action: {verb}")
+
+        while True:
+            outcome = run_hq_tui(
+                None,
+                ledger_factory=None,
+                interval=interval,
+                source_fingerprint_fn=_source_fingerprint,
+                initial_tab="decisions",
+                remote_snapshot_fn=_remote_snapshot,
+                remote_alert_action_fn=_remote_alert,
+                decision_action_fn=_remote_decide,
+                hq_machine=master,
+                max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
+            )
+            if outcome == "reload":
+                os.execv(sys.executable, [sys.executable, *sys.argv])
+            return 0
+
+    db_path = Path(args.db) if getattr(args, "db", None) else None
+    hooks = _make_hq_tui_hooks(args)
+    while True:
+        outcome = run_hq_tui(
+            hooks["collect_beads_fn"],  # type: ignore[arg-type]
+            fetch_bead_detail_fn=hooks["fetch_bead_detail_fn"],  # type: ignore[arg-type]
+            ledger_factory=lambda: FactoryLedger(db_path=db_path),
+            active_gates_fn=load_gate_modes,
+            interval=interval,
+            source_fingerprint_fn=_source_fingerprint,
+            initial_tab="decisions",
+            agent_statuses_fn=hooks["agent_statuses_fn"],  # type: ignore[arg-type]
+            ceo_status_fn=hooks["ceo_status_fn"],  # type: ignore[arg-type]
+            fleet_snapshots_fn=hooks["fleet_snapshots_fn"],  # type: ignore[arg-type]
+            remote_release_action_fn=hooks["remote_release_action_fn"],  # type: ignore[arg-type]
+            remote_alert_action_fn=hooks["remote_alert_action_fn"],  # type: ignore[arg-type]
+            decision_action_fn=hooks["decision_action_fn"],  # type: ignore[arg-type]
+            max_lanes=hooks["max_lanes"],  # type: ignore[arg-type]
+            is_master=hooks["is_master"],  # type: ignore[arg-type]
+        )
+        if outcome == "reload":
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+        return 0
+
+
+def cmd_decide(args: argparse.Namespace) -> int:
+    if getattr(args, "up", False):
+        ctl = _make_controller(args)
+        res = ctl.up_decisions(focus=not bool(getattr(args, "no_focus", False)))
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"factory-decisions: {res.get('action')} (workspace={res.get('workspace_id') or '?'})")
+        return 0
+
+    if getattr(args, "watch", False):
+        return _run_decide_watch(args)
+
+    fleet_cfg = load_fleet_config()
+    target_arg = (args.target or "").strip()
+    note_arg = (getattr(args, "note", None) or "").strip()
+    decision_parts = [p for p in ([note_arg] + list(args.decision or [])) if p]
+    decision_text = " ".join(decision_parts).strip()
+    option_arg = (args.option or "").strip() or None
+
+    if fleet_cfg.is_worker() and fleet_cfg.master and not bool(args.local) and not getattr(args, "db", None):
+        if args.list or (target_arg and (decision_text or option_arg)):
+            forwarded: list[str] = ["decide"]
+            if args.list:
+                forwarded.append("--list")
+            if target_arg:
+                forwarded.append(target_arg)
+            if option_arg:
+                forwarded.extend(["--option", option_arg])
+            if decision_text:
+                forwarded.extend(["--note", decision_text])
+            if args.no_ack:
+                forwarded.append("--no-ack")
+            if args.no_notify:
+                forwarded.append("--no-notify")
+            if args.json:
+                forwarded.append("--json")
+            proc = run_remote_factory_ctl(fleet_cfg.master, forwarded)
+            return int(proc.returncode)
+
+    ctl = _make_controller(args)
+    items = ctl.list_pending_decisions(include_remote=not bool(args.local))
+
+    if args.list:
+        if args.json:
+            print(json.dumps({"decisions": items}, indent=2))
+            return 0
+        if not items:
+            print("No pending human decisions.")
+            return 0
+        for idx, item in enumerate(items, start=1):
+            tid = item.get("alert_id") or item.get("lane_id") or item.get("target") or "?"
+            lane_tag = f" lane={item['lane_id']}" if item.get("lane_id") else ""
+            opts_tag = f" [{len(item.get('options') or [])} opts]" if item.get("options") else ""
+            print(f"{idx:2d}. {tid}{lane_tag}{opts_tag} — {item.get('title') or ''}")
+        return 0
+
+    def _resolve_target(ref: str) -> dict[str, Any] | None:
+        if not ref:
+            return None
+        for it in items:
+            if ref in (it.get("target"), it.get("alert_id"), it.get("lane_id")):
+                return it
+        for it in items:
+            for field in (it.get("alert_id"), it.get("lane_id"), it.get("issue_id")):
+                if field and (str(field).startswith(ref) or str(field).endswith(ref)):
+                    return it
+        return None
+
+    if target_arg and (decision_text or option_arg):
+        matched = _resolve_target(target_arg)
+        alert_id = matched["alert_id"] if matched else (target_arg if target_arg.startswith("alert-") else None)
+        lane_id = matched["lane_id"] if matched else (None if target_arg.startswith("alert-") else target_arg)
+        res = ctl.record_operator_decision(
+            decision=decision_text,
+            alert_id=alert_id,
+            lane_id=lane_id,
+            option=option_arg,
+            ack_alert=not bool(args.no_ack),
+            notify_ceo=not bool(args.no_notify),
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Recorded {res['decision_id']}: {res['decision']}")
+            print(f"Alert acked: {res['alert_acked']} | CEO delivery: {res['delivery']} ({res['delivery_detail']})")
+        return 0
+
+    if not sys.stdin.isatty():
+        raise ValueError("Non-interactive mode requires <target> and decision text or --option (or use --list).")
+
+    selected_items: list[dict[str, Any]]
+    if target_arg:
+        matched = _resolve_target(target_arg)
+        if matched is None:
+            raise ValueError(f"No pending decision matches {target_arg!r}. Use `factory-ctl decide --list`.")
+        selected_items = [matched]
+    else:
+        if not items:
+            print("No pending human decisions.")
+            return 0
+        if len(items) > 1:
+            print("\nPending Factory Decisions:")
+            for idx, item in enumerate(items, start=1):
+                tid = item.get("alert_id") or item.get("lane_id") or item.get("target") or "?"
+                lane_tag = f" [{item['lane_id']}]" if item.get("lane_id") else ""
+                opts_tag = f" ({len(item.get('options') or [])} options)" if item.get("options") else ""
+                print(f"  {idx:2d}. {tid}{lane_tag}{opts_tag}: {item.get('title') or ''}")
+            try:
+                pick = input("\nSelect # to decide (Enter=1, 'all'=walk through, 'q'=quit): ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("")
+                return 0
+            if pick in ("q", "quit"):
+                return 0
+            if pick == "all":
+                selected_items = list(items)
+            elif not pick:
+                selected_items = [items[0]]
+            else:
+                try:
+                    num = int(pick)
+                    if not (1 <= num <= len(items)):
+                        raise ValueError
+                    selected_items = [items[num - 1]]
+                except ValueError:
+                    matched = _resolve_target(pick)
+                    if matched is None:
+                        print(f"Invalid selection: {pick!r}")
+                        return 1
+                    selected_items = [matched]
+        else:
+            selected_items = [items[0]]
+
+    for idx, item in enumerate(selected_items, start=1):
+        _print_decision_card(item, index=idx, total=len(selected_items))
+        prompt_hint = "Decision (option # / custom text / 'a'=ack only / 's'=skip / 'q'=quit): "
+        try:
+            raw = input(prompt_hint).strip()
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            return 0
+        if not raw or raw.lower() in ("s", "skip"):
+            print("Skipped.")
+            continue
+        if raw.lower() in ("q", "quit"):
+            return 0
+        if raw.lower() in ("a", "ack"):
+            if item.get("alert_id"):
+                ack_res = ctl.ack_alerts(alert_id=item["alert_id"])
+                print(f"Acked {item['alert_id']} (resolved={ack_res.get('resolved', 0)}).")
+            else:
+                print("No alert attached to ack.")
+            continue
+        opt_key, note = _parse_interactive_decision_input(raw, item.get("options") or [])
+        res = ctl.record_operator_decision(
+            decision=note,
+            alert_id=item.get("alert_id") or None,
+            lane_id=item.get("lane_id") or None,
+            option=opt_key,
+            ack_alert=not bool(args.no_ack),
+            notify_ceo=not bool(args.no_notify),
+        )
+        print(f"✓ Recorded {res['decision_id']}: {res['decision']}")
+        print(f"  Alert acked: {res['alert_acked']} | CEO delivery: {res['delivery']} ({res['delivery_detail']})")
+    return 0
+
+
 def cmd_alert(args: argparse.Namespace) -> int:
     action = args.alert_action
     if action == "list":
@@ -2975,6 +3273,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--cwd", help="Working directory for factory-hq")
     p_up.add_argument("--worker", action="store_true", help="Start headless worker watch pane without a local CEO")
     p_up.add_argument("--with-proactive", action="store_true", help="Also ensure the factory-proactive coordinator space is running")
+    p_up.add_argument("--with-decisions", action="store_true", help="Also ensure the dedicated factory-decisions CLI space is running")
     p_up.set_defaults(func=cmd_up)
 
     p_sp = sub.add_parser("spawn", help="Pick or create a bead in the current repo and spawn a task worktree lane")
@@ -3710,6 +4009,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_kw_rs = kw_sub.add_parser("resume", help="Resume paused kube-watch ticks")
     p_kw_rs.add_argument("--config", default=None, help="Override path to kube-watch.json")
     p_kw_rs.set_defaults(func=cmd_kube_watch)
+
+    p_decide = sub.add_parser("decide", help="Interactive, persistent watch TUI, or CLI operator decision UI for pending alerts and NEEDS_USER lanes")
+    p_decide.add_argument("target", nargs="?", default=None, help="Optional alert ID or lane ID (omit for interactive picker)")
+    p_decide.add_argument("decision", nargs="*", help="Decision text or note (omit for interactive prompt)")
+    p_decide.add_argument("--option", "-o", default=None, help="Select a parsed option key (e.g. 1, 2, A)")
+    p_decide.add_argument("--note", "-m", default="", help="Optional decision note or freeform text")
+    p_decide.add_argument("--watch", "-w", action="store_true", help="Run persistent live CLI Decisions dashboard (like watch / beads-watch)")
+    p_decide.add_argument("--interval", type=float, default=10.0, help="Refresh interval seconds in --watch mode (default: 10.0)")
+    p_decide.add_argument("--up", action="store_true", help="Create or focus the dedicated `factory-decisions` Herdr space running `decide --watch`")
+    p_decide.add_argument("--no-focus", action="store_true", help="With --up, do not switch focus to `factory-decisions`")
+    p_decide.add_argument("--list", action="store_true", help="List pending decisions and exit")
+    p_decide.add_argument("--local", action="store_true", help="Skip remote fleet polling / worker proxy")
+    p_decide.add_argument("--no-ack", action="store_true", help="Keep the alert open after recording the decision")
+    p_decide.add_argument("--no-notify", action="store_true", help="Record decision without waking CEO")
+    p_decide.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_decide.set_defaults(func=cmd_decide)
 
     return p
 

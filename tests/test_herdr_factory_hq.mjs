@@ -5,7 +5,13 @@ import { registerHooks } from "node:module";
 
 const STUBS = {
   "gpui-kit": "export const div = () => globalThis.__hq.el('div'); export const svg = () => globalThis.__hq.el('svg'); export class View {}",
-  "gpui-base": "export const v_flex = () => globalThis.__hq.el('v_flex'); export const h_flex = () => globalThis.__hq.el('h_flex'); export const ScrollHandle = { new: () => ({}) };",
+  "gpui-base": [
+    "export const v_flex = () => globalThis.__hq.el('v_flex');",
+    "export const h_flex = () => globalThis.__hq.el('h_flex');",
+    "export const ScrollHandle = { new: () => ({}) };",
+    "export const InputState = { new: (opts = {}) => { let val = opts.value ?? ''; const ls = new Map(); return { value: () => val, set_value: (v) => { val = String(v ?? ''); }, on: (ev, fn) => { ls.set(ev, fn); return true; }, emit: (ev, e, cx) => ls.get(ev)?.(e, cx), focus: () => {}, blur: () => {} }; } };",
+    "export const Input = { new: () => globalThis.__hq.el('input') };",
+  ].join("\n"),
   herdr: [
     "exec", "home", "props", "theme", "run", "spaces", "panes", "agents", "checking", "window", "nextCommand", "notify",
   ].map((n) => `export const ${n} = (...a) => globalThis.__hq.herdr.${n}(...a);`).join("\n"),
@@ -173,7 +179,7 @@ const SNAPSHOT = {
   errors: {},
 };
 
-const TABS = ["dash", "beads", "stats", "lanes", "graphs", "releases", "skills"];
+const TABS = ["dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions"];
 const snapshotFile = process.env.HQ_SNAPSHOT;
 const snapshots = { synthetic: SNAPSHOT, ...(snapshotFile ? { live: JSON.parse(readFileSync(snapshotFile, "utf8")) } : {}), empty: { schema: 1 } };
 const { default: FactoryHq } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
@@ -616,4 +622,147 @@ test("laneStatusMeta and lanesView provide intuitive statuses, summary pills, fi
   const allOut = text(view.render(cx)[ELEMENT]);
   assert.match(allOut, /✓ Ready/);
   assert.match(allOut, /· Cleaned/);
+});
+
+test("decisions tab renders pending decisions, HELD status, native composer submission, and CLI launcher", async () => {
+  const nowSec = Date.now() / 1000;
+  const decSnap = {
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    decisions: [
+      {
+        target: "alert-dec-1",
+        kind: "alert",
+        alert_id: "alert-dec-1",
+        lane_id: "kube-lvl47-kube-qwzly",
+        machine: "",
+        issue_id: "kube-qwzly",
+        repo: "kube-lvl47",
+        source: "ceo_notify",
+        lane_status: "NEEDS_USER",
+        lane_stage: "deliver",
+        title: "Semgrep vs Trivy deadlock",
+        body: "Options:\n1) (Recommended) Pivot to .semgrepignore\n2) Full rebuild\nRecommended: Option 1",
+        options: [
+          { key: "1", label: "(Recommended) Pivot to .semgrepignore" },
+          { key: "2", label: "Full rebuild" },
+        ],
+        recommended: "Option 1",
+        recommended_key: "1",
+        created_at: nowSec - 120,
+      },
+    ],
+    recent_decisions: [
+      {
+        decision_id: "dec-old-1",
+        lane_id: "demo-1",
+        alert_id: "al-prev",
+        option: "2",
+        decision: "Option 2: Rebuild first",
+        title: "Prior decision",
+        actor: "operator",
+        created_at: nowSec - 600,
+        delivered: true,
+        delivery_via: "direct",
+      },
+    ],
+    lanes: [
+      lane("kube-lvl47-kube-qwzly", { status: "NEEDS_USER", stage: "deliver", blocker_summary: "Semgrep deadlock" }),
+      lane("kube-lvl47-kube-d25f", { status: "HELD", stage: "deliver", blocker_summary: "Held: waiting on kube-qwzly" }),
+    ],
+  };
+  const { view, cx, sink, settle } = await boot(decSnap);
+
+  // Switch via digit '7' to Decisions tab.
+  view.onKey({ key: "7" }, cx);
+  assert.equal(view.tab, "decisions");
+
+  const out = text(view.render(cx)[ELEMENT]);
+  assert.match(out, /Operator Decisions \(1 pending\)/);
+  assert.match(out, /Semgrep vs Trivy deadlock/);
+  assert.match(out, /Submit Option 1/);
+  assert.match(out, /⏸ 1 held/);
+  assert.match(out, /⏸ Held/);
+  assert.match(out, /✓ direct/);
+  assert.match(out, /Open CLI Session/);
+
+  // Typing while input is focused must NOT switch tabs.
+  view.decisionInputFocused = true;
+  view.onKey({ key: "0" }, cx);
+  assert.equal(view.tab, "decisions");
+  view.onKey({ key: "escape" }, cx);
+  assert.equal(view.decisionInputFocused, false);
+
+  // Open CLI session button invokes terminal.open with factory-ctl decide --watch.
+  const cliBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Open CLI Session");
+  assert.ok(cliBtn, "Open CLI Session button present");
+  cliBtn.fn({}, cx);
+  assert.deepEqual(sink.runs.at(-1), {
+    name: "terminal.open",
+    args: { argv: ["factory-ctl", "decide", "--watch"], place: "tab", name: "Factory Decisions CLI" },
+  });
+
+  // Select Option 2, enter a note, and submit — routes via --on bay-claw.
+  const opt2 = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).includes("Full rebuild"));
+  assert.ok(opt2, "Option 2 card present");
+  opt2.fn({}, cx);
+  view.decisionInput.set_value("with follow-up bead");
+  view.decisionNote = "with follow-up bead";
+  view.render(cx);
+  const submitBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Submit Option 2");
+  assert.ok(submitBtn, "Submit Option 2 button present");
+  submitBtn.fn({}, cx);
+  await settle();
+
+  const decExec = sink.execs.find((e) => e.args.includes("decide"));
+  assert.ok(decExec, "factory-ctl decide executed");
+  assert.deepEqual(decExec.args, ["--on", "bay-claw", "decide", "alert-dec-1", "--json", "--option", "2", "--note", "with follow-up bead"]);
+});
+
+test("standalone factory-decisions mod renders, submits decisions, and selects factory-decisions CLI space", async () => {
+  const { default: FactoryDecisions } = await import("../herdr-app/.config/herdr-app/mods/factory-decisions/main.js");
+  const nowSec = Date.now() / 1000;
+  const snap = {
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    decisions: [
+      {
+        target: "alert-solo-1",
+        kind: "alert",
+        alert_id: "alert-solo-1",
+        lane_id: "kube-lvl47-kube-62erh",
+        repo: "kube-lvl47",
+        title: "Apply Gcore DNS CNAME",
+        body: "Options:\n1) Apply now\n2) Hold\nRecommended: Option 1",
+        options: [
+          { key: "1", label: "Apply now" },
+          { key: "2", label: "Hold" },
+        ],
+        recommended: "Option 1",
+        recommended_key: "1",
+        created_at: nowSec - 60,
+      },
+    ],
+    recent_decisions: [],
+  };
+  const h = harness(snap, { spaces: [{ id: "bay-claw/sp-dec", name: "factory-decisions", tabs: [] }] });
+  const view = new FactoryDecisions();
+  view.init({}, h.cx);
+  await h.settle();
+  const out = text(view.render(h.cx)[ELEMENT]);
+  assert.match(out, /Factory Decisions/);
+  assert.match(out, /Apply Gcore DNS CNAME/);
+  assert.match(out, /Submit Option 1/);
+
+  const cliBtn = h.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).trim() === "CLI Session");
+  assert.ok(cliBtn);
+  cliBtn.fn({}, h.cx);
+  assert.deepEqual(h.sink.runs.at(-1), { name: "space.select", args: { id: "bay-claw/sp-dec" } });
+
+  const subBtn = h.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).trim() === "Submit Option 1");
+  assert.ok(subBtn);
+  subBtn.fn({}, h.cx);
+  await h.settle();
+  const decExec = h.sink.execs.find((e) => e.args.includes("decide"));
+  assert.deepEqual(decExec.args, ["--on", "bay-claw", "decide", "alert-solo-1", "--json", "--option", "1"]);
 });

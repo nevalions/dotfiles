@@ -7,7 +7,9 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from .artifacts import FACTORY_DIR_NAME
 from .beads import BeadIssue
+from .controller import extract_recommended_option, parse_decision_options
 from .dashboard import (
     PIPELINE_STAGES,
     AttentionItem,
@@ -99,6 +101,140 @@ def _issue_dict(issue: BeadIssue) -> dict[str, Any]:
     desc = str(data.get("description") or "")
     data["description"] = desc if len(desc) <= DESCRIPTION_LIMIT else desc[: DESCRIPTION_LIMIT - 1] + "…"
     return data
+
+
+def _recommended_option_key(recommended: str | None, options: Sequence[tuple[str, str]]) -> str | None:
+    if not options:
+        return None
+    if recommended:
+        low = recommended.strip().lower()
+        for key, _lbl in options:
+            kl = key.lower()
+            if low.startswith(f"option {kl}") or low.startswith(f"{kl})") or low.startswith(f"{kl}.") or low == kl:
+                return key
+    for key, lbl in options:
+        if "(recommended)" in lbl.lower() or "[recommended]" in lbl.lower():
+            return key
+    return None
+
+
+def build_pending_decisions(
+    *,
+    alerts: Sequence[AlertRecord],
+    lanes: Sequence[LaneRecord],
+) -> list[dict[str, Any]]:
+    lane_by_id = {ln.lane_id: ln for ln in lanes}
+    covered_lanes: set[str] = set()
+    items: list[dict[str, Any]] = []
+
+    for al in alerts:
+        if al.status != "open":
+            continue
+        if al.source == "ceo_blocked":
+            continue
+        lane = lane_by_id.get(al.lane_id) if al.lane_id else None
+        if al.lane_id:
+            covered_lanes.add(al.lane_id)
+        body_text = al.body or ""
+        parsed_opts = parse_decision_options(body_text)
+        recommended = extract_recommended_option(body_text)
+        items.append(
+            {
+                "target": al.alert_id,
+                "kind": "alert",
+                "alert_id": al.alert_id,
+                "lane_id": al.lane_id,
+                "machine": al.machine or (lane.machine if lane else "") or "",
+                "issue_id": al.issue_id or (lane.issue_id if lane else "") or "",
+                "repo": al.repo or (lane.repo_name if lane else "") or "",
+                "source": al.source,
+                "lane_status": lane.status if lane else "",
+                "lane_stage": lane.stage if lane else "",
+                "title": al.title,
+                "body": body_text,
+                "options": [{"key": k, "label": lbl} for k, lbl in parsed_opts],
+                "recommended": recommended,
+                "recommended_key": _recommended_option_key(recommended, parsed_opts),
+                "created_at": al.created_at,
+            }
+        )
+
+    for ln in lanes:
+        if ln.status not in ("NEEDS_USER", "AWAIT_INTAKE") or ln.lane_id in covered_lanes:
+            continue
+        body_parts: list[str] = []
+        if ln.blocker_summary:
+            body_parts.append(ln.blocker_summary)
+        if not ln.machine and ln.worktree_path:
+            fdir = Path(ln.worktree_path) / FACTORY_DIR_NAME
+            for fname in ("blocker.md", "intake_questions.md"):
+                p = fdir / fname
+                try:
+                    if p.exists():
+                        txt = p.read_text(encoding="utf-8", errors="replace").strip()
+                        if txt and txt not in body_parts:
+                            body_parts.append(txt)
+                except Exception:
+                    pass
+        body_text = "\n\n".join(body_parts).strip()
+        parsed_opts = parse_decision_options(body_text)
+        recommended = extract_recommended_option(body_text)
+        items.append(
+            {
+                "target": ln.lane_id,
+                "kind": "lane",
+                "alert_id": None,
+                "lane_id": ln.lane_id,
+                "machine": ln.machine or "",
+                "issue_id": ln.issue_id,
+                "repo": ln.repo_name,
+                "source": ln.status.lower(),
+                "lane_status": ln.status,
+                "lane_stage": ln.stage,
+                "title": f"{ln.lane_id} ({ln.status})",
+                "body": body_text,
+                "options": [{"key": k, "label": lbl} for k, lbl in parsed_opts],
+                "recommended": recommended,
+                "recommended_key": _recommended_option_key(recommended, parsed_opts),
+                "created_at": ln.updated_at or ln.created_at,
+            }
+        )
+
+    items.sort(key=lambda d: (0 if d.get("lane_id") else 1, -(float(d.get("created_at") or 0.0))))
+    return items
+
+
+def build_recent_decisions(events: Sequence[EventRecord], *, limit: int = 12) -> list[dict[str, Any]]:
+    delivered: dict[str, str] = {}
+    for ev in events:
+        if ev.kind == "human_decision_delivered" and isinstance(ev.payload, dict):
+            did = str(ev.payload.get("decision_id") or "").strip()
+            if did:
+                delivered[did] = str(ev.payload.get("via") or "delivered")
+    out: list[dict[str, Any]] = []
+    for ev in reversed(list(events)):
+        if ev.kind != "human_decision" or not isinstance(ev.payload, dict):
+            continue
+        p = ev.payload
+        did = str(p.get("decision_id") or "").strip()
+        via = delivered.get(did, "")
+        out.append(
+            {
+                "decision_id": did,
+                "lane_id": ev.lane_id or p.get("lane_id") or "",
+                "alert_id": str(p.get("alert_id") or ""),
+                "option": p.get("option"),
+                "decision": str(p.get("decision") or ""),
+                "title": str(p.get("title") or ""),
+                "actor": str(p.get("actor") or "operator"),
+                "created_at": ev.created_at,
+                "delivered": bool(via),
+                "delivery_via": via or ("skipped" if p.get("notify_ceo") is False else "queued"),
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _event_dict(ev: EventRecord) -> dict[str, Any]:
@@ -208,6 +344,9 @@ def build_hq_snapshot(
     if isinstance(proactive_out, dict):
         proactive_out.setdefault("pending_proposals", len(active_proposals))
 
+    decisions_rows = build_pending_decisions(alerts=alerts, lanes=lanes)
+    recent_decisions_rows = build_recent_decisions(events)
+
     return {
         "schema": SCHEMA_VERSION,
         "generated_at": ref_now,
@@ -216,6 +355,8 @@ def build_hq_snapshot(
         "ceo": {"blocked": bool(ceo_blocked), "detail": ceo_detail or ""},
         "kpis": _kpis(stats_report, active_lanes=active_count, max_lanes=max_lanes, status_counts=status_counts, open_alerts=len(alerts)),
         "attention": [_jsonable(a) for a in attention],
+        "decisions": decisions_rows,
+        "recent_decisions": recent_decisions_rows,
         "pipeline": {"stages": list(PIPELINE_STAGES), "occupancy": occupancy},
         "lane_summary": lane_summary,
         "lanes": lane_rows,

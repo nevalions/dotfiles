@@ -1270,6 +1270,8 @@ def format_lane_sidebar_badge(
 
     if lane.status == "NEEDS_CEO":
         return ("factory_warn", f"▲CEO:{stage} R{lane.repair_rounds} {elapsed}"[:max_width])
+    if lane.status == "HELD":
+        return ("factory_stats", f"⏸HELD:{stage} {elapsed}"[:max_width])
     if lane.status == "WAIT_WIKI_LOCK":
         return ("factory_warn", f"⏱WIKI:{stage} {elapsed}"[:max_width])
     if lane.status == "RUN" and progress is not None:

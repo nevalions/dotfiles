@@ -156,7 +156,7 @@ function activeFactoryBadge(tokens) {
 }
 
 const FACTORY_AGENT_NAME_RE = /^(?:brain|build|orch)-|^(?:ceo|proactive)$/i;
-const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker"]);
+const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker", "factory-decisions"]);
 
 export function isFactoryTerminal(addr, termMap, spaceName = null, paneName = null) {
   let cur = addr ? termMap.get(addr) : null;
@@ -445,6 +445,12 @@ export default class SpacesPlus extends View {
       if (digest !== this.metaDigest) {
         this.meta = next;
         this.metaDigest = digest;
+        const badges = {};
+        for (const [wsId, tokens] of Object.entries(next)) {
+          const b = activeFactoryBadge(tokens);
+          if (b) badges[wsId] = b;
+        }
+        setShared("spaces-plus.badges", badges);
         cx.notify();
       }
     });

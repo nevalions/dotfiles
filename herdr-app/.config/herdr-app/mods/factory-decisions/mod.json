@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "Factory Decisions",
+  "focusable": true,
+  "overlay": { "kind": "dialog", "width": 0.84, "height": 0.84 },
+  "palette": [
+    { "title": "Factory Decisions", "command": "mod.open", "args": { "name": "factory-decisions" }, "words": "factory decisions decide alerts approval operator" },
+    { "title": "Factory Decisions in a new tab", "command": "tab.new", "args": { "name": "Factory Decisions", "mod": "factory-decisions" }, "words": "factory decisions tab decide" },
+    { "title": "Factory Decisions (CLI session)", "command": "terminal.open", "args": { "argv": ["factory-ctl", "decide", "--watch"], "place": "tab", "name": "Factory Decisions CLI" }, "words": "factory decide cli watch terminal" },
+    { "title": "Factory Decisions: refresh", "command": "factory-decisions.refresh", "words": "factory decisions reload" }
+  ]
+}

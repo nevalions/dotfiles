@@ -23,8 +23,16 @@ if str(FACTORY_LIB_PARENT) not in sys.path:
     sys.path.insert(0, str(FACTORY_LIB_PARENT))
 
 from lib.artifacts import factory_dir, write_json  # noqa: E402
-from lib.controller import FactoryController, _excerpt_hash, _normalize_excerpt_for_hash  # noqa: E402
+from lib.controller import (  # noqa: E402
+    FactoryController,
+    _excerpt_hash,
+    _normalize_excerpt_for_hash,
+    extract_recommended_option,
+    parse_decision_options,
+)
 from lib.dashboard import describe_lane_status  # noqa: E402
+from lib.hq_tui import HqTuiState, handle_key, render_hq_tui_frame  # noqa: E402
+from lib.stats import format_lane_sidebar_badge  # noqa: E402
 from lib.fleet import (  # noqa: E402
     FleetConfig,
     FleetMachine,
@@ -491,6 +499,245 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         a_snap = p.parse_args(["fleet", "snapshot", "--no-beads", "--no-skills", "--no-tokens", "--active-only"])
         self.assertTrue(a_snap.no_tokens)
         self.assertTrue(a_snap.active_only)
+
+    def test_operator_decision_parsing_durable_delivery_and_watch_replay(self) -> None:
+        repo = self.tmp_path / "dec-repo"
+        wt_dir = self.tmp_path / "dec-wt"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "dec.db")
+        herdr = HerdrClient(dry_run=False)
+        ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=False)
+
+        with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
+            lane = ctl.spawn(repo, "kube-qwzly", title="Semgrep fix", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        ledger.update_lane(lane.lane_id, stage="deliver", status="NEEDS_USER", blocker_summary="blocked")
+        body = (
+            "Decision: Choose how to unblock kube-lvl47.\n"
+            "Options:\n"
+            "1) (Recommended) Pivot to .semgrepignore + follow-up bead.\n"
+            "2) Full Open WebUI CVE rebuild first.\n"
+            "3) Cancel and hold.\n"
+            "Recommended: Option 1"
+        )
+        al, _ = ledger.open_alert("kube-lvl47 deadlock", body=body, lane_id=lane.lane_id, source="ceo_notify")
+
+        opts = parse_decision_options(body)
+        self.assertEqual([k for k, _ in opts], ["1", "2", "3"])
+        self.assertIn("Option 1", extract_recommended_option(body))
+
+        pending = ctl.list_pending_decisions(include_remote=False)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["alert_id"], al.alert_id)
+        self.assertEqual(len(pending[0]["options"]), 3)
+
+        # When CEO is busy ("working"), decision persists durably and queues for factory-watch!
+        busy_agents = [{"name": "ceo", "pane_id": "t37", "agent_status": "working"}]
+        with (
+            mock.patch.object(herdr, "agent_list", return_value=busy_agents),
+            mock.patch.object(herdr, "agent_prompt") as prompt_mock,
+            mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+        ):
+            res = ctl.record_operator_decision(alert_id=al.alert_id, option="1", decision="go fast")
+        self.assertEqual(res["delivery"], "queued_for_watch")
+        self.assertTrue(res["alert_acked"])
+        self.assertIn("Option 1:", res["decision"])
+        self.assertIn("go fast", res["decision"])
+        self.assertTrue((factory_dir(lane.worktree_path) / "operator_decision.json").is_file())
+        prompt_mock.assert_not_called()
+
+        # Watch picks up undelivered decision into top-priority inbox and delivers once CEO is idle!
+        self.assertEqual(ctl._enqueue_pending_human_decisions(), 1)
+        sent: list[str] = []
+        with mock.patch.object(herdr, "agent_prompt", side_effect=lambda tgt, msg, **kw: sent.append(msg)):
+            self.assertEqual(ctl._flush_ceo_inbox("working"), 0)
+            flushed = ctl._flush_ceo_inbox("done")
+        self.assertEqual(flushed, 1)
+        self.assertEqual(len(sent), 1)
+        self.assertIn('"event": "HUMAN_DECISION"', sent[0])
+        self.assertIn(res["decision_id"], sent[0])
+        # Exact-once: second enqueue finds 0 undelivered decisions!
+        self.assertEqual(ctl._enqueue_pending_human_decisions(), 0)
+
+        # HELD sidebar badge check.
+        held_lane = ctl.hold_lane(lane.lane_id, reason="waiting")
+        tok, badge = format_lane_sidebar_badge(held_lane)
+        self.assertEqual(tok, "factory_stats")
+        self.assertTrue(badge.startswith("⏸HELD:"))
+
+    def test_tui_decision_modal_select_option_note_and_submit(self) -> None:
+        ledger = FactoryLedger(db_path=self.tmp_path / "tui-dec.db")
+        body = "Options:\n1) (Recommended) Pivot to .semgrepignore\n2) Full rebuild\n3) Cancel"
+        al, _ = ledger.open_alert("Deadlock decision", body=body, lane_id="kube-lvl47-kube-qwzly", source="ceo_notify")
+
+        state = HqTuiState(active_tab="dash", open_alerts=[al])
+        # Press 'd' on Dash opens Decision modal with 3 parsed options.
+        quit_flag, actions = handle_key(state, "d")
+        self.assertFalse(quit_flag)
+        self.assertTrue(state.decision_mode)
+        self.assertEqual(state.decision_target_alert_id, al.alert_id)
+        self.assertEqual(len(state.decision_options), 3)
+        self.assertEqual(state.decision_selected_option, 0)
+
+        # Press '2' selects Option 2, then type a note, render frame cleanly, and Enter submits.
+        handle_key(state, "2")
+        self.assertEqual(state.decision_selected_option, 1)
+        for ch in "now":
+            handle_key(state, ch)
+        frame = render_hq_tui_frame(state, 100, 24)
+        rendered_text = "\n".join(line.text for line in frame)
+        self.assertIn("OPERATOR DECISION", rendered_text)
+        self.assertIn("[Option 2] now_", rendered_text)
+
+        quit_flag, actions = handle_key(state, "\n")
+        self.assertFalse(quit_flag)
+        self.assertFalse(state.decision_mode)
+        self.assertIn("decision_action", actions)
+        self.assertEqual(state.pending_decision_action, (al.alert_id, "kube-lvl47-kube-qwzly", "2", "now"))
+
+        # CLI parser check for `factory-ctl decide`.
+        cli = _load_cli_module()
+        parsed = cli.build_parser().parse_args(["decide", al.alert_id, "--option", "1", "--note", "ship it", "--json"])
+        self.assertEqual(parsed.target, al.alert_id)
+        self.assertEqual(parsed.option, "1")
+        self.assertEqual(parsed.note, "ship it")
+        parsed_pos = cli.build_parser().parse_args(["decide", al.alert_id, "ship", "it", "--option", "1", "--json"])
+        self.assertEqual(parsed_pos.target, al.alert_id)
+        self.assertEqual(parsed_pos.decision, ["ship", "it"])
+        self.assertEqual(parsed_pos.option, "1")
+        self.assertTrue(parsed.json)
+
+    def test_decisions_tab_watch_hydration_snapshot_and_up_decisions_workspace(self) -> None:
+        from lib.hq_snapshot import build_hq_snapshot
+        from lib.hq_tui import HqTuiState, handle_key, hydrate_state_from_hq_snapshot, render_hq_tui_frame
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "decisions-tab.db")
+        ledger.create_lane(
+            lane_id="kube-lvl47-kube-qwzly",
+            issue_id="kube-qwzly",
+            repo_root="/r/kube-lvl47",
+            repo_name="kube-lvl47",
+            worktree_path="/w/kube-qwzly",
+            branch="factory/kube-qwzly",
+            base_branch="main",
+            base_sha="a" * 40,
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="m",
+        )
+        ledger.update_lane(
+            "kube-lvl47-kube-qwzly",
+            stage="deliver",
+            status="NEEDS_USER",
+            blocker_summary="Semgrep deadlock",
+        )
+        ledger.create_lane(
+            lane_id="kube-lvl47-kube-d25f",
+            issue_id="kube-d25f",
+            repo_root="/r/kube-lvl47",
+            repo_name="kube-lvl47",
+            worktree_path="/w/kube-d25f",
+            branch="factory/kube-d25f",
+            base_branch="main",
+            base_sha="b" * 40,
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="m",
+        )
+        ledger.update_lane(
+            "kube-lvl47-kube-d25f",
+            stage="deliver",
+            status="HELD",
+            blocker_summary="Held: waiting on kube-qwzly",
+        )
+        al, _created = ledger.open_alert(
+            dedupe_key="lane:kube-lvl47-kube-qwzly:deadlock",
+            title="Semgrep vs Trivy deadlock",
+            body="Options:\n1) (Recommended) Pivot to .semgrepignore\n2) Full rebuild\nRecommended: Option 1",
+            source="ceo_notify",
+            lane_id="kube-lvl47-kube-qwzly",
+        )
+        ledger.record_event(
+            "human_decision",
+            {"decision_id": "dec-prev", "alert_id": "alert-prev", "option": "1", "decision": "Option 1: Ship", "title": "Prior"},
+            lane_id="kube-lvl47-kube-qwzly",
+        )
+        ledger.record_event(
+            "human_decision_delivered",
+            {"decision_id": "dec-prev", "via": "direct"},
+            lane_id="kube-lvl47-kube-qwzly",
+        )
+
+        snap = build_hq_snapshot(
+            beads_snapshot={},
+            lanes=ledger.list_lanes(active_only=False),
+            releases=[],
+            events=ledger.list_events(),
+            alerts=ledger.list_alerts(open_only=True),
+            stats_report=None,
+            fleet_hosts=[{"machine": "archlinux", "ok": True, "active_lanes": 1, "open_alerts": 0, "blocked_lanes": 0}],
+        )
+        self.assertEqual(len(snap["decisions"]), 1)
+        self.assertEqual(snap["decisions"][0]["recommended_key"], "1")
+        self.assertEqual(len(snap["recent_decisions"]), 1)
+        self.assertTrue(snap["recent_decisions"][0]["delivered"])
+
+        # Remote worker hydration + Decisions tab rendering & key handling.
+        state = HqTuiState(active_tab="dash")
+        hydrate_state_from_hq_snapshot(state, snap, hq_machine="bay-claw")
+        handle_key(state, "7")
+        self.assertEqual(state.active_tab, "decisions")
+        frame_txt = "\n".join(line.text for line in render_hq_tui_frame(state, 115, 32))
+        self.assertIn("DECISIONS [HQ:bay-claw]", frame_txt)
+        self.assertIn("PENDING HUMAN DECISIONS (1)", frame_txt)
+        self.assertIn("Semgrep vs Trivy deadlock", frame_txt)
+        self.assertIn("⏸Held 1", frame_txt)
+        self.assertIn("✓ direct", frame_txt)
+
+        # Pressing Enter opens decision modal with recommended Option 1 pre-selected.
+        handle_key(state, "\n")
+        self.assertTrue(state.decision_mode)
+        self.assertEqual(state.decision_target_alert_id, al.alert_id)
+        self.assertEqual(state.decision_selected_option, 0)
+
+        # up_decisions creates dedicated factory-decisions space running `decide --watch`.
+        class _FakeDecisionsHerdr(HerdrClient):
+            def __init__(self) -> None:
+                super().__init__(dry_run=True)
+                self.pane_runs: list[tuple[str, str]] = []
+                self.created: list[str] = []
+
+            def is_inside_herdr(self) -> bool:
+                return True
+
+            def workspace_list(self) -> list[dict]:
+                return [{"workspace_id": "ws-hq", "label": "factory-hq"}]
+
+            def workspace_create(self, label: str, *, cwd: str | None = None, focus: bool = True) -> dict:
+                self.created.append(label)
+                return {"workspace_id": "ws-dec", "pane_id": "p-dec"}
+
+            def workspace_move(self, workspace_id: str, *, insert_index: int) -> bool:
+                return True
+
+            def pane_run(self, pane_id: str, command: str) -> None:
+                self.pane_runs.append((pane_id, command))
+
+        herdr = _FakeDecisionsHerdr()
+        ctl = FactoryController(ledger=ledger, herdr=herdr)
+        up_res = ctl.up_decisions(hq_cwd=self.tmp_path / "hq", focus=False)
+        self.assertEqual(up_res["action"], "started")
+        self.assertEqual(herdr.created, ["factory-decisions"])
+        self.assertTrue(any("decide --watch" in cmd for _pid, cmd in herdr.pane_runs))
+
+        cli = _load_cli_module()
+        p_watch = cli.build_parser().parse_args(["decide", "--watch", "--interval", "5"])
+        self.assertTrue(p_watch.watch)
+        self.assertEqual(p_watch.interval, 5.0)
+        p_up = cli.build_parser().parse_args(["decide", "--up", "--no-focus"])
+        self.assertTrue(p_up.up)
+        self.assertTrue(p_up.no_focus)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@
 
     "ctrl-a w": "mod.open:picker",
     "ctrl-a f": "mod.open:factory-hq",
+    "ctrl-a d": "mod.open:factory-decisions",
     "ctrl-a g": "app.palette",
     "ctrl-a shift-n": "space.new",
     "ctrl-a shift-w": "space.rename",
@@ -92,6 +93,14 @@
       "args": {
         "argv": ["k9s"],
         "place": "tab"
+      }
+    },
+    "ctrl-a alt-d": {
+      "command": "terminal.open",
+      "args": {
+        "argv": ["factory-ctl", "decide", "--watch"],
+        "place": "tab",
+        "name": "Factory Decisions CLI"
       }
     },
 

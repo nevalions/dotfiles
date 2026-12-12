@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, home, props, theme, run, spaces, panes, agents, checking, window, nextCommand, notify } from "herdr";
 
 const TABS = [
@@ -10,6 +10,7 @@ const TABS = [
   { id: "graphs", label: "Graphs", key: "4" },
   { id: "releases", label: "Releases", key: "5" },
   { id: "skills", label: "Skills", key: "6" },
+  { id: "decisions", label: "Decisions", key: "7" },
 ];
 const TAB_IDS = TABS.map((t) => t.id);
 const SINCE = ["all", "30d", "7d", "24h", "today"];
@@ -114,6 +115,55 @@ function releaseTone(status, c) {
   return c.info;
 }
 
+function parseDecisionOptions(text) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of String(text ?? "").split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = line.match(/^(?:[-*]\s+)?(?:option\s+)?([1-9]|[A-D])[.):]\s+(.+)$/i);
+    if (!m) continue;
+    const key = m[1].toUpperCase();
+    const label = m[2].trim();
+    if (!label || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ key, label });
+  }
+  return out;
+}
+
+function extractRecommendedOption(text, options) {
+  let recLine = "";
+  for (const raw of String(text ?? "").split("\n")) {
+    const m = raw.trim().match(/^recommended\s*:\s*(.+)$/i);
+    if (m && m[1].trim()) {
+      recLine = m[1].trim();
+      break;
+    }
+  }
+  let recKey = null;
+  if (recLine && Array.isArray(options)) {
+    const low = recLine.toLowerCase();
+    for (const opt of options) {
+      const kl = String(opt.key ?? "").toLowerCase();
+      if (low.startsWith(`option ${kl}`) || low.startsWith(`${kl})`) || low.startsWith(`${kl}.`) || low === kl) {
+        recKey = opt.key;
+        break;
+      }
+    }
+  }
+  if (!recKey && Array.isArray(options)) {
+    for (const opt of options) {
+      const lbl = String(opt.label ?? "").toLowerCase();
+      if (lbl.includes("(recommended)") || lbl.includes("[recommended]")) {
+        recKey = opt.key;
+        break;
+      }
+    }
+  }
+  return { recommended: recLine || null, recommended_key: recKey };
+}
+
 function isCleanupHold(blocker) {
   return String(blocker ?? "").toLowerCase().includes("cleanup_hold:");
 }
@@ -158,6 +208,7 @@ export function laneStatusMeta(lane, c, nowSec = Date.now() / 1000) {
     return make("failed", "Failed", "failed", "▲", "alert", 0, "attention");
   }
   if (raw === "NEEDS_CEO") return make("needs_ceo", "Needs CEO", "ceo", "▲", "warn", 1, "waiting");
+  if (raw === "HELD") return make("held", "Held", "held", "⏸", "warn", 1, "waiting");
   if (raw === "WAIT_WIKI_LOCK") return make("wiki_wait", "Wiki wait", "wiki", "⏱", "warn", 1, "waiting");
   if ((raw === "RUN" || raw === "RUNNING") && isProgressStalled(prog, nowSec)) {
     return make("stalled", "Stalled", "stalled", "⏱", "warn", 1, "waiting");
@@ -457,8 +508,32 @@ export default class FactoryHq extends View {
     this.pending = null;
     this.flash = null;
     this.busyAction = null;
+    this.decisionTarget = p0.target ?? null;
+    this.decisionOptionByTarget = new Map();
+    this.decisionNote = "";
+    this.decisionInputFocused = false;
+    this.decisionInput = null;
     this.focus = cx.focus_handle();
     if (checking()) return;
+    if (typeof InputState?.new === "function") {
+      this.decisionInput = InputState.new({ placeholder: "Type custom decision or optional note for CEO…" });
+      this.decisionInput.on("change", (_e, cx) => {
+        this.decisionNote = this.decisionInput.value();
+        cx.notify();
+      });
+      this.decisionInput.on("focus", (_e, cx) => {
+        this.decisionInputFocused = true;
+        cx.notify();
+      });
+      this.decisionInput.on("blur", (_e, cx) => {
+        this.decisionInputFocused = false;
+        cx.notify();
+      });
+      this.decisionInput.on("submit", (_e, cx) => {
+        const cur = this.activeDecisionItem();
+        if (cur) this.submitDecision(cur, cx);
+      });
+    }
     const every = Math.max(5000, num(p0.interval_ms, DEFAULT_INTERVAL_MS));
     cx.timer.every(every, (cx) => {
       if (window()?.visible === false) return;
@@ -718,6 +793,15 @@ export default class FactoryHq extends View {
 
   onKey(e, cx) {
     const key = String(e?.key ?? "");
+    if (this.decisionInputFocused) {
+      if (key === "escape") {
+        this.decisionInput?.blur();
+        this.decisionInputFocused = false;
+        cx.stop_propagation();
+        cx.notify();
+      }
+      return;
+    }
     const tab = TABS.find((x) => x.key === key);
     if (tab) this.setTab(tab.id);
     else if (key === "r") this.refresh(cx);
@@ -791,7 +875,18 @@ export default class FactoryHq extends View {
           .child(dot(ceo.blocked ? c.alert : ceo.status === "working" ? c.working : c.ok).when(ceo.blocked, (el) => el.loop("opacity", { from: 0.3, to: 1, period: 900 })))
           .child(div().text_size(11).font_medium().text_color(ceo.blocked ? c.alert : c.ok).child(ceo.blocked ? "CEO blocked" : "CEO ok")),
       )
-      .when(attention > 0, (el) => el.child(pill(`${attention} need you`, c.warn)))
+      .when(attention > 0, (el) =>
+        el.child(
+          div()
+            .id("header-attention-pill")
+            .cursor_pointer()
+            .on_click((_e, cx) => {
+              this.setTab(this.pendingDecisions().length ? "decisions" : "dash");
+              cx.notify();
+            })
+            .child(pill(`${attention} need you`, c.warn)),
+        ),
+      )
       .child(div().flex_1())
       .child(h_flex().gap(4).children(SINCE.map((s) => this.chip(t, `since-${s}`, s, this.since === s, (_e, cx) => {
         if (this.since === s) return;
@@ -799,16 +894,19 @@ export default class FactoryHq extends View {
         this.refresh(cx);
       }))))
       .child(status)
+      .child(this.button(t, "open-cli-decisions", "CLI", { tone: c.teal, onClick: () => this.openDecisionsCli() }))
       .child(this.button(t, "refresh", "Refresh", { onClick: (_e, cx) => this.refresh(cx), disabled: this.loading }));
   }
 
   tabBar(t, c) {
     const d = this.data;
+    const pendingDecisionsCount = this.pendingDecisions().length;
     const counts = {
       dash: d?.attention?.length ?? 0,
       beads: num(d?.kpis?.open_beads),
       lanes: num(d?.kpis?.active_lanes),
       releases: (d?.releases ?? []).filter((r) => !RELEASE_SETTLED.has(r.status)).length,
+      decisions: pendingDecisionsCount,
     };
     return h_flex()
       .flex_none()
@@ -823,7 +921,7 @@ export default class FactoryHq extends View {
         TABS.map((tb) => {
           const active = this.tab === tb.id;
           const n = counts[tb.id];
-          const tone = tb.id === "dash" && n > 0 ? c.warn : t.dim;
+          const tone = tb.id === "decisions" && n > 0 ? c.alert : tb.id === "dash" && n > 0 ? c.warn : t.dim;
           return h_flex()
             .id(`tab-${tb.id}`)
             .h(34)
@@ -868,6 +966,8 @@ export default class FactoryHq extends View {
         return this.releasesView(t, c);
       case "skills":
         return this.skillsView(t, c);
+      case "decisions":
+        return this.decisionsView(t, c, cx);
       default:
         return this.dashView(t, c);
     }
@@ -1201,6 +1301,17 @@ export default class FactoryHq extends View {
                     cx,
                     { followUpArgs },
                   );
+                },
+              }),
+            ),
+          )
+          .when(a.kind === "alert" || a.kind === "lane", (el) =>
+            el.child(
+              this.button(t, `decide-${a.kind}-${a.target_id}`, "Decide", {
+                tone: c.violet,
+                onClick: (_e, cx) => {
+                  cx.stop_propagation();
+                  this.openDecisionFor(a.target_id, cx);
                 },
               }),
             ),
@@ -1773,6 +1884,17 @@ export default class FactoryHq extends View {
           .when(!prog && !l.blocker_summary && !compact, (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(`${l.delivery_mode} · ${l.delivery_style} · ${l.builder_model}`))),
       )
       .child(div().flex_none().text_size(10).text_color(t.dim).child(compact ? `R${num(l.repair_rounds)} · ${elapsed}` : `R${num(l.repair_rounds)} · ${elapsed}${createdSuffix}`))
+      .when(!compact && (meta.code === "needs_user" || meta.code === "needs_intake" || meta.code === "blocked"), (el) =>
+        el.child(
+          this.button(t, `decide-lane-${l.lane_id}`, "Decide", {
+            tone: c.violet,
+            onClick: (_e, cx) => {
+              cx.stop_propagation();
+              this.openDecisionFor(l.lane_id, cx);
+            },
+          }),
+        ),
+      )
       .when(Boolean(space) && !compact, (el) =>
         el.child(
           this.button(t, `open-${l.lane_id}`, "Open", {
@@ -2147,6 +2269,403 @@ export default class FactoryHq extends View {
                 }),
               )
             : empty(t, "No skills observed."),
+        }),
+      );
+  }
+
+  pendingDecisions() {
+    const d = this.data;
+    if (!d) return [];
+    if (Array.isArray(d.decisions)) return d.decisions;
+    const lanesById = new Map((d.lanes ?? []).map((l) => [l.lane_id, l]));
+    const covered = new Set();
+    const items = [];
+    for (const al of d.alerts ?? []) {
+      if (al.status && al.status !== "open") continue;
+      if (al.source === "ceo_blocked") continue;
+      const ln = al.lane_id ? lanesById.get(al.lane_id) : null;
+      if (al.lane_id) covered.add(al.lane_id);
+      const body = String(al.body ?? "");
+      const options = parseDecisionOptions(body);
+      const { recommended, recommended_key } = extractRecommendedOption(body, options);
+      items.push({
+        target: al.alert_id,
+        kind: "alert",
+        alert_id: al.alert_id,
+        lane_id: al.lane_id ?? null,
+        machine: al.machine || ln?.machine || "",
+        issue_id: al.issue_id || ln?.issue_id || "",
+        repo: al.repo || ln?.repo_name || "",
+        source: al.source || "alert",
+        lane_status: ln?.status || "",
+        lane_stage: ln?.stage || "",
+        title: al.title || al.alert_id,
+        body,
+        options,
+        recommended,
+        recommended_key,
+        created_at: al.created_at ?? 0,
+      });
+    }
+    for (const ln of d.lanes ?? []) {
+      const st = String(ln.status ?? "").toUpperCase();
+      if ((st !== "NEEDS_USER" && st !== "AWAIT_INTAKE") || covered.has(ln.lane_id)) continue;
+      const body = String(ln.blocker_summary ?? "");
+      const options = parseDecisionOptions(body);
+      const { recommended, recommended_key } = extractRecommendedOption(body, options);
+      items.push({
+        target: ln.lane_id,
+        kind: "lane",
+        alert_id: null,
+        lane_id: ln.lane_id,
+        machine: ln.machine || "",
+        issue_id: ln.issue_id || "",
+        repo: ln.repo_name || "",
+        source: st.toLowerCase(),
+        lane_status: ln.status,
+        lane_stage: ln.stage,
+        title: `${ln.lane_id} (${ln.status})`,
+        body,
+        options,
+        recommended,
+        recommended_key,
+        created_at: ln.updated_at || ln.created_at || 0,
+      });
+    }
+    items.sort((a, b) => (a.lane_id ? 0 : 1) - (b.lane_id ? 0 : 1) || num(b.created_at) - num(a.created_at));
+    return items;
+  }
+
+  recentDecisions() {
+    const d = this.data;
+    return Array.isArray(d?.recent_decisions) ? d.recent_decisions : [];
+  }
+
+  activeDecisionItem() {
+    const items = this.pendingDecisions();
+    if (!items.length) return null;
+    if (this.decisionTarget) {
+      const hit = items.find((it) => it.target === this.decisionTarget || it.alert_id === this.decisionTarget || it.lane_id === this.decisionTarget);
+      if (hit) return hit;
+    }
+    return items[0];
+  }
+
+  selectedDecisionOption(item) {
+    if (!item) return null;
+    if (this.decisionOptionByTarget.has(item.target)) return this.decisionOptionByTarget.get(item.target);
+    return item.recommended_key ?? null;
+  }
+
+  openDecisionFor(target, cx) {
+    this.setTab("decisions");
+    if (target) this.decisionTarget = target;
+    this.decisionInput?.focus();
+    cx.notify();
+  }
+
+  openDecisionsCli() {
+    const mach = this.machine();
+    const argv = mach
+      ? ["factory-ctl", "--on", mach, "decide", "--watch"]
+      : ["factory-ctl", "decide", "--watch"];
+    run("terminal.open", { argv, place: "tab", name: "Factory Decisions CLI" });
+  }
+
+  submitDecision(item, cx) {
+    if (!item || this.busyAction) return;
+    const target = item.alert_id || item.lane_id || item.target;
+    const optionKey = this.selectedDecisionOption(item);
+    const note = String(this.decisionInput ? this.decisionInput.value() : this.decisionNote ?? "").trim();
+    if (!optionKey && !note) {
+      this.flash = { ok: false, text: "Select an option or type a decision before submitting.", at: Date.now() };
+      cx.notify();
+      return;
+    }
+    const subArgs = ["decide", target, "--json"];
+    if (optionKey) subArgs.push("--option", String(optionKey));
+    if (note) subArgs.push("--note", note);
+    const args = this.hqActionArgs(subArgs);
+    const key = `submit-decision-${target}`;
+    this.busyAction = key;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec(this.command(), args, { on: this.machine(), timeout: 120000 });
+        const ok = r.code === 0;
+        let detail = String(ok ? r.stdout : r.stderr || r.stdout).trim();
+        if (ok) {
+          try {
+            const parsed = JSON.parse(r.stdout);
+            const deliv = parsed?.delivery || "recorded";
+            const summary = parsed?.decision || note || `Option ${optionKey}`;
+            detail = `${deliv} · ${summary}`;
+          } catch {
+            detail = detail.split("\n").slice(-1)[0] ?? "";
+          }
+          this.decisionNote = "";
+          this.decisionInput?.set_value("");
+          this.decisionOptionByTarget.delete(item.target);
+          if (this.decisionTarget === item.target) this.decisionTarget = null;
+        } else {
+          detail = detail.split("\n").slice(-1)[0] ?? `exit ${r.code}`;
+        }
+        this.flash = { ok, text: `Decision ${target}: ${ok ? "sent" : "failed"}${detail ? ` · ${clip(detail, 140)}` : ""}`, at: Date.now() };
+        notify({ title: `Factory Decisions · ${target}`, body: clip(detail, 200) || undefined, level: ok ? "success" : "error" });
+      } catch (e) {
+        this.flash = { ok: false, text: `Decision ${target}: ${String(e?.message ?? e)}`, at: Date.now() };
+      } finally {
+        this.busyAction = null;
+        cx.notify();
+        this.refresh(cx);
+      }
+    });
+  }
+
+  decisionsView(t, c, cx) {
+    const d = this.data;
+    const items = this.pendingDecisions();
+    const activeItem = this.activeDecisionItem();
+    const nowSec = Date.now() / 1000;
+    const allLanes = d.lanes ?? [];
+    const laneSum = summarizeLanes(allLanes, c, nowSec);
+    const heldCount = allLanes.filter((l) => String(l.status ?? "").toUpperCase() === "HELD").length;
+    const fleet = this.fleetStrip(t, c);
+    const activeLanes = allLanes
+      .filter((l) => l.active || String(l.status ?? "").toUpperCase() === "HELD")
+      .sort((a, b) => laneStatusMeta(a, c, nowSec).urgency - laneStatusMeta(b, c, nowSec).urgency || num(b.updated_at) - num(a.updated_at));
+    const recent = this.recentDecisions();
+
+    const statusStrip = h_flex()
+      .flex_wrap()
+      .gap(6)
+      .items_center()
+      .child(pill(`Active ${laneSum.active}/${num(d.kpis?.max_lanes, 4)}`, laneSum.active ? c.working : t.muted))
+      .child(pill(`▲ ${items.length} pending`, items.length ? c.alert : c.ok))
+      .when(heldCount > 0, (el) => el.child(pill(`⏸ ${heldCount} held`, c.warn)))
+      .when(laneSum.working > 0, (el) => el.child(pill(`● ${laneSum.working} working`, c.working)))
+      .when(laneSum.waiting > 0, (el) => el.child(pill(`⏱ ${laneSum.waiting} waiting`, c.warn)))
+      .child(div().flex_1())
+      .child(this.button(t, "decisions-open-cli", "Open CLI Session", { tone: c.teal, onClick: () => this.openDecisionsCli() }));
+
+    let composerBody;
+    if (!activeItem) {
+      composerBody = h_flex()
+        .gap(8)
+        .items_center()
+        .py(8)
+        .child(dot(c.ok))
+        .child(div().text_color(t.muted).child("All clear — no pending human decisions. New CEO escalations and NEEDS_USER blockers appear here automatically."));
+    } else {
+      const selOpt = this.selectedDecisionOption(activeItem);
+      const linkedLane = activeItem.lane_id ? allLanes.find((l) => l.lane_id === activeItem.lane_id) : null;
+      const linkedSpace = linkedLane ? this.laneSpace(linkedLane) : null;
+      const linkedAlert = activeItem.alert_id ? (d.alerts ?? []).find((x) => x.alert_id === activeItem.alert_id) : null;
+      const bodyLines = String(activeItem.body ?? "")
+        .split("\n")
+        .map((ln) => ln.trimEnd())
+        .filter((ln, idx, arr) => ln.length > 0 || (idx > 0 && arr[idx - 1].length > 0));
+      const busyKey = `submit-decision-${activeItem.alert_id || activeItem.lane_id || activeItem.target}`;
+      const isBusy = this.busyAction === busyKey;
+
+      composerBody = v_flex()
+        .gap(10)
+        .when(items.length > 1, (el) =>
+          el.child(
+            h_flex()
+              .flex_wrap()
+              .gap(6)
+              .children(
+                items.map((it, idx) => {
+                  const chosen = it.target === activeItem.target;
+                  const lbl = `${idx + 1}. ${it.lane_id || it.target}`;
+                  return this.chip(t, `dec-pick-${idx}`, lbl, chosen, (_e, cx2) => {
+                    this.decisionTarget = it.target;
+                    cx2.notify();
+                  });
+                }),
+              ),
+          ),
+        )
+        .child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .flex_wrap()
+            .child(pill(activeItem.alert_id || activeItem.target, c.alert))
+            .when(Boolean(activeItem.lane_id), (el) => el.child(pill(activeItem.lane_id, c.info)))
+            .when(Boolean(activeItem.repo), (el) => el.child(pill(activeItem.repo, t.muted)))
+            .when(Boolean(activeItem.lane_status), (el) => el.child(pill(`${activeItem.lane_status}${activeItem.lane_stage ? ` · ${activeItem.lane_stage}` : ""}`, c.warn)))
+            .when(Boolean(activeItem.created_at), (el) => el.child(div().text_size(10).text_color(t.dim).child(`${fmtAgo(activeItem.created_at)} ago`)))
+            .child(div().flex_1())
+            .when(Boolean(linkedSpace), (el) =>
+              el.child(
+                this.button(t, `dec-open-space-${activeItem.target}`, "Open space", {
+                  onClick: () => run("space.select", { id: linkedSpace.id }),
+                }),
+              ),
+            )
+            .when(Boolean(activeItem.alert_id), (el) =>
+              el.child(
+                this.button(t, `dec-ack-${activeItem.alert_id}`, "Ack only", {
+                  tone: c.warn,
+                  confirm: true,
+                  onClick: (_e, cx2) => {
+                    this.action(`dec-ack-${activeItem.alert_id}`, "Ack alert", this.ackAlertArgs(linkedAlert, activeItem.alert_id), cx2);
+                  },
+                }),
+              ),
+            ),
+        )
+        .child(div().text_size(13).font_semibold().text_color(t.foreground).child(activeItem.title || activeItem.target))
+        .when(bodyLines.length > 0, (el) =>
+          el.child(
+            v_flex()
+              .p(10)
+              .gap(4)
+              .rounded(8)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.border)
+              .children(
+                bodyLines.map((ln) => {
+                  const isRec = /^recommended\s*:/i.test(ln.trim());
+                  return div().text_size(12).text_color(isRec ? c.ok : t.foreground).when(isRec, (e2) => e2.font_medium()).child(ln);
+                }),
+              ),
+          ),
+        )
+        .when(Array.isArray(activeItem.options) && activeItem.options.length > 0, (el) =>
+          el.child(
+            v_flex()
+              .gap(6)
+              .child(div().text_size(11).font_medium().text_color(t.muted).child("Choose an option (click again to clear and send custom text only):"))
+              .children(
+                activeItem.options.map((opt) => {
+                  const chosen = selOpt === opt.key;
+                  const isRec = activeItem.recommended_key === opt.key;
+                  return h_flex()
+                    .id(`dec-opt-${activeItem.target}-${opt.key}`)
+                    .gap(10)
+                    .px(10)
+                    .py(8)
+                    .items_center()
+                    .rounded(8)
+                    .cursor_pointer()
+                    .bg(chosen ? alpha(c.violet, 0.18) : t.raised)
+                    .border_1()
+                    .border_color(chosen ? c.violet : isRec ? alpha(c.ok, 0.4) : t.border)
+                    .hover((s) => s.bg(alpha(c.violet, 0.14)))
+                    .on_click((_e, cx2) => {
+                      this.decisionOptionByTarget.set(activeItem.target, chosen ? null : opt.key);
+                      cx2.notify();
+                    })
+                    .child(pill(chosen ? `● ${opt.key}` : opt.key, chosen ? c.violet : isRec ? c.ok : t.muted))
+                    .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(opt.label))
+                    .when(isRec, (el2) => el2.child(pill("Recommended", c.ok, { size: 10 })));
+                }),
+              ),
+          ),
+        )
+        .child(
+          v_flex()
+            .gap(6)
+            .child(
+              div()
+                .text_size(11)
+                .text_color(t.muted)
+                .child(selOpt ? `Optional note to include with Option ${selOpt} (Enter to submit):` : "Decision text for CEO (Enter to submit):"),
+            )
+            .child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .child(
+                  this.decisionInput
+                    ? Input.new(this.decisionInput)
+                        .flex_1()
+                        .min_w(0)
+                        .h(34)
+                        .px(10)
+                        .rounded(8)
+                        .border_1()
+                        .border_color(this.decisionInputFocused ? t.accent : t.border)
+                        .bg(t.background)
+                        .text_size(12)
+                        .text_color(t.foreground)
+                    : div()
+                        .flex_1()
+                        .min_w(0)
+                        .h(34)
+                        .px(10)
+                        .rounded(8)
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.background)
+                        .flex()
+                        .items_center()
+                        .text_size(12)
+                        .text_color(t.dim)
+                        .child(this.decisionNote || "Type custom decision or optional note for CEO…"),
+                )
+                .child(
+                  this.button(t, busyKey, isBusy ? "Sending…" : selOpt ? `Submit Option ${selOpt}` : "Submit Decision", {
+                    tone: c.ok,
+                    disabled: isBusy,
+                    onClick: (_e, cx2) => this.submitDecision(activeItem, cx2),
+                  }),
+                ),
+            ),
+        );
+    }
+
+    return v_flex()
+      .gap(12)
+      .child(statusStrip)
+      .when(Boolean(fleet), (el) => el.child(fleet))
+      .child(
+        card(t, {
+          title: `Operator Decisions (${items.length} pending)`,
+          accent: items.length ? c.alert : c.ok,
+          right: div().text_size(11).text_color(t.dim).child("Recorded durably · delivered to CEO even while busy or rotating"),
+          body: composerBody,
+        }),
+      )
+      .child(
+        card(t, {
+          title: `Live Lanes & Watchers (${activeLanes.length} active/held)`,
+          accent: c.working,
+          right: div().text_size(11).text_color(t.dim).child(`${laneSum.attention} attn · ${heldCount} held · ${laneSum.working} working · ${laneSum.ready} ready`),
+          body: activeLanes.length
+            ? v_flex().gap(4).children(activeLanes.map((l) => this.laneRow(t, c, l, { compact: false })))
+            : empty(t, "No active or held lanes right now."),
+        }),
+      )
+      .child(
+        card(t, {
+          title: `Recent Operator Decisions (${recent.length})`,
+          accent: c.violet,
+          body: recent.length
+            ? v_flex().gap(6).children(
+                recent.slice(0, 8).map((rd, idx) => {
+                  const delivered = Boolean(rd.delivered);
+                  const via = rd.delivery_via || (delivered ? "delivered" : "queued");
+                  return h_flex()
+                    .id(`recent-dec-${idx}`)
+                    .gap(8)
+                    .items_center()
+                    .px(8)
+                    .py(6)
+                    .rounded(6)
+                    .bg(t.raised)
+                    .child(div().w(44).flex_none().text_size(10).text_color(t.dim).child(fmtAgo(rd.created_at)))
+                    .child(pill(delivered ? `✓ ${via}` : `⏳ ${via}`, delivered ? c.ok : c.warn, { size: 10 }))
+                    .child(div().w(180).flex_none().text_size(11).font_medium().truncate().child(rd.lane_id || rd.alert_id || rd.decision_id || "?"))
+                    .when(Boolean(rd.option), (el) => el.child(pill(`Opt ${rd.option}`, c.violet, { size: 10 })))
+                    .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate().child(rd.decision || rd.title || ""));
+                }),
+              )
+            : empty(t, "No operator decisions recorded yet."),
         }),
       );
   }

@@ -358,3 +358,40 @@ test("spaces-plus backs off notification polling when hidden and when local meta
     Date.now = realNow;
   }
 });
+
+test("agents-plus lists separate factory-decisions session in Needs you when alert active and Factory work when clear", () => {
+  const decSpace = { id: "bay-claw/sp-dec", name: "factory-decisions", machine: "bay-claw", active: false, tabs: [{ id: "bay-claw/tb-dec", name: "1", named: false, active: true }] };
+  const decPane = { pane: "bay-claw/p-dec", tab: "bay-claw/tb-dec", terminal: "bay-claw/t121", focused: false };
+
+  const alertEnv = setupEnv({
+    spaces: [decSpace],
+    panes: [decPane],
+    shared: { "agents.sort": "priority", "spaces-plus.badges": { "bay-claw/sp-dec": { key: "factory_alert", text: "▲1 DECIDE" } } },
+  });
+  const alertView = new AgentsPlus();
+  alertView.init({}, alertEnv.cx);
+  const alertTree = alertView.render(alertEnv.cx)[ELEMENT];
+  const alertText = flattenText(alertTree);
+  assert.match(alertText, /Needs you/);
+  assert.match(alertText, /factory-decisions/);
+  assert.match(alertText, /▲1 DECIDE/);
+  assert.deepEqual(alertEnv.sink.agentOrders.at(-1), [], "decision session does not hijack agent.select order");
+  const clickNodes = findNodes(alertTree, (n) => n.id === "ag-bay-claw/t121");
+  assert.equal(clickNodes.length, 1);
+  const onClick = clickNodes[0].calls.find((c) => c.prop === "on_click")?.args?.[0];
+  assert.equal(typeof onClick, "function");
+  onClick({}, alertEnv.cx);
+  assert.deepEqual(alertEnv.sink.runs.at(-1), { name: "space.select", args: { id: "bay-claw/sp-dec" } });
+
+  const clearEnv = setupEnv({
+    spaces: [decSpace],
+    panes: [decPane],
+    shared: { "agents.sort": "priority", "spaces-plus.badges": { "bay-claw/sp-dec": { key: "factory_stats", text: "✓ clear" } } },
+  });
+  const clearView = new AgentsPlus();
+  clearView.init({}, clearEnv.cx);
+  const clearText = flattenText(clearView.render(clearEnv.cx)[ELEMENT]);
+  assert.match(clearText, /Factory work/);
+  assert.match(clearText, /factory-decisions/);
+  assert.match(clearText, /✓ clear/);
+});
