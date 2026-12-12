@@ -1260,6 +1260,18 @@ class ReleaseWatcher:
             )
             return rel
 
+        if rel.status == "deploy_failed":
+            log_tail = ""
+            if rel.deploy_log_path and Path(rel.deploy_log_path).is_file():
+                try:
+                    log_tail = "\n".join(Path(rel.deploy_log_path).read_text(encoding="utf-8", errors="replace").splitlines()[-60:])
+                except OSError:
+                    log_tail = ""
+            wt = extract_resumable_ship_worktree(rel.error_summary, log_tail, kube_repo=kube_repo)
+            bump_branch = extract_bump_branch_name(rel.error_summary, log_tail, worktree=wt)
+            if bump_branch:
+                self._cleanup_stale_bump_branch_and_worktree(kube_repo, branch=bump_branch, worktree=wt)
+
         if self._deploy_launcher is not None:
             pid: int | None = self._deploy_launcher(rel, stage, kube_repo, log_path)
         else:
