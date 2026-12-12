@@ -399,7 +399,55 @@ _ALERT_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("dedupe_key", "TEXT NOT NULL DEFAULT ''"),
 )
 
-_ALERT_BEAD_RE = re.compile(r"(?m)^Bead:\s*([A-Za-z0-9_.-]+)(?:\s*\(([^)]+)\))?")
+_ALERT_BEAD_LINE_RE = re.compile(r"(?m)^(?:Beads?|Issue):\s*(.+)$")
+_ALERT_PIPE_REPO_RE = re.compile(r"\|\s*Repo:\s*([A-Za-z0-9_.-]+)")
+_ALERT_IN_REPO_RE = re.compile(r"\bin\s+([A-Za-z0-9_.-]+)\s*$")
+_ALERT_PAREN_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+\s*\(([^)]+)\)")
+_ALERT_PROPOSAL_TITLE_RE = re.compile(r"^Proposal:\s*([A-Za-z0-9_.-]+)\b")
+
+
+def extract_alert_bead_refs(body: str | None, *, title: str | None = None) -> tuple[list[str], str]:
+    """Extract referenced bead issue IDs and repo name from an alert body/title."""
+    bead_ids: list[str] = []
+    repo = ""
+    if body:
+        match = _ALERT_BEAD_LINE_RE.search(body)
+        if match:
+            line = match.group(1).strip()
+            pipe_repo = _ALERT_PIPE_REPO_RE.search(line)
+            if pipe_repo:
+                repo = pipe_repo.group(1).strip()
+                head = line[: pipe_repo.start()].strip()
+            else:
+                line_before_pipe = line.split("|", 1)[0].strip()
+                head = re.split(r"\.(?:\s|$)", line_before_pipe, maxsplit=1)[0].strip()
+                in_repo = _ALERT_IN_REPO_RE.search(head)
+                if in_repo:
+                    repo = in_repo.group(1).strip()
+                    head = head[: in_repo.start()].strip()
+                else:
+                    paren = _ALERT_PAREN_REPO_RE.match(head)
+                    if paren:
+                        for seg in paren.group(1).split(","):
+                            cand_repo = seg.strip()
+                            if (
+                                cand_repo
+                                and " " not in cand_repo
+                                and ":" not in cand_repo
+                                and not re.fullmatch(r"P[0-4]", cand_repo)
+                            ):
+                                repo = cand_repo
+                                break
+            without_parens = re.sub(r"\([^)]*\)", "", head)
+            for part in without_parens.split(","):
+                tok = part.strip().rstrip(".:;")
+                if tok and re.fullmatch(r"[A-Za-z0-9_.-]+", tok) and tok not in bead_ids:
+                    bead_ids.append(tok)
+    if not bead_ids and title:
+        tmatch = _ALERT_PROPOSAL_TITLE_RE.match(title.strip())
+        if tmatch:
+            bead_ids.append(tmatch.group(1).strip())
+    return (bead_ids, repo)
 
 
 def _ensure_private_dir(path: Path) -> None:
@@ -2648,13 +2696,9 @@ class FactoryLedger:
         return counts
 
     @staticmethod
-    def _parse_alert_bead_ref(body: str | None) -> tuple[str, str]:
-        if not body:
-            return ("", "")
-        match = _ALERT_BEAD_RE.search(body)
-        if not match:
-            return ("", "")
-        return (match.group(1).strip(), (match.group(2) or "").strip())
+    def _parse_alert_bead_ref(body: str | None, *, title: str | None = None) -> tuple[str, str]:
+        bead_ids, repo = extract_alert_bead_refs(body, title=title)
+        return (bead_ids[0] if bead_ids else "", repo)
 
     @staticmethod
     def _row_to_alert(row: sqlite3.Row) -> AlertRecord:
@@ -2695,7 +2739,7 @@ class FactoryLedger:
     ) -> tuple[AlertRecord, bool]:
         """Open or deduplicate an open human-attention alert."""
         ts = time.time() if now is None else float(now)
-        parsed_issue, parsed_repo = self._parse_alert_bead_ref(body)
+        parsed_issue, parsed_repo = self._parse_alert_bead_ref(body, title=title)
         eff_issue = (issue_id or parsed_issue).strip()
         eff_repo = (repo or parsed_repo).strip()
         eff_repo_path = (repo_path or "").strip()
@@ -3333,8 +3377,8 @@ class FactoryLedger:
                     status = excluded.status,
                     delivered = excluded.delivered,
                     fallback_target = CASE WHEN excluded.fallback_target != '' THEN excluded.fallback_target ELSE proactive_proposals.fallback_target END,
-                    verdict = CASE WHEN excluded.verdict != '' THEN excluded.verdict ELSE proactive_proposals.verdict END,
-                    reason = CASE WHEN excluded.reason != '' THEN excluded.reason ELSE proactive_proposals.reason END,
+                    verdict = CASE WHEN excluded.status = 'pending' AND proactive_proposals.status != 'pending' THEN excluded.verdict WHEN excluded.verdict != '' THEN excluded.verdict ELSE proactive_proposals.verdict END,
+                    reason = CASE WHEN excluded.status = 'pending' AND proactive_proposals.status != 'pending' THEN excluded.reason ELSE (CASE WHEN excluded.reason != '' THEN excluded.reason ELSE proactive_proposals.reason END) END,
                     alert_id = CASE WHEN excluded.alert_id != '' THEN excluded.alert_id ELSE proactive_proposals.alert_id END,
                     lane_id = CASE WHEN excluded.lane_id != '' THEN excluded.lane_id ELSE proactive_proposals.lane_id END,
                     proposed_at = CASE WHEN proactive_proposals.status != 'pending' AND excluded.status = 'pending' THEN excluded.proposed_at ELSE proactive_proposals.proposed_at END,

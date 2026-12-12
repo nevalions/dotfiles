@@ -136,6 +136,7 @@ from .proactive import (
     gather_proactive_candidates,
     load_proactive_config,
     reconcile_proactive_proposals,
+    reconcile_stale_alerts,
 )
 from .jev_questions import (
     MODEL_BRAIN,
@@ -2260,7 +2261,15 @@ class FactoryController:
             escalation_timeout_s=cfg.proposal_escalation_seconds,
             dry_run=dry_run or self.dry_run,
         )
-        if reconcile_res.get("escalated") or reconcile_res.get("resolved"):
+        alerts_resolved = reconcile_stale_alerts(
+            ledger=self.ledger,
+            lanes=all_lanes,
+            triage_records=triage_records,
+            local_beads_snapshot=local_beads,
+            remote_snapshots=remote_snaps,
+            dry_run=dry_run or self.dry_run,
+        )
+        if reconcile_res.get("escalated") or reconcile_res.get("resolved") or alerts_resolved:
             try:
                 self._publish_sidebar_stats()
             except Exception:
@@ -2345,6 +2354,8 @@ class FactoryController:
             exec_res["escalated"] = reconcile_res["escalated"]
         if reconcile_res.get("resolved"):
             exec_res["reconciled_resolved"] = reconcile_res["resolved"]
+        if alerts_resolved:
+            exec_res["alerts_resolved"] = alerts_resolved
         return exec_res
 
     def up(self, hq_cwd: str | Path | None = None, *, worker: bool = False, with_proactive: bool = False) -> dict[str, Any]:
@@ -7193,7 +7204,7 @@ class FactoryController:
                 if matched_remote is not None:
                     resolved_lane_id = matched_remote[1].lane_id
 
-        parsed_issue, parsed_repo = self.ledger._parse_alert_bead_ref(body)
+        parsed_issue, parsed_repo = self.ledger._parse_alert_bead_ref(body, title=title)
         remote_lane_obj = matched_remote[1] if matched_remote is not None else None
         if matched_remote is not None and not machine:
             machine = matched_remote[0]
@@ -7223,9 +7234,20 @@ class FactoryController:
                         break
             except Exception:
                 pass
+        if eff_issue and not eff_repo_path:
+            try:
+                for prop in self.ledger.list_proactive_proposals(status=None, limit=200):
+                    if prop.issue_id == eff_issue and prop.repo_path:
+                        eff_repo_path = prop.repo_path
+                        eff_repo = eff_repo or prop.repo
+                        break
+            except Exception:
+                pass
         eff_dedupe = (dedupe_key or "").strip()
         if not eff_dedupe and eff_repo and eff_issue:
             eff_dedupe = f"{eff_repo}:{eff_issue}"
+        elif not eff_dedupe and eff_issue:
+            eff_dedupe = eff_issue
 
         alert, created = self.ledger.open_alert(
             title,
@@ -7792,9 +7814,24 @@ class FactoryController:
                 self.tick_kube_watch()
             except Exception:
                 pass
+        proactive_tick_ran = False
         if not self.dry_run and (self._explicit_proactive_config or load_proactive_config()).enabled:
             try:
-                self.tick_proactive()
+                tick_res = self.tick_proactive()
+                proactive_tick_ran = not bool(tick_res.get("skipped"))
+            except Exception:
+                pass
+        if not self.dry_run and not proactive_tick_ran:
+            try:
+                all_lanes_reconcile = list(self.ledger.list_lanes(active_only=False))
+                for snap in self._fleet_snapshots:
+                    if snap.ok:
+                        all_lanes_reconcile.extend(snap.lanes)
+                reconcile_stale_alerts(
+                    ledger=self.ledger,
+                    lanes=all_lanes_reconcile,
+                    triage_records=self.ledger.list_proactive_triage(),
+                )
             except Exception:
                 pass
         try:

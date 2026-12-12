@@ -2251,6 +2251,7 @@ def cmd_notify(args: argparse.Namespace) -> int:
             source="ceo_notify",
             issue_id=(getattr(args, "issue", None) or "").strip(),
             repo=(getattr(args, "repo", None) or "").strip(),
+            dedupe_key=(getattr(args, "dedupe_key", None) or "").strip(),
         )
         res["escalated"] = True
         res["alert_id"] = esc["alert_id"]
@@ -2604,20 +2605,28 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 reason=rec.reason,
                 now=now_ts,
             )
-            if verdict in ("stale", "easy_fix") or defer_until_raw or getattr(args, "snooze_hours", None) is not None:
-                for alert in ledger.list_alerts(open_only=True):
-                    alert_dkey = canonical_dedupe_key(alert.dedupe_key, repo=alert.repo, issue_id=alert.issue_id)
-                    if alert_dkey == dkey and alert.source in (
-                        "proactive_timeout",
-                        "proactive_fallback",
-                        "proactive_undelivered",
-                        "kube_watch",
-                    ):
-                        ledger.resolve_alerts(
-                            alert_id=alert.alert_id,
-                            resolved_by=f"triage_{verdict}",
-                            now=now_ts,
-                        )
+            resolve_kube = verdict in ("stale", "easy_fix") or bool(defer_until_raw) or getattr(args, "snooze_hours", None) is not None
+            issue_trimmed = args.issue.strip()
+            for alert in ledger.list_alerts(open_only=True):
+                alert_dkey = canonical_dedupe_key(alert.dedupe_key, repo=alert.repo, issue_id=alert.issue_id)
+                matches_key = alert_dkey == dkey
+                if not matches_key and not alert.dedupe_key and issue_trimmed:
+                    parsed_id, parsed_repo = ledger._parse_alert_bead_ref(alert.body, title=alert.title)
+                    matches_key = (
+                        issue_trimmed in (alert.issue_id, parsed_id)
+                        and (not (alert.repo or parsed_repo) or (alert.repo or parsed_repo) == args.repo.strip())
+                    )
+                if not matches_key:
+                    continue
+                is_proactive_alert = alert.source in ("proactive_timeout", "proactive_fallback", "proactive_undelivered")
+                is_proposal_alert = alert.source == "ceo_notify" and (alert.title or "").strip().startswith("Proposal:") and verdict in ("stale", "easy_fix", "work")
+                is_kube_alert = alert.source == "kube_watch" and resolve_kube
+                if is_proactive_alert or is_proposal_alert or is_kube_alert:
+                    ledger.resolve_alerts(
+                        alert_id=alert.alert_id,
+                        resolved_by=f"triage_{verdict}",
+                        now=now_ts,
+                    )
             print(json.dumps(rec.to_dict(), indent=2))
             return 0
         if triage_cmd == "clear":
@@ -3347,6 +3356,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_nt.add_argument("--lane", default=None, help="Optional lane_id or issue_id associated with this alert")
     p_nt.add_argument("--issue", default="", help="Optional bead issue_id associated with this alert")
     p_nt.add_argument("--repo", default="", help="Optional repo name associated with this alert")
+    p_nt.add_argument("--dedupe-key", default="", help="Optional deduplication key for this alert")
     p_nt.add_argument("--escalate", action="store_true", help="Record an open human-attention alert in the ledger")
     p_nt.add_argument("--no-escalate", action="store_true", help="Do not record a ledger alert even if sound is request")
     p_nt.set_defaults(func=cmd_notify)

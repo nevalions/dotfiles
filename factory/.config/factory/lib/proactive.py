@@ -35,6 +35,7 @@ from .ledger import (
     ProactiveProposalRecord,
     ProactiveTriageRecord,
     ReleaseRecord,
+    extract_alert_bead_refs,
 )
 
 VALID_PROACTIVE_MODES: frozenset[str] = frozenset({"propose", "propose_and_labeled", "auto_spawn"})
@@ -50,7 +51,24 @@ DEFAULT_AUTO_SPAWN_LABEL = "auto-factory"
 DEFAULT_POLL_INTERVAL_S = 300.0
 DEFAULT_COOLDOWN_S = 3600.0
 DEFAULT_PROPOSAL_ESCALATION_S = 900.0
+DEFAULT_PROPOSAL_ALERT_TTL_S = 86400.0
 TERMINAL_LANE_STATUSES: frozenset[str] = frozenset({"DONE", "CLEANED", "CANCELLED"})
+_PROTECTED_ALERT_SOURCES: frozenset[str] = frozenset(
+    {
+        "wiki_queue_failed",
+        "wiki_delta_invalid",
+        "wiki_hub_lint",
+        "honcho_not_configured",
+        "honcho_closeout_failed",
+    }
+)
+_PROACTIVE_PENDING_ALERT_SOURCES: frozenset[str] = frozenset(
+    {
+        "proactive_timeout",
+        "proactive_fallback",
+        "proactive_undelivered",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -1267,8 +1285,24 @@ def reconcile_proactive_proposals(
                     reason=triage.reason,
                     now=ref_now,
                 )
-                if triage.verdict in ("stale", "easy_fix"):
-                    ledger.resolve_alerts(dedupe_key=prop.dedupe_key, resolved_by=f"triage_{triage.verdict}", now=ref_now)
+                if triage.verdict in ("stale", "easy_fix", "work"):
+                    ledger.resolve_alerts(
+                        dedupe_key=prop.dedupe_key,
+                        exclude_sources=tuple(sorted(_PROTECTED_ALERT_SOURCES)),
+                        resolved_by=f"triage_{triage.verdict}",
+                        now=ref_now,
+                    )
+                else:
+                    for al in ledger.list_alerts(open_only=True):
+                        if al.source in _PROACTIVE_PENDING_ALERT_SOURCES and (
+                            al.dedupe_key == prop.dedupe_key
+                            or al.alert_id == prop.alert_id
+                        ):
+                            ledger.resolve_alerts(
+                                alert_id=al.alert_id,
+                                resolved_by=f"triage_{triage.verdict}",
+                                now=ref_now,
+                            )
             resolved.append(prop.dedupe_key)
             continue
 
@@ -1338,6 +1372,208 @@ def reconcile_proactive_proposals(
             escalated.append({"dedupe_key": prop.dedupe_key, "issue_id": prop.issue_id, "alert_id": alert_id})
 
     return {"checked": len(pending), "resolved": resolved, "escalated": escalated}
+
+
+def _collect_beads_resolution_index(
+    local_beads_snapshot: Mapping[str, Any] | None,
+    remote_snapshots: Sequence[RemoteHostSnapshot] = (),
+) -> tuple[dict[str, set[str]], set[str], dict[str, str], set[str]]:
+    """Build `(clean_open_by_canon_repo, all_open_ids, closed_map, closed_issue_ids)` from beads snapshots."""
+    clean_open_by_repo: dict[str, set[str]] = {}
+    all_open_ids: set[str] = set()
+    closed_map: dict[str, str] = {}
+
+    def _ingest_snapshot(snap: Mapping[str, Any], *, machine: str) -> None:
+        errors = snap.get("errors") or {}
+        err_keys = {str(k) for k in errors}
+        open_by_path: dict[str, set[str]] = {}
+        for issue in snap.get("issues") or ():
+            if isinstance(issue, BeadIssue):
+                iid, st, rname, rpath = issue.id, issue.status, issue.repo, issue.repo_path
+            elif isinstance(issue, Mapping):
+                iid = str(issue.get("id") or "")
+                st = str(issue.get("status") or "")
+                rname = str(issue.get("repo") or "")
+                rpath = str(issue.get("repo_path") or "")
+            else:
+                continue
+            if not iid or st.strip().lower() in EXCLUDED_STATUSES:
+                continue
+            all_open_ids.add(iid)
+            if rpath:
+                open_by_path.setdefault(rpath, set()).add(iid)
+            canon = canonical_repo_name(rname, rpath, machine)
+            if canon:
+                open_by_path.setdefault(f"__canon__:{canon}", set()).add(iid)
+
+        for raw_rp in snap.get("repo_paths") or ():
+            rp = str(raw_rp)
+            rname = Path(rp).name or rp
+            if rp in err_keys or rname in err_keys:
+                continue
+            canon = canonical_repo_name(rname, rp, machine)
+            if not canon:
+                continue
+            ids = open_by_path.get(rp)
+            if ids is None:
+                ids = open_by_path.get(f"__canon__:{canon}", set())
+            clean_open_by_repo[canon] = set(ids)
+
+        for ck, cv in _normalize_closed_map(snap.get("closed_issues"), machine=machine).items():
+            prev = closed_map.get(ck, "")
+            if not prev or cv > prev:
+                closed_map[ck] = cv
+
+    if local_beads_snapshot is not None:
+        _ingest_snapshot(local_beads_snapshot, machine="")
+    for rsnap in remote_snapshots:
+        if rsnap.ok and rsnap.beads_snapshot:
+            _ingest_snapshot(rsnap.beads_snapshot, machine=rsnap.machine)
+
+    closed_issue_ids: set[str] = set()
+    for ck in closed_map:
+        if ":" in ck:
+            closed_issue_ids.add(ck.split(":", 1)[1])
+        else:
+            closed_issue_ids.add(ck)
+    return (clean_open_by_repo, all_open_ids, closed_map, closed_issue_ids)
+
+
+def reconcile_stale_alerts(
+    *,
+    ledger: FactoryLedger,
+    lanes: Sequence[LaneRecord] = (),
+    triage_records: Sequence[ProactiveTriageRecord] = (),
+    local_beads_snapshot: Mapping[str, Any] | None = None,
+    remote_snapshots: Sequence[RemoteHostSnapshot] = (),
+    proposal_alert_ttl_s: float = DEFAULT_PROPOSAL_ALERT_TTL_S,
+    now: float | None = None,
+    dry_run: bool = False,
+) -> list[dict[str, str]]:
+    """Auto-resolve open alerts whose beads closed, spawned lanes, triaged, or expired."""
+    open_alerts = ledger.list_alerts(open_only=True)
+    if not open_alerts:
+        return []
+
+    ref_now = time.time() if now is None else float(now)
+    lanes_by_issue: dict[str, list[LaneRecord]] = {}
+    for ln in lanes:
+        if ln.issue_id:
+            lanes_by_issue.setdefault(ln.issue_id, []).append(ln)
+
+    triage_by_key: dict[str, ProactiveTriageRecord] = {}
+    triage_by_issue: dict[str, ProactiveTriageRecord] = {}
+    for rec in triage_records:
+        tkey = canonical_dedupe_key(rec.dedupe_key, repo=rec.repo, issue_id=rec.issue_id)
+        if tkey:
+            prev = triage_by_key.get(tkey)
+            if prev is None or rec.triaged_at >= prev.triaged_at:
+                triage_by_key[tkey] = rec
+        if rec.issue_id:
+            prev_i = triage_by_issue.get(rec.issue_id)
+            if prev_i is None or rec.triaged_at >= prev_i.triaged_at:
+                triage_by_issue[rec.issue_id] = rec
+
+    has_beads_data = local_beads_snapshot is not None or bool(remote_snapshots)
+    if has_beads_data:
+        clean_open_by_repo, all_open_ids, closed_map, closed_issue_ids = _collect_beads_resolution_index(
+            local_beads_snapshot, remote_snapshots
+        )
+    else:
+        clean_open_by_repo, all_open_ids, closed_map, closed_issue_ids = ({}, set(), {}, set())
+
+    resolved: list[dict[str, str]] = []
+    for al in open_alerts:
+        if al.source in _PROTECTED_ALERT_SOURCES or al.lane_id:
+            continue
+
+        parsed_ids, parsed_repo = extract_alert_bead_refs(al.body, title=al.title)
+        all_bead_ids: list[str] = []
+        if al.issue_id and al.issue_id.strip():
+            all_bead_ids.append(al.issue_id.strip())
+        for bid in parsed_ids:
+            if bid not in all_bead_ids:
+                all_bead_ids.append(bid)
+
+        eff_repo = (al.repo or parsed_repo or "").strip()
+        canon_repo = canonical_repo_name(eff_repo, al.repo_path, al.machine) if (eff_repo or al.repo_path) else ""
+        is_proposal_notify = al.source == "ceo_notify" and (al.title or "").strip().startswith("Proposal:")
+        is_proactive_pending = al.source in _PROACTIVE_PENDING_ALERT_SOURCES
+
+        resolved_by = ""
+
+        if has_beads_data and all_bead_ids:
+            def _is_bead_closed(iid: str) -> bool:
+                if canon_repo:
+                    if f"{canon_repo}:{iid}" in closed_map:
+                        return True
+                    if canon_repo in clean_open_by_repo:
+                        return iid not in clean_open_by_repo[canon_repo]
+                    return False
+                if eff_repo:
+                    matching_open = [ids for rk, ids in clean_open_by_repo.items() if rk == eff_repo or rk.endswith(f"/{eff_repo}")]
+                    if len(matching_open) == 1:
+                        return iid not in matching_open[0]
+                    matching_closed = any(ck == f"{eff_repo}:{iid}" or ck.endswith(f"/{eff_repo}:{iid}") for ck in closed_map)
+                    if matching_closed:
+                        return True
+                return iid in closed_issue_ids and iid not in all_open_ids
+
+            if all(_is_bead_closed(iid) for iid in all_bead_ids):
+                resolved_by = "bead_closed"
+
+        if not resolved_by and (is_proactive_pending or is_proposal_notify) and all_bead_ids:
+            for iid in all_bead_ids:
+                matched_lanes = lanes_by_issue.get(iid) or []
+                if any(
+                    (not eff_repo or ln.repo_name == eff_repo or canonical_repo_name(ln.repo_name, ln.repo_root, ln.machine) == canon_repo)
+                    and (ln.status not in TERMINAL_LANE_STATUSES or ln.updated_at >= al.created_at)
+                    for ln in matched_lanes
+                ):
+                    resolved_by = "lane_spawned"
+                    break
+
+        if not resolved_by and (is_proactive_pending or is_proposal_notify):
+            matched_triage: ProactiveTriageRecord | None = None
+            if al.dedupe_key:
+                matched_triage = triage_by_key.get(al.dedupe_key)
+            if matched_triage is None and all_bead_ids:
+                for iid in all_bead_ids:
+                    dkey = canonical_dedupe_key("", repo=eff_repo, issue_id=iid)
+                    matched_triage = triage_by_key.get(dkey) or triage_by_key.get(f"{canon_repo}:{iid}") or triage_by_issue.get(iid)
+                    if matched_triage is not None:
+                        break
+            if matched_triage is not None:
+                if is_proactive_pending and matched_triage.triaged_at >= al.created_at:
+                    resolved_by = f"triage_{matched_triage.verdict}"
+                elif is_proposal_notify and matched_triage.verdict in ("stale", "easy_fix", "work"):
+                    resolved_by = f"triage_{matched_triage.verdict}"
+
+        if not resolved_by and is_proposal_notify and proposal_alert_ttl_s > 0:
+            if (ref_now - al.created_at) >= proposal_alert_ttl_s:
+                resolved_by = "proposal_expired"
+
+        if not resolved_by and al.source == "ceo_notify" and not is_proposal_notify and len(all_bead_ids) == 1:
+            iid = all_bead_ids[0]
+            matched_lanes = lanes_by_issue.get(iid) or []
+            if any(
+                ln.status not in TERMINAL_LANE_STATUSES
+                and ln.created_at >= al.created_at
+                and (not eff_repo or ln.repo_name == eff_repo or canonical_repo_name(ln.repo_name, ln.repo_root, ln.machine) == canon_repo)
+                for ln in matched_lanes
+            ):
+                resolved_by = "lane_spawned"
+
+        if resolved_by:
+            if not dry_run:
+                ledger.resolve_alerts(
+                    alert_id=al.alert_id,
+                    resolved_by=resolved_by,
+                    now=ref_now,
+                )
+            resolved.append({"alert_id": al.alert_id, "resolved_by": resolved_by, "issue_id": all_bead_ids[0] if all_bead_ids else ""})
+
+    return resolved
 
 
 def execute_proactive_plan(

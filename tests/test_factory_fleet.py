@@ -77,13 +77,21 @@ from lib.proactive import (  # noqa: E402
     is_in_quiet_hours,
     load_proactive_config,
     reconcile_proactive_proposals,
+    reconcile_stale_alerts,
     release_alert_dedupe_key,
     release_alert_triage_id,
     save_proactive_config,
 )
 from lib.herdr_backends import HerdrAppBackend, HerdrError, detect_herdr_backend  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
-from lib.ledger import EventRecord, FactoryLedger, LaneRecord, ProactiveTriageRecord, ReleaseRecord  # noqa: E402
+from lib.ledger import (  # noqa: E402
+    EventRecord,
+    FactoryLedger,
+    LaneRecord,
+    ProactiveTriageRecord,
+    ReleaseRecord,
+    extract_alert_bead_refs,
+)
 from lib.repo_policy import RepoPolicy  # noqa: E402
 
 _TEST_ENV_TMPDIR: tempfile.TemporaryDirectory[str] | None = None
@@ -3528,6 +3536,205 @@ class TestProactiveReleaseAlerts(unittest.TestCase):
         self.assertEqual(rc3, 0)
         listed = json.loads(buf.getvalue())["proposals"]
         self.assertEqual({p["issue_id"] for p in listed}, {"dotfiles-p1", "dotfiles-p2"})
+
+    def test_extract_alert_bead_refs_parses_issue_multi_bead_and_in_repo_formats(self) -> None:
+        self.assertEqual(
+            extract_alert_bead_refs("Issue: kube-gz9a | Repo: kube-lvl47 (archlinux) | Why Now: bump"),
+            (["kube-gz9a"], "kube-lvl47"),
+        )
+        self.assertEqual(
+            extract_alert_bead_refs(
+                "Beads: kube-1yg1p (192.168.10.13), kube-495m6 (192.168.10.241), kube-5p797 (192.168.10.21) in kube-lvl47. Reboot needed."
+            ),
+            (["kube-1yg1p", "kube-495m6", "kube-5p797"], "kube-lvl47"),
+        )
+        self.assertEqual(
+            extract_alert_bead_refs("Bead: kube-wqty (bay 100.64.0.25:9100) in kube-lvl47. Reboot needed."),
+            (["kube-wqty"], "kube-lvl47"),
+        )
+        self.assertEqual(
+            extract_alert_bead_refs("Bead: ansible-k3p4 in ansible. Run drill."),
+            (["ansible-k3p4"], "ansible"),
+        )
+        self.assertEqual(
+            extract_alert_bead_refs("Plain text without header", title="Proposal: portals-2zi (retry API)"),
+            (["portals-2zi"], ""),
+        )
+        self.assertEqual(
+            extract_alert_bead_refs("Bead: kube-tcca (P1, kube-lvl47) | Why Now: etcd latency"),
+            (["kube-tcca"], "kube-lvl47"),
+        )
+        self.assertEqual(
+            extract_alert_bead_refs("Bead: ansible-md2t (P2, ansible, assignee: linroot) | Why Now: deferred"),
+            (["ansible-md2t"], "ansible"),
+        )
+
+    def test_reconcile_stale_alerts_auto_clears_proposals_closed_beads_and_triaged_timeouts(self) -> None:
+        ledger = FactoryLedger(db_path=self.tmp_path / "stale-alerts.db")
+        t0 = 1_700_000_000.0
+
+        # 1) Legacy Proposal: ceo_notify alert already triaged as `work` -> resolves automatically.
+        prop_triaged, _ = ledger.open_alert(
+            "Proposal: kube-gz9a (grafana bump)",
+            body="Issue: kube-gz9a | Repo: kube-lvl47 (archlinux) | Why Now: bump",
+            source="ceo_notify",
+            now=t0 - 1200.0,
+        )
+        triage_work = ProactiveTriageRecord(
+            dedupe_key="kube-lvl47:kube-gz9a",
+            issue_id="kube-gz9a",
+            repo="kube-lvl47",
+            machine="",
+            verdict="work",
+            reason="Backlog bump",
+            evidence="monitoring.yaml",
+            bead_updated_at="",
+            snooze_until=t0 + 86400.0,
+            triaged_at=t0 - 1500.0,
+        )
+
+        # 2) Legacy Proposal: ceo_notify alert older than 24h TTL without triage -> expires automatically.
+        prop_expired, _ = ledger.open_alert(
+            "Proposal: portals-2zi (retry endpoint)",
+            body="Issue: portals-2zi | Repo: portals (archlinux) | Why Now: feature",
+            source="ceo_notify",
+            now=t0 - 90000.0,
+        )
+
+        # 3) Multi-bead HostRebootPendingTooLong alert: one bead still open -> stays open; once all close -> resolves.
+        multi_keep, _ = ledger.open_alert(
+            "[kube/bay] HostRebootPendingTooLong on 2 nodes",
+            body="Beads: kube-1yg1p (192.168.10.13), kube-495m6 (192.168.10.241) in kube-lvl47. Reboot needed.",
+            source="ceo_notify",
+            now=t0 - 3600.0,
+        )
+        multi_closed, _ = ledger.open_alert(
+            "[kube/bay] HostRebootPendingTooLong on closed nodes",
+            body="Beads: kube-7gdva (bay), kube-8gwcf (vas) in kube-lvl47. Reboot needed.",
+            source="ceo_notify",
+            now=t0 - 3600.0,
+        )
+
+        # 4) proactive_timeout alert whose bead was now triaged `work` (default snooze, after alert opened).
+        timeout_alert, _ = ledger.open_alert(
+            "[proactive] P3 scrimmage-line scrimmage-line-ue8i: R-2",
+            body="Bead: scrimmage-line-ue8i (scrimmage-line)\nNo triage verdict recorded after 129m.",
+            source="proactive_timeout",
+            issue_id="scrimmage-line-ue8i",
+            repo="scrimmage-line",
+            repo_path="/home/linroot/code/scrimmage-line",
+            dedupe_key="scrimmage-line:scrimmage-line-ue8i",
+            now=t0 - 600.0,
+        )
+        triage_recent_work = ProactiveTriageRecord(
+            dedupe_key="scrimmage-line:scrimmage-line-ue8i",
+            issue_id="scrimmage-line-ue8i",
+            repo="scrimmage-line",
+            machine="",
+            verdict="work",
+            reason="Blocked on R-1",
+            evidence="bd show",
+            bead_updated_at="",
+            snooze_until=t0 + 86400.0,
+            triaged_at=t0 - 60.0,
+        )
+
+        # 5) Real actionable manual_decision alert with open bead + protected wiki alert must stay open.
+        manual_open, _ = ledger.open_alert(
+            "Manual Security Op (P1): ansible-ixnj",
+            body="Bead: ansible-ixnj in ansible. Rotate ansible-vault password.",
+            source="ceo_notify",
+            now=t0 - 3600.0,
+        )
+        wiki_keep, _ = ledger.open_alert(
+            "Wiki delta failed",
+            body="Broken markdown",
+            source="wiki_queue_failed",
+            dedupe_key="wiki:test",
+            now=t0 - 100000.0,
+        )
+
+        local_beads = {
+            "repo_paths": [
+                "/home/linroot/code/kube-lvl47",
+                "/home/linroot/code/ansible",
+                "/home/linroot/code/portals",
+                "/home/linroot/code/scrimmage-line",
+            ],
+            "errors": {},
+            "issues": [
+                BeadIssue(id="kube-gz9a", title="Grafana", status="open", priority=2, repo="kube-lvl47", repo_path="/home/linroot/code/kube-lvl47"),
+                BeadIssue(id="kube-1yg1p", title="Reboot 1", status="open", priority=2, repo="kube-lvl47", repo_path="/home/linroot/code/kube-lvl47"),
+                BeadIssue(id="ansible-ixnj", title="Rotate vault", status="open", priority=1, repo="ansible", repo_path="/home/linroot/code/ansible"),
+                BeadIssue(id="portals-2zi", title="Retry API", status="open", priority=3, repo="portals", repo_path="/home/linroot/code/portals"),
+                BeadIssue(id="scrimmage-line-ue8i", title="R-2", status="open", priority=3, repo="scrimmage-line", repo_path="/home/linroot/code/scrimmage-line"),
+            ],
+            "closed_issues": {
+                "kube-lvl47:kube-495m6": "2026-12-12T08:00:00Z",
+                "kube-lvl47:kube-7gdva": "2026-12-12T08:00:00Z",
+                "kube-lvl47:kube-8gwcf": "2026-12-12T08:00:00Z",
+            },
+        }
+
+        res = reconcile_stale_alerts(
+            ledger=ledger,
+            lanes=[],
+            triage_records=[triage_work, triage_recent_work],
+            local_beads_snapshot=local_beads,
+            now=t0,
+        )
+        by_id = {r["alert_id"]: r["resolved_by"] for r in res}
+        self.assertEqual(by_id.get(prop_triaged.alert_id), "triage_work")
+        self.assertEqual(by_id.get(prop_expired.alert_id), "proposal_expired")
+        self.assertEqual(by_id.get(multi_closed.alert_id), "bead_closed")
+        self.assertEqual(by_id.get(timeout_alert.alert_id), "triage_work")
+        self.assertNotIn(multi_keep.alert_id, by_id)
+        self.assertNotIn(manual_open.alert_id, by_id)
+        self.assertNotIn(wiki_keep.alert_id, by_id)
+        self.assertEqual(
+            {a.alert_id for a in ledger.list_alerts(open_only=True)},
+            {multi_keep.alert_id, manual_open.alert_id, wiki_keep.alert_id},
+        )
+
+    def test_triage_record_work_without_snooze_flag_clears_timeout_and_proposal_alerts(self) -> None:
+        ledger = FactoryLedger(db_path=self.tmp_path / "triage-clear.db")
+        t0 = 1_700_000_000.0
+        ledger.open_alert(
+            "[proactive] P3 scrimmage-line scrimmage-line-juuj",
+            body="Bead: scrimmage-line-juuj (scrimmage-line)\nNo triage verdict recorded after 129m.",
+            source="proactive_timeout",
+            issue_id="scrimmage-line-juuj",
+            repo="scrimmage-line",
+            dedupe_key="scrimmage-line:scrimmage-line-juuj",
+            now=t0,
+        )
+        ledger.open_alert(
+            "Proposal: scrimmage-line-juuj (survey UI)",
+            body="Issue: scrimmage-line-juuj | Repo: scrimmage-line (archlinux) | Why Now: R-4",
+            source="ceo_notify",
+            now=t0,
+        )
+        ctl_mod = _load_factory_ctl_module()
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            rc = ctl_mod.main(
+                [
+                    "--db",
+                    str(ledger.db_path),
+                    "proactive",
+                    "triage",
+                    "record",
+                    "--repo",
+                    "scrimmage-line",
+                    "--issue",
+                    "scrimmage-line-juuj",
+                    "--verdict",
+                    "work",
+                    "--reason",
+                    "Backlog feature",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(ledger.list_alerts(open_only=True), [])
 
     def test_fleet_snapshot_ships_and_aggregates_remote_token_usage(self) -> None:
         from lib.hq_snapshot import collect_hq_snapshot
