@@ -659,11 +659,12 @@ def evaluate_proactive_tick(
         return ProactiveTickPlan(skipped=True, skip_reason="quiet_hours", online_workers=workers_tuple)
 
     active_lanes_list = [ln for ln in lanes if ln.status not in TERMINAL_LANE_STATUSES]
-    active_count = len(active_lanes_list)
+    slot_lanes_list = [ln for ln in active_lanes_list if ln.status != "HELD"]
+    active_count = len(slot_lanes_list)
     available_slots = max(0, cfg.max_auto_lanes - active_count)
-    local_active_count = sum(1 for ln in active_lanes_list if not (ln.machine or "").strip())
+    local_active_count = sum(1 for ln in slot_lanes_list if not (ln.machine or "").strip())
     worker_active_counts: dict[str, int] = {}
-    for ln in active_lanes_list:
+    for ln in slot_lanes_list:
         mach = (ln.machine or "").strip()
         if mach:
             worker_active_counts[mach] = worker_active_counts.get(mach, 0) + 1

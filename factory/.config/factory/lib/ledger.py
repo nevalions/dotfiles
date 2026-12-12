@@ -1437,7 +1437,7 @@ class FactoryLedger:
     def active_lane_count(self) -> int:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS n FROM lanes WHERE status NOT IN ('DONE', 'CLEANED', 'CANCELLED')"
+                "SELECT COUNT(*) AS n FROM lanes WHERE status NOT IN ('DONE', 'CLEANED', 'CANCELLED', 'HELD')"
             ).fetchone()
         return int(row["n"])
 

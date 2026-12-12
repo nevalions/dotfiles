@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import replace
 from datetime import tzinfo
@@ -199,8 +200,13 @@ DEFAULT_HQ_ROTATE_CONTEXT_TOKENS = 250_000
 DEFAULT_HQ_ROTATE_MIN_CONTEXT_TOKENS = 90_000
 DEFAULT_HQ_ROTATE_TURNS = 120
 DEFAULT_HQ_ROTATE_AGE_SECONDS = 43_200.0
+DEFAULT_HQ_ROTATE_QUIET_SECONDS = 60.0
 HQ_ROTATE_CHECK_INTERVAL_S = 60.0
 HQ_ROTATE_COOLDOWN_S = 300.0
+HQ_ROTATE_LOCK_STALE_SECONDS = 180.0
+DEFAULT_CEO_REWAKE_COOLDOWN_S = 90.0
+MAX_CEO_INBOX_BATCH = 3
+_COMPLETED_AT_RE = re.compile(r"Completed At:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))")
 _GENERIC_INTAKE_SUMMARY = "Waiting for user intake answers in task pane"
 
 HERDR_APP_ALLOW_RULES: tuple[str, ...] = (
@@ -547,8 +553,28 @@ def _review_fix_flags(
     return (not same), same
 
 
+_VOLATILE_EXCERPT_RE = re.compile(
+    r"(?:"
+    r"[\u2801-\u28FF]+"
+    r"|\b[57][hd]\s*(?:\[[▓░█▒■□=\-\s]{3,}\]\s*)?\d+%?"
+    r"|\[[▓░█▒■□=\-\s]{3,}\]"
+    r"|\b\d+k/\d+k\b"
+    r"|Σ\s*\d+k\b"
+    r"|↻\s*\d+[dhms]+(?:\d+[dhms]+)*"
+    r"|\b\d+h\d+m\b|\b\d+m\d+s\b|\b\d+s\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _normalize_excerpt_for_hash(excerpt: str) -> str:
+    cleaned = _VOLATILE_EXCERPT_RE.sub(" ", excerpt or "")
+    return " ".join(cleaned.split())
+
+
 def _excerpt_hash(excerpt: str) -> str:
-    return hashlib.sha1((excerpt or "").encode("utf-8")).hexdigest()[:12]
+    normalized = _normalize_excerpt_for_hash(excerpt)
+    return hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:12]
 
 
 ARCHIVE_ARTIFACT_NAMES: tuple[str, ...] = (
@@ -960,6 +986,7 @@ class FactoryController:
         self._wiki_last_sync: float = 0.0
         self._wiki_last_relay: float = 0.0
         self._relayed_fleet_wake_keys: set[str] = self._load_relayed_fleet_wake_keys()
+        self._last_ceo_session_epoch_ts: float = self._load_last_ceo_session_epoch_ts()
         self._fleet_revive_cooldown: dict[str, float] = {}
         self._proactive_last_tick: float = 0.0
         self._last_collected_agents: list[dict[str, Any]] = []
@@ -968,6 +995,12 @@ class FactoryController:
         self._restore_attempts: dict[str, tuple[float, int]] = {}
         self._hq_rotate_last_check: float = 0.0
         self._hq_rotate_last_attempt: dict[str, float] = {}
+        self._singleton_last_prompt_at: dict[str, float] = {}
+        self._ceo_inbox: dict[str, dict[str, Any]] = {}
+        self._lane_rewake_cooldown: dict[tuple[str, str, str], float] = {}
+        self._fleet_poll_thread: threading.Thread | None = None
+        self._fleet_poll_result: list[RemoteHostSnapshot] | None = None
+        self._fleet_poll_lock = threading.Lock()
 
     def _load_permissions_template(self) -> dict[str, Any]:
         config_dir = self.prompts_dir.parent
@@ -1069,14 +1102,18 @@ class FactoryController:
             "command(herdr worktree list)",
             "command(herdr notification show)",
             *HERDR_APP_ALLOW_RULES,
+            "command(factory-ctl --max-lanes)",
             "command(factory-ctl status)",
             "command(factory-ctl progress)",
             "command(factory-ctl policy)",
             "command(factory-ctl preflight)",
             "command(factory-ctl ci-logs)",
+            "command(factory-ctl clear-blocker)",
             "command(factory-ctl approve-done)",
             "command(factory-ctl cleanup)",
             "command(factory-ctl cancel)",
+            "command(factory-ctl hold)",
+            "command(factory-ctl unhold)",
             "command(factory-ctl wiki)",
             "command(factory-ctl wiki-lock)",
             "command(factory-ctl drain)",
@@ -1285,7 +1322,7 @@ class FactoryController:
 
     @staticmethod
     def _clean_ceo_packet(pkt: Mapping[str, Any], *, machine: str | None = None) -> dict[str, Any]:
-        cleaned = {k: v for k, v in pkt.items() if k not in ("wake_key", "relayed_to_master")}
+        cleaned = {k: v for k, v in pkt.items() if k not in ("wake_key", "relayed_to_master", "relayed_at")}
         if machine:
             cleaned.setdefault("machine", machine)
         return cleaned
@@ -1301,6 +1338,15 @@ class FactoryController:
             and ev.payload.get("wake_key")
         }
 
+    def _load_last_ceo_session_epoch_ts(self) -> float:
+        epoch_events = self.ledger.list_events(kind="ceo_session_epoch")
+        return max((float(ev.created_at or 0.0) for ev in epoch_events), default=0.0)
+
+    def _record_singleton_prompt(self, role: str) -> None:
+        norm = str(role or "").strip().lower()
+        if norm in ("ceo", "proactive"):
+            self._singleton_last_prompt_at[norm] = time.monotonic()
+
     def _record_ceo_session_epoch(
         self,
         *,
@@ -1315,6 +1361,7 @@ class FactoryController:
         if prev_session_id:
             payload["prev_session_id"] = prev_session_id
         self.ledger.record_event("ceo_session_epoch", payload)
+        self._last_ceo_session_epoch_ts = time.time()
 
     def _record_fleet_ceo_wake(
         self,
@@ -1339,22 +1386,31 @@ class FactoryController:
         *,
         snapshots: Sequence[RemoteHostSnapshot] | None = None,
         include_already_relayed: bool = True,
+        force_refresh: bool = False,
     ) -> list[tuple[str, str, dict[str, Any]]]:
         """Collect pending CEO packets across reachable fleet snapshots for Master HQ."""
         if not self.fleet_config.is_master():
             return []
-        snaps = list(snapshots) if snapshots is not None else list(self._fleet_snapshots)
-        if not snaps and not self.dry_run and not getattr(self.herdr, "dry_run", False):
+        can_live_refresh = not self.dry_run and not getattr(self.herdr, "dry_run", False)
+        snaps = (
+            list(snapshots)
+            if snapshots is not None
+            else ([] if (force_refresh and can_live_refresh) else list(self._fleet_snapshots))
+        )
+        if not snaps and can_live_refresh:
             try:
                 poll_cfg = replace(self.fleet_config, poll_timeout_s=min(float(self.fleet_config.poll_timeout_s), 10.0))
                 snaps = collect_fleet_snapshots(
                     poll_cfg,
                     include_beads=False,
                     include_skills=False,
+                    include_tokens=False,
                     hc_binary=self.herdr.hc_binary,
                 )
             except Exception:
                 snaps = []
+        if not snaps and self._fleet_snapshots:
+            snaps = list(self._fleet_snapshots)
         out: list[tuple[str, str, dict[str, Any]]] = []
         for snap in snaps:
             if not snap.ok:
@@ -1367,10 +1423,44 @@ class FactoryController:
                 out.append((wake_key, snap.machine, cleaned))
         return out
 
+    @staticmethod
+    def _compact_blocker_inline(blocker: Mapping[str, Any] | None) -> dict[str, Any]:
+        if not isinstance(blocker, Mapping):
+            return {}
+        out: dict[str, Any] = {}
+        for key, limit in (("goal", 160), ("reason", 400), ("failure", 300), ("recommended", 240), ("risk", 200)):
+            val = blocker.get(key)
+            if isinstance(val, str) and val.strip():
+                out[key] = val.strip()[:limit]
+        opts = blocker.get("options")
+        if isinstance(opts, list) and opts:
+            out["options"] = [str(x).strip()[:160] for x in opts[:4] if str(x).strip()]
+        files = blocker.get("files_changed")
+        if isinstance(files, list):
+            out["files_changed_count"] = len(files)
+            if files:
+                out["files_changed"] = [str(x).strip() for x in files[:8] if str(x).strip()]
+        return out
+
+    @staticmethod
+    def _ceo_rewake_cooldown_seconds() -> float:
+        raw = os.environ.get("FACTORY_CEO_REWAKE_COOLDOWN_S", "").strip()
+        if not raw:
+            return DEFAULT_CEO_REWAKE_COOLDOWN_S
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return DEFAULT_CEO_REWAKE_COOLDOWN_S
+
+    @staticmethod
+    def _auto_approve_done_enabled() -> bool:
+        raw = os.environ.get("FACTORY_AUTO_APPROVE_DONE", "1").strip().lower()
+        return raw not in ("0", "false", "no", "off")
+
     def _collect_pending_ceo_packets(self) -> list[dict[str, Any]]:
         packets: list[dict[str, Any]] = []
         for lane in self.ledger.list_lanes(active_only=False):
-            if lane.status in ("CLEANED", "CANCELLED"):
+            if lane.status in ("CLEANED", "CANCELLED", "HELD"):
                 continue
             wt = Path(lane.worktree_path)
             fdir = wt / FACTORY_DIR_NAME
@@ -1454,9 +1544,13 @@ class FactoryController:
                         "failure": lane.blocker_summary or "blocked",
                         "needs_human": False,
                     }
-                    if wake_key.startswith("deliver_ci:"):
-                        pkt["delivery_path"] = str(fdir / "delivery.json")
-                        ci_fail_path = fdir / "ci_failure.json"
+                    blocker_inline = self._compact_blocker_inline(read_json(fdir / "blocker.json"))
+                    if blocker_inline:
+                        pkt["blocker"] = blocker_inline
+                    ci_fail_path = fdir / "ci_failure.json"
+                    if wake_key.startswith("deliver_ci:") or ci_fail_path.is_file():
+                        if (fdir / "delivery.json").is_file():
+                            pkt["delivery_path"] = str(fdir / "delivery.json")
                         if ci_fail_path.is_file():
                             pkt["ci_failure_path"] = str(ci_fail_path)
                             ci_doc = read_json(ci_fail_path) or {}
@@ -1486,6 +1580,8 @@ class FactoryController:
                             if isinstance(ev.payload, dict) and ev.payload.get("wake_key") == lane.last_ceo_wake_key:
                                 if ev.payload.get("relayed_to_master"):
                                     pkt["relayed_to_master"] = True
+                                    if ev.created_at:
+                                        pkt["relayed_at"] = float(ev.created_at)
                                 break
                 packets.append(pkt)
         return packets
@@ -1698,7 +1794,10 @@ class FactoryController:
                 self._pending_ceo_session_replay = None
                 self._record_ceo_session_epoch(reason="launch_cold")
             pending_packets = self._collect_pending_ceo_packets()
-            fleet_pairs = self._collect_fleet_pending_ceo_packets(include_already_relayed=not resumed)
+            fleet_pairs = self._collect_fleet_pending_ceo_packets(
+                include_already_relayed=not resumed,
+                force_refresh=not resumed,
+            )
             clean_packets = [self._clean_ceo_packet(p) for p in pending_packets]
             replayed_lanes = [str(p["lane_id"]) for p in pending_packets]
             for wake_key, machine, fpkt in fleet_pairs:
@@ -1707,6 +1806,7 @@ class FactoryController:
                 replayed_lanes.append(qualify_machine_key(machine, raw_lid) if raw_lid else machine)
                 self._record_fleet_ceo_wake(wake_key, machine=machine, packet=fpkt)
             if clean_packets:
+                self._ceo_inbox.clear()
                 events_blob = "\n".join(
                     f"FACTORY_EVENT {json.dumps(p, ensure_ascii=False, sort_keys=True)}"
                     for p in clean_packets
@@ -1715,15 +1815,30 @@ class FactoryController:
                     f"Load role instructions from {ceo_prompt}. "
                     f"Process these pending factory events immediately:\n{events_blob}"
                 )
-                self._ignore_next_ceo_reply_clear = True
-                self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
+                try:
+                    self._ignore_next_ceo_reply_clear = True
+                    self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
+                    self._record_singleton_prompt("ceo")
+                except HerdrError as exc:
+                    if "blocked" in f"{exc} {exc.stderr}".lower():
+                        ceo_blocked = True
+                        self._handle_ceo_blocked_transition(ceo_pane, True)
+                    else:
+                        raise
             elif not resumed:
                 startup_prompt = (
                     f"Load role instructions from {ceo_prompt}. "
                     "Stay idle until factory-ctl sends a BLOCKED, STALE, CONFLICT, or DONE packet."
                 )
-                self._ignore_next_ceo_reply_clear = True
-                self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
+                try:
+                    self._ignore_next_ceo_reply_clear = True
+                    self.herdr.agent_prompt("ceo", startup_prompt, wait=False)
+                except HerdrError as exc:
+                    if "blocked" in f"{exc} {exc.stderr}".lower():
+                        ceo_blocked = True
+                        self._handle_ceo_blocked_transition(ceo_pane, True)
+                    else:
+                        raise
         return ceo_blocked, replayed_lanes
 
     def _flush_pending_ceo_session_replay(self, ceo_status: str | None) -> list[str]:
@@ -1760,6 +1875,7 @@ class FactoryController:
             try:
                 self._ignore_next_ceo_reply_clear = True
                 self.herdr.agent_prompt("ceo", prompt, wait=False)
+                self._record_singleton_prompt("ceo")
             except Exception:
                 pass
         return replayed_lanes
@@ -2036,6 +2152,7 @@ class FactoryController:
                 "Wait for PROACTIVE_DIGEST packets from factory-ctl or direct operator requests."
             )
             self.herdr.agent_prompt("proactive", startup_prompt, wait=False)
+            self._record_singleton_prompt("proactive")
         return blocked
 
     def up_proactive(self, hq_cwd: str | Path | None = None) -> dict[str, Any]:
@@ -2222,6 +2339,8 @@ class FactoryController:
                 remote_snaps = collect_fleet_snapshots(
                     self.fleet_config,
                     include_beads=True,
+                    include_skills=False,
+                    include_tokens=False,
                     hc_binary=self.herdr.hc_binary,
                 )
             except Exception:
@@ -2324,6 +2443,7 @@ class FactoryController:
             for target in ("proactive", "ceo"):
                 try:
                     self.herdr.agent_prompt(target, msg, wait=False)
+                    self._record_singleton_prompt(target)
                     return {"delivered": True, "target": target}
                 except Exception:
                     continue
@@ -3686,16 +3806,133 @@ class FactoryController:
         except Exception:
             return lane, False
 
+    @staticmethod
+    def _ceo_packet_priority(packet: Mapping[str, Any]) -> int:
+        ev = str(packet.get("event") or "").strip().upper()
+        if ev == "BLOCKED":
+            return 0
+        if ev == "CONFLICT":
+            return 1
+        if ev == "STALE":
+            return 2
+        if ev == "DONE":
+            return 3
+        return 2
+
+    def _enqueue_ceo_packet(
+        self,
+        packet: Mapping[str, Any],
+        *,
+        lane_id: str = "",
+        machine: str = "",
+        wake_key: str = "",
+        is_fleet: bool = False,
+    ) -> str:
+        raw_lid = lane_id or str(packet.get("lane_id") or "")
+        key = qualify_machine_key(machine, raw_lid) if (machine and raw_lid) else (raw_lid or wake_key or str(time.time()))
+        existing = self._ceo_inbox.get(key)
+        queued_at = float(existing["queued_at"]) if (existing and existing.get("wake_key") == wake_key) else time.time()
+        self._ceo_inbox[key] = {
+            "key": key,
+            "lane_id": raw_lid,
+            "machine": machine,
+            "wake_key": wake_key,
+            "is_fleet": is_fleet,
+            "priority": self._ceo_packet_priority(packet),
+            "queued_at": queued_at,
+            "packet": dict(packet),
+        }
+        return key
+
+    def _drop_ceo_inbox_lane(self, lane_id: str, *, machine: str = "") -> None:
+        if not self._ceo_inbox:
+            return
+        key = qualify_machine_key(machine, lane_id) if machine else lane_id
+        self._ceo_inbox.pop(key, None)
+
+    def _dispatch_or_queue_ceo_packet(
+        self,
+        packet: Mapping[str, Any],
+        *,
+        lane_id: str = "",
+        machine: str = "",
+        wake_key: str = "",
+        is_fleet: bool = False,
+        ceo_status: str | None = None,
+    ) -> tuple[bool, str]:
+        eff_status = ceo_status if ceo_status is not None else self._last_ceo_status
+        if not self.dry_run and eff_status in ("working", "blocked"):
+            self._enqueue_ceo_packet(packet, lane_id=lane_id, machine=machine, wake_key=wake_key, is_fleet=is_fleet)
+            return False, f"queued:{eff_status}"
+        text = json.dumps(dict(packet), ensure_ascii=False, sort_keys=True)
+        try:
+            self._ignore_next_ceo_reply_clear = True
+            self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
+            self._record_singleton_prompt("ceo")
+            return True, "sent"
+        except HerdrError as exc:
+            self._enqueue_ceo_packet(packet, lane_id=lane_id, machine=machine, wake_key=wake_key, is_fleet=is_fleet)
+            if "blocked" in f"{exc} {exc.stderr}".lower():
+                self._handle_ceo_blocked_transition(None, True)
+            return False, f"deferred:{exc}"
+
+    def _flush_ceo_inbox(self, ceo_status: str | None) -> int:
+        if not self._ceo_inbox or ceo_status in ("working", "blocked"):
+            return 0
+        # Prune local lanes that progressed or were held/approved while queued.
+        for key in list(self._ceo_inbox.keys()):
+            entry = self._ceo_inbox[key]
+            if not entry.get("machine") and entry.get("lane_id"):
+                ln = self.ledger.get_lane(str(entry["lane_id"]))
+                if ln is None or ln.status in ("RUN", "CLEANED", "CANCELLED", "HELD"):
+                    self._ceo_inbox.pop(key, None)
+                    continue
+                if ln.status == "DONE" and entry["packet"].get("event") == "DONE":
+                    fdir = Path(ln.worktree_path) / FACTORY_DIR_NAME
+                    if (fdir / "hq_approved.json").is_file() or self.ledger.list_events(lane_id=ln.lane_id, kind="hq_approved"):
+                        self._ceo_inbox.pop(key, None)
+                        continue
+        if not self._ceo_inbox:
+            return 0
+        ordered = sorted(
+            self._ceo_inbox.values(),
+            key=lambda e: (int(e.get("priority", 2)), float(e.get("queued_at", 0.0))),
+        )
+        batch = ordered[:MAX_CEO_INBOX_BATCH]
+        blob = "\n".join(
+            f"FACTORY_EVENT {json.dumps(item['packet'], ensure_ascii=False, sort_keys=True)}"
+            for item in batch
+        )
+        try:
+            self._ignore_next_ceo_reply_clear = True
+            self.herdr.agent_prompt("ceo", blob, wait=False)
+            self._record_singleton_prompt("ceo")
+        except HerdrError as exc:
+            if "blocked" in f"{exc} {exc.stderr}".lower():
+                self._handle_ceo_blocked_transition(None, True)
+            return 0
+        for item in batch:
+            self._ceo_inbox.pop(str(item["key"]), None)
+            if item.get("is_fleet") and item.get("wake_key") and item.get("machine"):
+                self._record_fleet_ceo_wake(
+                    str(item["wake_key"]),
+                    machine=str(item["machine"]),
+                    packet=item["packet"],
+                )
+        return len(batch)
+
     def _wake_ceo(self, lane: LaneRecord, wake_key: str, packet: dict[str, Any], *, notify_user: bool = False) -> bool:
         if lane.last_ceo_wake_key == wake_key:
             return False
         text = json.dumps(packet, ensure_ascii=False, sort_keys=True)
         relayed_master: str | None = None
         relay_detail = ""
+        deferred_reason = ""
         if self.fleet_config.is_worker() and self.fleet_config.master:
             if self.dry_run or getattr(self.herdr, "dry_run", False):
                 self._ignore_next_ceo_reply_clear = True
                 self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
+                self._record_singleton_prompt("ceo")
             else:
                 ok, detail = relay_ceo_packet_to_master(
                     self.fleet_config.master,
@@ -3710,8 +3947,13 @@ class FactoryController:
                     relay_detail = detail
                     notify_user = True
         else:
-            self._ignore_next_ceo_reply_clear = True
-            self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
+            delivered, detail = self._dispatch_or_queue_ceo_packet(
+                packet,
+                lane_id=lane.lane_id,
+                wake_key=wake_key,
+            )
+            if not delivered:
+                deferred_reason = detail
         updates: dict[str, Any] = {
             "ceo_wakes": lane.ceo_wakes + 1,
             "last_ceo_wake_key": wake_key,
@@ -3744,10 +3986,15 @@ class FactoryController:
             ev_payload["master_target"] = relay_detail
         elif relay_detail:
             ev_payload["relay_error"] = relay_detail
+        if deferred_reason:
+            ev_payload["deferred"] = True
+            ev_payload["defer_reason"] = deferred_reason
         self.ledger.record_event("ceo_wake", ev_payload, lane_id=lane.lane_id)
         return True
 
     def process_lane(self, lane: LaneRecord, *, agent_statuses: dict[str, str] | None = None) -> LaneRecord:
+        if lane.status == "HELD":
+            return lane
         prev_status = lane.status
         updated = self._process_lane_inner(lane, agent_statuses=agent_statuses)
         if prev_status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "AWAIT_INTAKE") and updated.status in (
@@ -3755,6 +4002,7 @@ class FactoryController:
             "DONE",
         ):
             self._resolve_lane_alerts(lane.lane_id, resolved_by="stage_progress")
+            self._drop_ceo_inbox_lane(lane.lane_id)
         return updated
 
     def _process_lane_inner(self, lane: LaneRecord, *, agent_statuses: dict[str, str] | None = None) -> LaneRecord:
@@ -3898,11 +4146,21 @@ class FactoryController:
                     return lane
             blocked_excerpt = summarize_blocked_pane_output(recent, fallback="") if recent else ""
             failure_text = str(pkt.get("failure", "blocked"))
-            if blocked_role_names:
+            if blocker is None and blocked_role_names:
                 wake_key = f"block:{lane.stage}:{failure_text}:{primary_blocked_pane}:{_excerpt_hash(blocked_excerpt)}"
             else:
                 wake_key = f"block:{lane.stage}:{failure_text}"
             if lane.status in ("NEEDS_CEO", "NEEDS_USER", "BLOCKED_LANE") and lane.last_ceo_wake_key == wake_key:
+                return lane
+            cooldown_key = (lane.lane_id, lane.stage, failure_text)
+            cooldown_s = self._ceo_rewake_cooldown_seconds()
+            if (
+                blocker is None
+                and lane.status in ("NEEDS_CEO", "NEEDS_USER", "BLOCKED_LANE")
+                and cooldown_s > 0.0
+                and cooldown_key in self._lane_rewake_cooldown
+                and (time.monotonic() - self._lane_rewake_cooldown[cooldown_key]) < cooldown_s
+            ):
                 return lane
             gate3 = self.jev.gate3_escalation(
                 lane_id=lane.lane_id,
@@ -3949,6 +4207,16 @@ class FactoryController:
                 wake_packet["blocked_panes"] = blocked_role_names
             if blocked_excerpt:
                 wake_packet["blocked_summary"] = blocked_excerpt
+            blocker_inline = self._compact_blocker_inline(blocker)
+            if blocker_inline:
+                wake_packet["blocker"] = blocker_inline
+            ci_fail_path = fdir / "ci_failure.json"
+            if ci_fail_path.is_file():
+                wake_packet["ci_failure_path"] = str(ci_fail_path)
+                ci_doc = read_json(ci_fail_path) or {}
+                if ci_doc.get("combined_summary"):
+                    wake_packet["ci_failure_summary"] = str(ci_doc["combined_summary"])[:1200]
+            self._lane_rewake_cooldown[cooldown_key] = time.monotonic()
             self._wake_ceo(
                 lane,
                 wake_key,
@@ -4822,9 +5090,9 @@ class FactoryController:
                     )
 
                 self._resolve_lane_alerts(lane.lane_id, resolved_by="lane_done")
+                delivery = read_json(fdir / "delivery.json")
                 wiki_enqueue_info: dict[str, Any] = {}
                 if closeout.get("status") == "done" and (fdir / "wiki_delta.json").is_file():
-                    delivery = read_json(fdir / "delivery.json")
                     wiki_enqueue_info = self._enqueue_lane_wiki_delta(lane, fdir, delivery)
                 self.ledger.release_lock("wiki", lane.lane_id)
                 self.ledger.finish_open_agent_tasks(
@@ -4860,6 +5128,16 @@ class FactoryController:
                     },
                     lane_id=lane.lane_id,
                 )
+                clean_done_ok = self._is_clean_auto_approvable_done(
+                    lane,
+                    delivery=delivery if isinstance(delivery, dict) else None,
+                    closeout=closeout,
+                    honcho_failed=honcho_failed,
+                    wiki_enqueue_info=wiki_enqueue_info,
+                )
+                if clean_done_ok:
+                    self.approve_done(lane.lane_id, approved_by="auto_done")
+                    return self.ledger.get_lane(lane.lane_id) or lane
                 done_packet: dict[str, Any] = {
                     "event": "DONE",
                     "lane_id": lane.lane_id,
@@ -4885,7 +5163,33 @@ class FactoryController:
 
         return self._maybe_handle_stale_idle(lane, fdir=fdir, statuses=statuses)
 
-    def approve_done(self, target: str) -> dict[str, Any]:
+    def _is_clean_auto_approvable_done(
+        self,
+        lane: LaneRecord,
+        *,
+        delivery: Mapping[str, Any] | None,
+        closeout: Mapping[str, Any] | None,
+        honcho_failed: bool,
+        wiki_enqueue_info: Mapping[str, Any],
+    ) -> bool:
+        if not self._auto_approve_done_enabled():
+            return False
+        if lane.delivery_mode == "local-only":
+            return False
+        if not isinstance(delivery, Mapping):
+            return False
+        if delivery.get("status") != "delivered" or not bool(delivery.get("remote_verified")):
+            return False
+        if not isinstance(closeout, Mapping) or closeout.get("status") not in ("done", "skipped"):
+            return False
+        if honcho_failed or wiki_enqueue_info.get("error"):
+            return False
+        open_alerts = self.ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+        if any(a.source not in LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES for a in open_alerts):
+            return False
+        return True
+
+    def approve_done(self, target: str, *, approved_by: str = "ceo") -> dict[str, Any]:
         """Record HQ approval for a DONE lane and nudge Orchestrator (or Brain in 2-pane) to close the Bead."""
         lane = self.find_lane(target)
         if lane is None:
@@ -4903,6 +5207,7 @@ class FactoryController:
             lane = self.ledger.update_lane(lane.lane_id, blocker_summary=None, last_ceo_wake_key=None)
         approval = {
             "approved": True,
+            "approved_by": approved_by,
             "lane_id": lane.lane_id,
             "issue_id": lane.issue_id,
             "approved_at": time.time(),
@@ -4911,6 +5216,7 @@ class FactoryController:
         if not self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved"):
             self.ledger.record_event("hq_approved", approval, lane_id=lane.lane_id)
         self._resolve_lane_alerts(lane.lane_id, resolved_by="approve_done")
+        self._drop_ceo_inbox_lane(lane.lane_id)
         try:
             self._publish_sidebar_stats()
         except Exception:
@@ -6260,6 +6566,8 @@ class FactoryController:
                     stale_count += 1
                 _send(lane.workspace_id, token_name, text)
             for alert in self.ledger.list_alerts(open_only=True):
+                if ceo_blocked and alert.source == "ceo_blocked":
+                    continue
                 if alert.lane_id is None or alert.lane_id not in alert_lane_ids:
                     attention_count += 1
             for snap in self._fleet_snapshots:
@@ -6707,51 +7015,99 @@ class FactoryController:
         except ValueError:
             return DEFAULT_HQ_ROTATE_MIN_CONTEXT_TOKENS
 
+    @staticmethod
+    def _hq_rotate_quiet_seconds() -> float:
+        raw = os.environ.get("FACTORY_HQ_ROTATE_QUIET_SECONDS", "").strip()
+        if not raw:
+            return DEFAULT_HQ_ROTATE_QUIET_SECONDS
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return DEFAULT_HQ_ROTATE_QUIET_SECONDS
+
     def _read_agy_session_metrics(self, session_id: str | None) -> dict[str, Any]:
+        empty: dict[str, Any] = {
+            "context_tokens": None,
+            "session_started_at": None,
+            "session_turns": None,
+            "last_record_type": None,
+            "last_record_status": None,
+            "last_record_has_content": True,
+            "last_activity_ts": None,
+        }
         if not is_valid_agy_session_id(session_id):
-            return {"context_tokens": None, "session_started_at": None}
+            return empty
         sid = str(session_id).strip()
         brain_dir = self.agy_brain_dir or (Path.home() / ".gemini/antigravity-cli/brain")
         transcript_path = brain_dir / sid / ".system_generated" / "logs" / "transcript.jsonl"
         if not transcript_path.is_file():
-            return {"context_tokens": None, "session_started_at": None}
+            return empty
 
         started_at: float | None = None
         context_tokens: int | None = None
+        user_turns = 0
+        planner_turns = 0
+        last_record_type: str | None = None
+        last_record_status: str | None = None
+        last_record_has_content = True
+        last_activity_ts: float | None = None
         try:
-            size = transcript_path.stat().st_size
-            with open(transcript_path, "rb") as fh:
-                head_line = fh.readline(8192).decode("utf-8", errors="replace").strip()
-                if head_line:
+            with open(transcript_path, "r", encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
                     try:
-                        head_rec = json.loads(head_line)
-                        if isinstance(head_rec, dict) and head_rec.get("created_at"):
-                            started_at = parse_iso_timestamp(str(head_rec["created_at"]))
+                        rec = json.loads(line)
                     except ValueError:
-                        pass
-                seek_pos = max(0, size - 65536)
-                fh.seek(seek_pos)
-                tail_bytes = fh.read()
-            lines = tail_bytes.decode("utf-8", errors="replace").splitlines()
-            if seek_pos > 0 and lines:
-                lines = lines[1:]
-            for line in reversed(lines):
-                if '"PLANNER_RESPONSE"' not in line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(rec, dict) or rec.get("type") != "PLANNER_RESPONSE":
-                    continue
-                inp = rec.get("input_tokens")
-                cache_r = rec.get("cache_read_tokens")
-                if isinstance(inp, (int, float)) or isinstance(cache_r, (int, float)):
-                    context_tokens = int(inp or 0) + int(cache_r or 0)
-                    break
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    rtype = str(rec.get("type") or "").strip().upper()
+                    rstatus = str(rec.get("status") or "").strip().upper()
+                    raw_created = rec.get("created_at")
+                    rec_ts = parse_iso_timestamp(str(raw_created)) if raw_created else None
+                    if started_at is None and rec_ts is not None:
+                        started_at = rec_ts
+                    if rec_ts is not None and (last_activity_ts is None or rec_ts > last_activity_ts):
+                        last_activity_ts = rec_ts
+                    content = rec.get("content")
+                    if isinstance(content, str) and "Completed At:" in content:
+                        m = _COMPLETED_AT_RE.search(content)
+                        if m:
+                            comp_ts = parse_iso_timestamp(m.group(1))
+                            if comp_ts is not None and (last_activity_ts is None or comp_ts > last_activity_ts):
+                                last_activity_ts = comp_ts
+                    if rtype == "USER_INPUT":
+                        user_turns += 1
+                    elif rtype == "PLANNER_RESPONSE":
+                        planner_turns += 1
+                        inp = rec.get("input_tokens")
+                        cache_r = rec.get("cache_read_tokens")
+                        if isinstance(inp, (int, float)) or isinstance(cache_r, (int, float)):
+                            context_tokens = int(inp or 0) + int(cache_r or 0)
+                    if rtype:
+                        last_record_type = rtype
+                        last_record_status = rstatus
+                        if "content" in rec:
+                            if isinstance(content, str):
+                                last_record_has_content = bool(content.strip())
+                            else:
+                                last_record_has_content = bool(content)
+                        else:
+                            last_record_has_content = True
         except OSError:
-            pass
-        return {"context_tokens": context_tokens, "session_started_at": started_at}
+            return empty
+        session_turns: int | None = user_turns if user_turns > 0 else (planner_turns if planner_turns > 0 else None)
+        return {
+            "context_tokens": context_tokens,
+            "session_started_at": started_at,
+            "session_turns": session_turns,
+            "last_record_type": last_record_type,
+            "last_record_status": last_record_status,
+            "last_record_has_content": last_record_has_content,
+            "last_activity_ts": last_activity_ts,
+        }
 
     def _find_singleton_pane_and_agent(
         self,
@@ -6836,22 +7192,49 @@ class FactoryController:
                 pass
 
         sid = self._extract_agent_session_id(info) or self._read_hq_sessions().get(role)
-        raw_turn = info.get("turn")
-        turns = int(raw_turn) if isinstance(raw_turn, (int, float)) and not isinstance(raw_turn, bool) else None
-        raw_created_ms = info.get("created_ms")
-        started_at: float | None = None
-        if isinstance(raw_created_ms, (int, float)) and raw_created_ms > 0:
-            started_at = float(raw_created_ms) / 1000.0
         tx_metrics = self._read_agy_session_metrics(sid)
-        if started_at is None and isinstance(tx_metrics.get("session_started_at"), (int, float)):
+        raw_turn = info.get("turn")
+        pane_turns = int(raw_turn) if isinstance(raw_turn, (int, float)) and not isinstance(raw_turn, bool) else None
+        turns = tx_metrics.get("session_turns") if tx_metrics.get("session_turns") is not None else pane_turns
+        started_at: float | None = None
+        if isinstance(tx_metrics.get("session_started_at"), (int, float)):
             started_at = float(tx_metrics["session_started_at"])
+        else:
+            raw_created_ms = info.get("created_ms")
+            if isinstance(raw_created_ms, (int, float)) and raw_created_ms > 0:
+                started_at = float(raw_created_ms) / 1000.0
         age_seconds = max(0.0, ref_now - started_at) if started_at is not None else None
         return {
             "session_id": sid,
             "context_tokens": tx_metrics.get("context_tokens"),
             "turns": turns,
             "age_seconds": round(age_seconds, 1) if age_seconds is not None else None,
+            "last_activity_ts": tx_metrics.get("last_activity_ts"),
+            "last_record_type": tx_metrics.get("last_record_type"),
+            "last_record_status": tx_metrics.get("last_record_status"),
+            "last_record_has_content": tx_metrics.get("last_record_has_content", True),
         }
+
+    @staticmethod
+    def _is_singleton_transcript_active(
+        metrics: Mapping[str, Any],
+        *,
+        now: float,
+        quiet_seconds: float,
+    ) -> tuple[bool, str]:
+        last_type = str(metrics.get("last_record_type") or "").strip().upper()
+        last_status = str(metrics.get("last_record_status") or "").strip().upper()
+        has_content = bool(metrics.get("last_record_has_content", True))
+        if last_status in ("RUNNING", "PENDING", "IN_PROGRESS"):
+            return True, "transcript_running"
+        if last_type in ("USER_INPUT", "GENERIC", "RUN_COMMAND", "TOOL_CALL", "SYSTEM_MESSAGE"):
+            return True, f"transcript_mid_turn:{last_type.lower()}"
+        if last_type == "PLANNER_RESPONSE" and not has_content:
+            return True, "transcript_mid_tool_loop"
+        last_ts = metrics.get("last_activity_ts")
+        if quiet_seconds > 0.0 and isinstance(last_ts, (int, float)) and (now - float(last_ts)) < quiet_seconds:
+            return True, f"transcript_recent<{int(quiet_seconds)}s"
+        return False, ""
 
     def _is_singleton_rotation_due(self, metrics: Mapping[str, Any]) -> tuple[bool, str]:
         max_ctx, max_turns, max_age = self._hq_rotate_thresholds()
@@ -6908,7 +7291,23 @@ class FactoryController:
         if status == "blocked" and not force:
             return {"role": norm_role, "rotated": False, "reason": "agent_blocked", "pane_id": pane_id}
 
-        metrics = self._singleton_context_metrics(norm_role, pane_id, agent_info)
+        quiet_s = self._hq_rotate_quiet_seconds()
+        now_wall = time.time()
+        if not force and quiet_s > 0.0:
+            last_prompt_mono = self._singleton_last_prompt_at.get(norm_role, 0.0)
+            if last_prompt_mono > 0.0 and (time.monotonic() - last_prompt_mono) < quiet_s:
+                return {"role": norm_role, "rotated": False, "reason": "recent_prompt", "pane_id": pane_id}
+            raw_status_ms = agent_info.get("status_ms") if isinstance(agent_info, Mapping) else None
+            if isinstance(raw_status_ms, (int, float)) and raw_status_ms > 0:
+                if (now_wall - float(raw_status_ms) / 1000.0) < quiet_s:
+                    return {
+                        "role": norm_role,
+                        "rotated": False,
+                        "reason": "status_recently_changed",
+                        "pane_id": pane_id,
+                    }
+
+        metrics = self._singleton_context_metrics(norm_role, pane_id, agent_info, now=now_wall)
         effective_min_ctx = (
             max(0, int(min_context_tokens))
             if min_context_tokens is not None
@@ -6948,47 +7347,95 @@ class FactoryController:
         else:
             effective_reason = reason
 
-        if not self.dry_run and not self.herdr.pane_is_shell(pane_id):
-            if not self.herdr.stop_pane_agent(pane_id):
-                return {"role": norm_role, "rotated": False, "reason": "stop_failed", "pane_id": pane_id, **metrics}
+        if not force:
+            tx_active, tx_reason = self._is_singleton_transcript_active(metrics, now=now_wall, quiet_seconds=quiet_s)
+            if tx_active:
+                return {"role": norm_role, "rotated": False, "reason": tx_reason, "pane_id": pane_id, **metrics}
 
-        sessions = self._read_hq_sessions()
-        if norm_role in sessions:
-            del sessions[norm_role]
-            self._write_hq_sessions(sessions)
-        self._session_label_cache.pop(pane_id, None)
-        if not self.dry_run:
-            try:
-                self.herdr.pane_set_label(pane_id, "factory.session", "")
-            except Exception:
-                pass
+        lock_name = f"hq_rotate:{norm_role}"
+        lock_holder = f"pid:{os.getpid()}:{int(now_wall)}"
+        existing_lock = self.ledger.lock_status(lock_name)
+        if existing_lock and (now_wall - float(existing_lock.get("acquired_at") or 0.0)) >= HQ_ROTATE_LOCK_STALE_SECONDS:
+            self.ledger.release_lock(lock_name, str(existing_lock.get("holder") or ""))
+        if not self.ledger.acquire_lock(lock_name, lock_holder):
+            return {"role": norm_role, "rotated": False, "reason": "rotation_in_progress", "pane_id": pane_id, **metrics}
 
-        hq_dir = self.ledger.db_path.parent
-        blocked = False
-        replayed_lanes: list[str] = []
-        if norm_role == "ceo":
-            settings_path = self._write_ceo_settings(hq_dir)
-            blocked, replayed_lanes = self._launch_ceo_in_pane(pane_id, settings_path, resume_session_id=None)
-        else:
-            settings_path = self._write_proactive_settings(hq_dir)
-            blocked = self._launch_proactive_in_pane(pane_id, settings_path, resume_session_id=None)
+        try:
+            if not self.dry_run and not force:
+                try:
+                    fresh_agents = [a for a in self.herdr.agent_list() if isinstance(a, dict)]
+                except Exception:
+                    fresh_agents = []
+                for ag in fresh_agents:
+                    if str(ag.get("pane_id") or "") == pane_id or str(ag.get("name") or "").strip().lower() == norm_role:
+                        live_st = str(ag.get("agent_status") or ag.get("status") or "").strip().lower()
+                        if live_st == "working":
+                            return {"role": norm_role, "rotated": False, "reason": "agent_working", "pane_id": pane_id, **metrics}
+                        if live_st == "blocked":
+                            return {"role": norm_role, "rotated": False, "reason": "agent_blocked", "pane_id": pane_id, **metrics}
+                        live_status_ms = ag.get("status_ms")
+                        if quiet_s > 0.0 and isinstance(live_status_ms, (int, float)) and live_status_ms > 0:
+                            if (time.time() - float(live_status_ms) / 1000.0) < quiet_s:
+                                return {
+                                    "role": norm_role,
+                                    "rotated": False,
+                                    "reason": "status_recently_changed",
+                                    "pane_id": pane_id,
+                                    **metrics,
+                                }
+                        break
+                recheck_tx = self._read_agy_session_metrics(metrics.get("session_id"))
+                tx_active2, tx_reason2 = self._is_singleton_transcript_active(
+                    recheck_tx,
+                    now=time.time(),
+                    quiet_seconds=quiet_s,
+                )
+                if tx_active2:
+                    return {"role": norm_role, "rotated": False, "reason": tx_reason2, "pane_id": pane_id, **metrics}
 
-        result: dict[str, Any] = {
-            "role": norm_role,
-            "rotated": True,
-            "reason": effective_reason,
-            "workspace_id": ws_id,
-            "pane_id": pane_id,
-            "old_session_id": metrics.get("session_id"),
-            "context_tokens": metrics.get("context_tokens"),
-            "turns": metrics.get("turns"),
-            "age_seconds": metrics.get("age_seconds"),
-            "blocked": blocked,
-        }
-        if replayed_lanes:
-            result["replayed_lanes"] = replayed_lanes
-        self.ledger.record_event("hq_agent_rotated", result)
-        return result
+            if not self.dry_run and not self.herdr.pane_is_shell(pane_id):
+                if not self.herdr.stop_pane_agent(pane_id):
+                    return {"role": norm_role, "rotated": False, "reason": "stop_failed", "pane_id": pane_id, **metrics}
+
+            sessions = self._read_hq_sessions()
+            if norm_role in sessions:
+                del sessions[norm_role]
+                self._write_hq_sessions(sessions)
+            self._session_label_cache.pop(pane_id, None)
+            if not self.dry_run:
+                try:
+                    self.herdr.pane_set_label(pane_id, "factory.session", "")
+                except Exception:
+                    pass
+
+            hq_dir = self.ledger.db_path.parent
+            blocked = False
+            replayed_lanes: list[str] = []
+            if norm_role == "ceo":
+                settings_path = self._write_ceo_settings(hq_dir)
+                blocked, replayed_lanes = self._launch_ceo_in_pane(pane_id, settings_path, resume_session_id=None)
+            else:
+                settings_path = self._write_proactive_settings(hq_dir)
+                blocked = self._launch_proactive_in_pane(pane_id, settings_path, resume_session_id=None)
+
+            result: dict[str, Any] = {
+                "role": norm_role,
+                "rotated": True,
+                "reason": effective_reason,
+                "workspace_id": ws_id,
+                "pane_id": pane_id,
+                "old_session_id": metrics.get("session_id"),
+                "context_tokens": metrics.get("context_tokens"),
+                "turns": metrics.get("turns"),
+                "age_seconds": metrics.get("age_seconds"),
+                "blocked": blocked,
+            }
+            if replayed_lanes:
+                result["replayed_lanes"] = replayed_lanes
+            self.ledger.record_event("hq_agent_rotated", result)
+            return result
+        finally:
+            self.ledger.release_lock(lock_name, lock_holder)
 
     def rotate_hq(
         self,
@@ -7041,6 +7488,14 @@ class FactoryController:
         if proactive_cfg.enabled:
             target_roles.append("proactive")
 
+        fresh_agents: list[dict[str, Any]] = live_agents
+        try:
+            probed_agents = self.herdr.agent_list()
+            if isinstance(probed_agents, list):
+                fresh_agents = [a for a in probed_agents if isinstance(a, dict)]
+        except Exception:
+            fresh_agents = live_agents
+
         outcomes: list[dict[str, Any]] = []
         for role in target_roles:
             last_try = self._hq_rotate_last_attempt.get(role, 0.0)
@@ -7051,12 +7506,23 @@ class FactoryController:
                 force=False,
                 if_due=True,
                 reason="auto_threshold",
-                live_agents=live_agents,
+                live_agents=fresh_agents,
             )
             reason_str = str(res.get("reason") or "")
             if res.get("rotated") or (
-                reason_str not in ("not_due", "not_running", "context_tokens_unknown")
+                reason_str
+                not in (
+                    "not_due",
+                    "not_running",
+                    "context_tokens_unknown",
+                    "recent_prompt",
+                    "status_recently_changed",
+                    "transcript_running",
+                    "transcript_mid_tool_loop",
+                    "rotation_in_progress",
+                )
                 and not reason_str.startswith("context_tokens<")
+                and not reason_str.startswith("transcript_")
             ):
                 self._hq_rotate_last_attempt[role] = mono_now
             outcomes.append(res)
@@ -7079,9 +7545,17 @@ class FactoryController:
                 )
             except Exception:
                 pass
+            self.ledger.open_alert(
+                "Factory HQ CEO blocked on input",
+                body=detail or "CEO pane is blocked awaiting permission/input",
+                source="ceo_blocked",
+                sound="request",
+                dedupe_key="hq:ceo_blocked",
+            )
             self.ledger.record_event("ceo_blocked", {"pane_id": ceo_pane, "detail": detail})
         elif not ceo_blocked and self._ceo_blocked_notified:
             self._ceo_blocked_notified = False
+            self.ledger.resolve_alerts(dedupe_key="hq:ceo_blocked", source="ceo_blocked", resolved_by="ceo_unblocked")
             self.ledger.record_event("ceo_unblocked", {"pane_id": ceo_pane})
 
     def _handle_ceo_state_transitions(self, ceo_pane: str | None, ceo_status: str | None) -> None:
@@ -7121,6 +7595,7 @@ class FactoryController:
                     poll_cfg,
                     include_beads=False,
                     include_skills=False,
+                    include_tokens=False,
                     hc_binary=self.herdr.hc_binary,
                 )
             except Exception:
@@ -7396,17 +7871,61 @@ class FactoryController:
         if self.dry_run or not self.fleet_config.is_master():
             return []
         mono_now = time.monotonic()
-        if not force and self._fleet_last_poll > 0.0 and (mono_now - self._fleet_last_poll) < 20.0:
+
+        # Harvest any completed background fleet poll first so main thread never blocks.
+        harvested: list[RemoteHostSnapshot] | None = None
+        if not force:
+            with self._fleet_poll_lock:
+                if self._fleet_poll_result is not None:
+                    harvested = self._fleet_poll_result
+                    self._fleet_poll_result = None
+            if harvested is not None:
+                self._apply_fleet_snapshots(harvested, mono_now=mono_now)
+
+        poll_due = force or self._fleet_last_poll == 0.0 or (mono_now - self._fleet_last_poll) >= 20.0
+        if not poll_due:
             return self._fleet_snapshots
-        self._fleet_last_poll = mono_now
-        try:
-            snapshots = collect_fleet_snapshots(
-                self.fleet_config,
-                include_beads=False,
-                hc_binary=self.herdr.hc_binary,
-            )
-        except Exception:
-            return self._fleet_snapshots
+
+        if force or self._fleet_last_poll == 0.0:
+            self._fleet_last_poll = mono_now
+            try:
+                snapshots = collect_fleet_snapshots(
+                    self.fleet_config,
+                    include_beads=False,
+                    include_skills=False,
+                    include_tokens=False,
+                    hc_binary=self.herdr.hc_binary,
+                )
+            except Exception:
+                return self._fleet_snapshots
+            self._apply_fleet_snapshots(snapshots, mono_now=mono_now)
+            return snapshots
+
+        # Non-blocking periodic background poll when we already have initial snapshots.
+        if self._fleet_poll_thread is None or not self._fleet_poll_thread.is_alive():
+            self._fleet_last_poll = mono_now
+            cfg_copy = self.fleet_config
+            hc_bin = self.herdr.hc_binary
+
+            def _bg_poll() -> None:
+                try:
+                    snaps = collect_fleet_snapshots(
+                        cfg_copy,
+                        include_beads=False,
+                        include_skills=False,
+                        include_tokens=False,
+                        hc_binary=hc_bin,
+                    )
+                except Exception:
+                    return
+                with self._fleet_poll_lock:
+                    self._fleet_poll_result = snaps
+
+            self._fleet_poll_thread = threading.Thread(target=_bg_poll, daemon=True)
+            self._fleet_poll_thread.start()
+        return self._fleet_snapshots
+
+    def _apply_fleet_snapshots(self, snapshots: list[RemoteHostSnapshot], *, mono_now: float) -> None:
         self._fleet_snapshots = snapshots
         self._persist_master_fleet_discovery(snapshots)
         self._reconcile_remote_lane_alerts(snapshots)
@@ -7414,7 +7933,7 @@ class FactoryController:
             if not snap.ok:
                 continue
             has_active_worker_lanes = any(
-                ln.status not in ("DONE", "CLEANED", "CANCELLED") for ln in snap.lanes
+                ln.status not in ("DONE", "CLEANED", "CANCELLED", "HELD") for ln in snap.lanes
             )
             if (
                 snap.role == "worker"
@@ -7445,8 +7964,14 @@ class FactoryController:
                     if wake_key in self._relayed_fleet_wake_keys:
                         continue
                     relayed_to_master = bool(pkt.get("relayed_to_master"))
+                    relayed_at = pkt.get("relayed_at")
+                    relayed_before_epoch = (
+                        isinstance(relayed_at, (int, float))
+                        and self._last_ceo_session_epoch_ts > 0.0
+                        and float(relayed_at) < self._last_ceo_session_epoch_ts
+                    )
                     enriched = self._clean_ceo_packet(pkt, machine=snap.machine)
-                    if relayed_to_master:
+                    if relayed_to_master and not relayed_before_epoch:
                         self._record_fleet_ceo_wake(
                             wake_key,
                             machine=snap.machine,
@@ -7454,20 +7979,19 @@ class FactoryController:
                             relayed_to_master=True,
                         )
                         continue
-                    try:
-                        self._ignore_next_ceo_reply_clear = True
-                        self.herdr.agent_prompt(
-                            "ceo",
-                            f"FACTORY_EVENT {json.dumps(enriched, ensure_ascii=False, sort_keys=True)}",
-                            wait=False,
-                        )
+                    delivered, _detail = self._dispatch_or_queue_ceo_packet(
+                        enriched,
+                        lane_id=str(enriched.get("lane_id") or ""),
+                        machine=snap.machine,
+                        wake_key=wake_key,
+                        is_fleet=True,
+                    )
+                    if delivered:
                         self._record_fleet_ceo_wake(
                             wake_key,
                             machine=snap.machine,
                             packet=enriched,
                         )
-                    except Exception:
-                        pass
             for raw_delta in snap.pending_wiki_deltas:
                 try:
                     payload = raw_delta.get("payload") if isinstance(raw_delta.get("payload"), dict) else raw_delta
@@ -7492,7 +8016,6 @@ class FactoryController:
                     )
                 except Exception:
                     pass
-        return snapshots
 
     @staticmethod
     def _prereq_park_seconds() -> float:
@@ -7789,7 +8312,10 @@ class FactoryController:
         self._handle_ceo_state_transitions(ceo_pane, ceo_status)
         updated: list[LaneRecord] = []
         for lane in self.ledger.list_lanes(active_only=True):
-            updated.append(self.process_lane(lane, agent_statuses=statuses))
+            if lane.status == "HELD":
+                updated.append(self._maybe_auto_unhold_lane(lane))
+            else:
+                updated.append(self.process_lane(lane, agent_statuses=statuses))
         for lane in self.ledger.list_lanes(active_only=False):
             if lane.status == "DONE" and lane.stage == "done":
                 updated.append(self._process_done_cleanup(lane))
@@ -7802,6 +8328,10 @@ class FactoryController:
         if not self.dry_run:
             try:
                 self._flush_pending_ceo_session_replay(ceo_status)
+            except Exception:
+                pass
+            try:
+                self._flush_ceo_inbox(ceo_status)
             except Exception:
                 pass
         if not self.dry_run:
@@ -7986,6 +8516,7 @@ class FactoryController:
         self.ledger.finish_open_agent_tasks(lane.lane_id, status="completed", outcome="cleaned")
         self.ledger.update_lane(lane.lane_id, status="CLEANED", blocker_summary=None)
         self._resolve_lane_alerts(lane.lane_id, resolved_by="lane_cleaned")
+        self._drop_ceo_inbox_lane(lane.lane_id)
         try:
             self._publish_sidebar_stats()
         except Exception:
@@ -8038,11 +8569,151 @@ class FactoryController:
             lane_id=lane.lane_id,
         )
         self._resolve_lane_alerts(updated.lane_id, resolved_by="lane_cancelled")
+        self._drop_ceo_inbox_lane(updated.lane_id)
         try:
             self._publish_sidebar_stats()
         except Exception:
             pass
         return updated
+
+    def hold_lane(
+        self,
+        target: str,
+        *,
+        reason: str = "held_by_ceo",
+        wait_on_lane: str | None = None,
+        wait_on_alert: str | None = None,
+        hold_hours: float | None = None,
+    ) -> LaneRecord:
+        """Park a lane in HELD status so it is not replayed on CEO rotations and frees active capacity."""
+        lane = self.find_lane(target) or self.ledger.get_lane(target)
+        if lane is None:
+            raise KeyError(f"Unknown lane: {target}")
+        if lane.status in ("DONE", "CLEANED", "CANCELLED"):
+            raise RuntimeError(f"Cannot hold terminal lane {lane.lane_id} (status={lane.status})")
+        now = time.time()
+        meta = dict(lane.pipeline_meta or {})
+        hold_info: dict[str, Any] = {
+            "reason": reason,
+            "held_at": now,
+            "prev_status": lane.status,
+            "held_wake_key": lane.last_ceo_wake_key or "",
+        }
+        if wait_on_lane and str(wait_on_lane).strip():
+            hold_info["wait_on_lane"] = str(wait_on_lane).strip()
+        if wait_on_alert and str(wait_on_alert).strip():
+            hold_info["wait_on_alert"] = str(wait_on_alert).strip()
+        if hold_hours is not None and float(hold_hours) > 0:
+            hold_info["hold_until"] = now + float(hold_hours) * 3600.0
+        meta["hold"] = hold_info
+        summary = f"Held: {reason}"
+        if hold_info.get("wait_on_lane"):
+            summary += f" (waiting on {hold_info['wait_on_lane']})"
+        elif hold_info.get("wait_on_alert"):
+            summary += f" (waiting on {hold_info['wait_on_alert']})"
+        updated = self.ledger.update_lane(
+            lane.lane_id,
+            status="HELD",
+            blocker_summary=summary[:200],
+            pipeline_meta=meta,
+        )
+        self._drop_ceo_inbox_lane(updated.lane_id)
+        self.ledger.record_event("lane_held", {"lane_id": updated.lane_id, **hold_info}, lane_id=updated.lane_id)
+        try:
+            self._publish_sidebar_stats()
+        except Exception:
+            pass
+        return updated
+
+    def unhold_lane(
+        self,
+        target: str,
+        *,
+        reason: str = "unheld",
+        wake_ceo: bool = True,
+    ) -> LaneRecord:
+        """Release a HELD lane back to NEEDS_CEO (and optionally wake CEO immediately)."""
+        lane = self.find_lane(target) or self.ledger.get_lane(target)
+        if lane is None:
+            raise KeyError(f"Unknown lane: {target}")
+        if lane.status != "HELD":
+            return lane
+        meta = dict(lane.pipeline_meta or {})
+        prev_hold = meta.pop("hold", None)
+        updated = self.ledger.update_lane(
+            lane.lane_id,
+            status="NEEDS_CEO",
+            blocker_summary=f"Unheld: {reason}"[:200],
+            pipeline_meta=meta,
+            last_ceo_wake_key=None,
+        )
+        self.ledger.record_event(
+            "lane_unheld",
+            {"lane_id": updated.lane_id, "reason": reason, "prev_hold": prev_hold},
+            lane_id=updated.lane_id,
+        )
+        if wake_ceo:
+            fdir = Path(updated.worktree_path) / FACTORY_DIR_NAME
+            pkt: dict[str, Any] = {
+                "event": "BLOCKED",
+                "lane_id": updated.lane_id,
+                "stage": updated.stage,
+                "failure": f"unheld:{reason}",
+                "blocker_path": str(fdir / "blocker.json"),
+                "needs_human": False,
+            }
+            blocker_inline = self._compact_blocker_inline(read_json(fdir / "blocker.json"))
+            if blocker_inline:
+                pkt["blocker"] = blocker_inline
+            self._wake_ceo(updated, f"unheld:{updated.stage}:{int(time.time())}", pkt)
+            updated = self.ledger.get_lane(updated.lane_id) or updated
+        try:
+            self._publish_sidebar_stats()
+        except Exception:
+            pass
+        return updated
+
+    def _maybe_auto_unhold_lane(self, lane: LaneRecord) -> LaneRecord:
+        if lane.status != "HELD":
+            return lane
+        meta = lane.pipeline_meta if isinstance(lane.pipeline_meta, dict) else {}
+        hold_info = meta.get("hold") if isinstance(meta.get("hold"), dict) else {}
+        if not hold_info:
+            return lane
+        now = time.time()
+        trigger: str | None = None
+        wait_lane_ref = str(hold_info.get("wait_on_lane") or "").strip()
+        if wait_lane_ref:
+            dep = self.ledger.get_lane(wait_lane_ref) or self.find_lane(wait_lane_ref)
+            if dep is None:
+                for snap in self._fleet_snapshots:
+                    if not snap.ok:
+                        continue
+                    for rlane in snap.lanes:
+                        _, raw_id = split_machine_key(rlane.lane_id)
+                        if wait_lane_ref in (rlane.lane_id, raw_id, rlane.issue_id):
+                            dep = rlane
+                            break
+                    if dep is not None:
+                        break
+            if dep is not None and dep.status in ("DONE", "CLEANED", "CANCELLED"):
+                trigger = f"prereq_lane:{wait_lane_ref}:{dep.status}"
+        if trigger is None:
+            wait_alert_ref = str(hold_info.get("wait_on_alert") or "").strip()
+            if wait_alert_ref:
+                all_alerts = self.ledger.list_alerts(open_only=False)
+                for al in all_alerts:
+                    if al.alert_id == wait_alert_ref or al.dedupe_key == wait_alert_ref:
+                        if al.status != "open":
+                            trigger = f"alert_resolved:{wait_alert_ref}"
+                        break
+        if trigger is None:
+            hold_until = hold_info.get("hold_until")
+            if isinstance(hold_until, (int, float)) and hold_until > 0 and now >= float(hold_until):
+                trigger = "hold_expired"
+        if trigger is None:
+            return lane
+        return self.unhold_lane(lane.lane_id, reason=trigger, wake_ceo=True)
 
     @staticmethod
     def _clamp_board_line(line: str, width: int | None) -> str:

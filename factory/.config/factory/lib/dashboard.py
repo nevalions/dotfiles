@@ -97,6 +97,8 @@ def describe_lane_status(
         return LaneStatusMeta("failed", "Failed", "failed", "▲", "alert", "error", 0, "attention")
     if raw == "NEEDS_CEO":
         return LaneStatusMeta("needs_ceo", "Needs CEO", "ceo", "▲", "warn", "warn", 1, "waiting")
+    if raw == "HELD":
+        return LaneStatusMeta("held", "Held", "held", "⏸", "info", "muted", 2, "waiting")
     if raw == "WAIT_WIKI_LOCK":
         return LaneStatusMeta("wiki_wait", "Wiki wait", "wiki", "⏱", "warn", "warn", 1, "waiting")
     if raw in ("RUN", "RUNNING") and progress is not None and progress.is_stalled(now=ref_now):

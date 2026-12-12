@@ -1583,6 +1583,26 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_hold(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    lane = ctl.hold_lane(
+        args.lane,
+        reason=args.reason,
+        wait_on_lane=args.on_lane,
+        wait_on_alert=args.on_alert,
+        hold_hours=args.hours,
+    )
+    print(json.dumps(lane.to_dict(), indent=2))
+    return 0
+
+
+def cmd_unhold(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    lane = ctl.unhold_lane(args.lane, reason=args.reason, wake_ceo=not bool(args.no_wake))
+    print(json.dumps(lane.to_dict(), indent=2))
+    return 0
+
+
 def _run_report_view(
     args: argparse.Namespace,
     *,
@@ -1612,7 +1632,7 @@ def _run_report_view(
         remote_tokens: list[TokenUsageRecord] = []
         if fleet_cfg.is_master() and not getattr(args, "local", False):
             try:
-                for snap in collect_fleet_snapshots(fleet_cfg, include_beads=False):
+                for snap in collect_fleet_snapshots(fleet_cfg, include_beads=False, include_skills=False):
                     if snap.ok:
                         remote_lanes.extend(snap.lanes)
                         remote_tokens.extend(snap.token_usage)
@@ -2311,19 +2331,29 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     if action == "snapshot":
         ctl = _make_controller(args)
         herdr_agents: list[dict] | None = None
+        statuses: dict[str, str] = {}
         if ctl.herdr.is_inside_herdr():
             try:
                 herdr_agents = ctl.herdr.agent_list()
             except Exception:
                 herdr_agents = None
-        statuses, _ceo_blocked, _ceo_detail = _herdr_agent_snapshot(backend=getattr(args, "backend", None))
-        sync_incremental_tokens(
-            ctl.ledger,
-            calibration_log=DEFAULT_CALIBRATION_LOG,
-            agy_brain_dir=ctl.agy_brain_dir,
-            herdr_agents=herdr_agents,
-        )
-        if not bool(getattr(args, "no_skills", False)):
+            for agent in herdr_agents or ():
+                if not isinstance(agent, dict):
+                    continue
+                st = agent.get("agent_status") or agent.get("status")
+                if agent.get("pane_id") and st:
+                    statuses[str(agent["pane_id"])] = str(st)
+        include_tokens = not bool(getattr(args, "no_tokens", False))
+        include_skills = not bool(getattr(args, "no_skills", False))
+        active_only_lanes = bool(getattr(args, "active_only", False))
+        if include_tokens:
+            sync_incremental_tokens(
+                ctl.ledger,
+                calibration_log=DEFAULT_CALIBRATION_LOG,
+                agy_brain_dir=ctl.agy_brain_dir,
+                herdr_agents=herdr_agents,
+            )
+        if include_skills:
             sync_incremental_skills(
                 ctl.ledger,
                 agy_brain_dir=ctl.agy_brain_dir,
@@ -2336,7 +2366,9 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             agent_statuses=statuses,
             pending_ceo_packets=pending_packets,
             include_beads=not bool(args.no_beads),
-            include_skills=not bool(getattr(args, "no_skills", False)),
+            include_tokens=include_tokens,
+            include_skills=include_skills,
+            active_only_lanes=active_only_lanes,
             watch_running=is_watch_running(ctl.ledger.db_path),
             max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=cfg),
         )
@@ -2348,7 +2380,12 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         local_lanes = ledger.list_lanes(active_only=False)
         local_alerts = ledger.list_alerts(open_only=True)
         local_max_lanes = resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=cfg)
-        remote_snaps = collect_fleet_snapshots(cfg, include_beads=not bool(args.no_beads))
+        remote_snaps = collect_fleet_snapshots(
+            cfg,
+            include_beads=not bool(args.no_beads),
+            include_skills=False,
+            include_tokens=False,
+        )
         if args.json:
             print(
                 json.dumps(
@@ -3291,6 +3328,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_cancel.add_argument("--category", default="cancelled", help="Failure category")
     p_cancel.set_defaults(func=cmd_cancel)
 
+    p_hold = sub.add_parser("hold", help="Hold a lane waiting on an upstream prerequisite lane or human alert")
+    p_hold.add_argument("lane", help="Lane ID or issue ID")
+    p_hold.add_argument("--reason", default="held_by_ceo", help="Hold reason")
+    p_hold.add_argument("--on-lane", default=None, help="Auto-unhold when this prerequisite lane finishes/cancels")
+    p_hold.add_argument("--on-alert", default=None, help="Auto-unhold when this alert ID or dedupe key resolves")
+    p_hold.add_argument("--hours", type=float, default=None, help="Optional max hold duration in hours before auto-unhold")
+    p_hold.set_defaults(func=cmd_hold)
+
+    p_unhold = sub.add_parser("unhold", help="Release a HELD lane back to NEEDS_CEO")
+    p_unhold.add_argument("lane", help="Lane ID or issue ID")
+    p_unhold.add_argument("--reason", default="unheld_by_operator", help="Unhold reason")
+    p_unhold.add_argument("--no-wake", action="store_true", help="Do not immediately wake CEO on unhold")
+    p_unhold.set_defaults(func=cmd_unhold)
+
     p_exp = sub.add_parser("experiments", help="Inspect and report on A/B experiments")
     exp_sub = p_exp.add_subparsers(dest="exp_cmd", required=True)
     p_exp_list = exp_sub.add_parser("list", help="List configured experiments")
@@ -3482,6 +3533,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_sn.add_argument("--json", action="store_true", default=True)
     p_fl_sn.add_argument("--no-beads", action="store_true", help="Omit local beads scan")
     p_fl_sn.add_argument("--no-skills", action="store_true", help="Omit local skill telemetry")
+    p_fl_sn.add_argument("--no-tokens", action="store_true", help="Omit token usage telemetry")
+    p_fl_sn.add_argument("--active-only", action="store_true", help="Only include non-terminal lanes")
     p_fl_sn.add_argument("--config", default=None, help="Override path to fleet.json")
     p_fl_sn.set_defaults(func=cmd_fleet)
 

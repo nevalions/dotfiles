@@ -188,7 +188,7 @@ class RemoteHostSnapshot:
     skill_evaluations: list[SkillEvaluationRecord] = field(default_factory=list)
 
     def summary_dict(self) -> dict[str, Any]:
-        active_lanes = sum(1 for ln in self.lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
+        active_lanes = sum(1 for ln in self.lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED", "HELD"))
         blocked_lanes = sum(
             1
             for ln in self.lanes
@@ -910,6 +910,7 @@ def build_local_snapshot(
     include_beads: bool = True,
     include_tokens: bool = True,
     include_skills: bool = True,
+    active_only_lanes: bool = False,
     beads_repos: Sequence[Path] | None = None,
     auto_spawn_label: str = "auto-factory",
     labeled_reader: Callable[[str | Path, str], list[BeadIssue]] | None = None,
@@ -921,6 +922,8 @@ def build_local_snapshot(
     active_cfg = cfg or load_fleet_config()
     ref_now = time.time() if now is None else float(now)
     lanes = ledger.list_lanes(active_only=False)
+    if active_only_lanes:
+        lanes = [ln for ln in lanes if ln.status not in ("CLEANED", "CANCELLED")]
     releases = ledger.list_releases(active_only=False)
     open_alerts = ledger.list_alerts(open_only=True)
     recent_events = ledger.list_events(since=ref_now - 7 * 86400)[-40:]
@@ -1152,6 +1155,8 @@ def collect_fleet_snapshots(
     *,
     include_beads: bool = True,
     include_skills: bool = True,
+    include_tokens: bool = True,
+    active_only_lanes: bool = False,
     hc_binary: str = "hc",
     remote_factory_bin: str = "factory-ctl",
     machines_override: Sequence[FleetMachine] | None = None,
@@ -1172,6 +1177,23 @@ def collect_fleet_snapshots(
         snapshot_argv.append("--no-beads")
     if not include_skills:
         snapshot_argv.append("--no-skills")
+    if not include_tokens:
+        snapshot_argv.append("--no-tokens")
+    if active_only_lanes:
+        snapshot_argv.append("--active-only")
+
+    fallback_argv = [a for a in snapshot_argv if a not in ("--no-tokens", "--active-only")]
+
+    def _call_snapshot(machine_name: str, argv: list[str]) -> dict[str, Any]:
+        if fetch_fn is not None:
+            return fetch_fn(machine_name, argv, cfg.poll_timeout_s)
+        return run_remote_factory_json(
+            machine_name,
+            argv,
+            hc_binary=hc_binary,
+            remote_factory_bin=remote_factory_bin,
+            timeout_s=cfg.poll_timeout_s,
+        )
 
     def _poll_one(m: FleetMachine) -> RemoteHostSnapshot:
         if not m.connected:
@@ -1182,16 +1204,13 @@ def collect_fleet_snapshots(
                 error=m.why or m.state,
             )
         try:
-            if fetch_fn is not None:
-                payload = fetch_fn(m.name, snapshot_argv, cfg.poll_timeout_s)
-            else:
-                payload = run_remote_factory_json(
-                    m.name,
-                    snapshot_argv,
-                    hc_binary=hc_binary,
-                    remote_factory_bin=remote_factory_bin,
-                    timeout_s=cfg.poll_timeout_s,
-                )
+            try:
+                payload = _call_snapshot(m.name, snapshot_argv)
+            except Exception as exc:
+                if fallback_argv != snapshot_argv and "unrecognized arguments" in str(exc).lower():
+                    payload = _call_snapshot(m.name, fallback_argv)
+                else:
+                    raise
             return deserialize_remote_snapshot(m.name, payload, state=m.state)
         except Exception as exc:
             return RemoteHostSnapshot(
