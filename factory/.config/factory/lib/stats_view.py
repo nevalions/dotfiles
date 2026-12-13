@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence
 
 from .graphs import _clamp, _fmt_cost, _fmt_dur, _fmt_tokens, _hbar
-from .tui_kit import DashLine, Segment, clamp_segments, kpi_tiles, merge_columns, section_title, table
+from .tui_kit import DashLine, Segment, clamp_segments, kpi_tiles, merge_columns, page_header, section_title, summary_segments, table, toolbar
 
 CANONICAL_STAGES: tuple[str, ...] = ("plan", "implement", "review", "deliver", "closeout")
 TWO_COLUMN_MIN_WIDTH = 120
@@ -45,9 +45,16 @@ def _summary(report: Mapping[str, Any], width: int, since_label: str, group_by: 
     v = report.get("verdicts") or {}
     by_v = v.get("by_verdict") or {}
     repo = (report.get("filters") or {}).get("repo")
-    right = f"window {since_label} [w] · group {group_by} [b]" + (f" · repo {repo}" if repo else "")
     human = int(esc["human_escalations"])
-    lines: list[DashLine] = [section_title("PIPELINE STATS", width, right)]
+    head = summary_segments(
+        [
+            (f"{s['total_lanes']} lanes", "normal"),
+            (f"●{s['active_lanes']} active" if s["active_lanes"] else "", "header"),
+            (f"✓{_pct(s['completion_rate'])} done", _rate_style(s["completion_rate"])),
+        ]
+    )
+    chips = [("w", "window", since_label, since_label != "all"), ("b", "group", group_by, False)]
+    lines: list[DashLine] = [page_header("PIPELINE STATS", width, head), toolbar(chips, width, f"repo {repo}" if repo else "")]
     lines.extend(
         kpi_tiles(
             [

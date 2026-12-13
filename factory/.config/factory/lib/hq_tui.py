@@ -7,6 +7,7 @@ import curses
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
 import os
+import re
 from pathlib import Path
 import shutil
 import textwrap
@@ -88,6 +89,7 @@ from .skills_report import compute_skills_report, render_skills_segments
 from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_compact_kpis
 from .stats_view import render_stats_segments
 from .telemetry import DEFAULT_AGY_BRAIN_DIR
+from .tui_kit import empty_state, fact_grid, grid, page_header, summary_segments, toolbar
 
 TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config")
 TAB_KEYS: dict[str, str] = {
@@ -102,6 +104,18 @@ TAB_KEYS: dict[str, str] = {
     "8": "repos",
     "9": "config",
 }
+TAB_LABELS: dict[str, tuple[str, str, str]] = {
+    "dash": ("Dash", "Dash", "D"),
+    "beads": ("Beads", "Bds", "B"),
+    "stats": ("Stats", "Sts", "S"),
+    "lanes": ("Lanes", "Lns", "L"),
+    "graphs": ("Graphs", "Grf", "G"),
+    "releases": ("Releases", "Rel", "R"),
+    "skills": ("Skills", "Skl", "K"),
+    "decisions": ("Decisions", "Dec", "X"),
+    "repos": ("Repos", "Rps", "P"),
+    "config": ("Config", "Cfg", "C"),
+}
 REPO_FILTER_MODES: tuple[str, ...] = ("all", "enabled", "prioritized", "disabled")
 EVENT_FEED_WINDOW_SECONDS = 7 * 86400
 EVENT_FEED_LIMIT = 40
@@ -114,12 +128,15 @@ VALID_STYLES: frozenset[str] = frozenset(
         "header",
         "tab_active",
         "tab_inactive",
+        "tab_key",
+        "key",
         "selected",
         "muted",
         "detail",
         "accent",
         "error",
         "warn",
+        "ok",
         "divider",
     }
 )
@@ -233,6 +250,7 @@ class HqTuiState:
     skills_selected_index: int = 0
     skills_expanded: set[str] = field(default_factory=set)
     skills_scroll: int = 0
+    skills_follow_index: int = -1
     skills_sort_index: int = 0
     skills_source_filter: str = "all"
     skills_search_query: str = ""
@@ -281,6 +299,75 @@ def wrap_lines(text: str, width: int) -> list[str]:
     while out and out[-1] == "":
         out.pop()
     return out or ["(none)"]
+
+
+def _dl(line: Sequence[tuple[str, str]], style: str = "normal") -> RenderedLine:
+    """Wrap a tui_kit segmented line as a RenderedLine."""
+    segs = tuple(line)
+    return RenderedLine("".join(t for t, _ in segs), style, segs)
+
+
+def _ago(seconds: float | None) -> str:
+    """Format an elapsed duration as a compact `45s` / `5m` / `2h` / `3d` age."""
+    if seconds is None:
+        return "-"
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        return f"{total // 60}m"
+    if total < 86400:
+        return f"{total // 3600}h"
+    if total < 365 * 86400:
+        return f"{total // 86400}d"
+    return f"{total // (365 * 86400)}y"
+
+
+def _iso_age(ts: str, now: float) -> str:
+    raw = (ts or "").strip()
+    if not raw:
+        return "-"
+    try:
+        dt = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+    except ValueError:
+        return "-"
+    return _ago(now - dt.timestamp())
+
+
+def _keep_span_visible(scroll: int, span: tuple[int, int] | None, list_height: int, total: int) -> int:
+    """Clamp `scroll` so the selected `(start, end)` stream span stays inside the viewport."""
+    max_scroll = max(0, total - list_height)
+    scroll = max(0, min(scroll, max_scroll))
+    if span is not None:
+        sel_start, sel_end = span
+        if sel_start < scroll:
+            scroll = sel_start
+        elif sel_end >= scroll + list_height:
+            scroll = sel_end - list_height + 1 if (sel_end - sel_start + 1) <= list_height else sel_start
+        scroll = max(0, min(scroll, max_scroll))
+    return scroll
+
+
+def _range_label(first: int, last: int, total: int) -> str:
+    return f"{first}-{last} of {total}" if total else "0 of 0"
+
+
+BEAD_STATUS_STYLE: dict[str, str] = {
+    "blocked": "error",
+    "in_progress": "header",
+    "open": "normal",
+    "deferred": "muted",
+    "closed": "accent",
+}
+RELEASE_STATUS_GLYPH: dict[str, tuple[str, str]] = {
+    "await_deploy_approval": ("▲", "warn"),
+    "ci_failed": ("✗", "error"),
+    "deploy_failed": ("✗", "error"),
+    "rollout_failed": ("✗", "error"),
+    "deployed": ("✓", "accent"),
+    "ci_green": ("✓", "accent"),
+    "skipped": ("◌", "muted"),
+}
 
 
 def filter_beads(state: HqTuiState) -> list[BeadIssue]:
@@ -415,64 +502,72 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
     dec_badge = f"▲{pending_dec}" if pending_dec else ""
     all_repos = autospawn_repos_list(state, filtered=False)
     en_repos = sum(1 for r in all_repos if r.get("enabled"))
-    repos_badge = f"({en_repos}/{len(all_repos)})" if (all_repos and en_repos < len(all_repos)) else ""
-    if width >= 108:
-        labels = [
-            ("dash", f"[0] Dash{dash_badge}"),
-            ("beads", "[1] Beads"),
-            ("stats", "[2] Stats"),
-            ("lanes", "[3] Lanes"),
-            ("graphs", "[4] Graphs"),
-            ("releases", f"[5] Releases{rel_badge}"),
-            ("skills", "[6] Skills"),
-            ("decisions", f"[7] Dec{dec_badge}"),
-            ("repos", f"[8] Repos{repos_badge}"),
-            ("config", "[9] Cfg"),
-        ]
-    elif width >= 92:
-        labels = [
-            ("dash", f"[0] Dash{dash_badge}"),
-            ("beads", "[1] Bds"),
-            ("stats", "[2] Sts"),
-            ("lanes", "[3] Lns"),
-            ("graphs", "[4] Grp"),
-            ("releases", f"[5] Releases{rel_badge}"),
-            ("skills", "[6] Skl"),
-            ("decisions", f"[7] Dec{dec_badge}"),
-            ("repos", f"[8] Rp{repos_badge}"),
-            ("config", "[9] Cfg"),
-        ]
+    repos_badge = f"{en_repos}/{len(all_repos)}" if (all_repos and en_repos < len(all_repos)) else ""
+    rel_style = "error" if any(rel.status.endswith("_failed") for rel in state.releases) else "warn"
+    badges: dict[str, tuple[str, str]] = {
+        "dash": (dash_badge, "error" if alerts else "warn"),
+        "releases": (rel_badge.strip("()"), rel_style),
+        "decisions": (dec_badge, "error"),
+        "repos": (repos_badge, "muted"),
+    }
+
+    sync_segs: list[tuple[str, str]] = [("⟳ sync ", "accent")] if state.refresh_in_flight else []
+    clock = _format_refreshed_time(state.last_refreshed_at, tz)
+    right_segs: list[tuple[str, str]] = [*sync_segs, (clock, "muted")] if clock else sync_segs
+    right_len = sum(len(t) for t, _ in right_segs)
+
+    def build(label_tier: int, sep: str, gap: str) -> list[tuple[str, str]]:
+        segs: list[tuple[str, str]] = []
+        for idx, tab_id in enumerate(TABS):
+            key = str(idx)
+            badge, badge_style = badges.get(tab_id, ("", "normal"))
+            if idx and sep:
+                segs.append((sep, "divider"))
+            if state.active_tab == tab_id:
+                block = f" {key} {TAB_LABELS[tab_id][0]}"
+                if badge:
+                    block += f" {badge}"
+                segs.append((f"{block} ", "tab_active"))
+                continue
+            segs.append((f"{gap}{key}", "tab_key"))
+            segs.append((gap + TAB_LABELS[tab_id][label_tier], "tab_inactive"))
+            if badge:
+                segs.append((f"{gap}{badge}", badge_style))
+            segs.append((gap, "normal"))
+        return [s for s in segs if s[0]]
+
+    tiers = ((0, "│", " "), (0, "", " "), (1, "", " "), (1, " ", ""), (2, " ", ""), (2, "", ""))
+    left: list[tuple[str, str]] = []
+    for label_tier, sep, gap in tiers:
+        left = build(label_tier, sep, gap)
+        if sum(len(t) for t, _ in left) + right_len + 1 <= width:
+            break
+    left_len = sum(len(t) for t, _ in left)
+    if right_segs and left_len + right_len + 1 <= width:
+        segs = [*left, (" " * (width - left_len - right_len), "normal"), *right_segs]
     else:
-        labels = [
-            ("dash", f"[0]D{dash_badge}"),
-            ("beads", "[1]B"),
-            ("stats", "[2]S"),
-            ("lanes", "[3]L"),
-            ("graphs", "[4]G"),
-            ("releases", f"[5]R{rel_badge}"),
-            ("skills", "[6]K"),
-            ("decisions", f"[7]Dec{dec_badge}"),
-            ("repos", f"[8]Rp{repos_badge}"),
-            ("config", "[9]C"),
-        ]
-    parts: list[str] = []
-    compact_pad = width < 120
-    for tab_id, label in labels:
-        if state.active_tab == tab_id:
-            parts.append(f"*{label}*")
-        elif compact_pad:
-            parts.append(label)
+        segs = left
+    clamped = tuple(clamp_segments(tuple(segs), max(1, width)))
+    return RenderedLine("".join(t for t, _ in clamped), "header", clamped)
+
+
+def _hint_segments(hint: str, width: int) -> RenderedLine:
+    """Render a `key:label  key:label` footer hint with highlighted keys and muted labels."""
+    segs: list[tuple[str, str]] = []
+    for token in re.split(r"(\s+)", hint):
+        if not token:
+            continue
+        if token.isspace():
+            segs.append((token, "normal"))
+            continue
+        cut = token.find(":", 1)
+        if cut > 0:
+            segs.append((token[:cut], "key"))
+            segs.append((" " + token[cut + 1 :], "muted"))
         else:
-            parts.append(f" {label} ")
-    left = " ".join(parts)
-    sync_tag = " [sync]" if state.refresh_in_flight else ""
-    right = f"{_format_refreshed_time(state.last_refreshed_at, tz)}{sync_tag}"
-    if len(left) + len(right) + 2 <= width:
-        gap = width - len(left) - len(right)
-        text = left + (" " * gap) + right
-    else:
-        text = left
-    return RenderedLine(clamp_text(text, width), "header")
+            segs.append((token, "key"))
+    clamped = tuple(clamp_segments(tuple(segs), max(1, width)))
+    return RenderedLine("".join(t for t, _ in clamped), "muted", clamped)
 
 
 def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
@@ -565,7 +660,15 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
             hint = "j/k:nav d:decide Enter:detail s:sort f:flt R:repo /:find r:ref 0-7:tab q:quit"
         else:
             hint = "j/k d Enter s f R / r 0-7 q"
-    return RenderedLine(clamp_text(hint, width), "muted")
+    hint = re.sub(r"\b0-[678]\b", "0-9", hint)
+    return _hint_segments(hint, width)
+
+
+def _detail_text_block(label: str, text: str, width: int, style: str = "detail") -> list[RenderedLine]:
+    out = [RenderedLine(clamp_text(f"    {label}", width), "muted")]
+    for line in wrap_lines(text, max(10, width - 6)):
+        out.append(RenderedLine(clamp_text(f"      {line}", width), style))
+    return out
 
 
 def _build_bead_dropdown_lines(
@@ -576,142 +679,83 @@ def _build_bead_dropdown_lines(
     tz: tzinfo | None = None,
 ) -> list[RenderedLine]:
     key = bead_key(issue)
-    content_width = max(12, width - 4)
-    raw_entries: list[tuple[str, str]] = []
+    if key in state.detail_errors and key not in state.detail_cache:
+        return [RenderedLine(clamp_text(f"    Detail error: {state.detail_errors[key]}", width), "error")]
+    if key not in state.detail_cache:
+        return [RenderedLine(clamp_text("    Loading bead details…", width), "muted")]
 
-    if key in state.detail_loading and key not in state.detail_cache:
-        raw_entries.append(("Loading bead details...", "muted"))
-    elif key in state.detail_errors and key not in state.detail_cache:
-        raw_entries.append((f"Detail error: {state.detail_errors[key]}", "error"))
-    elif key in state.detail_cache:
-        detail = state.detail_cache[key]
-        raw_entries.append(
+    detail = state.detail_cache[key]
+    facts: list[tuple[str, str, str]] = [
+        ("Type", f"{detail.issue_type} · P{detail.priority} · {detail.status}", "detail"),
+        ("Owner", f"{detail.owner or '-'} · assignee {detail.assignee or '-'}", "detail"),
+        (
+            "Created",
+            f"{format_updated_date(detail.created_at, tz=tz)} · updated {format_updated_date(detail.updated_at, tz=tz)}",
+            "detail",
+        ),
+    ]
+    if detail.labels:
+        facts.append(("Labels", ", ".join(detail.labels), "detail"))
+    lane = match_lane_for_bead(issue, state.lanes)
+    if lane is not None:
+        facts.append(
             (
-                f"Type: {detail.issue_type} | Priority: P{detail.priority} | Status: {detail.status}",
-                "detail",
+                "Lane",
+                f"{lane.lane_id} · {lane.stage} · {lane.status} · {lane.builder_model} · R{lane.repair_rounds} · {lane.branch}",
+                "header",
             )
         )
-        raw_entries.append(
-            (
-                f"Owner: {detail.owner or '-'} | Assignee: {detail.assignee or '-'}",
-                "detail",
-            )
-        )
-        raw_entries.append(
-            (
-                f"Created: {format_updated_date(detail.created_at, tz=tz)} | Updated: {format_updated_date(detail.updated_at, tz=tz)}",
-                "detail",
-            )
-        )
-        if detail.labels:
-            raw_entries.append((f"Labels: {', '.join(detail.labels)}", "detail"))
+        if lane.blocker_summary:
+            facts.append(("Blocker", lane.blocker_summary, "error"))
+    if not (detail.dependencies or detail.dependents):
+        facts.append(("Deps", f"{detail.dependency_count} deps · {detail.dependent_count} dependents", "detail"))
 
-        lane = match_lane_for_bead(issue, state.lanes)
-        if lane is not None:
-            raw_entries.append(
-                (
-                    f"Factory Lane: {lane.lane_id} | stage={lane.stage} | status={lane.status} | model={lane.builder_model} | repairs={lane.repair_rounds} | branch={lane.branch}",
-                    "accent",
-                )
-            )
-            if lane.blocker_summary:
-                raw_entries.append((f"Lane Blocker: {lane.blocker_summary}", "error"))
-
-        raw_entries.append(("Description:", "header"))
-        for line in wrap_lines(detail.description, content_width - 2):
-            raw_entries.append((f"  {line}", "detail"))
-
-        if detail.notes.strip():
-            raw_entries.append(("Notes:", "header"))
-            for line in wrap_lines(detail.notes, content_width - 2):
-                raw_entries.append((f"  {line}", "detail"))
-
-        if detail.acceptance_criteria.strip():
-            raw_entries.append(("Acceptance Criteria:", "header"))
-            for line in wrap_lines(detail.acceptance_criteria, content_width - 2):
-                raw_entries.append((f"  {line}", "detail"))
-
-        if detail.design.strip():
-            raw_entries.append(("Design:", "header"))
-            for line in wrap_lines(detail.design, content_width - 2):
-                raw_entries.append((f"  {line}", "detail"))
-
-        if detail.dependencies or detail.dependents:
-            raw_entries.append(("Dependencies:", "header"))
-            for dep in detail.dependencies:
-                for line in wrap_lines(f"- {dep}", content_width - 2):
-                    raw_entries.append((f"  {line}", "detail"))
-            for dept in detail.dependents:
-                for line in wrap_lines(f"- dependent: {dept}", content_width - 2):
-                    raw_entries.append((f"  {line}", "detail"))
-        else:
-            raw_entries.append(
-                (
-                    f"Dependencies: deps={detail.dependency_count} dependents={detail.dependent_count}",
-                    "detail",
-                )
-            )
-    else:
-        raw_entries.append(("Loading bead details...", "muted"))
-
-    wrapped_entries: list[tuple[str, str]] = []
-    for text, style in raw_entries:
-        if len(text) <= content_width:
-            wrapped_entries.append((text, style))
-        else:
-            for part in wrap_lines(text, content_width):
-                wrapped_entries.append((part, style))
-
-    rendered: list[RenderedLine] = []
-    total = len(wrapped_entries)
-    for idx, (text, style) in enumerate(wrapped_entries):
-        guide = "  └ " if idx == total - 1 else "  │ "
-        rendered.append(RenderedLine(clamp_text(f"{guide}{text}", width), style))
-    return rendered
+    out = [_dl(ln) for ln in fact_grid(facts, width)]
+    out.extend(_detail_text_block("Description", detail.description, width))
+    for label, text in (("Notes", detail.notes), ("Acceptance", detail.acceptance_criteria), ("Design", detail.design)):
+        if text.strip():
+            out.extend(_detail_text_block(label, text, width))
+    if detail.dependencies or detail.dependents:
+        dep_lines = [f"- {dep}" for dep in detail.dependencies] + [f"- dependent: {d}" for d in detail.dependents]
+        out.extend(_detail_text_block("Dependencies", "\n".join(dep_lines), width))
+    return out
 
 
-def _format_bead_row(
+BEAD_COLUMNS = (
+    ("", 1, "<", 1),
+    ("REPO", 12, "<", 5),
+    ("ID", 14, "<", 2),
+    ("STATUS", 11, "<", 3),
+    ("P", 2, "<", 4),
+    ("LANE", 5, "<", 7),
+    ("UPDATED", 7, ">", 8),
+    ("CREATED", 7, ">", 6),
+    ("TITLE", 60, "<", 0),
+)
+
+
+def _bead_row_cells(
     issue: BeadIssue,
-    width: int,
     *,
     is_selected: bool,
     is_expanded: bool,
     linked_lane: LaneRecord | None,
-    tz: tzinfo | None = None,
-) -> RenderedLine:
-    marker = f"{'>' if is_selected else ' '}{'v' if is_expanded else ' '}"
-    prio_col = f"P{issue.priority}"[:2]
-    style = "selected" if is_selected else "normal"
-
-    if width >= 105:
-        repo_col = (issue.repo or "-")[:12]
-        id_col = (issue.id or "-")[:14]
-        status_col = (issue.status or "-")[:11]
-        created_col = format_iso_timestamp(issue.created_at, tz=tz, compact=False)[:16]
-        upd_col = format_iso_timestamp(issue.updated_at, tz=tz, compact=False)[:16]
-        lane_col = (f"{linked_lane.stage}" if linked_lane is not None else "-")[:9]
-        prefix = f"{marker} {repo_col:<12} {id_col:<14} {status_col:<11} {prio_col:<2} {created_col:<16} {upd_col:<16} {lane_col:<9} "
-        title_w = max(8, width - len(prefix))
-        title_col = issue.title.replace("\r", " ").replace("\n", " ")[:title_w]
-        line = prefix + title_col
-    elif width >= 72:
-        repo_col = (issue.repo or "-")[:10]
-        id_col = (issue.id or "-")[:13]
-        status_col = (issue.status or "-")[:11]
-        created_col = format_iso_timestamp(issue.created_at, tz=tz, compact=True)[:11]
-        lane_tag = f"[{linked_lane.stage}] " if linked_lane is not None else ""
-        prefix = f"{marker} {repo_col:<10} {id_col:<13} {status_col:<11} {prio_col:<2} {created_col:<11} "
-        title_w = max(8, width - len(prefix))
-        title_col = (lane_tag + issue.title.replace("\r", " ").replace("\n", " "))[:title_w]
-        line = prefix + title_col
-    else:
-        id_col = (issue.id or "-")[:14]
-        prefix = f"{marker} {id_col:<14} {prio_col:<2} "
-        title_w = max(4, width - len(prefix))
-        title_col = issue.title.replace("\r", " ").replace("\n", " ")[:title_w]
-        line = prefix + title_col
-
-    return RenderedLine(clamp_text(line, width), style)
+    now: float,
+) -> list[tuple[str, str]]:
+    marker = "▾" if is_expanded else ("›" if is_selected else " ")
+    status = issue.status or "-"
+    prio = f"P{issue.priority}"[:2]
+    return [
+        (marker, "header"),
+        (issue.repo or "-", "muted"),
+        (issue.id or "-", "normal"),
+        (status, BEAD_STATUS_STYLE.get(status, "normal")),
+        (prio, "warn" if issue.priority in (0, 1) else "muted"),
+        (STAGE_SHORT.get(linked_lane.stage, linked_lane.stage[:5]) if linked_lane is not None else "", "header"),
+        (_iso_age(issue.updated_at, now), "muted"),
+        (_iso_age(issue.created_at, now), "muted"),
+        (issue.title or "", "normal"),
+    ]
 
 
 def render_beads_view(
@@ -724,6 +768,7 @@ def render_beads_view(
     """Render the `Beads` tab body within `(width, height)`."""
     w = max(1, width)
     h = max(1, height)
+    now = time.time()
     snapshot = state.beads_snapshot
     all_issues: list[BeadIssue] = list(snapshot.get("issues") or [])
     visible = sync_beads_selection(state)
@@ -732,85 +777,76 @@ def render_beads_view(
     status_counts: dict[str, int] = dict(snapshot.get("status_counts") or {})
     errors: dict[str, str] = dict(snapshot.get("errors") or {})
 
-    breakdown = ", ".join(f"{k}:{v}" for k, v in sorted(status_counts.items())) if status_counts else "none"
-    filter_bits: list[str] = []
-    if state.status_filter:
-        filter_bits.append(f"status={state.status_filter}")
-    if state.repo_filter:
-        filter_bits.append(f"repo={state.repo_filter}")
-    if state.search_query:
-        filter_bits.append(f"q=/{state.search_query}/")
-    filter_str = f" | Filters: {', '.join(filter_bits)}" if filter_bits else ""
-
-    lines: list[RenderedLine] = [
-        RenderedLine(
-            clamp_text(
-                f"Beads: {len(visible)}/{len(all_issues)} open ({repos_with_beads}/{repos_scanned} repos) | {breakdown}{filter_str}",
-                w,
-            ),
-            "header",
-        )
+    open_label = f"{len(visible)}/{len(all_issues)} open" if len(visible) != len(all_issues) else f"{len(all_issues)} open"
+    summary = summary_segments(
+        [
+            (open_label, "normal"),
+            (f"{repos_with_beads}/{repos_scanned} repos", "muted"),
+            *[(f"{k} {v}", BEAD_STATUS_STYLE.get(k, "muted")) for k, v in sorted(status_counts.items())],
+        ]
+    )
+    lines: list[RenderedLine] = [_dl(page_header("BEADS", w, summary), "header")]
+    chips = [
+        ("f", "status", state.status_filter or "all", bool(state.status_filter)),
+        ("R", "repo", state.repo_filter or "all", bool(state.repo_filter)),
+        ("/", "search", state.search_query or "-", bool(state.search_query)),
     ]
+    if state.status_filter or state.repo_filter or state.search_query:
+        chips.append(("c", "clear", "", False))
+    toolbar_idx = len(lines)
+    lines.append(_dl(toolbar(chips, w), "muted"))
     if errors and h >= 6:
         err_summary = "; ".join(f"{repo}: {msg.splitlines()[0]}" for repo, msg in sorted(errors.items()))
-        lines.append(RenderedLine(clamp_text(f"Errors ({len(errors)}): {err_summary}", w), "error"))
+        lines.append(RenderedLine(clamp_text(f"  ✗ {len(errors)} repo error(s): {err_summary}", w), "error"))
 
-    if w >= 105:
-        col_hdr = f"   {'REPO':<12} {'ID':<14} {'STATUS':<11} {'P':<2} {'CREATED':<16} {'UPDATED':<16} {'LANE':<9} TITLE"
-    elif w >= 72:
-        col_hdr = f"   {'REPO':<10} {'ID':<13} {'STATUS':<11} {'P':<2} {'CREATED':<11} TITLE"
-    else:
-        col_hdr = f"   {'ID':<14} {'P':<2} TITLE"
-
-    lines.append(RenderedLine(clamp_text(col_hdr, w), "muted"))
-    lines.append(RenderedLine("-" * w, "divider"))
+    cells = [
+        _bead_row_cells(
+            issue,
+            is_selected=bead_key(issue) == state.selected_key,
+            is_expanded=bead_key(issue) in state.expanded_keys,
+            linked_lane=match_lane_for_bead(issue, state.lanes),
+            now=now,
+        )
+        for issue in visible
+    ]
+    header_line, row_lines = grid(BEAD_COLUMNS, cells, w, flex_min=28)
+    lines.append(_dl(header_line, "muted"))
 
     list_height = max(1, h - len(lines))
     if not visible:
-        empty_msg = "(no beads match active filters)" if all_issues else "(no open beads found)"
-        lines.append(RenderedLine(clamp_text(empty_msg, w), "muted"))
+        msg = "No beads match the active filters — press c to clear" if all_issues else "No open beads found — press r to refresh"
+        lines.append(_dl(empty_state(msg, w)))
         return lines[:h]
 
     stream: list[RenderedLine] = []
+    spans: list[tuple[int, int]] = []
     selected_span: tuple[int, int] | None = None
-    for issue in visible:
+    for issue, row_line in zip(visible, row_lines):
         key = bead_key(issue)
         is_selected = key == state.selected_key
-        is_expanded = key in state.expanded_keys
-        linked_lane = match_lane_for_bead(issue, state.lanes)
         start_idx = len(stream)
-        stream.append(
-            _format_bead_row(
-                issue,
-                w,
-                is_selected=is_selected,
-                is_expanded=is_expanded,
-                linked_lane=linked_lane,
-                tz=tz,
-            )
-        )
-        if is_expanded:
+        stream.append(_dl(row_line, "selected" if is_selected else "normal"))
+        if key in state.expanded_keys:
             stream.extend(_build_bead_dropdown_lines(state, issue, w, tz=tz))
-        end_idx = len(stream) - 1
+        spans.append((start_idx, len(stream) - 1))
         if is_selected:
-            selected_span = (start_idx, end_idx)
+            selected_span = spans[-1]
 
-    max_scroll = max(0, len(stream) - list_height)
-    scroll = max(0, min(state.beads_scroll, max_scroll))
-    if selected_span is not None:
-        sel_start, sel_end = selected_span
-        if sel_start < scroll:
-            scroll = sel_start
-        elif sel_end >= scroll + list_height:
-            if (sel_end - sel_start + 1) <= list_height:
-                scroll = sel_end - list_height + 1
-            else:
-                scroll = sel_start
-        scroll = max(0, min(scroll, max_scroll))
+    scroll = _keep_span_visible(state.beads_scroll, selected_span, list_height, len(stream))
     state.beads_scroll = scroll
-
+    vis = [i + 1 for i, (s, e) in enumerate(spans) if e >= scroll and s < scroll + list_height]
+    if vis:
+        lines[toolbar_idx] = _dl(toolbar(chips, w, _range_label(vis[0], vis[-1], len(visible))), "muted")
     lines.extend(stream[scroll : scroll + list_height])
     return lines[:h]
+
+
+def _loading_page(title: str, chips: Sequence[tuple[str, str, str, bool]], message: str, w: int, h: int) -> list[RenderedLine]:
+    return [
+        _dl(page_header(title, w), "header"),
+        _dl(toolbar(chips, w), "muted"),
+        _dl(empty_state(message, w)),
+    ][:h]
 
 
 def render_stats_view(state: HqTuiState, width: int, height: int) -> list[RenderedLine]:
@@ -821,11 +857,8 @@ def render_stats_view(state: HqTuiState, width: int, height: int) -> list[Render
     group_by = GROUP_BY_OPTIONS[state.group_by_index % len(GROUP_BY_OPTIONS)]
 
     if state.stats_report is None:
-        return [
-            RenderedLine(clamp_text(f"Pipeline Stats | Window: {since_label} [w] | Group: {group_by} [b]", w), "header"),
-            RenderedLine("-" * w, "divider"),
-            RenderedLine(clamp_text("Loading pipeline stats...", w), "muted"),
-        ][:h]
+        chips = [("w", "window", since_label, since_label != "all"), ("b", "group", group_by, False)]
+        return _loading_page("PIPELINE STATS", chips, "Loading pipeline stats… (press r to refresh)", w, h)
 
     body = [
         RenderedLine("".join(t for t, _ in ln), "normal", tuple(ln)) if ln else RenderedLine("", "normal")
@@ -850,11 +883,8 @@ def render_graphs_view(
     since_label = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
     repo_label = (state.stats_report.get("filters") or {}).get("repo") if state.stats_report is not None else None
     if state.stats_report is None:
-        return [
-            RenderedLine(clamp_text(f"Pipeline Graphs | Window: {since_label} [w]", w), "header"),
-            RenderedLine("-" * w, "divider"),
-            RenderedLine(clamp_text("Loading pipeline graphs...", w), "muted"),
-        ][:h]
+        chips = [("w", "window", since_label, since_label != "all")]
+        return _loading_page("PIPELINE GRAPHS", chips, "Loading pipeline graphs… (press r to refresh)", w, h)
 
     body = [
         RenderedLine("".join(t for t, _ in ln), "normal", tuple(ln)) if ln else RenderedLine("", "normal")
@@ -888,14 +918,11 @@ def render_skills_view(state: HqTuiState, width: int, height: int) -> list[Rende
     h = max(1, height)
     since_label = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
     if state.skills_report is None:
-        return [
-            RenderedLine(
-                clamp_text(f"Skills Telemetry | Window: {since_label} [w] | Source: {state.skills_source_filter} [f]", w),
-                "header",
-            ),
-            RenderedLine("-" * w, "divider"),
-            RenderedLine(clamp_text("Loading skills report (read-only)...", w), "muted"),
-        ][:h]
+        chips = [
+            ("w", "window", since_label, since_label != "all"),
+            ("f", "source", state.skills_source_filter, state.skills_source_filter != "all"),
+        ]
+        return _loading_page("SKILLS TELEMETRY & EVAL", chips, "Loading skills report (read-only)…", w, h)
 
     sort_by = SKILL_SORT_MODES[state.skills_sort_index % len(SKILL_SORT_MODES)]
     seg_lines, selectable = render_skills_segments(
@@ -906,19 +933,28 @@ def render_skills_view(state: HqTuiState, width: int, height: int) -> list[Rende
         sort_by=sort_by,
         source_filter=state.skills_source_filter,
         search_query=state.skills_search_query,
+        since_label=since_label,
     )
     if selectable:
         state.skills_selected_index = max(0, min(state.skills_selected_index, len(selectable) - 1))
     else:
         state.skills_selected_index = 0
 
-    body = [
-        RenderedLine("".join(t for t, _ in ln), "normal", tuple(ln)) if ln else RenderedLine("", "normal")
-        for ln in seg_lines
-    ]
-    max_scroll = max(0, len(body) - h)
-    scroll = max(0, min(state.skills_scroll, max_scroll))
+    body: list[RenderedLine] = []
+    selected_line: int | None = None
+    for ln in seg_lines:
+        if not ln:
+            body.append(RenderedLine("", "normal"))
+            continue
+        is_sel = all(st == "selected" for _, st in ln)
+        if is_sel:
+            selected_line = len(body)
+        body.append(RenderedLine("".join(t for t, _ in ln), "selected" if is_sel else "normal", tuple(ln)))
+    follow = selected_line is not None and state.skills_follow_index != state.skills_selected_index
+    span = (selected_line, selected_line) if follow and selected_line is not None else None
+    scroll = _keep_span_visible(state.skills_scroll, span, h, len(body))
     state.skills_scroll = scroll
+    state.skills_follow_index = state.skills_selected_index
     return body[scroll : scroll + h]
 
 
@@ -931,76 +967,52 @@ def _pane_glyphs_text(lane: LaneRecord, agent_statuses: Mapping[str, str] | None
     panes = lane_pane_statuses(lane, agent_statuses or {})
     if not panes:
         return (f"{lane.lane_count}p", "muted")
-    glyph_map = {"working": "●", "idle": "○", "blocked": "!", "done": "✓"}
+    glyph_map = {"working": "●", "idle": "◌", "blocked": "▲", "done": "✓"}
     glyphs = "".join(glyph_map.get(st, "?") for _role, st in panes)
-    style = "error" if "!" in glyphs else "accent" if "●" in glyphs else "muted"
+    style = "error" if "▲" in glyphs else "header" if "●" in glyphs else "muted"
     return (f"{glyphs}({lane.lane_count})" if len(glyphs) < 3 else glyphs, style)
 
 
-def _format_lane_row(
+LANE_COLUMNS = (
+    ("", 1, "<", 1),
+    ("LANE", 18, "<", 2),
+    ("STAGE", 5, "<", 3),
+    ("STATUS", 14, "<", 1),
+    ("PANES", 5, "<", 7),
+    ("MODEL", 14, "<", 9),
+    ("REP", 3, ">", 6),
+    ("UPDATED", 7, ">", 5),
+    ("ELAPSED", 7, ">", 8),
+    ("PROGRESS / BLOCKER", 80, "<", 0),
+)
+
+
+def _lane_row_cells(
     lane: LaneRecord,
-    width: int,
     *,
     is_selected: bool,
     is_expanded: bool,
     now_ts: float,
     progress: ProgressSnapshot | None = None,
     agent_statuses: Mapping[str, str] | None = None,
-    tz: tzinfo | None = None,
-) -> RenderedLine:
-    marker = f"{'>' if is_selected else ' '}{'v' if is_expanded else ' '}"
-    elapsed_s = int((lane.completed_at or now_ts) - lane.created_at)
-    mins, secs = divmod(max(0, elapsed_s), 60)
-    elapsed_col = f"{mins:02d}m{secs:02d}s"
+) -> list[tuple[str, str]]:
+    marker = "▾" if is_expanded else ("›" if is_selected else " ")
     meta = describe_lane_status(lane, progress=progress, agent_statuses=agent_statuses, now=now_ts)
-    status_label = f"{meta.icon} {meta.label}"
-    stage_lbl = STAGE_SHORT.get(lane.stage, lane.stage[:5])
     pane_txt, pane_style = _pane_glyphs_text(lane, agent_statuses)
-
-    if width >= 112:
-        blocker = (lane.blocker_summary or "").replace("\r", " ").replace("\n", " ")
-        if not blocker and progress is not None:
-            blocker = progress.compact_summary(max(8, width - 92), now=now_ts)
-        if not blocker:
-            blocker = lane.repo_name
-        created_col = format_epoch_timestamp(lane.created_at, tz=tz, compact=False)[:16]
-        segs: list[tuple[str, str]] = [
-            (f"{marker} {lane.lane_id[:17]:<17} ", "selected" if is_selected else "normal"),
-            (f"{stage_lbl:<5} ", "header"),
-            (f"{status_label[:14]:<14} ", meta.tui_style),
-            (f"{pane_txt[:5]:<5} ", pane_style),
-            (f"{lane.builder_model[:12]:<12} ", "muted"),
-            (f"R{lane.repair_rounds:<2} ", "muted"),
-            (f"{created_col:<16} {elapsed_col[:7]:<7} ", "muted"),
-            (blocker, meta.tui_style if lane.blocker_summary else "detail"),
-        ]
-    elif width >= 72:
-        created_col = format_epoch_timestamp(lane.created_at, tz=tz, compact=True)[:11]
-        tail = (
-            (lane.blocker_summary or "").replace("\r", " ").replace("\n", " ")
-            or (progress.compact_summary(max(8, width - 64), now=now_ts) if progress is not None else "")
-            or lane.builder_model
-        )
-        segs = [
-            (f"{marker} {lane.lane_id[:15]:<15} ", "selected" if is_selected else "normal"),
-            (f"{stage_lbl:<5} ", "header"),
-            (f"{status_label[:14]:<14} ", meta.tui_style),
-            (f"{pane_txt[:5]:<5} ", pane_style),
-            (f"R{lane.repair_rounds:<2} {created_col:<11} {elapsed_col[:7]:<7} ", "muted"),
-            (tail, meta.tui_style if lane.blocker_summary else "detail"),
-        ]
-    else:
-        segs = [
-            (f"{marker} {lane.lane_id[:16]:<16} ", "selected" if is_selected else "normal"),
-            (f"{stage_lbl:<5} ", "header"),
-            (f"{status_label[:13]:<13} ", meta.tui_style),
-            (f"R{lane.repair_rounds}", "muted"),
-        ]
-
-    if is_selected:
-        selected_segs = tuple((t, "selected") for t, _ in clamp_segments(segs, max(1, width)))
-        return RenderedLine("".join(t for t, _ in selected_segs), "selected", selected_segs)
-    return _seg_line(segs, width, meta.tui_style if meta.tui_style in ("error", "warn") else "normal")
+    blocker = (lane.blocker_summary or "").replace("\r", " ").replace("\n", " ")
+    tail = blocker or (progress.compact_summary(40, now=now_ts) if progress is not None else "") or lane.repo_name
+    return [
+        (marker, "header"),
+        (lane.lane_id, "normal"),
+        (STAGE_SHORT.get(lane.stage, lane.stage[:5]), "muted"),
+        (f"{meta.icon} {meta.label}", meta.tui_style),
+        (pane_txt, pane_style),
+        (lane.builder_model, "muted"),
+        (f"R{lane.repair_rounds}", "warn" if lane.repair_rounds >= 3 else "muted"),
+        (_ago(now_ts - (lane.updated_at or lane.created_at)), "muted"),
+        (_ago((lane.completed_at or now_ts) - lane.created_at), "muted"),
+        (tail, meta.tui_style if blocker else "detail"),
+    ]
 
 
 def _build_lane_dropdown_lines(
@@ -1012,102 +1024,86 @@ def _build_lane_dropdown_lines(
     now_ts: float | None = None,
 ) -> list[RenderedLine]:
     ref_now = time.time() if now_ts is None else now_ts
-    content_width = max(12, width - 4)
-    findings_str = (
-        ", ".join(f"{k}:{v}" for k, v in sorted(lane.finding_counts.items()))
-        if lane.finding_counts
-        else "none"
+    findings_str = ", ".join(f"{k}:{v}" for k, v in sorted(lane.finding_counts.items())) if lane.finding_counts else "none"
+    ts_val = (
+        f"{format_epoch_timestamp(lane.created_at, tz=tz, compact=False)} · "
+        f"updated {format_epoch_timestamp(lane.updated_at, tz=tz, compact=False)}"
     )
-    created_str = format_epoch_timestamp(lane.created_at, tz=tz, compact=False)
-    updated_str = format_epoch_timestamp(lane.updated_at, tz=tz, compact=False)
-    ts_line = f"Created: {created_str} | Updated: {updated_str}"
     if lane.completed_at:
-        ts_line += f" | Completed: {format_epoch_timestamp(lane.completed_at, tz=tz, compact=False)}"
+        ts_val += f" · completed {format_epoch_timestamp(lane.completed_at, tz=tz, compact=False)}"
     progress = state.lane_progress.get(lane.lane_id)
     if progress is None and _is_lane_active(lane) and not lane.machine:
         progress = resolve_lane_progress(lane.worktree_path, lane_id=lane.lane_id)
     meta = describe_lane_status(lane, progress=progress, agent_statuses=state.agent_statuses, now=ref_now)
-    entries: list[tuple[str, str]] = [
-        (f"Status: {meta.icon} {meta.label} ({lane.status}) | Stage: {lane.stage}", meta.tui_style),
-        (f"Lane: {lane.lane_id} | Issue: {lane.issue_id} | Repo: {lane.repo_name}", "detail"),
-        (ts_line, "detail"),
-        (f"Repo Root: {lane.repo_root}", "detail"),
-        (f"Worktree: {lane.worktree_path}", "detail"),
-        (f"Branch: {lane.branch} -> {lane.base_branch}", "detail"),
-        (
-            f"Delivery: {lane.delivery_mode} ({lane.delivery_style}) | Model: {lane.builder_model} | Panes: {lane.lane_count}",
-            "detail",
-        ),
-        (
-            f"Repairs: {lane.repair_rounds} | Findings: {findings_str} | Candidate: {lane.last_candidate_sha or '-'}",
-            "detail",
-        ),
+    facts: list[tuple[str, str, str]] = [
+        ("Status", f"{meta.icon} {meta.label} ({lane.status}) · stage {lane.stage}", meta.tui_style),
+        ("Lane", f"{lane.lane_id} · issue {lane.issue_id} · repo {lane.repo_name}", "detail"),
+        ("Created", ts_val, "detail"),
+        ("Repo root", lane.repo_root, "detail"),
+        ("Worktree", lane.worktree_path, "detail"),
+        ("Branch", f"{lane.branch} -> {lane.base_branch}", "detail"),
+        ("Delivery", f"{lane.delivery_mode} ({lane.delivery_style}) · model {lane.builder_model} · panes {lane.lane_count}", "detail"),
+        ("Repairs", f"{lane.repair_rounds} · findings {findings_str} · candidate {lane.last_candidate_sha or '-'}", "detail"),
     ]
     if lane.blocker_summary:
-        entries.append((f"Blocker: {lane.blocker_summary}", "error"))
+        facts.append(("Blocker", lane.blocker_summary, "error"))
 
+    sub_rows: list[tuple[str, str]] = []
     if progress is not None:
         age_lbl = _fmt_age(progress.age_seconds(now=ref_now))
         ttl_lbl = _fmt_age(progress.heartbeat_ttl_s)
         if progress.is_stalled(now=ref_now):
-            p_style = "warn"
-            p_state = f"STALLED ({age_lbl} > {ttl_lbl})"
+            p_style, p_state = "warn", f"STALLED ({age_lbl} > {ttl_lbl})"
         elif progress.is_failed:
-            p_style = "error"
-            p_state = f"FAILED ({progress.failed})"
+            p_style, p_state = "error", f"FAILED ({progress.failed})"
         elif progress.is_done:
-            p_style = "detail"
-            p_state = "DONE"
+            p_style, p_state = "accent", "DONE"
         else:
-            p_style = "accent"
-            p_state = f"RUNNING (hb {age_lbl} ago / TTL {ttl_lbl})"
-        cur_part = f" | Current: {progress.current_target} [{progress.phase}]" if progress.current_target else (f" | Phase: {progress.phase}" if progress.phase else "")
-        entries.append((f"Progress: {progress.count_label()} | {p_state}{cur_part}", p_style))
+            p_style, p_state = "header", f"RUNNING (hb {age_lbl} ago / TTL {ttl_lbl})"
+        cur_part = (
+            f" · current {progress.current_target} [{progress.phase}]"
+            if progress.current_target
+            else (f" · phase {progress.phase}" if progress.phase else "")
+        )
+        facts.append(("Progress", f"{progress.count_label()} · {p_state}{cur_part}", p_style))
         if progress.current_wave:
-            entries.append((f"  Wave: {progress.current_wave}", "detail"))
+            facts.append(("Wave", progress.current_wave, "detail"))
         if progress.log_path:
-            entries.append((f"  Log: {progress.log_path}", "muted"))
+            facts.append(("Log", progress.log_path, "muted"))
         if progress.items:
             important = [it for it in progress.items if it.get("state") in ("running", "failed")]
             done_items = [it for it in progress.items if it.get("state") not in ("running", "failed")]
-            shown = (done_items[-4:] + important)[-6:]
-            icon_map = {"done": "✓", "running": "▶", "failed": "✗", "pending": "·"}
-            for it in shown:
+            icon_map = {"done": "✓", "running": "●", "failed": "✗", "pending": "◌"}
+            for it in (done_items[-4:] + important)[-6:]:
                 st = str(it.get("state") or "running")
-                ic = icon_map.get(st, "·")
                 tag = "rebooted" if it.get("rebooted") else ("protected" if it.get("protected") else "")
-                extra = " | ".join(x for x in (tag, str(it.get("soak") or ""), str(it.get("io_settle") or ""), str(it.get("detail") or "")) if x)
-                row_txt = f"  {ic} {it.get('target', '-')} [{it.get('phase', '-')}]" + (f" — {extra}" if extra else "")
-                row_style = "error" if st == "failed" else ("accent" if st == "running" else "detail")
-                entries.append((row_txt, row_style))
+                extra = " · ".join(
+                    x for x in (tag, str(it.get("soak") or ""), str(it.get("io_settle") or ""), str(it.get("detail") or "")) if x
+                )
+                row_txt = f"{icon_map.get(st, '◌')} {it.get('target', '-')} [{it.get('phase', '-')}]" + (f" — {extra}" if extra else "")
+                sub_rows.append((row_txt, "error" if st == "failed" else ("header" if st == "running" else "detail")))
+
+    lw = min(12, max(len(lbl) for lbl, _, _ in [*facts, ("Events", "", "")]))
+    out = [_dl(ln) for ln in fact_grid(facts, width, label_w=lw)]
+    out.extend(RenderedLine(clamp_text(f"      {txt}", width), st) for txt, st in sub_rows)
 
     events = state.lane_events_cache.get(lane.lane_id)
     if lane.lane_id in state.lane_events_loading and events is None:
-        entries.append(("Recent Events: loading...", "muted"))
+        out.extend(_dl(ln) for ln in fact_grid([("Events", "loading…", "muted")], width, label_w=lw))
     elif events:
-        entries.append(("Recent Events:", "header"))
+        out.extend(_dl(ln) for ln in fact_grid([("Events", f"{min(5, len(events))} most recent", "muted")], width, label_w=lw))
         for ev in list(reversed(events))[:5]:
             dt = datetime.fromtimestamp(ev.created_at, tz=tz) if tz is not None else datetime.fromtimestamp(ev.created_at)
-            ts_str = dt.strftime("%H:%M:%S")
             payload_str = ", ".join(f"{k}={v}" for k, v in sorted(ev.payload.items()))
-            entries.append((f"  {ts_str} {ev.kind}: {payload_str}" if payload_str else f"  {ts_str} {ev.kind}", "detail"))
+            segs = (
+                (f"      {dt.strftime('%H:%M:%S')} ", "muted"),
+                (ev.kind, "header"),
+                (f"  {payload_str}" if payload_str else "", "detail"),
+            )
+            out.append(_dl(clamp_segments(segs, width)))
     else:
-        entries.append(("Recent Events: (none)", "muted"))
-
-    wrapped_entries: list[tuple[str, str]] = []
-    for text, style in entries:
-        if len(text) <= content_width:
-            wrapped_entries.append((text, style))
-        else:
-            for part in wrap_lines(text, content_width):
-                wrapped_entries.append((part, style))
-
-    rendered: list[RenderedLine] = []
-    total = len(wrapped_entries)
-    for idx, (text, style) in enumerate(wrapped_entries):
-        guide = "  └ " if idx == total - 1 else "  │ "
-        rendered.append(RenderedLine(clamp_text(f"{guide}{text}", width), style))
-    return rendered
+        out.extend(_dl(ln) for ln in fact_grid([("Events", "none recorded", "muted")], width, label_w=lw))
+    return out
 
 
 def render_lanes_view(
@@ -1128,118 +1124,102 @@ def render_lanes_view(
         agent_statuses=state.agent_statuses,
         now=now_ts,
     )
+    done_n = max(0, summary["done"] - summary["ready"])
+    head_summary = summary_segments(
+        [
+            (f"{summary['active']}/{state.max_lanes} active", "normal"),
+            (f"▲{summary['attention']} needs you" if summary["attention"] else "", "error"),
+            (f"◌{summary['waiting']} waiting" if summary["waiting"] else "", "warn"),
+            (f"●{summary['working']} working" if summary["working"] else "", "header"),
+            (f"◌{summary['idle']} idle" if summary["idle"] else "", "normal"),
+            (f"⏸{summary['held']} held" if summary.get("held") else "", "warn"),
+            (f"✓{summary['ready']} ready" if summary["ready"] else "", "accent"),
+            (f"{done_n} done" if done_n else "", "muted"),
+        ]
+    )
+    lines: list[RenderedLine] = [_dl(page_header("LANES", w, head_summary), "header")]
+
+    sort_mode = LANE_SORT_MODES[state.lanes_sort_index % len(LANE_SORT_MODES)]
+    filter_mode = state.lanes_filter if state.lanes_filter in LANE_FILTER_MODES else "all"
+    chips = [
+        ("f", "filter", filter_mode, filter_mode != "all"),
+        ("s", "sort", sort_mode, sort_mode != LANE_SORT_MODES[0]),
+        ("R", "repo", state.lanes_repo_filter or "all", bool(state.lanes_repo_filter)),
+        ("/", "search", state.lanes_search_query or "-", bool(state.lanes_search_query)),
+    ]
+    if filter_mode != "all" or state.lanes_repo_filter or state.lanes_search_query:
+        chips.append(("c", "clear", "", False))
+    toolbar_idx = len(lines)
+    lines.append(_dl(toolbar(chips, w, _range_label(1 if lanes else 0, len(lanes), len(lanes))), "muted"))
+
+    occ = summary["stage_occupancy"]
+    info_segs: list[tuple[str, str]] = [(" ", "normal")]
+    for idx, st in enumerate(PIPELINE_STAGES):
+        cnt = occ.get(st, 0)
+        info_segs.append(((" · " if idx else ""), "muted"))
+        info_segs.append((f"{STAGE_SHORT[st]} {cnt}", "header" if cnt else "muted"))
     wiki_holder = state.wiki_lock["holder"] if state.wiki_lock else "free"
-    wiki_q_str = ""
+    info_segs.extend([("   wiki ", "muted"), (str(wiki_holder), "warn" if state.wiki_lock else "normal")])
     if state.wiki_queue:
         q_pend = int(state.wiki_queue.get("pending") or 0) + int(state.wiki_queue.get("pending_relay") or 0)
         q_fail = int(state.wiki_queue.get("failed") or 0)
         if q_pend > 0 or q_fail > 0:
-            wiki_q_str = f" | WikiQ: {q_pend}p/{q_fail}f"
-    active_gates = ", ".join(k for k, v in sorted(state.active_gates.items()) if v) or "none"
+            info_segs.append((f" q {q_pend}p/{q_fail}f", "error" if q_fail else "warn"))
+    gates_on = [k for k, v in sorted(state.active_gates.items()) if v]
+    info_segs.extend([("   jev ", "muted"), (", ".join(gates_on) or "none", "accent" if gates_on else "muted")])
+    if h >= 8:
+        lines.append(_seg_line(info_segs, w, "muted"))
 
-    hdr1_segs: list[tuple[str, str]] = [
-        (f"WORKDAY AGENT FACTORY ({summary['active']}/{state.max_lanes} active) ", "header"),
-        (f"▲{summary['attention']} attn ", "error" if summary["attention"] else "muted"),
-        (f"⏱{summary['waiting']} wait ", "warn" if summary["waiting"] else "muted"),
-        (f"●{summary['working']} work ", "accent" if summary["working"] else "muted"),
-        (f"○{summary['idle']} idle ", "header" if summary["idle"] else "muted"),
-        (f"✓{summary['ready']} ready ", "accent" if summary["ready"] else "muted"),
-        (f"·{max(0, summary['done'] - summary['ready'])} done", "muted"),
-        (f" | Wiki: {wiki_holder}{wiki_q_str} | Jev: {active_gates}", "muted"),
-    ]
-    lines: list[RenderedLine] = [_seg_line(hdr1_segs, w, "header")]
+    if state.lanes_show_kpis and state.stats_report is not None and h >= 10:
+        lines.append(RenderedLine(clamp_text(" " + render_compact_kpis(state.stats_report), w), "muted"))
 
-    occ = summary["stage_occupancy"]
-    occ_txt = " · ".join(f"{STAGE_SHORT[st]} {occ.get(st, 0)}" for st in PIPELINE_STAGES)
-    sort_mode = LANE_SORT_MODES[state.lanes_sort_index % len(LANE_SORT_MODES)]
-    filter_mode = state.lanes_filter if state.lanes_filter in LANE_FILTER_MODES else "all"
-    repo_tag = f" | Repo:{state.lanes_repo_filter} [R]" if state.lanes_repo_filter else ""
-    search_tag = f" | /{state.lanes_search_query}" if state.lanes_search_query else ""
-
-    def _hdr2_line(range_txt: str) -> RenderedLine:
-        segs: list[tuple[str, str]] = [
-            (f" {occ_txt}", "muted"),
-            (f" | Filter:{filter_mode} [f]", "accent" if filter_mode != "all" else "muted"),
-            (f" | Sort:{sort_mode} [s]", "header"),
-        ]
-        if repo_tag:
-            segs.append((repo_tag, "accent"))
-        if search_tag:
-            segs.append((search_tag, "accent"))
-        segs.append((f" | {range_txt}", "muted"))
-        return _seg_line(segs, w, "muted")
-
-    lines.append(_hdr2_line(f"0/0" if not lanes else f"1-{len(lanes)}/{len(lanes)}"))
-
-    if state.lanes_show_kpis and state.stats_report is not None and h >= 8:
-        lines.append(RenderedLine(clamp_text(render_compact_kpis(state.stats_report), w), "muted"))
-
-    if w >= 112:
-        col_hdr = f"   {'LANE':<17} {'STAGE':<5} {'STATUS':<14} {'PANES':<5} {'MODEL':<12} {'REP':<3} {'CREATED':<16} {'ELAPSED':<7} PROGRESS / BLOCKER"
-    elif w >= 72:
-        col_hdr = f"   {'LANE':<15} {'STAGE':<5} {'STATUS':<14} {'PANES':<5} {'REP':<3} {'CREATED':<11} {'ELAPSED':<7} BLOCKER"
-    else:
-        col_hdr = f"   {'LANE':<16} {'STAGE':<5} {'STATUS':<13} REP"
-
-    lines.append(RenderedLine(clamp_text(col_hdr, w), "muted"))
-    lines.append(RenderedLine("-" * w, "divider"))
+    progress_map: dict[str, ProgressSnapshot | None] = {}
+    cells: list[list[tuple[str, str]]] = []
+    for ln in lanes:
+        ln_prog = state.lane_progress.get(ln.lane_id)
+        if ln_prog is None and _is_lane_active(ln) and not ln.machine:
+            ln_prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
+        progress_map[ln.lane_id] = ln_prog
+        cells.append(
+            _lane_row_cells(
+                ln,
+                is_selected=ln.lane_id == state.selected_lane_id,
+                is_expanded=ln.lane_id in state.expanded_lanes,
+                now_ts=now_ts,
+                progress=ln_prog,
+                agent_statuses=state.agent_statuses,
+            )
+        )
+    header_line, row_lines = grid(LANE_COLUMNS, cells, w, flex_min=30 if w >= 100 else 20)
+    lines.append(_dl(header_line, "muted"))
 
     list_height = max(1, h - len(lines))
     if not state.lanes:
-        lines.append(RenderedLine(clamp_text("(no factory lanes recorded)", w), "muted"))
+        lines.append(_dl(empty_state("No factory lanes recorded yet — factory-ctl spawn --new \"<title>\" starts one", w)))
         return lines[:h]
     if not lanes:
-        lines.append(RenderedLine(clamp_text(f"(no lanes match filter={filter_mode} — press c to clear)", w), "muted"))
+        lines.append(_dl(empty_state(f"No lanes match filter {filter_mode} — press c to clear", w)))
         return lines[:h]
 
     stream: list[RenderedLine] = []
     lane_spans: list[tuple[int, int]] = []
     selected_span: tuple[int, int] | None = None
-    for ln in lanes:
+    for ln, row_line in zip(lanes, row_lines):
         is_selected = ln.lane_id == state.selected_lane_id
-        is_expanded = ln.lane_id in state.expanded_lanes
         start_idx = len(stream)
-        ln_prog = state.lane_progress.get(ln.lane_id)
-        if ln_prog is None and _is_lane_active(ln) and not ln.machine:
-            ln_prog = resolve_lane_progress(ln.worktree_path, lane_id=ln.lane_id)
-        stream.append(
-            _format_lane_row(
-                ln,
-                w,
-                is_selected=is_selected,
-                is_expanded=is_expanded,
-                now_ts=now_ts,
-                progress=ln_prog,
-                agent_statuses=state.agent_statuses,
-                tz=tz,
-            )
-        )
-        if is_expanded:
+        row_style = "selected" if is_selected else "normal"
+        stream.append(_dl(row_line, row_style))
+        if ln.lane_id in state.expanded_lanes:
             stream.extend(_build_lane_dropdown_lines(state, ln, w, tz=tz, now_ts=now_ts))
-        end_idx = len(stream) - 1
-        lane_spans.append((start_idx, end_idx))
+        lane_spans.append((start_idx, len(stream) - 1))
         if is_selected:
-            selected_span = (start_idx, end_idx)
+            selected_span = lane_spans[-1]
 
-    max_scroll = max(0, len(stream) - list_height)
-    scroll = max(0, min(state.lanes_scroll, max_scroll))
-    if selected_span is not None:
-        sel_start, sel_end = selected_span
-        if sel_start < scroll:
-            scroll = sel_start
-        elif sel_end >= scroll + list_height:
-            if (sel_end - sel_start + 1) <= list_height:
-                scroll = sel_end - list_height + 1
-            else:
-                scroll = sel_start
-        scroll = max(0, min(scroll, max_scroll))
+    scroll = _keep_span_visible(state.lanes_scroll, selected_span, list_height, len(stream))
     state.lanes_scroll = scroll
-
-    vis_end_line = scroll + list_height
-    vis_indices = [idx + 1 for idx, (s_i, e_i) in enumerate(lane_spans) if e_i >= scroll and s_i < vis_end_line]
+    vis_indices = [idx + 1 for idx, (s_i, e_i) in enumerate(lane_spans) if e_i >= scroll and s_i < scroll + list_height]
     if vis_indices:
-        lines[1] = _hdr2_line(f"{vis_indices[0]}-{vis_indices[-1]}/{len(lanes)}")
-
+        lines[toolbar_idx] = _dl(toolbar(chips, w, _range_label(vis_indices[0], vis_indices[-1], len(lanes))), "muted")
     lines.extend(stream[scroll : scroll + list_height])
     return lines[:h]
 
@@ -1270,56 +1250,64 @@ def _move_releases_cursor(state: HqTuiState, delta: int | None, *, to_end: bool 
 
 
 def _build_release_dropdown_lines(rel: ReleaseRecord, width: int) -> list[RenderedLine]:
-    indent = "    "
-    inner_w = max(8, width - len(indent))
-    out: list[RenderedLine] = []
-    out.append(
-        RenderedLine(
-            clamp_text(f"{indent}Commit: {rel.commit_sha[:12]} ({rel.base_branch}) | Tag: {rel.tag or '-'} | CI: {rel.ci_state}", width),
-            "detail",
-        )
-    )
+    facts: list[tuple[str, str, str]] = [
+        ("Release", f"{rel.release_id} · {rel.repo_slug}", "detail"),
+        ("Commit", f"{rel.commit_sha[:12]} ({rel.base_branch}) · tag {rel.tag or '-'} · CI {rel.ci_state}", "detail"),
+    ]
     if rel.pr_url:
-        out.append(RenderedLine(clamp_text(f"{indent}PR: {rel.pr_url}", width), "detail"))
+        facts.append(("PR", rel.pr_url, "detail"))
     if rel.stages:
         stage_parts = []
         for idx, st in enumerate(rel.stages):
-            mark = ">" if idx == rel.current_stage_idx else ("✓" if idx < rel.current_stage_idx else " ")
-            stage_parts.append(f"{mark}{st.get('name', '?')}({st.get('cluster', 'bay')})")
-        out.append(RenderedLine(clamp_text(f"{indent}Stages: {' -> '.join(stage_parts)}", width), "detail"))
+            mark = "●" if idx == rel.current_stage_idx else ("✓" if idx < rel.current_stage_idx else "◌")
+            stage_parts.append(f"{mark} {st.get('name', '?')} ({st.get('cluster', 'bay')})")
+        facts.append(("Stages", " → ".join(stage_parts), "detail"))
     if rel.risk_flags:
-        out.append(
-            RenderedLine(
-                clamp_text(f"{indent}Risk flags: {', '.join(rel.risk_flags)}", width),
-                "warn",
-            )
-        )
+        facts.append(("Risk flags", ", ".join(rel.risk_flags), "warn"))
     if rel.kube_pr_url:
-        out.append(RenderedLine(clamp_text(f"{indent}kube-lvl47 PR: {rel.kube_pr_url}", width), "detail"))
+        facts.append(("kube PR", rel.kube_pr_url, "detail"))
     if rel.rollout_detail:
-        for wrapped in textwrap.wrap(f"Detail: {rel.rollout_detail}", width=inner_w) or [""]:
-            out.append(RenderedLine(clamp_text(f"{indent}{wrapped}", width), "detail"))
+        facts.append(("Detail", rel.rollout_detail, "detail"))
     if rel.error_summary:
-        for wrapped in textwrap.wrap(f"Error: {rel.error_summary}", width=inner_w) or [""]:
-            out.append(RenderedLine(clamp_text(f"{indent}{wrapped}", width), "error"))
+        facts.append(("Error", rel.error_summary, "error"))
     if rel.rollback_cmd and rel.status in ("rollout_failed", "deploy_failed"):
-        for wrapped in textwrap.wrap(f"Rollback: {rel.rollback_cmd}", width=inner_w) or [""]:
-            out.append(RenderedLine(clamp_text(f"{indent}{wrapped}", width), "warn"))
+        facts.append(("Rollback", rel.rollback_cmd, "warn"))
     if rel.status == "await_deploy_approval":
-        out.append(
-            RenderedLine(
-                clamp_text(f"{indent}Action: press [d] to deploy via bump-image.sh or [s] to skip", width),
-                "accent",
-            )
-        )
+        facts.append(("Action", "press d to deploy via bump-image.sh · s to skip", "accent"))
     elif rel.status in ("ci_failed", "deploy_failed", "rollout_failed"):
-        out.append(
-            RenderedLine(
-                clamp_text(f"{indent}Action: press [c] to recheck or [d] to retry deploy / [s] to skip", width),
-                "accent",
-            )
-        )
-    return out
+        facts.append(("Action", "press c to recheck · d to retry deploy · s to skip", "accent"))
+    return [_dl(ln) for ln in fact_grid(facts, width)]
+
+
+RELEASE_COLUMNS = (
+    ("", 1, "<", 1),
+    ("RELEASE", 18, "<", 6),
+    ("REPO", 14, "<", 2),
+    ("TAG", 10, "<", 3),
+    ("STATUS", 23, "<", 1),
+    ("STAGE", 14, "<", 5),
+    ("UPD", 4, ">", 7),
+    ("DETAIL", 80, "<", 0),
+)
+
+
+def _release_row_cells(rel: ReleaseRecord, *, is_selected: bool, is_expanded: bool, now: float) -> list[tuple[str, str]]:
+    marker = "▾" if is_expanded else ("›" if is_selected else " ")
+    glyph, st_style = RELEASE_STATUS_GLYPH.get(rel.status, ("●", "header"))
+    st = rel.current_stage
+    stg_s = f"{st.get('name', '?')} {rel.current_stage_idx + 1}/{len(rel.stages)}" if st and rel.stages else "-"
+    risk_s = f"!{','.join(rel.risk_flags)} " if rel.risk_flags and rel.status == "await_deploy_approval" else ""
+    detail_s = (rel.error_summary or rel.rollout_detail or "").replace("\n", " ")
+    return [
+        (marker, "header"),
+        (rel.release_id, "muted"),
+        (rel.repo_name, "normal"),
+        (rel.tag or rel.commit_sha[:8], "normal"),
+        (f"{glyph} {rel.status}", st_style),
+        (stg_s, "muted"),
+        (_ago(now - (rel.updated_at or rel.created_at)), "muted"),
+        (f"{risk_s}{detail_s}", "warn" if risk_s else ("error" if rel.error_summary else "detail")),
+    ]
 
 
 def render_releases_view(
@@ -1332,74 +1320,52 @@ def render_releases_view(
     """Render the Releases tab (post-merge CI, deploy approvals, rollout verification)."""
     w = max(1, width)
     h = max(1, height)
+    now = time.time()
     rels = sync_releases_selection(state)
     await_cnt = sum(1 for r in rels if r.status == "await_deploy_approval")
     fail_cnt = sum(1 for r in rels if r.status in ("ci_failed", "deploy_failed", "rollout_failed"))
     active_cnt = sum(1 for r in rels if r.status not in ("ci_green", "deployed", "skipped"))
-    hdr = f"Releases: {len(rels)} total | {active_cnt} active | {await_cnt} awaiting deploy | {fail_cnt} failed"
-    lines: list[RenderedLine] = [
-        RenderedLine(clamp_text(hdr, w), "accent" if (await_cnt or fail_cnt) else "header"),
-        RenderedLine("-" * w, "divider"),
-    ]
-    list_height = max(1, h - len(lines))
+    done_cnt = sum(1 for r in rels if r.status in ("ci_green", "deployed"))
+    head_summary = summary_segments(
+        [
+            (f"{len(rels)} total", "normal"),
+            (f"●{active_cnt} active" if active_cnt else "", "header"),
+            (f"▲{await_cnt} awaiting deploy" if await_cnt else "", "warn"),
+            (f"✗{fail_cnt} failed" if fail_cnt else "", "error"),
+            (f"✓{done_cnt} done" if done_cnt else "", "accent"),
+        ]
+    )
+    lines: list[RenderedLine] = [_dl(page_header("RELEASES", w, head_summary), "header")]
     if not rels:
-        lines.append(RenderedLine(clamp_text("(no tracked releases yet — factory-ctl release track <repo>)", w), "muted"))
+        lines.append(_dl(empty_state("No tracked releases yet — factory-ctl release track <repo> starts one", w)))
         return lines[:h]
+
+    cells = [
+        _release_row_cells(
+            rel,
+            is_selected=rel.release_id == state.selected_release_id,
+            is_expanded=rel.release_id in state.expanded_releases,
+            now=now,
+        )
+        for rel in rels
+    ]
+    header_line, row_lines = grid(RELEASE_COLUMNS, cells, w, flex_min=16)
+    lines.append(_dl(header_line, "muted"))
+    list_height = max(1, h - len(lines))
 
     stream: list[RenderedLine] = []
     selected_span: tuple[int, int] | None = None
-    for rel in rels:
+    for rel, row_line in zip(rels, row_lines):
         is_sel = rel.release_id == state.selected_release_id
-        is_exp = rel.release_id in state.expanded_releases
-        prefix = "v " if is_exp else ("> " if is_sel else "  ")
-        tag_s = rel.tag or rel.commit_sha[:8]
-        st = rel.current_stage
-        stg_s = f"{st.get('name', '?')}({rel.current_stage_idx + 1}/{len(rel.stages)})" if st and rel.stages else "-"
-        risk_s = f" [!{','.join(rel.risk_flags)}]" if rel.risk_flags and rel.status == "await_deploy_approval" else ""
-        detail_s = (rel.error_summary or rel.rollout_detail or "").replace("\n", " ")
-        if w >= 92:
-            row_txt = (
-                f"{prefix}{rel.release_id[:20]:<20} {rel.repo_name[:14]:<14} {tag_s[:12]:<12} "
-                f"{rel.status[:21]:<21} {stg_s[:14]:<14}{risk_s} {detail_s}"
-            )
-        elif w >= 58:
-            row_txt = f"{prefix}{rel.repo_name[:14]:<14} {tag_s[:10]:<10} {rel.status[:21]:<21}{risk_s}"
-        else:
-            row_txt = f"{prefix}{rel.repo_name[:12]} {rel.status[:16]}"
-
-        if is_sel:
-            style = "selected"
-        elif rel.status in ("ci_failed", "deploy_failed", "rollout_failed"):
-            style = "error"
-        elif rel.status == "await_deploy_approval":
-            style = "warn"
-        elif rel.status in ("deployed", "ci_green"):
-            style = "muted"
-        else:
-            style = "normal"
-
         start_idx = len(stream)
-        stream.append(RenderedLine(clamp_text(row_txt, w), style))
-        if is_exp:
+        stream.append(_dl(row_line, "selected" if is_sel else "normal"))
+        if rel.release_id in state.expanded_releases:
             stream.extend(_build_release_dropdown_lines(rel, w))
-        end_idx = len(stream) - 1
         if is_sel:
-            selected_span = (start_idx, end_idx)
+            selected_span = (start_idx, len(stream) - 1)
 
-    max_scroll = max(0, len(stream) - list_height)
-    scroll = max(0, min(state.releases_scroll, max_scroll))
-    if selected_span is not None:
-        sel_start, sel_end = selected_span
-        if sel_start < scroll:
-            scroll = sel_start
-        elif sel_end >= scroll + list_height:
-            if (sel_end - sel_start + 1) <= list_height:
-                scroll = sel_end - list_height + 1
-            else:
-                scroll = sel_start
-        scroll = max(0, min(scroll, max_scroll))
+    scroll = _keep_span_visible(state.releases_scroll, selected_span, list_height, len(stream))
     state.releases_scroll = scroll
-
     lines.extend(stream[scroll : scroll + list_height])
     return lines[:h]
 
@@ -1518,34 +1484,40 @@ def render_decision_modal(state: HqTuiState, width: int, height: int) -> list[Re
     w = max(20, width)
     h = max(4, height)
     target_bits = [b for b in (state.decision_target_alert_id, state.decision_target_lane_id) if b]
-    target_tag = f" [{' · '.join(target_bits)}]" if target_bits else ""
+    head_summary = summary_segments([(" · ".join(target_bits), "muted")]) if target_bits else []
     header_lines: list[RenderedLine] = [
-        RenderedLine(clamp_text(f" OPERATOR DECISION{target_tag}", w), "tab_active"),
-        RenderedLine(clamp_text(f" {state.decision_title}", w), "header"),
-        RenderedLine("─" * w, "divider"),
+        _dl(page_header("OPERATOR DECISION", w, head_summary), "header"),
+        RenderedLine(clamp_text(f" ▲ {state.decision_title}", w), "error"),
     ]
 
-    bottom_lines: list[RenderedLine] = [RenderedLine("─" * w, "divider")]
+    bottom_lines: list[RenderedLine] = []
     if state.decision_options:
-        bottom_lines.append(RenderedLine(clamp_text(" Options (press 1-9 or Up/Down to select; Up past 1 = custom only):", w), "header"))
+        bottom_lines.append(
+            _dl(page_header("OPTIONS", w, [("1-9", "key"), (" or ", "muted"), ("↑/↓", "key"), (" select · ↑ past 1 = custom only", "muted")]), "header")
+        )
         for idx, (opt_key, opt_label) in enumerate(state.decision_options):
             is_sel = state.decision_selected_option == idx
-            prefix = " > " if is_sel else "   "
-            style = "selected" if is_sel else "normal"
-            bottom_lines.append(RenderedLine(clamp_text(f"{prefix}[{opt_key}] {opt_label}", w), style))
+            prefix = " › " if is_sel else "   "
+            bottom_lines.append(RenderedLine(clamp_text(f"{prefix}[{opt_key}] {opt_label}", w), "selected" if is_sel else "normal"))
+    else:
+        bottom_lines.append(RenderedLine("─" * w, "divider"))
     sel_preview = ""
     if state.decision_selected_option is not None and 0 <= state.decision_selected_option < len(state.decision_options):
         ok, _ol = state.decision_options[state.decision_selected_option]
         sel_preview = f"[Option {ok}] "
     bottom_lines.append(
-        RenderedLine(clamp_text(f" Decision: {sel_preview}{state.decision_input}_", w), "accent")
+        _dl(
+            clamp_segments(((" Decision: ", "muted"), (f"{sel_preview}{state.decision_input}", "accent"), ("_", "key")), w),
+            "accent",
+        )
     )
 
     body_budget = max(1, h - len(header_lines) - len(bottom_lines))
     wrapped_body: list[RenderedLine] = []
     for raw_ln in (state.decision_body or "(no additional alert details)").splitlines():
-        for wl in wrap_lines(raw_ln, max(10, w - 2)):
-            wrapped_body.append(RenderedLine(clamp_text(f" {wl}", w), "detail"))
+        style = "accent" if raw_ln.strip().lower().startswith("recommended:") else "detail"
+        for wl in wrap_lines(raw_ln, max(10, w - 4)):
+            wrapped_body.append(RenderedLine(clamp_text(f"   {wl}", w), style))
     max_scroll = max(0, len(wrapped_body) - body_budget)
     scroll = max(0, min(state.decision_scroll, max_scroll))
     state.decision_scroll = scroll
@@ -1565,6 +1537,17 @@ def recent_decisions_list(state: HqTuiState) -> list[dict[str, Any]]:
     if state.remote_recent_decisions is not None:
         return list(state.remote_recent_decisions)
     return build_recent_decisions(state.recent_events, limit=6)
+
+
+PENDING_DECISION_COLUMNS = (
+    ("", 1, "<", 1),
+    ("#", 2, ">", 3),
+    ("AGE", 4, ">", 4),
+    ("TARGET", 22, "<", 2),
+    ("LANE", 16, "<", 6),
+    ("OPTS", 4, ">", 5),
+    ("TITLE", 80, "<", 0),
+)
 
 
 def render_decisions_view(
@@ -1590,21 +1573,28 @@ def render_decisions_view(
     wait_n = int(lane_sum.get("waiting", 0))
     work_n = int(lane_sum.get("working", 0))
     held_n = int(lane_sum.get("held", 0))
-    hq_tag = f" [HQ:{state.hq_machine}]" if state.hq_machine else ""
-    ceo_seg = ("▲ CEO BLOCKED", "error") if state.ceo_blocked else ("● CEO ok", "accent")
-    status_segs: list[tuple[str, str]] = [
-        (f" DECISIONS{hq_tag}  ", "header"),
-        ceo_seg,
-        (f"   Active {active_n}/{state.max_lanes}", "normal"),
-        (f"  ▲Attn {attn_n}", "error" if attn_n else "muted"),
-        (f"  ⏸Held {held_n}", "warn" if held_n else "muted"),
-        (f"  ●Work {work_n}", "accent" if work_n else "muted"),
-        (f"  ⏱Wait {wait_n}", "warn" if wait_n else "muted"),
-    ]
-    lines.append(RenderedLine("".join(t for t, _ in status_segs), "header", tuple(status_segs)))
+    items = pending_decisions_list(state)
+    if items:
+        state.decisions_selected = max(0, min(state.decisions_selected, len(items) - 1))
+    else:
+        state.decisions_selected = 0
+
+    title = f"DECISIONS [HQ:{state.hq_machine}]" if state.hq_machine else "DECISIONS"
+    head_summary = summary_segments(
+        [
+            (f"▲{len(items)} pending" if items else "✓ all clear", "error" if items else "accent"),
+            ("▲ CEO BLOCKED" if state.ceo_blocked else "● CEO ok", "error" if state.ceo_blocked else "accent"),
+            (f"{active_n}/{state.max_lanes} active", "normal"),
+            (f"▲{attn_n} attn" if attn_n else "", "error"),
+            (f"⏸{held_n} held" if held_n else "", "warn"),
+            (f"●{work_n} working" if work_n else "", "header"),
+            (f"◌{wait_n} waiting" if wait_n else "", "warn"),
+        ]
+    )
+    lines.append(_dl(page_header(title, w, head_summary), "header"))
 
     if state.fleet_hosts:
-        fleet_segs: list[tuple[str, str]] = [(" FLEET: ", "header")]
+        fleet_segs: list[tuple[str, str]] = [(" fleet ", "muted")]
         for idx, host in enumerate(state.fleet_hosts):
             if idx:
                 fleet_segs.append((" · ", "muted"))
@@ -1615,76 +1605,76 @@ def render_decisions_view(
             iss = int(host.get("open_alerts") or 0) + int(host.get("blocked_lanes") or 0)
             hld_tag = f" ⏸{hld}" if hld > 0 else ""
             if not ok:
-                fleet_segs.append((f"{m}(offline)", "warn"))
+                fleet_segs.append((f"{m} ✗ offline", "error"))
             elif iss > 0:
-                fleet_segs.append((f"{m}({act}L{hld_tag} ▲{iss})", "error"))
+                fleet_segs.append((f"{m} {act}L{hld_tag} ▲{iss}", "error"))
             else:
-                fleet_segs.append((f"{m}({act}L{hld_tag})", "accent" if act else ("warn" if hld else "muted")))
-        lines.append(RenderedLine("".join(t for t, _ in fleet_segs), "normal", tuple(fleet_segs)))
+                fleet_segs.append((f"{m} {act}L{hld_tag}", "header" if act else ("warn" if hld else "muted")))
+        lines.append(_seg_line(fleet_segs, w))
 
-    lines.append(RenderedLine("─" * w, "divider"))
-
-    items = pending_decisions_list(state)
-    if items:
-        state.decisions_selected = max(0, min(state.decisions_selected, len(items) - 1))
-    else:
-        state.decisions_selected = 0
-
-    lines.append(
-        RenderedLine(
-            clamp_text(f" PENDING HUMAN DECISIONS ({len(items)})", w),
-            "error" if items else "accent",
-        )
-    )
+    lines.append(_dl(page_header(f"PENDING HUMAN DECISIONS ({len(items)})", w), "header"))
     if not items:
-        lines.append(
-            RenderedLine(
-                clamp_text("  ✓ All clear — waiting for operator decisions (auto-refreshing; press r to refresh)", w),
-                "muted",
-            )
-        )
+        lines.append(_dl(empty_state("✓ All clear — no operator decisions pending (auto-refreshing; press r to refresh)", w)))
     else:
+        cells: list[list[tuple[str, str]]] = []
         for idx, item in enumerate(items):
             is_sel = idx == state.decisions_selected
-            prefix = "▸" if is_sel else " "
             tid = str(item.get("alert_id") or item.get("lane_id") or item.get("target") or "?")
-            lane_tag = f" [{item['lane_id']}]" if item.get("lane_id") and item["lane_id"] != tid else ""
+            lane_tag = str(item["lane_id"]) if item.get("lane_id") and item["lane_id"] != tid else ""
             opts = item.get("options") or []
-            opts_tag = f" ({len(opts)} opts)" if opts else ""
-            age = _fmt_age(now - float(item.get("created_at") or now)) if item.get("created_at") else ""
-            title = str(item.get("title") or "").strip()
-            row_txt = f" {prefix} {idx + 1}. {tid}{lane_tag}{opts_tag} — {title}"
-            if age and len(row_txt) + len(age) + 2 <= w:
-                row_txt = f"{row_txt}{' ' * (w - len(row_txt) - len(age) - 1)}{age}"
-            lines.append(RenderedLine(clamp_text(row_txt, w), "selected" if is_sel else "warn"))
+            age = _ago(now - float(item.get("created_at") or now)) if item.get("created_at") else ""
+            cells.append(
+                [
+                    ("›" if is_sel else "▲", "header" if is_sel else "error"),
+                    (f"{idx + 1}.", "muted"),
+                    (age, "muted"),
+                    (tid, "normal"),
+                    (lane_tag, "muted"),
+                    (str(len(opts)) if opts else "", "muted"),
+                    (str(item.get("title") or "").strip(), "warn"),
+                ]
+            )
+        header_line, row_lines = grid(PENDING_DECISION_COLUMNS, cells, w)
+        lines.append(_dl(header_line, "muted"))
+        for idx, row_line in enumerate(row_lines):
+            is_sel = idx == state.decisions_selected
+            lines.append(_dl(row_line, "selected" if is_sel else "normal"))
 
         sel = items[state.decisions_selected]
-        lines.append(RenderedLine("─" * w, "divider"))
         sel_id = str(sel.get("alert_id") or sel.get("lane_id") or sel.get("target") or "")
-        sel_meta_bits = [b for b in (sel_id, sel.get("repo"), sel.get("lane_status"), sel.get("lane_stage")) if b]
-        lines.append(RenderedLine(clamp_text(f" SELECTED: {' · '.join(str(b) for b in sel_meta_bits)}", w), "header"))
-        for wl in wrap_lines(str(sel.get("title") or ""), max(10, w - 2)):
-            lines.append(RenderedLine(clamp_text(f"  {wl}", w), "accent"))
+        sel_meta = " · ".join(str(b) for b in (sel.get("repo"), sel.get("lane_status"), sel.get("lane_stage")) if b)
+        lines.append(_dl(page_header(f"SELECTED: {sel_id}", w, [(sel_meta, "muted")] if sel_meta else []), "header"))
+        for wl in wrap_lines(str(sel.get("title") or ""), max(10, w - 4)):
+            lines.append(RenderedLine(clamp_text(f"   {wl}", w), "warn"))
         for raw_ln in str(sel.get("body") or "(no details)").splitlines():
             style = "accent" if raw_ln.strip().lower().startswith("recommended:") else "detail"
-            for wl in wrap_lines(raw_ln, max(10, w - 2)):
-                lines.append(RenderedLine(clamp_text(f"  {wl}", w), style))
+            for wl in wrap_lines(raw_ln, max(10, w - 4)):
+                lines.append(RenderedLine(clamp_text(f"   {wl}", w), style))
         sel_opts = sel.get("options") or []
         if sel_opts:
-            lines.append(RenderedLine(clamp_text(" Options (press d or Enter to pick & add optional note):", w), "header"))
+            lines.append(
+                _seg_line(
+                    [("   Options ", "muted"), ("d", "key"), ("/", "muted"), ("Enter", "key"), (" to pick & add an optional note", "muted")],
+                    w,
+                )
+            )
             rec_key = sel.get("recommended_key")
             for opt in sel_opts:
                 okey = str(opt.get("key") or "")
                 olbl = str(opt.get("label") or "")
-                mark = "★ " if rec_key and okey == str(rec_key) else "  "
-                opt_style = "accent" if rec_key and okey == str(rec_key) else "normal"
-                for widx, wl in enumerate(wrap_lines(olbl, max(10, w - 9))):
-                    lead = f" {mark}[{okey}] " if widx == 0 else "       "
-                    lines.append(RenderedLine(clamp_text(f"{lead}{wl}", w), opt_style))
+                is_rec = bool(rec_key) and okey == str(rec_key)
+                mark = "★ " if is_rec else "  "
+                for widx, wl in enumerate(wrap_lines(olbl, max(10, w - 11))):
+                    lead = f"   {mark}[{okey}] " if widx == 0 else "         "
+                    lines.append(RenderedLine(clamp_text(f"{lead}{wl}", w), "accent" if is_rec else "normal"))
         else:
-            lines.append(RenderedLine(clamp_text(" Press d or Enter to type a decision for CEO, or a to ack.", w), "muted"))
+            lines.append(
+                _seg_line(
+                    [("   Press ", "muted"), ("d", "key"), ("/", "muted"), ("Enter", "key"), (" to type a decision for CEO, or ", "muted"), ("a", "key"), (" to ack.", "muted")],
+                    w,
+                )
+            )
 
-    lines.append(RenderedLine("─" * w, "divider"))
     active_lanes = [ln for ln in state.lanes if is_lane_active(ln) or ln.status == "HELD"]
     active_lanes.sort(
         key=lambda ln: (
@@ -1697,46 +1687,51 @@ def render_decisions_view(
             -(ln.updated_at or ln.created_at or 0.0),
         )
     )
-    lines.append(RenderedLine(clamp_text(f" LIVE LANES & WATCHERS ({len(active_lanes)} active/held)", w), "header"))
+    lines.append(_dl(page_header("LIVE LANES & WATCHERS", w, [(f"{len(active_lanes)} active/held", "muted")]), "header"))
     if not active_lanes:
-        lines.append(RenderedLine(clamp_text("  (no active lanes)", w), "muted"))
+        lines.append(_dl(empty_state("No active lanes — the CEO spawns lanes from ready beads", w)))
     else:
+        lane_cells: list[list[tuple[str, str]]] = []
         for ln in active_lanes[:8]:
             panes_st = lane_pane_statuses(ln, state.agent_statuses)
             meta = describe_lane_status(ln, progress=state.lane_progress.get(ln.lane_id), panes=panes_st, now=now)
-            stage_s = STAGE_SHORT.get(ln.stage, ln.stage)[:5]
-            age_s = _fmt_age(now - (ln.updated_at or ln.created_at or now))
             note = (ln.blocker_summary or "").splitlines()[0] if ln.blocker_summary else ""
-            row_segs: list[tuple[str, str]] = [
-                (f"  {ln.lane_id[:28]:<28} ", "normal"),
-                (f"{stage_s:<5} ", "muted"),
-                (f"{meta.icon} {meta.label:<12} ", meta.tui_style),
-                (f"{age_s:>5} ", "muted"),
-            ]
-            if note:
-                row_segs.append((note, "detail"))
-            lines.append(RenderedLine("".join(t for t, _ in row_segs), meta.tui_style, tuple(row_segs)))
+            lane_cells.append(
+                [
+                    (" ", "normal"),
+                    (ln.lane_id, "normal"),
+                    (STAGE_SHORT.get(ln.stage, ln.stage)[:5], "muted"),
+                    (f"{meta.icon} {meta.label}", meta.tui_style),
+                    (_ago(now - (ln.updated_at or ln.created_at or now)), "muted"),
+                    (note, "detail"),
+                ]
+            )
+        _hdr, lane_rows = grid(
+            (("", 1, "<", 1), ("LANE", 28, "<", 2), ("STAGE", 5, "<", 4), ("STATUS", 14, "<", 1), ("UPD", 4, ">", 3), ("NOTE", 80, "<", 0)),
+            lane_cells,
+            w,
+            flex_min=12,
+        )
+        lines.extend(_dl(row) for row in lane_rows)
 
     recent_decs = recent_decisions_list(state)
     if recent_decs:
-        lines.append(RenderedLine("─" * w, "divider"))
-        lines.append(RenderedLine(clamp_text(f" RECENT DECISIONS ({len(recent_decs)})", w), "header"))
+        lines.append(_dl(page_header(f"RECENT DECISIONS ({len(recent_decs)})", w), "header"))
         for rd in recent_decs[:5]:
-            ts_str = format_epoch_timestamp(rd.get("created_at"), tz=tz) if rd.get("created_at") else ""
+            ts_str = format_epoch_timestamp(rd.get("created_at"), tz=tz, compact=True) if rd.get("created_at") else ""
             tgt = str(rd.get("lane_id") or rd.get("alert_id") or rd.get("decision_id") or "?")
             delivered = bool(rd.get("delivered"))
             via = str(rd.get("delivery_via") or "")
-            badge = f"✓ {via}" if delivered else f"⏳ {via}"
-            badge_style = "accent" if delivered else "warn"
+            badge = f"✓ {via}" if delivered else f"◌ {via}"
             opt_s = f"[Opt {rd['option']}] " if rd.get("option") else ""
-            dec_s = str(rd.get("decision") or "").splitlines()[0]
+            dec_s = str(rd.get("decision") or "").splitlines()[0] if rd.get("decision") else ""
             segs = (
-                (f"  {ts_str} ", "muted"),
-                (f"{badge:<12} ", badge_style),
+                (f"  {ts_str:<11} ", "muted"),
+                (f"{badge[:12]:<12} ", "accent" if delivered else "warn"),
                 (f"{tgt[:24]:<24} ", "normal"),
                 (f"{opt_s}{dec_s}", "detail"),
             )
-            lines.append(RenderedLine("".join(t for t, _ in segs), "normal", segs))
+            lines.append(_seg_line(segs, w))
 
     max_scroll = max(0, len(lines) - h)
     scroll = max(0, min(state.decisions_scroll, max_scroll))
@@ -1780,34 +1775,83 @@ def render_repos_view(state: HqTuiState, width: int, height: int) -> list[Render
     en_count = sum(1 for r in all_rows if r.get("enabled"))
     dis_count = len(all_rows) - en_count
     prio_count = sum(1 for r in all_rows if r.get("priority_rank") is not None)
-    engine_str = "OFF" if not pcfg.enabled else ("PAUSED" if pcfg.paused else f"ON ({pcfg.mode})")
+    if not pcfg.enabled:
+        engine = ("autospawn OFF", "muted")
+    elif pcfg.paused:
+        engine = ("⏸ autospawn PAUSED", "warn")
+    else:
+        engine = (f"● autospawn ON ({pcfg.mode})", "accent")
 
-    lines: list[RenderedLine] = []
-    summary = (
-        f"Autospawn: {engine_str} | Enabled: {en_count}/{len(all_rows)} | "
-        f"Prioritized: {prio_count} | Disabled: {dis_count} | Filter: {state.repos_filter}"
+    head_summary = summary_segments(
+        [
+            engine,
+            (f"{en_count}/{len(all_rows)} enabled", "normal"),
+            (f"{prio_count} prioritized" if prio_count else "", "accent"),
+            (f"{dis_count} disabled" if dis_count else "", "muted"),
+        ]
     )
-    lines.append(RenderedLine(clamp_text(summary, w), "header"))
+    lines: list[RenderedLine] = [_dl(page_header("REPOS", w, head_summary), "header")]
     lines.append(
-        RenderedLine(
-            clamp_text("Order: P0 criticals first (by repo rank) -> ranked #1..#N (P1-P4) -> other enabled (P1-P4)", w),
+        _dl(
+            toolbar(
+                [("f", "filter", state.repos_filter or "all", (state.repos_filter or "all") != "all")],
+                w,
+                "order: P0 criticals → ranked #1..#N → other enabled",
+            ),
             "muted",
         )
     )
-    lines.append(RenderedLine("-" * w, "divider"))
 
     if not rows:
         empty_msg = (
-            "No repositories discovered yet."
+            "No repositories discovered yet — repos appear once beads, lanes or releases reference them"
             if not all_rows
-            else f"No repositories match filter '{state.repos_filter}' (press f to cycle)."
+            else f"No repositories match filter {state.repos_filter} — press f to cycle"
         )
-        lines.append(RenderedLine(clamp_text(empty_msg, w), "muted"))
+        lines.append(_dl(empty_state(empty_msg, w)))
         while len(lines) < h:
             lines.append(RenderedLine("", "normal"))
         return lines[:h]
 
     state.repos_selected = max(0, min(state.repos_selected, len(rows) - 1))
+    cells: list[list[tuple[str, str]]] = []
+    for idx, row in enumerate(rows):
+        enabled = bool(row.get("enabled"))
+        rank = row.get("priority_rank")
+        p0_n = int(row.get("p0_beads") or 0)
+        wip_n = int(row.get("active_lanes") or 0)
+        held_n = int(row.get("held_lanes") or 0)
+        cells.append(
+            [
+                ("›" if idx == state.repos_selected else " ", "header"),
+                ("● ON" if enabled else "◌ OFF", "accent" if enabled else "muted"),
+                (f"#{rank}" if rank is not None else "-", "accent" if rank is not None else "muted"),
+                (str(row.get("repo") or "?"), "normal" if enabled else "muted"),
+                (str(int(row.get("open_beads") or 0)), "normal"),
+                (str(p0_n) if p0_n else "-", "warn" if p0_n else "muted"),
+                (str(wip_n) if wip_n else "-", "header" if wip_n else "muted"),
+                (str(held_n) if held_n else "-", "warn" if held_n else "muted"),
+                (",".join(str(m) for m in (row.get("machines") or ())) or "configured", "muted"),
+            ]
+        )
+    header_line, row_lines = grid(
+        (
+            ("", 1, "<", 1),
+            ("STATE", 5, "<", 1),
+            ("RANK", 4, ">", 2),
+            ("REPO", 22, "<", 1),
+            ("OPEN", 4, ">", 3),
+            ("P0", 3, ">", 4),
+            ("WIP", 3, ">", 5),
+            ("HELD", 4, ">", 6),
+            ("MACHINES", 40, "<", 0),
+        ),
+        cells,
+        w,
+        flex_min=8,
+    )
+    lines.append(_dl(header_line, "muted"))
+
     body_h = max(1, h - len(lines))
     scroll = max(0, min(state.repos_scroll, max(0, len(rows) - body_h)))
     if state.repos_selected < scroll:
@@ -1817,26 +1861,7 @@ def render_repos_view(state: HqTuiState, width: int, height: int) -> list[Render
     state.repos_scroll = scroll
 
     for idx in range(scroll, min(len(rows), scroll + body_h)):
-        row = rows[idx]
-        selected = idx == state.repos_selected
-        enabled = bool(row.get("enabled"))
-        rank = row.get("priority_rank")
-        state_tok = "[ON ]" if enabled else "[OFF]"
-        rank_tok = f"#{rank}" if rank is not None else " - "
-        repo_name = str(row.get("repo") or "?")
-        open_n = int(row.get("open_beads") or 0)
-        p0_n = int(row.get("p0_beads") or 0)
-        wip_n = int(row.get("active_lanes") or 0)
-        held_n = int(row.get("held_lanes") or 0)
-        machines = ",".join(str(m) for m in (row.get("machines") or ())) or "configured"
-        p0_bit = f" P0:{p0_n}" if p0_n > 0 else ""
-        wip_bit = f" wip:{wip_n}" if wip_n > 0 else ""
-        held_bit = f" held:{held_n}" if held_n > 0 else ""
-        prefix = ">" if selected else " "
-        text = f"{prefix} {state_tok} {rank_tok:>3}  {repo_name:<22} open:{open_n:<3}{p0_bit}{wip_bit}{held_bit}  [{machines}]"
-        style = "selected" if selected else ("accent" if (enabled and rank is not None) else ("normal" if enabled else "muted"))
-        lines.append(RenderedLine(clamp_text(text, w), style))
-
+        lines.append(_dl(row_lines[idx], "selected" if idx == state.repos_selected else "normal"))
     while len(lines) < h:
         lines.append(RenderedLine("", "normal"))
     return lines[:h]
@@ -2065,6 +2090,16 @@ def config_items_list(state: HqTuiState) -> list[dict[str, Any]]:
     return items
 
 
+def _config_value_style(val: str) -> str:
+    if val in ("ON", "RUNNING"):
+        return "accent"
+    if val == "PAUSED":
+        return "warn"
+    if val == "OFF":
+        return "muted"
+    return "normal"
+
+
 def render_config_view(state: HqTuiState, width: int, height: int) -> list[RenderedLine]:
     """Render the interactive `[9] Config` tab for HQ, proactive, per-host lanes, kube-watch, and gates."""
     w = max(1, width)
@@ -2072,43 +2107,70 @@ def render_config_view(state: HqTuiState, width: int, height: int) -> list[Rende
     cfg = _effective_config_snapshot(state)
     p = cfg.get("proactive") or {}
     items = config_items_list(state)
-    work_s = f"ON <=P{p.get('auto_spawn_work_max_priority', 2)}" if p.get("auto_spawn_work") else "OFF"
-    engine_s = "OFF" if not p.get("enabled") else ("PAUSED" if p.get("paused") else f"ON ({p.get('mode', 'propose_and_labeled')})")
-
+    work_on = bool(p.get("auto_spawn_work"))
+    if not p.get("enabled"):
+        engine = ("proactive OFF", "muted")
+    elif p.get("paused"):
+        engine = ("⏸ proactive PAUSED", "warn")
+    else:
+        engine = (f"● proactive ON ({p.get('mode', 'propose_and_labeled')})", "accent")
+    head_summary = summary_segments(
+        [
+            engine,
+            (f"work autospawn ON <=P{p.get('auto_spawn_work_max_priority', 2)}" if work_on else "work autospawn OFF", "accent" if work_on else "muted"),
+            (f"{len(cfg.get('hosts') or [])} host{'' if len(cfg.get('hosts') or []) == 1 else 's'}", "normal"),
+        ]
+    )
     lines: list[RenderedLine] = [
-        RenderedLine(
-            clamp_text(f"Config | Proactive: {engine_s} | Work autospawn: {work_s} | Hosts: {len(cfg.get('hosts') or [])}", w),
-            "header",
-        ),
-        RenderedLine(
-            clamp_text("Space/t: toggle/cycle  |  +/-: adjust count  |  x: reset override to default/inherit", w),
+        _dl(page_header("CONFIG", w, head_summary), "header"),
+        _dl(
+            toolbar(
+                [("Space/t", "toggle/cycle", "", False), ("+/-", "adjust", "", False), ("x", "reset to default", "", False)],
+                w,
+            ),
             "muted",
         ),
-        RenderedLine("-" * w, "divider"),
     ]
     if not items:
-        lines.append(RenderedLine("No configuration loaded.", "muted"))
+        lines.append(_dl(empty_state("No configuration loaded — press r to refresh", w)))
         while len(lines) < h:
             lines.append(RenderedLine("", "normal"))
         return lines[:h]
 
     state.config_selected = max(0, min(state.config_selected, len(items) - 1))
+    label_w = max(18, min(36, max(len(str(it.get("label") or "")) for it in items)))
+    value_w = max(8, min(24, max(len(str(it.get("value") or "")) for it in items)))
+    label_w = max(12, min(label_w, w - value_w - 12))
     display_rows: list[tuple[int | None, RenderedLine]] = []
     last_sec = ""
     selected_line_idx = 0
     for idx, item in enumerate(items):
         sec = str(item.get("section") or "")
         if sec != last_sec:
-            display_rows.append((None, RenderedLine(clamp_text(f"== {sec} ==", w), "header")))
+            display_rows.append((None, _dl(page_header(sec, w), "header")))
             last_sec = sec
         selected = idx == state.config_selected
         if selected:
             selected_line_idx = len(display_rows)
-        prefix = ">" if selected else " "
         val_s = str(item.get("value") or "")
-        text = f"{prefix} {str(item.get('label') or ''):<36} {val_s}"
-        style = "selected" if selected else ("accent" if val_s in ("ON", "RUNNING") else ("warn" if val_s == "PAUSED" else "normal"))
-        display_rows.append((idx, RenderedLine(clamp_text(text, w), style)))
+        affords = [
+            k
+            for k, present in (
+                ("space", bool(item.get("toggle_argv"))),
+                ("+/-", bool(item.get("inc_argv") or item.get("dec_argv"))),
+                ("x", bool(item.get("reset_argv"))),
+            )
+            if present
+        ]
+        label = str(item.get("label") or "")
+        label = label if len(label) <= label_w else label[: label_w - 1] + "…"
+        segs = (
+            ("› " if selected else "  ", "header"),
+            (f"{label:<{label_w}}  ", "normal"),
+            (f"{val_s:<{value_w}}  ", _config_value_style(val_s)),
+            (" ".join(affords) if affords else "read-only", "muted"),
+        )
+        display_rows.append((idx, _seg_line(segs, w, "selected" if selected else "normal")))
 
     body_h = max(1, h - len(lines))
     scroll = max(0, min(state.config_scroll, max(0, len(display_rows) - body_h)))
@@ -2176,7 +2238,11 @@ def render_hq_tui_frame(
     out: list[RenderedLine] = []
     for line in frame[:h]:
         style = line.style if line.style in VALID_STYLES else "normal"
-        if line.segments:
+        if style == "selected":
+            base = "".join(t for t, _ in clamp_segments(line.segments, w)) if line.segments else clamp_text(line.text, w)
+            padded = base + " " * max(0, w - len(base))
+            out.append(RenderedLine(padded, style, ((padded, "selected"),)))
+        elif line.segments:
             segs = tuple((t, s if s in VALID_STYLES else "normal") for t, s in clamp_segments(line.segments, w))
             out.append(RenderedLine("".join(t for t, _ in segs), style, segs))
         else:
@@ -2930,11 +2996,14 @@ def _init_color_attrs() -> dict[str, int]:
         "normal": curses.A_NORMAL,
         "header": curses.A_BOLD,
         "tab_active": curses.A_BOLD | curses.A_REVERSE,
-        "tab_inactive": curses.A_DIM,
+        "tab_inactive": curses.A_NORMAL,
+        "tab_key": curses.A_DIM,
+        "key": curses.A_BOLD,
         "selected": curses.A_REVERSE | curses.A_BOLD,
         "muted": curses.A_DIM,
         "detail": curses.A_NORMAL,
         "accent": curses.A_BOLD,
+        "ok": curses.A_BOLD,
         "error": curses.A_BOLD,
         "warn": curses.A_BOLD,
         "divider": curses.A_DIM,
@@ -2951,7 +3020,11 @@ def _init_color_attrs() -> dict[str, int]:
         curses.init_pair(5, curses.COLOR_GREEN, -1)
         attrs["header"] = curses.color_pair(1) | curses.A_BOLD
         attrs["tab_active"] = curses.color_pair(2) | curses.A_BOLD
+        attrs["tab_key"] = curses.color_pair(1)
+        attrs["key"] = curses.color_pair(1) | curses.A_BOLD
+        attrs["divider"] = curses.A_DIM
         attrs["accent"] = curses.color_pair(5) | curses.A_BOLD
+        attrs["ok"] = curses.color_pair(5) | curses.A_BOLD
         attrs["error"] = curses.color_pair(4) | curses.A_BOLD
         attrs["warn"] = curses.color_pair(3) | curses.A_BOLD
         attrs["selected"] = curses.color_pair(2) | curses.A_BOLD

@@ -18,7 +18,7 @@ from .ledger import (
 )
 from .skills_inventory import load_skills_config
 from .stats import parse_since
-from .tui_kit import DashLine, Segment, clamp_segments, kpi_tiles, section_title
+from .tui_kit import DashLine, Segment, clamp_segments, empty_state, fact_grid, grid, kpi_tiles, page_header, summary_segments, toolbar
 
 SORT_MODES: tuple[str, ...] = ("loads", "pass_rate", "delta", "name")
 
@@ -562,6 +562,33 @@ def _sort_skill_rows(rows: Sequence[Mapping[str, Any]], sort_by: str) -> list[Ma
     return sorted(rows, key=lambda r: (-int(r["observed_loads"]), str(r["skill_id"]), str(r["skill_revision"])))
 
 
+def _badge_style(badge: str) -> str:
+    low = badge.strip("[]").lower()
+    if low in ("ok", "observed", "pass"):
+        return "accent"
+    if low in ("fail", "blocked", "error"):
+        return "error"
+    if low in ("partial", "unobs", "incomp", "unknown", "stale"):
+        return "warn"
+    return "muted"
+
+
+SKILL_COLUMNS = (
+    ("", 1, "<", 1),
+    ("SKILL", 22, "<", 1),
+    ("REV", 8, "<", 7),
+    ("LOADS", 5, ">", 2),
+    ("REP", 3, ">", 8),
+    ("DEN", 3, ">", 9),
+    ("FAIL", 4, ">", 6),
+    ("PASS", 6, ">", 3),
+    ("COV", 10, "<", 4),
+    ("T3", 9, "<", 5),
+    ("ΔPASS", 9, ">", 5),
+    ("RECOMMENDATION", 30, "<", 0),
+)
+
+
 def render_skills_segments(
     report: Mapping[str, Any],
     width: int,
@@ -571,6 +598,7 @@ def render_skills_segments(
     sort_by: str = "loads",
     source_filter: str | None = None,
     search_query: str = "",
+    since_label: str | None = None,
 ) -> tuple[list[DashLine], list[tuple[str, str]]]:
     """Render the skills report into tui_kit segments and selectable row keys."""
     w = max(20, int(width))
@@ -591,12 +619,23 @@ def render_skills_segments(
     selectable: list[tuple[str, str]] = []
 
     src_label = source_filter or str((report.get("filters") or {}).get("source") or "all")
-    lines.append(
-        section_title(
-            f"Skills Telemetry & Eval (source={src_label}, sort={sort_by})",
-            w,
-        )
+    n_skills = len(report.get("skills") or [])
+    head_summary = summary_segments(
+        [
+            (f"{len(sorted_rows)}/{n_skills} skills" if q else f"{n_skills} skills", "normal"),
+            (f"{totals.get('distinct_tasks', 0)} tasks", "muted"),
+            (f"✓{totals.get('verified_passes', 0)}/{totals.get('evaluated_tasks', 0)} pass", "accent"),
+        ]
     )
+    lines.append(page_header("SKILLS TELEMETRY & EVAL", w, head_summary))
+    chips = [
+        ("s", "sort", sort_by, sort_by != SORT_MODES[0]),
+        ("f", "source", src_label, src_label != "all"),
+        ("/", "search", search_query or "-", bool(q)),
+    ]
+    if since_label is not None:
+        chips.append(("w", "window", since_label, since_label != "all"))
+    lines.append(toolbar(chips, w, "read-only"))
     lines.extend(
         kpi_tiles(
             [
@@ -615,127 +654,146 @@ def render_skills_segments(
         )
     )
 
-    src_parts: list[Segment] = [("Sources: ", "muted")]
+    src_parts: list[Segment] = [(" Sources ", "muted")]
     for sname in ("live", "eval", "fixture"):
         sdata = sources.get(sname) or {}
+        src_parts.append((f" {sname} ", "header"))
         src_parts.append(
             (
-                f"{sname}=att:{sdata.get('attempts', 0)}/obs:{sdata.get('observations', 0)}/ev:{sdata.get('evaluations', 0)}  ",
+                f"att:{sdata.get('attempts', 0)}/obs:{sdata.get('observations', 0)}/ev:{sdata.get('evaluations', 0)} ",
                 "normal",
             )
         )
-    lines.append(clamp_segments(src_parts, w))
-    lines.append((("", "normal"),))
+    lines.append(clamp_segments(tuple(src_parts), w))
 
     if not sorted_rows:
-        lines.append(clamp_segments([("No skill observations or evaluations recorded.", "muted")], w))
+        msg = (
+            f"No skills match /{search_query} — press c to clear"
+            if q
+            else "No skill observations or evaluations recorded — run factory-ctl skills collect"
+        )
+        lines.append(empty_state(msg, w))
         return lines, selectable
+
+    cells: list[list[Segment]] = []
+    for idx, row in enumerate(sorted_rows):
+        sk_id = str(row["skill_id"])
+        sk_rev = str(row["skill_revision"])
+        row_key = f"{sk_id}@{sk_rev}"
+        is_exp = row_key in expanded_keys
+        t3 = row.get("tier3") or {}
+        t3_badge = _fmt_status_badge(str(t3.get("status") or "not_run"))
+        t3_delta = f"{float(t3['pass_delta_pp']):+.1f}pp" if t3.get("pass_delta_pp") is not None else "-"
+        rec = (row.get("recommendation") or {}).get("action") or "not_evaluated"
+        cov_str = _fmt_status_badge(str(row.get("coverage_status") or "unknown"))
+        fail_n = int(row.get("failed_reads") or 0)
+        cells.append(
+            [
+                ("▾" if is_exp else ("›" if idx == selected_index else " "), "header"),
+                (sk_id, "normal"),
+                (sk_rev[:8], "muted"),
+                (str(row["observed_loads"]), "normal"),
+                (str(row["repeated_reads"]), "muted"),
+                (str(row["denied_reads"]), "warn" if row["denied_reads"] else "muted"),
+                (str(fail_n), "error" if fail_n else "muted"),
+                (f"{row['verified_passes']}/{row['evaluated_tasks']}", "normal"),
+                (cov_str, _badge_style(cov_str)),
+                (t3_badge, _badge_style(t3_badge)),
+                (t3_delta, "accent" if t3_delta.startswith("+") else ("error" if t3_delta.startswith("-") else "muted")),
+                (str(rec), "muted" if rec in ("not_evaluated", "keep") else "warn"),
+            ]
+        )
+    header_line, row_lines = grid(SKILL_COLUMNS, cells, w, flex_min=14)
+    lines.append(header_line)
 
     for idx, row in enumerate(sorted_rows):
         sk_id = str(row["skill_id"])
         sk_rev = str(row["skill_revision"])
         row_key = f"{sk_id}@{sk_rev}"
         selectable.append((row_key, sk_id))
-        is_sel = idx == selected_index
-        is_exp = row_key in expanded_keys
-        marker = ">" if is_sel else " "
-        arrow = "v" if is_exp else ">"
-        style = "accent" if is_sel else "normal"
+        row_line = row_lines[idx]
+        if idx == selected_index:
+            row_line = tuple((t, "selected") for t, _ in row_line)
+        lines.append(row_line)
+        if row_key not in expanded_keys:
+            continue
 
+        t1 = row.get("tier1") or {}
+        t2 = row.get("tier2") or {}
         t3 = row.get("tier3") or {}
-        t3_badge = _fmt_status_badge(str(t3.get("status") or "not_run"))
-        t3_delta = (
-            f"{float(t3['pass_delta_pp']):+.1f}pp"
-            if t3.get("pass_delta_pp") is not None
-            else _fmt_status_badge("not_run")
-            if t3.get("status") == "not_run"
-            else _fmt_status_badge(str(t3.get("status") or "unknown"))
+        facts: list[tuple[str, str, str]] = [
+            (
+                "Efficiency",
+                f"elapsed {_fmt_num(row.get('median_elapsed_ms'))}ms · tools {_fmt_num(row.get('median_tool_calls'))} · "
+                f"in {_fmt_num(row.get('median_input_tokens'))} · out {_fmt_num(row.get('median_output_tokens'))} · "
+                f"unk {row.get('unknown_outcomes', 0)} · retries {row.get('retries', 0)}",
+                "detail",
+            )
+        ]
+        t1_badge = _fmt_status_badge(str(t1.get("status") or "not_run"))
+        facts.append(
+            (
+                "T1 static",
+                f"{t1_badge} verdict {t1.get('verdict') or '[NOT_RUN]'} · codes {','.join(t1.get('finding_codes') or []) or '-'} · "
+                f"nv {_fmt_status_badge(str(t1.get('nvidia_status') or 'not_run'))} · {_fmt_ts(t1.get('last_evaluated_at'))}",
+                _badge_style(t1_badge) if t1_badge != "[NOT_RUN]" else "detail",
+            )
         )
-        rec = (row.get("recommendation") or {}).get("action") or "not_evaluated"
-        pass_str = f"{row['verified_passes']}/{row['evaluated_tasks']}"
-        cov_str = _fmt_status_badge(str(row.get("coverage_status") or "unknown"))
-
-        if w < 65:
-            summary = f"{marker}{arrow} {sk_id} [{sk_rev[:7]}] L:{row['observed_loads']} P:{pass_str} {t3_badge}"
+        t2_cands = t2.get("candidates") or []
+        for cand in t2_cands or [t2]:
+            c_badge = _fmt_status_badge(str(cand.get("status") or "not_run"))
+            facts.append(
+                (
+                    "T2 overlap",
+                    f"{c_badge} method {cand.get('method') or '-'} · peer {cand.get('peer_skill_id') or '-'} · "
+                    f"verdict {cand.get('verdict') or '[NOT_RUN]'}" + (f" · {_fmt_ts(cand.get('recorded_at'))}" if t2_cands else ""),
+                    "detail",
+                )
+            )
+        t3_models = t3.get("by_model") or []
+        if t3_models:
+            for mrow in t3_models:
+                m_delta = (
+                    f"{float(mrow['pass_delta_pp']):+.1f}pp"
+                    if mrow.get("pass_delta_pp") is not None
+                    else _fmt_status_badge(str(mrow.get("status") or "unknown"))
+                )
+                facts.append(
+                    (
+                        "T3 routing",
+                        f"{_fmt_status_badge(str(mrow.get('status') or 'not_run'))} "
+                        f"{mrow.get('runtime') or '-'}/{mrow.get('model') or '-'}/{mrow.get('effort') or '-'} · "
+                        f"n {mrow.get('sample_size', 0)} · Δ {m_delta} · exp {mrow.get('expected_loads', 0)} · "
+                        f"miss {mrow.get('missed_loads', 0)} · {_fmt_ts(mrow.get('last_evaluated_at'))}",
+                        "detail",
+                    )
+                )
         else:
-            summary = (
-                f"{marker}{arrow} {sk_id:<18} {sk_rev[:8]:<8} "
-                f"loads={row['observed_loads']} rep={row['repeated_reads']} "
-                f"den={row['denied_reads']} fail={row['failed_reads']} "
-                f"pass={pass_str} cov={cov_str} T3={t3_badge}({t3_delta}) rec={rec}"
+            t3_delta = (
+                f"{float(t3['pass_delta_pp']):+.1f}pp"
+                if t3.get("pass_delta_pp") is not None
+                else _fmt_status_badge(str(t3.get("status") or "not_run"))
             )
-        lines.append(clamp_segments([(summary, style)], w))
-
-        if is_exp:
-            eff_line = (
-                f"    elapsed={_fmt_num(row.get('median_elapsed_ms'))}ms "
-                f"tools={_fmt_num(row.get('median_tool_calls'))} "
-                f"in={_fmt_num(row.get('median_input_tokens'))} "
-                f"out={_fmt_num(row.get('median_output_tokens'))} "
-                f"unk={row.get('unknown_outcomes', 0)} retries={row.get('retries', 0)}"
+            facts.append(
+                (
+                    "T3 routing",
+                    f"{_fmt_status_badge(str(t3.get('status') or 'not_run'))} rt {t3.get('runtime') or '-'} · "
+                    f"model {t3.get('model') or '-'} · effort {t3.get('effort') or '-'} · n {t3.get('sample_size', 0)} · "
+                    f"Δ {t3_delta} · exp {t3.get('expected_loads', 0)} · miss {t3.get('missed_loads', 0)} · "
+                    f"unexp {t3.get('unexpected_loads', 0)}",
+                    "detail",
+                )
             )
-            lines.append(clamp_segments([(eff_line, "muted")], w))
-
-            t1 = row.get("tier1") or {}
-            t2 = row.get("tier2") or {}
-            t1_codes = ",".join(t1.get("finding_codes") or []) or "-"
-            t1_nv = _fmt_status_badge(str(t1.get("nvidia_status") or "not_run"))
-            t1_line = (
-                f"    T1 {_fmt_status_badge(str(t1.get('status') or 'not_run'))} "
-                f"verdict={t1.get('verdict') or '[NOT_RUN]'} "
-                f"codes={t1_codes} nv={t1_nv} ts={_fmt_ts(t1.get('last_evaluated_at'))}"
+        for rrm in row.get("by_runtime_role_model") or []:
+            facts.append(
+                (
+                    "Runtime",
+                    f"{rrm['runtime']}/{rrm['role']}/{rrm['model']} · loads {rrm['observed_loads']} · "
+                    f"pass {rrm['verified_passes']}/{rrm['evaluated_tasks']}",
+                    "muted",
+                )
             )
-            lines.append(clamp_segments([(t1_line, "normal")], w))
-
-            t2_cands = t2.get("candidates") or []
-            if t2_cands:
-                for cand in t2_cands:
-                    c_line = (
-                        f"    T2 {_fmt_status_badge(str(cand.get('status') or 'not_run'))} "
-                        f"method={cand.get('method') or '-'} peer={cand.get('peer_skill_id') or '-'} "
-                        f"verdict={cand.get('verdict') or '[NOT_RUN]'} ts={_fmt_ts(cand.get('recorded_at'))}"
-                    )
-                    lines.append(clamp_segments([(c_line, "normal")], w))
-            else:
-                t2_line = (
-                    f"    T2 {_fmt_status_badge(str(t2.get('status') or 'not_run'))} "
-                    f"method={t2.get('method') or '-'} peer={t2.get('peer_skill_id') or '-'} "
-                    f"verdict={t2.get('verdict') or '[NOT_RUN]'}"
-                )
-                lines.append(clamp_segments([(t2_line, "normal")], w))
-
-            t3_models = t3.get("by_model") or []
-            if t3_models:
-                for mrow in t3_models:
-                    m_delta = (
-                        f"{float(mrow['pass_delta_pp']):+.1f}pp"
-                        if mrow.get("pass_delta_pp") is not None
-                        else _fmt_status_badge(str(mrow.get("status") or "unknown"))
-                    )
-                    m_line = (
-                        f"    T3 {_fmt_status_badge(str(mrow.get('status') or 'not_run'))} "
-                        f"{mrow.get('runtime') or '-'}/{mrow.get('model') or '-'}/{mrow.get('effort') or '-'} "
-                        f"n={mrow.get('sample_size', 0)} delta={m_delta} "
-                        f"exp={mrow.get('expected_loads', 0)} miss={mrow.get('missed_loads', 0)} "
-                        f"ts={_fmt_ts(mrow.get('last_evaluated_at'))}"
-                    )
-                    lines.append(clamp_segments([(m_line, "normal")], w))
-            else:
-                t3_line = (
-                    f"    T3 {_fmt_status_badge(str(t3.get('status') or 'not_run'))} "
-                    f"rt={t3.get('runtime') or '-'} model={t3.get('model') or '-'} "
-                    f"effort={t3.get('effort') or '-'} n={t3.get('sample_size', 0)} "
-                    f"delta={t3_delta} exp={t3.get('expected_loads', 0)} "
-                    f"miss={t3.get('missed_loads', 0)} unexp={t3.get('unexpected_loads', 0)}"
-                )
-                lines.append(clamp_segments([(t3_line, "normal")], w))
-
-            for rrm in row.get("by_runtime_role_model") or []:
-                rrm_line = (
-                    f"      - {rrm['runtime']}/{rrm['role']}/{rrm['model']} "
-                    f"loads={rrm['observed_loads']} pass={rrm['verified_passes']}/{rrm['evaluated_tasks']}"
-                )
-                lines.append(clamp_segments([(rrm_line, "muted")], w))
+        lines.extend(fact_grid(facts, w))
 
     return lines, selectable
 

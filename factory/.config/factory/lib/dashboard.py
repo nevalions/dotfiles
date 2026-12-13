@@ -111,10 +111,10 @@ def describe_lane_status(
         return LaneStatusMeta("cancelled", "Cancelled", "cancel", "×", "idle", "muted", 4, "done")
     if raw in ("RUN", "RUNNING"):
         if "working" in pane_states:
-            return LaneStatusMeta("working", "Working", "working", "●", "working", "accent", 2, "running")
+            return LaneStatusMeta("working", "Working", "working", "●", "working", "header", 2, "running")
         if pane_states:
-            return LaneStatusMeta("idle", "Idle", "idle", "○", "info", "header", 2, "running")
-        return LaneStatusMeta("running", "Running", "running", "●", "working", "accent", 2, "running")
+            return LaneStatusMeta("idle", "Idle", "idle", "○", "info", "normal", 2, "running")
+        return LaneStatusMeta("running", "Running", "running", "●", "working", "header", 2, "running")
     if is_lane_active(lane):
         return LaneStatusMeta("running", raw.title() or "Running", "running", "●", "info", "normal", 2, "running")
     return LaneStatusMeta("done", raw.title() or "Done", "done", "·", "idle", "muted", 4, "done")

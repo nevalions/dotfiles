@@ -692,7 +692,7 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertIn("DECISIONS [HQ:bay-claw]", frame_txt)
         self.assertIn("PENDING HUMAN DECISIONS (1)", frame_txt)
         self.assertIn("Semgrep vs Trivy deadlock", frame_txt)
-        self.assertIn("⏸Held 1", frame_txt)
+        self.assertIn("⏸1 held", frame_txt)
         self.assertIn("✓ direct", frame_txt)
 
         # Pressing Enter opens decision modal with recommended Option 1 pre-selected.
@@ -803,7 +803,7 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         hydrate_decisions_from_snapshot(state, snap, hq_machine="bay-claw")
         frame_txt = "\n".join(ln.text for ln in render_decisions_tui_frame(state, 110, 28))
         self.assertIn("FACTORY DECISIONS [HQ:bay-claw]", frame_txt)
-        self.assertNotIn("[1] Beads", frame_txt)
+        self.assertNotIn("1 Beads", frame_txt)
         self.assertIn("Apply Gcore DNS CNAME", frame_txt)
 
         quit_flag, actions = handle_decisions_key(state, "2")

@@ -26,7 +26,7 @@ const LANE_SORTS = ["urgency", "updated", "created", "stage", "elapsed", "lane"]
 const BEAD_STATUSES = ["all", "open", "in_progress", "blocked", "closed"];
 const REPO_FILTERS = ["all", "enabled", "prioritized", "disabled"];
 
-function palette(t) {
+export function palette(t) {
   return {
     alert: t.ansi1 || t.blocked || "#f38ba8",
     warn: t.ansi3 || "#f9e2af",
@@ -208,20 +208,20 @@ export function laneStatusMeta(lane, c, nowSec = Date.now() / 1000) {
     return make("cleanup_hold", "Cleanup hold", "hold", "▲", "alert", 0, "attention");
   }
   if ((raw === "RUN" || raw === "RUNNING") && prog?.is_failed) {
-    return make("failed", "Failed", "failed", "▲", "alert", 0, "attention");
+    return make("failed", "Failed", "failed", "✗", "alert", 0, "attention");
   }
   if (raw === "NEEDS_CEO") return make("needs_ceo", "Needs CEO", "ceo", "▲", "warn", 1, "waiting");
   if (raw === "HELD") return make("held", "Held", "held", "⏸", "warn", 1, "waiting");
-  if (raw === "WAIT_WIKI_LOCK") return make("wiki_wait", "Wiki wait", "wiki", "⏱", "warn", 1, "waiting");
+  if (raw === "WAIT_WIKI_LOCK") return make("wiki_wait", "Wiki wait", "wiki", "◌", "warn", 1, "waiting");
   if ((raw === "RUN" || raw === "RUNNING") && isProgressStalled(prog, nowSec)) {
-    return make("stalled", "Stalled", "stalled", "⏱", "warn", 1, "waiting");
+    return make("stalled", "Stalled", "stalled", "◌", "warn", 1, "waiting");
   }
   if (raw === "DONE") return make("ready", "Ready", "ready", "✓", "ok", 3, "done");
   if (raw === "CLEANED") return make("cleaned", "Cleaned", "cleaned", "·", "idle", 4, "done");
-  if (raw === "CANCELLED") return make("cancelled", "Cancelled", "cancel", "×", "idle", 4, "done");
+  if (raw === "CANCELLED") return make("cancelled", "Cancelled", "cancel", "·", "idle", 4, "done");
   if (raw === "RUN" || raw === "RUNNING") {
     if (paneStates.includes("working")) return make("working", "Working", "working", "●", "working", 2, "running");
-    if (paneStates.length > 0) return make("idle", "Idle", "idle", "○", "info", 2, "running");
+    if (paneStates.length > 0) return make("idle", "Idle", "idle", "◌", "idle", 2, "running");
     return make("running", "Running", "running", "●", "working", 2, "running");
   }
   if (lane?.active ?? !LANE_TERMINAL.has(raw)) {
@@ -307,11 +307,11 @@ function laneTone(lane, c) {
 }
 
 function priorityTone(p, c) {
-  return [c.alert, c.warn, c.info, c.teal, c.idle][Math.max(0, Math.min(4, num(p, 2)))];
+  return num(p, 2) <= 1 ? c.warn : c.idle;
 }
 
 function beadTone(status, c) {
-  return { open: c.info, in_progress: c.working, blocked: c.alert, closed: c.idle, deferred: c.violet }[status] ?? c.idle;
+  return { open: c.idle, in_progress: c.info, blocked: c.alert, closed: c.ok, deferred: c.warn }[status] ?? c.idle;
 }
 
 function paneTone(status, c) {
@@ -492,9 +492,215 @@ function columns(t, buckets, series, { height = 150, labelEvery } = {}) {
     );
 }
 
-function empty(t, text) {
-  return div().py(10).text_size(12).text_color(t.dim).child(text);
+function statusMeta(status, c, t) {
+  const s = String(status ?? "").toLowerCase();
+  const has = (...ws) => ws.some((w) => s.includes(w));
+  if (!s || has("not_run", "skip", "cancel", "disabled", "n/a", "none")) return { tone: t.dim, icon: "·" };
+  if (has("held", "hold", "paused")) return { tone: c.warn, icon: "⏸" };
+  if (has("fail", "error", "reject")) return { tone: c.alert, icon: "✗" };
+  if (has("block", "needs_user", "needs_intake", "offline", "unreachable")) return { tone: c.alert, icon: "▲" };
+  if (has("wait", "stale", "await", "pending", "partial", "warn", "queued", "unobserved", "deferred", "stall", "unknown")) return { tone: c.warn, icon: "◌" };
+  if (has("done", "deployed", "green", "success", "pass", "enabled", "healthy", "connected", "observed", "closed", "ready", "cleaned") || s === "ok" || s === "local") {
+    return { tone: c.ok, icon: "✓" };
+  }
+  if (has("run", "work", "progress")) return { tone: c.info, icon: "●" };
+  return { tone: t.muted, icon: "·" };
 }
+
+function statusPill(t, c, status, { label = null, tone = null, size = 11 } = {}) {
+  const m = statusMeta(status, c, t);
+  return pill(`${m.icon} ${label ?? words(status)}`, tone ?? m.tone, { size });
+}
+
+function ago(rel) {
+  return rel ? `${rel} ago` : "—";
+}
+
+function keyCap(t, k) {
+  return div().flex_none().px(5).rounded(4).bg(alpha(t.dim, 0.18)).text_size(10).font_semibold().text_color(t.foreground).whitespace_nowrap().child(String(k));
+}
+
+function summaryLine(t, parts) {
+  const items = parts.filter((p) => p !== null && p !== undefined && p !== false && p !== "");
+  const out = [];
+  items.forEach((p, i) => {
+    if (i > 0) out.push(div().flex_none().text_size(11).text_color(t.dim).child("·"));
+    const [label, color] = Array.isArray(p) ? p : [p, null];
+    out.push(
+      div()
+        .flex_none()
+        .text_size(11)
+        .whitespace_nowrap()
+        .text_color(color ?? t.muted)
+        .when(Boolean(color), (el) => el.font_medium())
+        .child(String(label)),
+    );
+  });
+  return h_flex().min_w(0).gap(6).items_center().overflow_hidden().children(out);
+}
+
+function pageHeader(t, { title, summary = [], tone = null, right = [] } = {}) {
+  return h_flex()
+    .flex_none()
+    .gap(10)
+    .items_center()
+    .child(div().flex_none().w(3).h(18).rounded(2).bg(tone ?? t.accent))
+    .child(div().flex_none().text_size(15).font_semibold().text_color(t.foreground).child(title))
+    .child(div().flex_1())
+    .child(summaryLine(t, summary))
+    .children(right.filter(Boolean));
+}
+
+function chipGroup(t, { label, key = null, chips = [] }) {
+  return h_flex()
+    .gap(5)
+    .items_center()
+    .flex_wrap()
+    .when(Boolean(key), (el) => el.child(keyCap(t, key)))
+    .child(div().flex_none().text_size(11).text_color(t.dim).whitespace_nowrap().child(label))
+    .children(chips.filter(Boolean));
+}
+
+function toolbar(t, groups, right = []) {
+  const gs = groups.filter(Boolean);
+  const rs = right.filter(Boolean);
+  const nodes = [];
+  gs.forEach((g, i) => {
+    if (i > 0) nodes.push(div().flex_none().w(1).h(16).bg(t.border));
+    nodes.push(chipGroup(t, g));
+  });
+  return h_flex()
+    .flex_none()
+    .flex_wrap()
+    .gap(8)
+    .items_center()
+    .px(10)
+    .py(6)
+    .rounded(10)
+    .bg(t.surface)
+    .border_1()
+    .border_color(t.border)
+    .children(nodes)
+    .when(rs.length > 0, (el) => el.child(div().flex_1()).children(rs));
+}
+
+function emptyState(t, text, hint = "", { tone = null, error = false } = {}) {
+  return h_flex()
+    .gap(8)
+    .items_center()
+    .py(10)
+    .px(4)
+    .child(dot(tone ?? t.dim, 7))
+    .child(div().flex_none().text_size(12).text_color(error && tone ? tone : t.muted).child(text))
+    .when(Boolean(hint), (el) => el.child(div().min_w(0).text_size(11).text_color(t.dim).truncate().child(`— ${hint}`)));
+}
+
+function tableHeader(t, cols) {
+  return h_flex()
+    .flex_none()
+    .gap(10)
+    .pl(7)
+    .pr(9)
+    .pb(5)
+    .items_center()
+    .border_b(1)
+    .border_color(t.border)
+    .child(div().flex_none().w(3))
+    .children(
+      cols.map((col) => {
+        const el = div().text_size(10).font_medium().text_color(t.dim).whitespace_nowrap().overflow_hidden().child(String(col.label ?? "").toUpperCase());
+        return (col.flex ? el.flex_1().min_w(0) : el.flex_none().w(col.w ?? 60)).when(Boolean(col.right), (e2) => e2.text_right());
+      }),
+    );
+}
+
+function rowShell(t, { id, tone = null, open = false, compact = false, tint = false, onClick = null } = {}) {
+  const tinted = tint && Boolean(tone);
+  return h_flex()
+    .id(id)
+    .gap(10)
+    .pl(6)
+    .pr(8)
+    .py(compact ? 5 : 7)
+    .items_center()
+    .rounded(8)
+    .border_1()
+    .border_color(open ? alpha(t.accent, 0.55) : tinted ? alpha(tone, 0.3) : alpha(t.border, 0))
+    .bg(open ? alpha(t.accent, 0.12) : tinted ? alpha(tone, 0.07) : alpha(t.accent, 0))
+    .when(typeof onClick === "function", (el) =>
+      el
+        .cursor_pointer()
+        .hover((s) => s.bg(open ? alpha(t.accent, 0.18) : tinted ? alpha(tone, 0.14) : t.hover))
+        .on_click(onClick),
+    )
+    .child(div().flex_none().w(3).h(compact ? 18 : 26).rounded(2).bg(open ? t.accent : tone ?? alpha(t.border, 0)));
+}
+
+function ageCell(t, rel, w = 56) {
+  return div().w(w).flex_none().text_size(10).text_color(t.dim).text_right().whitespace_nowrap().child(ago(rel));
+}
+
+function factGrid(t, facts, { labelW = 110 } = {}) {
+  const rows = facts.filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "");
+  return v_flex()
+    .gap(3)
+    .children(
+      rows.map(([k, v]) =>
+        h_flex()
+          .gap(10)
+          .child(div().w(labelW).flex_none().text_size(11).text_color(t.dim).child(k))
+          .child(div().flex_1().min_w(0).text_size(11).text_color(t.foreground).truncate().child(String(v))),
+      ),
+    );
+}
+
+function detailPanel(t, tone = null) {
+  return v_flex()
+    .ml(19)
+    .mt(2)
+    .mb(6)
+    .px(12)
+    .py(10)
+    .gap(8)
+    .rounded(8)
+    .bg(t.raised)
+    .border_1()
+    .border_color(tone ? alpha(tone, 0.3) : t.border);
+}
+
+function cardRight(t, text) {
+  return div().text_size(11).text_color(t.dim).whitespace_nowrap().child(text);
+}
+
+const LANE_ACT_W = 124;
+const LANE_COLS = [
+  { label: "Lane", w: 190 },
+  { label: "Stage", w: 100 },
+  { label: "Status", w: 120 },
+  { label: "Panes", w: 44 },
+  { label: "Detail", flex: true },
+  { label: "Repairs · elapsed · age", w: 130, right: true },
+  { label: "", w: LANE_ACT_W },
+];
+const BEAD_COLS = [
+  { label: "Pri", w: 26 },
+  { label: "Status", w: 104 },
+  { label: "ID", w: 140 },
+  { label: "Title", flex: true },
+  { label: "Type", w: 64 },
+  { label: "Repo", w: 130 },
+  { label: "Updated", w: 56, right: true },
+];
+const RELEASE_ACT_W = 150;
+const RELEASE_COLS = [
+  { label: "Release", w: 180 },
+  { label: "Status", w: 160 },
+  { label: "CI", w: 96 },
+  { label: "Stages", w: 90 },
+  { label: "Detail", flex: true },
+  { label: "Updated", w: 56, right: true },
+  { label: "", w: RELEASE_ACT_W },
+];
 
 const DEFAULT_INTERVAL_MS = 15000;
 const CONFIRM_MS = 5000;
@@ -852,6 +1058,20 @@ export default class FactoryHq extends View {
       .child(label);
   }
 
+  setSince(s, cx) {
+    if (this.since === s) return;
+    this.since = s;
+    const needs = this.tabNeeds(this.tab);
+    this.refresh(cx, {
+      fresh: false,
+      sections: { beads: false, stats: needs.stats || this.tab === "dash", skills: needs.skills },
+    });
+  }
+
+  sinceChips(t, prefix) {
+    return SINCE.map((s) => this.chip(t, `${prefix}-${s}`, s, this.since === s, (_e, cx) => this.setSince(s, cx)));
+  }
+
   render(cx) {
     const t = theme();
     const c = palette(t);
@@ -914,7 +1134,8 @@ export default class FactoryHq extends View {
           .py(14)
           .gap(14)
           .child(this.body(t, c, cx)),
-      );
+      )
+      .child(this.footer(t));
   }
 
   onKey(e, cx) {
@@ -1017,15 +1238,7 @@ export default class FactoryHq extends View {
         ),
       )
       .child(div().flex_1())
-      .child(h_flex().gap(4).children(SINCE.map((s) => this.chip(t, `since-${s}`, s, this.since === s, (_e, cx) => {
-        if (this.since === s) return;
-        this.since = s;
-        const needs = this.tabNeeds(this.tab);
-        this.refresh(cx, {
-          fresh: false,
-          sections: { beads: false, stats: needs.stats || this.tab === "dash", skills: needs.skills },
-        });
-      }))))
+      .child(h_flex().gap(4).children(this.sinceChips(t, "since")))
       .child(status)
       .child(this.button(t, "open-cli-decisions", "CLI", { tone: c.teal, onClick: () => this.openDecisionsCli() }))
       .child(this.button(t, "refresh", "Refresh", { onClick: (_e, cx) => this.refresh(cx, { fresh: true }), disabled: this.loading }));
@@ -1044,12 +1257,22 @@ export default class FactoryHq extends View {
       decisions: pendingDecisionsCount,
       repos: reposList.length ? (enabledReposCount < reposList.length ? `${enabledReposCount}/${reposList.length}` : reposList.length) : 0,
     };
+    const releaseFailed = (d?.releases ?? []).some((r) => RELEASE_FAILED.has(r.status));
+    const toneFor = (id, n) => {
+      if (!n) return t.dim;
+      if (id === "decisions") return c.alert;
+      if (id === "dash") return c.warn;
+      if (id === "releases") return releaseFailed ? c.alert : c.info;
+      if (id === "lanes") return c.working;
+      return t.muted;
+    };
     return h_flex()
       .flex_none()
-      .h(40)
+      .h(46)
       .px(12)
-      .gap(2)
-      .items_end()
+      .gap(4)
+      .items_center()
+      .overflow_hidden()
       .bg(t.chrome ?? t.surface)
       .border_b(1)
       .border_color(t.border)
@@ -1057,26 +1280,75 @@ export default class FactoryHq extends View {
         TABS.map((tb) => {
           const active = this.tab === tb.id;
           const n = counts[tb.id];
-          const tone = tb.id === "decisions" && n > 0 ? c.alert : tb.id === "dash" && n > 0 ? c.warn : t.dim;
+          const tone = toneFor(tb.id, n);
           return h_flex()
             .id(`tab-${tb.id}`)
-            .h(34)
-            .px(12)
-            .gap(6)
+            .flex_none()
+            .h(30)
+            .px(10)
+            .gap(7)
             .items_center()
+            .rounded(8)
+            .whitespace_nowrap()
             .cursor_pointer()
-            .border_b(2)
-            .border_color(active ? t.accent : alpha(t.accent, 0))
+            .border_1()
+            .border_color(active ? alpha(t.accent, 0.7) : alpha(t.border, 0))
+            .bg(active ? alpha(t.accent, 0.2) : alpha(t.accent, 0))
             .text_color(active ? t.foreground : t.muted)
-            .hover((s) => s.text_color(t.foreground))
+            .when(!active, (el) => el.hover((s) => s.bg(t.raised ?? alpha(t.accent, 0.08)).text_color(t.foreground)))
+            .tooltip(`${tb.label} (${tb.key})`)
             .on_click((_e, cx) => {
               this.setTab(tb.id, cx);
               cx.notify();
             })
-            .child(div().text_size(10).text_color(t.dim).child(tb.key))
-            .child(div().text_size(12).font_medium().child(tb.label))
-            .when(Boolean(n), (el) => el.child(div().px(5).rounded(999).bg(alpha(tone, 0.18)).text_size(10).text_color(tone).child(String(n))));
+            .child(
+              div()
+                .flex_none()
+                .w(16)
+                .h(16)
+                .rounded(4)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(10)
+                .font_bold()
+                .bg(active ? t.accent : alpha(t.dim, 0.18))
+                .text_color(active ? (t.canvas ?? t.background) : t.dim)
+                .child(tb.key),
+            )
+            .child(div().text_size(12).when(active, (el) => el.font_semibold()).when(!active, (el) => el.font_medium()).child(tb.label))
+            .when(Boolean(n), (el) =>
+              el.child(div().px(6).rounded(999).bg(alpha(tone, active ? 0.3 : 0.18)).text_size(10).font_semibold().text_color(tone).child(String(n))),
+            );
         }),
+      );
+  }
+
+  footer(t) {
+    const hints = [["0-9", "tabs"], ["←/→", "prev/next"], ["r", "refresh"]];
+    if (this.tab === "lanes") hints.push(["f", `filter: ${this.lanesFilter}`], ["s", `sort: ${this.lanesSort}`]);
+    if (this.tab === "repos") hints.push(["f", `filter: ${this.repoFilter}`]);
+    const active = TABS.find((tb) => tb.id === this.tab);
+    return h_flex()
+      .flex_none()
+      .h(26)
+      .px(16)
+      .gap(14)
+      .items_center()
+      .overflow_hidden()
+      .bg(t.chrome ?? t.surface)
+      .border_t(1)
+      .border_color(t.border)
+      .child(div().flex_none().text_size(11).font_semibold().text_color(t.accent).child(active?.label ?? ""))
+      .children(
+        hints.map(([k, label]) =>
+          h_flex()
+            .flex_none()
+            .gap(5)
+            .items_center()
+            .child(div().px(5).rounded(4).bg(alpha(t.dim, 0.18)).text_size(10).font_semibold().text_color(t.foreground).child(k))
+            .child(div().text_size(10).text_color(t.dim).whitespace_nowrap().child(label)),
+        ),
       );
   }
 
@@ -1372,9 +1644,9 @@ export default class FactoryHq extends View {
   attentionList(t, c) {
     const items = this.data.attention ?? [];
     if (!items.length) {
-      return h_flex().gap(8).items_center().py(6).child(dot(c.ok)).child(div().text_color(t.muted).child("All clear — nothing needs a human."));
+      return emptyState(t, "All clear — nothing needs a human", "new alerts and NEEDS_USER lanes appear here", { tone: c.ok });
     }
-    return v_flex().gap(6).children(
+    return v_flex().gap(4).children(
       items.map((a, i) => {
         const tone = a.severity === "alert" ? c.alert : c.warn;
         const ctx = this.attentionBeadContext(a);
@@ -1382,25 +1654,18 @@ export default class FactoryHq extends View {
         const open = this.expanded.has(key);
         const info = open ? this.attentionDetails(a, ctx) : null;
         const al = info?.al ?? (a.kind === "alert" ? (this.data.alerts ?? []).find((x) => x.alert_id === a.target_id) : null);
-        const row = h_flex()
-          .id(`att-${i}`)
-          .gap(10)
-          .px(10)
-          .py(8)
-          .items_center()
-          .rounded(8)
-          .bg(alpha(tone, open ? 0.14 : 0.08))
-          .border_1()
-          .border_color(alpha(tone, open ? 0.55 : 0.3))
-          .cursor_pointer()
-          .hover((s) => s.bg(alpha(tone, 0.16)))
-          .on_click((_e, cx) => {
+        const row = rowShell(t, {
+          id: `att-${i}`,
+          tone,
+          open,
+          tint: true,
+          onClick: (_e, cx) => {
             this.toggle(key);
             cx.notify();
-          })
-          .child(div().w(3).h(26).rounded(2).bg(tone))
-          .child(div().text_size(10).text_color(t.dim).child(open ? "▾" : "▸"))
-          .child(pill(words(a.kind).toUpperCase(), tone))
+          },
+        })
+          .child(div().w(10).flex_none().text_size(10).text_color(t.dim).child(open ? "▾" : "▸"))
+          .child(div().w(84).flex_none().child(pill(words(a.kind).toUpperCase(), tone, { size: 10 })))
           .child(
             v_flex()
               .flex_1()
@@ -1408,11 +1673,11 @@ export default class FactoryHq extends View {
               .child(div().font_semibold().truncate().child(`${a.target_id && a.kind !== "ceo" ? `${a.target_id} · ` : ""}${a.label}`))
               .when(Boolean(a.detail), (el) => el.child(div().text_size(11).text_color(t.muted).truncate().child(a.detail))),
           )
-          .child(div().text_size(10).text_color(t.dim).child(fmtAgo(a.sort_ts)))
+          .child(ageCell(t, fmtAgo(a.sort_ts)))
           .when(Boolean(ctx?.issueId && ctx?.repoPath), (el) =>
             el.child(
               this.button(t, `spawn-${a.kind}-${a.target_id}`, "Spawn", {
-                tone: c.working,
+                tone: c.info,
                 confirm: true,
                 onClick: (_e, cx) => {
                   cx.stop_propagation();
@@ -1429,6 +1694,7 @@ export default class FactoryHq extends View {
           .when(Boolean(ctx?.issueId && ctx?.repo), (el) =>
             el.child(
               this.button(t, `snooze-${a.kind}-${a.target_id}`, "Snooze 24h", {
+                tone: t.muted,
                 confirm: true,
                 onClick: (_e, cx) => {
                   cx.stop_propagation();
@@ -1473,34 +1739,18 @@ export default class FactoryHq extends View {
           .gap(0)
           .child(row)
           .child(
-            v_flex()
-              .ml(14)
-              .mt(4)
-              .mb(4)
-              .p(12)
-              .gap(6)
-              .rounded(8)
-              .bg(t.raised)
-              .border_1()
-              .border_color(alpha(tone, 0.25))
+            detailPanel(t, tone)
               .when(Boolean(info.title), (el) => el.child(div().text_size(12).font_semibold().text_color(t.foreground).child(info.title)))
               .when(info.lines.length > 0, (el) =>
                 el.child(v_flex().gap(3).children(info.lines.map((ln) => div().text_size(12).text_color(t.foreground).child(ln)))),
               )
               .when(info.lines.length === 0, (el) => el.child(div().text_size(11).text_color(t.dim).child("No additional details.")))
-              .when(info.facts.length > 0, (el) =>
-                el.child(
-                  v_flex()
-                    .gap(3)
-                    .pt(2)
-                    .children(info.facts.map(([k, v]) => h_flex().gap(10).child(div().w(110).flex_none().text_size(11).text_color(t.dim).child(k)).child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).child(String(v))))),
-                ),
-              )
+              .when(info.facts.length > 0, (el) => el.child(factGrid(t, info.facts)))
               .when(Boolean(info.ceo?.address || info.laneId || info.releaseId || ctx?.issueId || a.kind === "beads"), (el) =>
                 el.child(
                   h_flex()
                     .gap(6)
-                    .pt(4)
+                    .pt(2)
                     .when(Boolean(info.ceo?.address), (el2) =>
                       el2.child(
                         this.button(t, `att-focus-ceo-${i}`, "Focus CEO", {
@@ -1591,18 +1841,18 @@ export default class FactoryHq extends View {
                 .items_center()
                 .py(8)
                 .rounded(8)
-                .bg(n ? alpha(c.working, 0.14) : t.raised)
+                .bg(n ? alpha(c.info, 0.14) : t.raised)
                 .border_1()
-                .border_color(n ? alpha(c.working, 0.4) : t.border)
-                .child(div().text_size(18).font_semibold().text_color(n ? c.working : t.dim).child(String(n)))
+                .border_color(n ? alpha(c.info, 0.4) : t.border)
+                .child(div().text_size(18).font_semibold().text_color(n ? c.info : t.dim).child(String(n)))
                 .child(div().text_size(10).text_color(t.muted).child(STAGE_SHORT[st] ?? st));
             }),
           ),
       )
       .child(
         visible.length
-          ? v_flex().gap(4).children(visible.map((l) => this.laneRow(t, c, l, { compact: true })))
-          : empty(t, "Idle — no lanes running; the CEO pane spawns new work."),
+          ? v_flex().gap(2).children(visible.map((l) => this.laneRow(t, c, l, { compact: true })))
+          : emptyState(t, "Idle — no lanes running", "the CEO pane spawns new work; press 3 for lane history"),
       );
   }
 
@@ -1613,23 +1863,24 @@ export default class FactoryHq extends View {
       .filter((i) => i.status === "open" && !busy.has(`${i.repo}:${i.id}`))
       .sort((a, b) => num(a.priority, 2) - num(b.priority, 2) || String(b.created_at).localeCompare(String(a.created_at)))
       .slice(0, limit);
-    if (!ready.length) return empty(t, "No ready beads.");
-    return v_flex().gap(2).children(ready.map((i) => this.beadRow(t, c, i, { compact: true })));
+    if (!ready.length) return emptyState(t, "No ready beads", this.loaded.beads ? "press 1 to triage beads" : "bead scan still loading");
+    return v_flex().gap(1).children(ready.map((i) => this.beadRow(t, c, i, { compact: true })));
   }
 
   activity(t, c, limit) {
     const evs = (this.data.events ?? []).slice(0, limit);
-    if (!evs.length) return empty(t, "No events in the last 7 days.");
+    if (!evs.length) return emptyState(t, "No events in the last 7 days", "lane transitions and CEO wakes appear here");
     const tone = (s) => ({ error: c.alert, warn: c.warn, accent: c.ok, header: c.info, muted: t.dim })[s] ?? t.muted;
     return v_flex().gap(3).children(
       evs.map((ev) =>
         h_flex()
           .gap(8)
+          .px(4)
           .items_center()
-          .child(div().w(32).flex_none().text_size(10).text_color(t.dim).child(fmtAgo(ev.created_at)))
+          .child(div().w(52).flex_none().text_size(10).text_color(t.dim).text_right().whitespace_nowrap().child(ago(fmtAgo(ev.created_at))))
           .child(dot(tone(ev.style), 6))
           .child(div().w(130).flex_none().text_size(11).text_color(t.muted).truncate().child(ev.lane_id ?? "hq"))
-          .child(div().flex_1().min_w(0).text_size(11).text_color(tone(ev.style) === t.dim ? t.muted : tone(ev.style)).truncate().child(ev.text)),
+          .child(div().flex_1().min_w(0).text_size(11).text_color(tone(ev.style) === t.dim || tone(ev.style) === t.muted ? t.foreground : tone(ev.style)).truncate().child(ev.text)),
       ),
     );
   }
@@ -1637,19 +1888,16 @@ export default class FactoryHq extends View {
   fleetStrip(t, c) {
     const hosts = this.data?.fleet ?? [];
     if (!hosts.length) return null;
-    return h_flex()
-      .flex_wrap()
-      .gap(6)
-      .items_center()
-      .child(div().text_size(10).font_semibold().text_color(t.dim).child("FLEET"))
-      .children(
-        hosts.map((h) => {
+    return toolbar(t, [
+      {
+        label: "FLEET",
+        chips: hosts.map((h) => {
           const name = h.machine || h.host_name || "?";
           const ok = Boolean(h.ok);
           const active = num(h.active_lanes);
           const held = num(h.held_lanes);
           const issues = num(h.open_alerts) + num(h.blocked_lanes);
-          const tone = !ok ? c.warn : issues > 0 ? c.alert : active > 0 ? c.working : c.ok;
+          const tone = !ok ? c.warn : issues > 0 ? c.alert : active > 0 ? c.info : c.ok;
           const heldBit = held > 0 ? ` · ⏸${held}` : "";
           const label = !ok
             ? `${name} (${h.state || "offline"})`
@@ -1658,7 +1906,8 @@ export default class FactoryHq extends View {
               : `● ${name} · ${active}L${heldBit}`;
           return pill(label, tone);
         }),
-      );
+      },
+    ]);
   }
 
   autospawnRepos() {
@@ -1724,84 +1973,84 @@ export default class FactoryHq extends View {
     const enabledRepos = repos.filter((r) => r.enabled);
     const disabledCount = repos.length - enabledRepos.length;
     const prioritized = enabledRepos.filter((r) => r.priority_rank !== null && r.priority_rank !== undefined);
-    const engineLabel = !p ? "autospawn" : !p.enabled ? "OFF" : p.paused ? "PAUSED" : `ON · ${words(p.mode || "propose_and_labeled")}`;
+    const engineLabel = !p ? "autospawn" : !p.enabled ? "OFF" : p.paused ? "⏸ PAUSED" : `✓ ON · ${words(p.mode || "propose_and_labeled")}`;
     const engineTone = !p ? t.muted : !p.enabled ? t.dim : p.paused ? c.warn : c.ok;
     const workOn = Boolean(p?.auto_spawn_work);
     const workMaxP = num(p?.auto_spawn_work_max_priority, 2);
-    return h_flex()
-      .id("dash-autospawn-strip")
-      .flex_wrap()
-      .gap(6)
-      .items_center()
-      .child(div().text_size(10).font_semibold().text_color(t.dim).child("AUTOSPAWN"))
-      .child(pill(engineLabel, engineTone))
-      .when(Boolean(p), (el) =>
-        el.child(
-          div()
+    const goRepos = (_e, cx) => {
+      this.setTab("repos", cx);
+      cx.notify();
+    };
+    const chips = [
+      pill(engineLabel, engineTone),
+      p
+        ? div()
             .id("dash-autospawn-work-pill")
             .cursor_pointer()
             .on_click((_e, cx) => {
               this.setTab("config", cx);
               cx.notify();
             })
-            .child(pill(workOn ? `work ON ≤P${workMaxP}` : "work OFF", workOn ? c.working : t.dim)),
-        ),
-      )
-      .when(repos.length > 0, (el) =>
-        el.child(
-          div()
-            .id("dash-autospawn-summary")
-            .cursor_pointer()
-            .on_click((_e, cx) => {
-              this.setTab("repos", cx);
-              cx.notify();
-            })
-            .child(pill(`${enabledRepos.length}/${repos.length} repos`, enabledRepos.length ? c.info : c.warn)),
-        ),
-      )
-      .children(
-        prioritized.slice(0, 4).map((r) =>
-          div()
-            .id(`dash-prio-${r.repo}`)
-            .cursor_pointer()
-            .on_click((_e, cx) => {
-              this.setTab("repos", cx);
-              cx.notify();
-            })
-            .child(pill(`#${r.priority_rank} ${r.repo}`, c.violet)),
-        ),
-      )
-      .when(disabledCount > 0, (el) => el.child(pill(`${disabledCount} off`, t.dim)))
-      .child(
-        this.button(t, "dash-manage-repos", "Manage repos", {
-          tone: c.teal,
-          onClick: (_e, cx) => {
-            this.setTab("repos", cx);
-            cx.notify();
-          },
-        }),
-      )
-      .child(
-        this.button(t, "dash-open-config", "Config", {
-          tone: c.violet,
-          onClick: (_e, cx) => {
-            this.setTab("config", cx);
-            cx.notify();
-          },
-        }),
-      );
+            .child(pill(workOn ? `work ON ≤P${workMaxP}` : "work OFF", workOn ? c.info : t.dim))
+        : null,
+      repos.length > 0
+        ? div().id("dash-autospawn-summary").cursor_pointer().on_click(goRepos).child(pill(`${enabledRepos.length}/${repos.length} repos`, enabledRepos.length ? c.ok : c.warn))
+        : null,
+      ...prioritized.slice(0, 4).map((r) => div().id(`dash-prio-${r.repo}`).cursor_pointer().on_click(goRepos).child(pill(`#${r.priority_rank} ${r.repo}`, c.violet))),
+      disabledCount > 0 ? pill(`${disabledCount} off`, t.dim) : null,
+    ];
+    return toolbar(t, [{ label: "AUTOSPAWN", chips }], [
+      this.button(t, "dash-manage-repos", "Manage repos", { tone: c.teal, onClick: goRepos }),
+      this.button(t, "dash-open-config", "Config", {
+        tone: t.muted,
+        onClick: (_e, cx) => {
+          this.setTab("config", cx);
+          cx.notify();
+        },
+      }),
+    ]).id("dash-autospawn-strip");
   }
 
   dashView(t, c) {
     const d = this.data;
-    const rel = (d.releases ?? []).filter((r) => !RELEASE_SETTLED.has(r.status)).slice(0, 5);
+    const k = d.kpis ?? {};
+    const att = d.attention ?? [];
+    const alertN = att.filter((a) => a.severity === "alert").length;
+    const attTone = att.length ? (alertN ? c.alert : c.warn) : c.ok;
+    const relAll = (d.releases ?? []).filter((r) => !RELEASE_SETTLED.has(r.status));
+    const rel = relAll.slice(0, 5);
+    const relFailed = relAll.filter((r) => RELEASE_FAILED.has(r.status)).length;
+    const lanes = d.lanes ?? [];
+    const isHeld = (l) => Boolean(l.held) || String(l.status ?? "").toUpperCase() === "HELD";
+    const activeN = lanes.filter((l) => l.active && !isHeld(l)).length;
+    const heldN = lanes.filter(isHeld).length;
     const fleet = this.fleetStrip(t, c);
     const autospawn = this.autospawnStrip(t, c);
     return v_flex()
       .gap(14)
+      .child(
+        pageHeader(t, {
+          title: "Dash",
+          tone: attTone,
+          summary: [
+            att.length ? [`▲ ${att.length} need you`, attTone] : ["✓ all clear", c.ok],
+            `${activeN}/${num(k.max_lanes, 4)} lanes`,
+            heldN ? [`⏸ ${heldN} held`, c.warn] : null,
+            `${num(k.open_beads)} open beads`,
+            relAll.length ? [`${relAll.length} release${relAll.length === 1 ? "" : "s"} in flight`, relFailed ? c.alert : c.info] : null,
+          ],
+        }),
+      )
       .when(Boolean(fleet), (el) => el.child(fleet))
       .when(Boolean(autospawn), (el) => el.child(autospawn))
-      .child(card(t, { title: "Attention", accent: (d.attention ?? []).length ? c.warn : c.ok, right: div().text_size(11).text_color(t.dim).child(`${(d.attention ?? []).length} items`), body: this.attentionList(t, c) }))
+      .child(
+        card(t, {
+          title: "Attention",
+          accent: attTone,
+          right: cardRight(t, att.length ? `${alertN} alert · ${att.length - alertN} warn` : "0 items"),
+          body: this.attentionList(t, c),
+        }),
+      )
       .child(this.kpiTiles(t, c))
       .child(
         h_flex()
@@ -1812,16 +2061,23 @@ export default class FactoryHq extends View {
               .flex_1()
               .min_w(0)
               .gap(14)
-              .child(card(t, { title: "Pipeline", accent: c.working, right: div().text_size(11).text_color(t.dim).child((() => { const a = (d.lanes ?? []).filter((l) => l.active && !l.held && String(l.status ?? "").toUpperCase() !== "HELD").length; const h = (d.lanes ?? []).filter((l) => l.held || String(l.status ?? "").toUpperCase() === "HELD").length; return h > 0 ? `${a} active · ${h} held` : `${a} active`; })()), body: this.pipeline(t, c) }))
-              .child(card(t, { title: "Next up", accent: c.info, body: this.nextUp(t, c, 8) })),
+              .child(card(t, { title: "Pipeline", accent: activeN ? c.info : t.dim, right: cardRight(t, heldN > 0 ? `${activeN} active · ${heldN} held` : `${activeN} active`), body: this.pipeline(t, c) }))
+              .child(card(t, { title: "Next up", accent: t.accent, right: cardRight(t, "open · by priority"), body: this.nextUp(t, c, 8) })),
           )
           .child(
             v_flex()
               .flex_1()
               .min_w(0)
               .gap(14)
-              .child(card(t, { title: "Releases", accent: c.teal, body: rel.length ? v_flex().gap(4).children(rel.map((r) => this.releaseRow(t, c, r, { compact: true }))) : empty(t, "No releases in flight.") }))
-              .child(card(t, { title: "Activity", accent: c.violet, body: this.activity(t, c, 18) })),
+              .child(
+                card(t, {
+                  title: "Releases",
+                  accent: relFailed ? c.alert : relAll.length ? c.info : t.dim,
+                  right: cardRight(t, relAll.length > rel.length ? `${rel.length} of ${relAll.length} in flight` : `${relAll.length} in flight`),
+                  body: rel.length ? v_flex().gap(2).children(rel.map((r) => this.releaseRow(t, c, r, { compact: true }))) : emptyState(t, "No releases in flight", "press 5 for release history"),
+                }),
+              )
+              .child(card(t, { title: "Activity", accent: t.accent, right: cardRight(t, "last 7 days"), body: this.activity(t, c, 18) })),
           ),
       );
   }
@@ -1830,79 +2086,81 @@ export default class FactoryHq extends View {
     const key = `beads:${i.repo}:${i.id}`;
     const open = this.expanded.has(key);
     const pt = priorityTone(i.priority, c);
+    const row = rowShell(t, {
+      id: `bead-${i.repo}-${i.id}-${compact ? "c" : "f"}`,
+      tone: beadTone(i.status, c),
+      open,
+      compact: true,
+      onClick: (_e, cx) => {
+        this.toggle(key);
+        cx.notify();
+      },
+    })
+      .child(div().w(26).flex_none().text_size(10).font_bold().text_color(pt).child(`P${num(i.priority, 2)}`))
+      .when(!compact, (el) => el.child(div().w(104).flex_none().child(statusPill(t, c, i.status, { tone: beadTone(i.status, c), size: 10 }))))
+      .child(div().w(compact ? 110 : 140).flex_none().text_size(11).text_color(t.muted).truncate().child(i.id))
+      .child(div().flex_1().min_w(0).truncate().child(i.title))
+      .when(!compact, (el) => el.child(div().w(64).flex_none().text_size(10).text_color(t.dim).truncate().child(i.issue_type || "—")))
+      .child(div().w(compact ? 90 : 130).flex_none().text_size(10).text_color(t.dim).truncate().child(i.repo))
+      .child(ageCell(t, fmtIsoAgo(i.updated_at || i.created_at)));
+    if (!open) return row;
+    const split = this.splitMachineRepo(i.repo_path, "");
+    const canAct = (i.status === "open" || i.status === "ready") && Boolean(split.repoPath);
+    const ctx = { issueId: i.id, repo: i.repo, rawRepo: i.repo, repoPath: split.repoPath, machine: split.machine };
     return v_flex()
+      .child(row)
       .child(
-        h_flex()
-          .id(`bead-${i.repo}-${i.id}-${compact ? "c" : "f"}`)
-          .gap(8)
-          .px(8)
-          .py(5)
-          .items_center()
-          .rounded(6)
-          .cursor_pointer()
-          .hover((s) => s.bg(t.hover))
-          .when(open, (el) => el.bg(t.selected ?? t.hover))
-          .on_click((_e, cx) => {
-            this.toggle(key);
-            cx.notify();
-          })
-          .child(div().w(26).flex_none().text_size(10).font_bold().text_color(pt).child(`P${num(i.priority, 2)}`))
-          .when(!compact, (el) => el.child(pill(words(i.status), beadTone(i.status, c))))
-          .child(div().w(compact ? 110 : 140).flex_none().text_size(11).text_color(t.muted).truncate().child(i.id))
-          .child(div().flex_1().min_w(0).truncate().child(i.title))
-          .when(!compact, (el) => el.child(div().w(60).flex_none().text_size(10).text_color(t.dim).truncate().child(i.issue_type)))
-          .child(div().w(compact ? 90 : 130).flex_none().text_size(10).text_color(t.dim).truncate().child(i.repo))
-          .child(div().w(30).flex_none().text_size(10).text_color(t.dim).child(fmtIsoAgo(i.updated_at || i.created_at))),
-      )
-      .when(open, (el) => {
-        const split = this.splitMachineRepo(i.repo_path, "");
-        const canAct = (i.status === "open" || i.status === "ready") && Boolean(split.repoPath);
-        const ctx = { issueId: i.id, repo: i.repo, rawRepo: i.repo, repoPath: split.repoPath, machine: split.machine };
-        return el.child(
-          v_flex()
-            .ml(34)
-            .mb(6)
-            .px(10)
-            .py(8)
-            .gap(4)
-            .rounded(6)
-            .bg(t.raised)
-            .child(div().text_size(11).text_color(t.muted).child(`${i.repo_path}${i.assignee ? ` · ${i.assignee}` : ""} · created ${fmtIsoAgo(i.created_at)} ago`))
-            .child(div().text_size(12).text_color(t.foreground).child(i.description || "No description."))
-            .when(canAct, (el2) =>
-              el2.child(
-                h_flex()
-                  .gap(6)
-                  .pt(4)
-                  .child(
-                    this.button(t, `bead-spawn-${i.repo}-${i.id}`, "Spawn", {
-                      tone: c.working,
-                      confirm: true,
-                      onClick: (_e, cx) =>
-                        this.action(
-                          `bead-spawn-${i.repo}-${i.id}`,
-                          `Spawn ${i.id}`,
-                          this.beadActionArgs(ctx, ["spawn", "--repo", ctx.repoPath, i.id, "--no-focus"]),
-                          cx,
-                        ),
-                    }),
-                  )
-                  .child(
-                    this.button(t, `bead-snooze-${i.repo}-${i.id}`, "Snooze 24h", {
-                      confirm: true,
-                      onClick: (_e, cx) =>
-                        this.action(
-                          `bead-snooze-${i.repo}-${i.id}`,
-                          `Snooze ${i.id}`,
-                          this.hqActionArgs(["proactive", "triage", "record", "--repo", i.repo, "--issue", i.id, "--verdict", "manual_decision", "--reason", "Snoozed from factory-hq", "--snooze-hours", "24"]),
-                          cx,
-                        ),
-                    }),
-                  ),
-              ),
+        detailPanel(t)
+          .child(
+            factGrid(
+              t,
+              [
+                ["status", words(i.status)],
+                ["priority", `P${num(i.priority, 2)}`],
+                ["type", i.issue_type],
+                ["repo", i.repo_path || i.repo],
+                ["assignee", i.assignee],
+                ["created", i.created_at ? ago(fmtIsoAgo(i.created_at)) : ""],
+                ["updated", i.updated_at ? ago(fmtIsoAgo(i.updated_at)) : ""],
+              ],
+              { labelW: 90 },
             ),
-        );
-      });
+          )
+          .child(div().text_size(12).text_color(i.description ? t.foreground : t.dim).child(i.description || "No description."))
+          .when(canAct, (el2) =>
+            el2.child(
+              h_flex()
+                .gap(6)
+                .pt(2)
+                .child(
+                  this.button(t, `bead-spawn-${i.repo}-${i.id}`, "Spawn", {
+                    tone: c.info,
+                    confirm: true,
+                    onClick: (_e, cx) =>
+                      this.action(
+                        `bead-spawn-${i.repo}-${i.id}`,
+                        `Spawn ${i.id}`,
+                        this.beadActionArgs(ctx, ["spawn", "--repo", ctx.repoPath, i.id, "--no-focus"]),
+                        cx,
+                      ),
+                  }),
+                )
+                .child(
+                  this.button(t, `bead-snooze-${i.repo}-${i.id}`, "Snooze 24h", {
+                    tone: t.muted,
+                    confirm: true,
+                    onClick: (_e, cx) =>
+                      this.action(
+                        `bead-snooze-${i.repo}-${i.id}`,
+                        `Snooze ${i.id}`,
+                        this.hqActionArgs(["proactive", "triage", "record", "--repo", i.repo, "--issue", i.id, "--verdict", "manual_decision", "--reason", "Snoozed from factory-hq", "--snooze-hours", "24"]),
+                        cx,
+                      ),
+                  }),
+                ),
+            ),
+          ),
+      );
   }
 
   beadsView(t, c) {
@@ -1917,39 +2175,93 @@ export default class FactoryHq extends View {
       .sort((a, b2) => num(a.priority, 2) - num(b2.priority, 2) || String(b2.updated_at || b2.created_at).localeCompare(String(a.updated_at || a.created_at)));
     const shown = filtered.slice(0, BEAD_LIMIT);
     const errs = Object.entries(b.errors ?? {});
+    const statusLabel = this.beadStatus === "all" ? "All" : words(this.beadStatus).replace(/^./, (ch) => ch.toUpperCase());
+    const loadingBeads = !this.loaded.beads && this.loading;
     return v_flex()
       .gap(12)
       .child(
-        h_flex()
-          .flex_wrap()
-          .gap(8)
-          .child(tile(t, "Open", num(counts.open), { tone: c.info }))
-          .child(tile(t, "In progress", num(counts.in_progress), { tone: c.working }))
-          .child(tile(t, "Blocked", num(counts.blocked), { tone: counts.blocked ? c.alert : undefined }))
-          .child(tile(t, "Closed", num(counts.closed)))
-          .child(tile(t, "Repos", `${num(b.repos_with_beads)}/${num(b.repos_scanned)}`, { sub: "with beads / scanned" })),
+        pageHeader(t, {
+          title: "Beads",
+          tone: num(counts.blocked) ? c.alert : t.accent,
+          summary: [
+            `${num(counts.open)} open`,
+            num(counts.in_progress) ? [`● ${num(counts.in_progress)} in progress`, c.info] : null,
+            num(counts.blocked) ? [`▲ ${num(counts.blocked)} blocked`, c.alert] : null,
+            num(counts.closed) ? [`✓ ${num(counts.closed)} closed`, c.ok] : null,
+            `${num(b.repos_with_beads)}/${num(b.repos_scanned)} repos`,
+            errs.length ? [`✗ ${errs.length} scan error${errs.length === 1 ? "" : "s"}`, c.alert] : null,
+          ],
+        }),
       )
-      .when(errs.length > 0, (el) => el.child(card(t, { title: "Scan errors", accent: c.warn, body: v_flex().gap(4).children(errs.map(([r, e]) => div().text_size(11).text_color(c.warn).child(`${r}: ${e}`))) })))
+      .child(
+        toolbar(t, [
+          {
+            label: "status",
+            chips: BEAD_STATUSES.map((s) =>
+              this.chip(t, `bs-${s}`, `${words(s)}${s !== "all" && counts[s] ? ` ${counts[s]}` : ""}`, this.beadStatus === s, () => {
+                this.beadStatus = s;
+                this.beadRepo = null;
+              }, s === "all" ? undefined : beadTone(s, c)),
+            ),
+          },
+          {
+            label: "repo",
+            chips: [
+              this.chip(t, "br-all", "all repos", !this.beadRepo, () => (this.beadRepo = null)),
+              ...topRepos.map(([r, n]) => this.chip(t, `br-${r}`, `${r} ${n}`, this.beadRepo === r, () => (this.beadRepo = this.beadRepo === r ? null : r))),
+            ],
+          },
+        ]),
+      )
+      .when(errs.length > 0, (el) =>
+        el.child(
+          card(t, {
+            title: "Scan errors",
+            accent: c.alert,
+            right: cardRight(t, `${errs.length} repo${errs.length === 1 ? "" : "s"}`),
+            body: v_flex().gap(3).children(errs.map(([r, e]) => h_flex().gap(8).child(div().text_size(11).text_color(c.alert).child("✗")).child(div().w(200).flex_none().text_size(11).text_color(t.muted).truncate().child(r)).child(div().flex_1().min_w(0).text_size(11).text_color(c.alert).truncate().child(String(e))))),
+          }),
+        ),
+      )
       .child(
         card(t, {
-          title: "Beads",
-          accent: c.info,
-          right: div().text_size(11).text_color(t.dim).child(filtered.length > shown.length ? `showing ${shown.length} of ${filtered.length}` : `${filtered.length}`),
-          body: v_flex()
-            .gap(8)
-            .child(h_flex().gap(4).flex_wrap().children(BEAD_STATUSES.map((s) => this.chip(t, `bs-${s}`, `${words(s)}${s !== "all" && counts[s] ? ` ${counts[s]}` : ""}`, this.beadStatus === s, () => {
-              this.beadStatus = s;
-              this.beadRepo = null;
-            }, s === "all" ? undefined : beadTone(s, c)))))
-            .child(h_flex().gap(4).flex_wrap().child(this.chip(t, "br-all", "all repos", !this.beadRepo, () => (this.beadRepo = null))).children(topRepos.map(([r, n]) => this.chip(t, `br-${r}`, `${r} ${n}`, this.beadRepo === r, () => (this.beadRepo = this.beadRepo === r ? null : r)))))
-            .child(shown.length ? v_flex().gap(1).children(shown.map((i) => this.beadRow(t, c, i))) : empty(t, "No beads match.")),
+          title: `${statusLabel} beads${this.beadRepo ? ` · ${this.beadRepo}` : ""}`,
+          accent: beadTone(this.beadStatus, c),
+          right: cardRight(t, filtered.length > shown.length ? `showing ${shown.length} of ${filtered.length}` : `${filtered.length}`),
+          body: shown.length
+            ? v_flex().gap(1).child(tableHeader(t, BEAD_COLS)).children(shown.map((i) => this.beadRow(t, c, i)))
+            : loadingBeads
+              ? emptyState(t, "Scanning beads…", "first scan of all repos can take a few seconds")
+              : emptyState(t, `No ${this.beadStatus === "all" ? "" : `${words(this.beadStatus)} `}beads${this.beadRepo ? ` in ${this.beadRepo}` : ""}`, "pick another status or repo chip above"),
         }),
       );
   }
 
   statsView(t, c) {
     const s = this.data.stats;
-    if (!s) return empty(t, "Stats unavailable.");
+    const k = this.data.kpis ?? {};
+    const fp = k.first_pass_rate;
+    const fpTone = fp === null || fp === undefined ? null : fp >= 0.7 ? c.ok : fp >= 0.4 ? c.warn : c.alert;
+    const header = pageHeader(t, {
+      title: "Stats",
+      tone: t.accent,
+      summary: [
+        `window ${this.since}`,
+        `${num(k.total_lanes)} lanes`,
+        `${pct(k.completion_rate)} done`,
+        [`1st pass ${pct(fp)}`, fpTone],
+        num(k.human_escalations) ? [`${num(k.human_escalations)} human escalations`, c.warn] : null,
+        fmtCost(k.cost_usd) || null,
+      ],
+    });
+    const bar = toolbar(t, [{ label: "window", chips: this.sinceChips(t, "stats-since") }]);
+    if (!s) {
+      return v_flex()
+        .gap(12)
+        .child(header)
+        .child(bar)
+        .child(card(t, { title: "Factory stats", accent: t.dim, body: emptyState(t, this.loading ? "Loading stats…" : "Stats unavailable", this.loading ? "computing lane metrics" : "press r to refresh or pick another window") }));
+    }
     const sum = s.summary ?? {};
     const ver = s.verdicts ?? {};
     const fail = s.failures ?? {};
@@ -1965,9 +2277,12 @@ export default class FactoryHq extends View {
     models.sort((a, b) => num(b.total_tokens) - num(a.total_tokens));
     const tokMax = Math.max(1, ...models.map((m) => num(m.total_tokens)));
     const kv = (obj, toneFn) =>
-      h_flex().gap(6).flex_wrap().children(Object.entries(obj ?? {}).sort((a, b) => num(b[1]) - num(a[1])).map(([k, v]) => pill(`${words(k)} ${v}`, toneFn ? toneFn(k) : t.muted)));
+      h_flex().gap(6).flex_wrap().children(Object.entries(obj ?? {}).sort((a, b) => num(b[1]) - num(a[1])).map(([key, v]) => pill(`${words(key)} ${v}`, toneFn ? toneFn(key) : t.muted)));
+    const failRows = (fail.recent_failures ?? []).slice(0, 6);
     return v_flex()
       .gap(14)
+      .child(header)
+      .child(bar)
       .child(this.kpiTiles(t, c))
       .child(
         h_flex()
@@ -1981,45 +2296,49 @@ export default class FactoryHq extends View {
               .child(
                 card(t, {
                   title: "Review verdicts",
-                  accent: c.ok,
-                  right: div().text_size(11).text_color(t.dim).child(`${num(ver.total)} total · cap hit ${num(ver.cap_exceeded_count)}`),
-                  body: v_flex()
-                    .gap(8)
-                    .child(stacked(t, byVerdict.map(([k, v]) => ({ value: v, color: verdictTone(k) })), { height: 12 }))
-                    .child(legend(t, byVerdict.map(([k, v]) => [`${k} ${v}`, verdictTone(k)]))),
+                  accent: t.accent,
+                  right: cardRight(t, `${num(ver.total)} total · cap hit ${num(ver.cap_exceeded_count)}`),
+                  body: byVerdict.length
+                    ? v_flex()
+                        .gap(8)
+                        .child(stacked(t, byVerdict.map(([key, v]) => ({ value: v, color: verdictTone(key) })), { height: 12 }))
+                        .child(legend(t, byVerdict.map(([key, v]) => [`${key} ${v}`, verdictTone(key)])))
+                    : emptyState(t, "No review verdicts in window", "widen the window above"),
                 }),
               )
               .child(
                 card(t, {
                   title: "Stage timings",
-                  accent: c.working,
+                  accent: c.info,
                   right: legend(t, [["median", c.info], ["p90", alpha(c.info, 0.35)]]),
-                  body: v_flex().gap(8).children(
-                    stages.map(([name, v]) =>
-                      v_flex()
-                        .gap(3)
-                        .child(
-                          h_flex()
-                            .justify_between()
-                            .child(div().font_medium().child(name))
-                            .child(div().text_size(11).text_color(t.muted).child(`p50 ${fmtDur(v.median_seconds)} · p90 ${fmtDur(v.p90_seconds)} · max ${fmtDur(v.max_seconds)} · ${num(v.visits)} visits`)),
-                        )
-                        .child(
-                          div()
-                            .relative()
-                            .w_full()
-                            .h(8)
-                            .child(div().absolute().top(0).left(0).h(8).w(`${((Math.min(num(v.p90_seconds), stageMax) / stageMax) * 100).toFixed(1)}%`).rounded(4).bg(alpha(c.info, 0.35)))
-                            .child(div().absolute().top(0).left(0).h(8).w(`${((Math.min(num(v.median_seconds), stageMax) / stageMax) * 100).toFixed(1)}%`).rounded(4).bg(c.info)),
+                  body: stages.length
+                    ? v_flex().gap(8).children(
+                        stages.map(([name, v]) =>
+                          v_flex()
+                            .gap(3)
+                            .child(
+                              h_flex()
+                                .justify_between()
+                                .child(div().font_medium().child(name))
+                                .child(div().text_size(11).text_color(t.muted).text_right().child(`p50 ${fmtDur(v.median_seconds)} · p90 ${fmtDur(v.p90_seconds)} · max ${fmtDur(v.max_seconds)} · ${num(v.visits)} visits`)),
+                            )
+                            .child(
+                              div()
+                                .relative()
+                                .w_full()
+                                .h(8)
+                                .child(div().absolute().top(0).left(0).h(8).w(`${((Math.min(num(v.p90_seconds), stageMax) / stageMax) * 100).toFixed(1)}%`).rounded(4).bg(alpha(c.info, 0.35)))
+                                .child(div().absolute().top(0).left(0).h(8).w(`${((Math.min(num(v.median_seconds), stageMax) / stageMax) * 100).toFixed(1)}%`).rounded(4).bg(c.info)),
+                            ),
                         ),
-                    ),
-                  ),
+                      )
+                    : emptyState(t, "No stage timings in window", "widen the window above"),
                 }),
               )
               .child(
                 card(t, {
                   title: "Lead time",
-                  accent: c.teal,
+                  accent: t.accent,
                   body: h_flex()
                     .flex_wrap()
                     .gap(8)
@@ -2040,56 +2359,92 @@ export default class FactoryHq extends View {
                 card(t, {
                   title: "Top repair findings",
                   accent: c.warn,
-                  right: div().text_size(11).text_color(t.dim).child(`${num(sum.repairs?.total_rounds)} rounds · ${num(sum.repairs?.lanes_with_repairs)} lanes`),
+                  right: cardRight(t, `${num(sum.repairs?.total_rounds)} rounds · ${num(sum.repairs?.lanes_with_repairs)} lanes`),
                   body: findings.length
                     ? v_flex().gap(6).children(
                         findings.map((f) =>
                           v_flex()
                             .gap(2)
-                            .child(h_flex().justify_between().child(div().text_size(11).truncate().child(f.key)).child(div().text_size(11).text_color(t.muted).child(String(f.count))))
+                            .child(h_flex().gap(8).justify_between().child(div().flex_1().min_w(0).text_size(11).truncate().child(f.key)).child(div().flex_none().text_size(11).text_color(t.muted).text_right().child(String(f.count))))
                             .child(meter(t, num(f.count), findMax, c.warn, { height: 5 })),
                         ),
                       )
-                    : empty(t, "No repair findings."),
+                    : emptyState(t, "No repair findings", "first-pass reviews found nothing to fix", { tone: c.ok }),
                 }),
               )
               .child(
                 card(t, {
                   title: "Failures",
-                  accent: c.alert,
-                  right: div().text_size(11).text_color(t.dim).child(`rate ${pct(fail.failure_rate)} · ${num(fail.blocker_events_total)} blocker events`),
+                  accent: num(fail.terminal_failed_lanes) || num(fail.currently_blocked_lanes) ? c.alert : c.ok,
+                  right: cardRight(t, `rate ${pct(fail.failure_rate)} · ${num(fail.blocker_events_total)} blocker events`),
                   body: v_flex()
                     .gap(8)
-                    .child(h_flex().gap(8).child(pill(`terminal ${num(fail.terminal_failed_lanes)}`, fail.terminal_failed_lanes ? c.alert : t.muted)).child(pill(`blocked now ${num(fail.currently_blocked_lanes)}`, fail.currently_blocked_lanes ? c.warn : t.muted)))
-                    .when(Object.keys(fail.by_category ?? {}).length > 0, (el) => el.child(kv(fail.by_category, () => c.alert)))
-                    .when(Object.keys(fail.by_stage ?? {}).length > 0, (el) => el.child(kv(fail.by_stage, () => c.warn)))
-                    .children((fail.recent_failures ?? []).slice(0, 6).map((r) => div().text_size(11).text_color(t.muted).truncate().child(typeof r === "string" ? r : `${r.lane_id ?? ""} ${words(r.category ?? r.failure_category ?? "")} ${r.stage ?? ""}`))),
+                    .child(
+                      h_flex()
+                        .gap(8)
+                        .child(pill(`✗ terminal ${num(fail.terminal_failed_lanes)}`, fail.terminal_failed_lanes ? c.alert : t.dim))
+                        .child(pill(`▲ blocked now ${num(fail.currently_blocked_lanes)}`, fail.currently_blocked_lanes ? c.alert : t.dim)),
+                    )
+                    .when(Object.keys(fail.by_category ?? {}).length > 0, (el) => el.child(chipGroup(t, { label: "category", chips: [kv(fail.by_category, () => c.alert)] })))
+                    .when(Object.keys(fail.by_stage ?? {}).length > 0, (el) => el.child(chipGroup(t, { label: "stage", chips: [kv(fail.by_stage, () => c.alert)] })))
+                    .when(failRows.length > 0, (el) =>
+                      el.child(
+                        v_flex().gap(2).children(
+                          failRows.map((r) =>
+                            h_flex()
+                              .gap(8)
+                              .child(div().flex_none().text_size(11).text_color(c.alert).child("✗"))
+                              .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate().child(typeof r === "string" ? r : `${r.lane_id ?? ""} · ${words(r.category ?? r.failure_category ?? "")} · ${r.stage ?? ""}`)),
+                          ),
+                        ),
+                      ),
+                    ),
                 }),
               )
-              .child(card(t, { title: "Lanes by status", accent: c.violet, body: v_flex().gap(8).child(kv(sum.by_status)).child(kv(sum.by_delivery_mode, () => c.info)) })),
+              .child(
+                card(t, {
+                  title: "Lanes by status",
+                  accent: t.accent,
+                  body: v_flex()
+                    .gap(8)
+                    .child(chipGroup(t, { label: "status", chips: [kv(sum.by_status, (key) => statusMeta(key, c, t).tone)] }))
+                    .child(chipGroup(t, { label: "delivery", chips: [kv(sum.by_delivery_mode)] })),
+                }),
+              ),
           ),
       )
       .child(
         card(t, {
           title: "Tokens by model",
-          accent: c.violet,
-          right: div().text_size(11).text_color(t.dim).child(`${num(s.tokens?.unobserved_total)} unobserved sessions`),
+          accent: t.accent,
+          right: cardRight(t, `${num(s.tokens?.unobserved_total)} unobserved sessions`),
           body: models.length
-            ? v_flex().gap(6).children(
-                models.slice(0, 12).map((m, i) =>
-                  h_flex()
-                    .gap(10)
-                    .items_center()
-                    .child(div().w(80).flex_none().text_size(10).text_color(t.dim).truncate().child(words(m.scope)))
-                    .child(div().w(220).flex_none().text_size(11).truncate().child(m.model ?? "?"))
-                    .child(div().w(46).flex_none().text_size(10).text_color(t.dim).child(m.runtime ?? ""))
-                    .child(div().flex_1().min_w(40).child(meter(t, num(m.total_tokens), tokMax, [c.violet, c.info, c.teal, c.ok][i % 4], { height: 6 })))
-                    .child(div().w(60).flex_none().text_size(11).text_right().child(fmtTokens(m.total_tokens)))
-                    .child(div().w(70).flex_none().text_size(10).text_color(t.dim).text_right().child(`${num(m.observed_sessions)}/${num(m.observed_sessions) + num(m.unobserved_sessions)} obs`))
-                    .child(div().w(54).flex_none().text_size(10).text_color(t.muted).text_right().child(fmtCost(m.cost_usd) || "—")),
-                ),
-              )
-            : empty(t, "No token data."),
+            ? v_flex()
+                .gap(4)
+                .child(
+                  tableHeader(t, [
+                    { label: "Scope", w: 80 },
+                    { label: "Model", w: 220 },
+                    { label: "Runtime", w: 46 },
+                    { label: "Share", flex: true },
+                    { label: "Tokens", w: 60, right: true },
+                    { label: "Observed", w: 70, right: true },
+                    { label: "Cost", w: 54, right: true },
+                  ]),
+                )
+                .children(
+                  models.slice(0, 12).map((m, i) =>
+                    rowShell(t, { id: `tok-${i}`, compact: true })
+                      .child(div().w(80).flex_none().text_size(10).text_color(t.dim).truncate().child(words(m.scope)))
+                      .child(div().w(220).flex_none().text_size(11).truncate().child(m.model ?? "?"))
+                      .child(div().w(46).flex_none().text_size(10).text_color(t.dim).truncate().child(m.runtime ?? ""))
+                      .child(div().flex_1().min_w(40).child(meter(t, num(m.total_tokens), tokMax, [c.violet, c.info, c.teal, c.ok][i % 4], { height: 6 })))
+                      .child(div().w(60).flex_none().text_size(11).text_right().child(fmtTokens(m.total_tokens)))
+                      .child(div().w(70).flex_none().text_size(10).text_color(t.dim).text_right().child(`${num(m.observed_sessions)}/${num(m.observed_sessions) + num(m.unobserved_sessions)} obs`))
+                      .child(div().w(54).flex_none().text_size(10).text_color(t.muted).text_right().child(fmtCost(m.cost_usd) || "—")),
+                  ),
+                )
+            : emptyState(t, "No token data", "run factory-ctl stats --sync-tokens to import usage"),
         }),
       );
   }
@@ -2100,43 +2455,41 @@ export default class FactoryHq extends View {
     const nowSec = Date.now() / 1000;
     const meta = laneStatusMeta(l, c, nowSec);
     const tone = meta.color;
+    const attention = meta.bucket === "attention";
     const prog = l.progress && !l.progress.is_done ? l.progress : null;
     const space = this.laneSpace(l);
     const lp = this.lanePanes(l);
     const elapsed = fmtDur((l.completed_at ?? nowSec) - num(l.created_at));
     const createdAgo = fmtAgo(l.created_at);
-    const createdSuffix = createdAgo ? ` · ${createdAgo}` : "";
-    const row = h_flex()
-      .id(`lane-${l.lane_id}-${compact ? "c" : "f"}`)
-      .gap(10)
-      .px(10)
-      .py(compact ? 6 : 8)
-      .items_center()
-      .rounded(8)
-      .bg(compact ? alpha(tone, 0.05) : t.surface)
-      .border_1()
-      .border_color(alpha(tone, meta.bucket === "attention" || l.attention ? 0.5 : 0.18))
-      .cursor_pointer()
-      .hover((s) => s.bg(alpha(tone, 0.1)))
-      .on_click((_e, cx) => {
+    const createdSuffix = createdAgo ? ` · ${createdAgo} ago` : "";
+    const canDecide = !compact && (meta.code === "needs_user" || meta.code === "needs_intake" || meta.code === "blocked");
+    const row = rowShell(t, {
+      id: `lane-${l.lane_id}-${compact ? "c" : "f"}`,
+      tone,
+      open,
+      compact,
+      tint: attention || Boolean(l.attention),
+      onClick: (_e, cx) => {
         if (compact) {
           this.setTab("lanes");
           this.expanded.add(key);
         } else this.toggle(key);
         cx.notify();
-      })
-      .child(div().w(3).h(compact ? 22 : 30).rounded(2).bg(tone))
+      },
+    })
       .child(
         v_flex()
           .w(compact ? 150 : 190)
           .flex_none()
+          .min_w(0)
           .child(div().font_semibold().truncate().child(l.lane_id))
           .child(div().text_size(10).text_color(t.dim).truncate().child(compact ? l.repo_name : `${l.repo_name} · ${l.branch}`)),
       )
-      .child(v_flex().flex_none().gap(3).child(stageTrack(t, c, l.stage)).child(div().text_size(10).text_color(t.muted).child(STAGE_SHORT[l.stage] ?? l.stage)))
-      .child(pill(`${meta.icon} ${meta.label}`, tone))
+      .child(v_flex().w(100).flex_none().gap(3).child(stageTrack(t, c, l.stage)).child(div().text_size(10).text_color(t.muted).child(STAGE_SHORT[l.stage] ?? l.stage)))
+      .child(div().w(120).flex_none().child(pill(`${meta.icon} ${meta.label}`, tone)))
       .child(
         h_flex()
+          .w(44)
           .flex_none()
           .gap(3)
           .children(
@@ -2155,31 +2508,40 @@ export default class FactoryHq extends View {
           .when(Boolean(prog), (el) =>
             el
               .child(div().text_size(11).text_color(t.muted).truncate().child(`${prog.count_label || ""} ${prog.current_target || prog.phase || ""}`.trim()))
-              .when(prog.total !== null && prog.total !== undefined && num(prog.total) > 0, (el2) => el2.child(meter(t, num(prog.completed), num(prog.total), prog.is_failed ? c.alert : c.working, { height: 4 }))),
+              .when(prog.total !== null && prog.total !== undefined && num(prog.total) > 0, (el2) => el2.child(meter(t, num(prog.completed), num(prog.total), prog.is_failed ? c.alert : c.info, { height: 4 }))),
           )
-          .when(!prog && Boolean(l.blocker_summary), (el) => el.child(div().text_size(11).text_color(c.warn).truncate().child(l.blocker_summary)))
-          .when(!prog && !l.blocker_summary && !compact, (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(`${l.delivery_mode} · ${l.delivery_style} · ${l.builder_model}`))),
+          .when(!prog && Boolean(l.blocker_summary), (el) => el.child(div().text_size(11).text_color(attention ? c.alert : c.warn).truncate().child(l.blocker_summary)))
+          .when(!prog && !l.blocker_summary && !compact && [l.delivery_mode, l.delivery_style, l.builder_model].some(Boolean), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child([l.delivery_mode, l.delivery_style, l.builder_model].filter(Boolean).join(" · ")))),
       )
-      .child(div().flex_none().text_size(10).text_color(t.dim).child(compact ? `R${num(l.repair_rounds)} · ${elapsed}` : `R${num(l.repair_rounds)} · ${elapsed}${createdSuffix}`))
-      .when(!compact && (meta.code === "needs_user" || meta.code === "needs_intake" || meta.code === "blocked"), (el) =>
+      .child(div().w(compact ? 90 : 130).flex_none().text_size(10).text_color(t.dim).text_right().whitespace_nowrap().child(compact ? `R${num(l.repair_rounds)} · ${elapsed}` : `R${num(l.repair_rounds)} · ${elapsed}${createdSuffix}`))
+      .when(!compact, (el) =>
         el.child(
-          this.button(t, `decide-lane-${l.lane_id}`, "Decide", {
-            tone: c.violet,
-            onClick: (_e, cx) => {
-              cx.stop_propagation();
-              this.openDecisionFor(l.lane_id, cx);
-            },
-          }),
-        ),
-      )
-      .when(Boolean(space) && !compact, (el) =>
-        el.child(
-          this.button(t, `open-${l.lane_id}`, "Open", {
-            onClick: (_e, cx) => {
-              cx.stop_propagation();
-              run("space.select", { id: space.id });
-            },
-          }),
+          h_flex()
+            .w(LANE_ACT_W)
+            .flex_none()
+            .gap(4)
+            .justify_end()
+            .when(canDecide, (el2) =>
+              el2.child(
+                this.button(t, `decide-lane-${l.lane_id}`, "Decide", {
+                  tone: c.violet,
+                  onClick: (_e, cx) => {
+                    cx.stop_propagation();
+                    this.openDecisionFor(l.lane_id, cx);
+                  },
+                }),
+              ),
+            )
+            .when(Boolean(space), (el2) =>
+              el2.child(
+                this.button(t, `open-${l.lane_id}`, "Open", {
+                  onClick: (_e, cx) => {
+                    cx.stop_propagation();
+                    run("space.select", { id: space.id });
+                  },
+                }),
+              ),
+            ),
         ),
       );
     if (!open) return row;
@@ -2194,37 +2556,37 @@ export default class FactoryHq extends View {
       ["pipeline", l.pipeline_version ?? "—"],
       ["escalations", `ceo ${num(l.ceo_wakes)} · human ${num(l.human_escalations)} · jev overrides ${num(l.jev_overrides)}`],
       ["first pass", l.first_pass_accept === null || l.first_pass_accept === undefined ? "—" : l.first_pass_accept ? "yes" : "no"],
-      ["updated", `${fmtAgo(l.updated_at)} ago`],
+      ["updated", ago(fmtAgo(l.updated_at))],
     ];
     const findings = Object.entries(l.finding_counts ?? {});
     return v_flex()
       .gap(0)
       .child(row)
       .child(
-        v_flex()
-          .ml(14)
-          .mt(4)
-          .mb(6)
-          .p(12)
-          .gap(6)
-          .rounded(8)
-          .bg(t.raised)
-          .children(facts.map(([k, v]) => h_flex().gap(10).child(div().w(90).flex_none().text_size(11).text_color(t.dim).child(k)).child(div().flex_1().min_w(0).text_size(11).truncate().child(String(v ?? "—")))))
-          .when(findings.length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().children(findings.map(([k, v]) => pill(`${k} ×${v}`, c.warn)))))
-          .when(Boolean(l.blocker_summary), (el) => el.child(div().text_size(11).text_color(c.warn).child(l.blocker_summary)))
+        detailPanel(t, attention ? tone : null)
+          .child(factGrid(t, facts, { labelW: 90 }))
+          .when(findings.length > 0, (el) => el.child(chipGroup(t, { label: "findings", chips: findings.map(([fk, v]) => pill(`${fk} ×${v}`, c.warn, { size: 10 })) })))
+          .when(Boolean(l.blocker_summary), (el) => el.child(div().text_size(11).text_color(attention ? c.alert : c.warn).child(l.blocker_summary)))
           .when(Array.isArray(l.progress?.items) && l.progress.items.length > 0, (el) =>
-            el.child(v_flex().gap(2).children(l.progress.items.slice(0, 12).map((it) => h_flex().gap(6).child(dot(evalTone(it.status, c), 6)).child(div().text_size(11).text_color(t.muted).truncate().child(`${it.name ?? it.target ?? it.id ?? ""} ${it.status ?? ""}`))))),
+            el.child(v_flex().gap(2).children(l.progress.items.slice(0, 12).map((it) => h_flex().gap(6).items_center().child(dot(evalTone(it.status, c), 6)).child(div().text_size(11).text_color(t.muted).truncate().child(`${it.name ?? it.target ?? it.id ?? ""} ${it.status ?? ""}`))))),
           )
           .child(
             h_flex()
               .gap(6)
-              .pt(4)
+              .pt(2)
               .child(this.button(t, `ack-lane-${l.lane_id}`, "Ack alerts", { tone: c.warn, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`ack-lane-${l.lane_id}`, `Ack ${l.lane_id}`, this.ackLaneArgs(l), cx); } }))
               .when(l.stage === "closeout" || l.status === "DONE", (el) =>
                 el.child(this.button(t, `approve-${l.lane_id}`, "Approve done", { tone: c.ok, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`approve-${l.lane_id}`, `Approve ${l.lane_id}`, this.machineActionArgs(l.lane_id, l.machine, (id) => ["approve-done", id]), cx); } })),
               ),
           ),
       );
+  }
+
+  laneTable(t, c, lanes) {
+    return v_flex()
+      .gap(2)
+      .child(tableHeader(t, LANE_COLS))
+      .children(lanes.map((l) => this.laneRow(t, c, l)));
   }
 
   lanesView(t, c) {
@@ -2242,6 +2604,7 @@ export default class FactoryHq extends View {
     const fleet = this.data.fleet ?? [];
     const occ = summary.stage_occupancy;
     const closedCount = Math.max(0, summary.done - summary.ready);
+    const lockHolder = lock?.holder ?? lock?.owner ?? lock?.held;
     const filterCounts = {
       active: summary.active + summary.held,
       attention: summary.attention,
@@ -2249,115 +2612,156 @@ export default class FactoryHq extends View {
       done: summary.done,
       all: summary.total,
     };
-    const sortLabels = { urgency: "Urgency", updated: "Updated", created: "Created", stage: "Stage", elapsed: "Elapsed", lane: "Lane" };
+    const sortLabels = { urgency: "urgency", updated: "updated", created: "created", stage: "stage", elapsed: "elapsed", lane: "lane" };
+    const wikiChips = [
+      lockHolder ? pill(`wiki lock: ${lock.holder ?? lock.owner ?? "held"}`, c.warn) : null,
+      wqPending > 0 ? pill(`wiki queue: ${wqPending} pending`, c.warn) : null,
+      wqFailed > 0 ? pill(`wiki queue: ${wqFailed} failed`, c.alert) : null,
+    ].filter(Boolean);
+    const filterTitle = { active: "Active lanes", attention: "Lanes needing attention", running: "Running lanes", done: "Finished lanes", all: "All lanes" }[this.lanesFilter] ?? "Lanes";
     return v_flex()
-      .gap(10)
+      .gap(12)
       .child(
-        h_flex()
-          .gap(6)
-          .flex_wrap()
-          .items_center()
-          .child(pill(`${summary.active}/${maxLanes} active`, summary.active >= maxLanes ? c.warn : c.info))
-          .when(summary.held > 0, (el) => el.child(pill(`⏸ ${summary.held} held`, c.warn)))
-          .child(this.chip(t, "lane-sum-attn", `▲ ${summary.attention} attention`, this.lanesFilter === "attention", () => (this.lanesFilter = this.lanesFilter === "attention" ? "active" : "attention")))
-          .child(pill(`⏱ ${summary.waiting} waiting`, summary.waiting > 0 ? c.warn : t.dim))
-          .child(this.chip(t, "lane-sum-work", `● ${summary.working} working`, this.lanesFilter === "running", () => (this.lanesFilter = this.lanesFilter === "running" ? "active" : "running")))
-          .child(pill(`○ ${summary.idle} idle`, summary.idle > 0 ? c.info : t.dim))
-          .child(this.chip(t, "lane-sum-ready", `✓ ${summary.ready} ready`, this.lanesFilter === "done", () => (this.lanesFilter = this.lanesFilter === "done" ? "active" : "done")))
-          .child(pill(`· ${closedCount} done`, t.dim))
-          .child(div().flex_1())
-          .when(Boolean(lock?.holder ?? lock?.owner ?? lock?.held), (el) => el.child(pill(`wiki lock: ${lock.holder ?? lock.owner ?? "held"}`, c.warn)))
-          .when(wqPending > 0, (el) => el.child(pill(`wiki queue: ${wqPending} pending`, c.warn)))
-          .when(wqFailed > 0, (el) => el.child(pill(`wiki queue: ${wqFailed} failed`, c.alert)))
-          .children(gates.map(([g, on]) => pill(`${words(g)} ${on ? "on" : "off"}`, on ? c.ok : t.dim))),
+        pageHeader(t, {
+          title: "Lanes",
+          tone: summary.attention ? c.alert : summary.waiting || summary.held ? c.warn : summary.active ? c.info : t.dim,
+          summary: [
+            [`${summary.active}/${maxLanes} active`, summary.active >= maxLanes ? c.warn : c.info],
+            summary.attention ? [`▲ ${summary.attention} attention`, c.alert] : null,
+            summary.held ? [`⏸ ${summary.held} held`, c.warn] : null,
+            summary.waiting ? [`◌ ${summary.waiting} waiting`, c.warn] : null,
+            summary.working ? [`● ${summary.working} working`, c.info] : null,
+            summary.idle ? [`◌ ${summary.idle} idle`, null] : null,
+            summary.ready ? [`✓ ${summary.ready} ready`, c.ok] : null,
+            closedCount ? `${closedCount} done` : null,
+          ],
+        }),
       )
       .child(
-        h_flex()
-          .gap(6)
-          .flex_wrap()
-          .items_center()
-          .children(STAGES.map((st) => pill(`${STAGE_SHORT[st] ?? st} ${occ[st] ?? 0}`, (occ[st] ?? 0) > 0 ? c.info : t.dim)))
-          .when(fleet.length > 0, (el) => el.child(div().flex_1()).children(fleet.map((h) => pill(`${h.machine || h.host_name || "?"}:${num(h.active_lanes)}L${num(h.held_lanes) > 0 ? ` ⏸${num(h.held_lanes)}` : ""}`, h.ok ? c.ok : c.alert)))),
+        toolbar(t, [
+          { label: "filter", key: "f", chips: LANE_FILTERS.map((f) => this.chip(t, `lanes-filter-${f}`, `${f} ${filterCounts[f] ?? 0}`, this.lanesFilter === f, () => (this.lanesFilter = f), f === "attention" ? c.alert : undefined)) },
+          { label: "sort", key: "s", chips: LANE_SORTS.map((s) => this.chip(t, `lanes-sort-${s}`, sortLabels[s] ?? s, this.lanesSort === s, () => (this.lanesSort = s))) },
+          repos.length > 1
+            ? {
+                label: "repo",
+                chips: [this.chip(t, "lanes-repo-all", "all", !this.lanesRepo, () => (this.lanesRepo = null)), ...repos.map((r) => this.chip(t, `lanes-repo-${r}`, r, this.lanesRepo === r, () => (this.lanesRepo = r)))],
+              }
+            : null,
+        ]),
       )
       .child(
-        h_flex()
-          .gap(6)
-          .flex_wrap()
-          .items_center()
-          .child(div().text_size(11).text_color(t.dim).child("Filter:"))
-          .children(LANE_FILTERS.map((f) => this.chip(t, `lanes-filter-${f}`, `${f} ${filterCounts[f] ?? 0}`, this.lanesFilter === f, () => (this.lanesFilter = f))))
-          .child(div().w(8))
-          .child(div().text_size(11).text_color(t.dim).child("Sort:"))
-          .children(LANE_SORTS.map((s) => this.chip(t, `lanes-sort-${s}`, sortLabels[s] ?? s, this.lanesSort === s, () => (this.lanesSort = s))))
-          .when(repos.length > 1, (el) =>
-            el
-              .child(div().w(8))
-              .child(div().text_size(11).text_color(t.dim).child("Repo:"))
-              .child(this.chip(t, "lanes-repo-all", "all", !this.lanesRepo, () => (this.lanesRepo = null)))
-              .children(repos.map((r) => this.chip(t, `lanes-repo-${r}`, r, this.lanesRepo === r, () => (this.lanesRepo = r)))),
-          ),
+        toolbar(t, [
+          { label: "stages", chips: STAGES.map((st) => pill(`${STAGE_SHORT[st] ?? st} ${occ[st] ?? 0}`, (occ[st] ?? 0) > 0 ? c.info : t.dim, { size: 10 })) },
+          wikiChips.length ? { label: "wiki", chips: wikiChips } : null,
+          gates.length ? { label: "gates", chips: gates.map(([g, on]) => pill(`${on ? "✓" : "·"} ${words(g)}`, on ? c.ok : t.dim, { size: 10 })) } : null,
+          fleet.length ? { label: "fleet", chips: fleet.map((h) => pill(`${h.machine || h.host_name || "?"}:${num(h.active_lanes)}L${num(h.held_lanes) > 0 ? ` ⏸${num(h.held_lanes)}` : ""}`, h.ok ? c.ok : c.warn, { size: 10 })) } : null,
+        ]),
       )
-      .child(shown.length ? v_flex().gap(6).children(shown.map((l) => this.laneRow(t, c, l))) : empty(t, lanes.length === 0 ? "No lanes recorded." : `No lanes match filter "${this.lanesFilter}". Toggle “all” for history.`));
+      .child(
+        card(t, {
+          title: `${filterTitle}${this.lanesRepo ? ` · ${this.lanesRepo}` : ""}`,
+          accent: this.lanesFilter === "attention" ? c.alert : t.accent,
+          right: cardRight(t, `${shown.length} of ${summary.total} · sorted by ${this.lanesSort}`),
+          body: shown.length
+            ? this.laneTable(t, c, shown)
+            : lanes.length === 0
+              ? emptyState(t, "No lanes recorded", "the CEO pane spawns new work")
+              : emptyState(t, `No lanes match filter "${this.lanesFilter}"`, "press f to cycle filters — all shows history"),
+        }),
+      );
   }
 
   graphsView(t, c) {
     const s = this.data.stats;
-    if (!s) return empty(t, "Stats unavailable.");
-    const ts = s.timeseries ?? {};
+    const ts = s?.timeseries ?? {};
     const thr = ts.throughput ?? [];
     const tok = ts.tokens_over_time ?? [];
-    const stages = Object.entries(s.stages ?? {});
+    const stages = Object.entries(s?.stages ?? {});
     const stageTotal = Math.max(1, ...stages.map(([, v]) => num(v.total_seconds)));
     const lanesTotal = thr.reduce((a, b) => a + num(b.total), 0);
+    const failedTotal = thr.reduce((a, b) => a + num(b.failed_blocked), 0);
     const tokTotal = tok.reduce((a, b) => a + num(b.total_tokens), 0);
+    const header = pageHeader(t, {
+      title: "Graphs",
+      tone: t.accent,
+      summary: [
+        `window ${this.since}`,
+        s ? `${lanesTotal} lanes` : null,
+        failedTotal ? [`✗ ${failedTotal} failed/blocked`, c.alert] : null,
+        s ? `${fmtTokens(tokTotal)} tokens` : null,
+        s && ts.granularity ? `per ${ts.granularity}` : null,
+      ],
+    });
+    const bar = toolbar(t, [{ label: "window", chips: this.sinceChips(t, "graphs-since") }]);
+    if (!s) {
+      return v_flex()
+        .gap(12)
+        .child(header)
+        .child(bar)
+        .child(card(t, { title: "Factory graphs", accent: t.dim, body: emptyState(t, this.loading ? "Loading stats…" : "Stats unavailable", this.loading ? "computing time series" : "press r to refresh or pick another window") }));
+    }
+    const stageColors = [c.info, c.teal, c.warn, c.violet, c.ok, c.alert];
     return v_flex()
       .gap(14)
+      .child(header)
+      .child(bar)
       .child(
         card(t, {
           title: `Throughput per ${ts.granularity ?? "bucket"}`,
-          accent: c.ok,
-          right: legend(t, [["completed", c.ok], ["failed/blocked", c.alert], ["active", c.working]]),
+          accent: t.accent,
+          right: legend(t, [["completed", c.ok], ["failed/blocked", c.alert], ["active", c.info]]),
           body: thr.length
             ? v_flex()
                 .gap(6)
                 .child(columns(t, thr, [
                   { key: "completed", label: "completed", color: c.ok },
                   { key: "failed_blocked", label: "failed", color: c.alert },
-                  { key: "active", label: "active", color: c.working },
+                  { key: "active", label: "active", color: c.info },
                 ]))
                 .child(div().text_size(11).text_color(t.dim).child(`${lanesTotal} lanes in window`))
-            : empty(t, "No throughput data."),
+            : emptyState(t, "No throughput data", "widen the window above"),
         }),
       )
       .child(
         card(t, {
           title: "Tokens over time",
-          accent: c.violet,
-          right: div().text_size(11).text_color(t.dim).child(`${fmtTokens(tokTotal)} total`),
-          body: tok.length ? columns(t, tok, [{ key: "total_tokens", label: "tokens", color: c.violet, fmt: fmtTokens }]) : empty(t, "No token data."),
+          accent: t.accent,
+          right: cardRight(t, `${fmtTokens(tokTotal)} total`),
+          body: tok.length ? columns(t, tok, [{ key: "total_tokens", label: "tokens", color: c.violet, fmt: fmtTokens }]) : emptyState(t, "No token data", "run factory-ctl graphs --sync-tokens to import usage"),
         }),
       )
       .child(
         card(t, {
           title: "Where time goes (total per stage)",
-          accent: c.working,
-          body: v_flex()
-            .gap(10)
-            .child(stacked(t, stages.map(([, v], i) => ({ value: num(v.total_seconds), color: [c.info, c.working, c.warn, c.teal, c.violet, c.ok][i % 6] })), { height: 14 }))
-            .child(
-              v_flex().gap(6).children(
-                stages.map(([name, v], i) =>
-                  h_flex()
-                    .gap(10)
-                    .items_center()
-                    .child(dot([c.info, c.working, c.warn, c.teal, c.violet, c.ok][i % 6], 8))
-                    .child(div().w(90).flex_none().child(name))
-                    .child(div().flex_1().child(meter(t, num(v.total_seconds), stageTotal, [c.info, c.working, c.warn, c.teal, c.violet, c.ok][i % 6], { height: 8 })))
-                    .child(div().w(80).flex_none().text_size(11).text_right().child(fmtDur(v.total_seconds)))
-                    .child(div().w(70).flex_none().text_size(10).text_color(t.dim).text_right().child(`${num(v.visits)} visits`)),
-                ),
-              ),
-            ),
+          accent: t.accent,
+          body: stages.length
+            ? v_flex()
+                .gap(10)
+                .child(stacked(t, stages.map(([, v], i) => ({ value: num(v.total_seconds), color: stageColors[i % stageColors.length] })), { height: 14 }))
+                .child(
+                  v_flex()
+                    .gap(4)
+                    .child(
+                      tableHeader(t, [
+                        { label: "", w: 8 },
+                        { label: "Stage", w: 90 },
+                        { label: "Share", flex: true },
+                        { label: "Total", w: 80, right: true },
+                        { label: "Visits", w: 70, right: true },
+                      ]),
+                    )
+                    .children(
+                      stages.map(([name, v], i) =>
+                        rowShell(t, { id: `graph-stage-${name}`, compact: true })
+                          .child(dot(stageColors[i % stageColors.length], 8))
+                          .child(div().w(90).flex_none().truncate().child(name))
+                          .child(div().flex_1().min_w(0).child(meter(t, num(v.total_seconds), stageTotal, stageColors[i % stageColors.length], { height: 8 })))
+                          .child(div().w(80).flex_none().text_size(11).text_right().child(fmtDur(v.total_seconds)))
+                          .child(div().w(70).flex_none().text_size(10).text_color(t.dim).text_right().child(`${num(v.visits)}`)),
+                      ),
+                    ),
+                )
+            : emptyState(t, "No stage data", "widen the window above"),
         }),
       );
   }
@@ -2369,85 +2773,101 @@ export default class FactoryHq extends View {
     const label = r.tag || String(r.commit_sha ?? "").slice(0, 8);
     const settled = RELEASE_SETTLED.has(r.status);
     const failed = RELEASE_FAILED.has(r.status);
-    const row = h_flex()
-      .id(`rel-${r.release_id}-${compact ? "c" : "f"}`)
-      .gap(10)
-      .px(10)
-      .py(compact ? 6 : 8)
-      .items_center()
-      .rounded(8)
-      .bg(compact ? alpha(tone, 0.05) : t.surface)
-      .border_1()
-      .border_color(alpha(tone, 0.25))
-      .cursor_pointer()
-      .hover((s) => s.bg(alpha(tone, 0.1)))
-      .on_click((_e, cx) => {
+    const awaiting = r.status === "await_deploy_approval";
+    const ciTone = r.ci_state === "success" ? c.ok : r.ci_state === "failure" ? c.alert : c.info;
+    const row = rowShell(t, {
+      id: `rel-${r.release_id}-${compact ? "c" : "f"}`,
+      tone,
+      open,
+      compact,
+      tint: failed || awaiting,
+      onClick: (_e, cx) => {
         if (compact) {
           this.setTab("releases");
           this.expanded.add(key);
         } else this.toggle(key);
         cx.notify();
-      })
-      .child(div().w(3).h(compact ? 22 : 30).rounded(2).bg(tone))
+      },
+    })
       .child(
         v_flex()
           .w(compact ? 130 : 180)
           .flex_none()
+          .min_w(0)
           .child(div().font_semibold().truncate().child(r.repo_name))
           .child(div().text_size(10).text_color(t.dim).truncate().child(`${label}${r.issue_id ? ` · ${r.issue_id}` : ""}`)),
       )
-      .child(pill(words(r.status), tone))
-      .when(!compact, (el) => el.child(pill(`ci ${r.ci_state}`, r.ci_state === "success" ? c.ok : r.ci_state === "failure" ? c.alert : c.info)))
-      .when(!compact && (r.stages ?? []).length > 0, (el) =>
+      .child(div().w(160).flex_none().child(statusPill(t, c, r.status, { tone, size: 10 })))
+      .when(!compact, (el) => el.child(div().w(96).flex_none().child(pill(`ci ${r.ci_state ?? "?"}`, ciTone, { size: 10 }))))
+      .when(!compact, (el) =>
         el.child(
           h_flex()
+            .w(90)
+            .flex_none()
             .gap(3)
-            .children((r.stages ?? []).map((_st, i) => div().w(16).h(6).rounded(3).bg(i < num(r.current_stage_idx) ? c.ok : i === num(r.current_stage_idx) && !settled ? c.working : t.hover))),
+            .children((r.stages ?? []).map((_st, i) => div().w(14).h(6).rounded(3).bg(i < num(r.current_stage_idx) ? c.ok : i === num(r.current_stage_idx) && !settled ? c.info : t.hover))),
         ),
       )
       .child(div().flex_1().min_w(0).text_size(11).text_color(failed ? c.alert : t.muted).truncate().child(r.error_summary || r.rollout_detail || ""))
-      .child(div().flex_none().text_size(10).text_color(t.dim).child(fmtAgo(r.updated_at || r.created_at)))
-      .when(!compact && r.status === "await_deploy_approval", (el) =>
-        el
-          .child(this.button(t, `deploy-${r.release_id}`, "Deploy", { tone: c.ok, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`deploy-${r.release_id}`, `Deploy ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "deploy", id]), cx); } }))
-          .child(this.button(t, `skip-${r.release_id}`, "Skip", { tone: t.muted, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`skip-${r.release_id}`, `Skip ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "skip", id]), cx); } })),
-      )
-      .when(!compact && failed, (el) => el.child(this.button(t, `recheck-${r.release_id}`, "Recheck", { tone: c.warn, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`recheck-${r.release_id}`, `Recheck ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "recheck", id, "--tick"]), cx); } })));
+      .child(ageCell(t, fmtAgo(r.updated_at || r.created_at)))
+      .when(!compact, (el) =>
+        el.child(
+          h_flex()
+            .w(RELEASE_ACT_W)
+            .flex_none()
+            .gap(4)
+            .justify_end()
+            .when(awaiting, (el2) =>
+              el2
+                .child(this.button(t, `deploy-${r.release_id}`, "Deploy", { tone: c.ok, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`deploy-${r.release_id}`, `Deploy ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "deploy", id]), cx); } }))
+                .child(this.button(t, `skip-${r.release_id}`, "Skip", { tone: t.muted, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`skip-${r.release_id}`, `Skip ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "skip", id]), cx); } })),
+            )
+            .when(failed, (el2) => el2.child(this.button(t, `recheck-${r.release_id}`, "Recheck", { tone: c.warn, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`recheck-${r.release_id}`, `Recheck ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "recheck", id, "--tick"]), cx); } }))),
+        ),
+      );
     if (!open) return row;
     const checks = Object.entries(r.ci_checks ?? {});
+    const checkTone = (v) => (v === "success" ? c.ok : v === "failure" || v === "error" ? c.alert : c.info);
     return v_flex()
       .child(row)
       .child(
-        v_flex()
-          .ml(14)
-          .mt(4)
-          .mb(6)
-          .p(12)
-          .gap(8)
-          .rounded(8)
-          .bg(t.raised)
-          .child(div().text_size(11).text_color(t.muted).child(`${r.repo_slug ?? r.repo_root} · ${r.base_branch} @ ${String(r.commit_sha ?? "").slice(0, 12)} · deploy ${r.deploy_mode}`))
-          .when(Boolean(r.pr_url), (el) => el.child(div().text_size(11).text_color(c.info).child(`PR ${r.pr_url}`)))
-          .when(Boolean(r.kube_pr_url), (el) => el.child(div().text_size(11).text_color(c.info).child(`kube PR ${r.kube_pr_url}`)))
-          .when(checks.length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().children(checks.map(([k, v]) => pill(`${k}: ${v}`, v === "success" ? c.ok : v === "failure" || v === "error" ? c.alert : c.info)))))
-          .when((r.failed_checks ?? []).length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().children(r.failed_checks.map((k) => pill(`✗ ${k}`, c.alert)))))
-          .when((r.risk_flags ?? []).length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().children(r.risk_flags.map((k) => pill(`risk ${k}`, c.warn)))))
+        detailPanel(t, failed ? c.alert : null)
+          .child(
+            factGrid(
+              t,
+              [
+                ["repo", r.repo_slug ?? r.repo_root],
+                ["commit", `${r.base_branch} @ ${String(r.commit_sha ?? "").slice(0, 12)}`],
+                ["deploy mode", r.deploy_mode],
+                ["PR", r.pr_url],
+                ["kube PR", r.kube_pr_url],
+                ["error", r.error_summary],
+                ["rollout", r.rollout_detail],
+                ["rollback", r.rollback_cmd],
+              ],
+              { labelW: 90 },
+            ),
+          )
+          .when(checks.length > 0, (el) => el.child(chipGroup(t, { label: "checks", chips: checks.map(([k, v]) => pill(`${k}: ${v}`, checkTone(v), { size: 10 })) })))
+          .when((r.failed_checks ?? []).length > 0, (el) => el.child(chipGroup(t, { label: "failed", chips: r.failed_checks.map((k) => pill(`✗ ${k}`, c.alert, { size: 10 })) })))
+          .when((r.risk_flags ?? []).length > 0, (el) => el.child(chipGroup(t, { label: "risk", chips: r.risk_flags.map((k) => pill(`◌ ${k}`, c.warn, { size: 10 })) })))
           .when((r.stages ?? []).length > 0, (el) =>
             el.child(
               v_flex().gap(3).children(
                 r.stages.map((st, i) => {
-                  const st_tone = i < num(r.current_stage_idx) ? c.ok : i === num(r.current_stage_idx) && !settled ? c.working : t.dim;
+                  const done = i < num(r.current_stage_idx);
+                  const cur = i === num(r.current_stage_idx) && !settled;
+                  const stTone = done ? c.ok : cur ? c.info : t.dim;
                   return h_flex()
                     .gap(8)
                     .items_center()
-                    .child(dot(st_tone, 7))
+                    .child(div().w(12).flex_none().text_size(11).text_color(stTone).child(done ? "✓" : cur ? "●" : "·"))
                     .child(div().w(200).flex_none().text_size(11).truncate().child(st.name ?? `stage ${i + 1}`))
-                    .child(div().text_size(10).text_color(t.dim).truncate().child(`${st.cluster ?? ""} ${st.namespace ?? ""} ${(st.images ?? []).join(", ")}${st.hold ? " · hold" : st.auto_deploy ? " · auto" : ""}`));
+                    .child(div().flex_1().min_w(0).text_size(10).text_color(t.dim).truncate().child(`${st.cluster ?? ""} ${st.namespace ?? ""} ${(st.images ?? []).join(", ")}${st.hold ? " · hold" : st.auto_deploy ? " · auto" : ""}`));
                 }),
               ),
             ),
-          )
-          .when(Boolean(r.rollback_cmd), (el) => el.child(div().text_size(10).text_color(t.dim).child(`rollback: ${r.rollback_cmd}`))),
+          ),
       );
   }
 
@@ -2457,30 +2877,98 @@ export default class FactoryHq extends View {
     const shown = this.releasesAll ? rels : active;
     const byStatus = {};
     for (const r of rels) byStatus[r.status] = (byStatus[r.status] ?? 0) + 1;
+    const failedN = rels.filter((r) => RELEASE_FAILED.has(r.status)).length;
+    const awaitN = rels.filter((r) => r.status === "await_deploy_approval").length;
+    const deployedN = num(byStatus.deployed);
     return v_flex()
       .gap(12)
       .child(
-        h_flex()
-          .gap(8)
-          .items_center()
-          .child(this.chip(t, "rel-active", `in flight ${active.length}`, !this.releasesAll, () => (this.releasesAll = false)))
-          .child(this.chip(t, "rel-all", `all ${rels.length}`, this.releasesAll, () => (this.releasesAll = true)))
-          .child(div().flex_1())
-          .children(Object.entries(byStatus).map(([s, n]) => pill(`${words(s)} ${n}`, releaseTone(s, c)))),
+        pageHeader(t, {
+          title: "Releases",
+          tone: failedN ? c.alert : awaitN ? c.warn : active.length ? c.info : t.dim,
+          summary: [
+            `${active.length} in flight`,
+            failedN ? [`✗ ${failedN} failed`, c.alert] : null,
+            awaitN ? [`◌ ${awaitN} awaiting approval`, c.warn] : null,
+            deployedN ? [`✓ ${deployedN} deployed`, c.ok] : null,
+            `${rels.length} tracked`,
+          ],
+        }),
       )
-      .child(shown.length ? v_flex().gap(6).children(shown.map((r) => this.releaseRow(t, c, r))) : empty(t, this.releasesAll ? "No releases tracked." : "No releases in flight."));
+      .child(
+        toolbar(t, [
+          {
+            label: "show",
+            chips: [
+              this.chip(t, "rel-active", `in flight ${active.length}`, !this.releasesAll, () => (this.releasesAll = false)),
+              this.chip(t, "rel-all", `all ${rels.length}`, this.releasesAll, () => (this.releasesAll = true)),
+            ],
+          },
+          Object.keys(byStatus).length ? { label: "status", chips: Object.entries(byStatus).map(([s, n]) => statusPill(t, c, s, { label: `${words(s)} ${n}`, tone: releaseTone(s, c), size: 10 })) } : null,
+        ]),
+      )
+      .child(
+        card(t, {
+          title: this.releasesAll ? "All releases" : "Releases in flight",
+          accent: failedN ? c.alert : t.accent,
+          right: cardRight(t, `${shown.length}`),
+          body: shown.length
+            ? v_flex().gap(2).child(tableHeader(t, RELEASE_COLS)).children(shown.map((r) => this.releaseRow(t, c, r)))
+            : this.releasesAll
+              ? emptyState(t, "No releases tracked", "merged lanes with deploy targets appear here")
+              : emptyState(t, "No releases in flight", rels.length ? "click all to see release history" : "merged lanes with deploy targets appear here"),
+        }),
+      );
   }
 
   skillsView(t, c) {
     const s = this.data.skills;
-    if (!s) return empty(t, "Skills report unavailable (opt in via ~/.config/factory/skills.json or FACTORY_SKILL_TELEMETRY=1).");
+    const bar = toolbar(t, [
+      { label: "window", chips: this.sinceChips(t, "skills-since") },
+      s && Object.keys(s.sources_summary ?? {}).length
+        ? {
+            label: "sources",
+            chips: Object.entries(s.sources_summary ?? {}).map(([k, v]) => pill(`${k}: ${num(v.attempts)} att · ${num(v.observations)} obs · ${num(v.evaluations)} eval`, k === "live" ? c.info : t.muted, { size: 10 })),
+          }
+        : null,
+    ]);
+    if (!s) {
+      return v_flex()
+        .gap(12)
+        .child(pageHeader(t, { title: "Skills", tone: t.dim, summary: [`window ${this.since}`, "no report"] }))
+        .child(bar)
+        .child(
+          card(t, {
+            title: "Skill telemetry",
+            accent: t.dim,
+            body: this.loading
+              ? emptyState(t, "Loading skills report…", "collecting telemetry")
+              : emptyState(t, "Skills report unavailable", "opt in via ~/.config/factory/skills.json or FACTORY_SKILL_TELEMETRY=1"),
+          }),
+        );
+    }
     const tot = s.totals ?? {};
     const skills = (s.skills ?? []).slice().sort((a, b) => num(b.observed_loads) + num(b.total_reads) - (num(a.observed_loads) + num(a.total_reads)) || String(a.skill_id).localeCompare(String(b.skill_id)));
     const maxReads = Math.max(1, ...skills.map((k) => num(k.total_reads) + num(k.observed_loads)));
     const rec = (r) => (r === null || r === undefined ? "" : typeof r === "string" ? r : r.action ?? r.summary ?? r.verdict ?? r.reason ?? "");
     const tierDot = (label, tr) => h_flex().gap(3).items_center().child(dot(evalTone(tr?.status, c), 7)).child(div().text_size(9).text_color(t.dim).child(label));
+    const failingEvals = skills.filter((k) => [k.tier1, k.tier2, k.tier3].some((tr) => evalTone(tr?.status, c) === c.alert)).length;
     return v_flex()
       .gap(14)
+      .child(
+        pageHeader(t, {
+          title: "Skills",
+          tone: failingEvals ? c.alert : t.accent,
+          summary: [
+            `${skills.length} skills`,
+            `${num(tot.distinct_tasks)} tasks`,
+            num(tot.retries) ? [`◌ ${num(tot.retries)} retries`, c.warn] : null,
+            [`✓ ${num(tot.verified_passes)}/${num(tot.evaluated_tasks)} verified`, c.ok],
+            failingEvals ? [`✗ ${failingEvals} failing evals`, c.alert] : null,
+          ],
+        }),
+      )
+      .child(bar)
       .child(
         h_flex()
           .flex_wrap()
@@ -2492,61 +2980,75 @@ export default class FactoryHq extends View {
           .child(tile(t, "Tokens in", fmtTokens(num(tot.input_tokens) + num(tot.cache_read_tokens)), { sub: `${fmtTokens(tot.cache_read_tokens)} cached` }))
           .child(tile(t, "Tokens out", fmtTokens(tot.output_tokens))),
       )
-      .child(h_flex().gap(6).flex_wrap().children(Object.entries(s.sources_summary ?? {}).map(([k, v]) => pill(`${k}: ${num(v.attempts)} att · ${num(v.observations)} obs · ${num(v.evaluations)} eval`, k === "live" ? c.info : k === "eval" ? c.violet : t.muted))))
       .child(
         card(t, {
           title: "Skills",
-          accent: c.teal,
-          right: div().text_size(11).text_color(t.dim).child(`${skills.length} skills`),
+          accent: t.accent,
+          right: cardRight(t, `${skills.length} skills · by usage`),
           body: skills.length
-            ? v_flex().gap(2).children(
-                skills.map((k) => {
-                  const key = `skills:${k.skill_id}`;
-                  const open = this.expanded.has(key);
-                  const use = num(k.total_reads) + num(k.observed_loads);
-                  return v_flex()
-                    .child(
-                      h_flex()
-                        .id(`skill-${k.skill_id}`)
-                        .gap(10)
-                        .px(8)
-                        .py(5)
-                        .items_center()
-                        .rounded(6)
-                        .cursor_pointer()
-                        .hover((st) => st.bg(t.hover))
-                        .on_click((_e, cx) => {
-                          this.toggle(key);
-                          cx.notify();
-                        })
-                        .child(div().w(200).flex_none().truncate().font_medium().child(k.skill_id))
-                        .child(div().w(62).flex_none().child(pill(k.skill_tier ?? "?", k.skill_tier === "builtin" ? t.muted : c.info, { size: 10 })))
-                        .child(div().w(120).flex_none().child(meter(t, use, maxReads, c.teal, { height: 5 })))
-                        .child(div().w(70).flex_none().text_size(10).text_color(t.muted).child(`${num(k.observed_loads)} ld · ${num(k.total_reads)} rd`))
-                        .child(div().w(70).flex_none().text_size(10).text_color(t.muted).child(`${num(k.verified_passes)}/${num(k.evaluated_tasks)} pass`))
-                        .child(div().w(80).flex_none().child(pill(words(k.coverage_status ?? "?"), k.coverage_status === "observed" ? c.ok : c.warn, { size: 10 })))
-                        .child(h_flex().flex_none().gap(8).child(tierDot("T1", k.tier1)).child(tierDot("T2", k.tier2)).child(tierDot("T3", k.tier3)))
-                        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).truncate().child(clip(rec(k.recommendation), 120))),
-                    )
-                    .when(open, (el) =>
-                      el.child(
-                        v_flex()
-                          .ml(10)
-                          .mb(6)
-                          .p(10)
-                          .gap(4)
-                          .rounded(6)
-                          .bg(t.raised)
-                          .child(div().text_size(11).text_color(t.muted).child(`revision ${k.skill_revision ?? "?"} · lanes ${num(k.distinct_lanes)} · tasks ${num(k.distinct_tasks)} · retries ${num(k.retries)}`))
-                          .child(div().text_size(11).text_color(t.muted).child(`reads: repeated ${num(k.repeated_reads)} · denied ${num(k.denied_reads)} · failed ${num(k.failed_reads)} · advertised ${num(k.advertised_count)} · requested ${num(k.requested_count)}`))
-                          .child(div().text_size(11).text_color(t.muted).child(`median: ${k.median_elapsed_ms === null || k.median_elapsed_ms === undefined ? "n/a" : fmtDur(num(k.median_elapsed_ms) / 1000)} · ${k.median_tool_calls ?? "n/a"} tool calls · ${fmtTokens(k.median_input_tokens)} in / ${fmtTokens(k.median_output_tokens)} out`))
-                          .child(div().text_size(11).text_color(t.muted).child(`tier1 ${k.tier1?.status ?? "?"} (${(k.tier1?.finding_codes ?? []).join(", ") || "no findings"}) · tier2 ${k.tier2?.status ?? "?"} · tier3 ${k.tier3?.status ?? "?"}`))
-                          .when(Boolean(rec(k.recommendation)), (el2) => el2.child(div().text_size(12).child(rec(k.recommendation)))),
-                      ),
-                    );
-                }),
-              )
-            : empty(t, "No skills observed."),
+            ? v_flex()
+                .gap(1)
+                .child(
+                  tableHeader(t, [
+                    { label: "Skill", w: 200 },
+                    { label: "Tier", w: 62 },
+                    { label: "Usage", w: 120 },
+                    { label: "Loads · reads", w: 80, right: true },
+                    { label: "Pass", w: 70, right: true },
+                    { label: "Coverage", w: 96 },
+                    { label: "Evals", w: 110 },
+                    { label: "Recommendation", flex: true },
+                  ]),
+                )
+                .children(
+                  skills.map((k) => {
+                    const key = `skills:${k.skill_id}`;
+                    const open = this.expanded.has(key);
+                    const use = num(k.total_reads) + num(k.observed_loads);
+                    const covTone = k.coverage_status === "observed" ? c.ok : c.warn;
+                    const row = rowShell(t, {
+                      id: `skill-${k.skill_id}`,
+                      tone: covTone,
+                      open,
+                      compact: true,
+                      onClick: (_e, cx) => {
+                        this.toggle(key);
+                        cx.notify();
+                      },
+                    })
+                      .child(div().w(200).flex_none().truncate().font_medium().child(k.skill_id))
+                      .child(div().w(62).flex_none().child(pill(k.skill_tier ?? "?", k.skill_tier === "builtin" ? t.dim : t.muted, { size: 10 })))
+                      .child(div().w(120).flex_none().child(meter(t, use, maxReads, c.info, { height: 5 })))
+                      .child(div().w(80).flex_none().text_size(10).text_color(t.muted).text_right().child(`${num(k.observed_loads)} · ${num(k.total_reads)}`))
+                      .child(div().w(70).flex_none().text_size(10).text_color(t.muted).text_right().child(`${num(k.verified_passes)}/${num(k.evaluated_tasks)}`))
+                      .child(div().w(96).flex_none().child(statusPill(t, c, k.coverage_status ?? "unknown", { tone: covTone, size: 10 })))
+                      .child(h_flex().w(110).flex_none().gap(8).child(tierDot("T1", k.tier1)).child(tierDot("T2", k.tier2)).child(tierDot("T3", k.tier3)))
+                      .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).truncate().child(clip(rec(k.recommendation), 120)));
+                    if (!open) return row;
+                    return v_flex()
+                      .child(row)
+                      .child(
+                        detailPanel(t)
+                          .child(
+                            factGrid(
+                              t,
+                              [
+                                ["revision", k.skill_revision ?? "?"],
+                                ["usage", `lanes ${num(k.distinct_lanes)} · tasks ${num(k.distinct_tasks)} · retries ${num(k.retries)}`],
+                                ["reads", `repeated ${num(k.repeated_reads)} · denied ${num(k.denied_reads)} · failed ${num(k.failed_reads)} · advertised ${num(k.advertised_count)} · requested ${num(k.requested_count)}`],
+                                ["median", `${k.median_elapsed_ms === null || k.median_elapsed_ms === undefined ? "n/a" : fmtDur(num(k.median_elapsed_ms) / 1000)} · ${k.median_tool_calls ?? "n/a"} tool calls · ${fmtTokens(k.median_input_tokens)} in / ${fmtTokens(k.median_output_tokens)} out`],
+                                ["tier 1", `${k.tier1?.status ?? "?"} (${(k.tier1?.finding_codes ?? []).join(", ") || "no findings"})`],
+                                ["tier 2", k.tier2?.status ?? "?"],
+                                ["tier 3", k.tier3?.status ?? "?"],
+                              ],
+                              { labelW: 80 },
+                            ),
+                          )
+                          .when(Boolean(rec(k.recommendation)), (el2) => el2.child(div().text_size(12).text_color(t.foreground).child(rec(k.recommendation)))),
+                      );
+                  }),
+                )
+            : emptyState(t, "No skills observed", "skills appear after lanes load them with telemetry enabled"),
         }),
       );
   }
@@ -2714,26 +3216,11 @@ export default class FactoryHq extends View {
       .sort((a, b) => laneStatusMeta(a, c, nowSec).urgency - laneStatusMeta(b, c, nowSec).urgency || num(b.updated_at) - num(a.updated_at));
     const recent = this.recentDecisions();
 
-    const statusStrip = h_flex()
-      .flex_wrap()
-      .gap(6)
-      .items_center()
-      .child(pill(`Active ${laneSum.active}/${num(d.kpis?.max_lanes, 4)}`, laneSum.active ? c.working : t.muted))
-      .child(pill(`▲ ${items.length} pending`, items.length ? c.alert : c.ok))
-      .when(heldCount > 0, (el) => el.child(pill(`⏸ ${heldCount} held`, c.warn)))
-      .when(laneSum.working > 0, (el) => el.child(pill(`● ${laneSum.working} working`, c.working)))
-      .when(laneSum.waiting > 0, (el) => el.child(pill(`⏱ ${laneSum.waiting} waiting`, c.warn)))
-      .child(div().flex_1())
-      .child(this.button(t, "decisions-open-cli", "Open CLI Session", { tone: c.teal, onClick: () => this.openDecisionsCli() }));
+    const headerTone = items.length ? c.alert : c.ok;
 
     let composerBody;
     if (!activeItem) {
-      composerBody = h_flex()
-        .gap(8)
-        .items_center()
-        .py(8)
-        .child(dot(c.ok))
-        .child(div().text_color(t.muted).child("All clear — no pending human decisions. New CEO escalations and NEEDS_USER blockers appear here automatically."));
+      composerBody = emptyState(t, "All clear — no pending human decisions", "CEO escalations and NEEDS_USER blockers appear here automatically", { tone: c.ok });
     } else {
       const selOpt = this.selectedDecisionOption(activeItem);
       const linkedLane = activeItem.lane_id ? allLanes.find((l) => l.lane_id === activeItem.lane_id) : null;
@@ -2752,19 +3239,17 @@ export default class FactoryHq extends View {
         .gap(10)
         .when(items.length > 1, (el) =>
           el.child(
-            h_flex()
-              .flex_wrap()
-              .gap(6)
-              .children(
-                items.map((it, idx) => {
-                  const chosen = it.target === activeItem.target;
-                  const lbl = `${idx + 1}. ${it.lane_id || it.target}`;
-                  return this.chip(t, `dec-pick-${idx}`, lbl, chosen, (_e, cx2) => {
-                    this.decisionTarget = it.target;
-                    cx2.notify();
-                  });
-                }),
-              ),
+            chipGroup(t, {
+              label: "queue",
+              chips: items.map((it, idx) => {
+                const chosen = it.target === activeItem.target;
+                const lbl = `${idx + 1}. ${it.lane_id || it.target}`;
+                return this.chip(t, `dec-pick-${idx}`, lbl, chosen, (_e, cx2) => {
+                  this.decisionTarget = it.target;
+                  cx2.notify();
+                }, c.alert);
+              }),
+            }),
           ),
         )
         .child(
@@ -2774,10 +3259,10 @@ export default class FactoryHq extends View {
             .flex_wrap()
             .child(pill(activeItem.release_id || activeItem.alert_id || activeItem.target, String(activeItem.target_agent || "").toLowerCase() === "deploy" ? c.ok : c.alert))
             .child(pill(`→ ${String(activeItem.target_agent || "ceo").toUpperCase()}`, String(activeItem.target_agent || "").toLowerCase() === "deploy" ? c.ok : String(activeItem.target_agent || "").toLowerCase() === "proactive" ? c.teal : c.violet))
-            .when(Boolean(activeItem.lane_id), (el) => el.child(pill(activeItem.lane_id, c.info)))
+            .when(Boolean(activeItem.lane_id), (el) => el.child(pill(activeItem.lane_id, t.muted)))
             .when(Boolean(activeItem.repo), (el) => el.child(pill(activeItem.repo, t.muted)))
-            .when(Boolean(activeItem.lane_status), (el) => el.child(pill(`${activeItem.lane_status}${activeItem.lane_stage ? ` · ${activeItem.lane_stage}` : ""}`, c.warn)))
-            .when(Boolean(activeItem.created_at), (el) => el.child(div().text_size(10).text_color(t.dim).child(`${fmtAgo(activeItem.created_at)} ago`)))
+            .when(Boolean(activeItem.lane_status), (el) => el.child(statusPill(t, c, activeItem.lane_status, { label: `${activeItem.lane_status}${activeItem.lane_stage ? ` · ${activeItem.lane_stage}` : ""}` })))
+            .when(Boolean(activeItem.created_at), (el) => el.child(div().text_size(10).text_color(t.dim).child(ago(fmtAgo(activeItem.created_at)))))
             .child(div().flex_1())
             .when(Boolean(linkedSpace), (el) =>
               el.child(
@@ -2902,51 +3387,57 @@ export default class FactoryHq extends View {
 
     return v_flex()
       .gap(12)
-      .child(statusStrip)
+      .child(
+        pageHeader(t, {
+          title: "Decisions",
+          tone: headerTone,
+          summary: [
+            items.length ? [`▲ ${items.length} pending`, c.alert] : ["✓ none pending", c.ok],
+            `${laneSum.active}/${num(d.kpis?.max_lanes, 4)} active`,
+            heldCount > 0 ? [`⏸ ${heldCount} held`, c.warn] : null,
+            laneSum.working > 0 ? [`● ${laneSum.working} working`, c.info] : null,
+            laneSum.waiting > 0 ? [`◌ ${laneSum.waiting} waiting`, c.warn] : null,
+          ],
+          right: [this.button(t, "decisions-open-cli", "Open CLI Session", { tone: c.teal, onClick: () => this.openDecisionsCli() })],
+        }),
+      )
       .when(Boolean(fleet), (el) => el.child(fleet))
       .child(
         card(t, {
           title: `Operator Decisions (${items.length} pending)`,
-          accent: items.length ? c.alert : c.ok,
-          right: div().text_size(11).text_color(t.dim).child("Recorded durably · delivered to CEO / Proactive even while busy or rotating"),
+          accent: headerTone,
+          right: cardRight(t, "recorded durably · delivered to CEO / Proactive even while busy"),
           body: composerBody,
         }),
       )
       .child(
         card(t, {
           title: `Live Lanes & Watchers (${activeLanes.length} active/held)`,
-          accent: c.working,
-          right: div().text_size(11).text_color(t.dim).child(`${laneSum.attention} attn · ${heldCount} held · ${laneSum.working} working · ${laneSum.ready} ready`),
+          accent: laneSum.attention ? c.alert : t.accent,
+          right: cardRight(t, `${laneSum.attention} attn · ${heldCount} held · ${laneSum.working} working · ${laneSum.ready} ready`),
           body: activeLanes.length
-            ? v_flex().gap(4).children(activeLanes.map((l) => this.laneRow(t, c, l, { compact: false })))
-            : empty(t, "No active or held lanes right now."),
+            ? this.laneTable(t, c, activeLanes)
+            : emptyState(t, "No active or held lanes right now", "press 3 for lane history"),
         }),
       )
       .child(
         card(t, {
           title: `Recent Operator Decisions (${recent.length})`,
-          accent: c.violet,
+          accent: t.accent,
           body: recent.length
-            ? v_flex().gap(6).children(
+            ? v_flex().gap(2).children(
                 recent.slice(0, 8).map((rd, idx) => {
                   const delivered = Boolean(rd.delivered);
                   const via = rd.delivery_via || (delivered ? "delivered" : "queued");
-                  return h_flex()
-                    .id(`recent-dec-${idx}`)
-                    .gap(8)
-                    .items_center()
-                    .px(8)
-                    .py(6)
-                    .rounded(6)
-                    .bg(t.raised)
-                    .child(div().w(44).flex_none().text_size(10).text_color(t.dim).child(fmtAgo(rd.created_at)))
-                    .child(pill(delivered ? `✓ ${via}` : `⏳ ${via}`, delivered ? c.ok : c.warn, { size: 10 }))
+                  return rowShell(t, { id: `recent-dec-${idx}`, tone: delivered ? c.ok : c.warn, compact: true })
+                    .child(div().w(110).flex_none().child(pill(delivered ? `✓ ${via}` : `◌ ${via}`, delivered ? c.ok : c.warn, { size: 10 })))
                     .child(div().w(180).flex_none().text_size(11).font_medium().truncate().child(rd.lane_id || rd.alert_id || rd.decision_id || "?"))
-                    .when(Boolean(rd.option), (el) => el.child(pill(`Opt ${rd.option}`, c.violet, { size: 10 })))
-                    .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate().child(rd.decision || rd.title || ""));
+                    .child(div().w(56).flex_none().child(rd.option ? pill(`Opt ${rd.option}`, t.muted, { size: 10 }) : div()))
+                    .child(div().flex_1().min_w(0).text_size(11).text_color(t.foreground).truncate().child(rd.decision || rd.title || ""))
+                    .child(ageCell(t, fmtAgo(rd.created_at)));
                 }),
               )
-            : empty(t, "No operator decisions recorded yet."),
+            : emptyState(t, "No operator decisions recorded yet", "submitted decisions are listed here with delivery status"),
         }),
       );
   }
@@ -2956,51 +3447,43 @@ export default class FactoryHq extends View {
     const open = this.expanded.has(key);
     const enabled = Boolean(r.enabled);
     const rank = r.priority_rank !== null && r.priority_rank !== undefined ? num(r.priority_rank) : null;
-    const tone = !enabled ? t.dim : rank !== null ? c.violet : c.ok;
+    const tone = enabled ? c.ok : t.dim;
     const machinesText = Array.isArray(r.machines) && r.machines.length ? r.machines.join(" · ") : "configured";
     const toggleId = `repo-toggle-${r.repo}`;
     const isBusy = Boolean(this.busyAction);
-    const row = h_flex()
-      .id(`repo-row-${r.repo}`)
-      .gap(10)
-      .px(10)
-      .py(8)
-      .items_center()
-      .rounded(8)
-      .bg(enabled ? t.surface : alpha(t.raised, 0.7))
-      .border_1()
-      .border_color(alpha(tone, enabled ? (rank !== null ? 0.45 : 0.25) : 0.2))
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => {
+    const prioAction = (id, label, flag) => (_e, cx) => {
+      cx.stop_propagation();
+      this.action(id, label, this.hqActionArgs(["proactive", "repos", "prioritize", r.repo, flag]), cx, { confirm: false });
+    };
+    const row = rowShell(t, {
+      id: `repo-row-${r.repo}`,
+      tone,
+      open,
+      onClick: (_e, cx) => {
         this.toggle(key);
         cx.notify();
-      })
+      },
+    })
       .child(
-        this.button(t, toggleId, enabled ? "● ON" : "○ OFF", {
-          tone: enabled ? c.ok : t.dim,
-          disabled: isBusy,
-          onClick: (_e, cx) => {
-            cx.stop_propagation();
-            this.action(
-              toggleId,
-              `${enabled ? "Disable" : "Enable"} ${r.repo}`,
-              this.hqActionArgs(["proactive", "repos", "toggle", r.repo]),
-              cx,
-              { confirm: false },
-            );
-          },
-        }),
+        div()
+          .w(64)
+          .flex_none()
+          .child(
+            this.button(t, toggleId, enabled ? "● ON" : "○ OFF", {
+              tone: enabled ? c.ok : t.dim,
+              disabled: isBusy,
+              onClick: (_e, cx) => {
+                cx.stop_propagation();
+                this.action(toggleId, `${enabled ? "Disable" : "Enable"} ${r.repo}`, this.hqActionArgs(["proactive", "repos", "toggle", r.repo]), cx, { confirm: false });
+              },
+            }),
+          ),
       )
       .child(
         div()
           .w(68)
           .flex_none()
-          .child(
-            rank !== null
-              ? pill(enabled ? `#${rank}` : `off #${rank}`, enabled ? c.violet : t.dim, { size: 11 })
-              : pill(enabled ? "default" : "off", t.dim, { size: 10 }),
-          ),
+          .child(rank !== null ? pill(enabled ? `#${rank}` : `off #${rank}`, enabled ? c.violet : t.dim, { size: 11 }) : pill(enabled ? "default" : "off", t.dim, { size: 10 })),
       )
       .child(
         v_flex()
@@ -3009,84 +3492,30 @@ export default class FactoryHq extends View {
           .child(div().font_semibold().text_color(enabled ? t.foreground : t.muted).truncate().child(r.repo))
           .child(div().text_size(10).text_color(t.dim).truncate().child(machinesText)),
       )
-      .when(num(r.p0_beads) > 0, (el) => el.child(pill(`P0 ×${num(r.p0_beads)}`, c.alert, { size: 10 })))
-      .child(pill(`${num(r.open_beads)} open`, num(r.open_beads) > 0 ? c.info : t.dim, { size: 10 }))
-      .when(num(r.active_lanes) > 0, (el) => el.child(pill(`${num(r.active_lanes)} wip`, c.working, { size: 10 })))
-      .when(num(r.held_lanes) > 0, (el) => el.child(pill(`⏸ ${num(r.held_lanes)}`, c.warn, { size: 10 })))
-      .when(Boolean(r.enabled) !== Boolean(r.master_enabled), (el) =>
-        el.child(pill(r.master_enabled ? "master only" : "workers only", c.warn, { size: 10 })),
+      .child(
+        h_flex()
+          .w(240)
+          .flex_none()
+          .gap(4)
+          .justify_end()
+          .flex_wrap()
+          .when(num(r.p0_beads) > 0, (el) => el.child(pill(`P0 ×${num(r.p0_beads)}`, c.warn, { size: 10 })))
+          .child(pill(`${num(r.open_beads)} open`, num(r.open_beads) > 0 ? t.muted : t.dim, { size: 10 }))
+          .when(num(r.active_lanes) > 0, (el) => el.child(pill(`● ${num(r.active_lanes)} wip`, c.info, { size: 10 })))
+          .when(num(r.held_lanes) > 0, (el) => el.child(pill(`⏸ ${num(r.held_lanes)}`, c.warn, { size: 10 })))
+          .when(Boolean(r.enabled) !== Boolean(r.master_enabled), (el) => el.child(pill(r.master_enabled ? "master only" : "workers only", c.warn, { size: 10 }))),
       )
       .child(
         h_flex()
+          .w(150)
           .flex_none()
           .gap(4)
+          .justify_end()
           .items_center()
-          .child(
-            this.button(t, `repo-top-${r.repo}`, "Top", {
-              tone: c.violet,
-              disabled: isBusy || rank === 1,
-              onClick: (_e, cx) => {
-                cx.stop_propagation();
-                this.action(
-                  `repo-top-${r.repo}`,
-                  `Pin ${r.repo} #1`,
-                  this.hqActionArgs(["proactive", "repos", "prioritize", r.repo, "--top"]),
-                  cx,
-                  { confirm: false },
-                );
-              },
-            }),
-          )
-          .child(
-            this.button(t, `repo-up-${r.repo}`, "▲", {
-              tone: c.info,
-              disabled: isBusy || rank === 1,
-              onClick: (_e, cx) => {
-                cx.stop_propagation();
-                this.action(
-                  `repo-up-${r.repo}`,
-                  `Raise ${r.repo}`,
-                  this.hqActionArgs(["proactive", "repos", "prioritize", r.repo, "--up"]),
-                  cx,
-                  { confirm: false },
-                );
-              },
-            }),
-          )
-          .child(
-            this.button(t, `repo-down-${r.repo}`, "▼", {
-              tone: t.muted,
-              disabled: isBusy || rank === null,
-              onClick: (_e, cx) => {
-                cx.stop_propagation();
-                this.action(
-                  `repo-down-${r.repo}`,
-                  `Lower ${r.repo}`,
-                  this.hqActionArgs(["proactive", "repos", "prioritize", r.repo, "--down"]),
-                  cx,
-                  { confirm: false },
-                );
-              },
-            }),
-          )
-          .when(rank !== null, (el) =>
-            el.child(
-              this.button(t, `repo-clear-${r.repo}`, "×", {
-                tone: t.dim,
-                disabled: isBusy,
-                onClick: (_e, cx) => {
-                  cx.stop_propagation();
-                  this.action(
-                    `repo-clear-${r.repo}`,
-                    `Clear rank ${r.repo}`,
-                    this.hqActionArgs(["proactive", "repos", "prioritize", r.repo, "--clear"]),
-                    cx,
-                    { confirm: false },
-                  );
-                },
-              }),
-            ),
-          ),
+          .child(this.button(t, `repo-top-${r.repo}`, "Top", { tone: c.violet, disabled: isBusy || rank === 1, onClick: prioAction(`repo-top-${r.repo}`, `Pin ${r.repo} #1`, "--top") }))
+          .child(this.button(t, `repo-up-${r.repo}`, "▲", { tone: c.info, disabled: isBusy || rank === 1, onClick: prioAction(`repo-up-${r.repo}`, `Raise ${r.repo}`, "--up") }))
+          .child(this.button(t, `repo-down-${r.repo}`, "▼", { tone: t.muted, disabled: isBusy || rank === null, onClick: prioAction(`repo-down-${r.repo}`, `Lower ${r.repo}`, "--down") }))
+          .when(rank !== null, (el) => el.child(this.button(t, `repo-clear-${r.repo}`, "×", { tone: t.dim, disabled: isBusy, onClick: prioAction(`repo-clear-${r.repo}`, `Clear rank ${r.repo}`, "--clear") }))),
       );
     if (!open) return row;
     const paths = Array.isArray(r.repo_paths) && r.repo_paths.length ? r.repo_paths.join(", ") : "—";
@@ -3094,21 +3523,26 @@ export default class FactoryHq extends View {
       .gap(0)
       .child(row)
       .child(
-        v_flex()
-          .ml(14)
-          .mt(4)
-          .mb(6)
-          .p(12)
-          .gap(6)
-          .rounded(8)
-          .bg(t.raised)
-          .child(div().text_size(11).text_color(t.muted).child(`autospawn: ${enabled ? "enabled" : "disabled"} · master fallback: ${r.master_enabled ? "enabled" : "disabled"} · priority: ${rank !== null ? `#${rank}` : "default"}`))
-          .child(div().text_size(11).text_color(t.muted).child(`beads: ${num(r.open_beads)} open (${num(r.p0_beads)} P0) · ${num(r.in_progress_beads)} in progress · ${num(r.blocked_beads)} blocked`))
-          .child(div().text_size(11).text_color(t.dim).truncate().child(`paths: ${paths}`))
+        detailPanel(t)
+          .child(
+            factGrid(
+              t,
+              [
+                ["autospawn", enabled ? "enabled" : "disabled"],
+                ["master fallback", r.master_enabled ? "enabled" : "disabled"],
+                ["priority", rank !== null ? `#${rank}` : "default"],
+                ["beads", `${num(r.open_beads)} open (${num(r.p0_beads)} P0) · ${num(r.in_progress_beads)} in progress · ${num(r.blocked_beads)} blocked`],
+                ["lanes", `${num(r.active_lanes)} active · ${num(r.held_lanes)} held`],
+                ["machines", machinesText],
+                ["paths", paths],
+              ],
+              { labelW: 110 },
+            ),
+          )
           .child(
             h_flex()
               .gap(6)
-              .pt(4)
+              .pt(2)
               .child(
                 this.button(t, `repo-open-beads-${r.repo}`, "View beads", {
                   tone: c.info,
@@ -3152,63 +3586,74 @@ export default class FactoryHq extends View {
     return v_flex()
       .gap(12)
       .child(
+        pageHeader(t, {
+          title: "Repos",
+          tone: engineTone,
+          summary: [
+            [`proactive ${engineLabel.toLowerCase()}`, engineTone],
+            [`${enabledCount}/${repos.length} enabled`, enabledCount ? c.ok : c.warn],
+            prioritizedCount ? `${prioritizedCount} prioritized` : null,
+            disabledCount ? `${disabledCount} off` : null,
+            modeLabel,
+          ],
+        }),
+      )
+      .child(
         h_flex()
           .flex_wrap()
           .gap(8)
           .child(tile(t, "Proactive", engineLabel, { tone: engineTone, sub: modeLabel }))
           .child(tile(t, "Enabled", `${enabledCount}/${repos.length}`, { tone: enabledCount ? c.ok : c.warn, sub: "opt-out default" }))
           .child(tile(t, "Prioritized", prioritizedCount, { tone: prioritizedCount ? c.violet : undefined, sub: "P0 first · then #1..#N" }))
-          .child(tile(t, "Disabled", disabledCount, { tone: disabledCount ? c.warn : undefined, sub: "skipped on autospawn" }))
+          .child(tile(t, "Disabled", disabledCount, { sub: "skipped on autospawn" }))
           .child(tile(t, "Max lanes", num(p.max_auto_lanes, 2), { sub: p.auto_spawn_work ? "work autospawn on" : "labeled & easy_fix" })),
       )
       .child(
-        h_flex()
-          .gap(6)
-          .flex_wrap()
-          .items_center()
-          .child(div().text_size(11).text_color(t.dim).child("Filter:"))
-          .children(
-            REPO_FILTERS.map((f) =>
-              this.chip(t, `repos-filter-${f}`, `${f} ${filterCounts[f] ?? 0}`, this.repoFilter === f, () => (this.repoFilter = f)),
-            ),
-          )
-          .child(div().flex_1())
-          .when(Boolean(p.enabled), (el) =>
-            el.child(
-              this.button(t, "proactive-pause-toggle", p.paused ? "Resume proactive" : "Pause proactive", {
-                tone: p.paused ? c.ok : c.warn,
-                confirm: true,
-                onClick: (_e, cx) => {
-                  const verb = p.paused ? "resume" : "pause";
-                  this.action("proactive-pause-toggle", `${p.paused ? "Resume" : "Pause"} proactive`, this.hqActionArgs(["proactive", verb]), cx);
-                },
-              }),
-            ),
-          )
-          .when(prioritizedCount > 0, (el) =>
-            el.child(
-              this.button(t, "repos-reset-priority", "Reset priority", {
-                tone: c.warn,
-                confirm: true,
-                onClick: (_e, cx) =>
-                  this.action(
-                    "repos-reset-priority",
-                    "Reset repo priority",
-                    this.hqActionArgs(["proactive", "repos", "set-priority", "--clear"]),
-                    cx,
-                  ),
-              }),
-            ),
-          ),
+        toolbar(
+          t,
+          [{ label: "filter", key: "f", chips: REPO_FILTERS.map((f) => this.chip(t, `repos-filter-${f}`, `${f} ${filterCounts[f] ?? 0}`, this.repoFilter === f, () => (this.repoFilter = f))) }],
+          [
+            p.enabled
+              ? this.button(t, "proactive-pause-toggle", p.paused ? "Resume proactive" : "Pause proactive", {
+                  tone: p.paused ? c.ok : c.warn,
+                  confirm: true,
+                  onClick: (_e, cx) => {
+                    const verb = p.paused ? "resume" : "pause";
+                    this.action("proactive-pause-toggle", `${p.paused ? "Resume" : "Pause"} proactive`, this.hqActionArgs(["proactive", verb]), cx);
+                  },
+                })
+              : null,
+            prioritizedCount > 0
+              ? this.button(t, "repos-reset-priority", "Reset priority", {
+                  tone: c.warn,
+                  confirm: true,
+                  onClick: (_e, cx) => this.action("repos-reset-priority", "Reset repo priority", this.hqActionArgs(["proactive", "repos", "set-priority", "--clear"]), cx),
+                })
+              : null,
+          ],
+        ),
       )
       .child(
         card(t, {
           title: `Autospawn Repositories (${shown.length})`,
-          accent: engineOn ? c.violet : c.warn,
-          right: div().text_size(11).text_color(t.dim).child("P0 criticals first (by repo rank) → #1..#N (P1–P4) → other enabled (P1–P4)"),
+          accent: engineOn ? c.ok : c.warn,
+          right: cardRight(t, "P0 first (by rank) → #1..#N → other enabled"),
           body: shown.length
-            ? v_flex().gap(6).children(shown.map((r) => this.repoRow(t, c, r)))
-            : empty(t, repos.length === 0 ? "No repositories discovered yet." : `No repositories match filter "${this.repoFilter}".`),
+            ? v_flex()
+                .gap(2)
+                .child(
+                  tableHeader(t, [
+                    { label: "Autospawn", w: 64 },
+                    { label: "Rank", w: 68 },
+                    { label: "Repo", flex: true },
+                    { label: "Load", w: 240, right: true },
+                    { label: "Priority", w: 150, right: true },
+                  ]),
+                )
+                .children(shown.map((r) => this.repoRow(t, c, r)))
+            : repos.length === 0
+              ? emptyState(t, "No repositories discovered yet", this.loaded.beads ? "repos appear once a bead scan finds them" : "bead scan still loading")
+              : emptyState(t, `No repositories match filter "${this.repoFilter}"`, "press f to cycle filters"),
         }),
       );
   }
@@ -3324,7 +3769,7 @@ export default class FactoryHq extends View {
           .child(pill(String(h.role || "worker").toUpperCase(), isMaster ? c.violet : c.info, { size: 10 }))
           .child(pill(h.state || (online ? "connected" : "offline"), online ? c.ok : c.warn, { size: 10 }))
           .child(div().flex_1())
-          .child(pill(`${num(h.active_lanes)}/${totalText} active`, num(h.active_lanes) > 0 ? c.working : t.dim, { size: 10 }))
+          .child(pill(`${num(h.active_lanes)}/${totalText} active`, num(h.active_lanes) > 0 ? c.info : t.dim, { size: 10 }))
           .when(num(h.held_lanes) > 0, (el) => el.child(pill(`⏸ ${num(h.held_lanes)} held`, c.warn, { size: 10 }))),
       )
       .child(
@@ -3464,20 +3909,34 @@ export default class FactoryHq extends View {
     return v_flex()
       .gap(14)
       .child(
+        pageHeader(t, {
+          title: "Config",
+          tone: engineTone,
+          summary: [
+            [`proactive ${engineLabel.toLowerCase()}`, engineTone],
+            pWork ? [`work ≤P${pWorkMaxP}`, c.info] : "work off",
+            `${hosts.length} host${hosts.length === 1 ? "" : "s"}`,
+            [`kube-watch ${kwLabel.toLowerCase()}`, kw ? kwTone : null],
+            `gates ${activeGateCount}/${gateEntries.length}`,
+            busy ? ["applying…", c.info] : null,
+          ],
+        }),
+      )
+      .child(
         h_flex()
           .flex_wrap()
           .gap(8)
           .child(tile(t, "Proactive", engineLabel, { tone: engineTone, sub: words(pMode) }))
-          .child(tile(t, "Autospawn work", pWork ? `ON ≤P${pWorkMaxP}` : "OFF", { tone: pWork ? c.working : t.dim, sub: "idle-slot work beads" }))
-          .child(tile(t, "Fleet auto cap", pMaxAuto, { tone: c.info, sub: `${hosts.length} host${hosts.length === 1 ? "" : "s"}` }))
+          .child(tile(t, "Autospawn work", pWork ? `ON ≤P${pWorkMaxP}` : "OFF", { tone: pWork ? c.info : t.dim, sub: "idle-slot work beads" }))
+          .child(tile(t, "Fleet auto cap", pMaxAuto, { sub: `${hosts.length} host${hosts.length === 1 ? "" : "s"}` }))
           .child(tile(t, "Kube-Watch", kwLabel, { tone: kwTone, sub: kw ? words(kw.mode || "propose") : "not loaded" }))
-          .child(tile(t, "Jev gates", `${activeGateCount}/${gateEntries.length}`, { tone: activeGateCount ? c.violet : t.dim, sub: "active in gates.json" })),
+          .child(tile(t, "Jev gates", `${activeGateCount}/${gateEntries.length}`, { tone: activeGateCount ? c.ok : t.dim, sub: "active in gates.json" })),
       )
       .child(
         card(t, {
           title: "Autospawn & Proactive Settings",
-          accent: c.violet,
-          right: div().text_size(11).text_color(t.dim).child("~/.config/factory/proactive.json · applied on next tick"),
+          accent: engineTone,
+          right: cardRight(t, "~/.config/factory/proactive.json · applied on next tick"),
           body: v_flex()
             .gap(10)
             .child(
@@ -3494,14 +3953,14 @@ export default class FactoryHq extends View {
                       this.cfgAction("cfg-p-paused", pPaused ? "Resume proactive" : "Pause proactive", ["config", "proactive", "--paused", pPaused ? "false" : "true"], cx),
                   }),
                 )
-                .child(toggleBtn("cfg-p-work", "Autospawn Work", pWork, ["config", "proactive", "--auto-spawn-work", pWork ? "false" : "true"], { onTone: c.working })),
+                .child(toggleBtn("cfg-p-work", "Autospawn Work", pWork, ["config", "proactive", "--auto-spawn-work", pWork ? "false" : "true"], { onTone: c.info })),
             )
             .child(
               h_flex()
                 .gap(6)
                 .flex_wrap()
                 .items_center()
-                .child(div().text_size(11).text_color(t.dim).child("Work max priority:"))
+                .child(div().text_size(11).text_color(t.dim).child("work max priority"))
                 .children(
                   [0, 1, 2, 3, 4].map((pr) =>
                     this.chip(
@@ -3515,7 +3974,7 @@ export default class FactoryHq extends View {
                   ),
                 )
                 .child(div().w(10))
-                .child(div().text_size(11).text_color(t.dim).child("Mode:"))
+                .child(div().text_size(11).text_color(t.dim).child("mode"))
                 .children(
                   ["propose", "propose_and_labeled", "auto_spawn"].map((m) =>
                     this.chip(
@@ -3534,7 +3993,7 @@ export default class FactoryHq extends View {
                 .gap(6)
                 .flex_wrap()
                 .items_center()
-                .child(div().text_size(11).text_color(t.dim).child("Master HQ spawn:"))
+                .child(div().text_size(11).text_color(t.dim).child("master HQ spawn"))
                 .children(
                   ["never", "when_no_workers", "always"].map((ms) =>
                     this.chip(
@@ -3550,7 +4009,7 @@ export default class FactoryHq extends View {
                 .when(workers.length > 0, (el) =>
                   el
                     .child(div().w(10))
-                    .child(div().text_size(11).text_color(t.dim).child("Preferred worker:"))
+                    .child(div().text_size(11).text_color(t.dim).child("preferred worker"))
                     .child(
                       this.chip(
                         t,
@@ -3685,21 +4144,21 @@ export default class FactoryHq extends View {
                 .gap(6)
                 .flex_wrap()
                 .items_center()
-                .child(div().text_size(11).text_color(t.dim).child("Poll:"))
+                .child(div().text_size(11).text_color(t.dim).child("poll"))
                 .children(
                   [[60, "1m"], [120, "2m"], [300, "5m"], [600, "10m"]].map(([secs, lbl]) =>
                     this.chip(t, `cfg-poll-${secs}`, lbl, Math.round(pPoll) === secs, (_e, cx) => this.cfgAction(`cfg-poll-${secs}`, `Poll ${lbl}`, ["config", "proactive", "--poll-interval", String(secs)], cx)),
                   ),
                 )
                 .child(div().w(8))
-                .child(div().text_size(11).text_color(t.dim).child("Cooldown:"))
+                .child(div().text_size(11).text_color(t.dim).child("cooldown"))
                 .children(
                   [[900, "15m"], [1800, "30m"], [3600, "1h"], [7200, "2h"]].map(([secs, lbl]) =>
                     this.chip(t, `cfg-cd-${secs}`, lbl, Math.round(pCooldown) === secs, (_e, cx) => this.cfgAction(`cfg-cd-${secs}`, `Cooldown ${lbl}`, ["config", "proactive", "--cooldown", String(secs)], cx)),
                   ),
                 )
                 .child(div().w(8))
-                .child(div().text_size(11).text_color(t.dim).child("Escalate:"))
+                .child(div().text_size(11).text_color(t.dim).child("escalate"))
                 .children(
                   [[300, "5m"], [900, "15m"], [1800, "30m"], [3600, "1h"]].map(([secs, lbl]) =>
                     this.chip(t, `cfg-esc-${secs}`, lbl, Math.round(pEscalation) === secs, (_e, cx) => this.cfgAction(`cfg-esc-${secs}`, `Escalation ${lbl}`, ["config", "proactive", "--proposal-escalation", String(secs)], cx)),
@@ -3711,14 +4170,14 @@ export default class FactoryHq extends View {
       .child(
         card(t, {
           title: `Hosts — Master HQ & Worker Lane Limits (${hosts.length})`,
-          accent: c.working,
-          right: div().text_size(11).text_color(t.dim).child("Total (fleet.json) ≥ Auto (all autospawn) ≥ Work (idle-slot work) · Held cap"),
+          accent: hosts.some((h) => !h.online) ? c.warn : t.accent,
+          right: cardRight(t, "Total (fleet.json) ≥ Auto ≥ Work (idle-slot) · Held cap"),
           body: v_flex()
             .gap(8)
             .child(
               hosts.length
                 ? v_flex().gap(8).children(hosts.map((h) => this.hostConfigRow(t, c, h)))
-                : empty(t, "No fleet hosts configured."),
+                : emptyState(t, "No fleet hosts configured", "run factory-ctl fleet init to register workers"),
             )
             .child(
               h_flex()
@@ -3726,7 +4185,7 @@ export default class FactoryHq extends View {
                 .flex_wrap()
                 .items_center()
                 .pt(4)
-                .child(div().text_size(11).text_color(t.dim).child("HQ Fleet:"))
+                .child(div().text_size(11).text_color(t.dim).child("HQ fleet"))
                 .child(
                   toggleBtn(
                     "cfg-fl-disc",
@@ -3737,7 +4196,7 @@ export default class FactoryHq extends View {
                   ),
                 )
                 .child(div().w(6))
-                .child(div().text_size(11).text_color(t.dim).child("Poll timeout:"))
+                .child(div().text_size(11).text_color(t.dim).child("poll timeout"))
                 .children(
                   [10, 15, 25, 45].map((secs) =>
                     this.chip(
@@ -3759,9 +4218,9 @@ export default class FactoryHq extends View {
           .child(
             card(t, {
               title: "Kube-Watch Settings",
-              accent: c.teal,
+              accent: kwTone,
               grow: true,
-              right: kw && Array.isArray(kw.clusters) && kw.clusters.length ? div().text_size(11).text_color(t.dim).child(`clusters: ${kw.clusters.join(", ")}`) : null,
+              right: kw && Array.isArray(kw.clusters) && kw.clusters.length ? cardRight(t, `clusters: ${kw.clusters.join(", ")}`) : null,
               body: kw
                 ? v_flex()
                     .gap(10)
@@ -3783,7 +4242,7 @@ export default class FactoryHq extends View {
                         .gap(6)
                         .flex_wrap()
                         .items_center()
-                        .child(div().text_size(11).text_color(t.dim).child("Mode:"))
+                        .child(div().text_size(11).text_color(t.dim).child("mode"))
                         .children(
                           ["propose", "propose_and_renovate", "auto_safe"].map((m) =>
                             this.chip(
@@ -3808,15 +4267,15 @@ export default class FactoryHq extends View {
                           }),
                         ),
                     )
-                : empty(t, "Kube-Watch config unavailable."),
+                : emptyState(t, "Kube-Watch config unavailable", "run factory-ctl kube-watch init to create it"),
             }),
           )
           .child(
             card(t, {
               title: `Jev Gates (${activeGateCount}/${gateEntries.length} active)`,
-              accent: c.info,
+              accent: activeGateCount ? c.ok : t.dim,
               grow: true,
-              right: div().text_size(11).text_color(t.dim).child("~/.config/factory/gates.json"),
+              right: cardRight(t, "~/.config/factory/gates.json"),
               body: gateEntries.length
                 ? h_flex()
                     .gap(6)
@@ -3830,7 +4289,7 @@ export default class FactoryHq extends View {
                         }),
                       ),
                     )
-                : empty(t, "No Jev gates reported."),
+                : emptyState(t, "No Jev gates reported", "gates are read from ~/.config/factory/gates.json"),
             }),
           ),
       );

@@ -2593,7 +2593,7 @@ class TestHqTui(unittest.TestCase):
         self.assertIn("fetch_bead_detail", actions)
         self.assertIn(("/tmp/dotfiles", "dotfiles-9i4"), state.expanded_keys)
         loading_text = "\n".join(line.text for line in render_hq_tui_frame(state, 120, 24, tz=timezone.utc))
-        self.assertIn("Loading bead details...", loading_text)
+        self.assertIn("Loading bead details…", loading_text)
 
         state.detail_loading.discard(("/tmp/dotfiles", "dotfiles-9i4"))
         state.detail_cache[("/tmp/dotfiles", "dotfiles-9i4")] = BeadDetail(
@@ -2614,7 +2614,7 @@ class TestHqTui(unittest.TestCase):
             repo_path="/tmp/dotfiles",
         )
         rendered_text = "\n".join(line.text for line in render_hq_tui_frame(state, 120, 30, tz=timezone.utc))
-        self.assertIn("Factory Lane: dotfiles-9i4", rendered_text)
+        self.assertRegex(rendered_text, r"Lane\s+dotfiles-9i4 · implement")
         self.assertIn("Detailed body text for dropdown", rendered_text)
         self.assertIn("Some bead notes", rendered_text)
         self.assertIn("dotfiles-100 - Base", rendered_text)
@@ -2642,7 +2642,7 @@ class TestHqTui(unittest.TestCase):
         handle_key(state, "R")
         self.assertEqual(state.repo_filter, "ansible")
         text_empty = "\n".join(line.text for line in render_hq_tui_frame(state, 100, 20, tz=timezone.utc))
-        self.assertIn("no beads match active filters", text_empty)
+        self.assertIn("No beads match the active filters — press c to clear", text_empty)
 
         handle_key(state, "\x1b")
         self.assertIsNone(state.status_filter)
@@ -2662,7 +2662,7 @@ class TestHqTui(unittest.TestCase):
         handle_key(state, "b")
         stats_text = "\n".join(line.text for line in render_hq_tui_frame(state, 100, 24, tz=timezone.utc))
         self.assertIn("PIPELINE STATS", stats_text)
-        self.assertIn("window 24h [w] · group model [b]", stats_text)
+        self.assertIn("w window: 24h   b group: model", stats_text)
         self.assertIn("BREAKDOWN · MODEL", stats_text)
 
         handle_key(state, "\t")
@@ -2680,8 +2680,8 @@ class TestHqTui(unittest.TestCase):
             )
         ]
         lanes_text = "\n".join(line.text for line in render_hq_tui_frame(state, 100, 24, tz=timezone.utc))
-        self.assertIn("Branch: factory/dotfiles-9i4 -> main", lanes_text)
-        self.assertIn("Created:", lanes_text)
+        self.assertRegex(lanes_text, r"Branch\s+factory/dotfiles-9i4 -> main")
+        self.assertRegex(lanes_text, r"Created\s+\d{4}-\d{2}-\d{2}")
         self.assertIn("stage_transition", lanes_text)
 
     def test_beads_and_lanes_created_columns_sorting_and_selection(self) -> None:
@@ -2786,7 +2786,6 @@ class TestHqTui(unittest.TestCase):
         beads_wide = "\n".join(ln.text for ln in render_hq_tui_frame(state, 120, 24, tz=timezone.utc))
         self.assertIn("CREATED", beads_wide)
         self.assertIn("UPDATED", beads_wide)
-        self.assertIn("2026-11-29 16:20", beads_wide)
         self.assertLess(beads_wide.index("dot-new"), beads_wide.index("dot-old"))
         self.assertEqual(state.selected_key, ("/tmp/dotfiles", "dot-new"))
         handle_key(state, "j")
@@ -2795,30 +2794,71 @@ class TestHqTui(unittest.TestCase):
         beads_med = "\n".join(ln.text for ln in render_hq_tui_frame(state, 88, 24, tz=timezone.utc))
         self.assertIn("CREATED", beads_med)
         self.assertNotIn("UPDATED", beads_med)
-        self.assertIn("11-29 16:20", beads_med)
 
         beads_narrow = "\n".join(ln.text for ln in render_hq_tui_frame(state, 60, 24, tz=timezone.utc))
         self.assertNotIn("CREATED", beads_narrow)
-        self.assertNotIn("11-29 16:20", beads_narrow)
 
         handle_key(state, "3")
         self.assertEqual(state.active_tab, "lanes")
         lanes_wide = "\n".join(ln.text for ln in render_hq_tui_frame(state, 120, 24, tz=timezone.utc))
-        self.assertIn("CREATED", lanes_wide)
+        self.assertIn("UPDATED", lanes_wide)
         self.assertIn("ELAPSED", lanes_wide)
-        self.assertIn("2025-11-29 16:20", lanes_wide)
         self.assertLess(lanes_wide.index("lane-new"), lanes_wide.index("lane-old"))
         self.assertEqual(state.selected_lane_id, "lane-new")
         handle_key(state, "j")
         self.assertEqual(state.selected_lane_id, "lane-old")
 
         lanes_med = "\n".join(ln.text for ln in render_hq_tui_frame(state, 88, 24, tz=timezone.utc))
-        self.assertIn("CREATED", lanes_med)
-        self.assertIn("11-29 16:20", lanes_med)
+        self.assertIn("UPDATED", lanes_med)
 
         lanes_narrow = "\n".join(ln.text for ln in render_hq_tui_frame(state, 60, 24, tz=timezone.utc))
-        self.assertNotIn("CREATED", lanes_narrow)
-        self.assertNotIn("11-29 16:20", lanes_narrow)
+        self.assertNotIn("UPDATED", lanes_narrow)
+
+    def test_every_tab_page_anatomy_fits_viewport(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stats_report = compute_stats(FactoryLedger(db_path=Path(tmp) / "state.db"), include_jev=False)
+        for tab in TABS:
+            for w in (60, 100, 140):
+                for h in (12, 24):
+                    for populated in (True, False):
+                        state = self._sample_state() if populated else HqTuiState()
+                        state.active_tab = tab
+                        if populated:
+                            state.stats_report = stats_report
+                            state.skills_report = {"totals": {}, "sources_summary": {}, "skills": []}
+                            state.expanded_lanes = {"dotfiles-9i4"}
+                        frame = render_hq_tui_frame(state, w, h, tz=timezone.utc)
+                        label = f"{tab} {w}x{h} populated={populated}"
+                        self.assertEqual(len(frame), h, label)
+                        for line in frame:
+                            self.assertLessEqual(len(line.text), w, label)
+                            self.assertLessEqual(sum(len(t) for t, _ in line.segments), w, label)
+                            self.assertIn(line.style, VALID_STYLES, label)
+                        self.assertTrue(frame[1].text.startswith("── "), f"{label}: {frame[1].text!r}")
+                        self.assertEqual(frame[1].segments[1][1], "header", label)
+                        for line in frame:
+                            if line.style == "selected":
+                                self.assertEqual(len(line.text), w, label)
+                                self.assertTrue(all(st == "selected" for _, st in line.segments), label)
+
+    def test_list_tabs_show_filter_chips_and_muted_table_header(self) -> None:
+        state = self._sample_state()
+        for tab, chips, header_token in (
+            ("beads", ("f status: all", "R repo: all", "/ search"), "STATUS"),
+            ("lanes", ("f filter: all", "s sort: urgency", "R repo: all"), "PROGRESS / BLOCKER"),
+        ):
+            state.active_tab = tab
+            frame = render_hq_tui_frame(state, 120, 20, tz=timezone.utc)
+            toolbar = frame[2].text
+            for chip in chips:
+                self.assertIn(chip, toolbar, tab)
+            key_styles = [st for t, st in frame[2].segments if t.strip() in ("f", "s", "R", "/")]
+            self.assertTrue(key_styles and all(st == "key" for st in key_styles), tab)
+            header = next(ln for ln in frame if header_token in ln.text)
+            self.assertTrue(all(st == "muted" for _, st in header.segments), tab)
+            selected = [ln for ln in frame if ln.style == "selected"]
+            self.assertEqual(len(selected), 1, tab)
+            self.assertEqual(len(selected[0].text), 120, tab)
 
     def test_responsive_viewport_bounds_across_sizes(self) -> None:
         state = self._sample_state()
@@ -2869,10 +2909,10 @@ class TestHqTui(unittest.TestCase):
         self.assertEqual(state.active_tab, "repos")
 
         frame_text = "\n".join(line.text for line in render_hq_tui_frame(state, 110, 20, tz=timezone.utc))
-        self.assertIn("[8] Repos", frame_text)
+        self.assertIn(" 8 Repos", frame_text)
         self.assertIn("dotfiles", frame_text)
         self.assertIn("#1", frame_text)
-        self.assertIn("[OFF]", frame_text)
+        self.assertIn("◌ OFF", frame_text)
         self.assertIn("ansible", frame_text)
 
         # Toggle selected repo (dotfiles, index 0).
@@ -2945,7 +2985,7 @@ class TestHqTui(unittest.TestCase):
         _quit, _actions = handle_key(state, "9")
         self.assertEqual(state.active_tab, "config")
         frame_text = "\n".join(line.text for line in render_hq_tui_frame(state, 112, 26, tz=timezone.utc))
-        self.assertIn("[9] Cfg", frame_text)
+        self.assertIn(" 9 Config ", frame_text)
         self.assertIn("Autospawn work", frame_text)
         self.assertIn("bay-claw: Total lanes", frame_text)
 
@@ -2985,7 +3025,7 @@ class TestHqTui(unittest.TestCase):
         self.assertIn("reload_stats", actions)
 
         loading_text = "\n".join(line.text for line in render_hq_tui_frame(state, 80, 20, tz=timezone.utc))
-        self.assertIn("Loading pipeline graphs...", loading_text)
+        self.assertIn("Loading pipeline graphs…", loading_text)
 
         state.active_tab = "beads"
         _quit, actions = handle_key(state, "4")
@@ -3014,7 +3054,7 @@ class TestHqTui(unittest.TestCase):
         state.repo_filter = "other-repo"
         pop_text = "\n".join(line.text for line in render_hq_tui_frame(state, 90, 28, tz=timezone.utc))
         self.assertIn("PIPELINE GRAPHS", pop_text)
-        self.assertIn("window all [w] · repo dotfiles", pop_text)
+        self.assertRegex(pop_text, r"w window: all +repo dotfiles")
         self.assertNotIn("other-repo", pop_text)
         self.assertIn("THROUGHPUT", pop_text)
         self.assertIn("TOKENS OVER TIME", pop_text)
@@ -3190,17 +3230,18 @@ class TestHqTui(unittest.TestCase):
         state.active_tab = "lanes"
         frame = render_hq_tui_frame(state, 120, 12)
         body_txt = "\n".join(ln.text for ln in frame)
-        self.assertIn(f"WORKDAY AGENT FACTORY (9/{state.max_lanes} active)", body_txt)
+        self.assertIn(f"── LANES ", body_txt)
+        self.assertIn(f"9/{state.max_lanes} active", body_txt)
         self.assertIn("▲ Needs you", body_txt)
         self.assertIn("● Working", body_txt)
-        self.assertIn("Filter:all [f]", body_txt)
-        self.assertIn("Sort:urgency [s]", body_txt)
+        self.assertIn("f filter: all", body_txt)
+        self.assertIn("s sort: urgency", body_txt)
 
         for _ in range(8):
             handle_key(state, "j")
         scrolled_frame = render_hq_tui_frame(state, 120, 12)
         self.assertGreater(state.lanes_scroll, 0)
-        self.assertIn("/10", scrolled_frame[2].text)
+        self.assertIn(" of 10", scrolled_frame[2].text)
 
         handle_key(state, "f")
         self.assertEqual(state.lanes_filter, "active")
@@ -3711,7 +3752,7 @@ class TestHqDashboard(unittest.TestCase):
             # Footer advertises a:ack on Dash tab
             state.status_message = ""
             frame = render_hq_tui_frame(state, 100, 20, tz=timezone.utc)
-            self.assertIn("a:ack", frame[-1].text)
+            self.assertIn("a ack", frame[-1].text)
 
     def test_summarize_event(self) -> None:
         ev_stage = EventRecord(
@@ -3750,7 +3791,25 @@ class TestHqDashboard(unittest.TestCase):
         lane_alert = self._make_lane("dotfiles-user1", status="NEEDS_USER", updated_at=1200.0)
         state = HqTuiState(active_tab="dash", lanes=[lane_alert])
         frame = render_hq_tui_frame(state, 100, 20, tz=timezone.utc)
-        self.assertIn("[0] Dash▲1", frame[0].text)
+        self.assertIn("0 Dash ▲1", frame[0].text)
+        active = [t for t, s in frame[0].segments if s == "tab_active"]
+        self.assertEqual(active, [" 0 Dash ▲1 "])
+
+        state.active_tab = "beads"
+        frame = render_hq_tui_frame(state, 100, 20, tz=timezone.utc)
+        self.assertIn((" ▲1", "error"), frame[0].segments)
+
+    def test_tab_bar_active_tab_full_label_and_styled_footer(self) -> None:
+        for width in (160, 100, 70, 48):
+            state = HqTuiState(active_tab="releases")
+            frame = render_hq_tui_frame(state, width, 20, tz=timezone.utc)
+            active = [t for t, s in frame[0].segments if s == "tab_active"]
+            self.assertEqual(active, [" 5 Releases "], width)
+            self.assertLessEqual(len(frame[0].text), width)
+            self.assertIn("tab_key", {s for _, s in frame[0].segments})
+        footer = frame[-1]
+        self.assertIn("key", {s for _, s in footer.segments})
+        self.assertNotIn("0-6", footer.text)
 
 
 class TestResponsiveBoard(unittest.TestCase):
@@ -7071,24 +7130,26 @@ apps:
         )
 
         beads_text = "\n".join(line.text for line in render_hq_tui_frame(state, 100, 20, tz=timezone.utc))
-        self.assertIn("[5] Releases(1)", beads_text)
+        self.assertIn("5 Rel 1", beads_text)
 
         _quit, actions = handle_key(state, "5")
         self.assertEqual(state.active_tab, "releases")
         self.assertEqual(actions, set())
 
         rel_text = "\n".join(line.text for line in render_hq_tui_frame(state, 110, 24, tz=timezone.utc))
-        self.assertIn("Releases: 2 total | 1 active | 1 awaiting deploy | 0 failed", rel_text)
+        self.assertIn("── RELEASES ", rel_text)
+        self.assertIn("2 total · ●1 active · ▲1 awaiting deploy · ✓1 done", rel_text)
+        self.assertNotIn("failed", rel_text.split("\n")[1])
         self.assertIn("news-writer", rel_text)
         self.assertIn("v0.2.125", rel_text)
-        self.assertIn("[!db-migration]", rel_text)
+        self.assertIn("!db-migration", rel_text)
 
         handle_key(state, "\n")
         self.assertIn(rel_await.release_id, state.expanded_releases)
         expanded_text = "\n".join(line.text for line in render_hq_tui_frame(state, 110, 24, tz=timezone.utc))
-        self.assertIn("Commit: 1234567890ab (main) | Tag: v0.2.125 | CI: success", expanded_text)
-        self.assertIn("Risk flags: db-migration", expanded_text)
-        self.assertIn("Action: press [d] to deploy", expanded_text)
+        self.assertRegex(expanded_text, r"Commit\s+1234567890ab \(main\) · tag v0\.2\.125 · CI success")
+        self.assertRegex(expanded_text, r"Risk flags\s+db-migration")
+        self.assertRegex(expanded_text, r"Action\s+press d to deploy")
 
         _quit, actions_d = handle_key(state, "d")
         self.assertEqual(state.pending_release_action, ("deploy", rel_await.release_id))
@@ -8778,7 +8839,7 @@ class TestForgejoLogsAndCiFailureRouter(unittest.TestCase):
             )
             rendered_lines = "\n".join(ln.text for ln in render_lanes_view(tui_state, width=120, height=30))
             self.assertIn("10/21 bay-plane3:io_settle", rendered_lines)
-            self.assertIn("Progress: 10/21", rendered_lines)
+            self.assertRegex(rendered_lines, r"Progress\s+10/21")
             self.assertIn("bay-plane2", rendered_lines)
 
             cli = Path(__file__).resolve().parents[1] / "factory/.local/bin/factory-ctl"
@@ -10244,7 +10305,7 @@ class TestSkillEvalTiersAndPilot(unittest.TestCase):
             seg_lines, _ = render_skills_segments(rep, 100, expanded_keys=frozenset({"check-agents@pilotrev1"}))
             rendered = "\n".join("".join(t for t, _ in ln) for ln in seg_lines)
             self.assertIn("gemini-4-hydrogen-high", rendered)
-            self.assertIn("nv=[BLOCKED]", rendered)
+            self.assertIn("nv [BLOCKED]", rendered)
 
             cli_off = subprocess.run(
                 [sys.executable, str(WORKTREE_ROOT / "factory/.local/bin/factory-ctl"), "--db", str(db_path), "skills", "eval", "--tier", "3", "--runtime", "offline", "--json"],

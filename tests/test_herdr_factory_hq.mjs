@@ -221,6 +221,33 @@ for (const [name, snap] of Object.entries(snapshots)) {
   });
 }
 
+const PAGE_TITLES = { dash: "Dash", beads: "Beads", stats: "Stats", lanes: "Lanes", graphs: "Graphs", releases: "Releases", skills: "Skills", decisions: "Decisions", repos: "Repos", config: "Config" };
+
+test("every tab renders a page header with its title and consistent empty states, with and without data", async () => {
+  const { palette } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
+  const c = palette(THEME);
+  for (const [name, snap] of [["synthetic", SNAPSHOT], ["empty", { schema: 1 }]]) {
+    const { view, cx } = await boot(snap);
+    for (const tab of TABS) {
+      view.tab = tab;
+      view.render(cx);
+      const body = view.body(THEME, c, cx)[ELEMENT];
+      const header = body.children[0];
+      assert.ok(typeof header !== "string" && text(header).includes(PAGE_TITLES[tab]), `${name}/${tab}: page header shows title`);
+      const out = text(body);
+      if (name === "empty") assert.ok(out.includes("—"), `${name}/${tab}: empty state carries a next-action hint`);
+    }
+  }
+  const { view, cx } = await boot(SNAPSHOT);
+  view.tab = "lanes";
+  const lanesOut = text(view.body(THEME, c, cx)[ELEMENT]);
+  for (const needle of ["f filter", "s sort", "LANE", "STATUS"]) assert.ok(lanesOut.includes(needle), `lanes toolbar/table shows ${needle}`);
+  view.tab = "repos";
+  assert.ok(text(view.body(THEME, c, cx)[ELEMENT]).includes("f filter"), "repos toolbar shows f filter key");
+  view.data = null;
+  assert.match(text(view.body(THEME, c, cx)[ELEMENT]), /Loading factory snapshot|No factory data/);
+});
+
 test("dash shows attention, KPIs and the blocked CEO", async () => {
   const { view, cx } = await boot(SNAPSHOT);
   const out = text(view.render(cx)[ELEMENT]);
@@ -613,9 +640,9 @@ test("laneStatusMeta and lanesView provide intuitive statuses, summary pills, fi
   const out = text(view.render(cx)[ELEMENT]);
   assert.match(out, /4\/6 active/);
   assert.match(out, /▲ 2 attention/);
-  assert.match(out, /⏱ 1 waiting/);
+  assert.match(out, /◌ 1 waiting/);
   assert.match(out, /● 1 working/);
-  assert.match(out, /○ 1 idle/);
+  assert.match(out, /◌ 1 idle/);
   assert.match(out, /✓ 1 ready/);
   assert.match(out, /wiki queue: 2 failed/);
   assert.equal(view.lanesAll, false);

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import tzinfo
 from typing import Any, Mapping, Sequence
 
-from .tui_kit import DashLine, Segment, clamp_segments, kpi_tiles, line_text, merge_columns, section_title
+from .tui_kit import DashLine, Segment, clamp_segments, kpi_tiles, line_text, merge_columns, page_header, section_title, summary_segments, toolbar
 
 CANONICAL_STAGES: tuple[str, ...] = ("plan", "implement", "review", "deliver", "closeout")
 VALID_GRAPH_STYLES: frozenset[str] = frozenset(
@@ -626,8 +626,20 @@ def _summary_tiles(report: Mapping[str, Any], width: int, since_label: str, repo
     known = [float(b["cost_usd"]) for b in tok_buckets if b.get("cost_usd") is not None]
     unobs = int((report.get("tokens") or {}).get("unobserved_total", 0))
     fb = int(failures.get("terminal_failed_lanes") or 0) + int(failures.get("currently_blocked_lanes") or 0)
-    right = f"window {since_label}{' [w]' if interactive else ''}" + (f" · repo {repo_label}" if repo_label else "")
-    lines: list[DashLine] = [section_title("PIPELINE GRAPHS", width, right)]
+    if interactive:
+        done_n = int(summary.get("completed_lanes") or 0)
+        head = summary_segments(
+            [
+                (f"{int(summary.get('total_lanes') or 0)} lanes", "normal"),
+                (f"✓{done_n} done" if done_n else "", "accent"),
+                (f"✗{fb} failed/blocked" if fb else "", "error"),
+            ]
+        )
+        chips = [("w", "window", since_label, since_label != "all")]
+        lines: list[DashLine] = [page_header("PIPELINE GRAPHS", width, head), toolbar(chips, width, f"repo {repo_label}" if repo_label else "")]
+    else:
+        right = f"window {since_label}" + (f" · repo {repo_label}" if repo_label else "")
+        lines = [section_title("PIPELINE GRAPHS", width, right)]
     lines.extend(
         kpi_tiles(
             [
