@@ -2505,6 +2505,15 @@ export default class FactoryHq extends View {
           .flex_1()
           .min_w(0)
           .gap(3)
+          .when(Boolean(l.decision), (el) =>
+            el.child(
+              div()
+                .text_size(11)
+                .text_color(l.decision.state === "queued" ? c.warn : l.decision.state === "in_work" ? c.info : c.ok)
+                .truncate()
+                .child(`${l.decision.label}${fmtAgo(l.decision.decided_at) ? ` ${fmtAgo(l.decision.decided_at)} ago` : ""}${l.decision.decision ? ` · ${l.decision.decision}` : ""}`),
+            ),
+          )
           .when(Boolean(prog), (el) =>
             el
               .child(div().text_size(11).text_color(t.muted).truncate().child(`${prog.count_label || ""} ${prog.current_target || prog.phase || ""}`.trim()))
@@ -2558,6 +2567,7 @@ export default class FactoryHq extends View {
       ["first pass", l.first_pass_accept === null || l.first_pass_accept === undefined ? "—" : l.first_pass_accept ? "yes" : "no"],
       ["updated", ago(fmtAgo(l.updated_at))],
     ];
+    if (l.decision) facts.push(["decision", `${l.decision.label} · via ${l.decision.via} · ${l.decision.option ? `Opt ${l.decision.option} · ` : ""}${l.decision.decision || l.decision.decision_id}`]);
     const findings = Object.entries(l.finding_counts ?? {});
     return v_flex()
       .gap(0)

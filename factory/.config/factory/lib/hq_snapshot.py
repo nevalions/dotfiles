@@ -40,6 +40,7 @@ from .fleet import (
     _normalize_closed_map,
     merge_beads_snapshots,
     resolve_fleet_max_lanes,
+    split_machine_key,
 )
 from .kube_watch import KubeWatchConfig
 from .ledger import (
@@ -501,6 +502,113 @@ def build_recent_decisions(events: Sequence[EventRecord], *, limit: int = 12) ->
     return out
 
 
+LANE_DECISION_WINDOW_SECONDS = 6 * 3600
+_LANE_DECISION_WAITING = frozenset({"NEEDS_USER", "AWAIT_INTAKE"})
+_LANE_DECISION_WITH_CEO = frozenset({"NEEDS_CEO", "HELD", "BLOCKED_LANE", "WAIT_WIKI_LOCK"})
+_LANE_DECISION_TERMINAL = frozenset({"DONE", "CLEANED", "CANCELLED"})
+
+
+def load_decision_events(ledger: FactoryLedger, *, window_s: float = LANE_DECISION_WINDOW_SECONDS) -> list[EventRecord]:
+    """Load `human_decision` and `human_decision_delivered` events without the generic event-feed limit."""
+    since = time.time() - max(60.0, float(window_s))
+    evs = list(ledger.list_events(kind="human_decision", since=since))
+    evs.extend(ledger.list_events(kind="human_decision_delivered", since=since))
+    evs.sort(key=lambda ev: (ev.created_at, ev.id))
+    return evs
+
+
+def merge_decision_events(*groups: Sequence[EventRecord]) -> list[EventRecord]:
+    seen: set[tuple[str, str]] = set()
+    out: list[EventRecord] = []
+    for group in groups:
+        for ev in group:
+            if ev.kind not in ("human_decision", "human_decision_delivered") or not isinstance(ev.payload, dict):
+                continue
+            did = str(ev.payload.get("decision_id") or "").strip()
+            key = (ev.kind, did or f"id:{ev.id}")
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(ev)
+    out.sort(key=lambda ev: (ev.created_at, ev.id))
+    return out
+
+
+def _lane_match_key(lane_id: str, machine: str = "") -> tuple[str, str]:
+    m, raw = split_machine_key(lane_id or "")
+    return ((machine or m or "").strip(), raw.strip())
+
+
+def build_lane_decision_states(
+    events: Sequence[EventRecord],
+    lanes: Sequence[LaneRecord],
+    *,
+    now: float | None = None,
+    window_s: float = LANE_DECISION_WINDOW_SECONDS,
+) -> dict[str, dict[str, Any]]:
+    """Map lane id to the follow-up state of its latest operator decision: queued, with_agent or in_work."""
+    ref_now = time.time() if now is None else now
+    cutoff = ref_now - max(60.0, float(window_s))
+    delivered: dict[str, tuple[str, float]] = {}
+    for ev in events:
+        if ev.kind == "human_decision_delivered" and isinstance(ev.payload, dict):
+            did = str(ev.payload.get("decision_id") or "").strip()
+            if did:
+                delivered[did] = (str(ev.payload.get("via") or "delivered"), float(ev.created_at or 0.0))
+    latest: dict[tuple[str, str], EventRecord] = {}
+    for ev in events:
+        if ev.kind != "human_decision" or not isinstance(ev.payload, dict):
+            continue
+        if float(ev.created_at or 0.0) < cutoff:
+            continue
+        raw_lane = str(ev.lane_id or ev.payload.get("lane_id") or "").strip()
+        if not raw_lane:
+            continue
+        key = _lane_match_key(raw_lane, str(ev.payload.get("machine") or ""))
+        prev = latest.get(key)
+        if prev is None or (ev.created_at, ev.id) >= (prev.created_at, prev.id):
+            latest[key] = ev
+    if not latest:
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    for ln in lanes:
+        ev = latest.get(_lane_match_key(ln.lane_id, ln.machine or ""))
+        if ev is None or ln.status in _LANE_DECISION_TERMINAL:
+            continue
+        p = ev.payload
+        did = str(p.get("decision_id") or "").strip()
+        target = str(p.get("target_agent") or "ceo").strip().lower() or "ceo"
+        decided_at = float(ev.created_at or 0.0)
+        via, delivered_at = delivered.get(did, ("", 0.0))
+        lane_upd = float(ln.updated_at or 0.0)
+        if not via:
+            if p.get("notify_ceo") is False:
+                continue
+            state, label, tone = "queued", f"◌ DEC queued→{target.upper()}", "warn"
+        elif ln.status in _LANE_DECISION_WAITING:
+            if lane_upd > max(decided_at, delivered_at) + 5.0:
+                continue
+            state, label, tone = "with_agent", f"✓ DEC sent→{target.upper()}", "accent"
+        elif ln.status in _LANE_DECISION_WITH_CEO:
+            state, label, tone = "with_agent", f"✓ DEC sent→{target.upper()}", "accent"
+        else:
+            state, label, tone = "in_work", "▶ DEC in work", "header"
+        out[ln.lane_id] = {
+            "decision_id": did,
+            "state": state,
+            "label": label,
+            "tone": tone,
+            "target_agent": target,
+            "via": via or "queued",
+            "option": str(p.get("option") or ""),
+            "decision": str(p.get("decision") or "").splitlines()[0] if p.get("decision") else "",
+            "decided_at": decided_at,
+            "delivered_at": delivered_at or None,
+        }
+    return out
+
+
 def _event_dict(ev: EventRecord) -> dict[str, Any]:
     text, style = summarize_event(ev)
     return {"id": ev.id, "lane_id": ev.lane_id, "kind": ev.kind, "created_at": ev.created_at, "text": text, "style": style}
@@ -700,6 +808,7 @@ def build_hq_snapshot(
     since: str = "all",
     errors: Mapping[str, str] | None = None,
     now: float | None = None,
+    decision_events: Sequence[EventRecord] | None = None,
 ) -> dict[str, Any]:
     """Assemble a pure JSON-serializable snapshot of Dash, Beads, Stats, Lanes, Graphs, Releases and Skills."""
     ref_now = time.time() if now is None else now
@@ -731,7 +840,11 @@ def build_hq_snapshot(
         if item.tab == "lanes" and item.target_id not in attention_by_lane:
             attention_by_lane[item.target_id] = item.severity
 
+    dec_events = merge_decision_events(decision_events or (), events)
+    lane_decisions = build_lane_decision_states(dec_events, lanes, now=ref_now)
     lane_rows = [_lane_dict(ln, progress=prog_map, agent_statuses=statuses, attention=attention_by_lane, now=ref_now) for ln in lanes]
+    for row in lane_rows:
+        row["decision"] = lane_decisions.get(str(row.get("lane_id") or ""))
     lane_rows.sort(key=lambda d: (not (d["active"] or d["held"]), not d["active"], -(d.get("updated_at") or 0.0)))
     active_count = sum(1 for d in lane_rows if d["active"])
     held_count = sum(1 for d in lane_rows if d["held"])
@@ -770,7 +883,7 @@ def build_hq_snapshot(
         releases=releases,
         closed_issues=beads_snapshot.get("closed_issues"),
     )
-    recent_decisions_rows = build_recent_decisions(events)
+    recent_decisions_rows = build_recent_decisions(dec_events)
 
     return {
         "schema": SCHEMA_VERSION,
@@ -789,6 +902,7 @@ def build_hq_snapshot(
         "attention": [_jsonable(a) for a in attention],
         "decisions": decisions_rows,
         "recent_decisions": recent_decisions_rows,
+        "lane_decisions": lane_decisions,
         "pipeline": {"stages": list(PIPELINE_STAGES), "occupancy": occupancy},
         "lane_summary": lane_summary,
         "lanes": lane_rows,
@@ -886,6 +1000,7 @@ def collect_hq_snapshot(
         lanes = [ln for ln in lanes if ln.status not in ("CLEANED", "CANCELLED")]
     releases = list(_try("releases", lambda: ledger.list_releases(active_only=False), []))
     events = list(_try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS, limit=EVENT_FEED_LIMIT), []))
+    decision_events = list(_try("decision_events", lambda: load_decision_events(ledger), []))
     alerts = list(_try("alerts", lambda: ledger.list_alerts(open_only=True), []))
     proactive_proposals = list(_try("proactive_proposals", lambda: ledger.list_proactive_proposals(status="pending"), []))
     wiki_lock = _try("wiki_lock", lambda: ledger.lock_status("wiki"), None)
@@ -994,4 +1109,5 @@ def collect_hq_snapshot(
         max_lanes=effective_max_lanes,
         since=since,
         errors=errors,
+        decision_events=decision_events,
     )

@@ -633,6 +633,69 @@ def _load_factory_ctl_module() -> Any:
     return module
 
 
+class LaneDecisionStateTests(unittest.TestCase):
+    def _dec(self, eid: int, lane_id: str, did: str, at: float, **extra: Any) -> EventRecord:
+        payload = {"decision_id": did, "lane_id": lane_id, "target_agent": "ceo", "option": "1", "decision": "Option 1: go"}
+        payload.update(extra)
+        return EventRecord(id=eid, lane_id=lane_id, kind="human_decision", payload=payload, created_at=at)
+
+    def _delivered(self, eid: int, did: str, at: float, via: str = "ceo_inbox") -> EventRecord:
+        return EventRecord(id=eid, lane_id=None, kind="human_decision_delivered", payload={"decision_id": did, "via": via}, created_at=at)
+
+    def test_queued_sent_in_work_and_remote_states(self) -> None:
+        from lib.hq_snapshot import build_lane_decision_states
+
+        queued = _lane("q-1", status="NEEDS_USER", updated_at=NOW - 600)
+        sent = _lane("s-1", status="NEEDS_CEO", updated_at=NOW - 600)
+        working = _lane("w-1", status="RUN", updated_at=NOW - 30)
+        reblocked = _lane("r-1", status="NEEDS_USER", updated_at=NOW - 10)
+        done = _lane("d-1", status="DONE", updated_at=NOW - 10)
+        from dataclasses import replace as dc_replace
+
+        remote = dc_replace(_lane("archlinux:x-1", status="RUN", updated_at=NOW - 30), machine="archlinux")
+        events = [
+            self._dec(1, "q-1", "dec-q", NOW - 120),
+            self._dec(2, "s-1", "dec-s", NOW - 120),
+            self._delivered(3, "dec-s", NOW - 110),
+            self._dec(4, "w-1", "dec-w", NOW - 300),
+            self._delivered(5, "dec-w", NOW - 290, via="direct"),
+            self._dec(6, "r-1", "dec-r", NOW - 300),
+            self._delivered(7, "dec-r", NOW - 290),
+            self._dec(8, "d-1", "dec-d", NOW - 300),
+            self._dec(9, "x-1", "dec-x", NOW - 300, machine="archlinux"),
+            self._delivered(10, "dec-x", NOW - 290),
+            self._dec(11, "old-1", "dec-old", NOW - 7 * 3600),
+        ]
+        states = build_lane_decision_states(events, [queued, sent, working, reblocked, done, remote], now=NOW)
+        self.assertEqual(states["q-1"]["state"], "queued")
+        self.assertEqual(states["q-1"]["label"], "◌ DEC queued→CEO")
+        self.assertEqual(states["s-1"]["state"], "with_agent")
+        self.assertEqual(states["s-1"]["via"], "ceo_inbox")
+        self.assertEqual(states["w-1"]["state"], "in_work")
+        self.assertEqual(states["archlinux:x-1"]["state"], "in_work")
+        self.assertNotIn("r-1", states)
+        self.assertNotIn("d-1", states)
+        self.assertNotIn("old-1", states)
+
+    def test_snapshot_exposes_lane_decision_and_uses_decision_events(self) -> None:
+        lane = _lane("demo-1", status="NEEDS_CEO", updated_at=NOW - 600)
+        snap = build_hq_snapshot(
+            beads_snapshot={},
+            lanes=[lane],
+            releases=[],
+            events=[],
+            alerts=[],
+            stats_report=None,
+            now=NOW,
+            decision_events=[self._dec(1, "demo-1", "dec-1", NOW - 60), self._delivered(2, "dec-1", NOW - 50)],
+        )
+        row = next(r for r in snap["lanes"] if r["lane_id"] == "demo-1")
+        self.assertEqual(row["decision"]["state"], "with_agent")
+        self.assertEqual(snap["lane_decisions"]["demo-1"]["decision_id"], "dec-1")
+        self.assertEqual(snap["recent_decisions"][0]["decision_id"], "dec-1")
+        self.assertTrue(snap["recent_decisions"][0]["delivered"])
+
+
 class HqSnapshotSyncDecouplingTests(unittest.TestCase):
     def _run_snapshot(self, sync_tokens: bool | None) -> dict[str, Any]:
         cli = _load_factory_ctl_module()

@@ -17,7 +17,14 @@ from typing import Any, Callable, Sequence
 
 from .artifacts import FACTORY_DIR_NAME, read_json
 from .controller import parse_decision_options
-from .hq_snapshot import build_config_snapshot, build_pending_decisions, build_recent_decisions
+from .hq_snapshot import (
+    build_config_snapshot,
+    build_lane_decision_states,
+    build_pending_decisions,
+    build_recent_decisions,
+    load_decision_events,
+    merge_decision_events,
+)
 from .beads import (
     BeadDetail,
     BeadIssue,
@@ -238,6 +245,8 @@ class HqTuiState:
     pending_config_action: list[str] | None = None
     hq_machine: str = ""
     recent_events: list[EventRecord] = field(default_factory=list)
+    decision_events: list[EventRecord] = field(default_factory=list)
+    remote_lane_decisions: dict[str, dict[str, Any]] | None = None
     open_alerts: list[AlertRecord] = field(default_factory=list)
     proactive_proposals: list[ProactiveProposalRecord] = field(default_factory=list)
     fleet_hosts: list[dict[str, Any]] = field(default_factory=list)
@@ -983,8 +992,9 @@ LANE_COLUMNS = (
     ("REP", 3, ">", 6),
     ("UPDATED", 7, ">", 5),
     ("ELAPSED", 7, ">", 8),
-    ("PROGRESS / BLOCKER", 80, "<", 0),
+    ("DECISION / PROGRESS / BLOCKER", 80, "<", 0),
 )
+_DECISION_TONE_STYLE = {"warn": "warn", "accent": "accent", "header": "header"}
 
 
 def _lane_row_cells(
@@ -995,12 +1005,19 @@ def _lane_row_cells(
     now_ts: float,
     progress: ProgressSnapshot | None = None,
     agent_statuses: Mapping[str, str] | None = None,
+    decision: Mapping[str, Any] | None = None,
 ) -> list[tuple[str, str]]:
     marker = "▾" if is_expanded else ("›" if is_selected else " ")
     meta = describe_lane_status(lane, progress=progress, agent_statuses=agent_statuses, now=now_ts)
     pane_txt, pane_style = _pane_glyphs_text(lane, agent_statuses)
     blocker = (lane.blocker_summary or "").replace("\r", " ").replace("\n", " ")
     tail = blocker or (progress.compact_summary(40, now=now_ts) if progress is not None else "") or lane.repo_name
+    tail_style = meta.tui_style if blocker else "detail"
+    if decision:
+        dec_label = str(decision.get("label") or "")
+        dec_age = _ago(now_ts - float(decision.get("decided_at") or now_ts))
+        tail = f"{dec_label} {dec_age} · {tail}" if tail else f"{dec_label} {dec_age}"
+        tail_style = _DECISION_TONE_STYLE.get(str(decision.get("tone") or ""), "detail")
     return [
         (marker, "header"),
         (lane.lane_id, "normal"),
@@ -1011,7 +1028,7 @@ def _lane_row_cells(
         (f"R{lane.repair_rounds}", "warn" if lane.repair_rounds >= 3 else "muted"),
         (_ago(now_ts - (lane.updated_at or lane.created_at)), "muted"),
         (_ago((lane.completed_at or now_ts) - lane.created_at), "muted"),
-        (tail, meta.tui_style if blocker else "detail"),
+        (tail, tail_style),
     ]
 
 
@@ -1047,6 +1064,15 @@ def _build_lane_dropdown_lines(
     ]
     if lane.blocker_summary:
         facts.append(("Blocker", lane.blocker_summary, "error"))
+    dec = lane_decisions_map(state, now=ref_now).get(lane.lane_id)
+    if dec:
+        dec_bits = [str(dec.get("label") or "")]
+        if dec.get("option"):
+            dec_bits.append(f"Opt {dec['option']}")
+        if dec.get("decision"):
+            dec_bits.append(str(dec["decision"]))
+        dec_bits.append(f"{_ago(ref_now - float(dec.get('decided_at') or ref_now))} ago via {dec.get('via') or '-'} · {dec.get('decision_id') or '-'}")
+        facts.append(("Decision", " · ".join(b for b in dec_bits if b), _DECISION_TONE_STYLE.get(str(dec.get("tone") or ""), "detail")))
 
     sub_rows: list[tuple[str, str]] = []
     if progress is not None:
@@ -1125,10 +1151,17 @@ def render_lanes_view(
         now=now_ts,
     )
     done_n = max(0, summary["done"] - summary["ready"])
+    lane_decs = lane_decisions_map(state, now=now_ts)
+    dec_queued = sum(1 for d in lane_decs.values() if d.get("state") == "queued")
+    dec_sent = sum(1 for d in lane_decs.values() if d.get("state") == "with_agent")
+    dec_work = sum(1 for d in lane_decs.values() if d.get("state") == "in_work")
     head_summary = summary_segments(
         [
             (f"{summary['active']}/{state.max_lanes} active", "normal"),
             (f"▲{summary['attention']} needs you" if summary["attention"] else "", "error"),
+            (f"◌{dec_queued} dec queued" if dec_queued else "", "warn"),
+            (f"✓{dec_sent} dec sent" if dec_sent else "", "accent"),
+            (f"▶{dec_work} dec in work" if dec_work else "", "header"),
             (f"◌{summary['waiting']} waiting" if summary["waiting"] else "", "warn"),
             (f"●{summary['working']} working" if summary["working"] else "", "header"),
             (f"◌{summary['idle']} idle" if summary["idle"] else "", "normal"),
@@ -1188,6 +1221,7 @@ def render_lanes_view(
                 now_ts=now_ts,
                 progress=ln_prog,
                 agent_statuses=state.agent_statuses,
+                decision=lane_decs.get(ln.lane_id),
             )
         )
     header_line, row_lines = grid(LANE_COLUMNS, cells, w, flex_min=30 if w >= 100 else 20)
@@ -1536,7 +1570,13 @@ def pending_decisions_list(state: HqTuiState) -> list[dict[str, Any]]:
 def recent_decisions_list(state: HqTuiState) -> list[dict[str, Any]]:
     if state.remote_recent_decisions is not None:
         return list(state.remote_recent_decisions)
-    return build_recent_decisions(state.recent_events, limit=6)
+    return build_recent_decisions(merge_decision_events(state.decision_events, state.recent_events), limit=6)
+
+
+def lane_decisions_map(state: HqTuiState, *, now: float | None = None) -> dict[str, dict[str, Any]]:
+    if state.remote_lane_decisions is not None:
+        return dict(state.remote_lane_decisions)
+    return build_lane_decision_states(merge_decision_events(state.decision_events, state.recent_events), state.lanes, now=now)
 
 
 PENDING_DECISION_COLUMNS = (
@@ -3191,6 +3231,8 @@ def hydrate_state_from_hq_snapshot(state: HqTuiState, payload: dict[str, Any], *
         state.remote_decisions = list(payload["decisions"])
     if isinstance(payload.get("recent_decisions"), list):
         state.remote_recent_decisions = list(payload["recent_decisions"])
+    if isinstance(payload.get("lane_decisions"), dict):
+        state.remote_lane_decisions = dict(payload["lane_decisions"])
     state.wiki_lock = payload.get("wiki_lock") if isinstance(payload.get("wiki_lock"), dict) else None
     state.wiki_queue = payload.get("wiki_queue") if isinstance(payload.get("wiki_queue"), dict) else None
     state.active_gates = dict(payload.get("gates") or {}) if isinstance(payload.get("gates"), dict) else {}
@@ -3401,6 +3443,12 @@ def run_hq_tui(
                 events = ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS, limit=EVENT_FEED_LIMIT)
             except Exception:
                 events = []
+            try:
+                dec_events = load_decision_events(ledger)
+                with state_lock:
+                    state.decision_events = dec_events
+            except Exception:
+                pass
             try:
                 open_alerts = ledger.list_alerts(open_only=True)
             except Exception:

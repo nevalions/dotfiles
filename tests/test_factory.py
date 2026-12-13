@@ -10646,6 +10646,60 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
             self.assertEqual([a for a in ledger.list_alerts(open_only=True) if a.lane_id == lane2.lane_id], [])
             self.assertEqual(len([1 for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]), 2)
 
+    def test_decisions_badge_counts_only_decidable_items(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-dec-badge-") as td:
+            base = Path(td)
+            jev, sink = _make_stub_jev({})
+            herdr = FakeHerdr()
+            herdr.workspaces.append({"workspace_id": "ws-dec", "label": "factory-decisions"})
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+
+            def _mk(lane_id: str, **fields: Any) -> LaneRecord:
+                ledger.create_lane(
+                    lane_id=lane_id,
+                    issue_id=lane_id,
+                    repo_root=str(base / "repo"),
+                    repo_name="repo",
+                    worktree_path=str(base / "wt" / lane_id),
+                    branch=f"factory/{lane_id}",
+                    base_branch="main",
+                    base_sha="abc",
+                    delivery_mode="deliver",
+                    delivery_style="push",
+                    lane_count=3,
+                    builder_model="m",
+                    workspace_id=f"ws-{lane_id}",
+                )
+                return ledger.update_lane(lane_id, **fields)
+
+            def _dec_token() -> dict[str, str]:
+                ctl._sidebar_meta_cache.clear()
+                ctl._publish_sidebar_stats()
+                reports = [kw for op, args, kw in herdr.calls if op == "workspace_report_metadata" and args[0] == "ws-dec"]
+                self.assertTrue(reports)
+                return reports[-1]["tokens"]
+
+            _mk("held-1", stage="cleanup", status="DONE", blocker_summary="cleanup_hold: worktree HEAD not present on origin base")
+            _mk("ceo-1", status="NEEDS_CEO", blocker_summary="blocked")
+            self.assertEqual(_dec_token(), {"factory_stats": "✓ clear"})
+
+            ledger.record_event(
+                "human_decision",
+                {"decision_id": "dec-q1", "lane_id": "ceo-1", "target_agent": "ceo", "decision": "Option 1", "notify_ceo": True},
+                lane_id="ceo-1",
+            )
+            self.assertEqual(_dec_token(), {"factory_warn": "◌1 queued"})
+
+            _mk("user-1", status="NEEDS_USER", blocker_summary="Pick one\n1) a\n2) b")
+            self.assertEqual(_dec_token(), {"factory_alert": "▲1 DECIDE"})
+
     def test_collect_pending_ceo_packets_and_surface_dedup_for_cleanup_hold(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-cleanup-surface-") as td:
             base = Path(td)

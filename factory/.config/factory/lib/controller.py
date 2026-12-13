@@ -7141,21 +7141,14 @@ class FactoryController:
                 _send(hq_ws, hq_tok, hq_text)
             dec_ws = self._find_existing_decisions()
             if dec_ws:
-                approval_keys: set[tuple[str, str]] = set()
-                for rel in self.ledger.list_releases(active_only=True):
-                    if is_release_needs_operator_decision(rel):
-                        approval_keys.add(((rel.repo_name or "").strip(), (rel.base_branch or "main").strip() or "main"))
-                for snap in self._fleet_snapshots:
-                    if not snap.ok:
-                        continue
-                    for rrel in snap.releases:
-                        if is_release_needs_operator_decision(rrel):
-                            approval_keys.add(((rrel.repo_name or "").strip(), (rrel.base_branch or "main").strip() or "main"))
-                decisions_count = attention_count + len(approval_keys)
+                decisions_count = self._pending_decisions_badge_count()
+                queued_count = len(self._collect_undelivered_human_decisions())
                 if decisions_count > 0:
                     _send(dec_ws, "factory_alert", f"▲{decisions_count} DECIDE")
                 elif ceo_blocked:
                     _send(dec_ws, "factory_alert", "▲CEO BLOCKED")
+                elif queued_count > 0:
+                    _send(dec_ws, "factory_warn", f"◌{queued_count} queued")
                 else:
                     _send(dec_ws, "factory_stats", "✓ clear")
         except Exception:
@@ -9368,6 +9361,21 @@ class FactoryController:
                 }
                 added += 1
         return added
+
+    def _pending_decisions_badge_count(self) -> int:
+        """Count exactly the items the `factory-decisions` tab lists, without Jev gate calls."""
+        from .hq_snapshot import build_pending_decisions
+
+        alerts = list(self.ledger.list_alerts(open_only=True))
+        lanes = [ln for ln in self.ledger.list_lanes(active_only=False) if ln.status not in ("CLEANED", "CANCELLED")]
+        releases = [r for r in self.ledger.list_releases(active_only=True) if is_release_needs_operator_decision(r)]
+        for snap in self._fleet_snapshots:
+            if not snap.ok:
+                continue
+            alerts.extend(snap.open_alerts)
+            lanes.extend(snap.lanes)
+            releases.extend(r for r in snap.releases if is_release_needs_operator_decision(r))
+        return len(build_pending_decisions(alerts=alerts, lanes=lanes, releases=releases))
 
     def list_pending_decisions(self, *, include_remote: bool = False) -> list[dict[str, Any]]:
         """List deduplicated canonical open alerts, NEEDS_USER/AWAIT_INTAKE lanes, and manual deploy approvals."""
