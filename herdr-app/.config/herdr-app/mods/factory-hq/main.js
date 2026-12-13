@@ -11,6 +11,7 @@ const TABS = [
   { id: "releases", label: "Releases", key: "5" },
   { id: "skills", label: "Skills", key: "6" },
   { id: "decisions", label: "Decisions", key: "7" },
+  { id: "repos", label: "Repos", key: "8" },
 ];
 const TAB_IDS = TABS.map((t) => t.id);
 const SINCE = ["all", "30d", "7d", "24h", "today"];
@@ -22,6 +23,7 @@ const LANE_TERMINAL = new Set(["DONE", "CLEANED", "CANCELLED"]);
 const LANE_FILTERS = ["active", "attention", "running", "done", "all"];
 const LANE_SORTS = ["urgency", "updated", "created", "stage", "elapsed", "lane"];
 const BEAD_STATUSES = ["all", "open", "in_progress", "blocked", "closed"];
+const REPO_FILTERS = ["all", "enabled", "prioritized", "disabled"];
 
 function palette(t) {
   return {
@@ -512,6 +514,7 @@ export default class FactoryHq extends View {
     this.expanded = new Set();
     this.beadStatus = "open";
     this.beadRepo = null;
+    this.repoFilter = "all";
     this.lanesFilter = "active";
     this.lanesSort = "urgency";
     this.lanesRepo = null;
@@ -582,7 +585,7 @@ export default class FactoryHq extends View {
 
   tabNeeds(tab = this.tab) {
     if (tab === "dash") return { beads: true, stats: true, skills: false };
-    if (tab === "beads") return { beads: true, stats: false, skills: false };
+    if (tab === "beads" || tab === "repos") return { beads: true, stats: false, skills: false };
     if (tab === "stats" || tab === "graphs") return { beads: false, stats: true, skills: false };
     if (tab === "skills") return { beads: false, stats: false, skills: true };
     return { beads: false, stats: false, skills: false };
@@ -635,6 +638,9 @@ export default class FactoryHq extends View {
       }
       if (!prev.proactive && parsed.proactive) merged.proactive = parsed.proactive;
       else if (!parsed.proactive && prev.proactive) merged.proactive = prev.proactive;
+      if (!beads && this.loaded.beads && Array.isArray(prev.autospawn_repos) && prev.autospawn_repos.length > 0 && (!Array.isArray(parsed.autospawn_repos) || parsed.autospawn_repos.length === 0)) {
+        merged.autospawn_repos = prev.autospawn_repos;
+      }
       if (!parsed.wiki_hub && prev.wiki_hub) merged.wiki_hub = prev.wiki_hub;
       merged.kpis = nextKpis;
       this.data = merged;
@@ -695,12 +701,15 @@ export default class FactoryHq extends View {
     });
   }
 
-  action(key, label, args, cx, { followUpArgs = null } = {}) {
-    const now = Date.now();
-    if (!this.pending || this.pending.key !== key || now - this.pending.at > CONFIRM_MS) {
-      this.pending = { key, at: now };
-      cx.notify();
-      return;
+  action(key, label, args, cx, { followUpArgs = null, confirm = true } = {}) {
+    if (this.busyAction) return;
+    if (confirm) {
+      const now = Date.now();
+      if (!this.pending || this.pending.key !== key || now - this.pending.at > CONFIRM_MS) {
+        this.pending = { key, at: now };
+        cx.notify();
+        return;
+      }
     }
     this.pending = null;
     this.busyAction = key;
@@ -923,6 +932,9 @@ export default class FactoryHq extends View {
     else if (this.tab === "lanes" && key === "f") {
       const idx = LANE_FILTERS.indexOf(this.lanesFilter);
       this.lanesFilter = LANE_FILTERS[(idx + 1) % LANE_FILTERS.length];
+    } else if (this.tab === "repos" && key === "f") {
+      const idx = REPO_FILTERS.indexOf(this.repoFilter);
+      this.repoFilter = REPO_FILTERS[(idx + 1) % REPO_FILTERS.length];
     } else if (this.tab === "lanes" && key === "s") {
       const idx = LANE_SORTS.indexOf(this.lanesSort);
       this.lanesSort = LANE_SORTS[(idx + 1) % LANE_SORTS.length];
@@ -1020,12 +1032,15 @@ export default class FactoryHq extends View {
   tabBar(t, c) {
     const d = this.data;
     const pendingDecisionsCount = this.pendingDecisions().length;
+    const reposList = this.autospawnRepos();
+    const enabledReposCount = reposList.filter((r) => r.enabled).length;
     const counts = {
       dash: d?.attention?.length ?? 0,
       beads: num(d?.kpis?.open_beads),
       lanes: num(d?.kpis?.active_lanes),
       releases: (d?.releases ?? []).filter((r) => !RELEASE_SETTLED.has(r.status)).length,
       decisions: pendingDecisionsCount,
+      repos: reposList.length ? (enabledReposCount < reposList.length ? `${enabledReposCount}/${reposList.length}` : reposList.length) : 0,
     };
     return h_flex()
       .flex_none()
@@ -1087,6 +1102,8 @@ export default class FactoryHq extends View {
         return this.skillsView(t, c);
       case "decisions":
         return this.decisionsView(t, c, cx);
+      case "repos":
+        return this.reposView(t, c);
       default:
         return this.dashView(t, c);
     }
@@ -1640,13 +1657,123 @@ export default class FactoryHq extends View {
       );
   }
 
+  autospawnRepos() {
+    const d = this.data;
+    if (!d) return [];
+    if (Array.isArray(d.autospawn_repos)) return d.autospawn_repos;
+    const p = d.proactive ?? {};
+    const disabled = new Set(Array.isArray(p.disabled_repos) ? p.disabled_repos : []);
+    const allow = Array.isArray(p.allow_repos) ? p.allow_repos : [];
+    const prio = Array.isArray(p.repo_priority) ? p.repo_priority : [];
+    const mode = String(p.mode ?? "propose_and_labeled");
+    const map = new Map();
+    const ensure = (raw) => {
+      const s = String(raw ?? "").trim();
+      const name = s.includes("/") ? s.split("/").slice(-1)[0] : s;
+      if (!name) return null;
+      if (!map.has(name)) {
+        map.set(name, {
+          repo: name,
+          open_beads: 0,
+          p0_beads: 0,
+          in_progress_beads: 0,
+          blocked_beads: 0,
+          active_lanes: 0,
+          held_lanes: 0,
+          machines: [],
+          repo_paths: [],
+        });
+      }
+      return map.get(name);
+    };
+    for (const i of d.beads?.issues ?? []) {
+      const row = ensure(i.repo);
+      if (!row) continue;
+      if (i.status === "open" || i.status === "ready") {
+        row.open_beads += 1;
+        if (num(i.priority, 2) === 0) row.p0_beads += 1;
+      } else if (i.status === "in_progress") row.in_progress_beads += 1;
+      else if (i.status === "blocked") row.blocked_beads += 1;
+    }
+    for (const l of d.lanes ?? []) {
+      const row = ensure(l.repo_name);
+      if (!row) continue;
+      const st = String(l.status ?? "").toUpperCase();
+      if (st === "HELD") row.held_lanes += 1;
+      else if (!LANE_TERMINAL.has(st)) row.active_lanes += 1;
+    }
+    for (const r of [...allow, ...disabled, ...prio]) ensure(r);
+    const out = [...map.values()].map((row) => {
+      const isDis = disabled.has(row.repo);
+      const isEn = !isDis && (mode === "auto_spawn" ? allow.includes(row.repo) : allow.length === 0 || allow.includes(row.repo));
+      const idx = prio.indexOf(row.repo);
+      return { ...row, enabled: isEn, master_enabled: isEn, disabled: isDis, priority_rank: idx >= 0 ? idx + 1 : null };
+    });
+    out.sort((a, b) => (a.enabled === b.enabled ? 0 : a.enabled ? -1 : 1) || ((a.priority_rank ?? 9999) - (b.priority_rank ?? 9999)) || a.repo.localeCompare(b.repo));
+    return out;
+  }
+
+  autospawnStrip(t, c) {
+    const p = this.data?.proactive;
+    const repos = this.autospawnRepos();
+    if (!p && repos.length === 0) return null;
+    const enabledRepos = repos.filter((r) => r.enabled);
+    const disabledCount = repos.length - enabledRepos.length;
+    const prioritized = enabledRepos.filter((r) => r.priority_rank !== null && r.priority_rank !== undefined);
+    const engineLabel = !p ? "autospawn" : !p.enabled ? "OFF" : p.paused ? "PAUSED" : `ON · ${words(p.mode || "propose_and_labeled")}`;
+    const engineTone = !p ? t.muted : !p.enabled ? t.dim : p.paused ? c.warn : c.ok;
+    return h_flex()
+      .id("dash-autospawn-strip")
+      .flex_wrap()
+      .gap(6)
+      .items_center()
+      .child(div().text_size(10).font_semibold().text_color(t.dim).child("AUTOSPAWN"))
+      .child(pill(engineLabel, engineTone))
+      .when(repos.length > 0, (el) =>
+        el.child(
+          div()
+            .id("dash-autospawn-summary")
+            .cursor_pointer()
+            .on_click((_e, cx) => {
+              this.setTab("repos", cx);
+              cx.notify();
+            })
+            .child(pill(`${enabledRepos.length}/${repos.length} repos`, enabledRepos.length ? c.info : c.warn)),
+        ),
+      )
+      .children(
+        prioritized.slice(0, 4).map((r) =>
+          div()
+            .id(`dash-prio-${r.repo}`)
+            .cursor_pointer()
+            .on_click((_e, cx) => {
+              this.setTab("repos", cx);
+              cx.notify();
+            })
+            .child(pill(`#${r.priority_rank} ${r.repo}`, c.violet)),
+        ),
+      )
+      .when(disabledCount > 0, (el) => el.child(pill(`${disabledCount} off`, t.dim)))
+      .child(
+        this.button(t, "dash-manage-repos", "Manage repos", {
+          tone: c.teal,
+          onClick: (_e, cx) => {
+            this.setTab("repos", cx);
+            cx.notify();
+          },
+        }),
+      );
+  }
+
   dashView(t, c) {
     const d = this.data;
     const rel = (d.releases ?? []).filter((r) => !RELEASE_SETTLED.has(r.status)).slice(0, 5);
     const fleet = this.fleetStrip(t, c);
+    const autospawn = this.autospawnStrip(t, c);
     return v_flex()
       .gap(14)
       .when(Boolean(fleet), (el) => el.child(fleet))
+      .when(Boolean(autospawn), (el) => el.child(autospawn))
       .child(card(t, { title: "Attention", accent: (d.attention ?? []).length ? c.warn : c.ok, right: div().text_size(11).text_color(t.dim).child(`${(d.attention ?? []).length} items`), body: this.attentionList(t, c) }))
       .child(this.kpiTiles(t, c))
       .child(
@@ -2793,6 +2920,268 @@ export default class FactoryHq extends View {
                 }),
               )
             : empty(t, "No operator decisions recorded yet."),
+        }),
+      );
+  }
+
+  repoRow(t, c, r) {
+    const key = `repos:${r.repo}`;
+    const open = this.expanded.has(key);
+    const enabled = Boolean(r.enabled);
+    const rank = r.priority_rank !== null && r.priority_rank !== undefined ? num(r.priority_rank) : null;
+    const tone = !enabled ? t.dim : rank !== null ? c.violet : c.ok;
+    const machinesText = Array.isArray(r.machines) && r.machines.length ? r.machines.join(" · ") : "configured";
+    const toggleId = `repo-toggle-${r.repo}`;
+    const isBusy = Boolean(this.busyAction);
+    const row = h_flex()
+      .id(`repo-row-${r.repo}`)
+      .gap(10)
+      .px(10)
+      .py(8)
+      .items_center()
+      .rounded(8)
+      .bg(enabled ? t.surface : alpha(t.raised, 0.7))
+      .border_1()
+      .border_color(alpha(tone, enabled ? (rank !== null ? 0.45 : 0.25) : 0.2))
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => {
+        this.toggle(key);
+        cx.notify();
+      })
+      .child(
+        this.button(t, toggleId, enabled ? "● ON" : "○ OFF", {
+          tone: enabled ? c.ok : t.dim,
+          disabled: isBusy,
+          onClick: (_e, cx) => {
+            cx.stop_propagation();
+            this.action(
+              toggleId,
+              `${enabled ? "Disable" : "Enable"} ${r.repo}`,
+              this.hqActionArgs(["proactive", "repos", "toggle", r.repo]),
+              cx,
+              { confirm: false },
+            );
+          },
+        }),
+      )
+      .child(
+        div()
+          .w(68)
+          .flex_none()
+          .child(
+            rank !== null
+              ? pill(enabled ? `#${rank}` : `off #${rank}`, enabled ? c.violet : t.dim, { size: 11 })
+              : pill(enabled ? "default" : "off", t.dim, { size: 10 }),
+          ),
+      )
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(140)
+          .child(div().font_semibold().text_color(enabled ? t.foreground : t.muted).truncate().child(r.repo))
+          .child(div().text_size(10).text_color(t.dim).truncate().child(machinesText)),
+      )
+      .when(num(r.p0_beads) > 0, (el) => el.child(pill(`P0 ×${num(r.p0_beads)}`, c.alert, { size: 10 })))
+      .child(pill(`${num(r.open_beads)} open`, num(r.open_beads) > 0 ? c.info : t.dim, { size: 10 }))
+      .when(num(r.active_lanes) > 0, (el) => el.child(pill(`${num(r.active_lanes)} wip`, c.working, { size: 10 })))
+      .when(num(r.held_lanes) > 0, (el) => el.child(pill(`⏸ ${num(r.held_lanes)}`, c.warn, { size: 10 })))
+      .when(Boolean(r.enabled) !== Boolean(r.master_enabled), (el) =>
+        el.child(pill(r.master_enabled ? "master only" : "workers only", c.warn, { size: 10 })),
+      )
+      .child(
+        h_flex()
+          .flex_none()
+          .gap(4)
+          .items_center()
+          .child(
+            this.button(t, `repo-top-${r.repo}`, "Top", {
+              tone: c.violet,
+              disabled: isBusy || rank === 1,
+              onClick: (_e, cx) => {
+                cx.stop_propagation();
+                this.action(
+                  `repo-top-${r.repo}`,
+                  `Pin ${r.repo} #1`,
+                  this.hqActionArgs(["proactive", "repos", "prioritize", r.repo, "--top"]),
+                  cx,
+                  { confirm: false },
+                );
+              },
+            }),
+          )
+          .child(
+            this.button(t, `repo-up-${r.repo}`, "▲", {
+              tone: c.info,
+              disabled: isBusy || rank === 1,
+              onClick: (_e, cx) => {
+                cx.stop_propagation();
+                this.action(
+                  `repo-up-${r.repo}`,
+                  `Raise ${r.repo}`,
+                  this.hqActionArgs(["proactive", "repos", "prioritize", r.repo, "--up"]),
+                  cx,
+                  { confirm: false },
+                );
+              },
+            }),
+          )
+          .child(
+            this.button(t, `repo-down-${r.repo}`, "▼", {
+              tone: t.muted,
+              disabled: isBusy || rank === null,
+              onClick: (_e, cx) => {
+                cx.stop_propagation();
+                this.action(
+                  `repo-down-${r.repo}`,
+                  `Lower ${r.repo}`,
+                  this.hqActionArgs(["proactive", "repos", "prioritize", r.repo, "--down"]),
+                  cx,
+                  { confirm: false },
+                );
+              },
+            }),
+          )
+          .when(rank !== null, (el) =>
+            el.child(
+              this.button(t, `repo-clear-${r.repo}`, "×", {
+                tone: t.dim,
+                disabled: isBusy,
+                onClick: (_e, cx) => {
+                  cx.stop_propagation();
+                  this.action(
+                    `repo-clear-${r.repo}`,
+                    `Clear rank ${r.repo}`,
+                    this.hqActionArgs(["proactive", "repos", "prioritize", r.repo, "--clear"]),
+                    cx,
+                    { confirm: false },
+                  );
+                },
+              }),
+            ),
+          ),
+      );
+    if (!open) return row;
+    const paths = Array.isArray(r.repo_paths) && r.repo_paths.length ? r.repo_paths.join(", ") : "—";
+    return v_flex()
+      .gap(0)
+      .child(row)
+      .child(
+        v_flex()
+          .ml(14)
+          .mt(4)
+          .mb(6)
+          .p(12)
+          .gap(6)
+          .rounded(8)
+          .bg(t.raised)
+          .child(div().text_size(11).text_color(t.muted).child(`autospawn: ${enabled ? "enabled" : "disabled"} · master fallback: ${r.master_enabled ? "enabled" : "disabled"} · priority: ${rank !== null ? `#${rank}` : "default"}`))
+          .child(div().text_size(11).text_color(t.muted).child(`beads: ${num(r.open_beads)} open (${num(r.p0_beads)} P0) · ${num(r.in_progress_beads)} in progress · ${num(r.blocked_beads)} blocked`))
+          .child(div().text_size(11).text_color(t.dim).truncate().child(`paths: ${paths}`))
+          .child(
+            h_flex()
+              .gap(6)
+              .pt(4)
+              .child(
+                this.button(t, `repo-open-beads-${r.repo}`, "View beads", {
+                  tone: c.info,
+                  onClick: (_e, cx) => {
+                    cx.stop_propagation();
+                    const issues = this.data?.beads?.issues ?? [];
+                    const hit = issues.find((i) => i.repo === r.repo || String(i.repo ?? "").endsWith(`/${r.repo}`));
+                    this.beadStatus = "open";
+                    this.beadRepo = hit ? hit.repo : r.repo;
+                    this.setTab("beads", cx);
+                    cx.notify();
+                  },
+                }),
+              ),
+          ),
+      );
+  }
+
+  reposView(t, c) {
+    const p = this.data?.proactive ?? {};
+    const repos = this.autospawnRepos();
+    const enabledCount = repos.filter((r) => r.enabled).length;
+    const disabledCount = repos.length - enabledCount;
+    const prioritizedCount = repos.filter((r) => r.priority_rank !== null && r.priority_rank !== undefined).length;
+    const filterCounts = {
+      all: repos.length,
+      enabled: enabledCount,
+      prioritized: prioritizedCount,
+      disabled: disabledCount,
+    };
+    const shown = repos.filter((r) => {
+      if (this.repoFilter === "enabled") return Boolean(r.enabled);
+      if (this.repoFilter === "disabled") return !r.enabled;
+      if (this.repoFilter === "prioritized") return r.priority_rank !== null && r.priority_rank !== undefined;
+      return true;
+    });
+    const engineOn = Boolean(p.enabled) && !p.paused;
+    const engineLabel = !p.enabled ? "Disabled" : p.paused ? "Paused" : "Active";
+    const engineTone = !p.enabled ? t.dim : p.paused ? c.warn : c.ok;
+    const modeLabel = words(p.mode || "propose_and_labeled");
+    return v_flex()
+      .gap(12)
+      .child(
+        h_flex()
+          .flex_wrap()
+          .gap(8)
+          .child(tile(t, "Proactive", engineLabel, { tone: engineTone, sub: modeLabel }))
+          .child(tile(t, "Enabled", `${enabledCount}/${repos.length}`, { tone: enabledCount ? c.ok : c.warn, sub: "opt-out default" }))
+          .child(tile(t, "Prioritized", prioritizedCount, { tone: prioritizedCount ? c.violet : undefined, sub: "P0 first · then #1..#N" }))
+          .child(tile(t, "Disabled", disabledCount, { tone: disabledCount ? c.warn : undefined, sub: "skipped on autospawn" }))
+          .child(tile(t, "Max lanes", num(p.max_auto_lanes, 2), { sub: p.auto_spawn_work ? "work autospawn on" : "labeled & easy_fix" })),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .flex_wrap()
+          .items_center()
+          .child(div().text_size(11).text_color(t.dim).child("Filter:"))
+          .children(
+            REPO_FILTERS.map((f) =>
+              this.chip(t, `repos-filter-${f}`, `${f} ${filterCounts[f] ?? 0}`, this.repoFilter === f, () => (this.repoFilter = f)),
+            ),
+          )
+          .child(div().flex_1())
+          .when(Boolean(p.enabled), (el) =>
+            el.child(
+              this.button(t, "proactive-pause-toggle", p.paused ? "Resume proactive" : "Pause proactive", {
+                tone: p.paused ? c.ok : c.warn,
+                confirm: true,
+                onClick: (_e, cx) => {
+                  const verb = p.paused ? "resume" : "pause";
+                  this.action("proactive-pause-toggle", `${p.paused ? "Resume" : "Pause"} proactive`, this.hqActionArgs(["proactive", verb]), cx);
+                },
+              }),
+            ),
+          )
+          .when(prioritizedCount > 0, (el) =>
+            el.child(
+              this.button(t, "repos-reset-priority", "Reset priority", {
+                tone: c.warn,
+                confirm: true,
+                onClick: (_e, cx) =>
+                  this.action(
+                    "repos-reset-priority",
+                    "Reset repo priority",
+                    this.hqActionArgs(["proactive", "repos", "set-priority", "--clear"]),
+                    cx,
+                  ),
+              }),
+            ),
+          ),
+      )
+      .child(
+        card(t, {
+          title: `Autospawn Repositories (${shown.length})`,
+          accent: engineOn ? c.violet : c.warn,
+          right: div().text_size(11).text_color(t.dim).child("P0 criticals first (by repo rank) → #1..#N (P1–P4) → other enabled (P1–P4)"),
+          body: shown.length
+            ? v_flex().gap(6).children(shown.map((r) => this.repoRow(t, c, r)))
+            : empty(t, repos.length === 0 ? "No repositories discovered yet." : `No repositories match filter "${this.repoFilter}".`),
         }),
       );
   }

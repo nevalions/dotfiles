@@ -179,7 +179,7 @@ const SNAPSHOT = {
   errors: {},
 };
 
-const TABS = ["dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions"];
+const TABS = ["dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos"];
 const snapshotFile = process.env.HQ_SNAPSHOT;
 const snapshots = { synthetic: SNAPSHOT, ...(snapshotFile ? { live: JSON.parse(readFileSync(snapshotFile, "utf8")) } : {}), empty: { schema: 1 } };
 const { default: FactoryHq } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
@@ -856,4 +856,119 @@ test("factory-hq uses two-phase paint, lazy tab-scoped merging, since-only reloa
   assert.equal(sink.execs.length, 1);
   assert.ok(sink.execs[0].args.includes("--fresh"), "manual r refresh bypasses cache");
   assert.ok(sink.execs[0].args.includes("--no-beads"), "manual r on stats still skips beads");
+});
+
+test("repos tab renders toggleable prioritized repo list, dash autospawn strip, and single-click toggle/priority commands", async () => {
+  const snap = {
+    ...SNAPSHOT,
+    hq_machine: "archlinux",
+    proactive: {
+      enabled: true,
+      paused: false,
+      mode: "propose_and_labeled",
+      max_auto_lanes: 3,
+      auto_spawn_work: true,
+      allow_repos: [],
+      disabled_repos: ["ansible"],
+      repo_priority: ["kube-lvl47", "dotfiles"],
+    },
+    autospawn_repos: [
+      {
+        repo: "kube-lvl47",
+        enabled: true,
+        master_enabled: true,
+        disabled: false,
+        priority_rank: 1,
+        open_beads: 4,
+        p0_beads: 1,
+        in_progress_beads: 1,
+        blocked_beads: 0,
+        active_lanes: 1,
+        held_lanes: 0,
+        machines: ["local", "worker1"],
+        repo_paths: ["/home/linroot/code/kube-lvl47"],
+      },
+      {
+        repo: "dotfiles",
+        enabled: true,
+        master_enabled: true,
+        disabled: false,
+        priority_rank: 2,
+        open_beads: 2,
+        p0_beads: 0,
+        in_progress_beads: 0,
+        blocked_beads: 0,
+        active_lanes: 0,
+        held_lanes: 0,
+        machines: ["local"],
+        repo_paths: ["/home/linroot/dotfiles"],
+      },
+      {
+        repo: "ansible",
+        enabled: false,
+        master_enabled: false,
+        disabled: true,
+        priority_rank: null,
+        open_beads: 1,
+        p0_beads: 0,
+        in_progress_beads: 0,
+        blocked_beads: 0,
+        active_lanes: 0,
+        held_lanes: 0,
+        machines: ["local"],
+        repo_paths: ["/home/linroot/ansible"],
+      },
+    ],
+  };
+
+  const { view, cx, sink, settle } = await boot(snap, { props: { tab: "dash" } });
+  const dashText = text(view.render(cx)[ELEMENT]);
+  assert.match(dashText, /AUTOSPAWN/);
+  assert.match(dashText, /2\/3 repos/);
+  assert.match(dashText, /#1 kube-lvl47/);
+  assert.match(dashText, /1 off/);
+
+  // Switch to Repos tab via key 8.
+  view.onKey({ key: "8" }, cx);
+  await settle();
+  assert.equal(view.tab, "repos");
+  sink.handlers.length = 0;
+  const reposOut = text(view.render(cx)[ELEMENT]);
+  assert.match(reposOut, /Autospawn Repositories \(3\)/);
+  assert.match(reposOut, /kube-lvl47/);
+  assert.match(reposOut, /P0 ×1/);
+  assert.match(reposOut, /ansible/);
+
+  // Single-click toggle on ansible fires immediately (no double-click confirm needed) and routes to hq_machine.
+  sink.execs.length = 0;
+  const toggleBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node) === "○ OFF");
+  assert.ok(toggleBtn, "expected ○ OFF toggle button for disabled repo");
+  toggleBtn.fn({}, cx);
+  await settle();
+  const toggleCall = sink.execs.find((e) => e.args.includes("toggle"));
+  assert.ok(toggleCall, "expected proactive repos toggle exec");
+  assert.deepEqual(toggleCall.args, ["--on", "archlinux", "proactive", "repos", "toggle", "ansible"]);
+
+  // Single-click Top on dotfiles pins it to #1.
+  sink.handlers.length = 0;
+  view.render(cx);
+  sink.execs.length = 0;
+  const topBtns = sink.handlers.filter((h) => h.kind === "on_click" && text(h.node) === "Top");
+  assert.ok(topBtns.length >= 2, "expected clickable Top buttons for non-#1 repos");
+  topBtns[0].fn({}, cx);
+  await settle();
+  const prioCall = sink.execs.find((e) => e.args.includes("prioritize"));
+  assert.ok(prioCall, "expected proactive repos prioritize exec");
+  assert.deepEqual(prioCall.args, ["--on", "archlinux", "proactive", "repos", "prioritize", "dotfiles", "--top"]);
+
+  // Filter cycling via key 'f' narrows to disabled.
+  view.onKey({ key: "f" }, cx);
+  assert.equal(view.repoFilter, "enabled");
+  view.onKey({ key: "f" }, cx);
+  assert.equal(view.repoFilter, "prioritized");
+  view.onKey({ key: "f" }, cx);
+  assert.equal(view.repoFilter, "disabled");
+  const disOut = text(view.render(cx)[ELEMENT]);
+  assert.match(disOut, /Autospawn Repositories \(1\)/);
+  assert.match(disOut, /ansible/);
 });

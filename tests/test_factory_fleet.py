@@ -5496,5 +5496,183 @@ class TestMasterFleetPersistence(unittest.TestCase):
         )
 
 
+class TestProactiveRepoToggleAndPriority(unittest.TestCase):
+    def test_repo_priority_p0_first_then_ranked_repos_then_p1_to_p4(self) -> None:
+        from lib.proactive import ProactiveCandidate, ProactiveConfig, evaluate_proactive_tick
+
+        cfg = ProactiveConfig(
+            enabled=True,
+            mode="propose_and_labeled",
+            allow_repos=(),
+            disabled_repos=("paused-repo",),
+            repo_priority=("kube-lvl47", "dotfiles"),
+            max_auto_lanes=10,
+        )
+        cands = [
+            ProactiveCandidate(issue_id="p-p0", title="Paused P0", priority=0, status="open", repo="paused-repo", repo_path="/r/paused-repo", labels=("auto-factory",)),
+            ProactiveCandidate(issue_id="other-p0", title="Other P0", priority=0, status="open", repo="other", repo_path="/r/other", labels=("auto-factory",)),
+            ProactiveCandidate(issue_id="dot-p0", title="Dotfiles P0", priority=0, status="open", repo="dotfiles", repo_path="/r/dotfiles", labels=("auto-factory",)),
+            ProactiveCandidate(issue_id="kube-p0", title="Kube P0", priority=0, status="open", repo="kube-lvl47", repo_path="/r/kube-lvl47", labels=("auto-factory",)),
+            ProactiveCandidate(issue_id="other-p1", title="Other P1", priority=1, status="open", repo="other", repo_path="/r/other", labels=("auto-factory",)),
+            ProactiveCandidate(issue_id="dot-p1", title="Dotfiles P1", priority=1, status="open", repo="dotfiles", repo_path="/r/dotfiles", labels=("auto-factory",)),
+            ProactiveCandidate(issue_id="kube-p3", title="Kube P3", priority=3, status="open", repo="kube-lvl47", repo_path="/r/kube-lvl47", labels=("auto-factory",)),
+            ProactiveCandidate(issue_id="kube-p2", title="Kube P2", priority=2, status="open", repo="kube-lvl47", repo_path="/r/kube-lvl47", labels=("auto-factory",)),
+            ProactiveCandidate(issue_id="alpha-p2", title="Alpha P2", priority=2, status="open", repo="alpha", repo_path="/r/alpha", labels=("auto-factory",)),
+        ]
+        plan = evaluate_proactive_tick(cfg, candidates=cands, lanes=[], now=1000.0)
+        spawned_ids = [c.issue_id for c in plan.spawn_actions]
+        self.assertEqual(
+            spawned_ids,
+            [
+                "kube-p0",
+                "dot-p0",
+                "other-p0",
+                "kube-p2",
+                "kube-p3",
+                "dot-p1",
+                "other-p1",
+                "alpha-p2",
+            ],
+        )
+        self.assertNotIn("p-p0", spawned_ids)
+
+    def test_disabled_repo_blocks_release_ci_failed_autospawn(self) -> None:
+        from lib.ledger import ReleaseRecord
+        from lib.proactive import ProactiveConfig, evaluate_proactive_tick
+
+        rel = ReleaseRecord(
+            release_id="rel-dis",
+            lane_id="l1",
+            issue_id="i1",
+            repo_root="/r/paused-repo",
+            repo_name="paused-repo",
+            repo_slug="me/paused-repo",
+            base_branch="main",
+            commit_sha="abcdef1234567890",
+            pr_number=None,
+            pr_url=None,
+            tag=None,
+            status="ci_failed",
+            ci_state="failure",
+            ci_checks={"test": "failure"},
+            failed_checks=["test"],
+            risk_flags=[],
+            stages=[],
+            current_stage_idx=0,
+            deploy_mode="manual",
+            deploy_pid=None,
+            deploy_log_path=None,
+            kube_pr_number=None,
+            kube_pr_url=None,
+            kube_merge_sha=None,
+            previous_pins={},
+            rollback_cmd=None,
+            rollout_detail=None,
+            last_notified_key=None,
+            error_summary="test failed",
+            created_at=900.0,
+            updated_at=950.0,
+            completed_at=None,
+        )
+        cfg = ProactiveConfig(
+            enabled=True,
+            mode="propose_and_labeled",
+            disabled_repos=("paused-repo",),
+            max_auto_lanes=2,
+        )
+        plan = evaluate_proactive_tick(cfg, candidates=[], lanes=[], releases=[rel], now=1000.0)
+        self.assertEqual(len(plan.release_alerts), 1)
+        self.assertFalse(plan.release_alerts[0]["can_auto_spawn"])
+        self.assertFalse(plan.release_alerts[0]["can_label_auto_factory"])
+        self.assertEqual(plan.release_alerts[0]["auto_spawn_block_reason"], "repo_disabled")
+
+    def test_update_proactive_repo_policy_toggle_and_priority_mutations(self) -> None:
+        from lib.proactive import ProactiveConfig, is_repo_autospawn_enabled, update_proactive_repo_policy
+
+        cfg = ProactiveConfig(enabled=True, mode="propose_and_labeled")
+        self.assertTrue(is_repo_autospawn_enabled(cfg, "dotfiles"))
+
+        # Opt-out toggle off & back on.
+        cfg = update_proactive_repo_policy(cfg, toggle=("dotfiles",))
+        self.assertEqual(cfg.disabled_repos, ("dotfiles",))
+        self.assertFalse(is_repo_autospawn_enabled(cfg, "dotfiles"))
+        self.assertTrue(is_repo_autospawn_enabled(cfg, "kube-lvl47"))
+
+        cfg = update_proactive_repo_policy(cfg, toggle=("dotfiles",))
+        self.assertEqual(cfg.disabled_repos, ())
+        self.assertTrue(is_repo_autospawn_enabled(cfg, "dotfiles"))
+
+        # Explicit allowlist edge case: toggling off the sole allowed repo must NOT enable other repos.
+        allow_cfg = ProactiveConfig(enabled=True, mode="propose_and_labeled", allow_repos=("only-one",))
+        allow_cfg = update_proactive_repo_policy(allow_cfg, toggle=("only-one",))
+        self.assertFalse(is_repo_autospawn_enabled(allow_cfg, "only-one"))
+        self.assertFalse(is_repo_autospawn_enabled(allow_cfg, "unlisted-repo"))
+        allow_cfg = update_proactive_repo_policy(allow_cfg, toggle=("unlisted-repo",))
+        self.assertTrue(is_repo_autospawn_enabled(allow_cfg, "unlisted-repo"))
+        self.assertFalse(is_repo_autospawn_enabled(allow_cfg, "only-one"))
+
+        # Priority movements: up promotes unranked, top pins #1, down swaps then clears last.
+        p = update_proactive_repo_policy(cfg, move_repo="dotfiles", move_direction="up")
+        self.assertEqual(p.repo_priority, ("dotfiles",))
+        p = update_proactive_repo_policy(p, move_repo="kube-lvl47", move_direction="up")
+        self.assertEqual(p.repo_priority, ("dotfiles", "kube-lvl47"))
+        p = update_proactive_repo_policy(p, move_repo="kube-lvl47", move_direction="top")
+        self.assertEqual(p.repo_priority, ("kube-lvl47", "dotfiles"))
+        p = update_proactive_repo_policy(p, move_repo="kube-lvl47", move_direction="down")
+        self.assertEqual(p.repo_priority, ("dotfiles", "kube-lvl47"))
+        p = update_proactive_repo_policy(p, move_repo="kube-lvl47", move_direction="down")
+        self.assertEqual(p.repo_priority, ("dotfiles",))
+        p = update_proactive_repo_policy(p, move_repo="ansible", move_rank=1)
+        self.assertEqual(p.repo_priority, ("ansible", "dotfiles"))
+        p = update_proactive_repo_policy(p, reset_priority=True)
+        self.assertEqual(p.repo_priority, ())
+
+    def test_cli_proactive_repos_commands_and_init_preservation(self) -> None:
+        from lib.proactive import load_proactive_config
+
+        ctl_mod = _load_factory_ctl_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "proactive.json"
+            db_path = Path(tmp) / "state.db"
+
+            def _run(argv: list[str]) -> str:
+                buf = io.StringIO()
+                args = ctl_mod.build_parser().parse_args(argv)
+                with contextlib.redirect_stdout(buf):
+                    rc = args.func(args)
+                self.assertEqual(rc, 0)
+                return buf.getvalue()
+
+            _run(["proactive", "init", "--config", str(cfg_path), "--mode", "propose_and_labeled"])
+            _run(["proactive", "repos", "disable", "dotfiles", "--config", str(cfg_path), "--json"])
+            _run(["proactive", "repos", "prioritize", "kube-lvl47", "--top", "--config", str(cfg_path), "--json"])
+            _run(["proactive", "repos", "prioritize", "ansible", "--up", "--config", str(cfg_path), "--json"])
+
+            loaded = load_proactive_config(config_path=cfg_path)
+            self.assertEqual(loaded.disabled_repos, ("dotfiles",))
+            self.assertEqual(loaded.repo_priority, ("kube-lvl47", "ansible"))
+
+            # Re-running proactive init without --disable-repo / --repo-priority preserves them.
+            _run(["proactive", "init", "--config", str(cfg_path), "--max-auto-lanes", "4"])
+            preserved = load_proactive_config(config_path=cfg_path)
+            self.assertEqual(preserved.disabled_repos, ("dotfiles",))
+            self.assertEqual(preserved.repo_priority, ("kube-lvl47", "ansible"))
+            self.assertEqual(preserved.max_auto_lanes, 4)
+
+            # Toggle dotfiles back ON and list JSON.
+            _run(["proactive", "repos", "toggle", "dotfiles", "--config", str(cfg_path), "--json"])
+            out = _run(["--db", str(db_path), "proactive", "repos", "list", "--local", "--json", "--config", str(cfg_path)])
+            data = json.loads(out)
+            by_repo = {r["repo"]: r for r in data["repos"]}
+            self.assertEqual(by_repo["kube-lvl47"]["priority_rank"], 1)
+            self.assertEqual(by_repo["ansible"]["priority_rank"], 2)
+            self.assertTrue(by_repo["kube-lvl47"]["enabled"])
+            self.assertEqual(data["config"]["disabled_repos"], [])
+
+            # Reset priority clears repo_priority.
+            _run(["proactive", "repos", "set-priority", "--clear", "--config", str(cfg_path), "--json"])
+            self.assertEqual(load_proactive_config(config_path=cfg_path).repo_priority, ())
+
+
 if __name__ == "__main__":
     unittest.main()

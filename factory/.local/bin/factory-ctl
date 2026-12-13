@@ -92,6 +92,7 @@ from lib.fleet import (  # noqa: E402
     format_fleet_sync_beads_text,
     list_fleet_agents,
     load_fleet_config,
+    merge_beads_snapshots,
     relay_wiki_delta_to_master,
     resolve_max_held_lanes,
     resolve_max_lanes,
@@ -107,9 +108,12 @@ from lib.proactive import (  # noqa: E402
     VALID_MASTER_SPAWN_POLICIES,
     VALID_PROACTIVE_MODES,
     VALID_TRIAGE_VERDICTS,
+    build_autospawn_repos,
     canonical_dedupe_key,
+    canonical_repo_entry,
     load_proactive_config,
     save_proactive_config,
+    update_proactive_repo_policy,
 )
 from lib.kube_watch import (  # noqa: E402
     AlertmanagerClusterAuth,
@@ -723,6 +727,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 remote_release_action_fn=hooks["remote_release_action_fn"],
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
                 decision_action_fn=hooks.get("decision_action_fn"),
+                repo_action_fn=hooks.get("repo_action_fn"),
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 watch_tick_fn=_watch_tick,
@@ -875,7 +880,7 @@ def _make_hq_tui_hooks(
         cur_cfg = load_fleet_config()
         if not cur_cfg.is_master():
             return []
-        want_beads = tab in ("dash", "beads")
+        want_beads = tab in ("dash", "beads", "repos")
         want_tokens = tab in ("dash", "stats", "graphs")
         want_skills = tab == "skills"
         return collect_fleet_snapshots(
@@ -917,6 +922,31 @@ def _make_hq_tui_hooks(
             notify_ceo=True,
         )
 
+    def _repo_action(verb: str, repo_name: str) -> str:
+        cur_cfg = load_fleet_config()
+        if cur_cfg.is_worker() and cur_cfg.master:
+            if verb == "toggle":
+                sub_argv = ["proactive", "repos", "toggle", repo_name, "--json"]
+            elif verb in ("up", "down", "top", "bottom", "clear"):
+                sub_argv = ["proactive", "repos", "prioritize", repo_name, f"--{verb}", "--json"]
+            elif verb == "reset":
+                sub_argv = ["proactive", "repos", "set-priority", "--clear", "--json"]
+            else:
+                raise RuntimeError(f"Unsupported repo action: {verb}")
+            run_remote_factory_json(cur_cfg.master, sub_argv, timeout_s=30.0)
+            return f"[{cur_cfg.master}] updated {verb}{(' ' + repo_name) if repo_name else ''}"
+        cur_pcfg = load_proactive_config()
+        if verb == "toggle":
+            next_pcfg = update_proactive_repo_policy(cur_pcfg, toggle=(repo_name,))
+        elif verb in ("up", "down", "top", "bottom", "clear"):
+            next_pcfg = update_proactive_repo_policy(cur_pcfg, move_repo=repo_name, move_direction=verb)
+        elif verb == "reset":
+            next_pcfg = update_proactive_repo_policy(cur_pcfg, reset_priority=True)
+        else:
+            raise RuntimeError(f"Unsupported repo action: {verb}")
+        save_proactive_config(next_pcfg)
+        return f"Updated autospawn ({verb}{(' ' + repo_name) if repo_name else ''})"
+
     return {
         "collect_beads_fn": _collect_beads,
         "fetch_bead_detail_fn": _fetch_bead_detail,
@@ -927,6 +957,7 @@ def _make_hq_tui_hooks(
         "remote_release_action_fn": _remote_release_action if fleet_cfg.is_master() else None,
         "remote_alert_action_fn": _remote_alert_action if fleet_cfg.is_master() else None,
         "decision_action_fn": _decision_action,
+        "repo_action_fn": _repo_action,
         "max_lanes": resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
         "is_master": fleet_cfg.is_master(),
     }
@@ -1026,6 +1057,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 remote_release_action_fn=hooks["remote_release_action_fn"],
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
                 decision_action_fn=hooks.get("decision_action_fn"),
+                repo_action_fn=hooks.get("repo_action_fn"),
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 beads_interval=max(60.0, float(args.interval) * 4.0),
@@ -1195,11 +1227,13 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         else None
     )
 
+    fast_core_only = bool(getattr(args, "no_beads", False)) and bool(getattr(args, "no_stats", False))
+
     def _proactive_summary(fleet_snaps: list) -> dict:
         pcfg = load_proactive_config()
         online_workers = [s.machine for s in fleet_snaps if s.ok and s.role == "worker"]
         host_caps = None
-        if fleet_cfg.is_master() and (not online_workers or pcfg.master_spawn_policy == "always"):
+        if not fast_core_only and fleet_cfg.is_master() and (not online_workers or pcfg.master_spawn_policy == "always"):
             host_caps = probe_host_capabilities(
                 host_name=fleet_cfg.resolved_host_name(),
                 min_free_ram_gb=pcfg.min_free_ram_gb,
@@ -1219,6 +1253,12 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
             "enabled": pcfg.enabled,
             "paused": pcfg.paused,
             "mode": pcfg.mode,
+            "auto_spawn_label": pcfg.auto_spawn_label,
+            "auto_spawn_work": pcfg.auto_spawn_work,
+            "max_auto_lanes": pcfg.max_auto_lanes,
+            "allow_repos": list(pcfg.allow_repos),
+            "disabled_repos": list(pcfg.disabled_repos),
+            "repo_priority": list(pcfg.repo_priority),
             "fleet_role": fleet_cfg.role,
             "master_spawn_policy": pcfg.master_spawn_policy,
             "master_max_auto_lanes": pcfg.master_max_auto_lanes,
@@ -1238,9 +1278,9 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         gates_fn=load_gate_modes,
         agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend)),
         fleet_snapshots_fn=fleet_snaps_fn,
-        proactive_fn=None if (bool(getattr(args, "no_beads", False)) and bool(getattr(args, "no_stats", False))) else _proactive_summary,
+        proactive_fn=_proactive_summary,
         wiki_queue_fn=ro_ledger.wiki_queue_summary,
-        wiki_hub_fn=None if (bool(getattr(args, "no_beads", False)) and bool(getattr(args, "no_stats", False))) else (lambda: inspect_wiki_hub(load_wiki_config())),
+        wiki_hub_fn=None if fast_core_only else (lambda: inspect_wiki_hub(load_wiki_config())),
         parse_since_fn=parse_since,
         max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
         is_master=fleet_cfg.is_master() and not local_only,
@@ -1839,6 +1879,7 @@ def _run_report_view(
                 remote_release_action_fn=hooks["remote_release_action_fn"],
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
                 decision_action_fn=hooks.get("decision_action_fn"),
+                repo_action_fn=hooks.get("repo_action_fn"),
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 beads_interval=120.0,
@@ -2651,6 +2692,16 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 raise ValueError("--quiet-hours must be START-END (e.g. 23-7)")
             quiet_hours = (int(parts[0]) % 24, int(parts[1]) % 24)
         allow_repos = tuple(args.allow_repo) if args.allow_repo is not None else existing.allow_repos
+        disabled_repos = (
+            tuple(canonical_repo_entry(r) for r in args.disable_repo if canonical_repo_entry(r))
+            if getattr(args, "disable_repo", None) is not None
+            else existing.disabled_repos
+        )
+        repo_priority = (
+            tuple(dict.fromkeys(canonical_repo_entry(r) for r in args.repo_priority if canonical_repo_entry(r)))
+            if getattr(args, "repo_priority", None) is not None
+            else existing.repo_priority
+        )
         master_spawn = (getattr(args, "master_spawn", None) or existing.master_spawn_policy).strip().lower()
         if master_spawn not in VALID_MASTER_SPAWN_POLICIES:
             raise ValueError(f"Unsupported master spawn policy: {master_spawn!r}")
@@ -2665,6 +2716,8 @@ def cmd_proactive(args: argparse.Namespace) -> int:
             mode=mode,
             auto_spawn_label=(args.label or existing.auto_spawn_label).strip(),
             allow_repos=allow_repos,
+            disabled_repos=disabled_repos,
+            repo_priority=repo_priority,
             max_auto_lanes=int(args.max_auto_lanes) if args.max_auto_lanes is not None else existing.max_auto_lanes,
             max_proposals_per_tick=int(args.max_proposals) if args.max_proposals is not None else existing.max_proposals_per_tick,
             poll_interval_s=float(args.interval) if args.interval is not None else existing.poll_interval_s,
@@ -2765,6 +2818,105 @@ def cmd_proactive(args: argparse.Namespace) -> int:
             "recent_events": recent,
         }
         print(json.dumps(payload, indent=2))
+        return 0
+
+    if action == "repos":
+        repos_cmd = args.repos_cmd
+        cfg = load_proactive_config(config_path=cfg_path)
+        if repos_cmd == "list":
+            db_path = Path(args.db) if getattr(args, "db", None) else None
+            ledger = FactoryLedger(db_path=db_path)
+            lanes = list(ledger.list_lanes(active_only=False))
+            releases = list(ledger.list_releases(active_only=False))
+            beads_snap = collect_local_beads(_resolve_beads_watch_repos(args), use_cache=True)
+            fleet_cfg = load_fleet_config()
+            if fleet_cfg.is_master() and not bool(getattr(args, "local", False)):
+                try:
+                    snaps = collect_fleet_snapshots(
+                        fleet_cfg,
+                        include_beads=True,
+                        include_labeled=False,
+                        include_tokens=False,
+                        include_skills=False,
+                        max_cache_age_s=25.0,
+                        beads_cache_age_s=60.0,
+                    )
+                    if snaps:
+                        beads_snap = merge_beads_snapshots(beads_snap, snaps)
+                        for s in snaps:
+                            if s.ok:
+                                lanes.extend(s.lanes)
+                                releases.extend(s.releases)
+                except Exception:
+                    pass
+            rows = build_autospawn_repos(cfg, beads_snapshot=beads_snap, lanes=lanes, releases=releases)
+            payload = {
+                "config": cfg.to_dict(),
+                "repos": rows,
+            }
+            if getattr(args, "json", False):
+                print(json.dumps(payload, indent=2))
+            else:
+                if not rows:
+                    print("No repositories discovered.")
+                else:
+                    for row in rows:
+                        state_s = "ON " if row["enabled"] else "OFF"
+                        rank_s = f"#{row['priority_rank']}" if row["priority_rank"] is not None else " - "
+                        print(
+                            f"[{state_s}] {rank_s:>3}  {row['repo']:<24}  "
+                            f"open={row['open_beads']} (P0={row['p0_beads']})  "
+                            f"lanes={row['active_lanes']}  machines={','.join(row['machines']) or '-'}"
+                        )
+            return 0
+
+        if repos_cmd == "toggle":
+            updated = update_proactive_repo_policy(cfg, toggle=(args.repo,))
+        elif repos_cmd == "enable":
+            updated = update_proactive_repo_policy(cfg, enable=tuple(args.repo))
+        elif repos_cmd == "disable":
+            updated = update_proactive_repo_policy(cfg, disable=tuple(args.repo))
+        elif repos_cmd == "prioritize":
+            direction = None
+            rank = getattr(args, "rank", None)
+            if getattr(args, "top", False):
+                direction = "top"
+            elif getattr(args, "bottom", False):
+                direction = "bottom"
+            elif getattr(args, "up", False):
+                direction = "up"
+            elif getattr(args, "down", False):
+                direction = "down"
+            elif getattr(args, "clear", False):
+                direction = "clear"
+            if direction is None and rank is None:
+                raise ValueError("Specify one of --up, --down, --top, --bottom, --rank N, or --clear")
+            updated = update_proactive_repo_policy(
+                cfg,
+                move_repo=args.repo,
+                move_direction=direction,
+                move_rank=rank,
+            )
+        elif repos_cmd == "set-priority":
+            if getattr(args, "clear", False):
+                updated = update_proactive_repo_policy(cfg, reset_priority=True)
+            else:
+                updated = update_proactive_repo_policy(cfg, set_priority=tuple(args.repo or ()))
+        else:
+            raise RuntimeError(f"Unknown proactive repos subcommand: {repos_cmd}")
+
+        saved = save_proactive_config(updated, config_path=cfg_path)
+        if getattr(args, "json", False):
+            print(json.dumps({"saved": str(saved), "config": updated.to_dict()}, indent=2))
+        else:
+            repo_label = (
+                ", ".join(args.repo)
+                if isinstance(getattr(args, "repo", None), (list, tuple))
+                else str(getattr(args, "repo", "") or "")
+            )
+            prio_s = ", ".join(f"#{i + 1} {r}" for i, r in enumerate(updated.repo_priority)) or "default"
+            dis_s = ", ".join(updated.disabled_repos) or "none"
+            print(f"updated {repos_cmd}{' ' + repo_label if repo_label else ''} · priority: {prio_s} · disabled: {dis_s}")
         return 0
 
     if action == "proposals":
@@ -4123,6 +4275,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_init.add_argument("--mode", choices=("propose", "propose_and_labeled", "auto_spawn"), default=None)
     p_pr_init.add_argument("--label", default=None, help="Auto-spawn bead label (default: auto-factory)")
     p_pr_init.add_argument("--allow-repo", action="append", default=None, help="Repo name or path allowed for auto-spawn (repeatable)")
+    p_pr_init.add_argument("--disable-repo", action="append", default=None, help="Repo name or path disabled for auto-spawn (repeatable)")
+    p_pr_init.add_argument("--repo-priority", action="append", default=None, help="Ordered repo priority for auto-spawn, highest first (repeatable)")
     p_pr_init.add_argument("--max-auto-lanes", type=int, default=None, help="Max concurrent active lanes across fleet")
     p_pr_init.add_argument("--max-proposals", type=int, default=None, help="Max proposals per tick")
     p_pr_init.add_argument("--interval", type=float, default=None, help="Tick interval seconds (default: 300)")
@@ -4164,6 +4318,52 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_rs = pr_sub.add_parser("resume", help="Resume paused proactive ticks")
     p_pr_rs.add_argument("--config", default=None, help="Override path to proactive.json")
     p_pr_rs.set_defaults(func=cmd_proactive)
+
+    p_pr_rp = pr_sub.add_parser("repos", help="Toggle and prioritize repositories for proactive auto-spawn")
+    pr_rp_sub = p_pr_rp.add_subparsers(dest="repos_cmd", required=True)
+    p_pr_rp_ls = pr_rp_sub.add_parser("list", help="List repos with autospawn toggle state and priority order")
+    p_pr_rp_ls.add_argument("--local", action="store_true", help="Inspect local repos only (skip fleet poll)")
+    p_pr_rp_ls.add_argument("--json", action="store_true", help="Output JSON")
+    p_pr_rp_ls.add_argument("--config", default=None, help="Override path to proactive.json")
+    p_pr_rp_ls.set_defaults(func=cmd_proactive)
+
+    p_pr_rp_tg = pr_rp_sub.add_parser("toggle", help="Toggle auto-spawn enabled/disabled for a repo")
+    p_pr_rp_tg.add_argument("repo", help="Repo name or path")
+    p_pr_rp_tg.add_argument("--json", action="store_true", help="Output JSON")
+    p_pr_rp_tg.add_argument("--config", default=None, help="Override path to proactive.json")
+    p_pr_rp_tg.set_defaults(func=cmd_proactive)
+
+    p_pr_rp_en = pr_rp_sub.add_parser("enable", help="Enable auto-spawn for one or more repos")
+    p_pr_rp_en.add_argument("repo", nargs="+", help="Repo name(s) or path(s)")
+    p_pr_rp_en.add_argument("--json", action="store_true", help="Output JSON")
+    p_pr_rp_en.add_argument("--config", default=None, help="Override path to proactive.json")
+    p_pr_rp_en.set_defaults(func=cmd_proactive)
+
+    p_pr_rp_dis = pr_rp_sub.add_parser("disable", help="Disable auto-spawn for one or more repos")
+    p_pr_rp_dis.add_argument("repo", nargs="+", help="Repo name(s) or path(s)")
+    p_pr_rp_dis.add_argument("--json", action="store_true", help="Output JSON")
+    p_pr_rp_dis.add_argument("--config", default=None, help="Override path to proactive.json")
+    p_pr_rp_dis.set_defaults(func=cmd_proactive)
+
+    p_pr_rp_pr = pr_rp_sub.add_parser("prioritize", help="Adjust auto-spawn priority rank of a repo")
+    p_pr_rp_pr.add_argument("repo", help="Repo name or path")
+    p_pr_rp_pr_grp = p_pr_rp_pr.add_mutually_exclusive_group(required=True)
+    p_pr_rp_pr_grp.add_argument("--up", action="store_true", help="Promote repo into priority list or move up one rank")
+    p_pr_rp_pr_grp.add_argument("--down", action="store_true", help="Move repo down one rank (or clear if last)")
+    p_pr_rp_pr_grp.add_argument("--top", action="store_true", help="Pin repo to #1 priority")
+    p_pr_rp_pr_grp.add_argument("--bottom", action="store_true", help="Place repo at end of priority list")
+    p_pr_rp_pr_grp.add_argument("--rank", type=int, default=None, help="Set 1-based priority rank")
+    p_pr_rp_pr_grp.add_argument("--clear", action="store_true", help="Remove repo from priority list")
+    p_pr_rp_pr.add_argument("--json", action="store_true", help="Output JSON")
+    p_pr_rp_pr.add_argument("--config", default=None, help="Override path to proactive.json")
+    p_pr_rp_pr.set_defaults(func=cmd_proactive)
+
+    p_pr_rp_sp = pr_rp_sub.add_parser("set-priority", help="Replace or clear the full ordered repo priority list")
+    p_pr_rp_sp.add_argument("repo", nargs="*", help="Ordered repo names, highest priority first")
+    p_pr_rp_sp.add_argument("--clear", action="store_true", help="Clear all repo priority ranks")
+    p_pr_rp_sp.add_argument("--json", action="store_true", help="Output JSON")
+    p_pr_rp_sp.add_argument("--config", default=None, help="Override path to proactive.json")
+    p_pr_rp_sp.set_defaults(func=cmd_proactive)
 
     p_pr_prop = pr_sub.add_parser("proposals", help="List persisted proactive Bead/release proposals")
     p_pr_prop.add_argument("--all", action="store_true", help="Include resolved proposals")

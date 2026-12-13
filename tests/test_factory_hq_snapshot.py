@@ -158,6 +158,42 @@ class BuildHqSnapshotTests(unittest.TestCase):
             self.assertIn(key, snap)
         self.assertEqual(snap["schema"], 1)
         self.assertNotIn("breakdowns", snap["stats"])
+        self.assertIn("autospawn_repos", snap)
+
+    def test_autospawn_repos_reflects_proactive_toggles_priority_and_counts(self) -> None:
+        snap = self._build(
+            beads_snapshot={
+                "repos_scanned": 3,
+                "repos_with_beads": 3,
+                "repo_paths": ["/r/demo", "/r/kube-lvl47", "worker1:/r/dotfiles"],
+                "status_counts": {"open": 3},
+                "errors": {},
+                "issues": [
+                    BeadIssue(id="k-1", title="Urgent", status="open", priority=0, repo="kube-lvl47", repo_path="/r/kube-lvl47"),
+                    BeadIssue(id="d-1", title="Normal", status="open", priority=2, repo="worker1/dotfiles", repo_path="worker1:/r/dotfiles", machine="worker1"),
+                    BeadIssue(id="m-1", title="Demo", status="open", priority=1, repo="demo", repo_path="/r/demo"),
+                ],
+            },
+            proactive_summary={
+                "enabled": True,
+                "paused": False,
+                "mode": "propose_and_labeled",
+                "allow_repos": [],
+                "disabled_repos": ["demo"],
+                "repo_priority": ["kube-lvl47", "dotfiles"],
+                "master_allow_repos": [],
+            },
+        )
+        repos = snap["autospawn_repos"]
+        self.assertEqual([r["repo"] for r in repos], ["kube-lvl47", "dotfiles", "demo"])
+        self.assertEqual(repos[0]["priority_rank"], 1)
+        self.assertEqual(repos[0]["p0_beads"], 1)
+        self.assertTrue(repos[0]["enabled"])
+        self.assertEqual(repos[1]["priority_rank"], 2)
+        self.assertIn("worker1", repos[1]["machines"])
+        self.assertFalse(repos[2]["enabled"])
+        self.assertTrue(repos[2]["disabled"])
+        self.assertEqual(repos[2]["active_lanes"], 1)
 
     def test_kpis_aggregate_lanes_beads_tokens_and_alerts(self) -> None:
         k = self._build()["kpis"]

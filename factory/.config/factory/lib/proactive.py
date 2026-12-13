@@ -82,6 +82,8 @@ class ProactiveConfig:
     mode: str = "propose_and_labeled"
     auto_spawn_label: str = DEFAULT_AUTO_SPAWN_LABEL
     allow_repos: tuple[str, ...] = ()
+    disabled_repos: tuple[str, ...] = ()
+    repo_priority: tuple[str, ...] = ()
     max_auto_lanes: int = 2
     max_proposals_per_tick: int = 3
     max_release_alerts_per_tick: int = 3
@@ -108,6 +110,8 @@ class ProactiveConfig:
             "mode": self.mode,
             "auto_spawn_label": self.auto_spawn_label,
             "allow_repos": list(self.allow_repos),
+            "disabled_repos": list(self.disabled_repos),
+            "repo_priority": list(self.repo_priority),
             "max_auto_lanes": self.max_auto_lanes,
             "max_proposals_per_tick": self.max_proposals_per_tick,
             "max_release_alerts_per_tick": self.max_release_alerts_per_tick,
@@ -327,6 +331,8 @@ def load_proactive_config(
 
     label = str(data.get("auto_spawn_label") or DEFAULT_AUTO_SPAWN_LABEL).strip() or DEFAULT_AUTO_SPAWN_LABEL
     allow_repos = _norm_repos(data.get("allow_repos"))
+    disabled_repos = _norm_repos(data.get("disabled_repos"))
+    repo_priority = _norm_repos(data.get("repo_priority"))
     try:
         max_auto_lanes = max(0, int(data.get("max_auto_lanes", 2)))
     except (TypeError, ValueError):
@@ -411,6 +417,8 @@ def load_proactive_config(
         mode=mode,
         auto_spawn_label=label,
         allow_repos=allow_repos,
+        disabled_repos=disabled_repos,
+        repo_priority=repo_priority,
         max_auto_lanes=max_auto_lanes,
         max_proposals_per_tick=max_proposals,
         max_release_alerts_per_tick=max_release_alerts,
@@ -455,15 +463,405 @@ def is_in_quiet_hours(quiet_hours: tuple[int, int] | None, *, now_hour: int | No
     return hour >= start_h or hour < end_h
 
 
-def _repo_matches_allowlist(candidate: ProactiveCandidate, allow_repos: tuple[str, ...]) -> bool:
-    if not allow_repos:
+def canonical_repo_entry(entry: str) -> str:
+    """Normalize a repo name, `machine/repo`, `machine:/path`, or `/abs/path` to its canonical repo name."""
+    raw = str(entry or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("/") or raw.startswith("~"):
+        return Path(raw).expanduser().name or raw
+    if ":" in raw:
+        _, _, remainder = raw.partition(":")
+        if remainder.startswith("/") or remainder.startswith("~"):
+            return Path(remainder).expanduser().name or remainder
+    if "/" in raw:
+        return raw.split("/", 1)[1].strip() or raw
+    return raw
+
+
+def _repo_candidates(
+    repo: str,
+    *,
+    repo_path: str = "",
+    machine: str = "",
+    repo_slug: str = "",
+) -> set[str]:
+    canon = canonical_repo_name(repo, repo_path, machine)
+    base_repo = (repo or "").split("/", 1)[-1].strip() if repo else ""
+    _, raw_path = split_machine_key(repo_path or "")
+    return {
+        v
+        for v in (
+            (repo or "").strip(),
+            canon,
+            base_repo,
+            (repo_slug or "").strip(),
+            (repo_path or "").strip(),
+            raw_path.strip(),
+        )
+        if v
+    }
+
+
+def _repo_matches_entries(
+    repo: str,
+    entries: Sequence[str],
+    *,
+    repo_path: str = "",
+    machine: str = "",
+    repo_slug: str = "",
+) -> bool:
+    if not entries:
         return False
-    base_repo = candidate.repo.split("/", 1)[-1]
-    _, raw_path = split_machine_key(candidate.repo_path)
-    for allowed in allow_repos:
-        if allowed in (candidate.repo, base_repo, candidate.repo_path, raw_path):
+    candidates = _repo_candidates(repo, repo_path=repo_path, machine=machine, repo_slug=repo_slug)
+    if not candidates:
+        return False
+    for raw_entry in entries:
+        entry = str(raw_entry or "").strip()
+        if not entry:
+            continue
+        if entry in candidates:
+            return True
+        norm_entry = canonical_repo_entry(entry)
+        if norm_entry and norm_entry in candidates:
             return True
     return False
+
+
+def is_repo_disabled(
+    repo: str,
+    disabled_repos: Sequence[str],
+    *,
+    repo_path: str = "",
+    machine: str = "",
+    repo_slug: str = "",
+) -> bool:
+    """Return True if `repo` is explicitly toggled off in `disabled_repos`."""
+    return _repo_matches_entries(
+        repo,
+        disabled_repos,
+        repo_path=repo_path,
+        machine=machine,
+        repo_slug=repo_slug,
+    )
+
+
+def is_repo_autospawn_enabled(
+    cfg: ProactiveConfig,
+    repo: str,
+    *,
+    repo_path: str = "",
+    machine: str = "",
+    repo_slug: str = "",
+    for_master_local: bool = False,
+) -> bool:
+    """Return True if `repo` is allowed to autospawn under `cfg`."""
+    if is_repo_disabled(
+        repo,
+        cfg.disabled_repos,
+        repo_path=repo_path,
+        machine=machine,
+        repo_slug=repo_slug,
+    ):
+        return False
+    allow = (cfg.master_allow_repos or cfg.allow_repos) if for_master_local else cfg.allow_repos
+    if cfg.mode == "auto_spawn":
+        return _repo_matches_entries(
+            repo,
+            allow,
+            repo_path=repo_path,
+            machine=machine,
+            repo_slug=repo_slug,
+        )
+    if allow:
+        return _repo_matches_entries(
+            repo,
+            allow,
+            repo_path=repo_path,
+            machine=machine,
+            repo_slug=repo_slug,
+        )
+    return True
+
+
+def repo_priority_rank(
+    repo: str,
+    repo_priority: Sequence[str],
+    *,
+    repo_path: str = "",
+    machine: str = "",
+    repo_slug: str = "",
+) -> int | None:
+    """Return 0-based priority index if `repo` is listed in `repo_priority`, else None."""
+    if not repo_priority:
+        return None
+    candidates = _repo_candidates(repo, repo_path=repo_path, machine=machine, repo_slug=repo_slug)
+    if not candidates:
+        return None
+    for idx, raw_entry in enumerate(repo_priority):
+        entry = str(raw_entry or "").strip()
+        if not entry:
+            continue
+        if entry in candidates:
+            return idx
+        norm_entry = canonical_repo_entry(entry)
+        if norm_entry and norm_entry in candidates:
+            return idx
+    return None
+
+
+def candidate_sort_key(cand: ProactiveCandidate, cfg: ProactiveConfig) -> tuple[int, int, int, int, int, str]:
+    """Order candidates: enabled first, P0 criticals first (by repo rank), then repo priority order, then P1-P4."""
+    disabled = 1 if is_repo_disabled(cand.repo, cfg.disabled_repos, repo_path=cand.repo_path, machine=cand.machine) else 0
+    rank = repo_priority_rank(cand.repo, cfg.repo_priority, repo_path=cand.repo_path, machine=cand.machine)
+    is_p0 = 0 if cand.priority == 0 else 1
+    if rank is not None:
+        return (disabled, is_p0, 0, rank, cand.priority, cand.issue_id)
+    return (disabled, is_p0, 1, 0, cand.priority, cand.issue_id)
+
+
+def update_proactive_repo_policy(
+    cfg: ProactiveConfig,
+    *,
+    enable: Sequence[str] = (),
+    disable: Sequence[str] = (),
+    toggle: Sequence[str] = (),
+    set_priority: Sequence[str] | None = None,
+    move_repo: str | None = None,
+    move_direction: str | None = None,
+    move_rank: int | None = None,
+    clear_priority: Sequence[str] = (),
+    reset_priority: bool = False,
+) -> ProactiveConfig:
+    """Return an updated `ProactiveConfig` after applying repo toggle and priority mutations."""
+    allow_list = list(cfg.allow_repos)
+    disabled_list = list(cfg.disabled_repos)
+    priority_list: list[str] = []
+    for raw in cfg.repo_priority:
+        canon = canonical_repo_entry(raw)
+        if canon and canon not in priority_list:
+            priority_list.append(canon)
+
+    def _remove_matching(items: list[str], target_canon: str) -> list[str]:
+        return [item for item in items if canonical_repo_entry(item) != target_canon and item != target_canon]
+
+    def _enable_one(raw_repo: str) -> None:
+        nonlocal disabled_list, allow_list
+        canon = canonical_repo_entry(raw_repo)
+        if not canon:
+            return
+        disabled_list = _remove_matching(disabled_list, canon)
+        if (allow_list or cfg.mode == "auto_spawn") and not _repo_matches_entries(canon, allow_list):
+            allow_list.append(canon)
+
+    def _disable_one(raw_repo: str) -> None:
+        nonlocal disabled_list
+        canon = canonical_repo_entry(raw_repo)
+        if not canon:
+            return
+        if not _repo_matches_entries(canon, disabled_list):
+            disabled_list.append(canon)
+
+    for raw in enable:
+        _enable_one(raw)
+    for raw in disable:
+        _disable_one(raw)
+    for raw in toggle:
+        canon = canonical_repo_entry(raw)
+        if not canon:
+            continue
+        cur_cfg = replace(cfg, allow_repos=tuple(allow_list), disabled_repos=tuple(disabled_list))
+        if is_repo_autospawn_enabled(cur_cfg, canon):
+            _disable_one(canon)
+        else:
+            _enable_one(canon)
+
+    if reset_priority:
+        priority_list = []
+    elif set_priority is not None:
+        next_prio: list[str] = []
+        for raw in set_priority:
+            canon = canonical_repo_entry(raw)
+            if canon and canon not in next_prio:
+                next_prio.append(canon)
+        priority_list = next_prio
+
+    for raw in clear_priority:
+        canon = canonical_repo_entry(raw)
+        if canon:
+            priority_list = [r for r in priority_list if r != canon]
+
+    if move_repo:
+        canon = canonical_repo_entry(move_repo)
+        if canon:
+            direction = (move_direction or "").strip().lower()
+            if move_rank is not None:
+                priority_list = [r for r in priority_list if r != canon]
+                idx = max(0, min(len(priority_list), int(move_rank) - 1))
+                priority_list.insert(idx, canon)
+            elif direction == "top":
+                priority_list = [r for r in priority_list if r != canon]
+                priority_list.insert(0, canon)
+            elif direction == "bottom":
+                priority_list = [r for r in priority_list if r != canon]
+                priority_list.append(canon)
+            elif direction == "clear":
+                priority_list = [r for r in priority_list if r != canon]
+            elif direction == "up":
+                if canon in priority_list:
+                    idx = priority_list.index(canon)
+                    if idx > 0:
+                        priority_list[idx - 1], priority_list[idx] = priority_list[idx], priority_list[idx - 1]
+                else:
+                    priority_list.append(canon)
+            elif direction == "down":
+                if canon in priority_list:
+                    idx = priority_list.index(canon)
+                    if idx + 1 < len(priority_list):
+                        priority_list[idx], priority_list[idx + 1] = priority_list[idx + 1], priority_list[idx]
+                    else:
+                        priority_list.pop(idx)
+
+    return replace(
+        cfg,
+        allow_repos=tuple(allow_list),
+        disabled_repos=tuple(disabled_list),
+        repo_priority=tuple(priority_list),
+    )
+
+
+def build_autospawn_repos(
+    cfg: ProactiveConfig,
+    *,
+    beads_snapshot: Mapping[str, Any] | None = None,
+    lanes: Sequence[LaneRecord] = (),
+    releases: Sequence[ReleaseRecord] = (),
+    extra_repos: Sequence[str] = (),
+) -> list[dict[str, Any]]:
+    """Build unified per-repo autospawn status and priority inventory for HQ and CLI."""
+    buckets: dict[str, dict[str, Any]] = {}
+
+    def _ensure(canon: str) -> dict[str, Any] | None:
+        name = canonical_repo_entry(canon)
+        if not name:
+            return None
+        row = buckets.get(name)
+        if row is None:
+            row = {
+                "repo": name,
+                "open_beads": 0,
+                "p0_beads": 0,
+                "in_progress_beads": 0,
+                "blocked_beads": 0,
+                "active_lanes": 0,
+                "held_lanes": 0,
+                "machines": [],
+                "repo_paths": [],
+            }
+            buckets[name] = row
+        return row
+
+    def _record_loc(row: dict[str, Any], *, machine: str = "", repo_path: str = "") -> None:
+        mach_label = (machine or "").strip() or "local"
+        if mach_label not in row["machines"]:
+            row["machines"].append(mach_label)
+        clean_path = (repo_path or "").strip()
+        if clean_path and clean_path not in row["repo_paths"]:
+            row["repo_paths"].append(clean_path)
+
+    bs = beads_snapshot or {}
+    for raw_rpath in bs.get("repo_paths") or ():
+        rpath_s = str(raw_rpath or "").strip()
+        if not rpath_s:
+            continue
+        mach, raw_p = split_machine_key(rpath_s)
+        canon = canonical_repo_name("", rpath_s, mach)
+        row = _ensure(canon)
+        if row is not None:
+            _record_loc(row, machine=mach, repo_path=rpath_s if mach else raw_p)
+
+    for issue in bs.get("issues") or ():
+        if isinstance(issue, BeadIssue):
+            i_repo, i_path, i_mach, i_status, i_prio = issue.repo, issue.repo_path, issue.machine, issue.status, issue.priority
+        elif isinstance(issue, Mapping):
+            i_repo = str(issue.get("repo") or "")
+            i_path = str(issue.get("repo_path") or "")
+            i_mach = str(issue.get("machine") or "")
+            i_status = str(issue.get("status") or "")
+            i_prio = int(issue.get("priority") if issue.get("priority") is not None else 2)
+        else:
+            continue
+        if not i_mach and ":" in i_path and not i_path.startswith("/"):
+            i_mach, _ = split_machine_key(i_path)
+        canon = canonical_repo_name(i_repo, i_path, i_mach)
+        row = _ensure(canon)
+        if row is None:
+            continue
+        _record_loc(row, machine=i_mach, repo_path=i_path)
+        st = (i_status or "").strip().lower()
+        if st in ("open", "ready"):
+            row["open_beads"] += 1
+            if i_prio == 0:
+                row["p0_beads"] += 1
+        elif st == "in_progress":
+            row["in_progress_beads"] += 1
+        elif st == "blocked":
+            row["blocked_beads"] += 1
+
+    for ln in lanes:
+        canon = canonical_repo_name(ln.repo_name, ln.repo_root, ln.machine)
+        row = _ensure(canon)
+        if row is None:
+            continue
+        _record_loc(row, machine=ln.machine, repo_path=ln.repo_root)
+        if ln.status == "HELD":
+            row["held_lanes"] += 1
+        elif ln.status not in TERMINAL_LANE_STATUSES:
+            row["active_lanes"] += 1
+
+    for rel in releases:
+        canon = canonical_repo_name(rel.repo_name, rel.repo_root, rel.machine)
+        row = _ensure(canon)
+        if row is None:
+            continue
+        _record_loc(row, machine=rel.machine, repo_path=rel.repo_root)
+
+    for raw in (*cfg.allow_repos, *cfg.master_allow_repos, *cfg.disabled_repos, *cfg.repo_priority, *extra_repos):
+        _ensure(str(raw or ""))
+
+    rows: list[dict[str, Any]] = []
+    for name, row in buckets.items():
+        disabled = is_repo_disabled(name, cfg.disabled_repos)
+        enabled = is_repo_autospawn_enabled(cfg, name, for_master_local=False)
+        master_enabled = is_repo_autospawn_enabled(cfg, name, for_master_local=True)
+        rank0 = repo_priority_rank(name, cfg.repo_priority)
+        priority_rank = (rank0 + 1) if rank0 is not None else None
+        row["enabled"] = enabled
+        row["master_enabled"] = master_enabled
+        row["disabled"] = disabled
+        row["priority_rank"] = priority_rank
+        row["machines"] = sorted(row["machines"], key=lambda m: (0 if m == "local" else 1, m))
+        row["repo_paths"] = sorted(row["repo_paths"])
+        rows.append(row)
+
+    rows.sort(
+        key=lambda r: (
+            0 if r["enabled"] else 1,
+            0 if r["priority_rank"] is not None else 1,
+            r["priority_rank"] if r["priority_rank"] is not None else 0,
+            r["repo"].lower(),
+        )
+    )
+    return rows
+
+
+def _repo_matches_allowlist(candidate: ProactiveCandidate, allow_repos: tuple[str, ...]) -> bool:
+    return _repo_matches_entries(
+        candidate.repo,
+        allow_repos,
+        repo_path=candidate.repo_path,
+        machine=candidate.machine,
+    )
 
 
 def _triage_is_current(rec: ProactiveTriageRecord, cand: ProactiveCandidate) -> bool:
@@ -862,7 +1260,7 @@ def evaluate_proactive_tick(
         seen_keys.add(dkey)
         eligible.append(cand)
 
-    eligible.sort(key=lambda c: (c.priority, c.issue_id))
+    eligible.sort(key=lambda c: candidate_sort_key(c, cfg))
 
     spawn_actions: list[ProactiveCandidate] = []
     spawned_keys: set[str] = set()
@@ -927,10 +1325,13 @@ def evaluate_proactive_tick(
             return False
         if local_active_count + local_spawned_count >= cfg.master_max_auto_lanes:
             return False
-        master_allow = cfg.master_allow_repos or cfg.allow_repos
-        if cfg.mode == "propose_and_labeled" and master_allow and not _repo_matches_allowlist(local_cand, master_allow):
-            return False
-        if cfg.mode == "auto_spawn" and not _repo_matches_allowlist(local_cand, master_allow):
+        if not is_repo_autospawn_enabled(
+            cfg,
+            local_cand.repo,
+            repo_path=local_cand.repo_path,
+            machine=local_cand.machine,
+            for_master_local=True,
+        ):
             return False
         if host_capabilities is not None and not host_capabilities.capable:
             if record_skip:
@@ -1007,9 +1408,13 @@ def evaluate_proactive_tick(
                             if not w_rpath:
                                 continue
                             remote_try = replace(cand, machine=w_mach, repo=f"{w_mach}/{canon_repo}", repo_path=w_rpath)
-                            if cfg.mode == "propose_and_labeled" and cfg.allow_repos and not _repo_matches_allowlist(remote_try, cfg.allow_repos):
-                                continue
-                            if cfg.mode == "auto_spawn" and not _repo_matches_allowlist(remote_try, cfg.allow_repos):
+                            if not is_repo_autospawn_enabled(
+                                cfg,
+                                remote_try.repo,
+                                repo_path=remote_try.repo_path,
+                                machine=remote_try.machine,
+                                for_master_local=False,
+                            ):
                                 continue
                             routed_cand = remote_try
                             routed_local = False
@@ -1045,9 +1450,13 @@ def evaluate_proactive_tick(
                                     }
                                 )
                             continue
-                        if cfg.mode == "propose_and_labeled" and cfg.allow_repos and not _repo_matches_allowlist(routed_cand, cfg.allow_repos):
-                            continue
-                        if cfg.mode == "auto_spawn" and not _repo_matches_allowlist(routed_cand, cfg.allow_repos):
+                        if not is_repo_autospawn_enabled(
+                            cfg,
+                            routed_cand.repo,
+                            repo_path=routed_cand.repo_path,
+                            machine=routed_cand.machine,
+                            for_master_local=False,
+                        ):
                             continue
                 else:
                     if not allow_remote_spawn:
@@ -1066,9 +1475,13 @@ def evaluate_proactive_tick(
                         else:
                             continue
                     else:
-                        if cfg.mode == "propose_and_labeled" and cfg.allow_repos and not _repo_matches_allowlist(routed_cand, cfg.allow_repos):
-                            continue
-                        if cfg.mode == "auto_spawn" and not _repo_matches_allowlist(routed_cand, cfg.allow_repos):
+                        if not is_repo_autospawn_enabled(
+                            cfg,
+                            routed_cand.repo,
+                            repo_path=routed_cand.repo_path,
+                            machine=routed_cand.machine,
+                            for_master_local=False,
+                        ):
                             continue
                         worker_spawned_counts[cand_mach] = worker_spawned_counts.get(cand_mach, 0) + 1
 
@@ -1171,13 +1584,36 @@ def evaluate_proactive_tick(
                 continue
             filtered_releases.append((dkey, rel))
 
-        filtered_releases.sort(
-            key=lambda item: (
-                _RELEASE_ALERT_PRIORITY.get(item[1].status, 99),
-                -float(item[1].updated_at or 0.0),
-                item[0],
+        def _release_sort_key(item: tuple[str, ReleaseRecord]) -> tuple[int, int, int, int, float, str]:
+            dkey, rel = item
+            disabled = (
+                1
+                if is_repo_disabled(
+                    rel.repo_name,
+                    cfg.disabled_repos,
+                    repo_path=rel.repo_root,
+                    machine=rel.machine,
+                    repo_slug=rel.repo_slug or "",
+                )
+                else 0
             )
-        )
+            rank = repo_priority_rank(
+                rel.repo_name,
+                cfg.repo_priority,
+                repo_path=rel.repo_root,
+                machine=rel.machine,
+                repo_slug=rel.repo_slug or "",
+            )
+            return (
+                _RELEASE_ALERT_PRIORITY.get(rel.status, 99),
+                disabled,
+                0 if rank is not None else 1,
+                rank if rank is not None else 0,
+                -float(rel.updated_at or 0.0),
+                dkey,
+            )
+
+        filtered_releases.sort(key=_release_sort_key)
 
         remaining_slots = max(0, effective_slots - len(spawn_actions))
         remaining_local_slots = (
@@ -1206,6 +1642,14 @@ def evaluate_proactive_tick(
                         block_reason = execution_mode
                 elif not rel_is_local and not allow_remote_spawn:
                     block_reason = "remote_spawn_disabled"
+                elif is_repo_disabled(
+                    rel.repo_name,
+                    cfg.disabled_repos,
+                    repo_path=rel.repo_root,
+                    machine=rel.machine,
+                    repo_slug=rel.repo_slug or "",
+                ):
+                    block_reason = "repo_disabled"
                 elif cfg.mode == "propose_and_labeled" and repo_allow and not _release_matches_allowlist(rel, repo_allow):
                     block_reason = "repo_not_allowed"
                 elif cfg.mode == "auto_spawn" and not _release_matches_allowlist(rel, repo_allow):

@@ -47,6 +47,7 @@ from .ledger import (
     TokenUsageRecord,
     extract_alert_bead_refs,
 )
+from .proactive import ProactiveConfig, build_autospawn_repos
 from .progress import ProgressSnapshot, resolve_lane_progress
 from .releases import is_release_needs_operator_decision
 
@@ -596,6 +597,25 @@ def build_hq_snapshot(
     if isinstance(proactive_out, dict):
         proactive_out.setdefault("pending_proposals", len(active_proposals))
 
+    if isinstance(proactive_out, dict):
+        eff_pcfg = ProactiveConfig(
+            enabled=bool(proactive_out.get("enabled", False)),
+            paused=bool(proactive_out.get("paused", False)),
+            mode=str(proactive_out.get("mode") or "propose_and_labeled"),
+            allow_repos=tuple(str(r) for r in (proactive_out.get("allow_repos") or ()) if str(r or "").strip()),
+            disabled_repos=tuple(str(r) for r in (proactive_out.get("disabled_repos") or ()) if str(r or "").strip()),
+            repo_priority=tuple(str(r) for r in (proactive_out.get("repo_priority") or ()) if str(r or "").strip()),
+            master_allow_repos=tuple(str(r) for r in (proactive_out.get("master_allow_repos") or ()) if str(r or "").strip()),
+        )
+    else:
+        eff_pcfg = ProactiveConfig()
+    autospawn_repos = build_autospawn_repos(
+        eff_pcfg,
+        beads_snapshot=beads_snapshot,
+        lanes=lanes,
+        releases=releases,
+    )
+
     decisions_rows = build_pending_decisions(
         alerts=alerts,
         lanes=lanes,
@@ -643,6 +663,7 @@ def build_hq_snapshot(
         "gates": dict(gates or {}),
         "fleet": [_jsonable(h) for h in (fleet_hosts or ())],
         "proactive": proactive_out,
+        "autospawn_repos": autospawn_repos,
         "errors": dict(errors or {}),
     }
 

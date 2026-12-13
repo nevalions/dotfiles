@@ -2852,20 +2852,80 @@ class TestHqTui(unittest.TestCase):
                     f"{tab} emitted invalid style at {width}x{height}",
                 )
 
+    def test_repos_tab_render_and_key_actions(self) -> None:
+        from lib.hq_tui import hydrate_state_from_hq_snapshot
+        from lib.proactive import ProactiveConfig
+
+        state = self._sample_state()
+        state.proactive_config = ProactiveConfig(
+            enabled=True,
+            mode="propose_and_labeled",
+            disabled_repos=("ansible",),
+            repo_priority=("dotfiles",),
+        )
+        state.beads_snapshot["repo_paths"] = ["/tmp/dotfiles", "/tmp/ansible", "/tmp/kube-lvl47"]
+
+        _quit, _actions = handle_key(state, "8")
+        self.assertEqual(state.active_tab, "repos")
+
+        frame_text = "\n".join(line.text for line in render_hq_tui_frame(state, 110, 20, tz=timezone.utc))
+        self.assertIn("[8] Repos", frame_text)
+        self.assertIn("dotfiles", frame_text)
+        self.assertIn("#1", frame_text)
+        self.assertIn("[OFF]", frame_text)
+        self.assertIn("ansible", frame_text)
+
+        # Toggle selected repo (dotfiles, index 0).
+        _quit, actions = handle_key(state, " ")
+        self.assertIn("repo_action", actions)
+        self.assertEqual(state.pending_repo_action, ("toggle", "dotfiles"))
+
+        # Move down to next repo and pin to top.
+        handle_key(state, "j")
+        _quit, actions = handle_key(state, "T")
+        self.assertIn("repo_action", actions)
+        self.assertEqual(state.pending_repo_action[0], "top")
+
+        # Cycle filters and reset priority.
+        handle_key(state, "f")
+        self.assertEqual(state.repos_filter, "enabled")
+        handle_key(state, "f")
+        self.assertEqual(state.repos_filter, "prioritized")
+        handle_key(state, "f")
+        self.assertEqual(state.repos_filter, "disabled")
+        _quit, actions = handle_key(state, "X")
+        self.assertIn("repo_action", actions)
+        self.assertEqual(state.pending_repo_action, ("reset", ""))
+
+        # Snapshot hydration updates remote_autospawn_repos & proactive_config.
+        hydrate_state_from_hq_snapshot(
+            state,
+            {
+                "proactive": {"enabled": True, "paused": False, "mode": "propose_and_labeled", "disabled_repos": ["demo"], "repo_priority": ["kube-lvl47"]},
+                "autospawn_repos": [{"repo": "kube-lvl47", "enabled": True, "priority_rank": 1, "open_beads": 2, "p0_beads": 1, "active_lanes": 0, "held_lanes": 0, "machines": ["local"]}],
+            },
+            hq_machine="archlinux",
+        )
+        self.assertEqual(state.proactive_config.repo_priority, ("kube-lvl47",))
+        self.assertEqual(state.proactive_config.disabled_repos, ("demo",))
+        self.assertIsNotNone(state.remote_autospawn_repos)
+
     def test_graphs_tab_navigation_window_and_scroll(self) -> None:
         state = self._sample_state()
-        self.assertEqual(TABS, ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions"))
+        self.assertEqual(TABS, ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos"))
 
         visited = [state.active_tab]
-        for _ in range(8):
+        for _ in range(9):
             _quit, actions = handle_key(state, "\t")
             visited.append(state.active_tab)
             if state.active_tab in ("stats", "graphs", "skills"):
                 self.assertIn("reload_stats", actions)
-        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "dash", "beads"])
+        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "dash", "beads"])
 
         _quit, actions = handle_key(state, "h")
         self.assertEqual(state.active_tab, "dash")
+        _quit, actions = handle_key(state, "h")
+        self.assertEqual(state.active_tab, "repos")
         _quit, actions = handle_key(state, "h")
         self.assertEqual(state.active_tab, "decisions")
         _quit, actions = handle_key(state, "h")

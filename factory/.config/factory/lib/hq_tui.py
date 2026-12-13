@@ -71,6 +71,13 @@ from .ledger import (
     SkillObservationRecord,
     TokenUsageRecord,
 )
+from .proactive import (
+    ProactiveConfig,
+    build_autospawn_repos,
+    load_proactive_config,
+    save_proactive_config,
+    update_proactive_repo_policy,
+)
 from .progress import ProgressSnapshot, _fmt_age, resolve_lane_progress
 from .releases import ReleaseWatcher
 from .skills_report import SORT_MODES as SKILL_SORT_MODES
@@ -79,7 +86,7 @@ from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_comp
 from .stats_view import render_stats_segments
 from .telemetry import DEFAULT_AGY_BRAIN_DIR
 
-TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions")
+TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos")
 TAB_KEYS: dict[str, str] = {
     "0": "dash",
     "1": "beads",
@@ -89,7 +96,9 @@ TAB_KEYS: dict[str, str] = {
     "5": "releases",
     "6": "skills",
     "7": "decisions",
+    "8": "repos",
 }
+REPO_FILTER_MODES: tuple[str, ...] = ("all", "enabled", "prioritized", "disabled")
 EVENT_FEED_WINDOW_SECONDS = 7 * 86400
 EVENT_FEED_LIMIT = 40
 SINCE_OPTIONS: tuple[str, ...] = ("all", "24h", "7d", "30d", "today")
@@ -196,6 +205,12 @@ class HqTuiState:
     decisions_scroll: int = 0
     remote_decisions: list[dict[str, Any]] | None = None
     remote_recent_decisions: list[dict[str, Any]] | None = None
+    proactive_config: ProactiveConfig = field(default_factory=ProactiveConfig)
+    remote_autospawn_repos: list[dict[str, Any]] | None = None
+    repos_selected: int = 0
+    repos_scroll: int = 0
+    repos_filter: str = "all"
+    pending_repo_action: tuple[str, str] | None = None
     hq_machine: str = ""
     recent_events: list[EventRecord] = field(default_factory=list)
     open_alerts: list[AlertRecord] = field(default_factory=list)
@@ -390,6 +405,9 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
     dash_badge = f"▲{alerts}" if alerts else (f"⏱{len(attention)}" if attention else "")
     pending_dec = len(pending_decisions_list(state))
     dec_badge = f"▲{pending_dec}" if pending_dec else ""
+    all_repos = autospawn_repos_list(state, filtered=False)
+    en_repos = sum(1 for r in all_repos if r.get("enabled"))
+    repos_badge = f"({en_repos}/{len(all_repos)})" if (all_repos and en_repos < len(all_repos)) else ""
     if width >= 92:
         labels = [
             ("dash", f"[0] Dash{dash_badge}"),
@@ -400,6 +418,7 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
             ("releases", f"[5] Releases{rel_badge}"),
             ("skills", "[6] Skills"),
             ("decisions", f"[7] Dec{dec_badge}"),
+            ("repos", f"[8] Repos{repos_badge}"),
         ]
     else:
         labels = [
@@ -411,11 +430,15 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
             ("releases", f"[5]R{rel_badge}"),
             ("skills", "[6]K"),
             ("decisions", f"[7]Dec{dec_badge}"),
+            ("repos", f"[8]Rp{repos_badge}"),
         ]
     parts: list[str] = []
+    compact_pad = width < 120
     for tab_id, label in labels:
         if state.active_tab == tab_id:
             parts.append(f"*{label}*")
+        elif compact_pad:
+            parts.append(label)
         else:
             parts.append(f" {label} ")
     left = " ".join(parts)
@@ -493,11 +516,18 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
             hint = "j/k Enter s f / w r 0-6 q"
     elif state.active_tab == "decisions":
         if width >= 96:
-            hint = "j/k:select  d/Enter:decide  a:ack  o:lane  PgUp/PgDn:scroll  r:refresh  0-7/Tab:view  q:quit"
+            hint = "j/k:select  d/Enter:decide  a:ack  o:lane  PgUp/PgDn:scroll  r:refresh  0-8/Tab:view  q:quit"
         elif width >= 58:
-            hint = "j/k:sel d/Enter:decide a:ack o:lane r:ref 0-7:tab q:quit"
+            hint = "j/k:sel d/Enter:decide a:ack o:lane r:ref 0-8:tab q:quit"
         else:
-            hint = "j/k d/Enter a o r 0-7 q"
+            hint = "j/k d/Enter a o r 0-8 q"
+    elif state.active_tab == "repos":
+        if width >= 104:
+            hint = "j/k:nav  Space/t:toggle  u/d:priority  T:top  x:clear  X:reset  f:filter  r:refresh  0-8/Tab:view  q:quit"
+        elif width >= 62:
+            hint = "j/k Space:toggle u/d:prio T:top x:clr f:flt r:ref 0-8 q"
+        else:
+            hint = "j/k Space u/d T x f r 0-8 q"
     else:
         if width >= 100:
             hint = "j/k:nav  d:decide  Enter/Space:details  s:sort  f:filter  R:repo  /:search  c:clear  r:refresh  0-7/Tab:view  q:quit"
@@ -1687,6 +1717,101 @@ def render_decisions_view(
     return visible[:h]
 
 
+def autospawn_repos_list(state: HqTuiState, *, filtered: bool = True) -> list[dict[str, Any]]:
+    """Return the unified autospawn repository list, optionally filtered by `state.repos_filter`."""
+    if state.remote_autospawn_repos is not None:
+        rows = list(state.remote_autospawn_repos)
+    else:
+        rows = build_autospawn_repos(
+            state.proactive_config,
+            beads_snapshot=state.beads_snapshot,
+            lanes=state.lanes,
+            releases=state.releases,
+        )
+    if not filtered:
+        return rows
+    flt = (state.repos_filter or "all").strip().lower()
+    if flt == "enabled":
+        return [r for r in rows if r.get("enabled")]
+    if flt == "disabled":
+        return [r for r in rows if not r.get("enabled")]
+    if flt == "prioritized":
+        return [r for r in rows if r.get("priority_rank") is not None]
+    return rows
+
+
+def render_repos_view(state: HqTuiState, width: int, height: int) -> list[RenderedLine]:
+    """Render the interactive Repos tab (`[8] Repos`) for autospawn toggling & prioritization."""
+    w = max(1, width)
+    h = max(1, height)
+    all_rows = autospawn_repos_list(state, filtered=False)
+    rows = autospawn_repos_list(state, filtered=True)
+    pcfg = state.proactive_config
+    en_count = sum(1 for r in all_rows if r.get("enabled"))
+    dis_count = len(all_rows) - en_count
+    prio_count = sum(1 for r in all_rows if r.get("priority_rank") is not None)
+    engine_str = "OFF" if not pcfg.enabled else ("PAUSED" if pcfg.paused else f"ON ({pcfg.mode})")
+
+    lines: list[RenderedLine] = []
+    summary = (
+        f"Autospawn: {engine_str} | Enabled: {en_count}/{len(all_rows)} | "
+        f"Prioritized: {prio_count} | Disabled: {dis_count} | Filter: {state.repos_filter}"
+    )
+    lines.append(RenderedLine(clamp_text(summary, w), "header"))
+    lines.append(
+        RenderedLine(
+            clamp_text("Order: P0 criticals first (by repo rank) -> ranked #1..#N (P1-P4) -> other enabled (P1-P4)", w),
+            "muted",
+        )
+    )
+    lines.append(RenderedLine("-" * w, "divider"))
+
+    if not rows:
+        empty_msg = (
+            "No repositories discovered yet."
+            if not all_rows
+            else f"No repositories match filter '{state.repos_filter}' (press f to cycle)."
+        )
+        lines.append(RenderedLine(clamp_text(empty_msg, w), "muted"))
+        while len(lines) < h:
+            lines.append(RenderedLine("", "normal"))
+        return lines[:h]
+
+    state.repos_selected = max(0, min(state.repos_selected, len(rows) - 1))
+    body_h = max(1, h - len(lines))
+    scroll = max(0, min(state.repos_scroll, max(0, len(rows) - body_h)))
+    if state.repos_selected < scroll:
+        scroll = state.repos_selected
+    elif state.repos_selected >= scroll + body_h:
+        scroll = state.repos_selected - body_h + 1
+    state.repos_scroll = scroll
+
+    for idx in range(scroll, min(len(rows), scroll + body_h)):
+        row = rows[idx]
+        selected = idx == state.repos_selected
+        enabled = bool(row.get("enabled"))
+        rank = row.get("priority_rank")
+        state_tok = "[ON ]" if enabled else "[OFF]"
+        rank_tok = f"#{rank}" if rank is not None else " - "
+        repo_name = str(row.get("repo") or "?")
+        open_n = int(row.get("open_beads") or 0)
+        p0_n = int(row.get("p0_beads") or 0)
+        wip_n = int(row.get("active_lanes") or 0)
+        held_n = int(row.get("held_lanes") or 0)
+        machines = ",".join(str(m) for m in (row.get("machines") or ())) or "configured"
+        p0_bit = f" P0:{p0_n}" if p0_n > 0 else ""
+        wip_bit = f" wip:{wip_n}" if wip_n > 0 else ""
+        held_bit = f" held:{held_n}" if held_n > 0 else ""
+        prefix = ">" if selected else " "
+        text = f"{prefix} {state_tok} {rank_tok:>3}  {repo_name:<22} open:{open_n:<3}{p0_bit}{wip_bit}{held_bit}  [{machines}]"
+        style = "selected" if selected else ("accent" if (enabled and rank is not None) else ("normal" if enabled else "muted"))
+        lines.append(RenderedLine(clamp_text(text, w), style))
+
+    while len(lines) < h:
+        lines.append(RenderedLine("", "normal"))
+    return lines[:h]
+
+
 def render_hq_tui_frame(
     state: HqTuiState,
     width: int,
@@ -1725,6 +1850,8 @@ def render_hq_tui_frame(
         body = render_skills_view(state, w, body_height)
     elif state.active_tab == "decisions":
         body = render_decisions_view(state, w, body_height, tz=tz)
+    elif state.active_tab == "repos":
+        body = render_repos_view(state, w, body_height)
     else:
         body = render_beads_view(state, w, body_height, tz=tz)
 
@@ -2398,6 +2525,57 @@ def handle_key(
                     state.expanded_lanes.add(lid)
         return (False, actions)
 
+    if state.active_tab == "repos":
+        rows = autospawn_repos_list(state)
+        if rows:
+            state.repos_selected = max(0, min(state.repos_selected, len(rows) - 1))
+        else:
+            state.repos_selected = 0
+        if k in ("j", "KEY_DOWN") and rows:
+            state.repos_selected = min(len(rows) - 1, state.repos_selected + 1)
+        elif k in ("k", "KEY_UP") and rows:
+            state.repos_selected = max(0, state.repos_selected - 1)
+        elif k in ("g", "KEY_HOME"):
+            state.repos_selected = 0
+            state.repos_scroll = 0
+        elif k in ("G", "KEY_END") and rows:
+            state.repos_selected = len(rows) - 1
+        elif k == "f":
+            idx = REPO_FILTER_MODES.index(state.repos_filter) if state.repos_filter in REPO_FILTER_MODES else 0
+            state.repos_filter = REPO_FILTER_MODES[(idx + 1) % len(REPO_FILTER_MODES)]
+            state.repos_selected = 0
+            state.repos_scroll = 0
+        elif k in (" ", "t", "\n", "\r", "KEY_ENTER") and rows:
+            repo_name = str(rows[state.repos_selected]["repo"])
+            state.pending_repo_action = ("toggle", repo_name)
+            state.status_message = f"Toggling autospawn for {repo_name}..."
+            actions.add("repo_action")
+        elif k in ("u", "K", "+") and rows:
+            repo_name = str(rows[state.repos_selected]["repo"])
+            state.pending_repo_action = ("up", repo_name)
+            state.status_message = f"Raising priority for {repo_name}..."
+            actions.add("repo_action")
+        elif k in ("d", "J", "-") and rows:
+            repo_name = str(rows[state.repos_selected]["repo"])
+            state.pending_repo_action = ("down", repo_name)
+            state.status_message = f"Lowering priority for {repo_name}..."
+            actions.add("repo_action")
+        elif k == "T" and rows:
+            repo_name = str(rows[state.repos_selected]["repo"])
+            state.pending_repo_action = ("top", repo_name)
+            state.status_message = f"Pinning {repo_name} to #1..."
+            actions.add("repo_action")
+        elif k == "x" and rows:
+            repo_name = str(rows[state.repos_selected]["repo"])
+            state.pending_repo_action = ("clear", repo_name)
+            state.status_message = f"Clearing priority for {repo_name}..."
+            actions.add("repo_action")
+        elif k == "X":
+            state.pending_repo_action = ("reset", "")
+            state.status_message = "Resetting repo priority order..."
+            actions.add("repo_action")
+        return (False, actions)
+
     return (False, actions)
 
 
@@ -2601,6 +2779,21 @@ def hydrate_state_from_hq_snapshot(state: HqTuiState, payload: dict[str, Any], *
         state.stats_report = payload["stats"]
     if isinstance(payload.get("skills"), dict):
         state.skills_report = payload["skills"]
+    if isinstance(payload.get("proactive"), dict):
+        pr = payload["proactive"]
+        state.proactive_config = ProactiveConfig(
+            enabled=bool(pr.get("enabled", False)),
+            paused=bool(pr.get("paused", False)),
+            mode=str(pr.get("mode") or "propose_and_labeled"),
+            allow_repos=tuple(str(r) for r in (pr.get("allow_repos") or ()) if str(r or "").strip()),
+            disabled_repos=tuple(str(r) for r in (pr.get("disabled_repos") or ()) if str(r or "").strip()),
+            repo_priority=tuple(str(r) for r in (pr.get("repo_priority") or ()) if str(r or "").strip()),
+            master_allow_repos=tuple(str(r) for r in (pr.get("master_allow_repos") or ()) if str(r or "").strip()),
+            max_auto_lanes=int(pr.get("max_auto_lanes") or 2),
+            auto_spawn_work=bool(pr.get("auto_spawn_work", False)),
+        )
+    if isinstance(payload.get("autospawn_repos"), list):
+        state.remote_autospawn_repos = list(payload["autospawn_repos"])
 
 
 def run_hq_tui(
@@ -2628,6 +2821,8 @@ def run_hq_tui(
     remote_release_action_fn: Callable[[str, str, str], str] | None = None,
     remote_alert_action_fn: Callable[[str, str, str], str] | None = None,
     decision_action_fn: Callable[[str | None, str | None, str | None, str], dict[str, Any]] | None = None,
+    repo_action_fn: Callable[[str, str], str] | None = None,
+    proactive_config_fn: Callable[[], ProactiveConfig] | None = None,
     remote_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
     hq_machine: str = "",
     max_lanes: int = DEFAULT_MAX_LANES,
@@ -2866,8 +3061,38 @@ def run_hq_tui(
                     state.pending_alert_action = None
                     pending_dec_act = state.pending_decision_action
                     state.pending_decision_action = None
+                    pending_repo_act = state.pending_repo_action
+                    state.pending_repo_action = None
                     since_spec = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
                     skills_source = state.skills_source_filter
+
+                if pending_repo_act is not None:
+                    r_verb, r_name = pending_repo_act
+                    try:
+                        if repo_action_fn is not None:
+                            msg = repo_action_fn(r_verb, r_name)
+                        else:
+                            cur_pcfg = proactive_config_fn() if proactive_config_fn is not None else load_proactive_config()
+                            if r_verb == "toggle":
+                                next_pcfg = update_proactive_repo_policy(cur_pcfg, toggle=(r_name,))
+                            elif r_verb in ("up", "down", "top", "bottom", "clear"):
+                                next_pcfg = update_proactive_repo_policy(cur_pcfg, move_repo=r_name, move_direction=r_verb)
+                            elif r_verb == "reset":
+                                next_pcfg = update_proactive_repo_policy(cur_pcfg, reset_priority=True)
+                            else:
+                                raise RuntimeError(f"Unsupported repo action: {r_verb}")
+                            save_proactive_config(next_pcfg)
+                            msg = f"Updated autospawn policy ({r_verb}{(' ' + r_name) if r_name else ''})"
+                        with state_lock:
+                            if remote_snapshot_fn is None:
+                                state.proactive_config = (
+                                    proactive_config_fn() if proactive_config_fn is not None else load_proactive_config()
+                                )
+                            state.status_message = msg
+                        force_refresh.set()
+                    except Exception as exc:
+                        with state_lock:
+                            state.status_message = f"Repo update failed: {exc}"
 
                 if pending_dec_act is not None:
                     dec_alert_id, dec_lane_id, dec_opt, dec_text = pending_dec_act
@@ -2959,7 +3184,7 @@ def run_hq_tui(
                                 state.status_message = f"HQ sync error: {exc}"
                         last_full_refresh = time.monotonic()
                         continue
-                    tab_wants_beads = active_tab_now in ("beads", "dash")
+                    tab_wants_beads = active_tab_now in ("beads", "dash", "repos")
                     need_beads = tab_wants_beads and (
                         beads_interval is None
                         or manual_refresh
@@ -3041,7 +3266,7 @@ def run_hq_tui(
                     use_watch_fleet = (
                         "fleet_snapshots" in watch_ctx
                         and watch_ctx["fleet_snapshots"] is not None
-                        and active_tab_now not in ("dash", "beads", "stats", "graphs", "skills")
+                        and active_tab_now not in ("dash", "beads", "stats", "graphs", "skills", "repos")
                     )
                     want_fleet_call = (not use_watch_fleet) and (fleet_snapshots_for_tab_fn is not None or fleet_snapshots_fn is not None)
                     want_beads_call = collect_beads_fn is not None and need_beads
@@ -3115,8 +3340,14 @@ def run_hq_tui(
                     fleet_host_summaries, events, statuses = _merge_fleet_records(
                         fleet_snaps, lanes, releases, open_alerts, events, progress_map, statuses
                     )
+                    try:
+                        refreshed_pcfg = proactive_config_fn() if proactive_config_fn is not None else load_proactive_config()
+                    except Exception:
+                        refreshed_pcfg = None
                     with state_lock:
                         state.beads_snapshot = snap
+                        if refreshed_pcfg is not None:
+                            state.proactive_config = refreshed_pcfg
                         state.fleet_hosts = fleet_host_summaries
                         state.max_lanes = resolve_fleet_max_lanes(
                             base_max_lanes,
@@ -3298,7 +3529,7 @@ def run_hq_tui(
                     tab_changed = state.active_tab != prev_tab
                     switched_to_unloaded_beads = (
                         tab_changed
-                        and state.active_tab in ("beads", "dash")
+                        and state.active_tab in ("beads", "dash", "repos")
                         and int(state.beads_snapshot.get("repos_scanned") or 0) == 0
                     )
                     switched_to_unloaded_stats = (
