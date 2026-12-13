@@ -50,10 +50,7 @@ _NO_CI_RE = re.compile(
 
 _PYTEST_SECTION_RE = re.compile(r"^\[tool\.pytest\.ini_options\]\s*$", re.MULTILINE)
 
-_PR_WORKFLOW_TRIGGER_RE = re.compile(
-    r"^\s*(?:on\s*:\s*(?:\[[^\]]*\b)?)?(?:-\s*)?pull_request(?:_target)?(?:\s*[:,\]]|\s*$)",
-    re.IGNORECASE,
-)
+_ON_HEADER_RE = re.compile(r"""^(?:['"]?on['"]?)\s*:\s*(.*)$""", re.IGNORECASE)
 
 
 @dataclass
@@ -69,6 +66,7 @@ class RepoPolicy:
     validation_commands: list[str] = field(default_factory=list)
     delivery_profile: dict[str, Any] | None = None
     worktree_include_files: list[str] = field(default_factory=list)
+    has_push_ci: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -120,21 +118,118 @@ def _read_repo_docs(repo_root: Path) -> str:
     return "\n".join(chunks)
 
 
-def _workflow_triggers_pr(workflow_path: Path) -> bool:
+def _parse_flow_list_items(raw_items: str, triggers: set[str]) -> None:
+    for item in raw_items.split(","):
+        tok = item.strip().strip("'\"").lower()
+        if tok:
+            triggers.add(tok)
+
+
+def _extract_workflow_triggers(workflow_path: Path) -> set[str]:
     try:
         text = workflow_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return False
+        return set()
+    triggers: set[str] = set()
+    in_on = False
+    in_flow_list = False
+    trigger_indent: int | None = None
     for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0]
-        if _PR_WORKFLOW_TRIGGER_RE.search(line):
-            return True
-    return False
+        line = raw_line.split("#", 1)[0].rstrip()
+        stripped = line.lstrip(" \t")
+        if not stripped or stripped == "---":
+            continue
+        indent = len(line) - len(stripped)
+        if in_flow_list:
+            if "]" in stripped:
+                before, _ = stripped.split("]", 1)
+                _parse_flow_list_items(before, triggers)
+                in_flow_list = False
+            else:
+                _parse_flow_list_items(stripped, triggers)
+            continue
+        if not in_on:
+            if indent == 0:
+                m = _ON_HEADER_RE.match(stripped)
+                if m:
+                    rest = m.group(1).strip()
+                    if rest:
+                        if rest.startswith("["):
+                            inner = rest[1:]
+                            if "]" in inner:
+                                _parse_flow_list_items(inner.split("]", 1)[0], triggers)
+                            else:
+                                _parse_flow_list_items(inner, triggers)
+                                in_flow_list = True
+                        elif rest.startswith("{"):
+                            depth = 0
+                            buf: list[str] = []
+                            for ch in rest[1:-1] if rest.endswith("}") else rest[1:]:
+                                if ch in "{[":
+                                    depth += 1
+                                elif ch in "}]":
+                                    depth = max(0, depth - 1)
+                                elif ch == "," and depth == 0:
+                                    key = "".join(buf).split(":", 1)[0].strip().strip("'\"").lower()
+                                    if key:
+                                        triggers.add(key)
+                                    buf.clear()
+                                    continue
+                                buf.append(ch)
+                            if buf:
+                                key = "".join(buf).split(":", 1)[0].strip().strip("'\"").lower()
+                                if key:
+                                    triggers.add(key)
+                        else:
+                            tok = rest.strip("'\"").lower()
+                            if tok:
+                                triggers.add(tok)
+                    else:
+                        in_on = True
+                        trigger_indent = None
+            continue
+        if indent == 0 and not stripped.startswith("-"):
+            in_on = False
+            continue
+        if trigger_indent is None:
+            trigger_indent = indent
+        if indent != trigger_indent:
+            continue
+        if stripped.startswith("["):
+            inner = stripped[1:]
+            if "]" in inner:
+                _parse_flow_list_items(inner.split("]", 1)[0], triggers)
+            else:
+                _parse_flow_list_items(inner, triggers)
+                in_flow_list = True
+        elif stripped.startswith("-"):
+            item = stripped[1:].strip()
+            tok = item.split(":", 1)[0].strip().strip("'\"").lower()
+            if tok:
+                triggers.add(tok)
+        elif ":" in stripped:
+            key = stripped.split(":", 1)[0].strip().strip("'\"").lower()
+            if key:
+                triggers.add(key)
+        else:
+            tok = stripped.strip("'\"").lower()
+            if tok:
+                triggers.add(tok)
+    return triggers
 
 
-def _inspect_workflows(repo_root: Path) -> tuple[bool, bool]:
+def _workflow_triggers_pr(workflow_path: Path) -> bool:
+    return bool(_extract_workflow_triggers(workflow_path) & {"pull_request", "pull_request_target"})
+
+
+def _workflow_triggers_push(workflow_path: Path) -> bool:
+    return "push" in _extract_workflow_triggers(workflow_path)
+
+
+def _inspect_workflows(repo_root: Path) -> tuple[bool, bool, bool]:
     has_ci = False
     has_pr_ci = False
+    has_push_ci = False
     for rel_dir in (".forgejo/workflows", ".github/workflows"):
         wf_dir = repo_root / rel_dir
         if not wf_dir.is_dir():
@@ -143,11 +238,14 @@ def _inspect_workflows(repo_root: Path) -> tuple[bool, bool]:
             for entry in wf_dir.iterdir():
                 if entry.is_file() and entry.suffix.lower() in {".yml", ".yaml"}:
                     has_ci = True
-                    if _workflow_triggers_pr(entry):
+                    triggers = _extract_workflow_triggers(entry)
+                    if triggers & {"pull_request", "pull_request_target"}:
                         has_pr_ci = True
+                    if "push" in triggers:
+                        has_push_ci = True
         except OSError:
             continue
-    return has_ci, has_pr_ci
+    return has_ci, has_pr_ci, has_push_ci
 
 
 def _has_workflow_files(repo_root: Path) -> bool:
@@ -317,7 +415,7 @@ def resolve_repo_policy(repo_path: str | Path) -> RepoPolicy:
             canonical_name = common_path.parent.name
     docs_text = _read_repo_docs(repo_root_path)
     has_ship_script = (repo_root_path / "scripts" / "ship.sh").is_file()
-    has_ci, has_pr_ci = _inspect_workflows(repo_root_path)
+    has_ci, has_pr_ci, has_push_ci = _inspect_workflows(repo_root_path)
     explicit_no_ci = bool(_NO_CI_RE.search(docs_text))
     explicit_ship_doc = bool(_SHIP_DOC_RE.search(docs_text))
 
@@ -340,6 +438,7 @@ def resolve_repo_policy(repo_path: str | Path) -> RepoPolicy:
         validation_commands=_read_validation_manifest(repo_root_path) or _detect_validation_commands(repo_root_path),
         delivery_profile=_fetch_delivery_profile(repo_root_path),
         worktree_include_files=_parse_worktree_include(repo_root_path),
+        has_push_ci=has_push_ci,
     )
 
 

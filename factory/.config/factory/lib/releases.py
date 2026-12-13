@@ -1144,6 +1144,12 @@ class ReleaseWatcher:
         if self.ledger.get_release(release_id) is not None:
             release_id = f"{release_id}-{int(time.time()) % 10000}"
 
+        skip_pr_only = (
+            not force
+            and policy.has_ci
+            and not policy.has_push_ci
+            and target.deploy_mode == "none"
+        )
         rel = self.ledger.create_release(
             release_id=release_id,
             lane_id=lane_id,
@@ -1155,12 +1161,30 @@ class ReleaseWatcher:
             commit_sha=sha,
             pr_number=pr_number,
             pr_url=pr_url,
-            status="post_merge_ci",
-            ci_state="pending",
+            status="skipped" if skip_pr_only else "post_merge_ci",
+            ci_state="skipped" if skip_pr_only else "pending",
             risk_flags=risk_flags,
             stages=target.stages,
             deploy_mode=target.deploy_mode,
         )
+        if skip_pr_only:
+            detail = "PR-only CI repository (no push workflow); skipping post_merge_ci wait"
+            rel = self.ledger.update_release(
+                rel.release_id,
+                rollout_detail=detail,
+                completed_at=time.time(),
+            )
+            self.ledger.record_event(
+                "release_skipped",
+                {
+                    "release_id": rel.release_id,
+                    "repo_name": rel.repo_name,
+                    "commit_sha": rel.commit_sha,
+                    "reason": detail,
+                },
+                lane_id=lane_id,
+            )
+            return rel
         self.ledger.record_event(
             "release_tracked",
             {

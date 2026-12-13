@@ -7700,6 +7700,133 @@ apps:
             self.assertEqual(final_rel.status, "deployed")
             self.assertIn("Overlay already pinned at v0.2.128", final_rel.rollout_detail or "")
 
+    def test_track_release_skips_post_merge_ci_for_pr_only_repo_without_deploy_targets(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-pronly-") as td:
+            base = Path(td)
+            _, repo, sha = self._init_repo(base, name="kube-lvl47", with_ci=False, tag=None)
+            wf_dir = repo / ".forgejo" / "workflows"
+            wf_dir.mkdir(parents=True, exist_ok=True)
+            (wf_dir / "validate.yml").write_text(
+                "name: Validate\non:\n  pull_request:\n    branches: [main]\n  workflow_dispatch:\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "add pr-only workflow")
+            sha = self._git(repo, "rev-parse", "HEAD")
+
+            kube_repo = self._make_kube_repo(base, auto_deploy_yaml="apps: []\n")
+            targets_cfg = base / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps({"version": 1, "kube_repo": str(kube_repo), "targets": {}}),
+                encoding="utf-8",
+            )
+
+            poll_calls = 0
+
+            class _CountingForgejo:
+                def get_commit_status(self, _repo: str, _sha: str) -> dict[str, Any]:
+                    nonlocal poll_calls
+                    poll_calls += 1
+                    return {"state": "pending", "statuses": []}
+
+            ledger = FactoryLedger(base / "state.db")
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=FakeHerdr(),
+                config_path=targets_cfg,
+                kube_repo_override=kube_repo,
+                client_factory=lambda _api: _CountingForgejo(),  # type: ignore[arg-type]
+                poll_interval=0.0,
+            )
+
+            rel = watcher.track_release(repo, sha, pr_number=101)
+            self.assertIsNotNone(rel)
+            assert rel is not None
+            self.assertEqual(rel.status, "skipped")
+            self.assertEqual(rel.ci_state, "skipped")
+            self.assertEqual(rel.deploy_mode, "none")
+            self.assertIsNotNone(rel.completed_at)
+            self.assertIn("PR-only CI repository", rel.rollout_detail or "")
+            self.assertEqual(ledger.list_releases(active_only=True), [])
+
+            ev = [e for e in ledger.list_events(kind="release_skipped") if e.payload.get("release_id") == rel.release_id]
+            self.assertEqual(len(ev), 1)
+            self.assertEqual(watcher.tick_all(force=True), [])
+            self.assertEqual(poll_calls, 0)
+
+            # Re-tracking same commit returns the existing skipped record idempotently.
+            again = watcher.track_release(repo, sha, pr_number=101)
+            self.assertIsNotNone(again)
+            assert again is not None
+            self.assertEqual(again.release_id, rel.release_id)
+            self.assertEqual(again.status, "skipped")
+
+            # Explicit force=True still tracks post_merge_ci when requested.
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "second")
+            sha_forced = self._git(repo, "rev-parse", "HEAD")
+            forced = watcher.track_release(repo, sha_forced, force=True)
+            self.assertIsNotNone(forced)
+            assert forced is not None
+            self.assertEqual(forced.status, "post_merge_ci")
+
+    def test_track_release_keeps_post_merge_ci_for_pr_only_repo_with_deploy_stages(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-pronly-stage-") as td:
+            base = Path(td)
+            _, repo, _ = self._init_repo(base, name="demo-staged", with_ci=False, tag=None)
+            wf_dir = repo / ".forgejo" / "workflows"
+            wf_dir.mkdir(parents=True, exist_ok=True)
+            (wf_dir / "validate.yml").write_text("name: Validate\non: [pull_request]\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "pr-only workflow")
+            sha = self._git(repo, "rev-parse", "HEAD")
+
+            kube_repo = self._make_kube_repo(base)
+            targets_cfg = base / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "kube_repo": str(kube_repo),
+                        "targets": {
+                            "demo-staged": {
+                                "tag_strategy": "release_tag",
+                                "stages": [
+                                    {
+                                        "name": "bay",
+                                        "overlay": "demo-staged/overlays/bay",
+                                        "cluster": "bay",
+                                        "kustomization": "demo-staged",
+                                        "namespace": "demo-staged",
+                                        "images": ["demo-staged"],
+                                    }
+                                ],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            ledger = FactoryLedger(base / "state.db")
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=FakeHerdr(),
+                config_path=targets_cfg,
+                kube_repo_override=kube_repo,
+                poll_interval=0.0,
+            )
+            rel = watcher.track_release(repo, sha)
+            self.assertIsNotNone(rel)
+            assert rel is not None
+            self.assertEqual(rel.status, "post_merge_ci")
+            self.assertEqual(rel.deploy_mode, "manual")
+
 
 class TestStaleIdleAndDeliverDeadEnds(unittest.TestCase):
     def _init_repo(self, root: Path) -> None:

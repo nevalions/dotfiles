@@ -387,5 +387,99 @@ class TestCopyWorktreeIncludesRecursive(unittest.TestCase):
         self.assertTrue(any("node --test" in cmd for cmd in pol.validation_commands))
 
 
+class TestWorkflowPushCiDetection(unittest.TestCase):
+    def _make_repo_with_workflows(self, root: Path, files: dict[str, str]) -> Path:
+        _git_init(root)
+        wf_dir = root / ".forgejo" / "workflows"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        for name, content in files.items():
+            (wf_dir / name).write_text(content, encoding="utf-8")
+        return root
+
+    def test_pr_only_workflow_has_push_ci_false_even_with_job_push_option(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._make_repo_with_workflows(
+                Path(td) / "pr-only",
+                {
+                    "validate.yml": (
+                        "name: Validate\n"
+                        "on:\n"
+                        "  pull_request:\n"
+                        "    branches: [master]\n"
+                        "jobs:\n"
+                        "  build:\n"
+                        "    steps:\n"
+                        "      - uses: docker/build-push-action@v5\n"
+                        "        with:\n"
+                        "          push: true\n"
+                    )
+                },
+            )
+            pol = resolve_repo_policy(repo)
+            self.assertTrue(pol.has_ci)
+            self.assertFalse(pol.has_push_ci)
+            self.assertEqual(pol.delivery_style, "pr_ci")
+
+    def test_push_and_pr_workflows_detected_across_yaml_trigger_styles(self) -> None:
+        cases = (
+            ("inline_scalar", "on: push\n"),
+            ("inline_list", "on: [pull_request, push]\n"),
+            ("block_mapping", "on:\n  push:\n    branches: [main]\n  pull_request:\n"),
+            ("block_list", "on:\n  - pull_request\n  - push\n"),
+            ("zero_indent_list", "on:\n- push\n- pull_request\njobs:\n  test:\n    runs-on: ubuntu\n"),
+        )
+        for label, wf_body in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                repo = self._make_repo_with_workflows(Path(td) / label, {"ci.yml": wf_body})
+                pol = resolve_repo_policy(repo)
+                self.assertTrue(pol.has_ci)
+                self.assertTrue(pol.has_push_ci)
+
+    def test_schedule_and_dispatch_only_workflow_has_push_ci_false(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._make_repo_with_workflows(
+                Path(td) / "sched-only",
+                {
+                    "nightly.yml": (
+                        "name: Nightly\n"
+                        "on:\n"
+                        "  schedule:\n"
+                        "    - cron: '0 3 * * *'\n"
+                        "  workflow_dispatch:\n"
+                        "    inputs:\n"
+                        "      push:\n"
+                        "        type: boolean\n"
+                        "        default: false\n"
+                    )
+                },
+            )
+            pol = resolve_repo_policy(repo)
+            self.assertTrue(pol.has_ci)
+            self.assertFalse(pol.has_push_ci)
+            self.assertEqual(pol.delivery_style, "local_squash")
+
+    def test_split_pr_and_push_workflows_sets_has_push_ci_true(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._make_repo_with_workflows(
+                Path(td) / "split",
+                {
+                    "pr.yml": "name: PR\non: [pull_request]\n",
+                    "release.yml": "name: Release\non:\n  push:\n    tags: ['v*']\n",
+                },
+            )
+            pol = resolve_repo_policy(repo)
+            self.assertTrue(pol.has_ci)
+            self.assertTrue(pol.has_push_ci)
+            self.assertEqual(pol.delivery_style, "pr_ci")
+
+    def test_no_workflows_has_push_ci_false(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "empty"
+            _git_init(repo)
+            pol = resolve_repo_policy(repo)
+            self.assertFalse(pol.has_ci)
+            self.assertFalse(pol.has_push_ci)
+
+
 if __name__ == "__main__":
     unittest.main()
