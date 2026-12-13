@@ -688,6 +688,15 @@ test("decisions tab renders pending decisions, HELD status, native composer subm
   assert.match(out, /✓ direct/);
   assert.match(out, /Open CLI Session/);
 
+  // summarizeLanes excludes HELD from active/waiting and counts held separately, while sortAndFilterLanes keeps HELD visible in active filter.
+  const { sortAndFilterLanes, summarizeLanes } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
+  const sum = summarizeLanes(decSnap.lanes, null, nowSec);
+  assert.equal(sum.active, 1);
+  assert.equal(sum.held, 1);
+  assert.equal(sum.waiting, 0);
+  const filteredActive = sortAndFilterLanes(decSnap.lanes, { filter: "active", sort: "urgency", nowSec });
+  assert.equal(filteredActive.length, 2);
+
   // Typing while input is focused must NOT switch tabs.
   view.decisionInputFocused = true;
   view.onKey({ key: "0" }, cx);

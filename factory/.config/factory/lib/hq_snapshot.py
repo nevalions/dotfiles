@@ -28,6 +28,7 @@ from .dashboard import (
     collect_attention,
     describe_lane_status,
     is_lane_active,
+    is_lane_slot_active,
     lane_pane_statuses,
     summarize_event,
     summarize_lane_statuses,
@@ -91,7 +92,8 @@ def _lane_dict(
     now: float | None = None,
 ) -> dict[str, Any]:
     data = lane.to_dict()
-    data["active"] = is_lane_active(lane)
+    data["active"] = is_lane_slot_active(lane)
+    data["held"] = lane.status == "HELD"
     panes = lane_pane_statuses(lane, agent_statuses)
     data["panes"] = [{"role": role, "status": status} for role, status in panes]
     prog = progress.get(lane.lane_id)
@@ -493,6 +495,7 @@ def _kpis(
     stats_report: Mapping[str, Any] | None,
     *,
     active_lanes: int,
+    held_lanes: int = 0,
     max_lanes: int,
     status_counts: Mapping[str, int],
     open_alerts: int,
@@ -504,6 +507,7 @@ def _kpis(
     esc = summary.get("escalations") or {}
     return {
         "active_lanes": active_lanes,
+        "held_lanes": held_lanes,
         "max_lanes": max_lanes,
         "open_beads": int(status_counts.get("open", 0)),
         "in_progress_beads": int(status_counts.get("in_progress", 0)),
@@ -579,8 +583,9 @@ def build_hq_snapshot(
             attention_by_lane[item.target_id] = item.severity
 
     lane_rows = [_lane_dict(ln, progress=prog_map, agent_statuses=statuses, attention=attention_by_lane, now=ref_now) for ln in lanes]
-    lane_rows.sort(key=lambda d: (not d["active"], -(d.get("updated_at") or 0.0)))
+    lane_rows.sort(key=lambda d: (not (d["active"] or d["held"]), not d["active"], -(d.get("updated_at") or 0.0)))
     active_count = sum(1 for d in lane_rows if d["active"])
+    held_count = sum(1 for d in lane_rows if d["held"])
     lane_summary = summarize_lane_statuses(lanes, progress=prog_map, agent_statuses=statuses, now=ref_now)
     occupancy = dict(lane_summary.get("stage_occupancy") or {st: 0 for st in PIPELINE_STAGES})
 
@@ -605,7 +610,14 @@ def build_hq_snapshot(
         "since": since,
         "max_lanes": max_lanes,
         "ceo": {"blocked": bool(ceo_blocked), "detail": ceo_detail or ""},
-        "kpis": _kpis(stats_report, active_lanes=active_count, max_lanes=max_lanes, status_counts=status_counts, open_alerts=len(alerts)),
+        "kpis": _kpis(
+            stats_report,
+            active_lanes=active_count,
+            held_lanes=held_count,
+            max_lanes=max_lanes,
+            status_counts=status_counts,
+            open_alerts=len(alerts),
+        ),
         "attention": [_jsonable(a) for a in attention],
         "decisions": decisions_rows,
         "recent_decisions": recent_decisions_rows,
@@ -727,7 +739,7 @@ def collect_hq_snapshot(
         if prog is not None:
             progress[ln.lane_id] = prog
 
-    local_active_lanes = sum(1 for ln in lanes if is_lane_active(ln))
+    local_active_lanes = sum(1 for ln in lanes if is_lane_slot_active(ln))
     fleet_hosts: list[dict[str, Any]] = []
     fleet_snaps: list[RemoteHostSnapshot] = []
     remote_lanes: list[LaneRecord] = []

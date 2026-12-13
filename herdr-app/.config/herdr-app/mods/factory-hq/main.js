@@ -229,14 +229,19 @@ export function laneStatusMeta(lane, c, nowSec = Date.now() / 1000) {
 
 export function summarizeLanes(lanes, c, nowSec = Date.now() / 1000) {
   const stage_occupancy = Object.fromEntries(STAGES.map((st) => [st, 0]));
-  const out = { total: lanes.length, active: 0, attention: 0, waiting: 0, working: 0, idle: 0, ready: 0, done: 0, stage_occupancy };
+  const out = { total: lanes.length, active: 0, held: 0, attention: 0, waiting: 0, working: 0, idle: 0, ready: 0, done: 0, stage_occupancy };
   for (const l of lanes) {
-    const active = Boolean(l?.active ?? !LANE_TERMINAL.has(String(l?.status ?? "").toUpperCase()));
-    if (active) {
+    const raw = String(l?.status ?? "").toUpperCase();
+    const isHeld = Boolean(l?.held) || raw === "HELD";
+    const active = !isHeld && Boolean(l?.active ?? !LANE_TERMINAL.has(raw));
+    if (isHeld) {
+      out.held += 1;
+    } else if (active) {
       out.active += 1;
       if (l?.stage in stage_occupancy) stage_occupancy[l.stage] += 1;
     }
     const meta = laneStatusMeta(l, c, nowSec);
+    if (meta.code === "held") continue;
     if (meta.bucket === "attention") out.attention += 1;
     else if (meta.bucket === "waiting") out.waiting += 1;
     else if (meta.bucket === "running") {
@@ -256,13 +261,16 @@ export function sortAndFilterLanes(lanes, { filter = "active", sort = "urgency",
   const withMeta = [];
   for (const l of lanes) {
     if (repo && l.repo_name !== repo) continue;
+    const raw = String(l?.status ?? "").toUpperCase();
+    const isHeld = Boolean(l?.held) || raw === "HELD";
     const meta = laneStatusMeta(l, c, nowSec);
-    const active = Boolean(l?.active ?? !LANE_TERMINAL.has(String(l?.status ?? "").toUpperCase()));
-    if (f === "active" && !active) continue;
+    const active = !isHeld && Boolean(l?.active ?? !LANE_TERMINAL.has(raw));
+    const open = active || isHeld;
+    if (f === "active" && !open) continue;
     if (f === "attention" && meta.bucket !== "attention") continue;
     if (f === "running" && meta.bucket !== "running") continue;
     if (f === "done" && meta.bucket !== "done") continue;
-    withMeta.push({ l, meta, active });
+    withMeta.push({ l, meta, active: open });
   }
   withMeta.sort((a, b) => {
     if (s === "updated") {
@@ -963,7 +971,7 @@ export default class FactoryHq extends View {
           .child(
             v_flex()
               .child(div().text_size(14).font_semibold().child("Factory HQ"))
-              .child(div().text_size(10).text_color(t.dim).child(d ? `${num(d.kpis?.active_lanes)}/${num(d.kpis?.max_lanes, 4)} lanes · ${num(d.kpis?.open_beads)} open beads` : "factory-ctl hq-snapshot")),
+              .child(div().text_size(10).text_color(t.dim).child(d ? `${num(d.kpis?.active_lanes)}/${num(d.kpis?.max_lanes, 4)} lanes${num(d.kpis?.held_lanes) > 0 ? ` · ${num(d.kpis?.held_lanes)} held` : ""} · ${num(d.kpis?.open_beads)} open beads` : "factory-ctl hq-snapshot")),
           ),
       )
       .child(
@@ -1091,7 +1099,7 @@ export default class FactoryHq extends View {
     return h_flex()
       .flex_wrap()
       .gap(8)
-      .child(tile(t, "Active", `${num(k.active_lanes)}/${num(k.max_lanes, 4)}`, { tone: k.active_lanes ? c.working : undefined, sub: "lanes running" }))
+      .child(tile(t, "Active", `${num(k.active_lanes)}/${num(k.max_lanes, 4)}`, { tone: k.active_lanes ? c.working : undefined, sub: num(k.held_lanes) > 0 ? `${num(k.held_lanes)} held` : "lanes running" }))
       .child(tile(t, "Beads", num(k.open_beads), { sub: `${num(k.in_progress_beads)} wip · ${num(k.blocked_beads)} blocked` }))
       .child(tile(t, "Done", `${num(k.completed_lanes)}/${num(k.total_lanes)}`, { sub: pct(k.completion_rate) }))
       .child(tile(t, "1st pass", pct(fp), { tone: fpTone, sub: `avg repairs ${k.avg_repair_rounds === null || k.avg_repair_rounds === undefined ? "n/a" : num(k.avg_repair_rounds).toFixed(1)}` }))
@@ -1546,7 +1554,9 @@ export default class FactoryHq extends View {
   pipeline(t, c) {
     const d = this.data;
     const occ = d.pipeline?.occupancy ?? {};
-    const active = (d.lanes ?? []).filter((l) => l.active);
+    const active = (d.lanes ?? []).filter((l) => l.active && !l.held && String(l.status ?? "").toUpperCase() !== "HELD");
+    const held = (d.lanes ?? []).filter((l) => l.held || String(l.status ?? "").toUpperCase() === "HELD");
+    const visible = [...active, ...held];
     return v_flex()
       .gap(10)
       .child(
@@ -1569,15 +1579,15 @@ export default class FactoryHq extends View {
           ),
       )
       .child(
-        active.length
-          ? v_flex().gap(4).children(active.map((l) => this.laneRow(t, c, l, { compact: true })))
+        visible.length
+          ? v_flex().gap(4).children(visible.map((l) => this.laneRow(t, c, l, { compact: true })))
           : empty(t, "Idle — no lanes running; the CEO pane spawns new work."),
       );
   }
 
   nextUp(t, c, limit) {
     const d = this.data;
-    const busy = new Set((d.lanes ?? []).filter((l) => l.active).map((l) => `${l.repo_name}:${l.issue_id}`));
+    const busy = new Set((d.lanes ?? []).filter((l) => l.active || l.held || String(l.status ?? "").toUpperCase() === "HELD").map((l) => `${l.repo_name}:${l.issue_id}`));
     const ready = (d.beads?.issues ?? [])
       .filter((i) => i.status === "open" && !busy.has(`${i.repo}:${i.id}`))
       .sort((a, b) => num(a.priority, 2) - num(b.priority, 2) || String(b.created_at).localeCompare(String(a.created_at)))
@@ -1616,13 +1626,15 @@ export default class FactoryHq extends View {
           const name = h.machine || h.host_name || "?";
           const ok = Boolean(h.ok);
           const active = num(h.active_lanes);
+          const held = num(h.held_lanes);
           const issues = num(h.open_alerts) + num(h.blocked_lanes);
           const tone = !ok ? c.warn : issues > 0 ? c.alert : active > 0 ? c.working : c.ok;
+          const heldBit = held > 0 ? ` · ⏸${held}` : "";
           const label = !ok
             ? `${name} (${h.state || "offline"})`
             : issues > 0
-              ? `▲ ${name} · ${active}L · ${issues}!`
-              : `● ${name} · ${active}L`;
+              ? `▲ ${name} · ${active}L${heldBit} · ${issues}!`
+              : `● ${name} · ${active}L${heldBit}`;
           return pill(label, tone);
         }),
       );
@@ -1646,7 +1658,7 @@ export default class FactoryHq extends View {
               .flex_1()
               .min_w(0)
               .gap(14)
-              .child(card(t, { title: "Pipeline", accent: c.working, right: div().text_size(11).text_color(t.dim).child(`${(d.lanes ?? []).filter((l) => l.active).length} active`), body: this.pipeline(t, c) }))
+              .child(card(t, { title: "Pipeline", accent: c.working, right: div().text_size(11).text_color(t.dim).child((() => { const a = (d.lanes ?? []).filter((l) => l.active && !l.held && String(l.status ?? "").toUpperCase() !== "HELD").length; const h = (d.lanes ?? []).filter((l) => l.held || String(l.status ?? "").toUpperCase() === "HELD").length; return h > 0 ? `${a} active · ${h} held` : `${a} active`; })()), body: this.pipeline(t, c) }))
               .child(card(t, { title: "Next up", accent: c.info, body: this.nextUp(t, c, 8) })),
           )
           .child(
@@ -2077,7 +2089,7 @@ export default class FactoryHq extends View {
     const occ = summary.stage_occupancy;
     const closedCount = Math.max(0, summary.done - summary.ready);
     const filterCounts = {
-      active: summary.active,
+      active: summary.active + summary.held,
       attention: summary.attention,
       running: summary.working + summary.idle,
       done: summary.done,
@@ -2092,6 +2104,7 @@ export default class FactoryHq extends View {
           .flex_wrap()
           .items_center()
           .child(pill(`${summary.active}/${maxLanes} active`, summary.active >= maxLanes ? c.warn : c.info))
+          .when(summary.held > 0, (el) => el.child(pill(`⏸ ${summary.held} held`, c.warn)))
           .child(this.chip(t, "lane-sum-attn", `▲ ${summary.attention} attention`, this.lanesFilter === "attention", () => (this.lanesFilter = this.lanesFilter === "attention" ? "active" : "attention")))
           .child(pill(`⏱ ${summary.waiting} waiting`, summary.waiting > 0 ? c.warn : t.dim))
           .child(this.chip(t, "lane-sum-work", `● ${summary.working} working`, this.lanesFilter === "running", () => (this.lanesFilter = this.lanesFilter === "running" ? "active" : "running")))
@@ -2110,7 +2123,7 @@ export default class FactoryHq extends View {
           .flex_wrap()
           .items_center()
           .children(STAGES.map((st) => pill(`${STAGE_SHORT[st] ?? st} ${occ[st] ?? 0}`, (occ[st] ?? 0) > 0 ? c.info : t.dim)))
-          .when(fleet.length > 0, (el) => el.child(div().flex_1()).children(fleet.map((h) => pill(`${h.machine || h.host_name || "?"}:${num(h.active_lanes)}L`, h.ok ? c.ok : c.alert)))),
+          .when(fleet.length > 0, (el) => el.child(div().flex_1()).children(fleet.map((h) => pill(`${h.machine || h.host_name || "?"}:${num(h.active_lanes)}L${num(h.held_lanes) > 0 ? ` ⏸${num(h.held_lanes)}` : ""}`, h.ok ? c.ok : c.alert)))),
       )
       .child(
         h_flex()

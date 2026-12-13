@@ -2218,6 +2218,226 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertFalse(ok_main_nff)
         self.assertEqual(reason_main_nff, "non_fast_forward")
 
+    def test_held_lanes_excluded_from_active_counters_close_workspaces_and_enforce_held_cap(self) -> None:
+        from lib.dashboard import summarize_lane_statuses
+        from lib.fleet import FleetConfig, RemoteHostSnapshot, format_fleet_status_text, resolve_max_held_lanes
+        from lib.hq_snapshot import build_hq_snapshot
+        from lib.ledger import LaneRecord
+        from lib.proactive import ProactiveCandidate, ProactiveConfig, evaluate_proactive_tick
+
+        repo = self.tmp_path / "held-cap-repo"
+        wt_dir = self.tmp_path / "held-cap-wt"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "held-cap.db")
+        herdr = HerdrClient(dry_run=True)
+        closed_ws: list[str] = []
+
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            max_lanes=2,
+            max_held_lanes=2,
+            dry_run=True,
+        )
+
+        # Spawn 2 lanes and assign mock workspace/pane handles + wiki lock.
+        l1 = ctl.spawn(repo, "hc-1", title="Held lane 1", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        l2 = ctl.spawn(repo, "hc-2", title="Held lane 2", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        ledger.update_lane(l1.lane_id, workspace_id="ws-hc1", brain_pane="p-b1", build_pane="p-u1")
+        ledger.update_lane(l2.lane_id, workspace_id="ws-hc2", brain_pane="p-b2", build_pane="p-u2")
+        ledger.acquire_lock("wiki", l1.lane_id)
+
+        with mock.patch.object(herdr, "workspace_close", side_effect=lambda ws: closed_ws.append(ws)):
+            held1 = ctl.hold_lane(l1.lane_id, reason="Awaiting decision 1")
+            self.assertEqual(held1.status, "HELD")
+            self.assertIsNone(held1.workspace_id)
+            self.assertIsNone(held1.brain_pane)
+            self.assertIsNone(held1.build_pane)
+            self.assertTrue(Path(held1.worktree_path).exists())
+            self.assertEqual(closed_ws, ["ws-hc1"])
+            self.assertIsNone(ledger.lock_status("wiki"))
+
+            # close_workspace=False keeps workspace open and is respected by auto-reap.
+            held2 = ctl.hold_lane(l2.lane_id, reason="Awaiting decision 2", close_workspace=False)
+            self.assertEqual(held2.status, "HELD")
+            self.assertEqual(held2.workspace_id, "ws-hc2")
+            self.assertTrue((held2.pipeline_meta or {}).get("hold", {}).get("keep_workspace"))
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(l2.lane_id).workspace_id, "ws-hc2")
+
+            # Legacy HELD lane without keep_workspace gets its idle workspace auto-closed on tick.
+            meta2 = dict(ledger.get_lane(l2.lane_id).pipeline_meta or {})
+            meta2["hold"]["keep_workspace"] = False
+            ledger.update_lane(l2.lane_id, pipeline_meta=meta2)
+            ctl.process_all()
+            reaped = ledger.get_lane(l2.lane_id)
+            self.assertIsNone(reaped.workspace_id)
+            self.assertIsNone(reaped.brain_pane)
+            self.assertTrue(Path(reaped.worktree_path).exists())
+            self.assertEqual(closed_ws, ["ws-hc1", "ws-hc2"])
+
+        # Held lane cap (2/2) blocks new spawns even though active_lane_count() == 0!
+        self.assertEqual(ledger.active_lane_count(), 0)
+        self.assertEqual(ledger.held_lane_count(), 2)
+        with self.assertRaises(RuntimeError) as ctx:
+            ctl.spawn(repo, "hc-3", title="Blocked by held cap", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        self.assertIn("Held lane cap reached (2/2", str(ctx.exception))
+
+        # Unholding emits workspace_closed hint and frees a held slot; resuming a HELD lane directly clears hold meta.
+        unheld1 = ctl.unhold_lane(l1.lane_id, reason="operator_answered", wake_ceo=False)
+        self.assertEqual(unheld1.status, "NEEDS_CEO")
+        self.assertEqual(ledger.held_lane_count(), 1)
+        self.assertEqual(ledger.active_lane_count(), 1)
+
+        # Counters across fleet status, summarize_lane_statuses, hq_snapshot, and status_text exclude HELD from active.
+        lanes_now = ledger.list_lanes(active_only=False)
+        summary = summarize_lane_statuses(lanes_now)
+        self.assertEqual(summary["active"], 1)
+        self.assertEqual(summary["held"], 1)
+        self.assertEqual(summary["waiting"], 1)  # only NEEDS_CEO, NOT double-counted with HELD
+
+        remote_snap = RemoteHostSnapshot(
+            machine="archlinux",
+            state="connected",
+            ok=True,
+            role="worker",
+            max_lanes=3,
+            max_held_lanes=3,
+            lanes=[
+                LaneRecord(
+                    lane_id="archlinux:demo-r1",
+                    issue_id="r1",
+                    repo_root="/tmp/r",
+                    repo_name="demo",
+                    worktree_path="/tmp/r-wt",
+                    branch="factory/r1",
+                    base_branch="main",
+                    base_sha="0" * 40,
+                    delivery_mode="push",
+                    delivery_style="direct_main",
+                    lane_count=2,
+                    builder_model="m",
+                    workspace_id=None,
+                    orch_pane=None,
+                    brain_pane=None,
+                    build_pane=None,
+                    pi_run_id=None,
+                    stage="plan",
+                    status="RUN",
+                    repair_rounds=0,
+                    finding_counts={},
+                    ceo_wakes=0,
+                    human_escalations=0,
+                    jev_overrides=0,
+                    first_pass_accept=None,
+                    last_candidate_sha=None,
+                    last_ceo_wake_key=None,
+                    blocker_summary=None,
+                    created_at=time.time(),
+                    updated_at=time.time(),
+                    completed_at=None,
+                    machine="archlinux",
+                ),
+                LaneRecord(
+                    lane_id="archlinux:demo-h1",
+                    issue_id="h1",
+                    repo_root="/tmp/r",
+                    repo_name="demo",
+                    worktree_path="/tmp/r-wt2",
+                    branch="factory/h1",
+                    base_branch="main",
+                    base_sha="0" * 40,
+                    delivery_mode="push",
+                    delivery_style="direct_main",
+                    lane_count=2,
+                    builder_model="m",
+                    workspace_id=None,
+                    orch_pane=None,
+                    brain_pane=None,
+                    build_pane=None,
+                    pi_run_id=None,
+                    stage="plan",
+                    status="HELD",
+                    repair_rounds=0,
+                    finding_counts={},
+                    ceo_wakes=0,
+                    human_escalations=0,
+                    jev_overrides=0,
+                    first_pass_accept=None,
+                    last_candidate_sha=None,
+                    last_ceo_wake_key=None,
+                    blocker_summary="Held: waiting",
+                    created_at=time.time(),
+                    updated_at=time.time(),
+                    completed_at=None,
+                    machine="archlinux",
+                ),
+            ],
+        )
+        fleet_txt = format_fleet_status_text("bay-claw", "master", lanes_now, [], [remote_snap], local_max_lanes=2)
+        self.assertIn("1/2", fleet_txt)
+        self.assertIn("1 held", fleet_txt)
+        self.assertIn("1/3", fleet_txt)
+        self.assertNotIn("2/2", fleet_txt)
+
+        hq_snap = build_hq_snapshot(
+            beads_snapshot={"repos_scanned": 0, "repos_with_beads": 0, "issues": [], "status_counts": {}, "errors": {}},
+            lanes=lanes_now,
+            releases=[],
+            events=[],
+            alerts=[],
+            stats_report=None,
+            max_lanes=2,
+        )
+        self.assertEqual(hq_snap["kpis"]["active_lanes"], 1)
+        self.assertEqual(hq_snap["kpis"]["held_lanes"], 1)
+        by_id = {ln["lane_id"]: ln for ln in hq_snap["lanes"]}
+        self.assertTrue(by_id[l1.lane_id]["active"])
+        self.assertFalse(by_id[l1.lane_id]["held"])
+        self.assertFalse(by_id[l2.lane_id]["active"])
+        self.assertTrue(by_id[l2.lane_id]["held"])
+
+        status_txt = ctl.render_board()
+        self.assertIn("(1/2 active, 1 held)", status_txt)
+
+        # Proactive respects per-host held_lanes cap: skips capped master, still routes to worker below cap.
+        cand = ProactiveCandidate(
+            issue_id="new-1",
+            title="Auto task",
+            priority=1,
+            status="open",
+            repo="held-cap-repo",
+            repo_path=str(repo),
+            labels=("auto-factory",),
+        )
+        cfg = ProactiveConfig(
+            enabled=True,
+            mode="propose_and_labeled",
+            max_auto_lanes=3,
+            master_spawn_policy="always",
+            master_max_auto_lanes=2,
+            worker_max_auto_lanes=1,
+            preferred_worker="archlinux",
+        )
+        plan_blocked_local = evaluate_proactive_tick(
+            cfg,
+            candidates=[cand],
+            lanes=[ledger.get_lane(l2.lane_id)],
+            fleet_role="master",
+            online_workers=(),
+            local_max_held_lanes=1,
+        )
+        self.assertEqual(plan_blocked_local.spawn_actions, ())
+        self.assertEqual(plan_blocked_local.held_lanes, 1)
+        self.assertTrue(any("held_lanes_cap_reached" in str(s.get("reasons")) for s in plan_blocked_local.skipped_incapable))
+
+        # resolve_max_held_lanes defaults to max(2, max_lanes) and supports 0 to disable.
+        self.assertEqual(resolve_max_held_lanes(None, fleet_config=FleetConfig(max_lanes=2), max_lanes=2, env={}), 2)
+        self.assertEqual(resolve_max_held_lanes(None, fleet_config=FleetConfig(max_lanes=1), max_lanes=1, env={}), 2)
+        self.assertEqual(resolve_max_held_lanes(None, fleet_config=FleetConfig(max_lanes=4), max_lanes=4, env={}), 4)
+        self.assertIsNone(resolve_max_held_lanes(0, fleet_config=FleetConfig(max_lanes=2), max_lanes=2, env={}))
+
 
 if __name__ == "__main__":
     unittest.main()

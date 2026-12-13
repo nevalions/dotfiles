@@ -50,6 +50,7 @@ from .dashboard import (
     describe_lane_status,
     filter_and_sort_lanes,
     is_lane_active,
+    is_lane_slot_active,
     lane_pane_statuses,
     summarize_blocked_pane_output,
     summarize_lane_statuses,
@@ -65,6 +66,7 @@ from .fleet import (
     relay_ceo_packet_to_master,
     relay_wiki_delta_to_master,
     resolve_fleet_max_lanes,
+    resolve_max_held_lanes,
     resolve_max_lanes,
     run_remote_factory_json,
     split_machine_key,
@@ -1057,6 +1059,7 @@ class FactoryController:
         pi_team: PiTeamRunAdapter | None = None,
         prompts_dir: Path | None = None,
         max_lanes: int | None = None,
+        max_held_lanes: int | None = None,
         dry_run: bool = False,
         cleanup_auditor: Callable[..., dict[str, Any]] | None = None,
         experiments_config_path: Path | None = None,
@@ -1080,8 +1083,14 @@ class FactoryController:
         self.ci_log_collector = ci_log_collector
         self._explicit_fleet_config = fleet_config
         self._explicit_max_lanes = max_lanes
+        self._explicit_max_held_lanes = max_held_lanes
         self.fleet_config = fleet_config or load_fleet_config()
         self.max_lanes = resolve_max_lanes(max_lanes, fleet_config=self.fleet_config)
+        self.max_held_lanes = resolve_max_held_lanes(
+            max_held_lanes,
+            fleet_config=self.fleet_config,
+            max_lanes=self.max_lanes,
+        )
         self._explicit_proactive_config = proactive_config
         self.proactive_config = proactive_config or load_proactive_config()
         self._explicit_kube_watch_config = kube_watch_config
@@ -2538,6 +2547,8 @@ class FactoryController:
         self.fleet_config = cfg
         if self._explicit_max_lanes is None:
             self.max_lanes = resolve_max_lanes(None, fleet_config=cfg)
+        if self._explicit_max_held_lanes is None:
+            self.max_held_lanes = resolve_max_held_lanes(None, fleet_config=cfg, max_lanes=self.max_lanes)
         return cfg
 
     def _persist_master_fleet_discovery(self, snapshots: Sequence[RemoteHostSnapshot] = ()) -> bool:
@@ -2705,6 +2716,15 @@ class FactoryController:
 
             repo_cap_fn = _repo_cap
 
+        worker_max_held: dict[str, int | None] = {}
+        for snap in remote_snaps:
+            if not snap.ok or snap.role != "worker":
+                continue
+            if snap.max_held_lanes is not None:
+                worker_max_held[snap.machine] = snap.max_held_lanes
+            elif snap.max_lanes is not None and snap.max_lanes > 0:
+                worker_max_held[snap.machine] = max(2, int(snap.max_lanes))
+
         plan = evaluate_proactive_tick(
             cfg,
             candidates=candidates,
@@ -2719,6 +2739,8 @@ class FactoryController:
             repo_capability_fn=repo_cap_fn,
             local_issue_paths=local_issue_paths,
             worker_issue_paths=worker_issue_paths,
+            local_max_held_lanes=self.max_held_lanes,
+            worker_max_held_lanes=worker_max_held,
         )
 
         def _spawn_local(repo_path: str, issue_id: str) -> dict[str, Any]:
@@ -3048,6 +3070,13 @@ class FactoryController:
             raise RuntimeError(
                 f"Concurrency cap reached ({self.max_lanes} active lanes). Drain or finish a lane first."
             )
+        if self.max_held_lanes is not None:
+            held_now = self.ledger.held_lane_count()
+            if held_now >= self.max_held_lanes:
+                raise RuntimeError(
+                    f"Held lane cap reached ({held_now}/{self.max_held_lanes} held lanes). "
+                    "Resolve, resume, or cancel a held lane first."
+                )
 
         policy = resolve_repo_policy(repo_path)
         repo_root = Path(policy.repo_root)
@@ -3762,6 +3791,10 @@ class FactoryController:
                             resume_updates["pipeline_meta"] = meta
                     else:
                         cleaned_meta, meta_changed = _clear_startup_pending_meta(lane.pipeline_meta)
+                        if isinstance(cleaned_meta, dict) and "hold" in cleaned_meta:
+                            cleaned_meta = dict(cleaned_meta)
+                            cleaned_meta.pop("hold", None)
+                            meta_changed = True
                         if meta_changed:
                             resume_updates["pipeline_meta"] = cleaned_meta
                         if lane.failure_category == "startup_blocked":
@@ -3772,10 +3805,14 @@ class FactoryController:
             nudge_target, nudge_text = self._resume_nudge(lane)
             if not startup_blocked and nudge_target and lane.status not in ("DONE", "CLEANED"):
                 clear_updates: dict[str, Any] = {}
-                if lane.status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "WAIT_WIKI_LOCK", "AWAIT_INTAKE"):
+                if lane.status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "WAIT_WIKI_LOCK", "AWAIT_INTAKE", "HELD"):
                     clear_updates["status"] = "RUN"
                     clear_updates["blocker_summary"] = None
                 cleaned_meta, meta_changed = _clear_startup_pending_meta(lane.pipeline_meta)
+                if isinstance(cleaned_meta, dict) and "hold" in cleaned_meta:
+                    cleaned_meta = dict(cleaned_meta)
+                    cleaned_meta.pop("hold", None)
+                    meta_changed = True
                 if meta_changed:
                     clear_updates["pipeline_meta"] = cleaned_meta
                 if lane.failure_category == "startup_blocked":
@@ -9054,6 +9091,34 @@ class FactoryController:
             pass
         return updated
 
+    def _close_held_lane_workspace(
+        self,
+        lane: LaneRecord,
+        *,
+        meta: dict[str, Any],
+    ) -> tuple[bool, dict[str, Any]]:
+        """Close idle Herdr workspace/panes for a HELD lane while preserving its git worktree and sessions."""
+        self._collect_lane_tokens_best_effort(lane)
+        sessions = dict(meta.get("sessions")) if isinstance(meta.get("sessions"), dict) else {}
+        if not self.dry_run:
+            for role, pid in (("orch", lane.orch_pane), ("brain", lane.brain_pane), ("build", lane.build_pane)):
+                if pid and not sessions.get(role):
+                    sid = self._pane_session_label(pid)
+                    if sid:
+                        sessions[role] = sid
+        if sessions:
+            meta = dict(meta)
+            meta["sessions"] = sessions
+        self.ledger.release_lock("wiki", lane.lane_id)
+        workspace_closed = False
+        if lane.workspace_id:
+            try:
+                self.herdr.workspace_close(lane.workspace_id)
+                workspace_closed = True
+            except Exception:
+                workspace_closed = False
+        return workspace_closed, meta
+
     def hold_lane(
         self,
         target: str,
@@ -9062,8 +9127,9 @@ class FactoryController:
         wait_on_lane: str | None = None,
         wait_on_alert: str | None = None,
         hold_hours: float | None = None,
+        close_workspace: bool = True,
     ) -> LaneRecord:
-        """Park a lane in HELD status so it is not replayed on CEO rotations and frees active capacity."""
+        """Park a lane in HELD status, closing idle Herdr panes while preserving its worktree and session IDs."""
         lane = self.find_lane(target) or self.ledger.get_lane(target)
         if lane is None:
             raise KeyError(f"Unknown lane: {target}")
@@ -9071,11 +9137,16 @@ class FactoryController:
             raise RuntimeError(f"Cannot hold terminal lane {lane.lane_id} (status={lane.status})")
         now = time.time()
         meta = dict(lane.pipeline_meta or {})
+        workspace_closed = False
+        if close_workspace:
+            workspace_closed, meta = self._close_held_lane_workspace(lane, meta=meta)
         hold_info: dict[str, Any] = {
             "reason": reason,
             "held_at": now,
             "prev_status": lane.status,
             "held_wake_key": lane.last_ceo_wake_key or "",
+            "workspace_closed": workspace_closed,
+            "keep_workspace": not close_workspace,
         }
         if wait_on_lane and str(wait_on_lane).strip():
             hold_info["wait_on_lane"] = str(wait_on_lane).strip()
@@ -9089,12 +9160,17 @@ class FactoryController:
             summary += f" (waiting on {hold_info['wait_on_lane']})"
         elif hold_info.get("wait_on_alert"):
             summary += f" (waiting on {hold_info['wait_on_alert']})"
-        updated = self.ledger.update_lane(
-            lane.lane_id,
-            status="HELD",
-            blocker_summary=summary[:200],
-            pipeline_meta=meta,
-        )
+        update_fields: dict[str, Any] = {
+            "status": "HELD",
+            "blocker_summary": summary[:200],
+            "pipeline_meta": meta,
+        }
+        if workspace_closed:
+            update_fields["workspace_id"] = None
+            update_fields["orch_pane"] = None
+            update_fields["brain_pane"] = None
+            update_fields["build_pane"] = None
+        updated = self.ledger.update_lane(lane.lane_id, **update_fields)
         self._drop_ceo_inbox_lane(updated.lane_id)
         self.ledger.record_event("lane_held", {"lane_id": updated.lane_id, **hold_info}, lane_id=updated.lane_id)
         try:
@@ -9140,6 +9216,9 @@ class FactoryController:
                 "blocker_path": str(fdir / "blocker.json"),
                 "needs_human": False,
             }
+            if not updated.workspace_id:
+                pkt["workspace_closed"] = True
+                pkt["resume_hint"] = f"Run factory-ctl resume {updated.lane_id} to reopen workspace and panes."
             blocker_inline = self._compact_blocker_inline(read_json(fdir / "blocker.json"))
             if blocker_inline:
                 pkt["blocker"] = blocker_inline
@@ -9154,44 +9233,63 @@ class FactoryController:
     def _maybe_auto_unhold_lane(self, lane: LaneRecord) -> LaneRecord:
         if lane.status != "HELD":
             return lane
-        meta = lane.pipeline_meta if isinstance(lane.pipeline_meta, dict) else {}
-        hold_info = meta.get("hold") if isinstance(meta.get("hold"), dict) else {}
-        if not hold_info:
-            return lane
+        meta = dict(lane.pipeline_meta) if isinstance(lane.pipeline_meta, dict) else {}
+        hold_info = dict(meta.get("hold")) if isinstance(meta.get("hold"), dict) else {}
         now = time.time()
         trigger: str | None = None
-        wait_lane_ref = str(hold_info.get("wait_on_lane") or "").strip()
-        if wait_lane_ref:
-            dep = self.ledger.get_lane(wait_lane_ref) or self.find_lane(wait_lane_ref)
-            if dep is None:
-                for snap in self._fleet_snapshots:
-                    if not snap.ok:
-                        continue
-                    for rlane in snap.lanes:
-                        _, raw_id = split_machine_key(rlane.lane_id)
-                        if wait_lane_ref in (rlane.lane_id, raw_id, rlane.issue_id):
-                            dep = rlane
+        if hold_info:
+            wait_lane_ref = str(hold_info.get("wait_on_lane") or "").strip()
+            if wait_lane_ref:
+                dep = self.ledger.get_lane(wait_lane_ref) or self.find_lane(wait_lane_ref)
+                if dep is None:
+                    for snap in self._fleet_snapshots:
+                        if not snap.ok:
+                            continue
+                        for rlane in snap.lanes:
+                            _, raw_id = split_machine_key(rlane.lane_id)
+                            if wait_lane_ref in (rlane.lane_id, raw_id, rlane.issue_id):
+                                dep = rlane
+                                break
+                        if dep is not None:
                             break
-                    if dep is not None:
-                        break
-            if dep is not None and dep.status in ("DONE", "CLEANED", "CANCELLED"):
-                trigger = f"prereq_lane:{wait_lane_ref}:{dep.status}"
-        if trigger is None:
-            wait_alert_ref = str(hold_info.get("wait_on_alert") or "").strip()
-            if wait_alert_ref:
-                all_alerts = self.ledger.list_alerts(open_only=False)
-                for al in all_alerts:
-                    if al.alert_id == wait_alert_ref or al.dedupe_key == wait_alert_ref:
-                        if al.status != "open":
-                            trigger = f"alert_resolved:{wait_alert_ref}"
-                        break
-        if trigger is None:
-            hold_until = hold_info.get("hold_until")
-            if isinstance(hold_until, (int, float)) and hold_until > 0 and now >= float(hold_until):
-                trigger = "hold_expired"
-        if trigger is None:
-            return lane
-        return self.unhold_lane(lane.lane_id, reason=trigger, wake_ceo=True)
+                if dep is not None and dep.status in ("DONE", "CLEANED", "CANCELLED"):
+                    trigger = f"prereq_lane:{wait_lane_ref}:{dep.status}"
+            if trigger is None:
+                wait_alert_ref = str(hold_info.get("wait_on_alert") or "").strip()
+                if wait_alert_ref:
+                    all_alerts = self.ledger.list_alerts(open_only=False)
+                    for al in all_alerts:
+                        if al.alert_id == wait_alert_ref or al.dedupe_key == wait_alert_ref:
+                            if al.status != "open":
+                                trigger = f"alert_resolved:{wait_alert_ref}"
+                            break
+            if trigger is None:
+                hold_until = hold_info.get("hold_until")
+                if isinstance(hold_until, (int, float)) and hold_until > 0 and now >= float(hold_until):
+                    trigger = "hold_expired"
+        if trigger is not None:
+            return self.unhold_lane(lane.lane_id, reason=trigger, wake_ceo=True)
+        if lane.workspace_id and not hold_info.get("keep_workspace"):
+            closed, next_meta = self._close_held_lane_workspace(lane, meta=meta)
+            if closed:
+                next_hold = dict(next_meta.get("hold")) if isinstance(next_meta.get("hold"), dict) else dict(hold_info)
+                next_hold["workspace_closed"] = True
+                next_meta["hold"] = next_hold
+                updated = self.ledger.update_lane(
+                    lane.lane_id,
+                    workspace_id=None,
+                    orch_pane=None,
+                    brain_pane=None,
+                    build_pane=None,
+                    pipeline_meta=next_meta,
+                )
+                self.ledger.record_event(
+                    "lane_held_workspace_closed",
+                    {"lane_id": updated.lane_id, "previous_workspace_id": lane.workspace_id},
+                    lane_id=updated.lane_id,
+                )
+                return updated
+        return lane
 
     def _collect_undelivered_human_decisions(self, *, since_seconds: float = 86_400.0) -> list[dict[str, Any]]:
         since = time.time() - max(60.0, float(since_seconds))
@@ -9820,7 +9918,7 @@ class FactoryController:
                     prog = None
                 if prog is not None:
                     progress_map[ln.lane_id] = prog
-        local_active = sum(1 for ln in local_lanes if is_lane_active(ln))
+        local_active = sum(1 for ln in local_lanes if is_lane_slot_active(ln))
         all_lanes = [*local_lanes, *remote_lanes]
         summary = summarize_lane_statuses(
             all_lanes,
@@ -9837,6 +9935,7 @@ class FactoryController:
             now=now,
         )
         active_count = summary["active"]
+        held_count = summary["held"]
         wiki_lock = self.ledger.lock_status("wiki")
         kpis_line = render_compact_kpis(
             compute_stats(
@@ -9852,14 +9951,16 @@ class FactoryController:
             is_master=self.fleet_config.is_master(),
             local_active_lanes=local_active,
         )
-        header_title = f"=== WORKDAY AGENT FACTORY ({active_count}/{display_max_lanes} active) ==="
+        held_suffix = f", {held_count} held" if held_count else ""
+        header_title = f"=== WORKDAY AGENT FACTORY ({active_count}/{display_max_lanes} active{held_suffix}) ==="
         honcho_label = (
             "ok"
             if (has_honcho_plugin() and has_honcho_api_key())
             else ("MISSING PLUGIN" if not has_honcho_plugin() else "MISSING KEY")
         )
+        held_stat = f" ⏸{held_count}" if held_count else ""
         lock_line = (
-            f"▲{summary['attention']} ⏱{summary['waiting']} ●{summary['working']} ○{summary['idle']} ✓{summary['ready']} | "
+            f"▲{summary['attention']} ⏱{summary['waiting']}{held_stat} ●{summary['working']} ○{summary['idle']} ✓{summary['ready']} | "
             f"Wiki: {wiki_lock['holder'] if wiki_lock else 'free'} | "
             f"Honcho: {honcho_label} | "
             f"Jev: {', '.join(k for k, v in self.jev.active_gates.items() if v) or 'none'}"
@@ -9870,12 +9971,13 @@ class FactoryController:
             fleet_bits: list[str] = []
             for snap in self._fleet_snapshots:
                 s = snap.summary_dict()
+                hld_bit = f"/⏸{s['held_lanes']}" if s.get("held_lanes") else ""
                 if not s["ok"]:
                     fleet_bits.append(f"{snap.machine}({s['state']})")
                 elif s["open_alerts"] > 0 or s["blocked_lanes"] > 0:
-                    fleet_bits.append(f"▲{snap.machine}:{s['active_lanes']}L/{s['open_alerts'] + s['blocked_lanes']}!")
+                    fleet_bits.append(f"▲{snap.machine}:{s['active_lanes']}L{hld_bit}/{s['open_alerts'] + s['blocked_lanes']}!")
                 else:
-                    fleet_bits.append(f"●{snap.machine}:{s['active_lanes']}L")
+                    fleet_bits.append(f"●{snap.machine}:{s['active_lanes']}L{hld_bit}")
             fleet_line = "Fleet: " + " · ".join(fleet_bits)
 
         lane_col_w = 24 if remote_lanes else 18

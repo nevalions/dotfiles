@@ -93,6 +93,7 @@ from lib.fleet import (  # noqa: E402
     list_fleet_agents,
     load_fleet_config,
     relay_wiki_delta_to_master,
+    resolve_max_held_lanes,
     resolve_max_lanes,
     run_remote_factory_ctl,
     run_remote_factory_json,
@@ -1728,6 +1729,7 @@ def cmd_hold(args: argparse.Namespace) -> int:
         wait_on_lane=args.on_lane,
         wait_on_alert=args.on_alert,
         hold_hours=args.hours,
+        close_workspace=not bool(getattr(args, "keep_workspace", False)),
     )
     print(json.dumps(lane.to_dict(), indent=2))
     return 0
@@ -2458,6 +2460,8 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         if raw_max_lanes is None:
             raw_max_lanes = getattr(args, "max_lanes", None)
         max_lanes = resolve_max_lanes(raw_max_lanes, fleet_config=existing) if raw_max_lanes is not None else existing.max_lanes
+        raw_max_held = getattr(args, "fleet_max_held_lanes", None)
+        max_held_lanes = max(0, int(raw_max_held)) if raw_max_held is not None else existing.max_held_lanes
         poll_timeout_s = max(1.0, float(args.poll_timeout)) if args.poll_timeout is not None else existing.poll_timeout_s
         cfg = FleetConfig(
             role=role,
@@ -2468,6 +2472,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             auto_discover_hc=auto_discover_hc,
             poll_timeout_s=poll_timeout_s,
             max_lanes=max_lanes,
+            max_held_lanes=max_held_lanes,
         )
         saved = save_fleet_config(cfg, config_path=cfg_path)
         print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
@@ -2543,8 +2548,10 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                         "local": {
                             "host": cfg.resolved_host_name(),
                             "role": cfg.role,
-                            "active_lanes": sum(1 for ln in local_lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED")),
+                            "active_lanes": sum(1 for ln in local_lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED", "HELD")),
+                            "held_lanes": sum(1 for ln in local_lanes if ln.status == "HELD"),
                             "max_lanes": local_max_lanes,
+                            "max_held_lanes": resolve_max_held_lanes(None, fleet_config=cfg, max_lanes=local_max_lanes),
                             "total_lanes": len(local_lanes),
                             "open_alerts": len(local_alerts),
                         },
@@ -2688,6 +2695,11 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 else existing.min_free_disk_gb
             ),
             proposal_escalation_seconds=existing.proposal_escalation_seconds,
+            max_held_lanes=(
+                max(0, int(args.max_held_lanes))
+                if getattr(args, "max_held_lanes", None) is not None
+                else existing.max_held_lanes
+            ),
             auto_spawn_work=(
                 bool(args.auto_spawn_work)
                 if getattr(args, "auto_spawn_work", None) is not None
@@ -3871,6 +3883,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hold.add_argument("--on-lane", default=None, help="Auto-unhold when this prerequisite lane finishes/cancels")
     p_hold.add_argument("--on-alert", default=None, help="Auto-unhold when this alert ID or dedupe key resolves")
     p_hold.add_argument("--hours", type=float, default=None, help="Optional max hold duration in hours before auto-unhold")
+    p_hold.add_argument("--keep-workspace", action="store_true", help="Keep Herdr workspace/panes open while HELD")
     p_hold.set_defaults(func=cmd_hold)
 
     p_unhold = sub.add_parser("unhold", help="Release a HELD lane back to NEEDS_CEO")
@@ -4058,6 +4071,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_fl_init.add_argument("--poll-timeout", type=float, default=None, help="Remote snapshot timeout in seconds")
     p_fl_init.add_argument("--max-lanes", dest="fleet_max_lanes", type=int, default=None, help="Max concurrent active lanes on this host")
+    p_fl_init.add_argument("--max-held-lanes", dest="fleet_max_held_lanes", type=int, default=None, help="Max HELD lanes before pausing new spawns (0 disables cap)")
     p_fl_init.add_argument("--config", default=None, help="Override path to fleet.json")
     p_fl_init.set_defaults(func=cmd_fleet)
 
@@ -4119,6 +4133,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_init.add_argument("--master-spawn", choices=("never", "when_no_workers", "always"), default=None, help="Master HQ local spawn policy (default: when_no_workers)")
     p_pr_init.add_argument("--master-max-lanes", type=int, default=None, help="Max concurrent local lanes on Master HQ fallback (default: 1)")
     p_pr_init.add_argument("--worker-max-lanes", type=int, default=None, help="Max concurrent auto-spawned active lanes per worker node (-1 for unlimited)")
+    p_pr_init.add_argument("--max-held-lanes", type=int, default=None, help="Override per-host HELD lane cap for proactive auto-spawns (0 disables cap)")
     p_pr_init.add_argument("--master-allow-repo", action="append", default=None, help="Repo name or path allowed for Master HQ fallback (repeatable)")
     p_pr_init.add_argument("--min-free-ram", type=float, default=None, help="Min available RAM GiB required for Master fallback (default: 3.0)")
     p_pr_init.add_argument("--min-free-disk", type=float, default=None, help="Min free disk GiB required for Master fallback (default: 10.0)")

@@ -38,6 +38,7 @@ from .dashboard import (
     describe_lane_status,
     filter_and_sort_lanes,
     is_lane_active,
+    is_lane_slot_active,
     lane_pane_statuses,
     render_dashboard,
     summarize_lane_statuses,
@@ -1528,7 +1529,7 @@ def render_decisions_view(
     attn_n = int(lane_sum.get("attention", 0))
     wait_n = int(lane_sum.get("waiting", 0))
     work_n = int(lane_sum.get("working", 0))
-    held_n = sum(1 for ln in state.lanes if ln.status == "HELD")
+    held_n = int(lane_sum.get("held", 0))
     hq_tag = f" [HQ:{state.hq_machine}]" if state.hq_machine else ""
     ceo_seg = ("▲ CEO BLOCKED", "error") if state.ceo_blocked else ("● CEO ok", "accent")
     status_segs: list[tuple[str, str]] = [
@@ -1550,13 +1551,15 @@ def render_decisions_view(
             m = str(host.get("machine") or "?")
             ok = bool(host.get("ok"))
             act = int(host.get("active_lanes") or 0)
+            hld = int(host.get("held_lanes") or 0)
             iss = int(host.get("open_alerts") or 0) + int(host.get("blocked_lanes") or 0)
+            hld_tag = f" ⏸{hld}" if hld > 0 else ""
             if not ok:
                 fleet_segs.append((f"{m}(offline)", "warn"))
             elif iss > 0:
-                fleet_segs.append((f"{m}({act}L ▲{iss})", "error"))
+                fleet_segs.append((f"{m}({act}L{hld_tag} ▲{iss})", "error"))
             else:
-                fleet_segs.append((f"{m}({act}L)", "accent" if act else "muted"))
+                fleet_segs.append((f"{m}({act}L{hld_tag})", "accent" if act else ("warn" if hld else "muted")))
         lines.append(RenderedLine("".join(t for t, _ in fleet_segs), "normal", tuple(fleet_segs)))
 
     lines.append(RenderedLine("─" * w, "divider"))
@@ -3108,7 +3111,7 @@ def run_hq_tui(
                             [],
                             [],
                         )
-                    local_active_lanes = sum(1 for ln in lanes if is_lane_active(ln))
+                    local_active_lanes = sum(1 for ln in lanes if is_lane_slot_active(ln))
                     fleet_host_summaries, events, statuses = _merge_fleet_records(
                         fleet_snaps, lanes, releases, open_alerts, events, progress_map, statuses
                     )
@@ -3182,7 +3185,7 @@ def run_hq_tui(
                             [],
                             [],
                         )
-                    local_active_lanes = sum(1 for ln in lanes if is_lane_active(ln))
+                    local_active_lanes = sum(1 for ln in lanes if is_lane_slot_active(ln))
                     fleet_host_summaries, events, statuses = _merge_fleet_records(
                         last_fleet_snaps, lanes, releases, open_alerts, events, progress_map, statuses
                     )

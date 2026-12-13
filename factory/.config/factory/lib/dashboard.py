@@ -133,6 +133,7 @@ def summarize_lane_statuses(
     counts: dict[str, Any] = {
         "total": len(lanes),
         "active": 0,
+        "held": 0,
         "attention": 0,
         "waiting": 0,
         "working": 0,
@@ -142,11 +143,15 @@ def summarize_lane_statuses(
         "stage_occupancy": {st: 0 for st in PIPELINE_STAGES},
     }
     for ln in lanes:
-        if is_lane_active(ln):
+        if ln.status == "HELD":
+            counts["held"] += 1
+        elif is_lane_slot_active(ln):
             counts["active"] += 1
             if ln.stage in counts["stage_occupancy"]:
                 counts["stage_occupancy"][ln.stage] += 1
         meta = describe_lane_status(ln, progress=prog_map.get(ln.lane_id), agent_statuses=agent_statuses, now=ref_now)
+        if meta.code == "held":
+            continue
         if meta.bucket == "attention":
             counts["attention"] += 1
         elif meta.bucket == "waiting":
@@ -389,8 +394,13 @@ def _pct(rate: float | None) -> str:
 
 
 def is_lane_active(lane: LaneRecord) -> bool:
-    """Return True when `lane` is not in a terminal status."""
+    """Return True when `lane` is not in a terminal status (includes HELD)."""
     return lane.status not in TERMINAL_LANE_STATUSES
+
+
+def is_lane_slot_active(lane: LaneRecord) -> bool:
+    """Return True when `lane` occupies an active concurrency slot (non-terminal and not HELD)."""
+    return lane.status not in TERMINAL_LANE_STATUSES and lane.status != "HELD"
 
 
 def lane_pane_statuses(lane: LaneRecord, agent_statuses: Mapping[str, str]) -> list[tuple[str, str]]:
@@ -711,12 +721,15 @@ def _kpi_section(
     open_beads: int,
     in_progress_beads: int,
     since_label: str,
+    held_lanes: int = 0,
 ) -> list[DashLine]:
     lines: list[DashLine] = [section_title("KPIs", width, f"window {since_label} [w]")]
     tiles: list[tuple[str, str, str]] = [
         ("ACTIVE", f"{active_lanes}/{max_lanes}", "accent" if active_lanes else "normal"),
-        ("BEADS", f"{open_beads} ({in_progress_beads} wip)", "normal"),
     ]
+    if held_lanes > 0:
+        tiles.append(("HELD", str(held_lanes), "warn"))
+    tiles.append(("BEADS", f"{open_beads} ({in_progress_beads} wip)", "normal"))
     if stats_report is None:
         tiles.append(("STATS", "loading…", "muted"))
         lines.extend(kpi_tiles(tiles, width))
@@ -787,27 +800,31 @@ def _pipeline_section(
     now: float,
     tz: tzinfo | None = None,
 ) -> list[DashLine]:
-    active = [ln for ln in lanes if is_lane_active(ln)]
+    active = [ln for ln in lanes if is_lane_slot_active(ln)]
+    held = [ln for ln in lanes if ln.status == "HELD"]
     occupancy = {st: 0 for st in PIPELINE_STAGES}
     for ln in active:
         if ln.stage in occupancy:
             occupancy[ln.stage] += 1
     occ_text = " · ".join(f"{STAGE_SHORT[st]} {n}" for st, n in occupancy.items())
-    lines: list[DashLine] = [section_title("PIPELINE", width, f"{len(active)} active")]
+    right_lbl = f"{len(active)} active · {len(held)} held" if held else f"{len(active)} active"
+    lines: list[DashLine] = [section_title("PIPELINE", width, right_lbl)]
     lines.append(clamp_segments(((f" {occ_text}", "muted"),), width))
-    if not active:
+    visible = [*active, *held]
+    if not visible:
         lines.append(clamp_segments((("  (idle — no lanes running; ceo pane spawns new work)", "muted"),), width))
         return lines
 
-    active.sort(
+    visible.sort(
         key=lambda ln: (
+            1 if ln.status == "HELD" else 0,
             PIPELINE_STAGES.index(ln.stage) if ln.stage in PIPELINE_STAGES else 99,
             -ln.created_at,
             ln.lane_id,
         )
     )
-    id_w = min(18, max(len(ln.lane_id) for ln in active))
-    for ln in active:
+    id_w = min(18, max(len(ln.lane_id) for ln in visible))
+    for ln in visible:
         sev = attention_ids.get(ln.lane_id)
         row_style = "error" if sev == "alert" else "warn" if sev == "warn" else "normal"
         elapsed = _ago((ln.completed_at or now) - ln.created_at)
@@ -1132,7 +1149,8 @@ def render_dashboard(
     statuses = dict(agent_statuses or {})
     issues: list[BeadIssue] = list(beads_snapshot.get("issues") or [])
     counts: dict[str, int] = dict(beads_snapshot.get("status_counts") or {})
-    active_lanes = sum(1 for ln in lanes if is_lane_active(ln))
+    active_lanes = sum(1 for ln in lanes if is_lane_slot_active(ln))
+    held_lanes = sum(1 for ln in lanes if ln.status == "HELD")
     pending_releases = sum(1 for r in releases if r.status not in RELEASE_SETTLED)
 
     attention = collect_attention(
@@ -1174,6 +1192,7 @@ def render_dashboard(
             width=w,
             stats_report=stats_report,
             active_lanes=active_lanes,
+            held_lanes=held_lanes,
             max_lanes=max_lanes,
             open_beads=len(issues),
             in_progress_beads=int(counts.get("in_progress") or 0),

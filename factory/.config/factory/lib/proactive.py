@@ -99,6 +99,7 @@ class ProactiveConfig:
     proposal_escalation_seconds: float = DEFAULT_PROPOSAL_ESCALATION_S
     auto_spawn_work: bool = False
     auto_spawn_work_max_priority: int = 2
+    max_held_lanes: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +125,7 @@ class ProactiveConfig:
             "proposal_escalation_seconds": self.proposal_escalation_seconds,
             "auto_spawn_work": self.auto_spawn_work,
             "auto_spawn_work_max_priority": self.auto_spawn_work_max_priority,
+            "max_held_lanes": self.max_held_lanes,
         }
 
 
@@ -235,6 +237,7 @@ class ProactiveTickPlan:
     skipped: bool = False
     skip_reason: str = ""
     active_lanes: int = 0
+    held_lanes: int = 0
     available_slots: int = 0
     spawn_actions: tuple[ProactiveCandidate, ...] = ()
     proposals: tuple[ProactiveCandidate, ...] = ()
@@ -250,6 +253,7 @@ class ProactiveTickPlan:
             "skipped": self.skipped,
             "skip_reason": self.skip_reason,
             "active_lanes": self.active_lanes,
+            "held_lanes": self.held_lanes,
             "available_slots": self.available_slots,
             "execution_mode": self.execution_mode,
             "online_workers": list(self.online_workers),
@@ -392,6 +396,14 @@ def load_proactive_config(
         auto_spawn_work_max_priority = max(0, min(4, int(data.get("auto_spawn_work_max_priority", 2))))
     except (TypeError, ValueError):
         auto_spawn_work_max_priority = 2
+    max_held_lanes: int | None = None
+    raw_env_held = active_env.get("FACTORY_PROACTIVE_MAX_HELD_LANES", "").strip()
+    raw_held = raw_env_held if raw_env_held != "" else data.get("max_held_lanes")
+    if raw_held is not None and str(raw_held).strip() != "":
+        try:
+            max_held_lanes = max(0, int(raw_held))
+        except (TypeError, ValueError):
+            max_held_lanes = None
 
     return ProactiveConfig(
         enabled=enabled,
@@ -416,6 +428,7 @@ def load_proactive_config(
         proposal_escalation_seconds=proposal_escalation_s,
         auto_spawn_work=auto_spawn_work,
         auto_spawn_work_max_priority=auto_spawn_work_max_priority,
+        max_held_lanes=max_held_lanes,
     )
 
 
@@ -664,6 +677,8 @@ def evaluate_proactive_tick(
     repo_capability_fn: Callable[[ProactiveCandidate], RepoCapability | Mapping[str, Any] | bool] | None = None,
     local_issue_paths: Mapping[tuple[str, str], str] | None = None,
     worker_issue_paths: Mapping[str, Mapping[tuple[str, str], str]] | None = None,
+    local_max_held_lanes: int | None = None,
+    worker_max_held_lanes: Mapping[str, int | None] | None = None,
 ) -> ProactiveTickPlan:
     """Pure policy evaluation selecting bounded auto-spawns and proposals."""
     ref_now = time.time() if now is None else float(now)
@@ -679,16 +694,32 @@ def evaluate_proactive_tick(
         return ProactiveTickPlan(skipped=True, skip_reason="quiet_hours", online_workers=workers_tuple)
 
     active_lanes_list = [ln for ln in lanes if ln.status not in TERMINAL_LANE_STATUSES]
+    held_lanes_list = [ln for ln in active_lanes_list if ln.status == "HELD"]
     slot_lanes_list = [ln for ln in active_lanes_list if ln.status != "HELD"]
     active_count = len(slot_lanes_list)
+    held_count = len(held_lanes_list)
     available_slots = max(0, cfg.max_auto_lanes - active_count)
     local_active_count = sum(1 for ln in slot_lanes_list if not (ln.machine or "").strip())
+    local_held_count = sum(1 for ln in held_lanes_list if not (ln.machine or "").strip())
     worker_active_counts: dict[str, int] = {}
     for ln in slot_lanes_list:
         mach = (ln.machine or "").strip()
         if mach:
             worker_active_counts[mach] = worker_active_counts.get(mach, 0) + 1
+    worker_held_counts: dict[str, int] = {}
+    for ln in held_lanes_list:
+        mach = (ln.machine or "").strip()
+        if mach:
+            worker_held_counts[mach] = worker_held_counts.get(mach, 0) + 1
     worker_spawned_counts: dict[str, int] = {}
+
+    def _norm_held_cap(val: int | None) -> int | None:
+        if val is None:
+            return None
+        return None if int(val) <= 0 else int(val)
+
+    eff_local_held_cap = _norm_held_cap(cfg.max_held_lanes if cfg.max_held_lanes is not None else local_max_held_lanes)
+    worker_held_caps = worker_max_held_lanes or {}
 
     host_capable: bool | None = host_capabilities.capable if host_capabilities is not None else None
     host_block_reasons: tuple[str, ...] = tuple(host_capabilities.reasons) if host_capabilities is not None else ()
@@ -872,12 +903,27 @@ def evaluate_proactive_tick(
     def _worker_has_slot(mach: str) -> bool:
         if is_master and mach not in workers_set:
             return False
+        w_held_raw = worker_held_caps.get(mach) if mach in worker_held_caps else cfg.max_held_lanes
+        w_held_cap = _norm_held_cap(w_held_raw)
+        if w_held_cap is not None and worker_held_counts.get(mach, 0) >= w_held_cap:
+            return False
         if cfg.worker_max_auto_lanes is None:
             return True
         return worker_active_counts.get(mach, 0) + worker_spawned_counts.get(mach, 0) < cfg.worker_max_auto_lanes
 
     def _master_candidate_eligible(local_cand: ProactiveCandidate, *, record_skip: bool) -> bool:
         if not allow_local_spawn:
+            return False
+        if eff_local_held_cap is not None and local_held_count >= eff_local_held_cap:
+            if record_skip:
+                skipped_incapable.append(
+                    {
+                        "issue_id": local_cand.issue_id,
+                        "repo": local_cand.repo,
+                        "repo_path": local_cand.repo_path,
+                        "reasons": [f"held_lanes_cap_reached({local_held_count}/{eff_local_held_cap})"],
+                    }
+                )
             return False
         if local_active_count + local_spawned_count >= cfg.master_max_auto_lanes:
             return False
@@ -988,6 +1034,17 @@ def evaluate_proactive_tick(
                             continue
                         local_spawned_count += 1
                     else:
+                        if eff_local_held_cap is not None and local_held_count >= eff_local_held_cap:
+                            if not work_pass:
+                                skipped_incapable.append(
+                                    {
+                                        "issue_id": routed_cand.issue_id,
+                                        "repo": routed_cand.repo,
+                                        "repo_path": routed_cand.repo_path,
+                                        "reasons": [f"held_lanes_cap_reached({local_held_count}/{eff_local_held_cap})"],
+                                    }
+                                )
+                            continue
                         if cfg.mode == "propose_and_labeled" and cfg.allow_repos and not _repo_matches_allowlist(routed_cand, cfg.allow_repos):
                             continue
                         if cfg.mode == "auto_spawn" and not _repo_matches_allowlist(routed_cand, cfg.allow_repos):
@@ -996,7 +1053,7 @@ def evaluate_proactive_tick(
                     if not allow_remote_spawn:
                         continue
                     cand_mach = (routed_cand.machine or "").strip()
-                    if cfg.worker_max_auto_lanes is not None and not _worker_has_slot(cand_mach):
+                    if not _worker_has_slot(cand_mach):
                         local_rpath = local_issue_map.get(canon_issue_key)
                         if is_master and local_rpath and canon_issue_key not in terminal_canon_keys:
                             local_try = replace(routed_cand, machine="", repo=canon_repo, repo_path=local_rpath)
@@ -1225,6 +1282,7 @@ def evaluate_proactive_tick(
     return ProactiveTickPlan(
         skipped=False,
         active_lanes=active_count,
+        held_lanes=held_count,
         available_slots=effective_slots,
         spawn_actions=tuple(spawn_actions),
         proposals=tuple(proposals),

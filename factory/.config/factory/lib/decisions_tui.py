@@ -15,7 +15,7 @@ from typing import Any, Callable, Sequence
 
 from .beads import format_epoch_timestamp
 from .controller import parse_decision_options
-from .dashboard import STAGE_SHORT, clamp_segments, describe_lane_status, is_lane_active, lane_pane_statuses, summarize_lane_statuses
+from .dashboard import STAGE_SHORT, clamp_segments, describe_lane_status, is_lane_active, is_lane_slot_active, lane_pane_statuses, summarize_lane_statuses
 from .fleet import (
     DEFAULT_MAX_LANES,
     RemoteHostSnapshot,
@@ -285,7 +285,7 @@ def render_decisions_tui_frame(
     active_n = int(lane_sum.get("active", 0))
     attn_n = int(lane_sum.get("attention", 0))
     work_n = int(lane_sum.get("working", 0))
-    held_n = sum(1 for ln in state.lanes if ln.status == "HELD")
+    held_n = int(lane_sum.get("held", 0))
 
     hq_tag = f" [HQ:{state.hq_machine}]" if state.hq_machine else ""
     pend_badge = f" ▲{len(items)}" if items else " ✓"
@@ -334,13 +334,15 @@ def render_decisions_tui_frame(
                 m = str(host.get("machine") or "?")
                 ok = bool(host.get("ok"))
                 act = int(host.get("active_lanes") or 0)
+                hld = int(host.get("held_lanes") or 0)
                 iss = int(host.get("open_alerts") or 0) + int(host.get("blocked_lanes") or 0)
+                hld_tag = f" ⏸{hld}" if hld > 0 else ""
                 if not ok:
                     status_segs.append((f"{m}(offline)", "warn"))
                 elif iss > 0:
-                    status_segs.append((f"{m}({act}L ▲{iss})", "error"))
+                    status_segs.append((f"{m}({act}L{hld_tag} ▲{iss})", "error"))
                 else:
-                    status_segs.append((f"{m}({act}L)", "accent" if act else "muted"))
+                    status_segs.append((f"{m}({act}L{hld_tag})", "accent" if act else ("warn" if hld else "muted")))
         lines.append(RenderedLine("".join(t for t, _ in status_segs), "normal", tuple(status_segs)))
         lines.append(RenderedLine("─" * w, "divider"))
 
@@ -778,7 +780,7 @@ def run_decisions_tui(
                                 fleet_snaps = list(fleet_snapshots_fn() or [])
                             except Exception:
                                 fleet_snaps = []
-                        local_active = sum(1 for ln in lanes if is_lane_active(ln))
+                        local_active = sum(1 for ln in lanes if is_lane_slot_active(ln))
                         fleet_hosts: list[dict[str, Any]] = []
                         for rsnap in fleet_snaps:
                             fleet_hosts.append(rsnap.summary_dict())

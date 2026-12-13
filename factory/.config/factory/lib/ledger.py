@@ -1443,6 +1443,13 @@ class FactoryLedger:
             ).fetchone()
         return int(row["n"])
 
+    def held_lane_count(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM lanes WHERE status = 'HELD'"
+            ).fetchone()
+        return int(row["n"])
+
     def update_lane(self, lane_id: str, **fields: Any) -> LaneRecord:
         allowed = {
             "workspace_id", "orch_pane", "brain_pane", "build_pane", "pi_run_id",

@@ -102,6 +102,7 @@ class FleetConfig:
     auto_discover_hc: bool = True
     poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S
     max_lanes: int | None = None
+    max_held_lanes: int | None = None
 
     def resolved_host_name(self) -> str:
         return self.host_name.strip() or socket.gethostname()
@@ -109,6 +110,16 @@ class FleetConfig:
     def resolved_max_lanes(self) -> int:
         parsed = _parse_positive_int(self.max_lanes)
         return parsed if parsed is not None else DEFAULT_MAX_LANES
+
+    def resolved_max_held_lanes(self, *, max_lanes: int | None = None) -> int | None:
+        if self.max_held_lanes is not None:
+            try:
+                val = int(self.max_held_lanes)
+            except (TypeError, ValueError):
+                val = 0
+            return None if val <= 0 else val
+        eff_max = max_lanes if (max_lanes is not None and max_lanes > 0) else self.resolved_max_lanes()
+        return max(2, int(eff_max))
 
     def is_master(self) -> bool:
         return self.role == "master"
@@ -129,6 +140,11 @@ class FleetConfig:
         parsed_max = _parse_positive_int(self.max_lanes)
         if parsed_max is not None:
             payload["max_lanes"] = parsed_max
+        if self.max_held_lanes is not None:
+            try:
+                payload["max_held_lanes"] = max(0, int(self.max_held_lanes))
+            except (TypeError, ValueError):
+                pass
         return payload
 
 
@@ -184,6 +200,7 @@ class RemoteHostSnapshot:
     wiki_queue: dict[str, Any] = field(default_factory=dict)
     watch_running: bool | None = None
     max_lanes: int | None = None
+    max_held_lanes: int | None = None
     token_usage: list[TokenUsageRecord] = field(default_factory=list)
     skill_observations: list[SkillObservationRecord] = field(default_factory=list)
     skill_attempt_totals: list[SkillAttemptTotalRecord] = field(default_factory=list)
@@ -191,6 +208,7 @@ class RemoteHostSnapshot:
 
     def summary_dict(self) -> dict[str, Any]:
         active_lanes = sum(1 for ln in self.lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED", "HELD"))
+        held_lanes = sum(1 for ln in self.lanes if ln.status == "HELD")
         blocked_lanes = sum(
             1
             for ln in self.lanes
@@ -211,7 +229,9 @@ class RemoteHostSnapshot:
             "ok": self.ok,
             "error": self.error,
             "active_lanes": active_lanes,
+            "held_lanes": held_lanes,
             "max_lanes": self.max_lanes,
+            "max_held_lanes": self.max_held_lanes,
             "total_lanes": len(self.lanes),
             "blocked_lanes": blocked_lanes,
             "open_alerts": len(self.open_alerts),
@@ -282,6 +302,18 @@ def load_fleet_config(
     max_lanes = _parse_positive_int(active_env.get("FACTORY_MAX_LANES"))
     if max_lanes is None:
         max_lanes = _parse_positive_int(data.get("max_lanes"))
+    max_held_lanes: int | None = None
+    raw_env_held = active_env.get("FACTORY_MAX_HELD_LANES")
+    if raw_env_held is not None and str(raw_env_held).strip() != "":
+        try:
+            max_held_lanes = max(0, int(str(raw_env_held).strip()))
+        except ValueError:
+            max_held_lanes = None
+    elif data.get("max_held_lanes") is not None and str(data.get("max_held_lanes")).strip() != "":
+        try:
+            max_held_lanes = max(0, int(data.get("max_held_lanes")))
+        except (TypeError, ValueError):
+            max_held_lanes = None
 
     return FleetConfig(
         role=role,
@@ -292,7 +324,31 @@ def load_fleet_config(
         auto_discover_hc=auto_discover,
         poll_timeout_s=poll_timeout_s,
         max_lanes=max_lanes,
+        max_held_lanes=max_held_lanes,
     )
+
+
+def resolve_max_held_lanes(
+    explicit: int | None = None,
+    *,
+    fleet_config: FleetConfig | None = None,
+    max_lanes: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int | None:
+    """Resolve effective local held-lane cap (0/negative disables cap; default max(2, max_lanes))."""
+    if explicit is not None:
+        val = int(explicit)
+        return None if val <= 0 else val
+    active_env = os.environ if env is None else env
+    raw_env = active_env.get("FACTORY_MAX_HELD_LANES")
+    if raw_env is not None and str(raw_env).strip() != "":
+        try:
+            val = int(str(raw_env).strip())
+            return None if val <= 0 else val
+        except ValueError:
+            pass
+    cfg = fleet_config if fleet_config is not None else load_fleet_config(env=active_env)
+    return cfg.resolved_max_held_lanes(max_lanes=max_lanes)
 
 
 def resolve_max_lanes(
@@ -1013,6 +1069,7 @@ def build_local_snapshot(
         "pending_ceo_packets": [dict(p) for p in pending_ceo_packets],
         "watch_running": watch_running,
         "max_lanes": resolve_max_lanes(max_lanes, fleet_config=active_cfg),
+        "max_held_lanes": resolve_max_held_lanes(None, fleet_config=active_cfg, max_lanes=resolve_max_lanes(max_lanes, fleet_config=active_cfg)),
         "token_usage": token_usage,
         "skill_observations": skill_observations,
         "skill_attempt_totals": skill_attempt_totals,
@@ -1156,6 +1213,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         wiki_queue=dict(payload.get("wiki_queue") or {}) if isinstance(payload.get("wiki_queue"), Mapping) else {},
         watch_running=bool(raw_watch) if isinstance(raw_watch, bool) else None,
         max_lanes=_parse_positive_int(payload.get("max_lanes")),
+        max_held_lanes=_parse_positive_int(payload.get("max_held_lanes")),
         token_usage=token_usage,
         skill_observations=skill_observations,
         skill_attempt_totals=skill_attempt_totals,
@@ -1846,18 +1904,29 @@ def format_fleet_status_text(
     local_max_lanes: int | None = None,
 ) -> str:
     """Render a compact table summarizing local + remote fleet hosts."""
-    local_active = sum(1 for ln in local_lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED"))
-    local_blocked = sum(1 for ln in local_lanes if ln.status in ("BLOCKED", "NEEDS_CEO", "ESCALATED"))
+    local_active = sum(1 for ln in local_lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED", "HELD"))
+    local_held = sum(1 for ln in local_lanes if ln.status == "HELD")
+    local_blocked = sum(
+        1
+        for ln in local_lanes
+        if ln.status in ("BLOCKED", "NEEDS_CEO", "NEEDS_USER", "BLOCKED_LANE", "AWAIT_INTAKE", "WAIT_WIKI_LOCK", "ESCALATED")
+    )
     local_active_str = f"{local_active}/{local_max_lanes}" if local_max_lanes else str(local_active)
+    local_detail = f"(this host, {local_held} held)" if local_held else "(this host)"
     rows = [
         f"HOST                 ROLE        STATE        ACTIVE  BLOCKED  ALERTS  DETAIL",
         f"{'-' * 82}",
-        f"{local_host[:20]:<20} {local_role:<11} {'local':<12} {local_active_str:<7} {local_blocked:<8} {len(local_alerts):<7} (this host)",
+        f"{local_host[:20]:<20} {local_role:<11} {'local':<12} {local_active_str:<7} {local_blocked:<8} {len(local_alerts):<7} {local_detail}",
     ]
     for snap in remote_snapshots:
         s = snap.summary_dict()
         state_str = s["state"] if s["ok"] else f"{s['state']}!"
-        detail = s["error"] if not s["ok"] else f"{s['open_beads']} beads, {s['active_releases']} rel"
+        if not s["ok"]:
+            detail = s["error"]
+        else:
+            held_n = int(s.get("held_lanes") or 0)
+            held_bit = f", {held_n} held" if held_n else ""
+            detail = f"{s['open_beads']} beads, {s['active_releases']} rel{held_bit}"
         remote_max = s.get("max_lanes")
         active_str = f"{s['active_lanes']}/{remote_max}" if remote_max else str(s["active_lanes"])
         rows.append(
