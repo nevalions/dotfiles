@@ -5673,6 +5673,153 @@ class TestProactiveRepoToggleAndPriority(unittest.TestCase):
             _run(["proactive", "repos", "set-priority", "--clear", "--config", str(cfg_path), "--json"])
             self.assertEqual(load_proactive_config(config_path=cfg_path).repo_priority, ())
 
+    def test_per_host_auto_lanes_and_work_lanes_enforcement(self) -> None:
+        from dataclasses import replace
+        from lib.ledger import ProactiveTriageRecord
+        from lib.proactive import ProactiveCandidate, ProactiveConfig, evaluate_proactive_tick
+
+        cfg = ProactiveConfig(
+            enabled=True,
+            mode="propose_and_labeled",
+            max_auto_lanes=6,
+            master_spawn_policy="always",
+            master_max_auto_lanes=2,
+            master_max_work_lanes=1,
+            worker_max_auto_lanes=1,
+            worker_auto_lanes={"archlinux": 2, "asus-nix": 1},
+            worker_work_lanes={"archlinux": 1, "asus-nix": 0},
+            auto_spawn_work=True,
+            auto_spawn_work_max_priority=2,
+        )
+        cands = [
+            # Work beads on archlinux (work cap = 1, so only 1 should spawn on archlinux)
+            ProactiveCandidate(issue_id="a-w1", title="Arch work 1", priority=1, status="open", repo="archlinux/r1", repo_path="archlinux:/r/r1", machine="archlinux"),
+            ProactiveCandidate(issue_id="a-w2", title="Arch work 2", priority=1, status="open", repo="archlinux/r1", repo_path="archlinux:/r/r1", machine="archlinux"),
+            # Easy fix on archlinux (fills 2nd auto slot because auto_lanes=2)
+            ProactiveCandidate(issue_id="a-ef1", title="Arch easy fix", priority=2, status="open", repo="archlinux/r1", repo_path="archlinux:/r/r1", machine="archlinux", labels=("auto-factory",)),
+            # Work bead on asus-nix (work cap = 0 -> blocked)
+            ProactiveCandidate(issue_id="x-w1", title="Asus work 1", priority=1, status="open", repo="asus-nix/r2", repo_path="asus-nix:/r/r2", machine="asus-nix"),
+            # Easy fix on asus-nix (auto cap = 1 -> allowed)
+            ProactiveCandidate(issue_id="x-ef1", title="Asus easy fix", priority=2, status="open", repo="asus-nix/r2", repo_path="asus-nix:/r/r2", machine="asus-nix", labels=("auto-factory",)),
+            # Work beads on Master HQ local (master_max_work_lanes = 1 -> only 1 work bead spawns)
+            ProactiveCandidate(issue_id="m-w1", title="Master work 1", priority=1, status="open", repo="dotfiles", repo_path="/r/dotfiles", machine=""),
+            ProactiveCandidate(issue_id="m-w2", title="Master work 2", priority=1, status="open", repo="dotfiles", repo_path="/r/dotfiles", machine=""),
+        ]
+        triages = [
+            ProactiveTriageRecord(dedupe_key=f"r1:{iid}", issue_id=iid, repo="r1", machine="archlinux", verdict="work", reason="ok", evidence="", bead_updated_at="", triaged_at=100.0, snooze_until=9999.0)
+            for iid in ("a-w1", "a-w2")
+        ] + [
+            ProactiveTriageRecord(dedupe_key="r2:x-w1", issue_id="x-w1", repo="r2", machine="asus-nix", verdict="work", reason="ok", evidence="", bead_updated_at="", triaged_at=100.0, snooze_until=9999.0),
+            ProactiveTriageRecord(dedupe_key="dotfiles:m-w1", issue_id="m-w1", repo="dotfiles", machine="", verdict="work", reason="ok", evidence="", bead_updated_at="", triaged_at=100.0, snooze_until=9999.0),
+            ProactiveTriageRecord(dedupe_key="dotfiles:m-w2", issue_id="m-w2", repo="dotfiles", machine="", verdict="work", reason="ok", evidence="", bead_updated_at="", triaged_at=100.0, snooze_until=9999.0),
+        ]
+        plan = evaluate_proactive_tick(
+            cfg,
+            candidates=cands,
+            lanes=[],
+            triage_records=triages,
+            now=200.0,
+            fleet_role="master",
+            online_workers=("archlinux", "asus-nix"),
+        )
+        spawned_ids = [c.issue_id for c in plan.spawn_actions]
+        # archlinux: a-ef1 (pass 1) already uses 1 slot, so work_lanes=1 is now reached -> a-w1 blocked!
+        self.assertIn("a-ef1", spawned_ids)
+        self.assertNotIn("a-w1", spawned_ids)
+        # asus-nix: x-ef1 spawns (auto_lanes=1), x-w1 blocked (work_lanes=0)
+        self.assertIn("x-ef1", spawned_ids)
+        self.assertNotIn("x-w1", spawned_ids)
+        # Master HQ: m-w1 spawns (master_max_work_lanes=1), m-w2 blocked
+        self.assertIn("m-w1", spawned_ids)
+        self.assertNotIn("m-w2", spawned_ids)
+
+        # Now with archlinux work_lanes=2, a-w1 spawns alongside a-ef1 (up to auto_lanes=2), while a-w2 stays capped.
+        cfg2 = replace(cfg, worker_work_lanes={"archlinux": 2, "asus-nix": 0})
+        plan2 = evaluate_proactive_tick(
+            cfg2,
+            candidates=cands,
+            lanes=[],
+            triage_records=triages,
+            now=200.0,
+            fleet_role="master",
+            online_workers=("archlinux", "asus-nix"),
+        )
+        spawned_ids2 = [c.issue_id for c in plan2.spawn_actions]
+        self.assertIn("a-ef1", spawned_ids2)
+        self.assertIn("a-w1", spawned_ids2)
+        self.assertNotIn("a-w2", spawned_ids2)
+
+    def test_cli_config_commands_proactive_host_fleet_gate_and_kube_watch(self) -> None:
+        from lib.fleet import FleetConfig, load_fleet_config, save_fleet_config
+        from lib.jev_questions import load_gate_modes
+        from lib.kube_watch import KubeWatchConfig, load_kube_watch_config, save_kube_watch_config
+        from lib.proactive import load_proactive_config
+
+        ctl_mod = _load_factory_ctl_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            p_path = Path(tmp) / "proactive.json"
+            f_path = Path(tmp) / "fleet.json"
+            k_path = Path(tmp) / "kube-watch.json"
+            g_path = Path(tmp) / "gates.json"
+            db_path = Path(tmp) / "state.db"
+            save_fleet_config(FleetConfig(role="master", host_name="bay-claw", machines=("archlinux",), max_lanes=2), config_path=f_path)
+            save_kube_watch_config(KubeWatchConfig(enabled=True, paused=False, mode="propose_and_renovate"), config_path=k_path)
+
+            def _run(argv: list[str]) -> dict:
+                buf = io.StringIO()
+                args = ctl_mod.build_parser().parse_args(argv)
+                with contextlib.redirect_stdout(buf):
+                    rc = args.func(args)
+                self.assertEqual(rc, 0)
+                return json.loads(buf.getvalue())
+
+            # Toggle auto_spawn_work and priority
+            _run(["config", "proactive", "--enabled", "true", "--auto-spawn-work", "true", "--work-max-priority", "1", "--max-auto-lanes", "4", "--proactive-config", str(p_path), "--json"])
+            pcfg = load_proactive_config(config_path=p_path, env={})
+            self.assertTrue(pcfg.enabled)
+            self.assertTrue(pcfg.auto_spawn_work)
+            self.assertEqual(pcfg.auto_spawn_work_max_priority, 1)
+            self.assertEqual(pcfg.max_auto_lanes, 4)
+
+            # Configure Master HQ local host lanes
+            _run(["config", "host", "bay-claw", "--max-lanes", "3", "--max-held-lanes", "4", "--auto-lanes", "2", "--work-lanes", "1", "--proactive-config", str(p_path), "--fleet-config", str(f_path), "--json"])
+            self.assertEqual(load_fleet_config(config_path=f_path, env={}).max_lanes, 3)
+            self.assertEqual(load_fleet_config(config_path=f_path, env={}).max_held_lanes, 4)
+            pcfg = load_proactive_config(config_path=p_path, env={})
+            self.assertEqual(pcfg.master_max_auto_lanes, 2)
+            self.assertEqual(pcfg.master_max_work_lanes, 1)
+
+            # Configure remote worker auto/work lanes + forwarded fleet.json max_lanes
+            with mock.patch.object(ctl_mod, "run_remote_factory_json", return_value={"config": {"max_lanes": 5}}) as remote_spy:
+                _run(["config", "host", "archlinux", "--max-lanes", "5", "--auto-lanes", "3", "--work-lanes", "2", "--proactive-config", str(p_path), "--fleet-config", str(f_path), "--json"])
+                remote_spy.assert_called_once()
+                self.assertEqual(remote_spy.call_args.args[0], "archlinux")
+                self.assertIn("--max-lanes", remote_spy.call_args.args[1])
+            pcfg = load_proactive_config(config_path=p_path, env={})
+            self.assertEqual(pcfg.worker_auto_lanes, {"archlinux": 3})
+            self.assertEqual(pcfg.worker_work_lanes, {"archlinux": 2})
+
+            # Reset worker work_lanes override with -1
+            _run(["config", "host", "archlinux", "--work-lanes", "-1", "--proactive-config", str(p_path), "--fleet-config", str(f_path), "--json"])
+            self.assertEqual(load_proactive_config(config_path=p_path, env={}).worker_work_lanes, {})
+
+            # Toggle gate & kube-watch
+            _run(["config", "gate", "intake", "on", "--gates-config", str(g_path), "--json"])
+            self.assertTrue(load_gate_modes(config_path=g_path)["intake"])
+            _run(["config", "gate", "intake", "toggle", "--gates-config", str(g_path), "--json"])
+            self.assertFalse(load_gate_modes(config_path=g_path)["intake"])
+
+            _run(["config", "kube-watch", "--watch-cves", "false", "--max-beads", "7", "--kube-config", str(k_path), "--json"])
+            kw = load_kube_watch_config(config_path=k_path)
+            self.assertFalse(kw.watch_cves)
+            self.assertEqual(kw.max_beads_per_tick, 7)
+
+            # config show combines all sections
+            shown = _run(["--db", str(db_path), "config", "show", "--local", "--proactive-config", str(p_path), "--fleet-config", str(f_path), "--kube-config", str(k_path), "--gates-config", str(g_path)])
+            self.assertEqual([h["host"] for h in shown["hosts"]], ["bay-claw", "archlinux"])
+            self.assertEqual(shown["hosts"][0]["max_lanes"], 3)
+            self.assertEqual(shown["hosts"][1]["auto_lanes"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

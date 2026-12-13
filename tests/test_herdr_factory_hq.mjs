@@ -179,7 +179,7 @@ const SNAPSHOT = {
   errors: {},
 };
 
-const TABS = ["dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos"];
+const TABS = ["dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config"];
 const snapshotFile = process.env.HQ_SNAPSHOT;
 const snapshots = { synthetic: SNAPSHOT, ...(snapshotFile ? { live: JSON.parse(readFileSync(snapshotFile, "utf8")) } : {}), empty: { schema: 1 } };
 const { default: FactoryHq } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
@@ -971,4 +971,144 @@ test("repos tab renders toggleable prioritized repo list, dash autospawn strip, 
   const disOut = text(view.render(cx)[ELEMENT]);
   assert.match(disOut, /Autospawn Repositories \(1\)/);
   assert.match(disOut, /ansible/);
+});
+
+test("config tab toggles autospawn work, adjusts per-host total/auto/work/held lanes, and toggles kube-watch & gates", async () => {
+  const snap = {
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    proactive: {
+      enabled: true,
+      paused: false,
+      mode: "propose_and_labeled",
+      auto_spawn_work: true,
+      auto_spawn_work_max_priority: 2,
+      max_auto_lanes: 3,
+    },
+    config: {
+      proactive: {
+        enabled: true,
+        paused: false,
+        mode: "propose_and_labeled",
+        auto_spawn_work: true,
+        auto_spawn_work_max_priority: 2,
+        max_auto_lanes: 3,
+        master_spawn_policy: "always",
+        master_max_auto_lanes: 2,
+        master_max_work_lanes: 1,
+        worker_max_auto_lanes: 1,
+        worker_max_work_lanes: null,
+        worker_auto_lanes: { archlinux: 2 },
+        worker_work_lanes: { archlinux: 1 },
+        preferred_worker: "archlinux",
+        max_proposals_per_tick: 3,
+        max_release_alerts_per_tick: 3,
+        poll_interval_s: 300,
+        cooldown_seconds: 3600,
+        proposal_escalation_seconds: 900,
+        min_free_ram_gb: 3,
+        min_free_disk_gb: 10,
+        max_held_lanes: null,
+      },
+      fleet: {
+        role: "master",
+        host_name: "bay-claw",
+        auto_discover_hc: false,
+        poll_timeout_s: 25,
+        max_lanes: 2,
+        resolved_max_lanes: 2,
+        resolved_max_held_lanes: 2,
+      },
+      kube_watch: {
+        enabled: true,
+        paused: false,
+        mode: "propose_and_renovate",
+        clusters: ["bay", "vas"],
+        watch_alerts: true,
+        watch_renovate: true,
+        watch_cves: true,
+        auto_close_resolved_alerts: false,
+        use_jev: true,
+        use_flash: true,
+        max_beads_per_tick: 5,
+      },
+      gates: {
+        intake: true,
+        escalation: false,
+      },
+      hosts: [
+        {
+          host: "bay-claw",
+          role: "master",
+          is_local: true,
+          online: true,
+          state: "local",
+          active_lanes: 0,
+          held_lanes: 2,
+          max_lanes: 2,
+          max_held_lanes: 2,
+          max_held_lanes_override: null,
+          auto_lanes: 2,
+          auto_lanes_override: 2,
+          work_lanes: 1,
+          work_lanes_override: 1,
+        },
+        {
+          host: "archlinux",
+          role: "worker",
+          is_local: false,
+          online: true,
+          state: "connected",
+          active_lanes: 1,
+          held_lanes: 1,
+          max_lanes: 3,
+          max_held_lanes: 3,
+          max_held_lanes_override: null,
+          auto_lanes: 2,
+          auto_lanes_override: 2,
+          work_lanes: 1,
+          work_lanes_override: 1,
+        },
+      ],
+    },
+  };
+
+  const { view, cx, sink, settle } = await boot(snap, { props: { tab: "dash" } });
+  const dashText = text(view.render(cx)[ELEMENT]);
+  assert.match(dashText, /work ON ≤P2/);
+
+  // Switch to Config tab via key 9.
+  view.onKey({ key: "9" }, cx);
+  await settle();
+  assert.equal(view.tab, "config");
+  sink.handlers.length = 0;
+  const out = text(view.render(cx)[ELEMENT]);
+  assert.match(out, /Autospawn & Proactive Settings/);
+  assert.match(out, /Hosts — Master HQ & Worker Lane Limits \(2\)/);
+  assert.match(out, /bay-claw/);
+  assert.match(out, /archlinux/);
+  assert.match(out, /Kube-Watch Settings/);
+  assert.match(out, /Jev Gates \(1\/2 active\)/);
+
+  // Single-click toggle Autospawn Work OFF routes to hq_machine.
+  sink.execs.length = 0;
+  const workBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).includes("Autospawn Work: ON"));
+  assert.ok(workBtn, "expected Autospawn Work toggle button");
+  workBtn.fn({}, cx);
+  await settle();
+  const workCall = sink.execs.find((e) => e.args.includes("--auto-spawn-work"));
+  assert.ok(workCall, "expected proactive --auto-spawn-work exec");
+  assert.deepEqual(workCall.args, ["--on", "bay-claw", "config", "proactive", "--auto-spawn-work", "false"]);
+
+  // Single-click gate toggle.
+  sink.handlers.length = 0;
+  view.render(cx);
+  sink.execs.length = 0;
+  const gateBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node) === "○ escalation");
+  assert.ok(gateBtn, "expected escalation gate button");
+  gateBtn.fn({}, cx);
+  await settle();
+  const gateCall = sink.execs.find((e) => e.args.includes("gate"));
+  assert.ok(gateCall, "expected config gate exec");
+  assert.deepEqual(gateCall.args, ["--on", "bay-claw", "config", "gate", "escalation", "toggle"]);
 });

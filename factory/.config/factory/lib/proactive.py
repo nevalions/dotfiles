@@ -94,7 +94,11 @@ class ProactiveConfig:
     model: str = "gemini-4-hydrogen-medium"
     master_spawn_policy: str = "when_no_workers"
     master_max_auto_lanes: int = 1
+    master_max_work_lanes: int | None = None
     worker_max_auto_lanes: int | None = None
+    worker_max_work_lanes: int | None = None
+    worker_auto_lanes: dict[str, int] = field(default_factory=dict)
+    worker_work_lanes: dict[str, int] = field(default_factory=dict)
     master_allow_repos: tuple[str, ...] = ()
     min_free_ram_gb: float = DEFAULT_MIN_FREE_RAM_GB
     min_free_disk_gb: float = DEFAULT_MIN_FREE_DISK_GB
@@ -122,7 +126,11 @@ class ProactiveConfig:
             "model": self.model,
             "master_spawn_policy": self.master_spawn_policy,
             "master_max_auto_lanes": self.master_max_auto_lanes,
+            "master_max_work_lanes": self.master_max_work_lanes,
             "worker_max_auto_lanes": self.worker_max_auto_lanes,
+            "worker_max_work_lanes": self.worker_max_work_lanes,
+            "worker_auto_lanes": dict(sorted(self.worker_auto_lanes.items())),
+            "worker_work_lanes": dict(sorted(self.worker_work_lanes.items())),
             "master_allow_repos": list(self.master_allow_repos),
             "min_free_ram_gb": self.min_free_ram_gb,
             "min_free_disk_gb": self.min_free_disk_gb,
@@ -290,6 +298,60 @@ def _norm_repos(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _norm_worker_lane_map(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        name = str(k or "").strip()
+        if not name or v is None or v == "" or isinstance(v, bool):
+            continue
+        try:
+            out[name] = max(0, int(v))
+        except (TypeError, ValueError):
+            continue
+    return dict(sorted(out.items()))
+
+
+def _parse_optional_nonneg_int(raw: Any) -> int | None:
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return None
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def effective_master_work_lanes(cfg: ProactiveConfig) -> int:
+    """Return effective max concurrent active lanes fillable by `work` auto-spawn on Master HQ."""
+    if cfg.master_max_work_lanes is None:
+        return cfg.master_max_auto_lanes
+    return min(max(0, int(cfg.master_max_work_lanes)), cfg.master_max_auto_lanes)
+
+
+def effective_worker_auto_lanes(cfg: ProactiveConfig, machine: str) -> int | None:
+    """Return effective max concurrent auto-spawn lanes for `machine` (per-worker override or global default)."""
+    mach = (machine or "").strip()
+    if mach and mach in cfg.worker_auto_lanes:
+        return max(0, int(cfg.worker_auto_lanes[mach]))
+    return cfg.worker_max_auto_lanes
+
+
+def effective_worker_work_lanes(cfg: ProactiveConfig, machine: str) -> int | None:
+    """Return effective max concurrent `work` auto-spawn lanes for `machine`, capped by its auto-lanes limit."""
+    mach = (machine or "").strip()
+    auto_cap = effective_worker_auto_lanes(cfg, mach)
+    if mach and mach in cfg.worker_work_lanes:
+        work_cap: int | None = max(0, int(cfg.worker_work_lanes[mach]))
+    else:
+        work_cap = cfg.worker_max_work_lanes
+    if work_cap is None:
+        return auto_cap
+    if auto_cap is None:
+        return work_cap
+    return min(work_cap, auto_cap)
+
+
 def _parse_quiet_hours(raw: Any) -> tuple[int, int] | None:
     if isinstance(raw, (list, tuple)) and len(raw) == 2:
         try:
@@ -367,14 +429,11 @@ def load_proactive_config(
         master_max_auto_lanes = max(0, int(data.get("master_max_auto_lanes", 1)))
     except (TypeError, ValueError):
         master_max_auto_lanes = 1
-    raw_worker_max = data.get("worker_max_auto_lanes")
-    if raw_worker_max is None or raw_worker_max == "":
-        worker_max_auto_lanes: int | None = None
-    else:
-        try:
-            worker_max_auto_lanes = max(0, int(raw_worker_max))
-        except (TypeError, ValueError):
-            worker_max_auto_lanes = None
+    master_max_work_lanes = _parse_optional_nonneg_int(data.get("master_max_work_lanes"))
+    worker_max_auto_lanes = _parse_optional_nonneg_int(data.get("worker_max_auto_lanes"))
+    worker_max_work_lanes = _parse_optional_nonneg_int(data.get("worker_max_work_lanes"))
+    worker_auto_lanes = _norm_worker_lane_map(data.get("worker_auto_lanes"))
+    worker_work_lanes = _norm_worker_lane_map(data.get("worker_work_lanes"))
     master_allow_repos = _norm_repos(data.get("master_allow_repos"))
     try:
         min_free_ram_gb = max(0.0, float(data.get("min_free_ram_gb", DEFAULT_MIN_FREE_RAM_GB)))
@@ -429,7 +488,11 @@ def load_proactive_config(
         model=model,
         master_spawn_policy=master_spawn_policy,
         master_max_auto_lanes=master_max_auto_lanes,
+        master_max_work_lanes=master_max_work_lanes,
         worker_max_auto_lanes=worker_max_auto_lanes,
+        worker_max_work_lanes=worker_max_work_lanes,
+        worker_auto_lanes=worker_auto_lanes,
+        worker_work_lanes=worker_work_lanes,
         master_allow_repos=master_allow_repos,
         min_free_ram_gb=min_free_ram_gb,
         min_free_disk_gb=min_free_disk_gb,
@@ -1298,18 +1361,24 @@ def evaluate_proactive_tick(
     local_issue_map = local_issue_paths or {}
     worker_issue_map = worker_issue_paths or {}
 
-    def _worker_has_slot(mach: str) -> bool:
+    def _worker_has_slot(mach: str, *, work_pass: bool = False) -> bool:
         if is_master and mach not in workers_set:
             return False
         w_held_raw = worker_held_caps.get(mach) if mach in worker_held_caps else cfg.max_held_lanes
         w_held_cap = _norm_held_cap(w_held_raw)
         if w_held_cap is not None and worker_held_counts.get(mach, 0) >= w_held_cap:
             return False
-        if cfg.worker_max_auto_lanes is None:
+        cap = effective_worker_work_lanes(cfg, mach) if work_pass else effective_worker_auto_lanes(cfg, mach)
+        if cap is None:
             return True
-        return worker_active_counts.get(mach, 0) + worker_spawned_counts.get(mach, 0) < cfg.worker_max_auto_lanes
+        return worker_active_counts.get(mach, 0) + worker_spawned_counts.get(mach, 0) < cap
 
-    def _master_candidate_eligible(local_cand: ProactiveCandidate, *, record_skip: bool) -> bool:
+    def _master_candidate_eligible(
+        local_cand: ProactiveCandidate,
+        *,
+        record_skip: bool,
+        work_pass: bool = False,
+    ) -> bool:
         if not allow_local_spawn:
             return False
         if eff_local_held_cap is not None and local_held_count >= eff_local_held_cap:
@@ -1323,7 +1392,8 @@ def evaluate_proactive_tick(
                     }
                 )
             return False
-        if local_active_count + local_spawned_count >= cfg.master_max_auto_lanes:
+        m_cap = effective_master_work_lanes(cfg) if work_pass else cfg.master_max_auto_lanes
+        if local_active_count + local_spawned_count >= m_cap:
             return False
         if not is_repo_autospawn_enabled(
             cfg,
@@ -1402,7 +1472,7 @@ def evaluate_proactive_tick(
                 if is_master and cand_is_local and allow_remote_spawn and ordered_workers and worker_issue_map:
                     if canon_issue_key not in terminal_canon_keys:
                         for w_mach in ordered_workers:
-                            if not _worker_has_slot(w_mach):
+                            if not _worker_has_slot(w_mach, work_pass=work_pass):
                                 continue
                             w_rpath = (worker_issue_map.get(w_mach) or {}).get(canon_issue_key)
                             if not w_rpath:
@@ -1433,8 +1503,9 @@ def evaluate_proactive_tick(
                             )
                         continue
                     if is_master:
-                        if not _master_candidate_eligible(routed_cand, record_skip=not work_pass):
-                            if not allow_remote_spawn and local_active_count + local_spawned_count >= cfg.master_max_auto_lanes:
+                        if not _master_candidate_eligible(routed_cand, record_skip=not work_pass, work_pass=work_pass):
+                            m_cap = effective_master_work_lanes(cfg) if work_pass else cfg.master_max_auto_lanes
+                            if not allow_remote_spawn and local_active_count + local_spawned_count >= m_cap:
                                 break
                             continue
                         local_spawned_count += 1
@@ -1450,6 +1521,9 @@ def evaluate_proactive_tick(
                                     }
                                 )
                             continue
+                        if work_pass and cfg.master_max_work_lanes is not None:
+                            if local_active_count + local_spawned_count >= max(0, int(cfg.master_max_work_lanes)):
+                                continue
                         if not is_repo_autospawn_enabled(
                             cfg,
                             routed_cand.repo,
@@ -1458,15 +1532,16 @@ def evaluate_proactive_tick(
                             for_master_local=False,
                         ):
                             continue
+                        local_spawned_count += 1
                 else:
                     if not allow_remote_spawn:
                         continue
                     cand_mach = (routed_cand.machine or "").strip()
-                    if not _worker_has_slot(cand_mach):
+                    if not _worker_has_slot(cand_mach, work_pass=work_pass):
                         local_rpath = local_issue_map.get(canon_issue_key)
                         if is_master and local_rpath and canon_issue_key not in terminal_canon_keys:
                             local_try = replace(routed_cand, machine="", repo=canon_repo, repo_path=local_rpath)
-                            if _master_candidate_eligible(local_try, record_skip=not work_pass):
+                            if _master_candidate_eligible(local_try, record_skip=not work_pass, work_pass=work_pass):
                                 routed_cand = local_try
                                 routed_local = True
                                 local_spawned_count += 1
@@ -1676,11 +1751,12 @@ def evaluate_proactive_tick(
                     if not block_reason:
                         can_label_auto_factory = True
                         rel_machine = (rel.machine or "").strip()
+                        rel_worker_cap = effective_worker_auto_lanes(cfg, rel_machine) if not rel_is_local else None
                         if is_master and rel_is_local:
                             avail = min(remaining_slots, remaining_local_slots)
-                        elif not rel_is_local and cfg.worker_max_auto_lanes is not None:
+                        elif not rel_is_local and rel_worker_cap is not None:
                             worker_used = worker_active_counts.get(rel_machine, 0) + worker_spawned_counts.get(rel_machine, 0)
-                            avail = min(remaining_slots, max(0, cfg.worker_max_auto_lanes - worker_used))
+                            avail = min(remaining_slots, max(0, rel_worker_cap - worker_used))
                         else:
                             avail = remaining_slots
                         if avail > 0:

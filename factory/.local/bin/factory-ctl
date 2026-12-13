@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import curses
 from dataclasses import asdict, replace
+import io
 import json
 import os
 import shutil
@@ -129,9 +131,15 @@ from lib.kube_watch import (  # noqa: E402
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.decisions_tui import run_decisions_tui  # noqa: E402
-from lib.hq_snapshot import collect_hq_snapshot  # noqa: E402
+from lib.hq_snapshot import build_config_snapshot, collect_hq_snapshot  # noqa: E402
 from lib.hq_tui import TABS as HQ_TABS, _live_terminal_size, run_hq_tui, run_skills_tui  # noqa: E402
-from lib.jev_questions import DEFAULT_CALIBRATION_LOG, FactoryJevRouter, load_gate_modes  # noqa: E402
+from lib.jev_questions import (  # noqa: E402
+    DEFAULT_ACTIVE_GATES,
+    DEFAULT_CALIBRATION_LOG,
+    FactoryJevRouter,
+    load_gate_modes,
+    save_gate_modes,
+)
 from lib.ledger import (  # noqa: E402
     FactoryLedger,
     LaneRecord,
@@ -728,6 +736,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
                 decision_action_fn=hooks.get("decision_action_fn"),
                 repo_action_fn=hooks.get("repo_action_fn"),
+                config_action_fn=hooks.get("config_action_fn"),
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 watch_tick_fn=_watch_tick,
@@ -947,6 +956,18 @@ def _make_hq_tui_hooks(
         save_proactive_config(next_pcfg)
         return f"Updated autospawn ({verb}{(' ' + repo_name) if repo_name else ''})"
 
+    def _config_action(sub_argv: Sequence[str]) -> str:
+        cur_cfg = load_fleet_config()
+        full_argv = ["config", *[str(a) for a in sub_argv], "--json"]
+        if cur_cfg.is_worker() and cur_cfg.master:
+            run_remote_factory_json(cur_cfg.master, full_argv, timeout_s=30.0)
+            return f"[{cur_cfg.master}] updated config ({' '.join(str(a) for a in sub_argv[:2])})"
+        parsed = build_parser().parse_args(full_argv)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            parsed.func(parsed)
+        return f"Updated config ({' '.join(str(a) for a in sub_argv[:2])})"
+
     return {
         "collect_beads_fn": _collect_beads,
         "fetch_bead_detail_fn": _fetch_bead_detail,
@@ -958,6 +979,7 @@ def _make_hq_tui_hooks(
         "remote_alert_action_fn": _remote_alert_action if fleet_cfg.is_master() else None,
         "decision_action_fn": _decision_action,
         "repo_action_fn": _repo_action,
+        "config_action_fn": _config_action,
         "max_lanes": resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
         "is_master": fleet_cfg.is_master(),
     }
@@ -1058,6 +1080,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
                 decision_action_fn=hooks.get("decision_action_fn"),
                 repo_action_fn=hooks.get("repo_action_fn"),
+                config_action_fn=hooks.get("config_action_fn"),
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 beads_interval=max(60.0, float(args.interval) * 4.0),
@@ -1255,6 +1278,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
             "mode": pcfg.mode,
             "auto_spawn_label": pcfg.auto_spawn_label,
             "auto_spawn_work": pcfg.auto_spawn_work,
+            "auto_spawn_work_max_priority": pcfg.auto_spawn_work_max_priority,
             "max_auto_lanes": pcfg.max_auto_lanes,
             "allow_repos": list(pcfg.allow_repos),
             "disabled_repos": list(pcfg.disabled_repos),
@@ -1262,12 +1286,27 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
             "fleet_role": fleet_cfg.role,
             "master_spawn_policy": pcfg.master_spawn_policy,
             "master_max_auto_lanes": pcfg.master_max_auto_lanes,
+            "master_max_work_lanes": pcfg.master_max_work_lanes,
+            "worker_max_auto_lanes": pcfg.worker_max_auto_lanes,
+            "worker_max_work_lanes": pcfg.worker_max_work_lanes,
+            "worker_auto_lanes": dict(pcfg.worker_auto_lanes),
+            "worker_work_lanes": dict(pcfg.worker_work_lanes),
             "master_allow_repos": list(pcfg.master_allow_repos),
             "online_workers": online_workers,
             "execution_mode": exec_mode,
             "host_capable": host_caps.capable if host_caps is not None else None,
             "host_block_reasons": list(host_caps.reasons) if host_caps is not None else [],
         }
+
+    def _config_summary(fleet_snaps: list, all_lanes: Sequence[LaneRecord], active_gates: Mapping[str, bool]) -> dict:
+        return build_config_snapshot(
+            proactive_cfg=load_proactive_config(),
+            fleet_cfg=fleet_cfg,
+            kube_watch_cfg=load_kube_watch_config(),
+            gates=active_gates,
+            fleet_hosts=[s.summary_dict() for s in fleet_snaps],
+            lanes=all_lanes,
+        )
 
     snapshot = collect_hq_snapshot(
         beads_fn=None if bool(getattr(args, "no_beads", False)) else (lambda: collect_local_beads(_resolve_beads_watch_repos(args), use_cache=not fresh_mode)),
@@ -1279,6 +1318,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend)),
         fleet_snapshots_fn=fleet_snaps_fn,
         proactive_fn=_proactive_summary,
+        config_fn=_config_summary,
         wiki_queue_fn=ro_ledger.wiki_queue_summary,
         wiki_hub_fn=None if fast_core_only else (lambda: inspect_wiki_hub(load_wiki_config())),
         parse_since_fn=parse_since,
@@ -1880,6 +1920,7 @@ def _run_report_view(
                 remote_alert_action_fn=hooks["remote_alert_action_fn"],
                 decision_action_fn=hooks.get("decision_action_fn"),
                 repo_action_fn=hooks.get("repo_action_fn"),
+                config_action_fn=hooks.get("config_action_fn"),
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 beads_interval=120.0,
@@ -2731,11 +2772,15 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 if getattr(args, "master_max_lanes", None) is not None
                 else existing.master_max_auto_lanes
             ),
+            master_max_work_lanes=existing.master_max_work_lanes,
             worker_max_auto_lanes=(
                 (None if int(args.worker_max_lanes) < 0 else int(args.worker_max_lanes))
                 if getattr(args, "worker_max_lanes", None) is not None
                 else existing.worker_max_auto_lanes
             ),
+            worker_max_work_lanes=existing.worker_max_work_lanes,
+            worker_auto_lanes=dict(existing.worker_auto_lanes),
+            worker_work_lanes=dict(existing.worker_work_lanes),
             master_allow_repos=master_allow_repos,
             min_free_ram_gb=(
                 max(0.0, float(args.min_free_ram))
@@ -3393,6 +3438,317 @@ def _run_decide_watch(args: argparse.Namespace) -> int:
         if outcome == "reload":
             os.execv(sys.executable, [sys.executable, *sys.argv])
         return 0
+
+
+def _parse_cli_bool_str(raw: str | None) -> bool | None:
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Expected boolean value (true/false/on/off), got: {raw!r}")
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    action = args.config_cmd
+    proactive_path = Path(args.proactive_config).expanduser() if getattr(args, "proactive_config", None) else None
+    fleet_path = Path(args.fleet_config).expanduser() if getattr(args, "fleet_config", None) else None
+    kube_path = Path(args.kube_config).expanduser() if getattr(args, "kube_config", None) else None
+    gates_path = Path(args.gates_config).expanduser() if getattr(args, "gates_config", None) else None
+
+    if action == "show":
+        fleet_cfg = load_fleet_config(config_path=fleet_path)
+        pcfg = load_proactive_config(config_path=proactive_path)
+        kw_cfg = load_kube_watch_config(config_path=kube_path)
+        gates = load_gate_modes(config_path=gates_path)
+        db_path = Path(args.db) if getattr(args, "db", None) else None
+        ledger = FactoryLedger(db_path=db_path)
+        lanes = list(ledger.list_lanes(active_only=False))
+        fleet_hosts: list[dict] = []
+        if fleet_cfg.is_master() and not bool(getattr(args, "local", False)):
+            try:
+                snaps = collect_fleet_snapshots(
+                    fleet_cfg,
+                    include_beads=False,
+                    include_labeled=False,
+                    include_tokens=False,
+                    include_skills=False,
+                    max_cache_age_s=25.0,
+                )
+                for s in snaps:
+                    fleet_hosts.append(s.summary_dict())
+                    if s.ok:
+                        lanes.extend(s.lanes)
+            except Exception:
+                pass
+        payload = build_config_snapshot(
+            proactive_cfg=pcfg,
+            fleet_cfg=fleet_cfg,
+            kube_watch_cfg=kw_cfg,
+            gates=gates,
+            fleet_hosts=fleet_hosts,
+            lanes=lanes,
+        )
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if action == "proactive":
+        cur = load_proactive_config(config_path=proactive_path, env={})
+        updates: dict[str, Any] = {}
+        b_enabled = _parse_cli_bool_str(getattr(args, "enabled", None))
+        if b_enabled is not None:
+            updates["enabled"] = b_enabled
+        b_paused = _parse_cli_bool_str(getattr(args, "paused", None))
+        if b_paused is not None:
+            updates["paused"] = b_paused
+        if getattr(args, "mode", None) is not None:
+            if args.mode not in VALID_PROACTIVE_MODES:
+                raise ValueError(f"Unsupported proactive mode: {args.mode!r}")
+            updates["mode"] = args.mode
+        b_work = _parse_cli_bool_str(getattr(args, "auto_spawn_work", None))
+        if b_work is not None:
+            updates["auto_spawn_work"] = b_work
+        if getattr(args, "work_max_priority", None) is not None:
+            updates["auto_spawn_work_max_priority"] = max(0, min(4, int(args.work_max_priority)))
+        if getattr(args, "max_auto_lanes", None) is not None:
+            updates["max_auto_lanes"] = max(0, int(args.max_auto_lanes))
+        if getattr(args, "max_held_lanes", None) is not None:
+            val = int(args.max_held_lanes)
+            updates["max_held_lanes"] = None if val < 0 else val
+        if getattr(args, "master_spawn", None) is not None:
+            ms = str(args.master_spawn).strip().lower()
+            if ms not in VALID_MASTER_SPAWN_POLICIES:
+                raise ValueError(f"Unsupported master spawn policy: {ms!r}")
+            updates["master_spawn_policy"] = ms
+        if getattr(args, "master_max_lanes", None) is not None:
+            updates["master_max_auto_lanes"] = max(0, int(args.master_max_lanes))
+        if getattr(args, "master_work_lanes", None) is not None:
+            val = int(args.master_work_lanes)
+            updates["master_max_work_lanes"] = None if val < 0 else val
+        if getattr(args, "worker_max_lanes", None) is not None:
+            val = int(args.worker_max_lanes)
+            updates["worker_max_auto_lanes"] = None if val < 0 else val
+        if getattr(args, "worker_work_lanes", None) is not None:
+            val = int(args.worker_work_lanes)
+            updates["worker_max_work_lanes"] = None if val < 0 else val
+        if getattr(args, "preferred_worker", None) is not None:
+            pw = str(args.preferred_worker).strip()
+            updates["preferred_worker"] = "" if pw.lower() in ("none", "clear", "-") else pw
+        if getattr(args, "max_proposals", None) is not None:
+            updates["max_proposals_per_tick"] = max(0, int(args.max_proposals))
+        if getattr(args, "max_release_alerts", None) is not None:
+            updates["max_release_alerts_per_tick"] = max(0, int(args.max_release_alerts))
+        if getattr(args, "poll_interval", None) is not None:
+            updates["poll_interval_s"] = max(30.0, float(args.poll_interval))
+        if getattr(args, "cooldown", None) is not None:
+            updates["cooldown_seconds"] = max(60.0, float(args.cooldown))
+        if getattr(args, "proposal_escalation", None) is not None:
+            updates["proposal_escalation_seconds"] = max(0.0, float(args.proposal_escalation))
+        if getattr(args, "min_free_ram", None) is not None:
+            updates["min_free_ram_gb"] = max(0.0, float(args.min_free_ram))
+        if getattr(args, "min_free_disk", None) is not None:
+            updates["min_free_disk_gb"] = max(0.0, float(args.min_free_disk))
+        if getattr(args, "model", None) is not None:
+            updates["model"] = str(args.model).strip() or cur.model
+        if getattr(args, "quiet_hours", None) is not None:
+            qh_raw = str(args.quiet_hours).strip().lower()
+            if qh_raw in ("", "none", "off", "clear"):
+                updates["quiet_hours"] = None
+            else:
+                parts = qh_raw.split("-", 1)
+                if len(parts) != 2:
+                    raise ValueError("--quiet-hours must be START-END or none")
+                updates["quiet_hours"] = (int(parts[0]) % 24, int(parts[1]) % 24)
+        updated = replace(cur, **updates) if updates else cur
+        saved = save_proactive_config(updated, config_path=proactive_path)
+        if getattr(args, "json", False):
+            print(json.dumps({"saved": str(saved), "config": updated.to_dict()}, indent=2))
+        else:
+            print(f"updated proactive config ({', '.join(sorted(updates.keys())) or 'unchanged'})")
+        return 0
+
+    if action == "fleet":
+        cur = load_fleet_config(config_path=fleet_path, env={})
+        updates = {}
+        if getattr(args, "fleet_max_lanes", None) is not None:
+            updates["max_lanes"] = max(1, int(args.fleet_max_lanes))
+        if getattr(args, "fleet_max_held_lanes", None) is not None:
+            val = int(args.fleet_max_held_lanes)
+            updates["max_held_lanes"] = None if val < 0 else val
+        b_disc = _parse_cli_bool_str(getattr(args, "auto_discover", None))
+        if b_disc is not None:
+            updates["auto_discover_hc"] = b_disc
+        if getattr(args, "poll_timeout", None) is not None:
+            updates["poll_timeout_s"] = max(1.0, float(args.poll_timeout))
+        updated = replace(cur, **updates) if updates else cur
+        saved = save_fleet_config(updated, config_path=fleet_path)
+        if getattr(args, "json", False):
+            print(json.dumps({"saved": str(saved), "config": updated.to_dict()}, indent=2))
+        else:
+            print(f"updated fleet config ({', '.join(sorted(updates.keys())) or 'unchanged'})")
+        return 0
+
+    if action == "host":
+        target_host = str(args.host or "").strip()
+        if not target_host:
+            raise ValueError("Host name is required")
+        fleet_cfg = load_fleet_config(config_path=fleet_path, env={})
+        local_name = fleet_cfg.resolved_host_name()
+        is_local_host = target_host in ("local", local_name)
+        changed: list[str] = []
+        proactive_out: dict[str, Any] | None = None
+        fleet_out: dict[str, Any] | None = None
+
+        wants_proactive = (
+            getattr(args, "auto_lanes", None) is not None
+            or getattr(args, "work_lanes", None) is not None
+            or getattr(args, "master_spawn", None) is not None
+        )
+        if wants_proactive:
+            cur_p = load_proactive_config(config_path=proactive_path, env={})
+            p_updates: dict[str, Any] = {}
+            if is_local_host:
+                if getattr(args, "auto_lanes", None) is not None:
+                    p_updates["master_max_auto_lanes"] = max(0, int(args.auto_lanes))
+                    changed.append(f"auto_lanes={p_updates['master_max_auto_lanes']}")
+                if getattr(args, "work_lanes", None) is not None:
+                    val = int(args.work_lanes)
+                    p_updates["master_max_work_lanes"] = None if val < 0 else val
+                    changed.append(f"work_lanes={'inherit' if val < 0 else val}")
+                if getattr(args, "master_spawn", None) is not None:
+                    ms = str(args.master_spawn).strip().lower()
+                    if ms not in VALID_MASTER_SPAWN_POLICIES:
+                        raise ValueError(f"Unsupported master spawn policy: {ms!r}")
+                    p_updates["master_spawn_policy"] = ms
+                    changed.append(f"master_spawn={ms}")
+            else:
+                if getattr(args, "auto_lanes", None) is not None:
+                    val = int(args.auto_lanes)
+                    next_auto = dict(cur_p.worker_auto_lanes)
+                    if val < 0:
+                        next_auto.pop(target_host, None)
+                        changed.append("auto_lanes=default")
+                    else:
+                        next_auto[target_host] = val
+                        changed.append(f"auto_lanes={val}")
+                    p_updates["worker_auto_lanes"] = next_auto
+                if getattr(args, "work_lanes", None) is not None:
+                    val = int(args.work_lanes)
+                    next_work = dict(cur_p.worker_work_lanes)
+                    if val < 0:
+                        next_work.pop(target_host, None)
+                        changed.append("work_lanes=default")
+                    else:
+                        next_work[target_host] = val
+                        changed.append(f"work_lanes={val}")
+                    p_updates["worker_work_lanes"] = next_work
+            updated_p = replace(cur_p, **p_updates) if p_updates else cur_p
+            save_proactive_config(updated_p, config_path=proactive_path)
+            proactive_out = updated_p.to_dict()
+
+        wants_fleet = (
+            getattr(args, "host_max_lanes", None) is not None
+            or getattr(args, "host_max_held_lanes", None) is not None
+        )
+        if wants_fleet:
+            if is_local_host:
+                f_updates: dict[str, Any] = {}
+                if getattr(args, "host_max_lanes", None) is not None:
+                    f_updates["max_lanes"] = max(1, int(args.host_max_lanes))
+                    changed.append(f"max_lanes={f_updates['max_lanes']}")
+                if getattr(args, "host_max_held_lanes", None) is not None:
+                    val = int(args.host_max_held_lanes)
+                    f_updates["max_held_lanes"] = None if val < 0 else val
+                    changed.append(f"max_held_lanes={'auto' if val < 0 else val}")
+                updated_f = replace(fleet_cfg, **f_updates) if f_updates else fleet_cfg
+                save_fleet_config(updated_f, config_path=fleet_path)
+                fleet_out = updated_f.to_dict()
+            else:
+                remote_argv = ["config", "fleet", "--json"]
+                if getattr(args, "host_max_lanes", None) is not None:
+                    remote_argv.extend(["--max-lanes", str(max(1, int(args.host_max_lanes)))])
+                    changed.append(f"max_lanes={max(1, int(args.host_max_lanes))}")
+                if getattr(args, "host_max_held_lanes", None) is not None:
+                    val = int(args.host_max_held_lanes)
+                    remote_argv.extend(["--max-held-lanes", str(val)])
+                    changed.append(f"max_held_lanes={'auto' if val < 0 else val}")
+                res = run_remote_factory_json(target_host, remote_argv, timeout_s=max(15.0, fleet_cfg.poll_timeout_s))
+                fleet_out = res.get("config") if isinstance(res, dict) else res
+
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "host": local_name if is_local_host else target_host,
+                        "is_local": is_local_host,
+                        "changed": changed,
+                        "proactive": proactive_out,
+                        "fleet": fleet_out,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            host_label = local_name if is_local_host else target_host
+            print(f"updated host {host_label}: {', '.join(changed) or 'unchanged'}")
+        return 0
+
+    if action == "gate":
+        gate_name = str(args.gate or "").strip()
+        if gate_name not in DEFAULT_ACTIVE_GATES:
+            raise ValueError(f"Unknown Jev gate {gate_name!r}; expected one of {', '.join(sorted(DEFAULT_ACTIVE_GATES))}")
+        modes = load_gate_modes(config_path=gates_path)
+        mode_arg = str(args.state or "toggle").strip().lower()
+        if mode_arg == "toggle":
+            next_val = not bool(modes.get(gate_name, False))
+        elif mode_arg in ("on", "true", "1", "enable"):
+            next_val = True
+        elif mode_arg in ("off", "false", "0", "disable"):
+            next_val = False
+        else:
+            raise ValueError(f"Unsupported gate state {args.state!r}; expected on, off, or toggle")
+        modes[gate_name] = next_val
+        saved = save_gate_modes(modes, config_path=gates_path)
+        if getattr(args, "json", False):
+            print(json.dumps({"saved": str(saved), "gate": gate_name, "enabled": next_val, "gates": modes}, indent=2))
+        else:
+            print(f"gate {gate_name} -> {'on' if next_val else 'off'}")
+        return 0
+
+    if action == "kube-watch":
+        cur = load_kube_watch_config(config_path=kube_path)
+        updates = {}
+        for attr, field_name in (
+            ("enabled", "enabled"),
+            ("paused", "paused"),
+            ("watch_alerts", "watch_alerts"),
+            ("watch_renovate", "watch_renovate"),
+            ("watch_cves", "watch_cves"),
+            ("auto_close", "auto_close_resolved_alerts"),
+            ("use_jev", "use_jev"),
+            ("use_flash", "use_flash"),
+            ("sync_dolt", "sync_dolt"),
+        ):
+            bval = _parse_cli_bool_str(getattr(args, attr, None))
+            if bval is not None:
+                updates[field_name] = bval
+        if getattr(args, "mode", None) is not None:
+            if args.mode not in VALID_KUBE_WATCH_MODES:
+                raise ValueError(f"Unsupported kube-watch mode: {args.mode!r}")
+            updates["mode"] = args.mode
+        if getattr(args, "max_beads", None) is not None:
+            updates["max_beads_per_tick"] = max(1, int(args.max_beads))
+        updated = replace(cur, **updates) if updates else cur
+        saved = save_kube_watch_config(updated, config_path=kube_path)
+        if getattr(args, "json", False):
+            print(json.dumps({"saved": str(saved), "config": updated.to_dict()}, indent=2))
+        else:
+            print(f"updated kube-watch ({', '.join(sorted(updates.keys())) or 'unchanged'})")
+        return 0
+
+    raise RuntimeError(f"Unknown config subcommand: {action}")
 
 
 def cmd_decide(args: argparse.Namespace) -> int:
@@ -4522,6 +4878,88 @@ def build_parser() -> argparse.ArgumentParser:
     p_decide.add_argument("--target-agent", choices=("ceo", "proactive"), default=None, help="Override target agent (default: auto-route by alert source)")
     p_decide.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_decide.set_defaults(func=cmd_decide)
+
+    p_cfg = sub.add_parser("config", help="View and update HQ, proactive, per-host lane, kube-watch, and Jev gate configs")
+    cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
+
+    p_cfg_show = cfg_sub.add_parser("show", help="Show unified HQ/proactive/host/kube-watch/gates config JSON")
+    p_cfg_show.add_argument("--local", action="store_true", help="Skip remote fleet poll")
+    p_cfg_show.add_argument("--proactive-config", default=None)
+    p_cfg_show.add_argument("--fleet-config", default=None)
+    p_cfg_show.add_argument("--kube-config", default=None)
+    p_cfg_show.add_argument("--gates-config", default=None)
+    p_cfg_show.set_defaults(func=cmd_config)
+
+    p_cfg_pr = cfg_sub.add_parser("proactive", help="Update proactive.json settings (partial patch)")
+    p_cfg_pr.add_argument("--enabled", default=None, help="true/false")
+    p_cfg_pr.add_argument("--paused", default=None, help="true/false")
+    p_cfg_pr.add_argument("--mode", choices=("propose", "propose_and_labeled", "auto_spawn"), default=None)
+    p_cfg_pr.add_argument("--auto-spawn-work", default=None, help="true/false")
+    p_cfg_pr.add_argument("--work-max-priority", type=int, choices=(0, 1, 2, 3, 4), default=None)
+    p_cfg_pr.add_argument("--max-auto-lanes", type=int, default=None)
+    p_cfg_pr.add_argument("--max-held-lanes", type=int, default=None, help=">=0 or -1 for auto")
+    p_cfg_pr.add_argument("--master-spawn", choices=("never", "when_no_workers", "always"), default=None)
+    p_cfg_pr.add_argument("--master-max-lanes", type=int, default=None)
+    p_cfg_pr.add_argument("--master-work-lanes", type=int, default=None, help=">=0 or -1 to inherit master auto lanes")
+    p_cfg_pr.add_argument("--worker-max-lanes", type=int, default=None, help=">=0 or -1 for unlimited")
+    p_cfg_pr.add_argument("--worker-work-lanes", type=int, default=None, help=">=0 or -1 to inherit worker auto lanes")
+    p_cfg_pr.add_argument("--preferred-worker", default=None, help="Worker name or 'none'")
+    p_cfg_pr.add_argument("--max-proposals", type=int, default=None)
+    p_cfg_pr.add_argument("--max-release-alerts", type=int, default=None)
+    p_cfg_pr.add_argument("--poll-interval", type=float, default=None)
+    p_cfg_pr.add_argument("--cooldown", type=float, default=None)
+    p_cfg_pr.add_argument("--proposal-escalation", type=float, default=None)
+    p_cfg_pr.add_argument("--min-free-ram", type=float, default=None)
+    p_cfg_pr.add_argument("--min-free-disk", type=float, default=None)
+    p_cfg_pr.add_argument("--model", default=None)
+    p_cfg_pr.add_argument("--quiet-hours", default=None, help="START-END or none")
+    p_cfg_pr.add_argument("--json", action="store_true")
+    p_cfg_pr.add_argument("--proactive-config", default=None)
+    p_cfg_pr.set_defaults(func=cmd_config)
+
+    p_cfg_fl = cfg_sub.add_parser("fleet", help="Update local fleet.json limits and discovery settings")
+    p_cfg_fl.add_argument("--max-lanes", dest="fleet_max_lanes", type=int, default=None)
+    p_cfg_fl.add_argument("--max-held-lanes", dest="fleet_max_held_lanes", type=int, default=None, help=">=0 or -1 for auto")
+    p_cfg_fl.add_argument("--auto-discover", default=None, help="true/false")
+    p_cfg_fl.add_argument("--poll-timeout", type=float, default=None)
+    p_cfg_fl.add_argument("--json", action="store_true")
+    p_cfg_fl.add_argument("--fleet-config", default=None)
+    p_cfg_fl.set_defaults(func=cmd_config)
+
+    p_cfg_host = cfg_sub.add_parser("host", help="Configure per-host total lanes, held cap, auto-spawn lanes, and work auto-lanes")
+    p_cfg_host.add_argument("host", help="Host name (Master HQ or worker machine)")
+    p_cfg_host.add_argument("--max-lanes", dest="host_max_lanes", type=int, default=None, help="Host fleet.json max_lanes")
+    p_cfg_host.add_argument("--max-held-lanes", dest="host_max_held_lanes", type=int, default=None, help="Host fleet.json max_held_lanes (0=off, -1=auto)")
+    p_cfg_host.add_argument("--auto-lanes", type=int, default=None, help="Proactive auto-spawn lane cap for host (-1 clears worker override)")
+    p_cfg_host.add_argument("--work-lanes", type=int, default=None, help="Proactive work auto-spawn lane cap for host (-1 inherits auto lanes)")
+    p_cfg_host.add_argument("--master-spawn", choices=("never", "when_no_workers", "always"), default=None)
+    p_cfg_host.add_argument("--json", action="store_true")
+    p_cfg_host.add_argument("--proactive-config", default=None)
+    p_cfg_host.add_argument("--fleet-config", default=None)
+    p_cfg_host.set_defaults(func=cmd_config)
+
+    p_cfg_gate = cfg_sub.add_parser("gate", help="Toggle or set an active Jev gate in gates.json")
+    p_cfg_gate.add_argument("gate", help="Gate name")
+    p_cfg_gate.add_argument("state", nargs="?", default="toggle", choices=("on", "off", "toggle"))
+    p_cfg_gate.add_argument("--json", action="store_true")
+    p_cfg_gate.add_argument("--gates-config", default=None)
+    p_cfg_gate.set_defaults(func=cmd_config)
+
+    p_cfg_kw = cfg_sub.add_parser("kube-watch", help="Update kube-watch.json settings (partial patch)")
+    p_cfg_kw.add_argument("--enabled", default=None)
+    p_cfg_kw.add_argument("--paused", default=None)
+    p_cfg_kw.add_argument("--mode", choices=("propose", "propose_and_renovate", "auto_safe"), default=None)
+    p_cfg_kw.add_argument("--watch-alerts", default=None)
+    p_cfg_kw.add_argument("--watch-renovate", default=None)
+    p_cfg_kw.add_argument("--watch-cves", default=None)
+    p_cfg_kw.add_argument("--auto-close", default=None)
+    p_cfg_kw.add_argument("--use-jev", default=None)
+    p_cfg_kw.add_argument("--use-flash", default=None)
+    p_cfg_kw.add_argument("--sync-dolt", default=None)
+    p_cfg_kw.add_argument("--max-beads", type=int, default=None)
+    p_cfg_kw.add_argument("--json", action="store_true")
+    p_cfg_kw.add_argument("--kube-config", default=None)
+    p_cfg_kw.set_defaults(func=cmd_config)
 
     return p
 

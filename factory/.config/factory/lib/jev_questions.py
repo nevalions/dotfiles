@@ -114,6 +114,20 @@ def load_gate_modes(config_path: Path | None = None) -> dict[str, bool]:
     return modes
 
 
+def save_gate_modes(modes: Mapping[str, bool], config_path: Path | None = None) -> Path:
+    """Atomically persist active Jev gate toggles to `gates.json`."""
+    path = Path(config_path).expanduser() if config_path is not None else DEFAULT_CONFIG_PATH
+    merged = load_gate_modes(config_path=path)
+    for key, val in modes.items():
+        if key in DEFAULT_ACTIVE_GATES and isinstance(val, bool):
+            merged[key] = val
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
 def _questions_intake(jg: Any) -> dict[str, Any]:
     return {
         "is_mechanical_edit": jg.noul(

@@ -12,6 +12,7 @@ const TABS = [
   { id: "skills", label: "Skills", key: "6" },
   { id: "decisions", label: "Decisions", key: "7" },
   { id: "repos", label: "Repos", key: "8" },
+  { id: "config", label: "Config", key: "9" },
 ];
 const TAB_IDS = TABS.map((t) => t.id);
 const SINCE = ["all", "30d", "7d", "24h", "today"];
@@ -638,6 +639,7 @@ export default class FactoryHq extends View {
       }
       if (!prev.proactive && parsed.proactive) merged.proactive = parsed.proactive;
       else if (!parsed.proactive && prev.proactive) merged.proactive = prev.proactive;
+      if (!parsed.config && prev.config) merged.config = prev.config;
       if (!beads && this.loaded.beads && Array.isArray(prev.autospawn_repos) && prev.autospawn_repos.length > 0 && (!Array.isArray(parsed.autospawn_repos) || parsed.autospawn_repos.length === 0)) {
         merged.autospawn_repos = prev.autospawn_repos;
       }
@@ -1104,6 +1106,8 @@ export default class FactoryHq extends View {
         return this.decisionsView(t, c, cx);
       case "repos":
         return this.reposView(t, c);
+      case "config":
+        return this.configView(t, c);
       default:
         return this.dashView(t, c);
     }
@@ -1722,6 +1726,8 @@ export default class FactoryHq extends View {
     const prioritized = enabledRepos.filter((r) => r.priority_rank !== null && r.priority_rank !== undefined);
     const engineLabel = !p ? "autospawn" : !p.enabled ? "OFF" : p.paused ? "PAUSED" : `ON · ${words(p.mode || "propose_and_labeled")}`;
     const engineTone = !p ? t.muted : !p.enabled ? t.dim : p.paused ? c.warn : c.ok;
+    const workOn = Boolean(p?.auto_spawn_work);
+    const workMaxP = num(p?.auto_spawn_work_max_priority, 2);
     return h_flex()
       .id("dash-autospawn-strip")
       .flex_wrap()
@@ -1729,6 +1735,18 @@ export default class FactoryHq extends View {
       .items_center()
       .child(div().text_size(10).font_semibold().text_color(t.dim).child("AUTOSPAWN"))
       .child(pill(engineLabel, engineTone))
+      .when(Boolean(p), (el) =>
+        el.child(
+          div()
+            .id("dash-autospawn-work-pill")
+            .cursor_pointer()
+            .on_click((_e, cx) => {
+              this.setTab("config", cx);
+              cx.notify();
+            })
+            .child(pill(workOn ? `work ON ≤P${workMaxP}` : "work OFF", workOn ? c.working : t.dim)),
+        ),
+      )
       .when(repos.length > 0, (el) =>
         el.child(
           div()
@@ -1759,6 +1777,15 @@ export default class FactoryHq extends View {
           tone: c.teal,
           onClick: (_e, cx) => {
             this.setTab("repos", cx);
+            cx.notify();
+          },
+        }),
+      )
+      .child(
+        this.button(t, "dash-open-config", "Config", {
+          tone: c.violet,
+          onClick: (_e, cx) => {
+            this.setTab("config", cx);
             cx.notify();
           },
         }),
@@ -3183,6 +3210,629 @@ export default class FactoryHq extends View {
             ? v_flex().gap(6).children(shown.map((r) => this.repoRow(t, c, r)))
             : empty(t, repos.length === 0 ? "No repositories discovered yet." : `No repositories match filter "${this.repoFilter}".`),
         }),
+      );
+  }
+
+  configData() {
+    const d = this.data ?? {};
+    const cfg = d.config;
+    if (cfg && typeof cfg === "object") return cfg;
+    const p = d.proactive ?? {};
+    const hosts = [];
+    for (const h of d.fleet ?? []) {
+      const name = h.machine || h.host_name || "";
+      if (!name) continue;
+      hosts.push({
+        host: name,
+        role: h.role || "worker",
+        is_local: false,
+        online: Boolean(h.ok),
+        state: h.state || (h.ok ? "connected" : "offline"),
+        active_lanes: num(h.active_lanes),
+        held_lanes: num(h.held_lanes),
+        max_lanes: h.max_lanes ?? null,
+        max_held_lanes: h.max_held_lanes ?? null,
+        max_held_lanes_override: h.max_held_lanes ?? null,
+        auto_lanes: p.worker_auto_lanes?.[name] ?? p.worker_max_auto_lanes ?? null,
+        auto_lanes_override: p.worker_auto_lanes?.[name] ?? null,
+        work_lanes: p.worker_work_lanes?.[name] ?? p.worker_max_work_lanes ?? p.worker_auto_lanes?.[name] ?? p.worker_max_auto_lanes ?? null,
+        work_lanes_override: p.worker_work_lanes?.[name] ?? null,
+      });
+    }
+    return {
+      proactive: p,
+      fleet: { max_lanes: d.max_lanes ?? 4, resolved_max_lanes: d.max_lanes ?? 4 },
+      kube_watch: null,
+      gates: d.gates ?? {},
+      hosts,
+    };
+  }
+
+  cfgStepper(t, c, id, label, valueText, { onDec, onInc, onReset = null, decDisabled = false, incDisabled = false, sub = "", tone = null } = {}) {
+    const busy = Boolean(this.busyAction);
+    const accent = tone ?? t.foreground;
+    return v_flex()
+      .min_w(132)
+      .px(10)
+      .py(7)
+      .gap(4)
+      .rounded(8)
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .gap(6)
+          .child(div().text_size(10).font_medium().text_color(t.dim).child(label.toUpperCase()))
+          .when(Boolean(sub), (el) => el.child(div().text_size(9).text_color(t.muted).child(sub))),
+      )
+      .child(
+        h_flex()
+          .gap(4)
+          .items_center()
+          .child(this.button(t, `${id}-dec`, "−", { tone: t.muted, disabled: busy || decDisabled, onClick: onDec }))
+          .child(div().flex_1().min_w(36).text_center().text_size(12).font_semibold().text_color(accent).child(String(valueText)))
+          .child(this.button(t, `${id}-inc`, "+", { tone: c.info, disabled: busy || incDisabled, onClick: onInc }))
+          .when(typeof onReset === "function", (el) =>
+            el.child(this.button(t, `${id}-rst`, "×", { tone: t.dim, disabled: busy, onClick: onReset })),
+          ),
+      );
+  }
+
+  cfgAction(key, label, subArgs, cx, { confirm = false } = {}) {
+    this.action(key, label, this.hqActionArgs(subArgs), cx, { confirm });
+  }
+
+  hostConfigRow(t, c, h) {
+    const isMaster = h.role === "master" || h.is_local;
+    const online = Boolean(h.online);
+    const remoteOffline = !h.is_local && !online;
+    const maxLanes = h.max_lanes !== null && h.max_lanes !== undefined ? num(h.max_lanes) : null;
+    const heldCap = h.max_held_lanes !== null && h.max_held_lanes !== undefined ? num(h.max_held_lanes) : null;
+    const heldOver = h.max_held_lanes_override;
+    const autoLanes = h.auto_lanes !== null && h.auto_lanes !== undefined ? num(h.auto_lanes) : null;
+    const autoOver = h.auto_lanes_override;
+    const workLanes = h.work_lanes !== null && h.work_lanes !== undefined ? num(h.work_lanes) : null;
+    const workOver = h.work_lanes_override;
+    const tone = !online ? c.warn : isMaster ? c.violet : c.info;
+
+    const totalText = maxLanes === null ? "?" : String(maxLanes);
+    const autoText = autoLanes === null ? "∞" : String(autoLanes);
+    const autoSub = isMaster ? "master" : autoOver !== null && autoOver !== undefined ? "custom" : "default";
+    const workText = workLanes === null ? "∞" : String(workLanes);
+    const workSub = workOver !== null && workOver !== undefined ? "custom" : "inherit";
+    const heldText = heldOver === 0 ? "off" : heldCap === null ? "auto" : String(heldCap);
+    const heldSub = heldOver !== null && heldOver !== undefined ? (heldOver === 0 ? "disabled" : "custom") : "auto";
+
+    return v_flex()
+      .id(`cfg-host-${h.host}`)
+      .p(10)
+      .gap(8)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(alpha(tone, online ? 0.35 : 0.25))
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .flex_wrap()
+          .child(dot(online ? c.ok : c.warn, 8))
+          .child(div().text_size(13).font_semibold().text_color(t.foreground).child(h.host))
+          .child(pill(String(h.role || "worker").toUpperCase(), isMaster ? c.violet : c.info, { size: 10 }))
+          .child(pill(h.state || (online ? "connected" : "offline"), online ? c.ok : c.warn, { size: 10 }))
+          .child(div().flex_1())
+          .child(pill(`${num(h.active_lanes)}/${totalText} active`, num(h.active_lanes) > 0 ? c.working : t.dim, { size: 10 }))
+          .when(num(h.held_lanes) > 0, (el) => el.child(pill(`⏸ ${num(h.held_lanes)} held`, c.warn, { size: 10 }))),
+      )
+      .child(
+        h_flex()
+          .gap(8)
+          .flex_wrap()
+          .child(
+            this.cfgStepper(t, c, `host-${h.host}-max`, "Total lanes", totalText, {
+              sub: remoteOffline ? "offline" : "fleet.json",
+              tone: c.info,
+              decDisabled: remoteOffline || maxLanes === null || maxLanes <= 1,
+              incDisabled: remoteOffline || (maxLanes !== null && maxLanes >= 16),
+              onDec: (_e, cx) =>
+                this.cfgAction(
+                  `host-${h.host}-max-dec`,
+                  `${h.host} max_lanes ${Math.max(1, (maxLanes ?? 2) - 1)}`,
+                  ["config", "host", h.host, "--max-lanes", String(Math.max(1, (maxLanes ?? 2) - 1))],
+                  cx,
+                ),
+              onInc: (_e, cx) =>
+                this.cfgAction(
+                  `host-${h.host}-max-inc`,
+                  `${h.host} max_lanes ${(maxLanes ?? 2) + 1}`,
+                  ["config", "host", h.host, "--max-lanes", String((maxLanes ?? 2) + 1)],
+                  cx,
+                ),
+            }),
+          )
+          .child(
+            this.cfgStepper(t, c, `host-${h.host}-auto`, "Auto lanes", autoText, {
+              sub: autoSub,
+              tone: c.ok,
+              decDisabled: autoLanes !== null && autoLanes <= 0,
+              incDisabled: autoLanes !== null && autoLanes >= 16,
+              onDec: (_e, cx) => {
+                const next = autoLanes === null ? 1 : Math.max(0, autoLanes - 1);
+                this.cfgAction(`host-${h.host}-auto-dec`, `${h.host} auto_lanes ${next}`, ["config", "host", h.host, "--auto-lanes", String(next)], cx);
+              },
+              onInc: (_e, cx) => {
+                const next = autoLanes === null ? 1 : autoLanes + 1;
+                this.cfgAction(`host-${h.host}-auto-inc`, `${h.host} auto_lanes ${next}`, ["config", "host", h.host, "--auto-lanes", String(next)], cx);
+              },
+              onReset: !isMaster && autoOver !== null && autoOver !== undefined
+                ? (_e, cx) => this.cfgAction(`host-${h.host}-auto-rst`, `${h.host} auto_lanes default`, ["config", "host", h.host, "--auto-lanes", "-1"], cx)
+                : null,
+            }),
+          )
+          .child(
+            this.cfgStepper(t, c, `host-${h.host}-work`, "Work lanes", workText, {
+              sub: workSub,
+              tone: workLanes === 0 ? c.warn : c.violet,
+              decDisabled: workLanes !== null && workLanes <= 0,
+              incDisabled: workLanes !== null && workLanes >= 16,
+              onDec: (_e, cx) => {
+                const base = workLanes !== null ? workLanes : autoLanes !== null ? autoLanes : 1;
+                const next = Math.max(0, base - 1);
+                this.cfgAction(`host-${h.host}-work-dec`, `${h.host} work_lanes ${next}`, ["config", "host", h.host, "--work-lanes", String(next)], cx);
+              },
+              onInc: (_e, cx) => {
+                const base = workLanes !== null ? workLanes : autoLanes !== null ? autoLanes : 0;
+                const next = base + 1;
+                this.cfgAction(`host-${h.host}-work-inc`, `${h.host} work_lanes ${next}`, ["config", "host", h.host, "--work-lanes", String(next)], cx);
+              },
+              onReset: workOver !== null && workOver !== undefined
+                ? (_e, cx) => this.cfgAction(`host-${h.host}-work-rst`, `${h.host} work_lanes inherit`, ["config", "host", h.host, "--work-lanes", "-1"], cx)
+                : null,
+            }),
+          )
+          .child(
+            this.cfgStepper(t, c, `host-${h.host}-held`, "Held cap", heldText, {
+              sub: remoteOffline ? "offline" : heldSub,
+              tone: heldOver === 0 ? t.dim : c.warn,
+              decDisabled: remoteOffline || heldOver === 0,
+              incDisabled: remoteOffline || (heldCap !== null && heldCap >= 16),
+              onDec: (_e, cx) => {
+                const base = heldOver !== null && heldOver !== undefined ? heldOver : heldCap ?? 2;
+                const next = Math.max(0, base - 1);
+                this.cfgAction(`host-${h.host}-held-dec`, `${h.host} max_held_lanes ${next}`, ["config", "host", h.host, "--max-held-lanes", String(next)], cx);
+              },
+              onInc: (_e, cx) => {
+                const base = heldOver !== null && heldOver !== undefined ? heldOver : heldCap ?? 1;
+                const next = base + 1;
+                this.cfgAction(`host-${h.host}-held-inc`, `${h.host} max_held_lanes ${next}`, ["config", "host", h.host, "--max-held-lanes", String(next)], cx);
+              },
+              onReset: !remoteOffline && heldOver !== null && heldOver !== undefined
+                ? (_e, cx) => this.cfgAction(`host-${h.host}-held-rst`, `${h.host} max_held_lanes auto`, ["config", "host", h.host, "--max-held-lanes", "-1"], cx)
+                : null,
+            }),
+          ),
+      );
+  }
+
+  configView(t, c) {
+    const cfg = this.configData();
+    const p = cfg.proactive ?? {};
+    const fl = cfg.fleet ?? {};
+    const kw = cfg.kube_watch ?? null;
+    const gates = cfg.gates ?? {};
+    const hosts = Array.isArray(cfg.hosts) ? cfg.hosts : [];
+    const workers = hosts.filter((h) => !h.is_local);
+    const gateEntries = Object.entries(gates).sort((a, b) => a[0].localeCompare(b[0]));
+    const activeGateCount = gateEntries.filter(([, on]) => Boolean(on)).length;
+    const busy = Boolean(this.busyAction);
+
+    const pEnabled = Boolean(p.enabled);
+    const pPaused = Boolean(p.paused);
+    const pWork = Boolean(p.auto_spawn_work);
+    const pWorkMaxP = num(p.auto_spawn_work_max_priority, 2);
+    const pMode = String(p.mode || "propose_and_labeled");
+    const pMasterSpawn = String(p.master_spawn_policy || "when_no_workers");
+    const pPrefWorker = String(p.preferred_worker || "");
+    const pMaxAuto = num(p.max_auto_lanes, 2);
+    const pWorkerAuto = p.worker_max_auto_lanes !== null && p.worker_max_auto_lanes !== undefined ? num(p.worker_max_auto_lanes) : null;
+    const pWorkerWork = p.worker_max_work_lanes !== null && p.worker_max_work_lanes !== undefined ? num(p.worker_max_work_lanes) : null;
+    const pMaxHeld = p.max_held_lanes !== null && p.max_held_lanes !== undefined ? num(p.max_held_lanes) : null;
+    const pProposals = num(p.max_proposals_per_tick, 3);
+    const pRelAlerts = num(p.max_release_alerts_per_tick, 3);
+    const pPoll = num(p.poll_interval_s, 300);
+    const pCooldown = num(p.cooldown_seconds, 3600);
+    const pEscalation = num(p.proposal_escalation_seconds, 900);
+    const pMinRam = num(p.min_free_ram_gb, 3);
+    const pMinDisk = num(p.min_free_disk_gb, 10);
+
+    const engineLabel = !pEnabled ? "Disabled" : pPaused ? "Paused" : "Active";
+    const engineTone = !pEnabled ? t.dim : pPaused ? c.warn : c.ok;
+    const kwLabel = !kw ? "n/a" : !kw.enabled ? "Disabled" : kw.paused ? "Paused" : "Active";
+    const kwTone = !kw ? t.dim : !kw.enabled ? t.dim : kw.paused ? c.warn : c.ok;
+
+    const toggleBtn = (id, label, on, subArgs, { onTone = c.ok, offTone = t.dim, confirm = false } = {}) =>
+      this.button(t, id, `${on ? "●" : "○"} ${label}: ${on ? "ON" : "OFF"}`, {
+        tone: on ? onTone : offTone,
+        disabled: busy,
+        confirm,
+        onClick: (_e, cx) => this.cfgAction(id, `${label} ${on ? "off" : "on"}`, subArgs, cx, { confirm }),
+      });
+
+    return v_flex()
+      .gap(14)
+      .child(
+        h_flex()
+          .flex_wrap()
+          .gap(8)
+          .child(tile(t, "Proactive", engineLabel, { tone: engineTone, sub: words(pMode) }))
+          .child(tile(t, "Autospawn work", pWork ? `ON ≤P${pWorkMaxP}` : "OFF", { tone: pWork ? c.working : t.dim, sub: "idle-slot work beads" }))
+          .child(tile(t, "Fleet auto cap", pMaxAuto, { tone: c.info, sub: `${hosts.length} host${hosts.length === 1 ? "" : "s"}` }))
+          .child(tile(t, "Kube-Watch", kwLabel, { tone: kwTone, sub: kw ? words(kw.mode || "propose") : "not loaded" }))
+          .child(tile(t, "Jev gates", `${activeGateCount}/${gateEntries.length}`, { tone: activeGateCount ? c.violet : t.dim, sub: "active in gates.json" })),
+      )
+      .child(
+        card(t, {
+          title: "Autospawn & Proactive Settings",
+          accent: c.violet,
+          right: div().text_size(11).text_color(t.dim).child("~/.config/factory/proactive.json · applied on next tick"),
+          body: v_flex()
+            .gap(10)
+            .child(
+              h_flex()
+                .gap(8)
+                .flex_wrap()
+                .items_center()
+                .child(toggleBtn("cfg-p-enabled", "Proactive", pEnabled, ["config", "proactive", "--enabled", pEnabled ? "false" : "true"]))
+                .child(
+                  this.button(t, "cfg-p-paused", pPaused ? "⏸ Paused (click to resume)" : "▶ Running (click to pause)", {
+                    tone: pPaused ? c.warn : c.ok,
+                    disabled: busy,
+                    onClick: (_e, cx) =>
+                      this.cfgAction("cfg-p-paused", pPaused ? "Resume proactive" : "Pause proactive", ["config", "proactive", "--paused", pPaused ? "false" : "true"], cx),
+                  }),
+                )
+                .child(toggleBtn("cfg-p-work", "Autospawn Work", pWork, ["config", "proactive", "--auto-spawn-work", pWork ? "false" : "true"], { onTone: c.working })),
+            )
+            .child(
+              h_flex()
+                .gap(6)
+                .flex_wrap()
+                .items_center()
+                .child(div().text_size(11).text_color(t.dim).child("Work max priority:"))
+                .children(
+                  [0, 1, 2, 3, 4].map((pr) =>
+                    this.chip(
+                      t,
+                      `cfg-work-p${pr}`,
+                      `≤ P${pr}`,
+                      pWorkMaxP === pr,
+                      (_e, cx) => this.cfgAction(`cfg-work-p${pr}`, `Work max priority P${pr}`, ["config", "proactive", "--work-max-priority", String(pr)], cx),
+                      priorityTone(pr, c),
+                    ),
+                  ),
+                )
+                .child(div().w(10))
+                .child(div().text_size(11).text_color(t.dim).child("Mode:"))
+                .children(
+                  ["propose", "propose_and_labeled", "auto_spawn"].map((m) =>
+                    this.chip(
+                      t,
+                      `cfg-mode-${m}`,
+                      words(m),
+                      pMode === m,
+                      (_e, cx) => this.cfgAction(`cfg-mode-${m}`, `Mode ${m}`, ["config", "proactive", "--mode", m], cx),
+                      c.violet,
+                    ),
+                  ),
+                ),
+            )
+            .child(
+              h_flex()
+                .gap(6)
+                .flex_wrap()
+                .items_center()
+                .child(div().text_size(11).text_color(t.dim).child("Master HQ spawn:"))
+                .children(
+                  ["never", "when_no_workers", "always"].map((ms) =>
+                    this.chip(
+                      t,
+                      `cfg-ms-${ms}`,
+                      words(ms),
+                      pMasterSpawn === ms,
+                      (_e, cx) => this.cfgAction(`cfg-ms-${ms}`, `Master spawn ${ms}`, ["config", "proactive", "--master-spawn", ms], cx),
+                      c.info,
+                    ),
+                  ),
+                )
+                .when(workers.length > 0, (el) =>
+                  el
+                    .child(div().w(10))
+                    .child(div().text_size(11).text_color(t.dim).child("Preferred worker:"))
+                    .child(
+                      this.chip(
+                        t,
+                        "cfg-pw-none",
+                        "none",
+                        !pPrefWorker,
+                        (_e, cx) => this.cfgAction("cfg-pw-none", "Clear preferred worker", ["config", "proactive", "--preferred-worker", "none"], cx),
+                      ),
+                    )
+                    .children(
+                      workers.map((w) =>
+                        this.chip(
+                          t,
+                          `cfg-pw-${w.host}`,
+                          w.host,
+                          pPrefWorker === w.host,
+                          (_e, cx) => this.cfgAction(`cfg-pw-${w.host}`, `Preferred worker ${w.host}`, ["config", "proactive", "--preferred-worker", w.host], cx),
+                          c.teal,
+                        ),
+                      ),
+                    ),
+                ),
+            )
+            .child(
+              h_flex()
+                .gap(8)
+                .flex_wrap()
+                .child(
+                  this.cfgStepper(t, c, "cfg-max-auto", "Fleet auto lanes", pMaxAuto, {
+                    sub: "total",
+                    tone: c.ok,
+                    decDisabled: pMaxAuto <= 0,
+                    incDisabled: pMaxAuto >= 20,
+                    onDec: (_e, cx) => this.cfgAction("cfg-max-auto-dec", `Fleet max auto lanes ${Math.max(0, pMaxAuto - 1)}`, ["config", "proactive", "--max-auto-lanes", String(Math.max(0, pMaxAuto - 1))], cx),
+                    onInc: (_e, cx) => this.cfgAction("cfg-max-auto-inc", `Fleet max auto lanes ${pMaxAuto + 1}`, ["config", "proactive", "--max-auto-lanes", String(pMaxAuto + 1)], cx),
+                  }),
+                )
+                .child(
+                  this.cfgStepper(t, c, "cfg-def-w-auto", "Def worker auto", pWorkerAuto === null ? "∞" : pWorkerAuto, {
+                    sub: "fallback",
+                    tone: c.info,
+                    decDisabled: pWorkerAuto !== null && pWorkerAuto <= 0,
+                    incDisabled: pWorkerAuto !== null && pWorkerAuto >= 16,
+                    onDec: (_e, cx) => {
+                      const next = pWorkerAuto === null ? 1 : Math.max(0, pWorkerAuto - 1);
+                      this.cfgAction("cfg-def-w-auto-dec", `Default worker auto ${next}`, ["config", "proactive", "--worker-max-lanes", String(next)], cx);
+                    },
+                    onInc: (_e, cx) => {
+                      const next = pWorkerAuto === null ? 1 : pWorkerAuto + 1;
+                      this.cfgAction("cfg-def-w-auto-inc", `Default worker auto ${next}`, ["config", "proactive", "--worker-max-lanes", String(next)], cx);
+                    },
+                    onReset: pWorkerAuto !== null
+                      ? (_e, cx) => this.cfgAction("cfg-def-w-auto-rst", "Default worker auto unlimited", ["config", "proactive", "--worker-max-lanes", "-1"], cx)
+                      : null,
+                  }),
+                )
+                .child(
+                  this.cfgStepper(t, c, "cfg-def-w-work", "Def worker work", pWorkerWork === null ? "auto" : pWorkerWork, {
+                    sub: "fallback",
+                    tone: c.violet,
+                    decDisabled: pWorkerWork !== null && pWorkerWork <= 0,
+                    incDisabled: pWorkerWork !== null && pWorkerWork >= 16,
+                    onDec: (_e, cx) => {
+                      const next = pWorkerWork === null ? Math.max(0, (pWorkerAuto ?? 1) - 1) : Math.max(0, pWorkerWork - 1);
+                      this.cfgAction("cfg-def-w-work-dec", `Default worker work ${next}`, ["config", "proactive", "--worker-work-lanes", String(next)], cx);
+                    },
+                    onInc: (_e, cx) => {
+                      const next = pWorkerWork === null ? (pWorkerAuto ?? 0) + 1 : pWorkerWork + 1;
+                      this.cfgAction("cfg-def-w-work-inc", `Default worker work ${next}`, ["config", "proactive", "--worker-work-lanes", String(next)], cx);
+                    },
+                    onReset: pWorkerWork !== null
+                      ? (_e, cx) => this.cfgAction("cfg-def-w-work-rst", "Default worker work inherit", ["config", "proactive", "--worker-work-lanes", "-1"], cx)
+                      : null,
+                  }),
+                )
+                .child(
+                  this.cfgStepper(t, c, "cfg-held-ov", "Global held cap", pMaxHeld === null ? "auto" : pMaxHeld === 0 ? "off" : pMaxHeld, {
+                    sub: pMaxHeld === null ? "per-host" : "override",
+                    tone: c.warn,
+                    decDisabled: pMaxHeld === 0,
+                    incDisabled: pMaxHeld !== null && pMaxHeld >= 16,
+                    onDec: (_e, cx) => {
+                      const next = pMaxHeld === null ? 2 : Math.max(0, pMaxHeld - 1);
+                      this.cfgAction("cfg-held-ov-dec", `Global held cap ${next}`, ["config", "proactive", "--max-held-lanes", String(next)], cx);
+                    },
+                    onInc: (_e, cx) => {
+                      const next = pMaxHeld === null ? 3 : pMaxHeld + 1;
+                      this.cfgAction("cfg-held-ov-inc", `Global held cap ${next}`, ["config", "proactive", "--max-held-lanes", String(next)], cx);
+                    },
+                    onReset: pMaxHeld !== null
+                      ? (_e, cx) => this.cfgAction("cfg-held-ov-rst", "Global held cap auto", ["config", "proactive", "--max-held-lanes", "-1"], cx)
+                      : null,
+                  }),
+                )
+                .child(
+                  this.cfgStepper(t, c, "cfg-props", "Proposals/tick", pProposals, {
+                    decDisabled: pProposals <= 0,
+                    incDisabled: pProposals >= 10,
+                    onDec: (_e, cx) => this.cfgAction("cfg-props-dec", `Proposals/tick ${Math.max(0, pProposals - 1)}`, ["config", "proactive", "--max-proposals", String(Math.max(0, pProposals - 1))], cx),
+                    onInc: (_e, cx) => this.cfgAction("cfg-props-inc", `Proposals/tick ${pProposals + 1}`, ["config", "proactive", "--max-proposals", String(pProposals + 1)], cx),
+                  }),
+                )
+                .child(
+                  this.cfgStepper(t, c, "cfg-rel-al", "Rel alerts/tick", pRelAlerts, {
+                    decDisabled: pRelAlerts <= 0,
+                    incDisabled: pRelAlerts >= 10,
+                    onDec: (_e, cx) => this.cfgAction("cfg-rel-al-dec", `Release alerts/tick ${Math.max(0, pRelAlerts - 1)}`, ["config", "proactive", "--max-release-alerts", String(Math.max(0, pRelAlerts - 1))], cx),
+                    onInc: (_e, cx) => this.cfgAction("cfg-rel-al-inc", `Release alerts/tick ${pRelAlerts + 1}`, ["config", "proactive", "--max-release-alerts", String(pRelAlerts + 1)], cx),
+                  }),
+                )
+                .child(
+                  this.cfgStepper(t, c, "cfg-ram", "Min RAM GiB", pMinRam.toFixed(0), {
+                    sub: "master",
+                    decDisabled: pMinRam <= 0,
+                    incDisabled: pMinRam >= 32,
+                    onDec: (_e, cx) => this.cfgAction("cfg-ram-dec", `Min RAM ${Math.max(0, pMinRam - 1)} GiB`, ["config", "proactive", "--min-free-ram", String(Math.max(0, pMinRam - 1))], cx),
+                    onInc: (_e, cx) => this.cfgAction("cfg-ram-inc", `Min RAM ${pMinRam + 1} GiB`, ["config", "proactive", "--min-free-ram", String(pMinRam + 1)], cx),
+                  }),
+                )
+                .child(
+                  this.cfgStepper(t, c, "cfg-disk", "Min Disk GiB", pMinDisk.toFixed(0), {
+                    sub: "master",
+                    decDisabled: pMinDisk <= 0,
+                    incDisabled: pMinDisk >= 100,
+                    onDec: (_e, cx) => this.cfgAction("cfg-disk-dec", `Min Disk ${Math.max(0, pMinDisk - 5)} GiB`, ["config", "proactive", "--min-free-disk", String(Math.max(0, pMinDisk - 5))], cx),
+                    onInc: (_e, cx) => this.cfgAction("cfg-disk-inc", `Min Disk ${pMinDisk + 5} GiB`, ["config", "proactive", "--min-free-disk", String(pMinDisk + 5)], cx),
+                  }),
+                ),
+            )
+            .child(
+              h_flex()
+                .gap(6)
+                .flex_wrap()
+                .items_center()
+                .child(div().text_size(11).text_color(t.dim).child("Poll:"))
+                .children(
+                  [[60, "1m"], [120, "2m"], [300, "5m"], [600, "10m"]].map(([secs, lbl]) =>
+                    this.chip(t, `cfg-poll-${secs}`, lbl, Math.round(pPoll) === secs, (_e, cx) => this.cfgAction(`cfg-poll-${secs}`, `Poll ${lbl}`, ["config", "proactive", "--poll-interval", String(secs)], cx)),
+                  ),
+                )
+                .child(div().w(8))
+                .child(div().text_size(11).text_color(t.dim).child("Cooldown:"))
+                .children(
+                  [[900, "15m"], [1800, "30m"], [3600, "1h"], [7200, "2h"]].map(([secs, lbl]) =>
+                    this.chip(t, `cfg-cd-${secs}`, lbl, Math.round(pCooldown) === secs, (_e, cx) => this.cfgAction(`cfg-cd-${secs}`, `Cooldown ${lbl}`, ["config", "proactive", "--cooldown", String(secs)], cx)),
+                  ),
+                )
+                .child(div().w(8))
+                .child(div().text_size(11).text_color(t.dim).child("Escalate:"))
+                .children(
+                  [[300, "5m"], [900, "15m"], [1800, "30m"], [3600, "1h"]].map(([secs, lbl]) =>
+                    this.chip(t, `cfg-esc-${secs}`, lbl, Math.round(pEscalation) === secs, (_e, cx) => this.cfgAction(`cfg-esc-${secs}`, `Escalation ${lbl}`, ["config", "proactive", "--proposal-escalation", String(secs)], cx)),
+                  ),
+                ),
+            ),
+        }),
+      )
+      .child(
+        card(t, {
+          title: `Hosts — Master HQ & Worker Lane Limits (${hosts.length})`,
+          accent: c.working,
+          right: div().text_size(11).text_color(t.dim).child("Total (fleet.json) ≥ Auto (all autospawn) ≥ Work (idle-slot work) · Held cap"),
+          body: v_flex()
+            .gap(8)
+            .child(
+              hosts.length
+                ? v_flex().gap(8).children(hosts.map((h) => this.hostConfigRow(t, c, h)))
+                : empty(t, "No fleet hosts configured."),
+            )
+            .child(
+              h_flex()
+                .gap(8)
+                .flex_wrap()
+                .items_center()
+                .pt(4)
+                .child(div().text_size(11).text_color(t.dim).child("HQ Fleet:"))
+                .child(
+                  toggleBtn(
+                    "cfg-fl-disc",
+                    "Auto-discover hc",
+                    Boolean(fl.auto_discover_hc),
+                    ["config", "fleet", "--auto-discover", fl.auto_discover_hc ? "false" : "true"],
+                    { onTone: c.info },
+                  ),
+                )
+                .child(div().w(6))
+                .child(div().text_size(11).text_color(t.dim).child("Poll timeout:"))
+                .children(
+                  [10, 15, 25, 45].map((secs) =>
+                    this.chip(
+                      t,
+                      `cfg-flt-${secs}`,
+                      `${secs}s`,
+                      Math.round(num(fl.poll_timeout_s, 10)) === secs,
+                      (_e, cx) => this.cfgAction(`cfg-flt-${secs}`, `Fleet poll timeout ${secs}s`, ["config", "fleet", "--poll-timeout", String(secs)], cx),
+                    ),
+                  ),
+                ),
+            ),
+        }),
+      )
+      .child(
+        h_flex()
+          .gap(14)
+          .items_start()
+          .child(
+            card(t, {
+              title: "Kube-Watch Settings",
+              accent: c.teal,
+              grow: true,
+              right: kw && Array.isArray(kw.clusters) && kw.clusters.length ? div().text_size(11).text_color(t.dim).child(`clusters: ${kw.clusters.join(", ")}`) : null,
+              body: kw
+                ? v_flex()
+                    .gap(10)
+                    .child(
+                      h_flex()
+                        .gap(6)
+                        .flex_wrap()
+                        .child(toggleBtn("cfg-kw-en", "Enabled", Boolean(kw.enabled), ["config", "kube-watch", "--enabled", kw.enabled ? "false" : "true"]))
+                        .child(toggleBtn("cfg-kw-pa", "Paused", Boolean(kw.paused), ["config", "kube-watch", "--paused", kw.paused ? "false" : "true"], { onTone: c.warn }))
+                        .child(toggleBtn("cfg-kw-al", "Alerts", Boolean(kw.watch_alerts), ["config", "kube-watch", "--watch-alerts", kw.watch_alerts ? "false" : "true"], { onTone: c.info }))
+                        .child(toggleBtn("cfg-kw-rn", "Renovate", Boolean(kw.watch_renovate), ["config", "kube-watch", "--watch-renovate", kw.watch_renovate ? "false" : "true"], { onTone: c.info }))
+                        .child(toggleBtn("cfg-kw-cv", "CVEs", Boolean(kw.watch_cves), ["config", "kube-watch", "--watch-cves", kw.watch_cves ? "false" : "true"], { onTone: c.info }))
+                        .child(toggleBtn("cfg-kw-ac", "Auto-close", Boolean(kw.auto_close_resolved_alerts), ["config", "kube-watch", "--auto-close", kw.auto_close_resolved_alerts ? "false" : "true"], { onTone: c.ok }))
+                        .child(toggleBtn("cfg-kw-jv", "Use Jev", Boolean(kw.use_jev), ["config", "kube-watch", "--use-jev", kw.use_jev ? "false" : "true"], { onTone: c.violet }))
+                        .child(toggleBtn("cfg-kw-fl", "Use Flash", Boolean(kw.use_flash), ["config", "kube-watch", "--use-flash", kw.use_flash ? "false" : "true"], { onTone: c.teal })),
+                    )
+                    .child(
+                      h_flex()
+                        .gap(6)
+                        .flex_wrap()
+                        .items_center()
+                        .child(div().text_size(11).text_color(t.dim).child("Mode:"))
+                        .children(
+                          ["propose", "propose_and_renovate", "auto_safe"].map((m) =>
+                            this.chip(
+                              t,
+                              `cfg-kwm-${m}`,
+                              words(m),
+                              kw.mode === m,
+                              (_e, cx) => this.cfgAction(`cfg-kwm-${m}`, `Kube-watch mode ${m}`, ["config", "kube-watch", "--mode", m], cx),
+                              c.teal,
+                            ),
+                          ),
+                        )
+                        .child(div().w(8))
+                        .child(
+                          this.cfgStepper(t, c, "cfg-kw-beads", "Max beads/tick", num(kw.max_beads_per_tick, 5), {
+                            decDisabled: num(kw.max_beads_per_tick, 5) <= 1,
+                            incDisabled: num(kw.max_beads_per_tick, 5) >= 20,
+                            onDec: (_e, cx) =>
+                              this.cfgAction("cfg-kw-beads-dec", `Kube-watch max beads ${Math.max(1, num(kw.max_beads_per_tick, 5) - 1)}`, ["config", "kube-watch", "--max-beads", String(Math.max(1, num(kw.max_beads_per_tick, 5) - 1))], cx),
+                            onInc: (_e, cx) =>
+                              this.cfgAction("cfg-kw-beads-inc", `Kube-watch max beads ${num(kw.max_beads_per_tick, 5) + 1}`, ["config", "kube-watch", "--max-beads", String(num(kw.max_beads_per_tick, 5) + 1)], cx),
+                          }),
+                        ),
+                    )
+                : empty(t, "Kube-Watch config unavailable."),
+            }),
+          )
+          .child(
+            card(t, {
+              title: `Jev Gates (${activeGateCount}/${gateEntries.length} active)`,
+              accent: c.info,
+              grow: true,
+              right: div().text_size(11).text_color(t.dim).child("~/.config/factory/gates.json"),
+              body: gateEntries.length
+                ? h_flex()
+                    .gap(6)
+                    .flex_wrap()
+                    .children(
+                      gateEntries.map(([name, on]) =>
+                        this.button(t, `cfg-gate-${name}`, `${on ? "●" : "○"} ${words(name)}`, {
+                          tone: on ? c.ok : t.dim,
+                          disabled: busy,
+                          onClick: (_e, cx) => this.cfgAction(`cfg-gate-${name}`, `Gate ${name} ${on ? "off" : "on"}`, ["config", "gate", name, "toggle"], cx),
+                        }),
+                      ),
+                    )
+                : empty(t, "No Jev gates reported."),
+            }),
+          ),
       );
   }
 }

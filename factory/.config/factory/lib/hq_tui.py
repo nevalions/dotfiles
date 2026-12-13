@@ -16,7 +16,7 @@ from typing import Any, Callable, Sequence
 
 from .artifacts import FACTORY_DIR_NAME, read_json
 from .controller import parse_decision_options
-from .hq_snapshot import build_pending_decisions, build_recent_decisions
+from .hq_snapshot import build_config_snapshot, build_pending_decisions, build_recent_decisions
 from .beads import (
     BeadDetail,
     BeadIssue,
@@ -46,6 +46,7 @@ from .dashboard import (
 from .experiments import load_experiments_config
 from .fleet import (
     DEFAULT_MAX_LANES,
+    FleetConfig,
     RemoteHostSnapshot,
     _alert_from_dict,
     _bead_from_dict,
@@ -53,10 +54,12 @@ from .fleet import (
     _lane_from_dict,
     _progress_from_dict,
     _release_from_dict,
+    load_fleet_config,
     merge_beads_snapshots,
     resolve_fleet_max_lanes,
     split_machine_key,
 )
+from .kube_watch import load_kube_watch_config
 from .graphs import render_graphs_segments
 from .jev_questions import DEFAULT_CALIBRATION_LOG
 from .ledger import (
@@ -86,7 +89,7 @@ from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_comp
 from .stats_view import render_stats_segments
 from .telemetry import DEFAULT_AGY_BRAIN_DIR
 
-TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos")
+TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config")
 TAB_KEYS: dict[str, str] = {
     "0": "dash",
     "1": "beads",
@@ -97,6 +100,7 @@ TAB_KEYS: dict[str, str] = {
     "6": "skills",
     "7": "decisions",
     "8": "repos",
+    "9": "config",
 }
 REPO_FILTER_MODES: tuple[str, ...] = ("all", "enabled", "prioritized", "disabled")
 EVENT_FEED_WINDOW_SECONDS = 7 * 86400
@@ -211,6 +215,10 @@ class HqTuiState:
     repos_scroll: int = 0
     repos_filter: str = "all"
     pending_repo_action: tuple[str, str] | None = None
+    config_snapshot: dict[str, Any] | None = None
+    config_selected: int = 0
+    config_scroll: int = 0
+    pending_config_action: list[str] | None = None
     hq_machine: str = ""
     recent_events: list[EventRecord] = field(default_factory=list)
     open_alerts: list[AlertRecord] = field(default_factory=list)
@@ -408,7 +416,7 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
     all_repos = autospawn_repos_list(state, filtered=False)
     en_repos = sum(1 for r in all_repos if r.get("enabled"))
     repos_badge = f"({en_repos}/{len(all_repos)})" if (all_repos and en_repos < len(all_repos)) else ""
-    if width >= 92:
+    if width >= 108:
         labels = [
             ("dash", f"[0] Dash{dash_badge}"),
             ("beads", "[1] Beads"),
@@ -419,6 +427,20 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
             ("skills", "[6] Skills"),
             ("decisions", f"[7] Dec{dec_badge}"),
             ("repos", f"[8] Repos{repos_badge}"),
+            ("config", "[9] Cfg"),
+        ]
+    elif width >= 92:
+        labels = [
+            ("dash", f"[0] Dash{dash_badge}"),
+            ("beads", "[1] Bds"),
+            ("stats", "[2] Sts"),
+            ("lanes", "[3] Lns"),
+            ("graphs", "[4] Grp"),
+            ("releases", f"[5] Releases{rel_badge}"),
+            ("skills", "[6] Skl"),
+            ("decisions", f"[7] Dec{dec_badge}"),
+            ("repos", f"[8] Rp{repos_badge}"),
+            ("config", "[9] Cfg"),
         ]
     else:
         labels = [
@@ -431,6 +453,7 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
             ("skills", "[6]K"),
             ("decisions", f"[7]Dec{dec_badge}"),
             ("repos", f"[8]Rp{repos_badge}"),
+            ("config", "[9]C"),
         ]
     parts: list[str] = []
     compact_pad = width < 120
@@ -523,11 +546,18 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
             hint = "j/k d/Enter a o r 0-8 q"
     elif state.active_tab == "repos":
         if width >= 104:
-            hint = "j/k:nav  Space/t:toggle  u/d:priority  T:top  x:clear  X:reset  f:filter  r:refresh  0-8/Tab:view  q:quit"
+            hint = "j/k:nav  Space/t:toggle  u/d:priority  T:top  x:clear  X:reset  f:filter  r:refresh  0-9/Tab:view  q:quit"
         elif width >= 62:
-            hint = "j/k Space:toggle u/d:prio T:top x:clr f:flt r:ref 0-8 q"
+            hint = "j/k Space:toggle u/d:prio T:top x:clr f:flt r:ref 0-9 q"
         else:
-            hint = "j/k Space u/d T x f r 0-8 q"
+            hint = "j/k Space u/d T x f r 0-9 q"
+    elif state.active_tab == "config":
+        if width >= 100:
+            hint = "j/k:nav  Space/t:toggle/cycle  +/-:adjust  x:reset  r:refresh  0-9/Tab:view  q:quit"
+        elif width >= 58:
+            hint = "j/k Space:toggle +/-:adj x:rst r:ref 0-9 q"
+        else:
+            hint = "j/k Space +/- x r 0-9 q"
     else:
         if width >= 100:
             hint = "j/k:nav  d:decide  Enter/Space:details  s:sort  f:filter  R:repo  /:search  c:clear  r:refresh  0-7/Tab:view  q:quit"
@@ -1812,6 +1842,288 @@ def render_repos_view(state: HqTuiState, width: int, height: int) -> list[Render
     return lines[:h]
 
 
+def _effective_config_snapshot(state: HqTuiState) -> dict[str, Any]:
+    if isinstance(state.config_snapshot, dict):
+        return state.config_snapshot
+    return build_config_snapshot(
+        proactive_cfg=state.proactive_config,
+        fleet_cfg=FleetConfig(max_lanes=state.max_lanes),
+        kube_watch_cfg=None,
+        gates=state.active_gates,
+        fleet_hosts=state.fleet_hosts,
+        lanes=state.lanes,
+    )
+
+
+def config_items_list(state: HqTuiState) -> list[dict[str, Any]]:
+    """Build flat navigable rows for the `[9] Config` TUI tab."""
+    cfg = _effective_config_snapshot(state)
+    p = cfg.get("proactive") or {}
+    fl = cfg.get("fleet") or {}
+    kw = cfg.get("kube_watch")
+    gates = cfg.get("gates") or {}
+    hosts = cfg.get("hosts") or []
+    items: list[dict[str, Any]] = []
+
+    p_en = bool(p.get("enabled", False))
+    p_pa = bool(p.get("paused", False))
+    p_work = bool(p.get("auto_spawn_work", False))
+    p_work_p = int(p.get("auto_spawn_work_max_priority") if p.get("auto_spawn_work_max_priority") is not None else 2)
+    p_mode = str(p.get("mode") or "propose_and_labeled")
+    p_ms = str(p.get("master_spawn_policy") or "when_no_workers")
+    p_max_auto = int(p.get("max_auto_lanes") if p.get("max_auto_lanes") is not None else 2)
+    p_w_auto = p.get("worker_max_auto_lanes")
+    p_w_work = p.get("worker_max_work_lanes")
+
+    modes = ("propose", "propose_and_labeled", "auto_spawn")
+    next_mode = modes[(modes.index(p_mode) + 1) % len(modes)] if p_mode in modes else "propose_and_labeled"
+    prev_mode = modes[(modes.index(p_mode) - 1) % len(modes)] if p_mode in modes else "propose_and_labeled"
+    ms_opts = ("never", "when_no_workers", "always")
+    next_ms = ms_opts[(ms_opts.index(p_ms) + 1) % len(ms_opts)] if p_ms in ms_opts else "when_no_workers"
+    prev_ms = ms_opts[(ms_opts.index(p_ms) - 1) % len(ms_opts)] if p_ms in ms_opts else "when_no_workers"
+
+    items.extend(
+        [
+            {
+                "section": "Proactive",
+                "label": "Proactive enabled",
+                "value": "ON" if p_en else "OFF",
+                "toggle_argv": ["proactive", "--enabled", "false" if p_en else "true"],
+            },
+            {
+                "section": "Proactive",
+                "label": "Proactive paused",
+                "value": "PAUSED" if p_pa else "RUNNING",
+                "toggle_argv": ["proactive", "--paused", "false" if p_pa else "true"],
+            },
+            {
+                "section": "Proactive",
+                "label": "Autospawn work",
+                "value": "ON" if p_work else "OFF",
+                "toggle_argv": ["proactive", "--auto-spawn-work", "false" if p_work else "true"],
+            },
+            {
+                "section": "Proactive",
+                "label": "Work max priority",
+                "value": f"<= P{p_work_p}",
+                "toggle_argv": ["proactive", "--work-max-priority", str((p_work_p + 1) % 5)],
+                "inc_argv": ["proactive", "--work-max-priority", str(min(4, p_work_p + 1))],
+                "dec_argv": ["proactive", "--work-max-priority", str(max(0, p_work_p - 1))],
+            },
+            {
+                "section": "Proactive",
+                "label": "Proactive mode",
+                "value": p_mode,
+                "toggle_argv": ["proactive", "--mode", next_mode],
+                "inc_argv": ["proactive", "--mode", next_mode],
+                "dec_argv": ["proactive", "--mode", prev_mode],
+            },
+            {
+                "section": "Proactive",
+                "label": "Master spawn policy",
+                "value": p_ms,
+                "toggle_argv": ["proactive", "--master-spawn", next_ms],
+                "inc_argv": ["proactive", "--master-spawn", next_ms],
+                "dec_argv": ["proactive", "--master-spawn", prev_ms],
+            },
+            {
+                "section": "Proactive",
+                "label": "Fleet max auto lanes",
+                "value": str(p_max_auto),
+                "inc_argv": ["proactive", "--max-auto-lanes", str(min(20, p_max_auto + 1))],
+                "dec_argv": ["proactive", "--max-auto-lanes", str(max(0, p_max_auto - 1))],
+            },
+            {
+                "section": "Proactive",
+                "label": "Default worker auto lanes",
+                "value": "unlimited" if p_w_auto is None else str(p_w_auto),
+                "inc_argv": ["proactive", "--worker-max-lanes", str(1 if p_w_auto is None else min(16, int(p_w_auto) + 1))],
+                "dec_argv": ["proactive", "--worker-max-lanes", str(1 if p_w_auto is None else max(0, int(p_w_auto) - 1))],
+                "reset_argv": ["proactive", "--worker-max-lanes", "-1"] if p_w_auto is not None else None,
+            },
+            {
+                "section": "Proactive",
+                "label": "Default worker work lanes",
+                "value": "inherit" if p_w_work is None else str(p_w_work),
+                "inc_argv": ["proactive", "--worker-work-lanes", str(1 if p_w_work is None else min(16, int(p_w_work) + 1))],
+                "dec_argv": ["proactive", "--worker-work-lanes", str(0 if p_w_work is None else max(0, int(p_w_work) - 1))],
+                "reset_argv": ["proactive", "--worker-work-lanes", "-1"] if p_w_work is not None else None,
+            },
+        ]
+    )
+
+    for h in hosts:
+        hname = str(h.get("host") or "")
+        if not hname:
+            continue
+        is_local = bool(h.get("is_local"))
+        online = bool(h.get("online"))
+        role_tag = str(h.get("role") or "worker").upper()
+        sec = f"Host {hname} ({role_tag})"
+        h_max = h.get("max_lanes")
+        h_auto = h.get("auto_lanes")
+        h_auto_ov = h.get("auto_lanes_override")
+        h_work = h.get("work_lanes")
+        h_work_ov = h.get("work_lanes_override")
+        h_held = h.get("max_held_lanes")
+        h_held_ov = h.get("max_held_lanes_override")
+        can_fleet = is_local or online
+
+        items.append(
+            {
+                "section": sec,
+                "label": f"{hname}: Total lanes (fleet.json)",
+                "value": "?" if h_max is None else str(h_max),
+                "inc_argv": ["host", hname, "--max-lanes", str(min(16, int(h_max or 2) + 1))] if can_fleet else None,
+                "dec_argv": ["host", hname, "--max-lanes", str(max(1, int(h_max or 2) - 1))] if can_fleet else None,
+            }
+        )
+        items.append(
+            {
+                "section": sec,
+                "label": f"{hname}: Auto lanes",
+                "value": f"{'unlimited' if h_auto is None else h_auto}{'' if is_local else (' (custom)' if h_auto_ov is not None else ' (def)')}",
+                "inc_argv": ["host", hname, "--auto-lanes", str(1 if h_auto is None else min(16, int(h_auto) + 1))],
+                "dec_argv": ["host", hname, "--auto-lanes", str(1 if h_auto is None else max(0, int(h_auto) - 1))],
+                "reset_argv": ["host", hname, "--auto-lanes", "-1"] if (not is_local and h_auto_ov is not None) else None,
+            }
+        )
+        items.append(
+            {
+                "section": sec,
+                "label": f"{hname}: Work autospawn lanes",
+                "value": f"{'unlimited' if h_work is None else h_work}{' (custom)' if h_work_ov is not None else ' (inherit)'}",
+                "inc_argv": ["host", hname, "--work-lanes", str(1 if h_work is None else min(16, int(h_work) + 1))],
+                "dec_argv": ["host", hname, "--work-lanes", str(0 if h_work is None else max(0, int(h_work) - 1))],
+                "reset_argv": ["host", hname, "--work-lanes", "-1"] if h_work_ov is not None else None,
+            }
+        )
+        held_val = "off" if h_held_ov == 0 else ("auto" if h_held is None else str(h_held))
+        items.append(
+            {
+                "section": sec,
+                "label": f"{hname}: Held lanes cap",
+                "value": f"{held_val}{' (custom)' if h_held_ov is not None else ' (auto)'}",
+                "inc_argv": ["host", hname, "--max-held-lanes", str(min(16, int(h_held_ov if h_held_ov is not None else (h_held or 1)) + 1))] if can_fleet else None,
+                "dec_argv": ["host", hname, "--max-held-lanes", str(max(0, int(h_held_ov if h_held_ov is not None else (h_held or 2)) - 1))] if can_fleet else None,
+                "reset_argv": ["host", hname, "--max-held-lanes", "-1"] if (can_fleet and h_held_ov is not None) else None,
+            }
+        )
+
+    fl_disc = bool(fl.get("auto_discover_hc", True))
+    items.append(
+        {
+            "section": "HQ Fleet",
+            "label": "Auto-discover hc machines",
+            "value": "ON" if fl_disc else "OFF",
+            "toggle_argv": ["fleet", "--auto-discover", "false" if fl_disc else "true"],
+        }
+    )
+
+    if isinstance(kw, dict):
+        kw_modes = ("propose", "propose_and_renovate", "auto_safe")
+        cur_kwm = str(kw.get("mode") or "propose")
+        next_kwm = kw_modes[(kw_modes.index(cur_kwm) + 1) % len(kw_modes)] if cur_kwm in kw_modes else "propose"
+        for lbl, key_name, flag in (
+            ("Kube-Watch enabled", "enabled", "--enabled"),
+            ("Kube-Watch paused", "paused", "--paused"),
+            ("Watch alerts", "watch_alerts", "--watch-alerts"),
+            ("Watch Renovate", "watch_renovate", "--watch-renovate"),
+            ("Watch CVEs", "watch_cves", "--watch-cves"),
+            ("Auto-close resolved alerts", "auto_close_resolved_alerts", "--auto-close"),
+        ):
+            cur_v = bool(kw.get(key_name, False))
+            items.append(
+                {
+                    "section": "Kube-Watch",
+                    "label": lbl,
+                    "value": "ON" if cur_v else "OFF",
+                    "toggle_argv": ["kube-watch", flag, "false" if cur_v else "true"],
+                }
+            )
+        items.append(
+            {
+                "section": "Kube-Watch",
+                "label": "Kube-Watch mode",
+                "value": cur_kwm,
+                "toggle_argv": ["kube-watch", "--mode", next_kwm],
+                "inc_argv": ["kube-watch", "--mode", next_kwm],
+            }
+        )
+
+    for gname in sorted(gates.keys()):
+        gon = bool(gates[gname])
+        items.append(
+            {
+                "section": "Jev Gates",
+                "label": f"Gate: {gname}",
+                "value": "ON" if gon else "OFF",
+                "toggle_argv": ["gate", gname, "toggle"],
+            }
+        )
+
+    return items
+
+
+def render_config_view(state: HqTuiState, width: int, height: int) -> list[RenderedLine]:
+    """Render the interactive `[9] Config` tab for HQ, proactive, per-host lanes, kube-watch, and gates."""
+    w = max(1, width)
+    h = max(1, height)
+    cfg = _effective_config_snapshot(state)
+    p = cfg.get("proactive") or {}
+    items = config_items_list(state)
+    work_s = f"ON <=P{p.get('auto_spawn_work_max_priority', 2)}" if p.get("auto_spawn_work") else "OFF"
+    engine_s = "OFF" if not p.get("enabled") else ("PAUSED" if p.get("paused") else f"ON ({p.get('mode', 'propose_and_labeled')})")
+
+    lines: list[RenderedLine] = [
+        RenderedLine(
+            clamp_text(f"Config | Proactive: {engine_s} | Work autospawn: {work_s} | Hosts: {len(cfg.get('hosts') or [])}", w),
+            "header",
+        ),
+        RenderedLine(
+            clamp_text("Space/t: toggle/cycle  |  +/-: adjust count  |  x: reset override to default/inherit", w),
+            "muted",
+        ),
+        RenderedLine("-" * w, "divider"),
+    ]
+    if not items:
+        lines.append(RenderedLine("No configuration loaded.", "muted"))
+        while len(lines) < h:
+            lines.append(RenderedLine("", "normal"))
+        return lines[:h]
+
+    state.config_selected = max(0, min(state.config_selected, len(items) - 1))
+    display_rows: list[tuple[int | None, RenderedLine]] = []
+    last_sec = ""
+    selected_line_idx = 0
+    for idx, item in enumerate(items):
+        sec = str(item.get("section") or "")
+        if sec != last_sec:
+            display_rows.append((None, RenderedLine(clamp_text(f"== {sec} ==", w), "header")))
+            last_sec = sec
+        selected = idx == state.config_selected
+        if selected:
+            selected_line_idx = len(display_rows)
+        prefix = ">" if selected else " "
+        val_s = str(item.get("value") or "")
+        text = f"{prefix} {str(item.get('label') or ''):<36} {val_s}"
+        style = "selected" if selected else ("accent" if val_s in ("ON", "RUNNING") else ("warn" if val_s == "PAUSED" else "normal"))
+        display_rows.append((idx, RenderedLine(clamp_text(text, w), style)))
+
+    body_h = max(1, h - len(lines))
+    scroll = max(0, min(state.config_scroll, max(0, len(display_rows) - body_h)))
+    if selected_line_idx < scroll:
+        scroll = max(0, selected_line_idx - 1)
+    elif selected_line_idx >= scroll + body_h:
+        scroll = selected_line_idx - body_h + 1
+    state.config_scroll = scroll
+    for _, rline in display_rows[scroll : scroll + body_h]:
+        lines.append(rline)
+    while len(lines) < h:
+        lines.append(RenderedLine("", "normal"))
+    return lines[:h]
+
+
 def render_hq_tui_frame(
     state: HqTuiState,
     width: int,
@@ -1852,6 +2164,8 @@ def render_hq_tui_frame(
         body = render_decisions_view(state, w, body_height, tz=tz)
     elif state.active_tab == "repos":
         body = render_repos_view(state, w, body_height)
+    elif state.active_tab == "config":
+        body = render_config_view(state, w, body_height)
     else:
         body = render_beads_view(state, w, body_height, tz=tz)
 
@@ -2576,6 +2890,38 @@ def handle_key(
             actions.add("repo_action")
         return (False, actions)
 
+    if state.active_tab == "config":
+        items = config_items_list(state)
+        if items:
+            state.config_selected = max(0, min(state.config_selected, len(items) - 1))
+        else:
+            state.config_selected = 0
+        if k in ("j", "KEY_DOWN") and items:
+            state.config_selected = min(len(items) - 1, state.config_selected + 1)
+        elif k in ("k", "KEY_UP") and items:
+            state.config_selected = max(0, state.config_selected - 1)
+        elif k in ("g", "KEY_HOME"):
+            state.config_selected = 0
+            state.config_scroll = 0
+        elif k in ("G", "KEY_END") and items:
+            state.config_selected = len(items) - 1
+        elif items:
+            item = items[state.config_selected]
+            argv: list[str] | None = None
+            if k in (" ", "t", "\n", "\r", "KEY_ENTER"):
+                argv = item.get("toggle_argv") or item.get("inc_argv")
+            elif k in ("+", "=", "]"):
+                argv = item.get("inc_argv") or item.get("toggle_argv")
+            elif k in ("-", "["):
+                argv = item.get("dec_argv") or item.get("toggle_argv")
+            elif k == "x":
+                argv = item.get("reset_argv")
+            if argv:
+                state.pending_config_action = list(argv)
+                state.status_message = f"Updating {item['label']}..."
+                actions.add("config_action")
+        return (False, actions)
+
     return (False, actions)
 
 
@@ -2794,6 +3140,8 @@ def hydrate_state_from_hq_snapshot(state: HqTuiState, payload: dict[str, Any], *
         )
     if isinstance(payload.get("autospawn_repos"), list):
         state.remote_autospawn_repos = list(payload["autospawn_repos"])
+    if isinstance(payload.get("config"), dict):
+        state.config_snapshot = dict(payload["config"])
 
 
 def run_hq_tui(
@@ -2823,6 +3171,8 @@ def run_hq_tui(
     decision_action_fn: Callable[[str | None, str | None, str | None, str], dict[str, Any]] | None = None,
     repo_action_fn: Callable[[str, str], str] | None = None,
     proactive_config_fn: Callable[[], ProactiveConfig] | None = None,
+    config_snapshot_fn: Callable[[Sequence[RemoteHostSnapshot], Sequence[LaneRecord], dict[str, bool]], dict[str, Any]] | None = None,
+    config_action_fn: Callable[[Sequence[str]], str] | None = None,
     remote_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
     hq_machine: str = "",
     max_lanes: int = DEFAULT_MAX_LANES,
@@ -3063,8 +3413,22 @@ def run_hq_tui(
                     state.pending_decision_action = None
                     pending_repo_act = state.pending_repo_action
                     state.pending_repo_action = None
+                    pending_cfg_act = state.pending_config_action
+                    state.pending_config_action = None
                     since_spec = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
                     skills_source = state.skills_source_filter
+
+                if pending_cfg_act is not None:
+                    try:
+                        if config_action_fn is None:
+                            raise RuntimeError("config update handler unavailable")
+                        msg = config_action_fn(pending_cfg_act)
+                        with state_lock:
+                            state.status_message = msg
+                        force_refresh.set()
+                    except Exception as exc:
+                        with state_lock:
+                            state.status_message = f"Config update failed: {exc}"
 
                 if pending_repo_act is not None:
                     r_verb, r_name = pending_repo_act
@@ -3344,10 +3708,30 @@ def run_hq_tui(
                         refreshed_pcfg = proactive_config_fn() if proactive_config_fn is not None else load_proactive_config()
                     except Exception:
                         refreshed_pcfg = None
+                    refreshed_cfg_snap: dict[str, Any] | None = None
+                    if config_snapshot_fn is not None:
+                        try:
+                            refreshed_cfg_snap = config_snapshot_fn(fleet_snaps, lanes, gates)
+                        except Exception:
+                            refreshed_cfg_snap = None
+                    elif refreshed_pcfg is not None:
+                        try:
+                            refreshed_cfg_snap = build_config_snapshot(
+                                proactive_cfg=refreshed_pcfg,
+                                fleet_cfg=load_fleet_config(),
+                                kube_watch_cfg=load_kube_watch_config(),
+                                gates=gates,
+                                fleet_hosts=fleet_host_summaries,
+                                lanes=lanes,
+                            )
+                        except Exception:
+                            refreshed_cfg_snap = None
                     with state_lock:
                         state.beads_snapshot = snap
                         if refreshed_pcfg is not None:
                             state.proactive_config = refreshed_pcfg
+                        if refreshed_cfg_snap is not None:
+                            state.config_snapshot = refreshed_cfg_snap
                         state.fleet_hosts = fleet_host_summaries
                         state.max_lanes = resolve_fleet_max_lanes(
                             base_max_lanes,

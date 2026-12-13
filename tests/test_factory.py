@@ -2910,20 +2910,68 @@ class TestHqTui(unittest.TestCase):
         self.assertEqual(state.proactive_config.disabled_repos, ("demo",))
         self.assertIsNotNone(state.remote_autospawn_repos)
 
+    def test_config_tab_render_and_key_actions(self) -> None:
+        from lib.hq_tui import hydrate_state_from_hq_snapshot
+
+        state = self._sample_state()
+        hydrate_state_from_hq_snapshot(
+            state,
+            {
+                "config": {
+                    "proactive": {
+                        "enabled": True,
+                        "paused": False,
+                        "mode": "propose_and_labeled",
+                        "auto_spawn_work": True,
+                        "auto_spawn_work_max_priority": 2,
+                        "max_auto_lanes": 3,
+                        "master_spawn_policy": "always",
+                        "master_max_auto_lanes": 2,
+                        "master_max_work_lanes": 1,
+                        "worker_max_auto_lanes": 1,
+                        "worker_max_work_lanes": None,
+                    },
+                    "fleet": {"auto_discover_hc": False, "poll_timeout_s": 25.0},
+                    "kube_watch": {"enabled": True, "paused": False, "mode": "propose_and_renovate", "watch_alerts": True, "watch_renovate": True, "watch_cves": True, "auto_close_resolved_alerts": False},
+                    "gates": {"intake": True},
+                    "hosts": [
+                        {"host": "bay-claw", "role": "master", "is_local": True, "online": True, "max_lanes": 2, "max_held_lanes": 2, "max_held_lanes_override": None, "auto_lanes": 2, "auto_lanes_override": 2, "work_lanes": 1, "work_lanes_override": 1},
+                        {"host": "archlinux", "role": "worker", "is_local": False, "online": True, "max_lanes": 3, "max_held_lanes": 3, "max_held_lanes_override": None, "auto_lanes": 1, "auto_lanes_override": None, "work_lanes": 1, "work_lanes_override": None},
+                    ],
+                },
+            },
+            hq_machine="bay-claw",
+        )
+        _quit, _actions = handle_key(state, "9")
+        self.assertEqual(state.active_tab, "config")
+        frame_text = "\n".join(line.text for line in render_hq_tui_frame(state, 112, 26, tz=timezone.utc))
+        self.assertIn("[9] Cfg", frame_text)
+        self.assertIn("Autospawn work", frame_text)
+        self.assertIn("bay-claw: Total lanes", frame_text)
+
+        # Navigate to Autospawn work (index 2) and toggle it off.
+        handle_key(state, "j")
+        handle_key(state, "j")
+        _quit, actions = handle_key(state, " ")
+        self.assertIn("config_action", actions)
+        self.assertEqual(state.pending_config_action, ["proactive", "--auto-spawn-work", "false"])
+
     def test_graphs_tab_navigation_window_and_scroll(self) -> None:
         state = self._sample_state()
-        self.assertEqual(TABS, ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos"))
+        self.assertEqual(TABS, ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config"))
 
         visited = [state.active_tab]
-        for _ in range(9):
+        for _ in range(10):
             _quit, actions = handle_key(state, "\t")
             visited.append(state.active_tab)
             if state.active_tab in ("stats", "graphs", "skills"):
                 self.assertIn("reload_stats", actions)
-        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "dash", "beads"])
+        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config", "dash", "beads"])
 
         _quit, actions = handle_key(state, "h")
         self.assertEqual(state.active_tab, "dash")
+        _quit, actions = handle_key(state, "h")
+        self.assertEqual(state.active_tab, "config")
         _quit, actions = handle_key(state, "h")
         self.assertEqual(state.active_tab, "repos")
         _quit, actions = handle_key(state, "h")

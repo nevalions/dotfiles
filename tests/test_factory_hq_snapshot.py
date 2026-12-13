@@ -195,6 +195,47 @@ class BuildHqSnapshotTests(unittest.TestCase):
         self.assertTrue(repos[2]["disabled"])
         self.assertEqual(repos[2]["active_lanes"], 1)
 
+    def test_build_config_snapshot_unifies_master_workers_proactive_kube_watch_and_gates(self) -> None:
+        from lib.fleet import FleetConfig
+        from lib.hq_snapshot import build_config_snapshot
+        from lib.kube_watch import KubeWatchConfig
+        from lib.proactive import ProactiveConfig
+
+        pcfg = ProactiveConfig(
+            enabled=True,
+            paused=False,
+            mode="propose_and_labeled",
+            auto_spawn_work=True,
+            auto_spawn_work_max_priority=2,
+            master_max_auto_lanes=2,
+            master_max_work_lanes=1,
+            worker_max_auto_lanes=1,
+            worker_auto_lanes={"archlinux": 3},
+            worker_work_lanes={"archlinux": 2},
+        )
+        fcfg = FleetConfig(role="master", host_name="bay-claw", machines=("archlinux", "asus-nix"), max_lanes=2)
+        kw = KubeWatchConfig(enabled=True, paused=False, mode="propose_and_renovate", watch_cves=True)
+        cfg_snap = build_config_snapshot(
+            proactive_cfg=pcfg,
+            fleet_cfg=fcfg,
+            kube_watch_cfg=kw,
+            gates={"intake": True, "escalation": False},
+            fleet_hosts=[{"machine": "archlinux", "role": "worker", "ok": True, "state": "connected", "active_lanes": 1, "held_lanes": 2, "max_lanes": 4, "max_held_lanes": 4}],
+        )
+        snap = self._build(config_summary=cfg_snap)
+        self.assertIsNotNone(snap["config"])
+        hosts = {h["host"]: h for h in snap["config"]["hosts"]}
+        self.assertEqual(hosts["bay-claw"]["max_lanes"], 2)
+        self.assertEqual(hosts["bay-claw"]["auto_lanes"], 2)
+        self.assertEqual(hosts["bay-claw"]["work_lanes"], 1)
+        self.assertEqual(hosts["archlinux"]["max_lanes"], 4)
+        self.assertEqual(hosts["archlinux"]["auto_lanes"], 3)
+        self.assertEqual(hosts["archlinux"]["work_lanes"], 2)
+        self.assertEqual(hosts["asus-nix"]["online"], False)
+        self.assertEqual(hosts["asus-nix"]["auto_lanes"], 1)
+        self.assertEqual(snap["config"]["kube_watch"]["mode"], "propose_and_renovate")
+        self.assertTrue(snap["config"]["gates"]["intake"])
+
     def test_kpis_aggregate_lanes_beads_tokens_and_alerts(self) -> None:
         k = self._build()["kpis"]
         self.assertEqual(k["active_lanes"], 1)

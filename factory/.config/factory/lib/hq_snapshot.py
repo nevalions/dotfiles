@@ -33,7 +33,15 @@ from .dashboard import (
     summarize_event,
     summarize_lane_statuses,
 )
-from .fleet import DEFAULT_MAX_LANES, RemoteHostSnapshot, _normalize_closed_map, merge_beads_snapshots, resolve_fleet_max_lanes
+from .fleet import (
+    DEFAULT_MAX_LANES,
+    FleetConfig,
+    RemoteHostSnapshot,
+    _normalize_closed_map,
+    merge_beads_snapshots,
+    resolve_fleet_max_lanes,
+)
+from .kube_watch import KubeWatchConfig
 from .ledger import (
     AlertRecord,
     EventRecord,
@@ -47,7 +55,13 @@ from .ledger import (
     TokenUsageRecord,
     extract_alert_bead_refs,
 )
-from .proactive import ProactiveConfig, build_autospawn_repos
+from .proactive import (
+    ProactiveConfig,
+    build_autospawn_repos,
+    effective_master_work_lanes,
+    effective_worker_auto_lanes,
+    effective_worker_work_lanes,
+)
 from .progress import ProgressSnapshot, resolve_lane_progress
 from .releases import is_release_needs_operator_decision
 
@@ -528,6 +542,139 @@ def _kpis(
     }
 
 
+def build_config_snapshot(
+    *,
+    proactive_cfg: ProactiveConfig,
+    fleet_cfg: FleetConfig,
+    kube_watch_cfg: KubeWatchConfig | None = None,
+    gates: Mapping[str, bool] | None = None,
+    fleet_hosts: Sequence[Mapping[str, Any]] = (),
+    lanes: Sequence[LaneRecord] = (),
+) -> dict[str, Any]:
+    """Assemble unified HQ/proactive/worker/kube-watch/gates configuration payload."""
+    local_host = fleet_cfg.resolved_host_name()
+    local_active = sum(1 for ln in lanes if not (ln.machine or "").strip() and is_lane_slot_active(ln))
+    local_held = sum(1 for ln in lanes if not (ln.machine or "").strip() and ln.status == "HELD")
+    local_max = fleet_cfg.resolved_max_lanes()
+    local_held_cap = fleet_cfg.resolved_max_held_lanes(max_lanes=local_max)
+
+    hosts: list[dict[str, Any]] = [
+        {
+            "host": local_host,
+            "role": fleet_cfg.role,
+            "is_local": True,
+            "online": True,
+            "state": "local",
+            "active_lanes": local_active,
+            "held_lanes": local_held,
+            "max_lanes": local_max,
+            "max_held_lanes": local_held_cap,
+            "max_held_lanes_override": fleet_cfg.max_held_lanes,
+            "auto_lanes": proactive_cfg.master_max_auto_lanes,
+            "auto_lanes_override": proactive_cfg.master_max_auto_lanes,
+            "work_lanes": effective_master_work_lanes(proactive_cfg),
+            "work_lanes_override": proactive_cfg.master_max_work_lanes,
+            "master_spawn_policy": proactive_cfg.master_spawn_policy,
+        }
+    ]
+
+    snap_by_host: dict[str, Mapping[str, Any]] = {}
+    worker_names: list[str] = []
+    for entry in fleet_hosts or ():
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("machine") or entry.get("host_name") or "").strip()
+        if not name or name == local_host:
+            continue
+        snap_by_host[name] = entry
+        if name not in worker_names:
+            worker_names.append(name)
+    for name in (
+        *fleet_cfg.machines,
+        *proactive_cfg.worker_auto_lanes.keys(),
+        *proactive_cfg.worker_work_lanes.keys(),
+        *([proactive_cfg.preferred_worker] if proactive_cfg.preferred_worker else ()),
+    ):
+        cleaned = str(name or "").strip()
+        if cleaned and cleaned != local_host and cleaned not in worker_names:
+            worker_names.append(cleaned)
+
+    for mach in worker_names:
+        snap = snap_by_host.get(mach)
+        online = bool(snap.get("ok")) if snap is not None else False
+        state = str(snap.get("state") or ("connected" if online else "offline")) if snap is not None else "offline"
+        role = str(snap.get("role") or "worker") if snap is not None else "worker"
+        w_active = (
+            int(snap.get("active_lanes"))
+            if (snap is not None and snap.get("active_lanes") is not None)
+            else sum(1 for ln in lanes if (ln.machine or "").strip() == mach and is_lane_slot_active(ln))
+        )
+        w_held = (
+            int(snap.get("held_lanes"))
+            if (snap is not None and snap.get("held_lanes") is not None)
+            else sum(1 for ln in lanes if (ln.machine or "").strip() == mach and ln.status == "HELD")
+        )
+        raw_max = snap.get("max_lanes") if snap is not None else None
+        w_max = int(raw_max) if (raw_max is not None and not isinstance(raw_max, bool)) else None
+        raw_held_cap = snap.get("max_held_lanes") if snap is not None else None
+        if raw_held_cap is not None and not isinstance(raw_held_cap, bool):
+            w_held_cap: int | None = None if int(raw_held_cap) <= 0 else int(raw_held_cap)
+            w_held_override: int | None = int(raw_held_cap)
+        else:
+            w_held_cap = max(2, w_max) if (w_max is not None and w_max > 0) else None
+            w_held_override = None
+        hosts.append(
+            {
+                "host": mach,
+                "role": role,
+                "is_local": False,
+                "online": online,
+                "state": state,
+                "active_lanes": w_active,
+                "held_lanes": w_held,
+                "max_lanes": w_max,
+                "max_held_lanes": w_held_cap,
+                "max_held_lanes_override": w_held_override,
+                "auto_lanes": effective_worker_auto_lanes(proactive_cfg, mach),
+                "auto_lanes_override": proactive_cfg.worker_auto_lanes.get(mach),
+                "work_lanes": effective_worker_work_lanes(proactive_cfg, mach),
+                "work_lanes_override": proactive_cfg.worker_work_lanes.get(mach),
+            }
+        )
+
+    fleet_out = fleet_cfg.to_dict()
+    fleet_out["resolved_max_lanes"] = local_max
+    fleet_out["resolved_max_held_lanes"] = local_held_cap
+
+    kube_out: dict[str, Any] | None = None
+    if kube_watch_cfg is not None:
+        kube_out = {
+            "enabled": kube_watch_cfg.enabled,
+            "paused": kube_watch_cfg.paused,
+            "mode": kube_watch_cfg.mode,
+            "clusters": list(kube_watch_cfg.clusters),
+            "watch_alerts": kube_watch_cfg.watch_alerts,
+            "watch_renovate": kube_watch_cfg.watch_renovate,
+            "watch_cves": kube_watch_cfg.watch_cves,
+            "auto_close_resolved_alerts": kube_watch_cfg.auto_close_resolved_alerts,
+            "use_jev": kube_watch_cfg.use_jev,
+            "use_flash": kube_watch_cfg.use_flash,
+            "max_beads_per_tick": kube_watch_cfg.max_beads_per_tick,
+            "sync_dolt": kube_watch_cfg.sync_dolt,
+            "alert_poll_interval_s": kube_watch_cfg.alert_poll_interval_s,
+            "renovate_poll_interval_s": kube_watch_cfg.renovate_poll_interval_s,
+            "cve_poll_interval_s": kube_watch_cfg.cve_poll_interval_s,
+        }
+
+    return {
+        "proactive": proactive_cfg.to_dict(),
+        "fleet": fleet_out,
+        "kube_watch": kube_out,
+        "gates": dict(gates or {}),
+        "hosts": hosts,
+    }
+
+
 def build_hq_snapshot(
     *,
     beads_snapshot: Mapping[str, Any],
@@ -546,6 +693,7 @@ def build_hq_snapshot(
     gates: Mapping[str, bool] | None = None,
     fleet_hosts: Sequence[Mapping[str, Any]] | None = None,
     proactive_summary: Mapping[str, Any] | None = None,
+    config_summary: Mapping[str, Any] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
     max_lanes: int = DEFAULT_MAX_LANES,
@@ -664,6 +812,7 @@ def build_hq_snapshot(
         "fleet": [_jsonable(h) for h in (fleet_hosts or ())],
         "proactive": proactive_out,
         "autospawn_repos": autospawn_repos,
+        "config": _jsonable(config_summary) if config_summary is not None else None,
         "errors": dict(errors or {}),
     }
 
@@ -691,6 +840,7 @@ def collect_hq_snapshot(
     agents_fn: Callable[[], tuple[Mapping[str, str], bool, str]] | None = None,
     fleet_snapshots_fn: Callable[[], Sequence[RemoteHostSnapshot]] | None = None,
     proactive_fn: Callable[[Sequence[RemoteHostSnapshot]], Mapping[str, Any] | None] | None = None,
+    config_fn: Callable[[Sequence[RemoteHostSnapshot], Sequence[LaneRecord], Mapping[str, bool]], Mapping[str, Any] | None] | None = None,
     wiki_queue_fn: Callable[[], Mapping[str, Any] | None] | None = None,
     wiki_hub_fn: Callable[[], Mapping[str, Any] | None] | None = None,
     parse_since_fn: Callable[[str], float | None] | None = None,
@@ -812,6 +962,7 @@ def collect_hq_snapshot(
     else:
         skills_report = _try("skills", lambda: skills_fn(since_ts), None) if skills_fn is not None else None
     proactive_summary = _try("proactive", lambda: proactive_fn(fleet_snaps), None) if proactive_fn is not None else None
+    config_summary = _try("config", lambda: config_fn(fleet_snaps, lanes, gates), None) if config_fn is not None else None
 
     effective_max_lanes = resolve_fleet_max_lanes(
         max_lanes,
@@ -837,6 +988,7 @@ def collect_hq_snapshot(
         gates=gates,
         fleet_hosts=fleet_hosts,
         proactive_summary=proactive_summary,
+        config_summary=config_summary,
         ceo_blocked=ceo_blocked,
         ceo_detail=ceo_detail,
         max_lanes=effective_max_lanes,
