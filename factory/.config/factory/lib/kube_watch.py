@@ -787,9 +787,10 @@ def collect_alertmanager_signals(
                 title = f"[kube/{cluster}] {summary}" if len(summary) <= 95 else f"[kube/{cluster}] {alertname}: {target}"
             elif _CVE_ALERT_RE.match(alertname):
                 source_type = "cve_lever"
-                priority = 1 if severity == "critical" else 2
-                det_action = "propose"
-                force_human = False
+                is_crit = severity == "critical" or alertname in critical_human
+                priority = 1 if is_crit else 2
+                det_action = "escalate_human" if is_crit else "propose"
+                force_human = is_crit
                 policy_allow = False
                 title = f"[kube/{cluster}] {alertname} ({target})"
             else:

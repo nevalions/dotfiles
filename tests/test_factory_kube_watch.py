@@ -193,9 +193,9 @@ class TestJevGates8And9(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.cal_log = Path(self._tmp.name) / "jev-cal.jsonl"
 
-    def test_default_modes_are_shadow(self) -> None:
-        self.assertFalse(DEFAULT_ACTIVE_GATES["kube_alert_triage"])
-        self.assertFalse(DEFAULT_ACTIVE_GATES["renovate_pr_safety"])
+    def test_default_modes_are_active(self) -> None:
+        self.assertTrue(DEFAULT_ACTIVE_GATES["kube_alert_triage"])
+        self.assertTrue(DEFAULT_ACTIVE_GATES["renovate_pr_safety"])
 
     def test_gate8_kube_alert_triage_truth_table(self) -> None:
         safe_stub = _StubJev(
@@ -400,6 +400,38 @@ class TestKubeWatcher(unittest.TestCase):
         self.assertEqual(len(cve_sigs), 3)
         pin_sig = [s for s in cve_sigs if s.fingerprint.startswith("kube-cve-pin-risk:")][0]
         self.assertEqual(pin_sig.deterministic_action, "escalate_human")
+
+    def test_collect_alertmanager_cve_severity_handling(self) -> None:
+        cfg = KubeWatchConfig(enabled=True, kube_repo=str(self.kube_repo), clusters=("bay",))
+
+        def fake_kubectl(args):
+            payload = [
+                {
+                    "labels": {"alertname": "HarborCurrentCriticalVulnerability", "severity": "critical", "app": "harbor"},
+                    "annotations": {"summary": "Critical CVE in harbor"},
+                },
+                {
+                    "labels": {"alertname": "HighVulnerabilityCount", "severity": "warning", "app": "nginx"},
+                    "annotations": {"summary": "Warning CVE in nginx"},
+                },
+            ]
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
+
+        sigs, ok_clusters, errs = collect_alertmanager_signals(cfg, kubectl_runner=fake_kubectl)
+        self.assertEqual(errs, [])
+        self.assertEqual(ok_clusters, ["bay"])
+        self.assertEqual(len(sigs), 2)
+        by_sev = {s.severity: s for s in sigs}
+        crit = by_sev["critical"]
+        self.assertEqual(crit.source_type, "cve_lever")
+        self.assertEqual(crit.priority, 1)
+        self.assertEqual(crit.deterministic_action, "escalate_human")
+        self.assertTrue(crit.force_human)
+        warn = by_sev["warning"]
+        self.assertEqual(warn.source_type, "cve_lever")
+        self.assertEqual(warn.priority, 2)
+        self.assertEqual(warn.deterministic_action, "propose")
+        self.assertFalse(warn.force_human)
 
     def test_renovate_policy_and_watcher_tick_dedupe_and_resolution(self) -> None:
         target = RenovateRepoTarget(repo="nevalions/kube-lvl47", local_path=str(self.kube_repo))
