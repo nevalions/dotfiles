@@ -6068,6 +6068,27 @@ class TestFleetSyncDotfiles(unittest.TestCase):
         self.assertIn("archlinux", text)
         self.assertIn("asus-nix: offline", text)
 
+    def test_sync_local_dotfiles_runs_codex_installer_check_and_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "dotfiles"
+            home = base / "home"
+            home.mkdir()
+            self._init_git_repo(repo)
+            inst = repo / "codex" / "install.py"
+            inst.parent.mkdir(parents=True, exist_ok=True)
+            inst.write_text("import sys\nprint('ok', sys.argv[1:])\n", encoding="utf-8")
+
+            res = fleet.sync_local_dotfiles(
+                repo_dir=repo,
+                target_home=home,
+                packages=["codex"],
+                pull=False,
+                dry_run=False,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["applied"], ["codex"])
+
     def test_factory_ctl_parses_sync_dotfiles_subcommand(self) -> None:
         mod = _load_factory_ctl_module()
         parser = mod.build_parser()
