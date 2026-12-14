@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -29,17 +30,19 @@ _PROD_STAGE_TOKENS: frozenset[str] = frozenset({"prod", "production"})
 
 @dataclass(frozen=True)
 class ReleasesConfig:
-    """Operator-controlled auto-deploy policy persisted in `~/.config/factory/releases.json`."""
+    """Operator-controlled auto-deploy & remediation policy persisted in `~/.config/factory/releases.json`."""
 
     auto_deploy_dev: bool = False
     auto_deploy_prod: bool = False
     bypass_risk_gates: bool = False
+    auto_remediate_failures: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "auto_deploy_dev": bool(self.auto_deploy_dev),
             "auto_deploy_prod": bool(self.auto_deploy_prod),
             "bypass_risk_gates": bool(self.bypass_risk_gates),
+            "auto_remediate_failures": bool(self.auto_remediate_failures),
         }
 
 
@@ -79,6 +82,7 @@ def load_releases_config(
     auto_dev = bool(data.get("auto_deploy_dev", False))
     auto_prod = bool(data.get("auto_deploy_prod", False))
     bypass_risk = bool(data.get("bypass_risk_gates", False))
+    auto_remediate = bool(data.get("auto_remediate_failures", False))
 
     env_dev = _parse_env_bool(active_env.get("FACTORY_AUTO_DEPLOY_DEV"))
     if env_dev is not None:
@@ -89,11 +93,15 @@ def load_releases_config(
     env_bypass = _parse_env_bool(active_env.get("FACTORY_AUTO_DEPLOY_BYPASS_RISK"))
     if env_bypass is not None:
         bypass_risk = env_bypass
+    env_remediate = _parse_env_bool(active_env.get("FACTORY_AUTO_REMEDIATE_FAILURES"))
+    if env_remediate is not None:
+        auto_remediate = env_remediate
 
     return ReleasesConfig(
         auto_deploy_dev=auto_dev,
         auto_deploy_prod=auto_prod,
         bypass_risk_gates=bypass_risk,
+        auto_remediate_failures=auto_remediate,
     )
 
 
@@ -202,12 +210,252 @@ _TRANSIENT_DEPLOY_PATTERNS: tuple[tuple[str, str], ...] = (
 )
 
 
+RELEASE_FAILED_STATUSES: frozenset[str] = frozenset({"ci_failed", "deploy_failed", "rollout_failed"})
+RELEASE_SETTLED_STATUSES: frozenset[str] = frozenset({"deployed", "skipped"})
+_ROLLOUT_KUBE_TOKENS: tuple[str, ...] = (
+    "validationfailed",
+    "buildfailed",
+    "artifactfailed",
+    "reconciliationfailed",
+    "createcontainerconfigerror",
+    "invalidimagename",
+    "kustomization",
+    "helmrelease",
+    "ingress",
+    "configmap",
+    "secret",
+    "kubeconform",
+    "yamllint",
+)
+_DEPLOY_APP_TOKENS: tuple[str, ...] = (
+    "manifest unknown",
+    "not found in harbor",
+    "image_missing",
+    "errimagepull",
+    "imagepullbackoff",
+)
+
+
 def is_release_needs_operator_decision(rel: ReleaseRecord) -> bool:
     if rel.status == "await_deploy_approval":
         return True
     if rel.status == "deploy_failed" and (rel.last_notified_key or "").startswith(DEPLOY_FAILED_ESCALATED_PREFIX):
         return True
     return False
+
+
+def read_deploy_log_tail(
+    log_path: str | Path | None,
+    *,
+    max_lines: int = 35,
+    max_chars: int = 3500,
+) -> str:
+    """Return a bounded sanitized tail of a release's deploy log if present on disk."""
+    if not log_path:
+        return ""
+    path = Path(str(log_path)).expanduser()
+    if not path.is_file():
+        return ""
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    tail = "\n".join(raw_lines[-max(1, int(max_lines)):]).strip()
+    if len(tail) > max_chars:
+        tail = tail[-max_chars:]
+    return tail
+
+
+def release_remediation_scope_key(rel: ReleaseRecord) -> str:
+    """Stable per-(release, stage, failure_status) key for remediation dedupe."""
+    rid = (rel.release_id or "").strip()
+    if ":" in rid:
+        rid = rid.split(":", 1)[1]
+    return f"{rid}:stage{int(rel.current_stage_idx)}:{(rel.status or '').strip()}"
+
+
+def release_remediation_fingerprint(rel: ReleaseRecord) -> str:
+    """Deterministic fingerprint incorporating release stage, failure status, and error digest."""
+    scope = release_remediation_scope_key(rel)
+    err = (rel.error_summary or rel.rollout_detail or "").strip()
+    digest = hashlib.sha256(err.encode("utf-8", errors="replace")).hexdigest()[:10] if err else "none"
+    return f"{scope}:{digest}"
+
+
+def is_release_auto_remediable(rel: ReleaseRecord) -> tuple[bool, str]:
+    """Return `(eligible, reason)` for autonomous persistent-fix spawning."""
+    status = (rel.status or "").strip()
+    if status not in RELEASE_FAILED_STATUSES:
+        return (False, "not_failed")
+    if status == "deploy_failed" and not (rel.last_notified_key or "").startswith(DEPLOY_FAILED_ESCALATED_PREFIX):
+        return (False, "awaiting_transient_retry")
+    return (True, status)
+
+
+def classify_remediation_target(
+    rel: ReleaseRecord,
+    *,
+    kube_repo: Path,
+    log_tail: str = "",
+    target_mode: str = "auto",
+) -> tuple[str, Path, str]:
+    """Choose whether a persistent fix belongs in the app repo or kube-lvl47."""
+    raw_mode = (target_mode or "auto").strip()
+    mode_l = raw_mode.lower()
+    raw_app = (rel.repo_root or "").strip()
+    if ":" in raw_app and not raw_app.startswith("/") and not raw_app.startswith("~"):
+        raw_app = raw_app.split(":", 1)[1]
+    app_path = Path(raw_app).expanduser() if raw_app else None
+    kube_path = Path(kube_repo).expanduser()
+
+    if mode_l == "app":
+        if app_path is not None and str(app_path):
+            return ("app", app_path, "operator_selected_app_repo")
+        return ("kube", kube_path, "app_repo_missing_fallback_kube")
+    if mode_l in ("kube", "kube-lvl47", "gitops"):
+        return ("kube", kube_path, "operator_selected_kube_repo")
+    if mode_l != "auto":
+        return ("custom", Path(raw_mode).expanduser(), "operator_selected_path")
+
+    status = (rel.status or "").strip()
+    combined = f"{rel.error_summary or ''}\n{rel.rollout_detail or ''}\n{log_tail or ''}".lower()
+
+    if status == "ci_failed":
+        if app_path is not None and str(app_path):
+            return ("app", app_path, "post_merge_ci_failed_in_app_repo")
+        return ("kube", kube_path, "ci_failed_without_app_path")
+
+    if status == "deploy_failed":
+        if any(tok in combined for tok in _DEPLOY_APP_TOKENS) and app_path is not None and str(app_path):
+            return ("app", app_path, "missing_container_image_in_app_repo")
+        if kube_path.is_dir() or app_path is None:
+            return ("kube", kube_path, "deploy_script_or_gitops_manifest_failure")
+        return ("app", app_path, "deploy_failed_kube_repo_unavailable")
+
+    if status == "rollout_failed":
+        if any(tok in combined for tok in _ROLLOUT_KUBE_TOKENS):
+            return ("kube", kube_path, "flux_or_kustomize_manifest_failure")
+        if app_path is not None and str(app_path) and app_path.is_dir():
+            return ("app", app_path, "workload_runtime_failure_in_app_repo")
+        return ("kube", kube_path, "rollout_failed_default_gitops_repo")
+
+    if app_path is not None and str(app_path):
+        return ("app", app_path, "default_app_repo")
+    return ("kube", kube_path, "default_kube_repo")
+
+
+def build_release_remediation_bead(
+    rel: ReleaseRecord,
+    *,
+    target_kind: str,
+    target_repo: Path,
+    kube_repo: Path,
+    rationale: str,
+    log_tail: str = "",
+    operator_note: str = "",
+    auto: bool = False,
+) -> dict[str, Any]:
+    """Build a self-contained diagnostic bead spec instructing a factory lane to deliver a persistent fix."""
+    raw_rid = (rel.release_id or "").strip()
+    if ":" in raw_rid:
+        raw_rid = raw_rid.split(":", 1)[1]
+    stage = rel.current_stage or {}
+    stage_name = str(stage.get("name") or stage.get("overlay") or "release").strip()
+    tag_or_sha = (rel.tag or (rel.commit_sha or "")[:10] or raw_rid).strip()
+    status = (rel.status or "failed").strip()
+    title = f"[deploy-fix] {rel.repo_name} {tag_or_sha} {status} ({stage_name})"
+    labels = [
+        "factory-auto",
+        "deploy-fix",
+        f"release:{raw_rid}",
+        f"failure:{status}",
+    ]
+    if rel.commit_sha and len(rel.commit_sha) >= 7:
+        labels.append(f"sha:{rel.commit_sha[:8]}")
+
+    cluster = str(stage.get("cluster") or "").strip()
+    namespace = str(stage.get("namespace") or "").strip()
+    kustomization = str(stage.get("kustomization") or "").strip()
+    overlay = str(stage.get("overlay") or "").strip()
+    images = [str(im) for im in (stage.get("images") or []) if str(im).strip()]
+
+    lines: list[str] = [
+        f"Deployment remediation spawned {'automatically by Factory Deployments' if auto else 'by operator from Factory Deployments'}.",
+        "",
+        "## Release Context",
+        f"- Release ID: `{rel.release_id}`",
+        f"- App repo: `{rel.repo_name}` (`{rel.repo_root or 'unknown'}`)",
+        f"- GitOps repo: `{kube_repo}`",
+        f"- Remediation target repo: `{target_repo}` (`{target_kind}` — {rationale})",
+        f"- Branch / Commit / Tag: `{rel.base_branch}` @ `{rel.commit_sha[:12]}` (tag: `{rel.tag or 'none'}`)",
+        f"- Status / CI: `{status}` / `{rel.ci_state}`",
+        f"- Stage ({rel.current_stage_idx + 1}/{max(1, len(rel.stages))}): `{stage_name}`",
+    ]
+    if cluster or namespace or kustomization or overlay:
+        lines.append(
+            f"- Target cluster/ns/kustomization/overlay: cluster=`{cluster or '-'}` ns=`{namespace or '-'}` "
+            f"ks=`{kustomization or '-'}` overlay=`{overlay or '-'}`"
+        )
+    if images:
+        lines.append(f"- Images: `{', '.join(images)}`")
+    if rel.pr_url:
+        lines.append(f"- App PR: {rel.pr_url}")
+    if rel.kube_pr_url:
+        lines.append(f"- Kube PR: {rel.kube_pr_url}")
+    if rel.risk_flags:
+        lines.append(f"- Risk flags: {', '.join(rel.risk_flags)}")
+    if rel.failed_checks:
+        lines.append(f"- Failed CI checks: {', '.join(rel.failed_checks)}")
+    if rel.error_summary:
+        lines.append(f"- Error summary: {rel.error_summary}")
+    if rel.rollout_detail:
+        lines.append(f"- Rollout detail: {rel.rollout_detail}")
+    if rel.rollback_cmd:
+        lines.append(f"- Emergency rollback command (reference only): `{rel.rollback_cmd}`")
+    if operator_note.strip():
+        lines.extend(["", "## Operator Hint", operator_note.strip()])
+
+    diag_cmds: list[str] = []
+    if status == "ci_failed" and rel.repo_slug and rel.commit_sha:
+        diag_cmds.append(f"factory-ctl ci-logs --repo {rel.repo_slug} --sha {rel.commit_sha} --json")
+    if cluster and namespace:
+        diag_cmds.append(f"kubectl --context {cluster} -n {namespace} get pods,events --sort-by=.lastTimestamp")
+    if cluster and kustomization:
+        diag_cmds.append(f"kubectl --context {cluster} -n flux-system get kustomization {kustomization} -o yaml")
+    if rel.deploy_log_path:
+        diag_cmds.append(f"tail -n 120 {shlex.quote(rel.deploy_log_path)}")
+    if diag_cmds:
+        lines.extend(["", "## First Diagnostic Commands"])
+        for cmd in diag_cmds:
+            lines.append(f"- `{cmd}`")
+
+    if log_tail.strip():
+        lines.extend(["", "## Deploy Log Tail", "```text", log_tail.strip(), "```"])
+
+    lines.extend(
+        [
+            "",
+            "## Autonomous Persistent-Fix Mandate",
+            "1. Examine the exact root cause first using the failure logs, CI logs, or cluster/Flux status above.",
+            "2. Implement a **persistent Git-backed fix** in source/GitOps code so the fix survives reconciles and future deploys — NEVER leave ad-hoc `kubectl edit`/`kubectl patch` cluster drift.",
+            "3. Fix autonomously **without blocking on the user** whenever the cause is deterministic and safe within repo policy (code bug, CI regression, kustomize/manifest/lint/probe/resource/config/script fix).",
+            "4. Escalate to the user (`NEEDS_USER`) ONLY if blocked by missing credentials/secrets, destructive database/data operations, or an ambiguous product decision.",
+            "5. Run local verification tests/linters before committing and delivering through the repository's normal PR/merge workflow.",
+            f"6. After the fix lands, verify whether `factory-ctl release recheck {raw_rid} --tick` or the new merged release rolls out cleanly.",
+        ]
+    )
+
+    return {
+        "title": title,
+        "description": "\n".join(lines),
+        "priority": 1,
+        "labels": labels,
+        "target_kind": target_kind,
+        "target_repo": str(target_repo),
+        "rationale": rationale,
+        "scope_key": release_remediation_scope_key(rel),
+        "fingerprint": release_remediation_fingerprint(rel),
+    }
 
 
 def classify_deploy_failure_transient(error_summary: str | None, log_tail: str = "") -> tuple[bool, str]:

@@ -5830,7 +5830,12 @@ class TestProactiveRepoToggleAndPriority(unittest.TestCase):
             self.assertEqual(shown["hosts"][1]["auto_lanes"], 3)
             self.assertEqual(
                 shown["releases"],
-                {"auto_deploy_dev": True, "auto_deploy_prod": True, "bypass_risk_gates": False},
+                {
+                    "auto_deploy_dev": True,
+                    "auto_deploy_prod": True,
+                    "bypass_risk_gates": False,
+                    "auto_remediate_failures": False,
+                },
             )
 
     def test_master_fleet_auto_deploys_remote_awaiting_release(self) -> None:

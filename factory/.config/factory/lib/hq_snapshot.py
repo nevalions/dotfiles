@@ -66,7 +66,14 @@ from .proactive import (
     effective_worker_work_lanes,
 )
 from .progress import ProgressSnapshot, resolve_lane_progress
-from .releases import ReleasesConfig, is_release_needs_operator_decision, should_auto_deploy_stage
+from .releases import (
+    RELEASE_FAILED_STATUSES,
+    RELEASE_SETTLED_STATUSES,
+    ReleasesConfig,
+    is_release_needs_operator_decision,
+    read_deploy_log_tail,
+    should_auto_deploy_stage,
+)
 
 SCHEMA_VERSION = 1
 EVENT_FEED_WINDOW_SECONDS = 7 * 86400
@@ -181,8 +188,146 @@ def _coerce_releases_config(
             auto_deploy_dev=bool(releases_cfg.get("auto_deploy_dev", False)),
             auto_deploy_prod=bool(releases_cfg.get("auto_deploy_prod", False)),
             bypass_risk_gates=bool(releases_cfg.get("bypass_risk_gates", False)),
+            auto_remediate_failures=bool(releases_cfg.get("auto_remediate_failures", False)),
         )
     return None
+
+
+def load_release_events(ledger: FactoryLedger, *, window_s: float = EVENT_FEED_WINDOW_SECONDS, limit: int = 80) -> list[EventRecord]:
+    """Load recent release remediation & lifecycle events."""
+    since = time.time() - max(60.0, float(window_s))
+    out: list[EventRecord] = []
+    for kind in (
+        "release_remediation_spawned",
+        "release_remediation_failed",
+        "release_deploy_started",
+        "release_deploy_auto_retry",
+        "release_deploy_recovered",
+        "release_rollout_recovered",
+        "release_superseded",
+    ):
+        try:
+            out.extend(ledger.list_events(kind=kind, since=since, limit=limit))
+        except Exception:
+            continue
+    out.sort(key=lambda ev: (ev.created_at, ev.id))
+    return out[-limit:]
+
+
+def build_release_remediations(
+    events: Sequence[EventRecord],
+    lanes: Sequence[LaneRecord],
+) -> dict[str, dict[str, Any]]:
+    """Map release_id (and raw release_id) to its latest spawned remediation bead/lane state."""
+    lanes_by_id: dict[str, LaneRecord] = {}
+    for ln in lanes:
+        lanes_by_id[ln.lane_id] = ln
+        _, raw_lid = split_machine_key(ln.lane_id)
+        if raw_lid:
+            lanes_by_id.setdefault(raw_lid, ln)
+
+    attempts_by_rid: dict[str, int] = {}
+    latest_by_rid: dict[str, tuple[float, int, dict[str, Any]]] = {}
+    for ev in events:
+        if ev.kind != "release_remediation_spawned" or not isinstance(ev.payload, dict):
+            continue
+        p = ev.payload
+        rid = str(p.get("release_id") or "").strip()
+        raw_rid = str(p.get("raw_release_id") or split_machine_key(rid)[1] or rid).strip()
+        if not rid and not raw_rid:
+            continue
+        lid = str(p.get("lane_id") or ev.lane_id or "").strip()
+        ln = lanes_by_id.get(lid) or lanes_by_id.get(split_machine_key(lid)[1])
+        entry = {
+            "release_id": rid or raw_rid,
+            "issue_id": str(p.get("issue_id") or (ln.issue_id if ln else "") or ""),
+            "lane_id": (ln.lane_id if ln else lid),
+            "lane_status": (ln.status if ln else ""),
+            "lane_stage": (ln.stage if ln else ""),
+            "lane_active": bool(ln is not None and is_lane_active(ln)),
+            "workspace_id": (ln.workspace_id if ln else None),
+            "target_repo": str(p.get("target_repo") or (ln.repo_root if ln else "") or ""),
+            "target_repo_name": str(p.get("target_repo_name") or (ln.repo_name if ln else "") or ""),
+            "target_kind": str(p.get("target_kind") or ""),
+            "rationale": str(p.get("rationale") or ""),
+            "auto": bool(p.get("auto", False)),
+            "machine": str((ln.machine if ln else "") or p.get("machine") or ""),
+            "created_at": float(ev.created_at or 0.0),
+        }
+        for key in {k for k in (rid, raw_rid) if k}:
+            attempts_by_rid[key] = attempts_by_rid.get(key, 0) + 1
+            prev = latest_by_rid.get(key)
+            if prev is None or (ev.created_at, ev.id) >= (prev[0], prev[1]):
+                latest_by_rid[key] = (float(ev.created_at or 0.0), int(ev.id or 0), entry)
+
+    out: dict[str, dict[str, Any]] = {}
+    for key, (_ts, _eid, entry) in latest_by_rid.items():
+        copied = dict(entry)
+        copied["attempts"] = attempts_by_rid.get(key, 1)
+        out[key] = copied
+    return out
+
+
+def build_deployments_summary(
+    release_rows: Sequence[Mapping[str, Any]],
+    events: Sequence[EventRecord],
+    releases_cfg: ReleasesConfig | Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Summarize deployment pipeline health, counts, policy, and recent release events."""
+    counts = {
+        "total": len(release_rows),
+        "in_flight": 0,
+        "failed": 0,
+        "awaiting": 0,
+        "deploying": 0,
+        "verifying": 0,
+        "ci": 0,
+        "deployed": 0,
+        "skipped": 0,
+        "remediating": 0,
+    }
+    for row in release_rows:
+        st = str(row.get("status") or "")
+        if st not in RELEASE_SETTLED_STATUSES:
+            counts["in_flight"] += 1
+        if st in RELEASE_FAILED_STATUSES:
+            counts["failed"] += 1
+        elif st == "await_deploy_approval":
+            counts["awaiting"] += 1
+        elif st in ("deploying", "watching_autodeploy"):
+            counts["deploying"] += 1
+        elif st == "verifying_rollout":
+            counts["verifying"] += 1
+        elif st in ("post_merge_ci", "ci_green"):
+            counts["ci"] += 1
+        elif st == "deployed":
+            counts["deployed"] += 1
+        elif st == "skipped":
+            counts["skipped"] += 1
+        rem = row.get("remediation")
+        if isinstance(rem, Mapping) and rem.get("lane_active"):
+            counts["remediating"] += 1
+
+    seen_ev: set[tuple[str, float, str]] = set()
+    rel_events: list[dict[str, Any]] = []
+    for ev in reversed(list(events)):
+        if not str(ev.kind or "").startswith("release_"):
+            continue
+        p = ev.payload if isinstance(ev.payload, dict) else {}
+        sig = (ev.kind, round(float(ev.created_at or 0.0), 3), str(p.get("release_id") or ev.lane_id or ""))
+        if sig in seen_ev:
+            continue
+        seen_ev.add(sig)
+        rel_events.append(_event_dict(ev))
+        if len(rel_events) >= 25:
+            break
+
+    eff_cfg = _coerce_releases_config(releases_cfg) or ReleasesConfig()
+    return {
+        "counts": counts,
+        "config": eff_cfg.to_dict(),
+        "recent_events": rel_events,
+    }
 
 
 def _format_auto_deploy_pause_reason(reason: str) -> str:
@@ -863,6 +1008,7 @@ def build_hq_snapshot(
     errors: Mapping[str, str] | None = None,
     now: float | None = None,
     decision_events: Sequence[EventRecord] | None = None,
+    release_events: Sequence[EventRecord] | None = None,
 ) -> dict[str, Any]:
     """Assemble a pure JSON-serializable snapshot of Dash, Beads, Stats, Lanes, Graphs, Releases and Skills."""
     ref_now = time.time() if now is None else now
@@ -905,8 +1051,28 @@ def build_hq_snapshot(
     lane_summary = summarize_lane_statuses(lanes, progress=prog_map, agent_statuses=statuses, now=ref_now)
     occupancy = dict(lane_summary.get("stage_occupancy") or {st: 0 for st in PIPELINE_STAGES})
 
-    release_rows = [_jsonable(r) for r in releases]
+    rel_cfg_raw = config_summary.get("releases") if isinstance(config_summary, Mapping) else None
+    eff_rel_cfg = _coerce_releases_config(rel_cfg_raw)
+    all_rel_events = list(release_events or ()) + [ev for ev in events if str(ev.kind or "").startswith("release_")]
+    all_rel_events.sort(key=lambda ev: (ev.created_at, ev.id))
+    remediations_by_rel = build_release_remediations(all_rel_events, lanes)
+
+    release_rows: list[dict[str, Any]] = []
+    for r in releases:
+        rd = _jsonable(r)
+        raw_rid = split_machine_key(r.release_id)[1] or r.release_id
+        rd["remediation"] = remediations_by_rel.get(r.release_id) or remediations_by_rel.get(raw_rid)
+        if r.status not in RELEASE_SETTLED_STATUSES and r.deploy_log_path and not r.machine:
+            tail = read_deploy_log_tail(r.deploy_log_path, max_lines=25, max_chars=2500)
+            if tail:
+                rd["deploy_log_tail"] = tail
+        if r.status == "await_deploy_approval" and r.current_stage is not None and eff_rel_cfg is not None:
+            eligible, reason = should_auto_deploy_stage(r, r.current_stage, eff_rel_cfg)
+            rd["auto_deploy_eligible"] = bool(eligible)
+            rd["auto_deploy_reason"] = reason
+        release_rows.append(rd)
     release_rows.sort(key=lambda d: -(d.get("updated_at") or d.get("created_at") or 0.0))
+    deployments_summary = build_deployments_summary(release_rows, all_rel_events, rel_cfg_raw)
 
     proactive_out = _jsonable(proactive_summary) if proactive_summary is not None else None
     if isinstance(proactive_out, dict):
@@ -931,7 +1097,6 @@ def build_hq_snapshot(
         releases=releases,
     )
 
-    rel_cfg_raw = config_summary.get("releases") if isinstance(config_summary, Mapping) else None
     decisions_rows = build_pending_decisions(
         alerts=alerts,
         lanes=lanes,
@@ -990,6 +1155,7 @@ def build_hq_snapshot(
         "lane_summary": lane_summary,
         "lanes": lane_rows,
         "releases": release_rows,
+        "deployments": deployments_summary,
         "beads": {
             "repos_scanned": beads_snapshot.get("repos_scanned", 0),
             "repos_with_beads": beads_snapshot.get("repos_with_beads", 0),
@@ -1084,6 +1250,7 @@ def collect_hq_snapshot(
     releases = list(_try("releases", lambda: ledger.list_releases(active_only=False), []))
     events = list(_try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS, limit=EVENT_FEED_LIMIT), []))
     decision_events = list(_try("decision_events", lambda: load_decision_events(ledger), []))
+    release_events = list(_try("release_events", lambda: load_release_events(ledger), []))
     alerts = list(_try("alerts", lambda: ledger.list_alerts(open_only=True), []))
     permission_requests = list(_try("permission_requests", lambda: ledger.list_permission_requests(limit=500), []))
     proactive_proposals = list(_try("proactive_proposals", lambda: ledger.list_proactive_proposals(status="pending"), []))
@@ -1204,4 +1371,5 @@ def collect_hq_snapshot(
         since=since,
         errors=errors,
         decision_events=decision_events,
+        release_events=release_events,
     )

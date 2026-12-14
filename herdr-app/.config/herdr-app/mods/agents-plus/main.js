@@ -23,7 +23,27 @@ function toggleSidebar() {
 const clean = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
 const FACTORY_AGENT_NAME_RE = /^(?:brain|build|orch)-|^(?:ceo|proactive)$/i;
-const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker", "factory-decisions"]);
+const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker", "factory-decisions", "factory-deployments"]);
+const FACTORY_CONSOLE_SESSIONS = {
+  "factory-decisions": {
+    paneName: "decisions",
+    title: "Decisions CLI",
+    glyph: "D",
+    mod: "factory-decisions",
+    guiTooltip: "Open Factory Decisions GUI",
+    alertBadge: "DECIDE",
+    idleBadge: "CLI",
+  },
+  "factory-deployments": {
+    paneName: "deployments",
+    title: "Deployments CLI",
+    glyph: "R",
+    mod: "factory-deployments",
+    guiTooltip: "Open Factory Deployments GUI",
+    alertBadge: "FAIL",
+    idleBadge: "LIVE",
+  },
+};
 
 export function isFactoryTerminal(addr, termMap, spaceName = null, paneName = null) {
   let cur = addr ? termMap.get(addr) : null;
@@ -234,13 +254,14 @@ export default class AgentsPlus extends View {
     if (eff === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
     if (eff === "permission" && compact) return div().size(14).flex_none().rounded(4).bg(PERM_COLOR + "28").text_size(10.5).font_bold().text_color(PERM_COLOR).flex().items_center().justify_center().child("P");
     if (eff === "permission") return div().flex_none().px(6).h(18).rounded(5).bg(PERM_COLOR + "26").text_size(10.5).font_semibold().text_color(PERM_COLOR).flex().items_center().child("PERM");
-    if (eff === "blocked" && a.isDecisionSession && !compact) return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child(a.decisionBadge || "DECIDE");
+    if (eff === "blocked" && a.isFactoryConsole && !compact) return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child(a.consoleBadge || "ALERT");
     if (eff === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
-    if (eff === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child(a.decisionBadge || "Needs you");
+    if (eff === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child(a.consoleBadge || "Needs you");
     if (eff === "factory") {
-      if (a.isDecisionSession) {
-        if (compact) return div().size(7).mx(3).flex_none().rounded(4).bg(color);
-        return div().flex_none().px(6).h(18).rounded(5).bg(color + "20").text_size(10.5).font_medium().text_color(color).flex().items_center().child(a.decisionBadge || "CLI");
+      if (a.isFactoryConsole) {
+        if (compact) return div().size(7).mx(3).flex_none().rounded(4).bg(a.consoleWarn ? (t.ansi3 ?? "#f9e2af") : color);
+        const pillColor = a.consoleWarn ? (t.ansi3 ?? "#f9e2af") : color;
+        return div().flex_none().px(6).h(18).rounded(5).bg(pillColor + "20").text_size(10.5).font_medium().text_color(pillColor).flex().items_center().child(a.consoleBadge || "CLI");
       }
       if (a.status === "working") {
         const spin = svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
@@ -284,29 +305,36 @@ export default class AgentsPlus extends View {
     });
     const coveredSpaces = new Set(list.map((a) => a.space));
     for (const sp of allSpaces) {
-      if (String(sp?.name ?? "").trim().toLowerCase() !== "factory-decisions" || coveredSpaces.has(sp.id)) continue;
+      const spKey = String(sp?.name ?? "").trim().toLowerCase();
+      const spec = FACTORY_CONSOLE_SESSIONS[spKey];
+      if (!spec || coveredSpaces.has(sp.id)) continue;
       const tabIds = new Set((sp.tabs ?? []).map((tb) => tb.id));
-      const decPane = allPanes.find((p) => tabIds.has(p.tab)) ?? null;
+      const conPane = allPanes.find((p) => tabIds.has(p.tab)) ?? null;
       const badge = spaceBadges[sp.id] ?? null;
       const isAlert = badge?.key === "factory_alert";
+      const isWarn = badge?.key === "factory_warn";
       const mach = sp.machine || (String(sp.id ?? "").includes("/") ? String(sp.id).split("/", 1)[0] : null);
-      const addr = decPane?.terminal || (mach ? `${mach}/decisions` : "decisions");
+      const addr = conPane?.terminal || (mach ? `${mach}/${spec.paneName}` : spec.paneName);
       list.push({
         address: addr,
-        pane: decPane?.pane ?? null,
-        tab: decPane?.tab ?? sp.tabs?.[0]?.id ?? null,
+        pane: conPane?.pane ?? null,
+        tab: conPane?.tab ?? sp.tabs?.[0]?.id ?? null,
         space: sp.id,
-        space_name: sp.name || "factory-decisions",
-        pane_name: "decisions",
-        title: "Decisions CLI",
+        space_name: sp.name || spKey,
+        pane_name: spec.paneName,
+        title: spec.title,
         status: isAlert ? "blocked" : "idle",
         effectiveStatus: isAlert ? "blocked" : "factory",
-        focused: Boolean(sp.active || decPane?.focused),
+        focused: Boolean(sp.active || conPane?.focused),
         pinned: false,
         seq: 0,
         isFactory: true,
-        isDecisionSession: true,
-        decisionBadge: badge?.text || (isAlert ? "DECIDE" : "CLI"),
+        isFactoryConsole: true,
+        consoleGlyph: spec.glyph,
+        consoleMod: spec.mod,
+        consoleGuiTooltip: spec.guiTooltip,
+        consoleWarn: isWarn,
+        consoleBadge: badge?.text || (isAlert ? spec.alertBadge : spec.idleBadge),
         program: null,
       });
     }
@@ -331,7 +359,7 @@ export default class AgentsPlus extends View {
     const pinned = list.filter((a) => a.pinned);
     const rest = list.filter((a) => !a.pinned);
     list = [...pinned, ...rest];
-    setAgentOrder(list.filter((a) => !a.isDecisionSession).map((a) => a.address));
+    setAgentOrder(list.filter((a) => !a.isFactoryConsole).map((a) => a.address));
 
     const withKids = (a, i) => {
       const subs = collapsed ? [] : this.tree(all, a.address);
@@ -437,21 +465,21 @@ export default class AgentsPlus extends View {
           else if (this.hovered === a.address) this.hovered = null;
           cx.notify();
         })
-        .on_click(() => (a.isDecisionSession ? run("space.select", { id: a.space }) : run("pane.focus", { pane: a.pane })))
-        .when(a.isDecisionSession && !pic, (el) =>
+        .on_click(() => (a.isFactoryConsole ? run("space.select", { id: a.space }) : run("pane.focus", { pane: a.pane })))
+        .when(a.isFactoryConsole && !pic, (el) =>
           el.child(
             div()
               .size(16)
               .flex_none()
               .rounded(4)
-              .bg((a.effectiveStatus === "blocked" ? t.blocked : t.ansi6 ?? "#94e2d5") + "28")
+              .bg((a.effectiveStatus === "blocked" ? t.blocked : a.consoleWarn ? (t.ansi3 ?? "#f9e2af") : (t.ansi6 ?? "#94e2d5")) + "28")
               .text_size(10)
               .font_bold()
-              .text_color(a.effectiveStatus === "blocked" ? t.blocked : t.ansi6 ?? "#94e2d5")
+              .text_color(a.effectiveStatus === "blocked" ? t.blocked : a.consoleWarn ? (t.ansi3 ?? "#f9e2af") : (t.ansi6 ?? "#94e2d5"))
               .flex()
               .items_center()
               .justify_center()
-              .child("D"),
+              .child(a.consoleGlyph || "D"),
           ),
         )
         .when(Boolean(pic), (el) => el.child(div().id(`agent-fold-${a.address}`)
@@ -465,11 +493,11 @@ export default class AgentsPlus extends View {
           .when(full && Boolean(more), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`))))
         .when(Boolean(machine), (el) => el.child(div().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, (el) => el.child(fold(a, subs)))
-        .when(this.hovered === a.address && !a.isDecisionSession, (el) => el.child(pin))
-        .when(this.hovered === a.address && a.isDecisionSession, (el) =>
+        .when(this.hovered === a.address && !a.isFactoryConsole, (el) => el.child(pin))
+        .when(this.hovered === a.address && a.isFactoryConsole, (el) =>
           el.child(
             div()
-              .id(`dec-gui-${a.space}`)
+              .id(`con-gui-${a.space}`)
               .flex_none()
               .px(5)
               .h(18)
@@ -481,16 +509,16 @@ export default class AgentsPlus extends View {
               .items_center()
               .cursor_pointer()
               .hover((s) => s.bg(t.accent).text_color(t.solid_foreground ?? "#11111b"))
-              .tooltip("Open Factory Decisions GUI")
+              .tooltip(a.consoleGuiTooltip || "Open GUI")
               .on_click((_e, cx) => {
                 cx.stop_propagation();
-                run("mod.open", { name: "factory-decisions" });
+                run("mod.open", { name: a.consoleMod || "factory-decisions" });
               })
               .child("GUI"),
           ),
         )
-        .when(this.hovered !== a.address && Boolean(when) && !a.isDecisionSession, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
-        .child(this.status(t, a, a.isDecisionSession ? false : (byPriority && !isPinned)));
+        .when(this.hovered !== a.address && Boolean(when) && !a.isFactoryConsole, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
+        .child(this.status(t, a, a.isFactoryConsole ? false : (byPriority && !isPinned)));
     };
 
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];

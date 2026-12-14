@@ -132,6 +132,7 @@ from lib.kube_watch import (  # noqa: E402
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.decisions_tui import run_decisions_tui  # noqa: E402
+from lib.deployments_tui import run_deployments_tui  # noqa: E402
 from lib.hq_snapshot import build_config_snapshot, collect_hq_snapshot  # noqa: E402
 from lib.hq_tui import TABS as HQ_TABS, _live_terminal_size, run_hq_tui, run_skills_tui  # noqa: E402
 from lib.jev_questions import (  # noqa: E402
@@ -159,6 +160,7 @@ from lib.progress import (  # noqa: E402
 from lib.releases import (  # noqa: E402
     ReleaseWatcher,
     load_releases_config,
+    read_deploy_log_tail,
     render_releases_board,
     resolve_deploy_target,
     save_releases_config,
@@ -300,6 +302,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         worker=bool(getattr(args, "worker", False)),
         with_proactive=bool(getattr(args, "with_proactive", False)),
         with_decisions=bool(getattr(args, "with_decisions", False)),
+        with_deployments=bool(getattr(args, "with_deployments", False)),
     )
     res["honcho"] = honcho_status
     print(json.dumps(res, indent=2))
@@ -1581,6 +1584,50 @@ def cmd_release(args: argparse.Namespace) -> int:
     if action == "tick":
         updated = watcher.tick_all(force=True)
         print(json.dumps([r.to_dict() for r in updated], indent=2))
+        return 0
+    if action == "up":
+        ctl = _make_controller(args)
+        res = ctl.up_deployments(focus=not bool(getattr(args, "no_focus", False)))
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"factory-deployments: {res.get('action')} (workspace={res.get('workspace_id') or '?'})")
+        return 0
+    if action == "watch":
+        return _run_deployments_watch(args)
+    if action == "fix":
+        ctl = _make_controller(args)
+        res = ctl.remediate_release(
+            args.release,
+            target_mode=str(getattr(args, "target", "auto") or "auto"),
+            note=str(getattr(args, "note", "") or ""),
+            auto=bool(getattr(args, "auto", False)),
+            force=bool(getattr(args, "force", False)),
+            focus=not bool(getattr(args, "no_focus", False)),
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    if action == "logs":
+        rel = watcher.find_release(args.release)
+        if rel is None:
+            raise RuntimeError(f"Release not found: {args.release}")
+        lines = max(1, int(getattr(args, "lines", 80) or 80))
+        tail = read_deploy_log_tail(rel.deploy_log_path, max_lines=lines, max_chars=24000)
+        payload = {
+            "release_id": rel.release_id,
+            "repo_name": rel.repo_name,
+            "status": rel.status,
+            "deploy_log_path": rel.deploy_log_path,
+            "available": bool(tail),
+            "tail": tail,
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=2))
+        else:
+            if tail:
+                print(tail)
+            else:
+                print(f"No deploy log available for {rel.release_id} ({rel.deploy_log_path or 'none'})")
         return 0
     if action == "targets":
         target_name = args.repo
@@ -3523,6 +3570,167 @@ def _run_decide_watch(args: argparse.Namespace) -> int:
         return 0
 
 
+def _run_deployments_watch(args: argparse.Namespace) -> int:
+    fleet_cfg = load_fleet_config()
+    local_only = bool(getattr(args, "local", False))
+    interval = max(1.0, float(getattr(args, "interval", 6.0) or 6.0))
+    use_remote_hq = bool(fleet_cfg.is_worker() and fleet_cfg.master and not local_only and not getattr(args, "db", None))
+    if use_remote_hq:
+        master = str(fleet_cfg.master)
+        timeout_s = max(20.0, fleet_cfg.poll_timeout_s)
+
+        def _remote_snapshot() -> dict[str, Any]:
+            return run_remote_factory_json(
+                master,
+                ["hq-snapshot", "--no-beads", "--no-stats", "--no-skills", "--no-sync-tokens", "--active-only", "--cached"],
+                timeout_s=timeout_s,
+            )
+
+        def _remote_action(act: dict[str, Any]) -> str:
+            kind = str(act.get("kind") or "")
+            rid = str(act.get("release_id") or "")
+            mach = str(act.get("machine") or "")
+            raw_rid = split_machine_key(rid)[1] or rid
+            target_host = mach or master
+            if kind == "deploy":
+                run_remote_factory_json(target_host, ["release", "deploy", raw_rid], timeout_s=60.0)
+                return f"[{target_host}] deploy started for {raw_rid}"
+            if kind == "skip":
+                run_remote_factory_json(target_host, ["release", "skip", raw_rid], timeout_s=30.0)
+                return f"[{target_host}] skipped {raw_rid}"
+            if kind == "recheck":
+                run_remote_factory_json(target_host, ["release", "recheck", raw_rid, "--tick"], timeout_s=60.0)
+                return f"[{target_host}] rechecked {raw_rid}"
+            if kind == "tick":
+                run_remote_factory_json(master, ["release", "tick"], timeout_s=60.0)
+                return f"[{master}] release tick complete"
+            if kind == "fix":
+                argv = ["release", "fix", rid or raw_rid, "--target", str(act.get("target") or "auto"), "--no-focus", "--json"]
+                if act.get("note"):
+                    argv.extend(["--note", str(act["note"])])
+                if act.get("force"):
+                    argv.append("--force")
+                res = run_remote_factory_json(master, argv, timeout_s=90.0)
+                return f"Fix {res.get('action')}: bead={res.get('issue_id') or '?'} lane={res.get('lane_id') or '?'}"
+            if kind == "toggle_auto_remediate":
+                val = "true" if act.get("enabled") else "false"
+                run_remote_factory_json(master, ["config", "releases", "--auto-remediate", val, "--json"], timeout_s=30.0)
+                return f"[{master}] auto_remediate_failures -> {val}"
+            raise RuntimeError(f"Unsupported deployment action: {kind}")
+
+        while True:
+            outcome = run_deployments_tui(
+                ledger_factory=None,
+                interval=interval,
+                source_fingerprint_fn=_make_safe_reload_fingerprint_fn(),
+                remote_snapshot_fn=_remote_snapshot,
+                action_fn=_remote_action,
+                hq_machine=master,
+            )
+            if outcome == "reload":
+                os.execv(sys.executable, [sys.executable, *sys.argv])
+            return 0
+
+    db_path = Path(args.db) if getattr(args, "db", None) else None
+
+    def _poll_slim_fleet() -> list:
+        cur_cfg = load_fleet_config()
+        if not cur_cfg.is_master() or local_only:
+            return []
+        return collect_fleet_snapshots(
+            cur_cfg,
+            include_beads=False,
+            include_tokens=False,
+            include_skills=False,
+            active_only_lanes=True,
+            max_cache_age_s=10.0,
+        )
+
+    def _local_action(act: dict[str, Any]) -> str:
+        kind = str(act.get("kind") or "")
+        rid = str(act.get("release_id") or "")
+        mach = str(act.get("machine") or "")
+        rem_m, raw_rid = split_machine_key(rid)
+        target_mach = mach or rem_m
+        raw_rid = raw_rid or rid
+        if kind == "deploy":
+            if target_mach:
+                run_remote_factory_json(target_mach, ["release", "deploy", raw_rid], timeout_s=60.0)
+                return f"[{target_mach}] deploy started for {raw_rid}"
+            ctl = _make_controller(args)
+            rel = ctl.releases.approve_deploy(raw_rid)
+            return f"Deploy started: {rel.repo_name} ({rel.status})"
+        if kind == "skip":
+            if target_mach:
+                run_remote_factory_json(target_mach, ["release", "skip", raw_rid], timeout_s=30.0)
+                return f"[{target_mach}] skipped {raw_rid}"
+            ctl = _make_controller(args)
+            rel = ctl.releases.skip_release(raw_rid)
+            return f"Skipped: {rel.repo_name} ({rel.release_id})"
+        if kind == "recheck":
+            if target_mach:
+                run_remote_factory_json(target_mach, ["release", "recheck", raw_rid, "--tick"], timeout_s=60.0)
+                return f"[{target_mach}] rechecked {raw_rid}"
+            ctl = _make_controller(args)
+            rel = ctl.releases.recheck_release(raw_rid)
+            rel = ctl.releases.tick_release(rel)
+            return f"Rechecked: {rel.repo_name} ({rel.status})"
+        if kind == "tick":
+            ctl = _make_controller(args)
+            updated = ctl.releases.tick_all(force=True)
+            return f"Ticked {len(updated)} release(s)"
+        if kind == "fix":
+            ctl = _make_controller(args)
+            res = ctl.remediate_release(
+                rid,
+                target_mode=str(act.get("target") or "auto"),
+                note=str(act.get("note") or ""),
+                force=bool(act.get("force", False)),
+                focus=False,
+            )
+            return f"Fix {res.get('action')}: bead={res.get('issue_id') or '?'} lane={res.get('lane_id') or '?'}"
+        if kind == "toggle_auto_remediate":
+            cur = load_releases_config(env={})
+            updated = replace(cur, auto_remediate_failures=bool(act.get("enabled")))
+            save_releases_config(updated)
+            return f"auto_remediate_failures -> {'ON' if updated.auto_remediate_failures else 'OFF'}"
+        raise RuntimeError(f"Unsupported deployment action: {kind}")
+
+    while True:
+        outcome = run_deployments_tui(
+            ledger_factory=lambda: FactoryLedger(db_path=db_path),
+            fleet_snapshots_fn=_poll_slim_fleet if (fleet_cfg.is_master() and not local_only) else None,
+            action_fn=_local_action,
+            source_fingerprint_fn=_make_safe_reload_fingerprint_fn(),
+            interval=interval,
+        )
+        if outcome == "reload":
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+        return 0
+
+
+def cmd_deployments(args: argparse.Namespace) -> int:
+    if getattr(args, "up", False):
+        ctl = _make_controller(args)
+        res = ctl.up_deployments(focus=not bool(getattr(args, "no_focus", False)))
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"factory-deployments: {res.get('action')} (workspace={res.get('workspace_id') or '?'})")
+        return 0
+    if getattr(args, "watch", False):
+        return _run_deployments_watch(args)
+    if getattr(args, "list", False) or not sys.stdin.isatty():
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        rels = ledger.list_releases(active_only=bool(getattr(args, "active_only", False)))
+        if args.json:
+            print(json.dumps([r.to_dict() for r in rels], indent=2))
+        else:
+            print(render_releases_board(rels))
+        return 0
+    return _run_deployments_watch(args)
+
+
 def _parse_cli_bool_str(raw: str | None) -> bool | None:
     if raw is None:
         return None
@@ -3841,6 +4049,7 @@ def cmd_config(args: argparse.Namespace) -> int:
             ("dev", "auto_deploy_dev"),
             ("prod", "auto_deploy_prod"),
             ("bypass_risk", "bypass_risk_gates"),
+            ("auto_remediate", "auto_remediate_failures"),
         ):
             bval = _parse_cli_bool_str(getattr(args, attr, None))
             if bval is not None:
@@ -3860,6 +4069,8 @@ def cmd_config(args: argparse.Namespace) -> int:
                     "true" if updated.auto_deploy_prod else "false",
                     "--bypass-risk",
                     "true" if updated.bypass_risk_gates else "false",
+                    "--auto-remediate",
+                    "true" if updated.auto_remediate_failures else "false",
                     "--no-sync",
                     "--json",
                 ]
@@ -4159,6 +4370,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--worker", action="store_true", help="Start headless worker watch pane without a local CEO")
     p_up.add_argument("--with-proactive", action="store_true", help="Also ensure the factory-proactive coordinator space is running")
     p_up.add_argument("--with-decisions", action="store_true", help="Also ensure the dedicated factory-decisions CLI space is running")
+    p_up.add_argument("--with-deployments", action="store_true", help="Also ensure the dedicated factory-deployments CLI space is running")
     p_up.set_defaults(func=cmd_up)
 
     p_sp = sub.add_parser("spawn", help="Pick or create a bead in the current repo and spawn a task worktree lane")
@@ -4400,6 +4612,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_rg = rel_sub.add_parser("targets", help="Inspect resolved kube-lvl47 deploy targets for a repo")
     p_rg.add_argument("repo", nargs="?", default=".")
     p_rg.set_defaults(func=cmd_release)
+
+    p_rup = rel_sub.add_parser("up", help="Create or focus the dedicated `factory-deployments` Herdr space running `deployments --watch`")
+    p_rup.add_argument("--no-focus", action="store_true", help="Do not switch focus to `factory-deployments`")
+    p_rup.add_argument("--json", action="store_true")
+    p_rup.set_defaults(func=cmd_release)
+
+    p_rw = rel_sub.add_parser("watch", help="Run persistent live Factory Deployments TUI")
+    p_rw.add_argument("--interval", type=float, default=6.0, help="Refresh interval seconds (default: 6.0)")
+    p_rw.add_argument("--local", action="store_true", help="Skip remote fleet polling / worker proxy")
+    p_rw.set_defaults(func=cmd_release)
+
+    p_rfix = rel_sub.add_parser("fix", help="Create a new bead and spawn a persistent-fix factory lane for a failing release")
+    p_rfix.add_argument("release", help="Release ID, lane ID, issue ID, or commit SHA prefix")
+    p_rfix.add_argument("--target", default="auto", help="Remediation target repo: auto, app, kube, or path")
+    p_rfix.add_argument("--note", default="", help="Optional operator hint included in the created bead")
+    p_rfix.add_argument("--auto", action="store_true", help="Mark remediation as autonomously triggered")
+    p_rfix.add_argument("--force", action="store_true", help="Spawn a fresh fix bead even if a remediation lane already ran")
+    p_rfix.add_argument("--no-focus", action="store_true", help="Do not focus the newly spawned fix lane workspace")
+    p_rfix.add_argument("--json", action="store_true")
+    p_rfix.set_defaults(func=cmd_release)
+
+    p_rlog = rel_sub.add_parser("logs", help="Show tail of the deploy log for a tracked release")
+    p_rlog.add_argument("release", help="Release ID, lane ID, issue ID, or commit SHA prefix")
+    p_rlog.add_argument("--lines", type=int, default=80, help="Number of trailing lines (default: 80)")
+    p_rlog.add_argument("--json", action="store_true")
+    p_rlog.set_defaults(func=cmd_release)
 
     p_wl = sub.add_parser("wiki-lock", help="Manage global serialized wiki closeout lock")
     p_wl.add_argument("action", choices=("acquire", "release", "status"))
@@ -5035,6 +5273,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_decide.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_decide.set_defaults(func=cmd_decide)
 
+    p_dep = sub.add_parser("deployments", help="Dedicated live deployment monitor TUI, space launcher, and persistent-fix console")
+    p_dep.add_argument("--watch", "-w", action="store_true", help="Run persistent live CLI Deployments dashboard")
+    p_dep.add_argument("--interval", type=float, default=6.0, help="Refresh interval seconds in --watch mode (default: 6.0)")
+    p_dep.add_argument("--up", action="store_true", help="Create or focus the dedicated `factory-deployments` Herdr space running `deployments --watch`")
+    p_dep.add_argument("--no-focus", action="store_true", help="With --up, do not switch focus to `factory-deployments`")
+    p_dep.add_argument("--list", action="store_true", help="List tracked releases and exit")
+    p_dep.add_argument("--active-only", action="store_true", help="With --list, show only non-settled releases")
+    p_dep.add_argument("--local", action="store_true", help="Skip remote fleet polling / worker proxy")
+    p_dep.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_dep.set_defaults(func=cmd_deployments)
+
     p_cfg = sub.add_parser("config", help="View and update HQ, proactive, per-host lane, kube-watch, and Jev gate configs")
     cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
 
@@ -5122,6 +5371,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_rel.add_argument("--dev", default=None, help="true/false — auto-deploy dev/staging overlays")
     p_cfg_rel.add_argument("--prod", default=None, help="true/false — auto-deploy prod overlays")
     p_cfg_rel.add_argument("--bypass-risk", default=None, help="true/false — bypass high-risk flags (db-migration, env-or-config) and hold:true")
+    p_cfg_rel.add_argument("--auto-remediate", default=None, help="true/false — automatically create a new bead and spawn a persistent-fix factory lane on failing releases")
     p_cfg_rel.add_argument("--no-sync", action="store_true", help="Skip syncing releases.json to fleet workers")
     p_cfg_rel.add_argument("--json", action="store_true")
     p_cfg_rel.add_argument("--releases-config", default=None)

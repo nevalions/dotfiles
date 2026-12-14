@@ -1313,3 +1313,144 @@ test("decisions tab displays stage hold pill and auto-deploy pause reason for he
   assert.match(decOut, /Hold: true \(stage held in kube-lvl47 auto-deploy\.yaml\)/);
   assert.match(decOut, /Auto-deploy paused: stage_on_hold/);
 });
+
+test("standalone factory-deployments mod renders pipeline, deploy log tail, auto-fix toggle, and spawns fix bead/lane", async () => {
+  const { default: FactoryDeployments } = await import("../herdr-app/.config/herdr-app/mods/factory-deployments/main.js");
+  const nowSec = Date.now() / 1000;
+  const snap = {
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    lanes: [
+      {
+        lane_id: "kube-lvl47-bd-fix1",
+        workspace_id: "bay-claw:ws-fix1",
+        machine: "bay-claw",
+        status: "RUN",
+        stage: "implement",
+        active: true,
+        held: false,
+      },
+    ],
+    deployments: {
+      counts: { total: 2, in_flight: 2, failed: 1, awaiting: 1, deploying: 0, verifying: 0, ci: 0, deployed: 0, skipped: 0, remediating: 1 },
+      config: { auto_deploy_dev: true, auto_deploy_prod: false, bypass_risk_gates: false, auto_remediate_failures: false },
+      recent_events: [
+        { kind: "release_remediation_spawned", summary: "release_remediation_spawned news-writer", created_at: nowSec - 30 },
+      ],
+    },
+    releases: [
+      {
+        release_id: "news-writer-801af2b6",
+        repo_name: "news-writer",
+        base_branch: "main",
+        commit_sha: "801af2b61111",
+        tag: "v0.2.131",
+        status: "rollout_failed",
+        ci_state: "success",
+        deploy_mode: "manual",
+        current_stage_idx: 0,
+        stages: [{ name: "prod-bay", cluster: "bay", namespace: "news-writer", overlay: "news-writer/overlays/prod", images: ["news-writer-backend"] }],
+        error_summary: "pod news-writer-backend CrashLoopBackOff",
+        rollout_detail: "pod news-writer-backend CrashLoopBackOff",
+        deploy_log_tail: "step 1 ok\nERROR: CrashLoopBackOff exit 137",
+        remediation: {
+          release_id: "news-writer-801af2b6",
+          issue_id: "bd-fix1",
+          lane_id: "kube-lvl47-bd-fix1",
+          lane_status: "RUN",
+          lane_stage: "implement",
+          lane_active: true,
+          workspace_id: "bay-claw:ws-fix1",
+          target_repo_name: "kube-lvl47",
+          target_kind: "kube",
+          auto: true,
+          attempts: 1,
+        },
+        updated_at: nowSec - 20,
+      },
+      {
+        release_id: "statsboard-11223344",
+        repo_name: "statsboard",
+        base_branch: "main",
+        commit_sha: "112233445566",
+        tag: "v1.4.0",
+        status: "await_deploy_approval",
+        ci_state: "success",
+        deploy_mode: "manual",
+        current_stage_idx: 0,
+        stages: [{ name: "prod-bay", cluster: "bay", namespace: "stats-prod", overlay: "stats/overlays/prod", images: ["statsboards-backend"] }],
+        updated_at: nowSec - 40,
+      },
+    ],
+  };
+
+  const h = harness(snap, {
+    spaces: [
+      { id: "bay-claw/sp-dep", name: "factory-deployments", tabs: [] },
+      { id: "bay-claw/ws-fix1", name: "kube-lvl47-bd-fix1", tabs: [] },
+    ],
+  });
+  const view = new FactoryDeployments();
+  view.init({}, h.cx);
+  await h.settle();
+  h.sink.handlers.length = 0;
+  const out = text(view.render(h.cx)[ELEMENT]);
+  assert.match(out, /Factory Deployments/);
+  assert.match(out, /Active Persistent-Fix Factories \(1\)/);
+  assert.match(out, /news-writer/);
+  assert.match(out, /CrashLoopBackOff/);
+  assert.match(out, /DEPLOY LOG TAIL/);
+  assert.match(out, /Auto-Fix: off/);
+
+  // CLI Session selects existing factory-deployments space.
+  const cliBtn = h.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).trim() === "CLI Session");
+  assert.ok(cliBtn);
+  cliBtn.fn({}, h.cx);
+  assert.deepEqual(h.sink.runs.at(-1), { name: "space.select", args: { id: "bay-claw/sp-dep" } });
+
+  // Open Fix Lane jumps straight to the linked remediation workspace.
+  const openFixBtn = h.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).trim() === "Open Fix Lane");
+  assert.ok(openFixBtn);
+  openFixBtn.fn({}, h.cx);
+  assert.deepEqual(h.sink.runs.at(-1), { name: "space.select", args: { id: "bay-claw/ws-fix1" } });
+
+  // Toggle Auto-Fix calls config releases --auto-remediate true on HQ.
+  h.sink.execs.length = 0;
+  const autoFixBtn = h.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).trim() === "Auto-Fix: off");
+  assert.ok(autoFixBtn);
+  autoFixBtn.fn({}, h.cx);
+  await h.settle();
+  const cfgExec = h.sink.execs.find((e) => e.args.includes("--auto-remediate"));
+  assert.deepEqual(cfgExec.args, ["--on", "bay-claw", "config", "releases", "--auto-remediate", "true", "--json"]);
+
+  // Select kube-lvl47 target, type note, and spawn fresh fix bead/lane.
+  h.sink.handlers.length = 0;
+  view.render(h.cx);
+  const kubeChip = h.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).trim() === "kube-lvl47");
+  assert.ok(kubeChip);
+  kubeChip.fn({}, h.cx);
+  view.fixInput?.set_value("bump memory limit to 512Mi");
+  view.fixNote = "bump memory limit to 512Mi";
+  h.sink.handlers.length = 0;
+  h.sink.execs.length = 0;
+  view.render(h.cx);
+  const spawnBtn = h.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).includes("Spawn Fresh Fix"));
+  assert.ok(spawnBtn);
+  spawnBtn.fn({}, h.cx);
+  await h.settle();
+  const fixExec = h.sink.execs.find((e) => e.args.includes("fix"));
+  assert.deepEqual(fixExec.args, [
+    "--on",
+    "bay-claw",
+    "release",
+    "fix",
+    "news-writer-801af2b6",
+    "--target",
+    "kube",
+    "--no-focus",
+    "--json",
+    "--note",
+    "bump memory limit to 512Mi",
+    "--force",
+  ]);
+});

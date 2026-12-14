@@ -3095,7 +3095,11 @@ export default class FactoryHq extends View {
                 .child(this.button(t, `deploy-${r.release_id}`, "Deploy", { tone: c.ok, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`deploy-${r.release_id}`, `Deploy ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "deploy", id]), cx); } }))
                 .child(this.button(t, `skip-${r.release_id}`, "Skip", { tone: t.muted, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`skip-${r.release_id}`, `Skip ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "skip", id]), cx); } })),
             )
-            .when(failed, (el2) => el2.child(this.button(t, `recheck-${r.release_id}`, "Recheck", { tone: c.warn, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`recheck-${r.release_id}`, `Recheck ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "recheck", id, "--tick"]), cx); } }))),
+            .when(failed, (el2) =>
+              el2
+                .child(this.button(t, `recheck-${r.release_id}`, "Recheck", { tone: c.warn, confirm: true, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`recheck-${r.release_id}`, `Recheck ${label}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "recheck", id, "--tick"]), cx); } }))
+                .child(this.button(t, `fix-${r.release_id}`, "Fix", { tone: c.violet, onClick: (_e, cx) => { cx.stop_propagation(); this.action(`fix-${r.release_id}`, `Fix ${r.repo_name}`, this.hqActionArgs(["release", "fix", r.release_id, "--target", "auto", "--no-focus", "--json"]), cx); } })),
+            ),
         ),
       );
     if (!open) return row;
@@ -3968,7 +3972,7 @@ export default class FactoryHq extends View {
       proactive: p,
       fleet: { max_lanes: d.max_lanes ?? 4, resolved_max_lanes: d.max_lanes ?? 4 },
       kube_watch: null,
-      releases: { auto_deploy_dev: false, auto_deploy_prod: false, bypass_risk_gates: false },
+      releases: { auto_deploy_dev: false, auto_deploy_prod: false, bypass_risk_gates: false, auto_remediate_failures: false },
       gates: d.gates ?? {},
       hosts,
     };
@@ -4159,8 +4163,9 @@ export default class FactoryHq extends View {
     const relDev = Boolean(rel.auto_deploy_dev);
     const relProd = Boolean(rel.auto_deploy_prod);
     const relBypass = Boolean(rel.bypass_risk_gates);
+    const relRemediate = Boolean(rel.auto_remediate_failures);
     const relLabel = relDev && relProd ? "Dev + Prod" : relProd ? "Prod" : relDev ? "Dev" : "OFF";
-    const relTone = relProd ? c.warn : relDev ? c.ok : t.dim;
+    const relTone = relProd ? c.warn : relDev || relRemediate ? c.ok : t.dim;
 
     const pEnabled = Boolean(p.enabled);
     const pPaused = Boolean(p.paused);
@@ -4471,7 +4476,8 @@ export default class FactoryHq extends View {
                 .items_center()
                 .child(toggleBtn("cfg-rel-dev", "Auto-deploy Dev", relDev, ["config", "releases", "--dev", relDev ? "false" : "true"], { onTone: c.ok }))
                 .child(toggleBtn("cfg-rel-prod", "Auto-deploy Prod", relProd, ["config", "releases", "--prod", relProd ? "false" : "true"], { onTone: c.warn }))
-                .child(toggleBtn("cfg-rel-bypass", "Bypass Risk Gates", relBypass, ["config", "releases", "--bypass-risk", relBypass ? "false" : "true"], { onTone: c.alert })),
+                .child(toggleBtn("cfg-rel-bypass", "Bypass Risk Gates", relBypass, ["config", "releases", "--bypass-risk", relBypass ? "false" : "true"], { onTone: c.alert }))
+                .child(toggleBtn("cfg-rel-remediate", "Auto-Remediate Failures", relRemediate, ["config", "releases", "--auto-remediate", relRemediate ? "false" : "true"], { onTone: c.teal })),
             )
             .child(
               div()

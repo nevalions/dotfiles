@@ -33,6 +33,7 @@ from .artifacts import (
 from .beads import (
     canonical_repo_name,
     collect_local_beads,
+    create_bead,
     discover_local_bead_repos,
     format_epoch_timestamp,
     parse_iso_timestamp,
@@ -168,7 +169,19 @@ from .ledger import (
 )
 from .progress import ProgressSnapshot, resolve_lane_progress
 from .permissions_stats import infer_resolution_outcome, parse_permission_prompt
-from .releases import ReleaseWatcher, is_release_needs_operator_decision, should_auto_deploy_stage
+from .releases import (
+    RELEASE_FAILED_STATUSES,
+    RELEASE_SETTLED_STATUSES,
+    ReleaseWatcher,
+    build_release_remediation_bead,
+    classify_remediation_target,
+    is_release_auto_remediable,
+    is_release_needs_operator_decision,
+    read_deploy_log_tail,
+    release_remediation_scope_key,
+    resolve_deploy_target,
+    should_auto_deploy_stage,
+)
 from .repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy
 from .stats import (
     SIDEBAR_AUX_TOKENS,
@@ -2480,6 +2493,59 @@ class FactoryController:
         self.ledger.record_event("decisions_up", payload)
         return payload
 
+    def _find_existing_deployments(self) -> str | None:
+        if not self.dry_run and not self.herdr.is_inside_herdr():
+            return None
+        try:
+            for ws in self.herdr.workspace_list():
+                if not isinstance(ws, dict):
+                    continue
+                label = str(ws.get("label") or ws.get("name") or "").strip().lower()
+                if label == "factory-deployments" and ws.get("workspace_id"):
+                    return str(ws["workspace_id"])
+        except Exception:
+            pass
+        return None
+
+    def up_deployments(self, hq_cwd: str | Path | None = None, *, focus: bool = True) -> dict[str, Any]:
+        """Ensure the singleton `factory-deployments` Herdr space running `factory-ctl deployments --watch` is up."""
+        hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
+        hq_dir.mkdir(parents=True, exist_ok=True)
+        cwd = str(hq_dir)
+        existing_ws = self._find_existing_deployments()
+        if existing_ws:
+            if focus:
+                try:
+                    self.herdr.workspace_focus(existing_ws)
+                except Exception:
+                    pass
+            return {
+                "action": "already_running",
+                "workspace_id": existing_ws,
+            }
+        ws = self.herdr.workspace_create("factory-deployments", cwd=cwd, focus=focus)
+        ws_id = _extract_workspace_id(ws)
+        pinned = False
+        if ws_id:
+            try:
+                existing_hq, _ = self._find_existing_hq()
+                existing_dec = self._find_existing_decisions()
+                idx = (1 if existing_hq else 0) + (1 if existing_dec else 0)
+                pinned = self.herdr.workspace_move(ws_id, insert_index=idx)
+            except Exception:
+                pinned = False
+        pane_id = _extract_pane_id(ws)
+        if pane_id:
+            self.herdr.pane_run(pane_id, self._hq_command("deployments --watch"))
+        payload = {
+            "action": "started",
+            "workspace_id": ws_id,
+            "deployments_pane": pane_id,
+            "pinned": pinned,
+        }
+        self.ledger.record_event("deployments_up", payload)
+        return payload
+
     def _notify_kube_escalation(self, title: str, body: str) -> None:
         if not self.dry_run:
             try:
@@ -2808,6 +2874,7 @@ class FactoryController:
         worker: bool = False,
         with_proactive: bool = False,
         with_decisions: bool = False,
+        with_deployments: bool = False,
     ) -> dict[str, Any]:
         """Initialize singleton factory-hq workspace at top of list with CEO + live boards (or headless worker)."""
         self._refresh_fleet_config()
@@ -2964,6 +3031,8 @@ class FactoryController:
             result["proactive"] = self.up_proactive(hq_dir)
         if with_decisions:
             result["decisions"] = self.up_decisions(hq_dir, focus=False)
+        if with_deployments:
+            result["deployments"] = self.up_deployments(hq_dir, focus=False)
         return result
 
     @staticmethod
@@ -7359,6 +7428,18 @@ class FactoryController:
                     _send(dec_ws, "factory_warn", f"◌{queued_count} queued")
                 else:
                     _send(dec_ws, "factory_stats", "✓ clear")
+            dep_ws = self._find_existing_deployments()
+            if dep_ws:
+                dep_sum = self._deployments_badge_summary()
+                if dep_sum["failed"] > 0:
+                    fix_suffix = f" · ⚙{dep_sum['remediating']}" if dep_sum["remediating"] > 0 else ""
+                    _send(dep_ws, "factory_alert", f"▲{dep_sum['failed']} FAIL{fix_suffix}")
+                elif dep_sum["awaiting"] > 0:
+                    _send(dep_ws, "factory_warn", f"◌{dep_sum['awaiting']} APPROVE")
+                elif dep_sum["live"] > 0:
+                    _send(dep_ws, "factory_stats", f"●{dep_sum['live']} LIVE")
+                else:
+                    _send(dep_ws, "factory_stats", "✓ clear")
         except Exception:
             pass
 
@@ -9257,6 +9338,11 @@ class FactoryController:
             self.releases.tick_all()
         except Exception:
             pass
+        if not self.dry_run:
+            try:
+                self._maybe_auto_remediate_failed_releases()
+            except Exception:
+                pass
         if not self.dry_run and self.fleet_config.is_master():
             self._poll_fleet_master()
         if not self.dry_run:
@@ -9795,6 +9881,318 @@ class FactoryController:
                 }
                 added += 1
         return added
+
+    def _deployments_badge_summary(self) -> dict[str, int]:
+        """Count active deployment statuses and active remediation lanes across local + fleet."""
+        releases = list(self.ledger.list_releases(active_only=True))
+        lanes = list(self.ledger.list_lanes(active_only=True))
+        events = list(self.ledger.list_events(kind="release_remediation_spawned", limit=60))
+        for snap in self._fleet_snapshots:
+            if not snap.ok:
+                continue
+            releases.extend(r for r in snap.releases if r.status not in RELEASE_SETTLED_STATUSES)
+            lanes.extend(ln for ln in snap.lanes if is_lane_active(ln))
+            events.extend(ev for ev in snap.recent_events if ev.kind == "release_remediation_spawned")
+        failed = sum(1 for r in releases if r.status in RELEASE_FAILED_STATUSES)
+        awaiting = sum(1 for r in releases if r.status == "await_deploy_approval")
+        live = sum(
+            1
+            for r in releases
+            if r.status not in RELEASE_SETTLED_STATUSES
+            and r.status not in RELEASE_FAILED_STATUSES
+            and r.status != "await_deploy_approval"
+        )
+        active_lane_ids = {ln.lane_id for ln in lanes if is_lane_active(ln)}
+        active_raw_ids = {split_machine_key(lid)[1] for lid in active_lane_ids}
+        remediating_lanes: set[str] = set()
+        for ev in events:
+            p = ev.payload if isinstance(ev.payload, dict) else {}
+            lid = str(p.get("lane_id") or ev.lane_id or "").strip()
+            if lid and (lid in active_lane_ids or split_machine_key(lid)[1] in active_raw_ids):
+                remediating_lanes.add(split_machine_key(lid)[1] or lid)
+        return {
+            "failed": failed,
+            "awaiting": awaiting,
+            "live": live,
+            "remediating": len(remediating_lanes),
+        }
+
+    def _find_active_remediation_for_release(self, release_id: str) -> dict[str, Any] | None:
+        _, raw_rid = split_machine_key(release_id)
+        raw_rid = raw_rid or release_id
+        lanes = list(self.ledger.list_lanes(active_only=True))
+        for snap in self._fleet_snapshots:
+            if snap.ok:
+                lanes.extend(ln for ln in snap.lanes if is_lane_active(ln))
+        active_by_id: dict[str, LaneRecord] = {}
+        for ln in lanes:
+            if not is_lane_active(ln):
+                continue
+            active_by_id[ln.lane_id] = ln
+            _, raw_lid = split_machine_key(ln.lane_id)
+            if raw_lid:
+                active_by_id.setdefault(raw_lid, ln)
+        events = list(self.ledger.list_events(kind="release_remediation_spawned", limit=80))
+        for ev in reversed(events):
+            p = ev.payload if isinstance(ev.payload, dict) else {}
+            ev_rid = str(p.get("release_id") or "").strip()
+            _, ev_raw_rid = split_machine_key(ev_rid)
+            if raw_rid not in (ev_rid, ev_raw_rid):
+                continue
+            lid = str(p.get("lane_id") or ev.lane_id or "").strip()
+            ln = active_by_id.get(lid) or active_by_id.get(split_machine_key(lid)[1])
+            if ln is not None:
+                return {
+                    "lane_id": ln.lane_id,
+                    "issue_id": str(p.get("issue_id") or ln.issue_id or ""),
+                    "lane_status": ln.status,
+                    "lane_stage": ln.stage,
+                    "target_repo": str(p.get("target_repo") or ln.repo_root or ""),
+                    "target_kind": str(p.get("target_kind") or ""),
+                    "machine": ln.machine or str(p.get("machine") or ""),
+                }
+        return None
+
+    def _has_prior_remediation_for_scope(self, scope_key: str) -> dict[str, Any] | None:
+        if not scope_key:
+            return None
+        for ev in reversed(self.ledger.list_events(kind="release_remediation_spawned", limit=120)):
+            p = ev.payload if isinstance(ev.payload, dict) else {}
+            if str(p.get("scope_key") or "").strip() == scope_key:
+                return dict(p)
+        return None
+
+    def remediate_release(
+        self,
+        release_target: str,
+        *,
+        target_mode: str = "auto",
+        note: str = "",
+        auto: bool = False,
+        force: bool = False,
+        focus: bool = False,
+        create_bead_fn: Callable[..., Any] | None = None,
+        worktree_base_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Create a new persistent-fix bead and spawn a factory lane to investigate & fix a release failure."""
+        raw_target = (release_target or "").strip()
+        if not raw_target:
+            raise ValueError("release_target is required")
+        rem_m, resolved_rid, rel = self._resolve_release_decision_target(raw_target)
+        if rel is None and not rem_m:
+            rel = self.releases.find_release(raw_target)
+            if rel is not None:
+                resolved_rid = rel.release_id
+
+        if rem_m and not self.dry_run:
+            argv = [
+                "release",
+                "fix",
+                resolved_rid or raw_target,
+                "--target",
+                (target_mode or "auto").strip() or "auto",
+                "--json",
+            ]
+            if note.strip():
+                argv.extend(["--note", note.strip()])
+            if auto:
+                argv.append("--auto")
+            if force:
+                argv.append("--force")
+            if not focus:
+                argv.append("--no-focus")
+            res = run_remote_factory_json(rem_m, argv, timeout_s=60.0)
+            if isinstance(res, dict):
+                res.setdefault("machine", rem_m)
+                if res.get("action") == "spawned":
+                    self.ledger.record_event(
+                        "release_remediation_spawned",
+                        {
+                            "release_id": qualify_machine_key(rem_m, resolved_rid or raw_target),
+                            "raw_release_id": resolved_rid or raw_target,
+                            "scope_key": res.get("scope_key") or "",
+                            "fingerprint": res.get("fingerprint") or "",
+                            "stage_idx": int(res.get("stage_idx") or 0),
+                            "status": str(res.get("release_status") or ""),
+                            "issue_id": str(res.get("issue_id") or ""),
+                            "lane_id": qualify_machine_key(rem_m, str(res.get("lane_id") or "")) if res.get("lane_id") else "",
+                            "target_repo": str(res.get("target_repo") or ""),
+                            "target_repo_name": str(res.get("target_repo_name") or ""),
+                            "target_kind": str(res.get("target_kind") or ""),
+                            "rationale": str(res.get("rationale") or ""),
+                            "auto": bool(auto),
+                            "machine": rem_m,
+                        },
+                    )
+                    self._publish_sidebar_stats()
+                return res
+            raise RuntimeError(f"Remote remediation on {rem_m} returned unexpected payload")
+
+        if rel is None:
+            raise ValueError(f"Release not found: {raw_target}")
+
+        if not force:
+            existing_active = self._find_active_remediation_for_release(rel.release_id)
+            if existing_active is not None:
+                return {
+                    "action": "already_active",
+                    "release_id": rel.release_id,
+                    **existing_active,
+                }
+            scope_key = release_remediation_scope_key(rel)
+            if auto:
+                prior = self._has_prior_remediation_for_scope(scope_key)
+                if prior is not None:
+                    return {
+                        "action": "already_remediated",
+                        "release_id": rel.release_id,
+                        "scope_key": scope_key,
+                        "issue_id": prior.get("issue_id") or "",
+                        "lane_id": prior.get("lane_id") or "",
+                    }
+
+        deploy_target = resolve_deploy_target(
+            rel.repo_name,
+            config_path=self.releases.config_path,
+            kube_repo_override=self.releases.kube_repo_override,
+        )
+        log_tail = read_deploy_log_tail(rel.deploy_log_path, max_lines=40, max_chars=3500)
+        target_kind, target_repo, rationale = classify_remediation_target(
+            rel,
+            kube_repo=deploy_target.kube_repo,
+            log_tail=log_tail,
+            target_mode=target_mode,
+        )
+        if not target_repo.is_dir():
+            raise RuntimeError(f"Remediation target repo does not exist on this host: {target_repo}")
+
+        spec = build_release_remediation_bead(
+            rel,
+            target_kind=target_kind,
+            target_repo=target_repo,
+            kube_repo=deploy_target.kube_repo,
+            rationale=rationale,
+            log_tail=log_tail,
+            operator_note=note,
+            auto=auto,
+        )
+        creator = create_bead_fn or create_bead
+        created = creator(
+            target_repo,
+            spec["title"],
+            description=spec["description"],
+            priority=spec["priority"],
+            labels=spec["labels"],
+        )
+        issue_id = str(getattr(created, "id", "") or "").strip()
+        if not issue_id:
+            raise RuntimeError("create_bead did not return a valid bead ID")
+
+        lane = self.spawn(
+            target_repo,
+            issue_id,
+            title=spec["title"],
+            body=spec["description"],
+            worktree_base_dir=worktree_base_dir,
+            focus=focus,
+        )
+        payload = {
+            "action": "spawned",
+            "release_id": rel.release_id,
+            "raw_release_id": split_machine_key(rel.release_id)[1] or rel.release_id,
+            "repo_name": rel.repo_name,
+            "release_status": rel.status,
+            "stage_idx": int(rel.current_stage_idx),
+            "scope_key": spec["scope_key"],
+            "fingerprint": spec["fingerprint"],
+            "issue_id": issue_id,
+            "lane_id": lane.lane_id,
+            "workspace_id": lane.workspace_id,
+            "target_repo": str(target_repo),
+            "target_repo_name": target_repo.name,
+            "target_kind": target_kind,
+            "rationale": rationale,
+            "auto": bool(auto),
+            "machine": rel.machine or "",
+        }
+        self.ledger.record_event("release_remediation_spawned", payload, lane_id=lane.lane_id)
+        try:
+            self._publish_sidebar_stats()
+        except Exception:
+            pass
+        if not self.dry_run:
+            try:
+                self.herdr.notification_show(
+                    f"Fix factory spawned: {rel.repo_name}",
+                    body=f"{rel.status} → bead {issue_id} in {target_repo.name} ({lane.lane_id})",
+                    sound="none",
+                    level="info",
+                    space_name="factory-deployments",
+                )
+            except Exception:
+                pass
+        return payload
+
+    def _maybe_auto_remediate_failed_releases(
+        self,
+        *,
+        create_bead_fn: Callable[..., Any] | None = None,
+        worktree_base_dir: Path | None = None,
+    ) -> list[dict[str, Any]]:
+        """Autonomously spawn bounded persistent-fix factory lanes for failing releases when enabled."""
+        rel_cfg = self.releases._get_releases_config()
+        if not rel_cfg.auto_remediate_failures:
+            return []
+        candidates = [
+            r
+            for r in self.ledger.list_releases(active_only=True)
+            if r.status in RELEASE_FAILED_STATUSES
+        ]
+        if self.fleet_config.is_master():
+            for snap in self._fleet_snapshots:
+                if snap.ok:
+                    candidates.extend(r for r in snap.releases if r.status in RELEASE_FAILED_STATUSES)
+        candidates.sort(key=lambda r: -(float(r.updated_at or r.created_at or 0.0)))
+        results: list[dict[str, Any]] = []
+        for rel in candidates:
+            eligible, _reason = is_release_auto_remediable(rel)
+            if not eligible:
+                continue
+            is_local = not (rel.machine or "").strip()
+            if is_local:
+                if self.ledger.active_lane_count() >= self.max_lanes:
+                    break
+                if self.max_held_lanes is not None and self.ledger.held_lane_count() >= self.max_held_lanes:
+                    break
+            scope_key = release_remediation_scope_key(rel)
+            if self._find_active_remediation_for_release(rel.release_id) is not None:
+                continue
+            if self._has_prior_remediation_for_scope(scope_key) is not None:
+                continue
+            try:
+                res = self.remediate_release(
+                    rel.release_id,
+                    target_mode="auto",
+                    auto=True,
+                    force=False,
+                    focus=False,
+                    create_bead_fn=create_bead_fn,
+                    worktree_base_dir=worktree_base_dir,
+                )
+                results.append(res)
+                if res.get("action") == "spawned":
+                    break
+            except Exception as exc:
+                self.ledger.record_event(
+                    "release_remediation_failed",
+                    {
+                        "release_id": rel.release_id,
+                        "scope_key": scope_key,
+                        "status": rel.status,
+                        "error": str(exc)[:300],
+                    },
+                )
+        return results
 
     def _pending_decisions_badge_count(self) -> int:
         """Count exactly the items the `factory-decisions` tab lists, without Jev gate calls."""

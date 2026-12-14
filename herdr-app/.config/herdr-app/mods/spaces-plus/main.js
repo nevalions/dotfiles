@@ -157,7 +157,7 @@ function activeFactoryBadge(tokens) {
 }
 
 const FACTORY_AGENT_NAME_RE = /^(?:brain|build|orch)-|^(?:ceo|proactive)$/i;
-const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker", "factory-decisions"]);
+const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker", "factory-decisions", "factory-deployments"]);
 
 export function isFactoryTerminal(addr, termMap, spaceName = null, paneName = null) {
   let cur = addr ? termMap.get(addr) : null;

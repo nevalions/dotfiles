@@ -451,3 +451,46 @@ test("toast-plus distinguishes physical permission toasts with PERM badge", () =
   assert.match(rendered, /PERM/);
   assert.match(rendered, /Permission needed: kube-impl-1/);
 });
+
+test("agents-plus lists separate factory-deployments session in Needs you on failure and Factory work when approving/clear", () => {
+  const depSpace = { id: "bay-claw/sp-dep", name: "factory-deployments", machine: "bay-claw", active: false, tabs: [{ id: "bay-claw/tb-dep", name: "1", named: false, active: true }] };
+  const depPane = { pane: "bay-claw/p-dep", tab: "bay-claw/tb-dep", terminal: "bay-claw/t222", focused: false };
+
+  const failEnv = setupEnv({
+    spaces: [depSpace],
+    panes: [depPane],
+    shared: { "agents.sort": "priority", "spaces-plus.badges": { "bay-claw/sp-dep": { key: "factory_alert", text: "▲1 FAIL" } } },
+  });
+  const failView = new AgentsPlus();
+  failView.init({}, failEnv.cx);
+  const failTree = failView.render(failEnv.cx)[ELEMENT];
+  const failText = flattenText(failTree);
+  assert.match(failText, /Needs you/);
+  assert.match(failText, /factory-deployments/);
+  assert.match(failText, /▲1 FAIL/);
+  assert.deepEqual(failEnv.sink.agentOrders.at(-1), [], "deployments session does not hijack agent.select order");
+  const clickNodes = findNodes(failTree, (n) => n.id === "ag-bay-claw/t222");
+  assert.equal(clickNodes.length, 1);
+  clickNodes[0].calls.find((c) => c.prop === "on_click").args[0]({}, failEnv.cx);
+  assert.deepEqual(failEnv.sink.runs.at(-1), { name: "space.select", args: { id: "bay-claw/sp-dep" } });
+
+  // Hover exposes GUI quick-open button targeting mod.open:factory-deployments.
+  clickNodes[0].calls.find((c) => c.prop === "on_hover").args[0](true, failEnv.cx);
+  const hoveredTree = failView.render(failEnv.cx)[ELEMENT];
+  const guiBtns = findNodes(hoveredTree, (n) => n.id === "con-gui-bay-claw/sp-dep");
+  assert.equal(guiBtns.length, 1);
+  guiBtns[0].calls.find((c) => c.prop === "on_click").args[0]({}, failEnv.cx);
+  assert.deepEqual(failEnv.sink.runs.at(-1), { name: "mod.open", args: { name: "factory-deployments" } });
+
+  const warnEnv = setupEnv({
+    spaces: [depSpace],
+    panes: [depPane],
+    shared: { "agents.sort": "priority", "spaces-plus.badges": { "bay-claw/sp-dep": { key: "factory_warn", text: "◌2 APPROVE" } } },
+  });
+  const warnView = new AgentsPlus();
+  warnView.init({}, warnEnv.cx);
+  const warnText = flattenText(warnView.render(warnEnv.cx)[ELEMENT]);
+  assert.match(warnText, /Factory work/);
+  assert.match(warnText, /factory-deployments/);
+  assert.match(warnText, /◌2 APPROVE/);
+});

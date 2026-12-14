@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "Factory Deployments",
+  "focusable": true,
+  "overlay": { "kind": "dialog", "width": 0.88, "height": 0.86 },
+  "palette": [
+    { "title": "Factory Deployments", "command": "mod.open", "args": { "name": "factory-deployments" }, "words": "factory deployments releases rollout deploy monitor fix bead remediate" },
+    { "title": "Factory Deployments in a new tab", "command": "tab.new", "args": { "name": "Factory Deployments", "mod": "factory-deployments" }, "words": "factory deployments releases tab monitor" },
+    { "title": "Factory Deployments (CLI session)", "command": "terminal.open", "args": { "argv": ["factory-ctl", "deployments", "--watch"], "place": "tab", "name": "Factory Deployments CLI" }, "words": "factory deployments release cli watch terminal" },
+    { "title": "Factory Deployments: refresh", "command": "factory-deployments.refresh", "words": "factory deployments reload" }
+  ]
+}

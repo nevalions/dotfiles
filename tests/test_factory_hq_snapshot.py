@@ -239,7 +239,12 @@ class BuildHqSnapshotTests(unittest.TestCase):
         self.assertEqual(snap["config"]["kube_watch"]["mode"], "propose_and_renovate")
         self.assertEqual(
             snap["config"]["releases"],
-            {"auto_deploy_dev": True, "auto_deploy_prod": False, "bypass_risk_gates": False},
+            {
+                "auto_deploy_dev": True,
+                "auto_deploy_prod": False,
+                "bypass_risk_gates": False,
+                "auto_remediate_failures": False,
+            },
         )
         self.assertTrue(snap["config"]["gates"]["intake"])
 
