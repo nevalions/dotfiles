@@ -361,6 +361,22 @@ class FactoryDeploymentsTests(unittest.TestCase):
             self.assertEqual(res2, [])
             self.assertEqual(len(spawned_ids), 1)
 
+            # Atomic lock prevents concurrent double-spawn before release_remediation_spawned is written.
+            rel_race = _sample_release(release_id="news-writer-race", repo_root=str(app_dir), status="rollout_failed")
+            _seed_release(ledger, rel_race)
+            locked, _ = ledger.acquire_lock("remediate:news-writer-race:stage0:rollout_failed", "other-proc")
+            self.assertTrue(locked)
+            try:
+                race_res = ctl.remediate_release(
+                    rel_race.release_id,
+                    auto=True,
+                    create_bead_fn=_fake_create_bead,
+                    worktree_base_dir=wt_dir,
+                )
+                self.assertEqual(race_res["action"], "already_in_progress")
+            finally:
+                ledger.release_lock("remediate:news-writer-race:stage0:rollout_failed", "other-proc")
+
     def test_up_deployments_and_sidebar_badges(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ledger = FactoryLedger(db_path=Path(tmp) / "factory.db")

@@ -10031,118 +10031,140 @@ class FactoryController:
         if rel is None:
             raise ValueError(f"Release not found: {raw_target}")
 
+        scope_key = release_remediation_scope_key(rel)
+        lock_name = f"remediate:{scope_key}"
+        lock_owner = f"pid:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        lock_acquired = False
         if not force:
-            existing_active = self._find_active_remediation_for_release(rel.release_id)
-            if existing_active is not None:
+            lock_acquired, lock_holder = self.ledger.acquire_lock(lock_name, lock_owner)
+            if not lock_acquired:
                 return {
-                    "action": "already_active",
+                    "action": "already_in_progress",
                     "release_id": rel.release_id,
-                    **existing_active,
+                    "scope_key": scope_key,
+                    "holder": lock_holder,
                 }
-            scope_key = release_remediation_scope_key(rel)
-            if auto:
-                prior = self._has_prior_remediation_for_scope(scope_key)
-                if prior is not None:
-                    return {
-                        "action": "already_remediated",
-                        "release_id": rel.release_id,
-                        "scope_key": scope_key,
-                        "issue_id": prior.get("issue_id") or "",
-                        "lane_id": prior.get("lane_id") or "",
-                    }
 
-        deploy_target = resolve_deploy_target(
-            rel.repo_name,
-            config_path=self.releases.config_path,
-            kube_repo_override=self.releases.kube_repo_override,
-        )
-        log_tail = read_deploy_log_tail(rel.deploy_log_path, max_lines=40, max_chars=3500)
-        target_kind, target_repo, rationale = classify_remediation_target(
-            rel,
-            kube_repo=deploy_target.kube_repo,
-            log_tail=log_tail,
-            target_mode=target_mode,
-        )
-        if not target_repo.is_dir():
-            raise RuntimeError(f"Remediation target repo does not exist on this host: {target_repo}")
-
-        spec = build_release_remediation_bead(
-            rel,
-            target_kind=target_kind,
-            target_repo=target_repo,
-            kube_repo=deploy_target.kube_repo,
-            rationale=rationale,
-            log_tail=log_tail,
-            operator_note=note,
-            auto=auto,
-        )
-        creator = create_bead_fn or create_bead
-        created = creator(
-            target_repo,
-            spec["title"],
-            description=spec["description"],
-            priority=spec["priority"],
-            labels=spec["labels"],
-        )
-        issue_id = str(getattr(created, "id", "") or "").strip()
-        if not issue_id:
-            raise RuntimeError("create_bead did not return a valid bead ID")
-
-        lane = self.spawn(
-            target_repo,
-            issue_id,
-            title=spec["title"],
-            body=spec["description"],
-            worktree_base_dir=worktree_base_dir,
-            focus=focus,
-        )
-        payload = {
-            "action": "spawned",
-            "release_id": rel.release_id,
-            "raw_release_id": split_machine_key(rel.release_id)[1] or rel.release_id,
-            "repo_name": rel.repo_name,
-            "release_status": rel.status,
-            "stage_idx": int(rel.current_stage_idx),
-            "scope_key": spec["scope_key"],
-            "fingerprint": spec["fingerprint"],
-            "issue_id": issue_id,
-            "lane_id": lane.lane_id,
-            "workspace_id": lane.workspace_id,
-            "target_repo": str(target_repo),
-            "target_repo_name": target_repo.name,
-            "target_kind": target_kind,
-            "rationale": rationale,
-            "auto": bool(auto),
-            "machine": rel.machine or "",
-        }
-        self.ledger.record_event("release_remediation_spawned", payload, lane_id=lane.lane_id)
         try:
-            self._publish_sidebar_stats()
-        except Exception:
-            pass
-        if not self.dry_run:
+            if not force:
+                existing_active = self._find_active_remediation_for_release(rel.release_id)
+                if existing_active is not None:
+                    return {
+                        "action": "already_active",
+                        "release_id": rel.release_id,
+                        **existing_active,
+                    }
+                if auto:
+                    prior = self._has_prior_remediation_for_scope(scope_key)
+                    if prior is not None:
+                        return {
+                            "action": "already_remediated",
+                            "release_id": rel.release_id,
+                            "scope_key": scope_key,
+                            "issue_id": prior.get("issue_id") or "",
+                            "lane_id": prior.get("lane_id") or "",
+                        }
+
+            deploy_target = resolve_deploy_target(
+                rel.repo_name,
+                config_path=self.releases.config_path,
+                kube_repo_override=self.releases.kube_repo_override,
+            )
+            log_tail = read_deploy_log_tail(rel.deploy_log_path, max_lines=40, max_chars=3500)
+            target_kind, target_repo, rationale = classify_remediation_target(
+                rel,
+                kube_repo=deploy_target.kube_repo,
+                log_tail=log_tail,
+                target_mode=target_mode,
+            )
+            if not target_repo.is_dir():
+                raise RuntimeError(f"Remediation target repo does not exist on this host: {target_repo}")
+
+            spec = build_release_remediation_bead(
+                rel,
+                target_kind=target_kind,
+                target_repo=target_repo,
+                kube_repo=deploy_target.kube_repo,
+                rationale=rationale,
+                log_tail=log_tail,
+                operator_note=note,
+                auto=auto,
+            )
+            creator = create_bead_fn or create_bead
+            created = creator(
+                target_repo,
+                spec["title"],
+                description=spec["description"],
+                priority=spec["priority"],
+                labels=spec["labels"],
+            )
+            issue_id = str(getattr(created, "id", "") or "").strip()
+            if not issue_id:
+                raise RuntimeError("create_bead did not return a valid bead ID")
+
+            lane = self.spawn(
+                target_repo,
+                issue_id,
+                title=spec["title"],
+                body=spec["description"],
+                worktree_base_dir=worktree_base_dir,
+                focus=focus,
+            )
+            payload = {
+                "action": "spawned",
+                "release_id": rel.release_id,
+                "raw_release_id": split_machine_key(rel.release_id)[1] or rel.release_id,
+                "repo_name": rel.repo_name,
+                "release_status": rel.status,
+                "stage_idx": int(rel.current_stage_idx),
+                "scope_key": spec["scope_key"],
+                "fingerprint": spec["fingerprint"],
+                "issue_id": issue_id,
+                "lane_id": lane.lane_id,
+                "workspace_id": lane.workspace_id,
+                "target_repo": str(target_repo),
+                "target_repo_name": target_repo.name,
+                "target_kind": target_kind,
+                "rationale": rationale,
+                "auto": bool(auto),
+                "machine": rel.machine or "",
+            }
+            self.ledger.record_event("release_remediation_spawned", payload, lane_id=lane.lane_id)
             try:
-                self.herdr.notification_show(
-                    f"Fix factory spawned: {rel.repo_name}",
-                    body=f"{rel.status} → bead {issue_id} in {target_repo.name} ({lane.lane_id})",
-                    sound="none",
-                    level="info",
-                    space_name="factory-deployments",
-                )
+                self._publish_sidebar_stats()
             except Exception:
                 pass
-        return payload
+            if not self.dry_run:
+                try:
+                    self.herdr.notification_show(
+                        f"Fix factory spawned: {rel.repo_name}",
+                        body=f"{rel.status} → bead {issue_id} in {target_repo.name} ({lane.lane_id})",
+                        sound="none",
+                        level="info",
+                        space_name="factory-deployments",
+                    )
+                except Exception:
+                    pass
+            return payload
+        finally:
+            if lock_acquired:
+                try:
+                    self.ledger.release_lock(lock_name, lock_owner)
+                except Exception:
+                    pass
 
     def _maybe_auto_remediate_failed_releases(
         self,
         *,
         create_bead_fn: Callable[..., Any] | None = None,
         worktree_base_dir: Path | None = None,
+        max_age_s: float = 86400.0,
     ) -> list[dict[str, Any]]:
         """Autonomously spawn bounded persistent-fix factory lanes for failing releases when enabled."""
         rel_cfg = self.releases._get_releases_config()
         if not rel_cfg.auto_remediate_failures:
             return []
+        now = time.time()
         candidates = [
             r
             for r in self.ledger.list_releases(active_only=True)
@@ -10150,11 +10172,14 @@ class FactoryController:
         ]
         if self.fleet_config.is_master():
             for snap in self._fleet_snapshots:
-                if snap.ok:
+                if snap.ok and not snap.watch_running:
                     candidates.extend(r for r in snap.releases if r.status in RELEASE_FAILED_STATUSES)
         candidates.sort(key=lambda r: -(float(r.updated_at or r.created_at or 0.0)))
         results: list[dict[str, Any]] = []
         for rel in candidates:
+            rel_ts = float(rel.updated_at or rel.created_at or 0.0)
+            if max_age_s > 0 and rel_ts > 0 and (now - rel_ts) > max_age_s:
+                continue
             eligible, _reason = is_release_auto_remediable(rel)
             if not eligible:
                 continue
