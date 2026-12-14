@@ -1204,6 +1204,7 @@ export default class FactoryHq extends View {
       if (key === "escape") {
         this.decisionInput?.blur();
         this.decisionInputFocused = false;
+        this.focus?.focus();
         cx.stop_propagation();
         cx.notify();
       }

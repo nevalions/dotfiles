@@ -2382,6 +2382,74 @@ def _normalize_key(key: int | str) -> str:
     return ""
 
 
+_ESC_FINAL_KEYS: dict[str, int] = {
+    "A": curses.KEY_UP,
+    "B": curses.KEY_DOWN,
+    "C": curses.KEY_RIGHT,
+    "D": curses.KEY_LEFT,
+    "H": curses.KEY_HOME,
+    "F": curses.KEY_END,
+    "Z": curses.KEY_BTAB,
+}
+_ESC_TILDE_KEYS: dict[str, int] = {
+    "1": curses.KEY_HOME,
+    "7": curses.KEY_HOME,
+    "4": curses.KEY_END,
+    "8": curses.KEY_END,
+    "5": curses.KEY_PPAGE,
+    "6": curses.KEY_NPAGE,
+}
+
+
+def decode_escape_sequence(seq: str) -> int | None:
+    """Map a raw terminal escape sequence (without the leading ESC) to a curses key code.
+
+    Covers both CSI (`[C`) and SS3 (`OC`) cursor forms, xterm modifiers (`[1;5C`),
+    and `~` keys (`[5~`), which curses misses when the terminal ignores keypad
+    application mode or its terminfo does not match the emulator.
+    """
+    if len(seq) < 2 or seq[0] not in "[O":
+        return None
+    body, final = seq[1:-1], seq[-1]
+    if final == "~":
+        return _ESC_TILDE_KEYS.get(body.split(";", 1)[0])
+    if final in _ESC_FINAL_KEYS and all(ch.isdigit() or ch == ";" for ch in body):
+        return _ESC_FINAL_KEYS[final]
+    return None
+
+
+def read_key(stdscr: Any, *, restore_timeout_ms: int = 150) -> int:
+    """`getch()` that also decodes raw arrow/navigation escape sequences; a lone ESC stays 27."""
+    ch = stdscr.getch()
+    if ch != 27:
+        return ch
+    seq = ""
+    stdscr.timeout(30)
+    try:
+        while len(seq) < 8:
+            nxt = stdscr.getch()
+            if nxt == -1:
+                break
+            if not (0 <= nxt <= 127):
+                curses.ungetch(nxt)
+                break
+            seq += chr(nxt)
+            if len(seq) == 1 and seq not in "[O":
+                break
+            if len(seq) >= 2 and (seq[-1].isalpha() or seq[-1] == "~"):
+                break
+    finally:
+        stdscr.timeout(restore_timeout_ms)
+    if not seq:
+        return 27
+    decoded = decode_escape_sequence(seq)
+    if decoded is not None:
+        return decoded
+    for extra in reversed(seq):
+        curses.ungetch(ord(extra))
+    return 27
+
+
 def _move_beads_cursor(state: HqTuiState, delta: int | None, *, to_end: bool = False) -> None:
     visible = sync_beads_selection(state)
     if not visible:
@@ -3381,6 +3449,10 @@ def run_hq_tui(
             pass
         stdscr.keypad(True)
         stdscr.timeout(200)
+        try:
+            curses.set_escdelay(40)
+        except (AttributeError, curses.error):
+            pass
         attrs = _init_color_attrs()
 
         base_max_lanes = max(1, int(max_lanes))
@@ -4080,7 +4152,7 @@ def run_hq_tui(
                 stdscr.refresh()
 
                 try:
-                    ch = stdscr.getch()
+                    ch = read_key(stdscr, restore_timeout_ms=200)
                 except KeyboardInterrupt:
                     result_holder[0] = "quit"
                     break

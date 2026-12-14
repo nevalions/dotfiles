@@ -1733,3 +1733,71 @@ test("factory-deployments surfaces hold and stalled badges and factory-hq/decisi
   decDepBtn.fn({}, hDec.cx);
   assert.deepEqual(hDec.sink.runs.at(-1), { name: "mod.open", args: { name: "factory-deployments" } });
 });
+
+test("factory-decisions and factory-deployments GUI: focus recovery on Escape, Arrow/hjkl/backtab normalization, and auto-history view", async () => {
+  const { default: FactoryDecisions, normalizeKey: normDec } = await import("../herdr-app/.config/herdr-app/mods/factory-decisions/main.js");
+  const { default: FactoryDeployments, normalizeKey: normDep } = await import("../herdr-app/.config/herdr-app/mods/factory-deployments/main.js");
+
+  assert.equal(normDec({ key: "ArrowRight" }), "right");
+  assert.equal(normDec({ key: "Tab", shift: true }), "backtab");
+  assert.equal(normDep({ key: "ArrowLeft" }), "left");
+  assert.equal(normDep({ key: "Esc" }), "escape");
+
+  // Decisions: single decision uses left/right/h/l to cycle options; Escape from input restores root focus.
+  const oneDec = {
+    ...SNAPSHOT,
+    decisions: [
+      {
+        target: "al-1",
+        kind: "alert",
+        alert_id: "al-1",
+        title: "Pick one",
+        body: "1) A\n2) B",
+        options: [{ key: "1", label: "A" }, { key: "2", label: "B" }],
+        recommended_key: "1",
+      },
+    ],
+  };
+  let decFocusCalls = 0;
+  const hDec = harness(oneDec);
+  hDec.cx.focus_handle = () => ({ focus() { decFocusCalls += 1; } });
+  const dec = new FactoryDecisions();
+  dec.init({}, hDec.cx);
+  await hDec.settle();
+  assert.ok(decFocusCalls >= 1, "init should focus decisions root");
+  dec.onKey({ key: "ArrowRight" }, hDec.cx);
+  assert.equal(dec.selectedDecisionOption(dec.activeDecisionItem()), "2");
+  dec.onKey({ key: "h" }, hDec.cx);
+  assert.equal(dec.selectedDecisionOption(dec.activeDecisionItem()), "1");
+  dec.decisionInputFocused = true;
+  const beforeEsc = decFocusCalls;
+  dec.onKey({ key: "Escape" }, hDec.cx);
+  assert.equal(dec.decisionInputFocused, false);
+  assert.ok(decFocusCalls > beforeEsc, "Escape from input must restore root focus");
+
+  // Deployments: 0 in-flight + 2 settled releases auto-switches to 'all' so arrows/hjkl work immediately; Shift+Tab cycles backward.
+  const settledOnly = {
+    ...SNAPSHOT,
+    releases: [
+      { release_id: "r1", repo_name: "ansible", status: "ci_green", stages: [], updated_at: 200 },
+      { release_id: "r2", repo_name: "kube-lvl47", status: "skipped", stages: [], updated_at: 100 },
+    ],
+  };
+  let depFocusCalls = 0;
+  const hDep = harness(settledOnly);
+  hDep.cx.focus_handle = () => ({ focus() { depFocusCalls += 1; } });
+  const dep = new FactoryDeployments();
+  dep.init({}, hDep.cx);
+  await hDep.settle();
+  assert.equal(dep.filter, "all", "auto-switches to history when nothing is in flight");
+  assert.equal(dep.activeRelease().release_id, "r1");
+  dep.onKey({ key: "ArrowDown" }, hDep.cx);
+  assert.equal(dep.activeRelease().release_id, "r2");
+  dep.onKey({ key: "Tab", shift: true }, hDep.cx);
+  assert.equal(dep.filter, "awaiting");
+  dep.fixInputFocused = true;
+  const depBeforeEsc = depFocusCalls;
+  dep.onKey({ key: "Escape" }, hDep.cx);
+  assert.equal(dep.fixInputFocused, false);
+  assert.ok(depFocusCalls > depBeforeEsc, "Escape from fix input must restore root focus");
+});

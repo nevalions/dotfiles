@@ -10,7 +10,7 @@ const FLASH_MS = 20000;
 const RECENT_LIMIT = 8;
 const SNAPSHOT_ARGS = ["hq-snapshot", "--no-beads", "--no-stats", "--no-skills", "--no-sync-tokens", "--active-only"];
 const KEY_HINTS = [
-  ["j/k", "select"],
+  ["←/→ j/k", "select"],
   ["1-9", "option"],
   ["i", "note"],
   ["enter", "submit"],
@@ -110,6 +110,20 @@ function emptyRow(t, text) {
   return div().py(6).text_size(12).text_color(t.dim).child(text);
 }
 
+export function normalizeKey(e) {
+  const raw = String(e?.key ?? "").trim();
+  if (!raw) return "";
+  const low = raw.toLowerCase();
+  if (low === "tab" && (e?.shift || e?.modifiers?.shift)) return "backtab";
+  if (low === "arrowleft") return "left";
+  if (low === "arrowright") return "right";
+  if (low === "arrowup") return "up";
+  if (low === "arrowdown") return "down";
+  if (low === "esc") return "escape";
+  if (low === "return") return "enter";
+  return low;
+}
+
 export function decisionTargetId(item) {
   return String(item?.release_id || item?.alert_id || item?.lane_id || item?.target || "");
 }
@@ -183,6 +197,7 @@ export default class FactoryDecisions extends View {
     this.focus = cx.focus_handle?.() ?? null;
     if (checking()) return;
     this.initInput();
+    this.focus?.focus();
     const every = Math.max(5000, num(p0.interval_ms, DEFAULT_INTERVAL_MS));
     cx.timer.every(every, (cx) => {
       if (window()?.visible === false) return;
@@ -293,13 +308,24 @@ export default class FactoryDecisions extends View {
     const tid = decisionTargetId(item);
     const cur = this.selectedDecisionOption(item);
     this.decisionOptionByTarget.set(tid, toggle && cur === key ? null : key);
+    this.focus?.focus();
     cx.notify();
+  }
+
+  cycleOption(item, delta, cx) {
+    const opts = item?.options ?? [];
+    if (!opts.length) return;
+    const cur = this.selectedDecisionOption(item);
+    const idx = opts.findIndex((o) => String(o.key) === String(cur));
+    const nextIdx = idx < 0 ? (delta > 0 ? 0 : opts.length - 1) : (idx + delta + opts.length) % opts.length;
+    this.chooseOption(item, opts[nextIdx].key, cx);
   }
 
   selectDecision(item, cx) {
     if (!item) return;
     this.decisionTarget = decisionTargetId(item);
     this.pending = null;
+    this.focus?.focus();
     cx.notify();
   }
 
@@ -432,21 +458,32 @@ export default class FactoryDecisions extends View {
   }
 
   onKey(e, cx) {
-    const key = String(e?.key ?? "");
+    const key = normalizeKey(e);
+    if (!key) return;
     if (this.decisionInputFocused) {
       if (key === "escape") {
         this.decisionInput?.blur();
         this.decisionInputFocused = false;
+        this.focus?.focus();
         cx.stop_propagation();
         cx.notify();
       }
       return;
     }
+    const items = this.pendingDecisions();
     const item = this.activeDecisionItem();
     if (key === "r") this.refresh(cx, { fresh: true });
     else if (key === "j" || key === "down") this.moveSelection(1, cx);
     else if (key === "k" || key === "up") this.moveSelection(-1, cx);
-    else if (/^[1-9]$/.test(key) && item && (item.options ?? []).some((o) => String(o.key) === key)) this.chooseOption(item, key, cx);
+    else if (key === "right" || key === "l" || key === "tab") {
+      if (items.length > 1) this.moveSelection(1, cx);
+      else if (item?.options?.length) this.cycleOption(item, 1, cx);
+      else return;
+    } else if (key === "left" || key === "h" || key === "backtab") {
+      if (items.length > 1) this.moveSelection(-1, cx);
+      else if (item?.options?.length) this.cycleOption(item, -1, cx);
+      else return;
+    } else if (/^[1-9]$/.test(key) && item && (item.options ?? []).some((o) => String(o.key) === key)) this.chooseOption(item, key, cx);
     else if (key === "enter") this.submitDecision(item, cx);
     else if ((key === "i" || key === "/") && this.decisionInput) this.decisionInput.focus();
     else if (key === "a" && item?.alert_id) this.ackAlert(item.alert_id, cx);

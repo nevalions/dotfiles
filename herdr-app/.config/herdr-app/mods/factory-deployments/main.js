@@ -132,6 +132,20 @@ function sectionLabel(t, text) {
   return div().text_size(10).font_semibold().text_color(t.dim).child(text);
 }
 
+export function normalizeKey(e) {
+  const raw = String(e?.key ?? "").trim();
+  if (!raw) return "";
+  const low = raw.toLowerCase();
+  if (low === "tab" && (e?.shift || e?.modifiers?.shift)) return "backtab";
+  if (low === "arrowleft") return "left";
+  if (low === "arrowright") return "right";
+  if (low === "arrowup") return "up";
+  if (low === "arrowdown") return "down";
+  if (low === "esc") return "escape";
+  if (low === "return") return "enter";
+  return low;
+}
+
 export function isCiOnly(rel) {
   return rel?.status === "ci_green" && !(rel?.stages ?? []).length;
 }
@@ -208,6 +222,7 @@ export default class FactoryDeployments extends View {
     this.busyAction = null;
     this.pending = null;
     this.filter = FILTERS.some((f) => f.id === p0.filter) ? p0.filter : "in_flight";
+    this.filterUserSet = FILTERS.some((f) => f.id === p0.filter);
     this.selectedReleaseId = p0.release_id ?? null;
     this.fixTarget = "auto";
     this.fixNote = "";
@@ -216,6 +231,7 @@ export default class FactoryDeployments extends View {
     this.focus = cx.focus_handle?.() ?? null;
     if (checking()) return;
     this.initInput();
+    this.focus?.focus();
     const every = Math.max(5000, num(p0.interval_ms, DEFAULT_INTERVAL_MS));
     cx.timer.every(every, (cx) => {
       if (window()?.visible === false) return;
@@ -288,6 +304,7 @@ export default class FactoryDeployments extends View {
         this.data = parsed;
         this.error = null;
         this.lastOk = Date.now();
+        this.syncAutoFilter();
       } catch (e) {
         this.error = String(e?.message ?? e);
       } finally {
@@ -295,6 +312,13 @@ export default class FactoryDeployments extends View {
         cx.notify();
       }
     });
+  }
+
+  syncAutoFilter() {
+    if (this.filterUserSet) return;
+    const all = this.allReleases();
+    const want = !all.length || all.some((r) => !isSettled(r)) ? "in_flight" : "all";
+    if (want !== this.filter) this.filter = want;
   }
 
   allReleases() {
@@ -452,6 +476,7 @@ export default class FactoryDeployments extends View {
     if (!r) return;
     this.selectedReleaseId = r.release_id;
     this.pending = null;
+    this.focus?.focus();
     cx.notify();
   }
 
@@ -469,28 +494,36 @@ export default class FactoryDeployments extends View {
 
   setFilter(id, cx) {
     this.filter = id;
+    this.filterUserSet = true;
     this.pending = null;
+    this.focus?.focus();
     cx.notify();
   }
 
   onKey(e, cx) {
-    const key = String(e?.key ?? "");
+    const key = normalizeKey(e);
+    if (!key) return;
     if (this.fixInputFocused) {
       if (key === "escape") {
         this.fixInput?.blur();
         this.fixInputFocused = false;
+        this.focus?.focus();
         cx.stop_propagation();
         cx.notify();
       }
       return;
     }
     const r = this.activeRelease();
+    const list = this.filteredReleases();
     if (key === "r") this.refresh(cx, { fresh: true });
     else if (key === "t") this.tick(cx);
     else if (["1", "2", "3", "4"].includes(key)) this.setFilter(FILTERS[Number(key) - 1].id, cx);
-    else if (key === "right" || key === "left" || key === "l" || key === "h" || key === "tab") this.cycleFilter(key === "left" || key === "h" ? -1 : 1, cx);
-    else if (key === "j" || key === "down") this.moveSelection(1, cx);
+    else if (key === "right" || key === "left" || key === "l" || key === "h" || key === "tab" || key === "backtab") {
+      this.cycleFilter(key === "left" || key === "h" || key === "backtab" ? -1 : 1, cx);
+    } else if (key === "j" || key === "down") this.moveSelection(1, cx);
     else if (key === "k" || key === "up") this.moveSelection(-1, cx);
+    else if ((key === "g" || key === "home") && list.length) this.selectRelease(list[0], cx);
+    else if (key === "end" && list.length) this.selectRelease(list[list.length - 1], cx);
     else if (key === "d" && r && DEPLOYABLE.has(r.status)) this.deployRelease(r, cx);
     else if (key === "s" && r && !isSettled(r)) this.skipRelease(r, cx);
     else if (key === "c" && r && !isSettled(r)) this.recheckRelease(r, cx);

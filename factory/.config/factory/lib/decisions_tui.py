@@ -32,6 +32,7 @@ from .hq_tui import (
     VALID_STYLES,
     _init_color_attrs,
     _normalize_key,
+    read_key,
     _sync_terminal_size,
     clamp_text,
     execute_alert_action,
@@ -682,9 +683,9 @@ def _handle_composer_key(state: DecisionsTuiState, k: str, step: int) -> set[str
         state.composer_open = False
         state.composer_input = ""
         state.status_message = "Decision cancelled"
-    elif k in ("KEY_UP", "KEY_BTAB"):
+    elif k in ("KEY_UP", "KEY_BTAB") or (k == "KEY_LEFT" and not state.composer_input):
         _composer_cycle_option(state, -1)
-    elif k in ("KEY_DOWN", "\t"):
+    elif k in ("KEY_DOWN", "\t") or (k == "KEY_RIGHT" and not state.composer_input):
         _composer_cycle_option(state, 1)
     elif k in PAGE_DOWN_KEYS:
         state.composer_scroll += step
@@ -737,7 +738,7 @@ def handle_decisions_key(
 
     actions: set[str] = set()
     state.status_message = ""
-    if k == "q":
+    if k in ("q", "Q"):
         return (True, actions)
     if k == "r":
         actions.add("refresh")
@@ -746,14 +747,44 @@ def handle_decisions_key(
     items = pending_decisions(state)
     sel = _selected_item(state, items)
     if k in ("j", "KEY_DOWN"):
-        _move_selection(state, items, state.selected_index + 1)
+        if items:
+            _move_selection(state, items, state.selected_index + 1)
+        else:
+            state.follow_selection = False
+            state.scroll += 1
     elif k in ("k", "KEY_UP"):
-        _move_selection(state, items, state.selected_index - 1)
+        if items:
+            _move_selection(state, items, state.selected_index - 1)
+        else:
+            state.follow_selection = False
+            state.scroll = max(0, state.scroll - 1)
+    elif k in ("l", "KEY_RIGHT"):
+        if len(items) > 1:
+            _move_selection(state, items, (state.selected_index + 1) % len(items))
+        else:
+            state.follow_selection = False
+            state.scroll += 1
+    elif k in ("h", "KEY_LEFT"):
+        if len(items) > 1:
+            _move_selection(state, items, (state.selected_index - 1) % len(items))
+        else:
+            state.follow_selection = False
+            state.scroll = max(0, state.scroll - 1)
+    elif k == "J":
+        state.follow_selection = False
+        state.scroll += 1
+    elif k == "K":
+        state.follow_selection = False
+        state.scroll = max(0, state.scroll - 1)
     elif k in ("g", "KEY_HOME"):
         _move_selection(state, items, 0)
         state.scroll = 0
     elif k in ("G", "KEY_END"):
-        _move_selection(state, items, len(items) - 1)
+        if items:
+            _move_selection(state, items, len(items) - 1)
+        else:
+            state.follow_selection = False
+            state.scroll = 10**9
     elif k in PAGE_DOWN_KEYS:
         state.follow_selection = False
         state.scroll += step
@@ -830,6 +861,10 @@ def run_decisions_tui(
             pass
         stdscr.keypad(True)
         stdscr.timeout(150)
+        try:
+            curses.set_escdelay(40)
+        except (AttributeError, curses.error):
+            pass
         attrs = _init_color_attrs()
 
         state = DecisionsTuiState(max_lanes=base_max_lanes, hq_machine=hq_machine)
@@ -929,7 +964,7 @@ def run_decisions_tui(
                     frame = render_decisions_tui_frame(state, w, h)
                 _draw_decisions_frame(stdscr, frame, attrs)
                 try:
-                    ch = stdscr.getch()
+                    ch = read_key(stdscr, restore_timeout_ms=150)
                 except KeyboardInterrupt:
                     result_holder[0] = "quit"
                     break
@@ -950,7 +985,7 @@ def run_decisions_tui(
         finally:
             stop_event.set()
             worker_wake.set()
-            worker.join(timeout=2.0)
+            worker.join(timeout=0.3)
 
     curses.wrapper(_main)
     return result_holder[0]

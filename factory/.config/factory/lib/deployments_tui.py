@@ -27,6 +27,7 @@ from .hq_tui import (
     RenderedLine,
     _init_color_attrs,
     _normalize_key,
+    read_key,
     _sync_terminal_size,
     clamp_text,
     wrap_lines,
@@ -82,8 +83,10 @@ class DeploymentsTuiState:
     hq_machine: str = ""
 
     view_filter: str = "in_flight"
+    filter_user_set: bool = False
     selected_index: int = 0
     selected_release_id: str = ""
+    list_offset: int = 0
     scroll: int = 0
 
     fix_open: bool = False
@@ -552,7 +555,14 @@ def _release_row(state: DeploymentsTuiState, rel: ReleaseRecord, is_sel: bool, w
 
 def _render_release_list(state: DeploymentsTuiState, rows: Sequence[ReleaseRecord], body_h: int, w: int, now: float) -> list[RenderedLine]:
     max_rows = min(len(rows), max(4, body_h // 3))
-    start_idx = state.selected_index - max_rows + 1 if state.selected_index >= max_rows else 0
+    max_start = max(0, len(rows) - max_rows)
+    start_idx = max(0, min(state.list_offset, max_start))
+    if state.selected_index < start_idx:
+        start_idx = state.selected_index
+    elif state.selected_index >= start_idx + max_rows:
+        start_idx = state.selected_index - max_rows + 1
+    state.list_offset = max(0, min(start_idx, max_start))
+    start_idx = state.list_offset
     out = [_release_row(state, rel, start_idx + off == state.selected_index, w, now) for off, rel in enumerate(rows[start_idx : start_idx + max_rows])]
     hidden = len(rows) - max_rows
     if hidden > 0:
@@ -659,6 +669,19 @@ def _render_events(state: DeploymentsTuiState, w: int, now: float) -> list[Rende
     return lines
 
 
+def _auto_view(state: DeploymentsTuiState) -> None:
+    """Until the operator picks a view, show In-Flight when anything is live, otherwise the release history."""
+    if state.filter_user_set:
+        return
+    want = "in_flight" if any(not is_release_settled(r) for r in state.releases) or not state.releases else "all"
+    if want != state.view_filter:
+        state.view_filter = want
+        state.selected_index = 0
+        state.selected_release_id = ""
+        state.list_offset = 0
+        state.scroll = 0
+
+
 def render_deployments_tui_frame(
     state: DeploymentsTuiState,
     width: int,
@@ -669,6 +692,7 @@ def render_deployments_tui_frame(
     w = max(24, width)
     h = max(6, height)
     now = time.time()
+    _auto_view(state)
     rows = visible_releases(state)
     sel = _resolve_selection(state, rows)
     counts = deployment_counts(state)
@@ -739,8 +763,10 @@ def _confirm(state: DeploymentsTuiState, kind: str, target: str, key_label: str,
 def _set_filter(state: DeploymentsTuiState, idx: int) -> None:
     fkey, flbl = VIEW_FILTERS[idx % len(VIEW_FILTERS)]
     state.view_filter = fkey
+    state.filter_user_set = True
     state.selected_index = 0
     state.selected_release_id = ""
+    state.list_offset = 0
     state.scroll = 0
     state.status_message = f"Filter: {flbl}"
 
@@ -770,6 +796,7 @@ def handle_deployments_key(
         state.confirm_action = None
         return (False, actions)
 
+    _auto_view(state)
     rows = visible_releases(state)
     sel = _resolve_selection(state, rows)
     step = max(1, int(page_size))
@@ -778,13 +805,29 @@ def handle_deployments_key(
         state.status_message = "Refreshing deployments..."
         actions.add("refresh")
     elif k in ("j", "KEY_DOWN"):
-        _select_index(state, rows, state.selected_index + 1)
+        if rows:
+            _select_index(state, rows, state.selected_index + 1)
+        else:
+            state.scroll += 1
     elif k in ("k", "KEY_UP"):
-        _select_index(state, rows, state.selected_index - 1)
+        if rows:
+            _select_index(state, rows, state.selected_index - 1)
+        else:
+            state.scroll = max(0, state.scroll - 1)
+    elif k == "J":
+        state.scroll += 1
+    elif k == "K":
+        state.scroll = max(0, state.scroll - 1)
     elif k in ("g", "KEY_HOME"):
-        _select_index(state, rows, 0)
+        if rows:
+            _select_index(state, rows, 0)
+        else:
+            state.scroll = 0
     elif k in ("G", "KEY_END"):
-        _select_index(state, rows, len(rows) - 1)
+        if rows:
+            _select_index(state, rows, len(rows) - 1)
+        else:
+            state.scroll = 10**9
     elif k in ("KEY_NPAGE", "\x04"):
         state.scroll += step
     elif k in ("KEY_PPAGE", "\x15"):
@@ -872,6 +915,10 @@ def run_deployments_tui(
             pass
         stdscr.keypad(True)
         stdscr.timeout(150)
+        try:
+            curses.set_escdelay(40)
+        except (AttributeError, curses.error):
+            pass
         attrs = _init_color_attrs()
 
         state = DeploymentsTuiState(hq_machine=hq_machine)
@@ -944,7 +991,7 @@ def run_deployments_tui(
                     frame = render_deployments_tui_frame(state, w, h)
                 _draw_deployments_frame(stdscr, frame, attrs)
                 try:
-                    ch = stdscr.getch()
+                    ch = read_key(stdscr, restore_timeout_ms=150)
                 except KeyboardInterrupt:
                     result_holder[0] = "quit"
                     break
@@ -965,7 +1012,7 @@ def run_deployments_tui(
         finally:
             stop_event.set()
             worker_wake.set()
-            worker.join(timeout=2.0)
+            worker.join(timeout=0.3)
 
     curses.wrapper(_main)
     return result_holder[0]

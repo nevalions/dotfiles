@@ -146,6 +146,40 @@ class DecisionsTuiTests(unittest.TestCase):
             self.assertIn("Choose", titles)
             self.assertNotIn("CEO needs permission", titles)
 
+    def test_arrows_hjkl_scroll_and_quit_variants(self) -> None:
+        state = DecisionsTuiState(remote_decisions=[_item(1), _item(2)], remote_recent_decisions=[])
+        handle_decisions_key(state, "l")
+        self.assertEqual(state.selected_index, 1)
+        handle_decisions_key(state, "KEY_RIGHT")
+        self.assertEqual(state.selected_index, 0)
+        handle_decisions_key(state, "h")
+        self.assertEqual(state.selected_index, 1)
+        handle_decisions_key(state, "J")
+        self.assertFalse(state.follow_selection)
+        self.assertEqual(state.scroll, 1)
+        handle_decisions_key(state, "K")
+        self.assertEqual(state.scroll, 0)
+
+        # Composer accepts left/right when input is empty.
+        handle_decisions_key(state, "d")
+        self.assertEqual(state.composer_selected_option, 0)
+        handle_decisions_key(state, "KEY_RIGHT")
+        self.assertEqual(state.composer_selected_option, 1)
+        handle_decisions_key(state, "KEY_LEFT")
+        self.assertEqual(state.composer_selected_option, 0)
+        handle_decisions_key(state, "\x1b")
+
+        # Empty pending list: j/k/arrows scroll instead of no-op; Q quits.
+        empty = DecisionsTuiState(remote_decisions=[], remote_recent_decisions=[])
+        handle_decisions_key(empty, "j")
+        self.assertEqual(empty.scroll, 1)
+        handle_decisions_key(empty, "KEY_UP")
+        self.assertEqual(empty.scroll, 0)
+        handle_decisions_key(empty, "G")
+        self.assertGreater(empty.scroll, 0)
+        quit_flag, _ = handle_decisions_key(empty, "Q")
+        self.assertTrue(quit_flag)
+
 
 if __name__ == "__main__":
     unittest.main()
