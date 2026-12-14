@@ -132,6 +132,18 @@ function sectionLabel(t, text) {
   return div().text_size(10).font_semibold().text_color(t.dim).child(text);
 }
 
+export function isCiOnly(rel) {
+  return rel?.status === "ci_green" && !(rel?.stages ?? []).length;
+}
+
+export function isSettled(rel) {
+  return RELEASE_SETTLED.has(rel?.status) || isCiOnly(rel);
+}
+
+function statusLabel(rel) {
+  return isCiOnly(rel) ? "ci-only (no target)" : words(rel?.status);
+}
+
 export function releaseTone(status, c) {
   if (RELEASE_FAILED.has(status)) return c.alert;
   if (status === "await_deploy_approval") return c.warn;
@@ -140,32 +152,38 @@ export function releaseTone(status, c) {
   return c.info;
 }
 
-export function releaseUrgency(status) {
+function toneFor(rel, c) {
+  return isCiOnly(rel) ? c.idle : releaseTone(rel.status, c);
+}
+
+export function releaseUrgency(status, rel = null) {
   if (RELEASE_FAILED.has(status)) return 0;
   if (status === "await_deploy_approval") return 1;
   if (RELEASE_ROLLING.has(status)) return 2;
+  if (rel && isSettled(rel)) return 4;
   if (RELEASE_CI.has(status)) return 3;
   if (status === "deployed") return 4;
-  return 5;
+  return 4;
 }
 
 export function matchesFilter(rel, filter) {
   if (filter === "failed") return RELEASE_FAILED.has(rel.status);
   if (filter === "awaiting") return rel.status === "await_deploy_approval";
   if (filter === "all") return true;
-  return !RELEASE_SETTLED.has(rel.status);
+  return !isSettled(rel);
 }
 
 export function releaseCounts(rels) {
   const active = new Set();
   for (const r of rels) if (r.remediation?.lane_active && r.remediation?.lane_id) active.add(r.remediation.lane_id);
   return {
-    in_flight: rels.filter((r) => !RELEASE_SETTLED.has(r.status)).length,
+    in_flight: rels.filter((r) => !isSettled(r)).length,
     failed: rels.filter((r) => RELEASE_FAILED.has(r.status)).length,
     awaiting: rels.filter((r) => r.status === "await_deploy_approval").length,
     rolling: rels.filter((r) => RELEASE_ROLLING.has(r.status)).length,
     all: rels.length,
     fixing: active.size,
+    ci_only: rels.filter(isCiOnly).length,
   };
 }
 
@@ -281,7 +299,7 @@ export default class FactoryDeployments extends View {
 
   allReleases() {
     const rels = Array.isArray(this.data?.releases) ? [...this.data.releases] : [];
-    rels.sort((a, b) => releaseUrgency(a.status) - releaseUrgency(b.status) || num(b.updated_at || b.created_at) - num(a.updated_at || a.created_at));
+    rels.sort((a, b) => releaseUrgency(a.status, a) - releaseUrgency(b.status, b) || num(b.updated_at || b.created_at) - num(a.updated_at || a.created_at));
     return rels;
   }
 
@@ -385,12 +403,12 @@ export default class FactoryDeployments extends View {
   }
 
   skipRelease(r, cx) {
-    if (!r || RELEASE_SETTLED.has(r.status)) return;
+    if (!r || isSettled(r)) return;
     this.runAction(`skip-${r.release_id}`, `Skip ${r.repo_name}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "skip", id]), cx, { confirm: true });
   }
 
   recheckRelease(r, cx) {
-    if (!r || RELEASE_SETTLED.has(r.status)) return;
+    if (!r || isSettled(r)) return;
     this.runAction(`recheck-${r.release_id}`, `Recheck ${r.repo_name}`, this.machineActionArgs(r.release_id, r.machine, (id) => ["release", "recheck", id, "--tick"]), cx);
   }
 
@@ -474,8 +492,8 @@ export default class FactoryDeployments extends View {
     else if (key === "j" || key === "down") this.moveSelection(1, cx);
     else if (key === "k" || key === "up") this.moveSelection(-1, cx);
     else if (key === "d" && r && DEPLOYABLE.has(r.status)) this.deployRelease(r, cx);
-    else if (key === "s" && r && !RELEASE_SETTLED.has(r.status)) this.skipRelease(r, cx);
-    else if (key === "c" && r && !RELEASE_SETTLED.has(r.status)) this.recheckRelease(r, cx);
+    else if (key === "s" && r && !isSettled(r)) this.skipRelease(r, cx);
+    else if (key === "c" && r && !isSettled(r)) this.recheckRelease(r, cx);
     else if (key === "f" && r) this.spawnFix(r, cx);
     else if ((key === "i" || key === "/") && this.fixInput) this.fixInput.focus();
     else if (key === "o" && this.fixSpace(r)) run("space.select", { id: this.fixSpace(r).id });
@@ -764,7 +782,7 @@ export default class FactoryDeployments extends View {
         : this.filter === "awaiting"
           ? "No releases awaiting manual deploy approval."
           : this.filter === "in_flight"
-            ? "Nothing in flight — press 4 for full release history."
+            ? `Nothing in flight — ←/→ or 4 for history (${counts.all} releases${counts.ci_only ? `, ${counts.ci_only} CI-only with no deploy target` : ""}).`
             : "No tracked releases yet — merged lanes with deploy targets appear here.";
     return card(t, {
       id: "dep-pipeline",
@@ -781,7 +799,7 @@ export default class FactoryDeployments extends View {
   }
 
   stageBar(t, c, r, { w = 14, h = 6 } = {}) {
-    const settled = RELEASE_SETTLED.has(r.status);
+    const settled = isSettled(r);
     const failed = RELEASE_FAILED.has(r.status);
     return (r.stages ?? []).map((_st, i) => {
       const done = i < num(r.current_stage_idx) || r.status === "deployed";
@@ -791,7 +809,7 @@ export default class FactoryDeployments extends View {
   }
 
   releaseRow(t, c, r, isSelected) {
-    const tone = releaseTone(r.status, c);
+    const tone = toneFor(r, c);
     const failed = RELEASE_FAILED.has(r.status);
     const ciTone = r.ci_state === "success" ? c.ok : r.ci_state === "failure" ? c.alert : c.info;
     const rem = r.remediation;
@@ -816,7 +834,7 @@ export default class FactoryDeployments extends View {
           .child(div().font_semibold().truncate().child(r.repo_name))
           .child(div().text_size(10).text_color(t.dim).truncate().child(`${releaseLabel(r, 8)}${r.machine ? ` · ${r.machine}` : ""}`)),
       )
-      .child(div().w(148).flex_none().child(pill(words(r.status), tone, { size: 10 })))
+      .child(div().w(148).flex_none().child(pill(statusLabel(r), tone, { size: 10 })))
       .child(div().w(84).flex_none().child(pill(`ci ${r.ci_state ?? "?"}`, ciTone, { size: 10 })))
       .child(h_flex().w(72).flex_none().gap(3).children(this.stageBar(t, c, r)))
       .when(r.status === "await_deploy_approval" && (r.stage_hold || r.auto_deploy_reason), (el) =>
@@ -829,7 +847,7 @@ export default class FactoryDeployments extends View {
   }
 
   inspectorActions(t, c, r) {
-    const settled = RELEASE_SETTLED.has(r.status);
+    const settled = isSettled(r);
     return h_flex()
       .gap(6)
       .items_center()
@@ -851,9 +869,9 @@ export default class FactoryDeployments extends View {
   }
 
   inspectorCard(t, c, r) {
-    const tone = releaseTone(r.status, c);
+    const tone = toneFor(r, c);
     const failed = RELEASE_FAILED.has(r.status);
-    const settled = RELEASE_SETTLED.has(r.status);
+    const settled = isSettled(r);
     const checks = Object.entries(r.ci_checks ?? {});
     const logLines = String(r.deploy_log_tail ?? "")
       .split("\n")
@@ -872,7 +890,7 @@ export default class FactoryDeployments extends View {
             .gap(6)
             .items_center()
             .child(pill(r.release_id, tone))
-            .child(pill(words(r.status), tone))
+            .child(pill(statusLabel(r), tone))
             .child(pill(`${r.base_branch || "main"} @ ${String(r.commit_sha ?? "").slice(0, 12)}`, t.muted))
             .child(pill(`mode: ${r.deploy_mode || "?"}`, c.info))
             .when(Boolean(r.issue_id), (el) => el.child(pill(`bead ${r.issue_id}`, c.violet)))
@@ -1075,7 +1093,7 @@ export default class FactoryDeployments extends View {
                   .bg(t.raised)
                   .child(div().w(40).flex_none().text_size(10).text_color(t.dim).child(fmtAgo(ev.created_at)))
                   .child(pill(words(kind.replace(/^release_/, "")), tone, { size: 10 }))
-                  .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate().child(ev.summary || ev.lane_id || kind));
+                  .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate().child(String(ev.text || ev.summary || ev.lane_id || kind).replace(/^release /, "")));
               }),
             )
         : div().py(6).text_size(12).text_color(t.dim).child("No recent deployment events recorded."),

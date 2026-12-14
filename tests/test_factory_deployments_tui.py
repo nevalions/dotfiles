@@ -137,7 +137,7 @@ class DeploymentsTuiTests(unittest.TestCase):
         handle_deployments_key(state, "3")
         self.assertEqual(state.view_filter, "awaiting")
         txt = _text(state)
-        self.assertIn("[3] Awaiting (1)", txt)
+        self.assertIn("[3 Awaiting 1]", txt)
         self.assertIn("SELECTED: alpha-1", txt)
         handle_deployments_key(state, "j")
         self.assertEqual(state.status_message, "")
@@ -159,6 +159,42 @@ class DeploymentsTuiTests(unittest.TestCase):
         handle_deployments_key(state, curses.KEY_RIGHT)
         self.assertEqual(state.view_filter, "all")
         self.assertEqual(state.fix_target_idx, 1)
+
+    def test_ci_only_releases_are_settled_and_events_render_text(self) -> None:
+        from lib.releases import is_release_ci_only, is_release_settled
+
+        ci_only = _rel("ansible-1", "ci_green", stages=[])
+        staged_green = _rel("app-2", "ci_green")
+        self.assertTrue(is_release_ci_only(ci_only) and is_release_settled(ci_only))
+        self.assertTrue(is_release_ci_only({"status": "ci_green", "stages": []}))
+        self.assertFalse(is_release_settled(staged_green))
+
+        state = DeploymentsTuiState()
+        hydrate_deployments_from_snapshot(
+            state,
+            {
+                "releases": [ci_only, staged_green],
+                "lanes": [],
+                "events": [
+                    {"id": 1, "kind": "release_deploy_started", "lane_id": None, "created_at": time.time() - 60, "payload": {"release_id": "app-2"}},
+                    {"id": 2, "kind": "release_deploy_started", "lane_id": None, "created_at": time.time() - 30, "payload": {"release_id": "app-2"}},
+                ],
+            },
+        )
+        counts = dt.deployment_counts(state)
+        self.assertEqual((counts["in_flight"], counts["ci_only"]), (1, 1))
+        narrow = _text(state, 56, 24)
+        self.assertIn("[1 Live 1]", narrow)
+        self.assertNotIn("('", narrow)
+        self.assertEqual(sum(1 for ln in narrow.splitlines() if "deploy started" in ln), 1)
+        handle_deployments_key(state, "4")
+        self.assertIn("ci-only (no target)", _text(state, 120, 30))
+
+    def test_empty_in_flight_shows_navigation_hint(self) -> None:
+        state = _state(_rel("ansible-1", "ci_green", stages=[]))
+        txt = _text(state, 56, 20)
+        self.assertIn("Nothing in flight", txt)
+        self.assertIn("←/→ views · 4 history (1, 1 CI-only)", txt)
 
     def test_settled_log_tail_read_lazily_once_not_every_frame(self) -> None:
         state = _state(_rel("alpha-1", "deployed", deploy_log_path="/tmp/does-not-matter.log"))

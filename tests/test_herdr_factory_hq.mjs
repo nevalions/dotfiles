@@ -1579,7 +1579,11 @@ test("factory-deployments keyboard flow: filters, selection, confirmed deploy, n
     ],
   };
   assert.equal(matchesFilter({ status: "deployed" }, "in_flight"), false);
-  assert.deepEqual(releaseCounts(snap.releases), { in_flight: 2, failed: 1, awaiting: 1, rolling: 0, all: 3, fixing: 0 });
+  assert.deepEqual(releaseCounts(snap.releases), { in_flight: 2, failed: 1, awaiting: 1, rolling: 0, all: 3, fixing: 0, ci_only: 0 });
+  const ciOnly = { status: "ci_green", stages: [] };
+  assert.equal(matchesFilter(ciOnly, "in_flight"), false, "CI-only releases with no deploy target are not in flight");
+  assert.equal(matchesFilter({ status: "ci_green", stages: [{ name: "prod" }] }, "in_flight"), true);
+  assert.equal(releaseCounts([ciOnly]).ci_only, 1);
 
   const h = harness(snap);
   const view = new FactoryDeployments();

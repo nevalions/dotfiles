@@ -237,6 +237,23 @@ _TRANSIENT_DEPLOY_PATTERNS: tuple[tuple[str, str], ...] = (
 
 RELEASE_FAILED_STATUSES: frozenset[str] = frozenset({"ci_failed", "deploy_failed", "rollout_failed"})
 RELEASE_SETTLED_STATUSES: frozenset[str] = frozenset({"deployed", "skipped"})
+
+
+def is_release_ci_only(rel: Any) -> bool:
+    """True when a release finished post-merge CI but has no deploy target (terminal `ci_green` with no stages)."""
+    if isinstance(rel, Mapping):
+        status, stages = rel.get("status"), rel.get("stages")
+    else:
+        status, stages = getattr(rel, "status", None), getattr(rel, "stages", None)
+    return str(status or "") == "ci_green" and not stages
+
+
+def is_release_settled(rel: Any) -> bool:
+    """True when a release needs no further pipeline work: deployed, skipped, or CI-only with no deploy target."""
+    status = str((rel.get("status") if isinstance(rel, Mapping) else getattr(rel, "status", "")) or "")
+    return status in RELEASE_SETTLED_STATUSES or is_release_ci_only(rel)
+
+
 _ROLLOUT_KUBE_TOKENS: tuple[str, ...] = (
     "validationfailed",
     "buildfailed",

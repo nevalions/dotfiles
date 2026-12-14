@@ -37,6 +37,8 @@ from .releases import (
     RELEASE_FAILED_STATUSES,
     RELEASE_SETTLED_STATUSES,
     ReleasesConfig,
+    is_release_ci_only,
+    is_release_settled,
     load_releases_config,
     read_deploy_log_tail,
 )
@@ -126,11 +128,15 @@ def _release_urgency(rel: ReleaseRecord) -> int:
         return 1
     if st in ROLLING_STATUSES:
         return 2
+    if is_release_settled(rel):
+        return 4
     if st in CI_STATUSES:
         return 3
-    if st == "deployed":
-        return 4
-    return 5
+    return 3
+
+
+def _status_label(rel: ReleaseRecord) -> str:
+    return "ci-only (no target)" if is_release_ci_only(rel) else (rel.status or "?")
 
 
 def _release_style(status: str) -> str:
@@ -139,6 +145,8 @@ def _release_style(status: str) -> str:
         return "error"
     if st == "await_deploy_approval":
         return "warn"
+    if st == "ci_green":
+        return "muted"
     if st in ROLLING_STATUSES or st in CI_STATUSES or st == "deployed":
         return "accent"
     return "muted"
@@ -173,7 +181,7 @@ def _matches_filter(rel: ReleaseRecord, view_filter: str) -> bool:
         return rel.status == "await_deploy_approval"
     if view_filter == "all":
         return True
-    return rel.status not in RELEASE_SETTLED_STATUSES
+    return not is_release_settled(rel)
 
 
 def visible_releases(state: DeploymentsTuiState) -> list[ReleaseRecord]:
@@ -215,11 +223,13 @@ def deployment_counts(state: DeploymentsTuiState) -> dict[str, int]:
     }
     return {
         "total": len(rels),
-        "in_flight": sum(1 for r in rels if r.status not in RELEASE_SETTLED_STATUSES),
+        "in_flight": sum(1 for r in rels if not is_release_settled(r)),
         "failed": sum(1 for r in rels if r.status in RELEASE_FAILED_STATUSES),
         "awaiting": sum(1 for r in rels if r.status == "await_deploy_approval"),
         "rolling": sum(1 for r in rels if r.status in ROLLING_STATUSES),
+        "ci": sum(1 for r in rels if r.status in CI_STATUSES and not is_release_settled(r)),
         "deployed": sum(1 for r in rels if r.status == "deployed"),
+        "ci_only": sum(1 for r in rels if is_release_ci_only(r)),
         "remediating": len(active_fix_lanes),
     }
 
@@ -319,7 +329,7 @@ def load_local_deployments_snapshot(
         snap.lanes = [ln for ln in ledger.list_lanes(active_only=False) if ln.status not in ("CLEANED", "CANCELLED")]
         snap.events = load_release_events(ledger, window_s=DEPLOYMENTS_EVENT_WINDOW_SECONDS, limit=DEPLOYMENTS_EVENT_LIMIT)
         for rel in snap.releases:
-            if rel.status not in RELEASE_SETTLED_STATUSES and rel.deploy_log_path:
+            if not is_release_settled(rel) and rel.deploy_log_path:
                 tail = read_deploy_log_tail(rel.deploy_log_path, max_lines=20, max_chars=2000)
                 if tail:
                     snap.log_tails[rel.release_id] = tail
@@ -464,15 +474,18 @@ def _toggle_seg(label: str, on: bool, on_style: str = "accent") -> tuple[str, st
 
 def _render_status_section(state: DeploymentsTuiState, counts: Mapping[str, int], w: int) -> list[RenderedLine]:
     cfg = state.releases_config
+    wide = w >= 100
     segs: list[tuple[str, str]] = [
         (" ", "normal"),
-        (f"In-Flight {counts['in_flight']}", "accent" if counts["in_flight"] else "muted"),
-        (f"  ▲Fail {counts['failed']}", "error" if counts["failed"] else "muted"),
-        (f"  ◌Await {counts['awaiting']}", "warn" if counts["awaiting"] else "muted"),
-        (f"  ●Rollout {counts['rolling']}", "accent" if counts["rolling"] else "muted"),
-        (f"  ⚙Fix {counts['remediating']}", "accent" if counts["remediating"] else "muted"),
-        (f"  ✓Done {counts['deployed']}", "muted"),
-        ("  |  ", "divider"),
+        (f"Live {counts['in_flight']}" if not wide else f"In-Flight {counts['in_flight']}", "accent" if counts["in_flight"] else "muted"),
+        (f"  ▲{counts['failed']}" if not wide else f"  ▲Fail {counts['failed']}", "error" if counts["failed"] else "muted"),
+        (f"  ◌{counts['awaiting']}" if not wide else f"  ◌Await {counts['awaiting']}", "warn" if counts["awaiting"] else "muted"),
+        (f"  ●{counts['rolling']}" if not wide else f"  ●Rollout {counts['rolling']}", "accent" if counts["rolling"] else "muted"),
+        (f"  ⚙{counts['remediating']}" if not wide else f"  ⚙Fix {counts['remediating']}", "accent" if counts["remediating"] else "muted"),
+        (f"  ✓{counts['deployed']}" if not wide else f"  ✓Done {counts['deployed']}", "muted"),
+    ]
+    policy: list[tuple[str, str]] = [
+        (" Policy ", "header"),
         _toggle_seg("AutoFix", cfg.auto_remediate_failures),
         (" ", "normal"),
         _toggle_seg("Dev", cfg.auto_deploy_dev),
@@ -480,31 +493,40 @@ def _render_status_section(state: DeploymentsTuiState, counts: Mapping[str, int]
         _toggle_seg("Prod", cfg.auto_deploy_prod, "warn"),
     ]
     if cfg.bypass_risk_gates:
-        segs.append((" RiskGates:BYPASS", "error"))
+        policy.append((" RiskGates:BYPASS", "error"))
     if state.fleet_hosts:
-        segs.append(("  |  FLEET: ", "header"))
+        policy.append(("  Fleet ", "header"))
         for idx, host in enumerate(state.fleet_hosts):
             if idx:
-                segs.append((" · ", "muted"))
+                policy.append((" · ", "muted"))
             m = str(host.get("machine") or "?")
             ok = bool(host.get("ok"))
-            segs.append((m if ok else f"{m}(off)", "accent" if ok else "warn"))
+            policy.append((m if ok else f"{m}(off)", "accent" if ok else "warn"))
 
+    lines = [_segments_line([*segs, ("  |", "divider"), *policy])] if wide else [_segments_line(segs), _segments_line(policy)]
     filter_counts = {"in_flight": counts["in_flight"], "failed": counts["failed"], "awaiting": counts["awaiting"], "all": counts["total"]}
-    filter_segs: list[tuple[str, str]] = [(" VIEW: ", "header")]
+    short = {"in_flight": "Live", "failed": "Fail", "awaiting": "Await", "all": "All"}
+    filter_segs: list[tuple[str, str]] = [(" ◀ " if w < 80 else " VIEW ◀ ", "header")]
     for idx, (fkey, flbl) in enumerate(VIEW_FILTERS, start=1):
-        if idx > 1:
-            filter_segs.append(("  ", "normal"))
-        filter_segs.append((f"[{idx}] {flbl} ({filter_counts[fkey]})", "tab_active" if state.view_filter == fkey else "muted"))
-    return [_segments_line(segs), _segments_line(filter_segs), _divider(w)]
+        label = flbl if w >= 80 else short[fkey]
+        active = state.view_filter == fkey
+        txt = f"{idx} {label} {filter_counts[fkey]}"
+        filter_segs.append((f"[{txt}]" if active else f" {txt} ", "tab_active" if active else "muted"))
+    filter_segs.append((" ▶", "header"))
+    return [*lines, _segments_line(filter_segs), _divider(w)]
 
 
-def _empty_message(view_filter: str) -> str:
-    return {
-        "failed": "  ✓ No failed deployments right now.",
-        "awaiting": "  ✓ No releases awaiting manual deploy approval.",
-        "in_flight": "  ✓ No releases in flight — press 4 for full release history or t to tick.",
+def _empty_message(view_filter: str, counts: Mapping[str, int]) -> list[tuple[str, str]]:
+    head = {
+        "failed": "  ✓ No failed deployments.",
+        "awaiting": "  ✓ Nothing awaiting deploy approval.",
+        "in_flight": "  ✓ Nothing in flight.",
     }.get(view_filter, "  No tracked releases yet — merged lanes with deploy targets appear here.")
+    out = [(head, "muted")]
+    if view_filter != "all" and counts.get("total"):
+        extra = f", {counts['ci_only']} CI-only" if counts.get("ci_only") else ""
+        out.append((f"  ←/→ views · 4 history ({counts['total']}{extra}) · t poll", "muted"))
+    return out
 
 
 def _release_row(state: DeploymentsTuiState, rel: ReleaseRecord, is_sel: bool, w: int, now: float) -> RenderedLine:
@@ -518,7 +540,11 @@ def _release_row(state: DeploymentsTuiState, rel: ReleaseRecord, is_sel: bool, w
     age_s = _fmt_age(now - float(rel.updated_at or rel.created_at or now))
     detail = _one_line(rel.error_summary or rel.rollout_detail)
     mach_tag = f"@{rel.machine} " if rel.machine else ""
-    row_txt = f" {'▸' if is_sel else ' '} {mach_tag}{rel.repo_name[:18]:<18} {tag_label:<12} {rel.status[:20]:<20} {stage_s[:16]:<16}{fix_tag} {detail}"
+    status_s = _status_label(rel)
+    if w < 90:
+        row_txt = f" {'▸' if is_sel else ' '} {mach_tag}{rel.repo_name[:16]:<16} {tag_label[:10]:<10} {status_s[:19]:<19}{fix_tag}"
+    else:
+        row_txt = f" {'▸' if is_sel else ' '} {mach_tag}{rel.repo_name[:18]:<18} {tag_label:<12} {status_s[:20]:<20} {stage_s[:16]:<16}{fix_tag} {detail}"
     if age_s and len(row_txt) + len(age_s) + 2 <= w:
         row_txt = f"{row_txt}{' ' * (w - len(row_txt) - len(age_s) - 1)}{age_s}"
     return RenderedLine(clamp_text(row_txt, w), "selected" if is_sel else _release_style(rel.status))
@@ -530,7 +556,9 @@ def _render_release_list(state: DeploymentsTuiState, rows: Sequence[ReleaseRecor
     out = [_release_row(state, rel, start_idx + off == state.selected_index, w, now) for off, rel in enumerate(rows[start_idx : start_idx + max_rows])]
     hidden = len(rows) - max_rows
     if hidden > 0:
-        out.append(RenderedLine(clamp_text(f"   … {start_idx} above · {hidden - start_idx} below (j/k to move)", w), "muted"))
+        below = hidden - start_idx
+        bits = [b for b in (f"{start_idx} above" if start_idx else "", f"{below} below" if below else "") if b]
+        out.append(RenderedLine(clamp_text(f"   … {' · '.join(bits)} (j/k to move)", w), "muted"))
     return out
 
 
@@ -605,14 +633,29 @@ def _render_inspector(state: DeploymentsTuiState, sel: ReleaseRecord, w: int) ->
 
 
 def _render_events(state: DeploymentsTuiState, w: int, now: float) -> list[RenderedLine]:
-    rel_events = [ev for ev in reversed(state.recent_events) if str(ev.kind or "").startswith("release_")][:RECENT_EVENTS_LIMIT]
+    rel_events: list[EventRecord] = []
+    seen_txt: set[str] = set()
+    for ev in reversed(state.recent_events):
+        if not str(ev.kind or "").startswith("release_"):
+            continue
+        sig = str(summarize_event(ev)[0] or ev.kind)
+        if sig in seen_txt:
+            continue
+        seen_txt.add(sig)
+        rel_events.append(ev)
+        if len(rel_events) >= RECENT_EVENTS_LIMIT:
+            break
     if not rel_events:
         return []
     lines = [_divider(w), RenderedLine(clamp_text(f" RECENT DEPLOYMENT EVENTS ({len(rel_events)})", w), "header")]
     for ev in rel_events:
         age_s = _fmt_age(now - float(ev.created_at or now))
         ev_style = "error" if "failed" in ev.kind else ("accent" if "remediation" in ev.kind or "recovered" in ev.kind else "muted")
-        lines.append(RenderedLine(clamp_text(f"  {age_s:>4}  {summarize_event(ev)}", w), ev_style))
+        text, style = summarize_event(ev)
+        text = str(text or ev.kind).removeprefix("release ").strip()
+        if style not in ("error", "accent", "warn", "muted"):
+            style = ev_style
+        lines.append(RenderedLine(clamp_text(f"  {age_s:>5}  {text}", w), "error" if "failed" in ev.kind else style))
     return lines
 
 
@@ -638,7 +681,7 @@ def render_deployments_tui_frame(
 
     lines = _render_status_section(state, counts, w)
     if sel is None:
-        lines.append(RenderedLine(clamp_text(_empty_message(state.view_filter), w), "muted"))
+        lines.extend(RenderedLine(clamp_text(txt, w), style) for txt, style in _empty_message(state.view_filter, counts))
     else:
         lines.extend(_render_release_list(state, rows, body_h, w, now))
         lines.extend(_render_inspector(state, sel, w))
@@ -774,8 +817,8 @@ def handle_deployments_key(
             state.status_message = f"Deploying {sel.repo_name} ({sel.release_id})..."
             actions.add("action")
     elif k == "s":
-        if sel.status in RELEASE_SETTLED_STATUSES:
-            state.status_message = f"Release is already {sel.status}"
+        if is_release_settled(sel):
+            state.status_message = f"Release is already {_status_label(sel)}"
         elif _confirm(state, "skip", sel.release_id, "s"):
             state.pending_action = _release_action("skip", sel)
             state.status_message = f"Skipping {sel.repo_name} ({sel.release_id})..."

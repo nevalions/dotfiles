@@ -70,6 +70,8 @@ from .releases import (
     DEFAULT_APPROVAL_REMINDER_SECONDS,
     RELEASE_FAILED_STATUSES,
     RELEASE_SETTLED_STATUSES,
+    is_release_ci_only,
+    is_release_settled,
     ReleasesConfig,
     is_release_approval_stalled,
     is_release_needs_operator_decision,
@@ -295,12 +297,13 @@ def build_deployments_summary(
         "ci": 0,
         "deployed": 0,
         "skipped": 0,
+        "ci_only": 0,
         "remediating": 0,
         "stalled_approvals": 0,
     }
     for row in release_rows:
         st = str(row.get("status") or "")
-        if st not in RELEASE_SETTLED_STATUSES:
+        if not is_release_settled(row):
             counts["in_flight"] += 1
         if st in RELEASE_FAILED_STATUSES:
             counts["failed"] += 1
@@ -312,6 +315,8 @@ def build_deployments_summary(
             counts["deploying"] += 1
         elif st == "verifying_rollout":
             counts["verifying"] += 1
+        elif is_release_ci_only(row):
+            counts["ci_only"] += 1
         elif st in ("post_merge_ci", "ci_green"):
             counts["ci"] += 1
         elif st == "deployed":

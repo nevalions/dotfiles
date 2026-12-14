@@ -172,6 +172,7 @@ from .permissions_stats import infer_resolution_outcome, parse_permission_prompt
 from .releases import (
     RELEASE_FAILED_STATUSES,
     RELEASE_SETTLED_STATUSES,
+    is_release_settled,
     ReleaseWatcher,
     build_release_remediation_bead,
     classify_remediation_target,
@@ -9380,10 +9381,10 @@ class FactoryController:
             self._poll_fleet_master()
         try:
             has_active_release = any(
-                r.status not in RELEASE_SETTLED_STATUSES
+                not is_release_settled(r)
                 for r in self.ledger.list_releases(active_only=True)
             ) or any(
-                snap.ok and any(r.status not in RELEASE_SETTLED_STATUSES for r in snap.releases)
+                snap.ok and any(not is_release_settled(r) for r in snap.releases)
                 for snap in self._fleet_snapshots
             )
             if has_active_release:
@@ -9935,7 +9936,7 @@ class FactoryController:
         for snap in self._fleet_snapshots:
             if not snap.ok:
                 continue
-            releases.extend(r for r in snap.releases if r.status not in RELEASE_SETTLED_STATUSES)
+            releases.extend(r for r in snap.releases if not is_release_settled(r))
             lanes.extend(ln for ln in snap.lanes if is_lane_active(ln))
             events.extend(ev for ev in snap.recent_events if ev.kind == "release_remediation_spawned")
         failed = sum(1 for r in releases if r.status in RELEASE_FAILED_STATUSES)
@@ -9953,7 +9954,7 @@ class FactoryController:
         live = sum(
             1
             for r in releases
-            if r.status not in RELEASE_SETTLED_STATUSES
+            if not is_release_settled(r)
             and r.status not in RELEASE_FAILED_STATUSES
             and r.status != "await_deploy_approval"
         )
@@ -10979,13 +10980,13 @@ class FactoryController:
 
         active_rel_by_id: dict[str, ReleaseRecord] = {}
         for rel in self.ledger.list_releases(active_only=True):
-            if rel.status not in RELEASE_SETTLED_STATUSES:
+            if not is_release_settled(rel):
                 active_rel_by_id[rel.release_id] = rel
         for snap in self._fleet_snapshots:
             if not snap.ok:
                 continue
             for rel in snap.releases:
-                if rel.status not in RELEASE_SETTLED_STATUSES and rel.release_id not in active_rel_by_id:
+                if not is_release_settled(rel) and rel.release_id not in active_rel_by_id:
                     active_rel_by_id[rel.release_id] = rel
         if active_rel_by_id:
             try:
