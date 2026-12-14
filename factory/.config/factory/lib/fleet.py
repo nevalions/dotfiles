@@ -2570,7 +2570,9 @@ def _detect_dotfiles_packages(
         return [p for p in dict.fromkeys(candidates) if (repo_path / p).is_dir()]
 
     selected: list[str] = []
-    for pkg in (*CORE_DOTFILES_PACKAGES, *DEFAULT_DOTFILES_PACKAGES, "codex", "hermes"):
+    for pkg in (*CORE_DOTFILES_PACKAGES, *DEFAULT_DOTFILES_PACKAGES):
+        if pkg == "pi":
+            continue
         pkg_dir = repo_path / pkg
         if not pkg_dir.is_dir():
             continue
@@ -2864,7 +2866,7 @@ def _run_remote_sync_dotfiles(
                 'REPO="${DOTFILES_DIR:-$HOME/dotfiles}"; '
                 'if [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]; then '
                 'echo "dirty dotfiles worktree on remote host" >&2; exit 3; fi; '
-                'git -C "$REPO" pull --ff-only && '
+                'git -C "$REPO" pull --ff-only >&2 && '
                 'exec "$REPO/factory/.local/bin/factory-ctl" "$@"'
             ),
             "_",
@@ -2890,7 +2892,14 @@ def _run_remote_sync_dotfiles(
                 if isinstance(payload, dict):
                     return payload
             except ValueError:
-                pass
+                idx = boot_out.find("{")
+                if idx != -1:
+                    try:
+                        payload = json.loads(boot_out[idx:])
+                        if isinstance(payload, dict):
+                            return payload
+                    except ValueError:
+                        pass
         err_text = (boot_proc.stderr or boot_proc.stdout or err_text or f"bootstrap exited {boot_proc.returncode}").strip()
 
     return {
