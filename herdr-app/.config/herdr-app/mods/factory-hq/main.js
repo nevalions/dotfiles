@@ -3535,6 +3535,7 @@ export default class FactoryHq extends View {
             .when(Boolean(activeItem.lane_id), (el) => el.child(pill(activeItem.lane_id, t.muted)))
             .when(Boolean(activeItem.repo), (el) => el.child(pill(activeItem.repo, t.muted)))
             .when(Boolean(activeItem.lane_status), (el) => el.child(statusPill(t, c, activeItem.lane_status, { label: `${activeItem.lane_status}${activeItem.lane_stage ? ` · ${activeItem.lane_stage}` : ""}` })))
+            .when(Boolean(activeItem.stage_hold), (el) => el.child(pill("hold", c.warn)))
             .when(Boolean(activeItem.created_at), (el) => el.child(div().text_size(10).text_color(t.dim).child(ago(fmtAgo(activeItem.created_at)))))
             .child(div().flex_1())
             .when(Boolean(linkedSpace), (el) =>
@@ -3568,8 +3569,14 @@ export default class FactoryHq extends View {
               .border_color(t.border)
               .children(
                 bodyLines.map((ln) => {
-                  const isRec = /^recommended\s*:/i.test(ln.trim());
-                  return div().text_size(12).text_color(isRec ? c.ok : t.foreground).when(isRec, (e2) => e2.font_medium()).child(ln);
+                  const trimmed = ln.trim();
+                  const isRec = /^recommended\s*:/i.test(trimmed);
+                  const isWarn = /^(auto-deploy paused|hold|risk flags)\s*:/i.test(trimmed);
+                  return div()
+                    .text_size(12)
+                    .text_color(isRec ? c.ok : isWarn ? c.warn : t.foreground)
+                    .when(isRec || isWarn, (e2) => e2.font_medium())
+                    .child(ln);
                 }),
               ),
           ),

@@ -1551,7 +1551,13 @@ def render_decision_modal(state: HqTuiState, width: int, height: int) -> list[Re
     body_budget = max(1, h - len(header_lines) - len(bottom_lines))
     wrapped_body: list[RenderedLine] = []
     for raw_ln in (state.decision_body or "(no additional alert details)").splitlines():
-        style = "accent" if raw_ln.strip().lower().startswith("recommended:") else "detail"
+        low_ln = raw_ln.strip().lower()
+        if low_ln.startswith("recommended:"):
+            style = "accent"
+        elif low_ln.startswith(("auto-deploy paused:", "hold:", "risk flags:")):
+            style = "warn"
+        else:
+            style = "detail"
         for wl in wrap_lines(raw_ln, max(10, w - 4)):
             wrapped_body.append(RenderedLine(clamp_text(f"   {wl}", w), style))
     max_scroll = max(0, len(wrapped_body) - body_budget)
@@ -1566,7 +1572,13 @@ def render_decision_modal(state: HqTuiState, width: int, height: int) -> list[Re
 def pending_decisions_list(state: HqTuiState) -> list[dict[str, Any]]:
     if state.remote_decisions is not None:
         return list(state.remote_decisions)
-    return build_pending_decisions(alerts=state.open_alerts, lanes=state.lanes, releases=state.releases)
+    rel_cfg = state.config_snapshot.get("releases") if isinstance(state.config_snapshot, dict) else None
+    return build_pending_decisions(
+        alerts=state.open_alerts,
+        lanes=state.lanes,
+        releases=state.releases,
+        releases_cfg=rel_cfg,
+    )
 
 
 def recent_decisions_list(state: HqTuiState) -> list[dict[str, Any]]:

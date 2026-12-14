@@ -930,6 +930,98 @@ class HqTuiReadOnlyTests(unittest.TestCase):
                 self.assertIs(call.kwargs["sync_tokens"], False)
             self.assertEqual(ledger.list_lanes(active_only=False), [])
 
+    def test_release_decision_surfaces_hold_and_auto_deploy_pause_reason(self) -> None:
+        from lib.hq_snapshot import build_pending_decisions
+        from lib.releases import ReleasesConfig
+
+        held_rel = ReleaseRecord(
+            release_id="archlinux:government-tenders-7945142d",
+            lane_id="gt-1",
+            issue_id="gt-1",
+            repo_root="/tmp/gt",
+            repo_name="government-tenders",
+            repo_slug="me/government-tenders",
+            base_branch="main",
+            commit_sha="7945142d9d7f",
+            pr_number=None,
+            pr_url=None,
+            tag="7945142",
+            status="await_deploy_approval",
+            ci_state="success",
+            ci_checks={},
+            failed_checks=[],
+            risk_flags=[],
+            stages=[{"name": "government-tenders-bay", "cluster": "bay", "env": "prod", "hold": True}],
+            current_stage_idx=0,
+            deploy_mode="manual",
+            deploy_pid=None,
+            deploy_log_path=None,
+            kube_pr_number=None,
+            kube_pr_url=None,
+            kube_merge_sha=None,
+            previous_pins={},
+            rollback_cmd=None,
+            rollout_detail=None,
+            last_notified_key=None,
+            error_summary=None,
+            created_at=NOW - 200,
+            updated_at=NOW - 50,
+            completed_at=None,
+            machine="archlinux",
+        )
+
+        decs_hold = build_pending_decisions(
+            alerts=[],
+            lanes=[],
+            releases=[held_rel],
+            releases_cfg=ReleasesConfig(auto_deploy_dev=True, auto_deploy_prod=True, bypass_risk_gates=False),
+        )
+        self.assertEqual(len(decs_hold), 1)
+        self.assertTrue(decs_hold[0]["stage_hold"])
+        self.assertEqual(decs_hold[0]["auto_deploy_reason"], "stage_on_hold")
+        self.assertIn("Hold: true (stage held in kube-lvl47 auto-deploy.yaml)", decs_hold[0]["body"])
+        self.assertIn("Auto-deploy paused: stage_on_hold", decs_hold[0]["body"])
+
+        decs_bypass = build_pending_decisions(
+            alerts=[],
+            lanes=[],
+            releases=[held_rel],
+            releases_cfg=ReleasesConfig(auto_deploy_dev=True, auto_deploy_prod=True, bypass_risk_gates=True),
+        )
+        self.assertEqual(decs_bypass[0]["auto_deploy_reason"], "auto_deploy_prod")
+        self.assertIn("Auto-deploy: eligible (auto_deploy_prod; pending next watcher tick)", decs_bypass[0]["body"])
+
+        risky_rel = ReleaseRecord(
+            **{
+                **held_rel.to_dict(),
+                "release_id": "demo-risky",
+                "repo_name": "demo",
+                "risk_flags": ["db-migration"],
+                "stages": [{"name": "prod-bay", "cluster": "bay", "env": "prod", "hold": False}],
+            }
+        )
+        snap = build_hq_snapshot(
+            beads_snapshot={"issues": [], "status_counts": {}, "errors": {}},
+            lanes=[],
+            releases=[risky_rel],
+            events=[],
+            alerts=[],
+            stats_report=None,
+            config_summary={
+                "releases": {
+                    "auto_deploy_dev": True,
+                    "auto_deploy_prod": True,
+                    "bypass_risk_gates": False,
+                }
+            },
+            now=NOW,
+        )
+        self.assertEqual(len(snap["decisions"]), 1)
+        self.assertFalse(snap["decisions"][0]["stage_hold"])
+        self.assertEqual(snap["decisions"][0]["auto_deploy_reason"], "high_risk_flags:db-migration")
+        self.assertIn("Auto-deploy paused: high_risk_flags:db-migration", snap["decisions"][0]["body"])
+        self.assertNotIn("Hold: true", snap["decisions"][0]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

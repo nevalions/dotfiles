@@ -39,7 +39,7 @@ from .hq_tui import (
 )
 from .ledger import AlertRecord, EventRecord, FactoryLedger, LaneRecord, ReleaseRecord
 from .progress import ProgressSnapshot, _fmt_age, resolve_lane_progress
-from .releases import is_release_needs_operator_decision
+from .releases import ReleasesConfig, is_release_needs_operator_decision, load_releases_config
 
 DECISIONS_EVENT_WINDOW_SECONDS = 7 * 86400
 DECISIONS_EVENT_LIMIT = 40
@@ -62,6 +62,7 @@ class DecisionsTuiState:
     hq_machine: str = ""
     remote_decisions: list[dict[str, Any]] | None = None
     remote_recent_decisions: list[dict[str, Any]] | None = None
+    releases_config: ReleasesConfig | None = None
 
     selected_index: int = 0
     scroll: int = 0
@@ -90,7 +91,12 @@ def pending_decisions(state: DecisionsTuiState) -> list[dict[str, Any]]:
     raw = (
         list(state.remote_decisions)
         if state.remote_decisions is not None
-        else build_pending_decisions(alerts=state.open_alerts, lanes=state.lanes, releases=state.releases)
+        else build_pending_decisions(
+            alerts=state.open_alerts,
+            lanes=state.lanes,
+            releases=state.releases,
+            releases_cfg=state.releases_config,
+        )
     )
     if not state.recently_handled_targets:
         return raw
@@ -248,7 +254,13 @@ def _render_composer(state: DecisionsTuiState, width: int, height: int) -> list[
     budget = max(1, h - len(header) - len(bottom))
     wrapped: list[RenderedLine] = []
     for raw_ln in (state.composer_body or "(no details)").splitlines():
-        style = "accent" if raw_ln.strip().lower().startswith("recommended:") else "detail"
+        low_ln = raw_ln.strip().lower()
+        if low_ln.startswith("recommended:"):
+            style = "accent"
+        elif low_ln.startswith(("auto-deploy paused:", "hold:", "risk flags:")):
+            style = "warn"
+        else:
+            style = "detail"
         for wl in wrap_lines(raw_ln, max(10, w - 2)):
             wrapped.append(RenderedLine(clamp_text(f" {wl}", w), style))
     max_scroll = max(0, len(wrapped) - budget)
@@ -385,7 +397,13 @@ def render_decisions_tui_frame(
             for wl in wrap_lines(str(sel.get("title") or ""), max(10, w - 2)):
                 lines.append(RenderedLine(clamp_text(f"  {wl}", w), "accent"))
             for raw_ln in str(sel.get("body") or "(no details)").splitlines():
-                style = "accent" if raw_ln.strip().lower().startswith("recommended:") else "detail"
+                low_ln = raw_ln.strip().lower()
+                if low_ln.startswith("recommended:"):
+                    style = "accent"
+                elif low_ln.startswith(("auto-deploy paused:", "hold:", "risk flags:")):
+                    style = "warn"
+                else:
+                    style = "detail"
                 for wl in wrap_lines(raw_ln, max(10, w - 2)):
                     lines.append(RenderedLine(clamp_text(f"  {wl}", w), style))
             sel_opts = sel.get("options") or []
@@ -805,6 +823,7 @@ def run_decisions_tui(
                             state.ceo_blocked = ceo_blocked
                             state.ceo_detail = ceo_detail
                             state.fleet_hosts = fleet_hosts
+                            state.releases_config = load_releases_config()
                             state.max_lanes = resolve_fleet_max_lanes(
                                 base_max_lanes,
                                 fleet_snaps,

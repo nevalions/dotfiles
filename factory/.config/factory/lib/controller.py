@@ -9854,6 +9854,7 @@ class FactoryController:
             alerts=all_alerts,
             lanes=all_lanes,
             releases=all_releases,
+            releases_cfg=self.releases._get_releases_config(),
             semantic_dedupe_fn=sem_fn,
             decision_readiness_fn=ready_fn,
         )

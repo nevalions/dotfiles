@@ -1264,3 +1264,52 @@ test("factory-hq renders physical permission status separately from decisions an
   assert.match(statsOut, /repos\.kube-lvl47\.allow/);
   assert.match(statsOut, /command\(docker compose up\)/);
 });
+
+test("decisions tab displays stage hold pill and auto-deploy pause reason for held releases", async () => {
+  const heldSnap = {
+    ...SNAPSHOT,
+    decisions: [
+      {
+        target: "archlinux:government-tenders-7945142d",
+        kind: "release",
+        alert_id: null,
+        release_id: "archlinux:government-tenders-7945142d",
+        lane_id: null,
+        machine: "archlinux",
+        issue_id: "",
+        repo: "government-tenders",
+        source: "await_deploy_approval",
+        target_agent: "deploy",
+        lane_status: "await_deploy_approval",
+        lane_stage: "government-tenders-bay",
+        stage_hold: true,
+        auto_deploy_reason: "stage_on_hold",
+        title: "Deploy government-tenders 7945142 → government-tenders-bay",
+        body: [
+          "Decision: Approve manual deployment of government-tenders 7945142 to government-tenders-bay?",
+          "Commit: 7945142d9d7f (main)",
+          "CI: success",
+          "Hold: true (stage held in kube-lvl47 auto-deploy.yaml)",
+          "Auto-deploy paused: stage_on_hold (hold: true in auto-deploy.yaml; bypass_risk_gates is OFF)",
+          "Options:",
+          "1) (Recommended) Deploy 7945142 to government-tenders-bay",
+          "2) Skip release 7945142",
+          "Recommended: Option 1",
+        ].join("\n"),
+        options: [
+          { key: "1", label: "(Recommended) Deploy 7945142 to government-tenders-bay" },
+          { key: "2", label: "Skip release 7945142" },
+        ],
+        recommended: "Option 1",
+        recommended_key: "1",
+        created_at: NOW - 45,
+      },
+    ],
+  };
+
+  const { view, cx } = await boot(heldSnap, { props: { tab: "decisions" } });
+  const decOut = text(view.render(cx)[ELEMENT]);
+  assert.match(decOut, /hold/);
+  assert.match(decOut, /Hold: true \(stage held in kube-lvl47 auto-deploy\.yaml\)/);
+  assert.match(decOut, /Auto-deploy paused: stage_on_hold/);
+});

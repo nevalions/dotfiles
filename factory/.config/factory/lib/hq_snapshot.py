@@ -66,7 +66,7 @@ from .proactive import (
     effective_worker_work_lanes,
 )
 from .progress import ProgressSnapshot, resolve_lane_progress
-from .releases import ReleasesConfig, is_release_needs_operator_decision
+from .releases import ReleasesConfig, is_release_needs_operator_decision, should_auto_deploy_stage
 
 SCHEMA_VERSION = 1
 EVENT_FEED_WINDOW_SECONDS = 7 * 86400
@@ -171,11 +171,38 @@ def _alert_decision_richness(source: str, has_options: bool) -> int:
     return 2
 
 
+def _coerce_releases_config(
+    releases_cfg: ReleasesConfig | Mapping[str, Any] | None,
+) -> ReleasesConfig | None:
+    if isinstance(releases_cfg, ReleasesConfig):
+        return releases_cfg
+    if isinstance(releases_cfg, Mapping):
+        return ReleasesConfig(
+            auto_deploy_dev=bool(releases_cfg.get("auto_deploy_dev", False)),
+            auto_deploy_prod=bool(releases_cfg.get("auto_deploy_prod", False)),
+            bypass_risk_gates=bool(releases_cfg.get("bypass_risk_gates", False)),
+        )
+    return None
+
+
+def _format_auto_deploy_pause_reason(reason: str) -> str:
+    if reason == "stage_on_hold":
+        return "stage_on_hold (hold: true in auto-deploy.yaml; bypass_risk_gates is OFF)"
+    if reason.startswith("high_risk_flags:"):
+        return f"{reason} (bypass_risk_gates is OFF)"
+    if reason == "auto_deploy_dev_disabled":
+        return "auto_deploy_dev_disabled (dev auto-deploy is OFF in HQ Config)"
+    if reason == "auto_deploy_prod_disabled":
+        return "auto_deploy_prod_disabled (prod auto-deploy is OFF in HQ Config)"
+    return reason
+
+
 def build_pending_decisions(
     *,
     alerts: Sequence[AlertRecord],
     lanes: Sequence[LaneRecord],
     releases: Sequence[ReleaseRecord] = (),
+    releases_cfg: ReleasesConfig | Mapping[str, Any] | None = None,
     closed_issues: Mapping[str, str] | None = None,
     include_unverified_timeouts: bool = False,
     semantic_dedupe_fn: Callable[..., Mapping[str, Any]] | None = None,
@@ -405,11 +432,22 @@ def build_pending_decisions(
         if prev is None or float(rel.updated_at or rel.created_at or 0.0) > float(prev.updated_at or prev.created_at or 0.0):
             latest_release_by_repo[rkey] = rel
 
+    eff_rel_cfg = _coerce_releases_config(releases_cfg)
     for rel in latest_release_by_repo.values():
         stage = rel.current_stage
         stage_name = str((stage or {}).get("name") or (stage or {}).get("overlay") or "prod").strip()
         tag_label = (rel.tag or rel.commit_sha[:10] or rel.release_id).strip()
         is_failed = rel.status == "deploy_failed"
+        stage_hold = bool((stage or {}).get("hold"))
+        auto_deploy_reason: str | None = None
+        auto_deploy_note = ""
+        if not is_failed and stage is not None and eff_rel_cfg is not None:
+            eligible, reason = should_auto_deploy_stage(rel, stage, eff_rel_cfg)
+            auto_deploy_reason = reason
+            if eligible:
+                auto_deploy_note = f"Auto-deploy: eligible ({reason}; pending next watcher tick)"
+            else:
+                auto_deploy_note = f"Auto-deploy paused: {_format_auto_deploy_pause_reason(reason)}"
         risk_str = ", ".join(rel.risk_flags) if rel.risk_flags else ""
         rec_prefix = "" if (rel.risk_flags or is_failed) else "(Recommended) "
         opt1_label = (
@@ -433,6 +471,10 @@ def build_pending_decisions(
             body_lines.append(f"Detail: {rel.rollout_detail}")
         if risk_str:
             body_lines.append(f"Risk flags: {risk_str}")
+        if stage_hold:
+            body_lines.append("Hold: true (stage held in kube-lvl47 auto-deploy.yaml)")
+        if auto_deploy_note:
+            body_lines.append(auto_deploy_note)
         body_lines.append("Options:")
         body_lines.append(f"1) {opt1_label}")
         body_lines.append(f"2) {opt2_label}")
@@ -453,6 +495,8 @@ def build_pending_decisions(
                 "target_agent": "deploy",
                 "lane_status": rel.status,
                 "lane_stage": stage_name,
+                "stage_hold": stage_hold,
+                "auto_deploy_reason": auto_deploy_reason,
                 "title": (
                     f"Retry deploy {rel.repo_name} {tag_label} → {stage_name}"
                     if is_failed
@@ -887,10 +931,12 @@ def build_hq_snapshot(
         releases=releases,
     )
 
+    rel_cfg_raw = config_summary.get("releases") if isinstance(config_summary, Mapping) else None
     decisions_rows = build_pending_decisions(
         alerts=alerts,
         lanes=lanes,
         releases=releases,
+        releases_cfg=rel_cfg_raw,
         closed_issues=beads_snapshot.get("closed_issues"),
     )
     recent_decisions_rows = build_recent_decisions(dec_events)
