@@ -142,6 +142,24 @@ class DeploymentsTuiTests(unittest.TestCase):
         handle_deployments_key(state, "j")
         self.assertEqual(state.status_message, "")
 
+    def test_left_right_arrows_cycle_view_filter(self) -> None:
+        import curses
+
+        state = _state(_rel("alpha-1", "await_deploy_approval"))
+        handle_deployments_key(state, curses.KEY_RIGHT)
+        self.assertEqual(state.view_filter, "failed")
+        handle_deployments_key(state, "KEY_RIGHT")
+        self.assertEqual(state.view_filter, "awaiting")
+        handle_deployments_key(state, curses.KEY_LEFT)
+        handle_deployments_key(state, curses.KEY_LEFT)
+        self.assertEqual(state.view_filter, "in_flight")
+        handle_deployments_key(state, curses.KEY_LEFT)
+        self.assertEqual(state.view_filter, "all")
+        handle_deployments_key(state, "f")
+        handle_deployments_key(state, curses.KEY_RIGHT)
+        self.assertEqual(state.view_filter, "all")
+        self.assertEqual(state.fix_target_idx, 1)
+
     def test_settled_log_tail_read_lazily_once_not_every_frame(self) -> None:
         state = _state(_rel("alpha-1", "deployed", deploy_log_path="/tmp/does-not-matter.log"))
         state.view_filter = "all"

@@ -27,7 +27,7 @@ const FILTERS = [
 ];
 const KEY_HINTS = [
   ["j/k", "select"],
-  ["1-4", "filter"],
+  ["←/→ 1-4", "filter"],
   ["d", "deploy"],
   ["s", "skip"],
   ["c", "recheck"],
@@ -444,6 +444,11 @@ export default class FactoryDeployments extends View {
     this.selectRelease(list[Math.max(0, Math.min(list.length - 1, idx + delta))], cx);
   }
 
+  cycleFilter(delta, cx) {
+    const idx = Math.max(0, FILTERS.findIndex((f) => f.id === this.filter));
+    this.setFilter(FILTERS[(idx + delta + FILTERS.length) % FILTERS.length].id, cx);
+  }
+
   setFilter(id, cx) {
     this.filter = id;
     this.pending = null;
@@ -465,6 +470,7 @@ export default class FactoryDeployments extends View {
     if (key === "r") this.refresh(cx, { fresh: true });
     else if (key === "t") this.tick(cx);
     else if (["1", "2", "3", "4"].includes(key)) this.setFilter(FILTERS[Number(key) - 1].id, cx);
+    else if (key === "right" || key === "left" || key === "l" || key === "h" || key === "tab") this.cycleFilter(key === "left" || key === "h" ? -1 : 1, cx);
     else if (key === "j" || key === "down") this.moveSelection(1, cx);
     else if (key === "k" || key === "up") this.moveSelection(-1, cx);
     else if (key === "d" && r && DEPLOYABLE.has(r.status)) this.deployRelease(r, cx);

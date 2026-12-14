@@ -1620,6 +1620,15 @@ test("factory-deployments keyboard flow: filters, selection, confirmed deploy, n
   await h.settle();
   assert.deepEqual(h.sink.execs[0].args, ["--on", "bay-claw", "config", "releases", "--prod", "true", "--json"]);
 
+  // Left/right arrows cycle filters (wrapping).
+  key("right");
+  assert.equal(view.filter, "failed");
+  key("left");
+  key("left");
+  assert.equal(view.filter, "all");
+  key("right");
+  assert.equal(view.filter, "in_flight");
+
   // Filter "awaiting" (3) then "failed" with nothing matching hides the inspector instead of showing a stale release.
   key("3");
   out = text(view.render(h.cx)[ELEMENT]);

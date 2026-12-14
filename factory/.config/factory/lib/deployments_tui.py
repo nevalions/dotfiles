@@ -454,8 +454,8 @@ def _render_footer(state: DeploymentsTuiState, w: int) -> RenderedLine:
     if state.status_message:
         return RenderedLine(clamp_text(state.status_message, w), "accent")
     if w >= 100:
-        return RenderedLine(clamp_text("f/Ent:spawn fix  d:deploy  c:recheck  s:skip  A:auto-fix  1-4/v:filter  t:tick  j/k  PgUp/PgDn  r:ref  q:quit", w), "muted")
-    return RenderedLine(clamp_text("f:fix d:dep c:rechk s:skip A:auto 1-4:filt r:ref q:quit", w), "muted")
+        return RenderedLine(clamp_text("f/Ent:spawn fix  d:deploy  c:recheck  s:skip  A:auto-fix  ←/→ 1-4:filter  t:tick  j/k  PgUp/PgDn  r:ref  q:quit", w), "muted")
+    return RenderedLine(clamp_text("f:fix d:dep c:rechk s:skip A:auto ←/→:filt r:ref q:quit", w), "muted")
 
 
 def _toggle_seg(label: str, on: bool, on_style: str = "accent") -> tuple[str, str]:
@@ -748,9 +748,9 @@ def handle_deployments_key(
         state.scroll = max(0, state.scroll - step)
     elif k in ("1", "2", "3", "4"):
         _set_filter(state, int(k) - 1)
-    elif k == "v":
+    elif k in ("v", "KEY_RIGHT", "l", "\t", "KEY_LEFT", "h", "KEY_BTAB"):
         cur_idx = next((i for i, (fk, _) in enumerate(VIEW_FILTERS) if fk == state.view_filter), 0)
-        _set_filter(state, cur_idx + 1)
+        _set_filter(state, cur_idx + (-1 if k in ("KEY_LEFT", "h", "KEY_BTAB") else 1))
     elif k == "t":
         state.pending_action = {"kind": "tick"}
         state.status_message = "Running release poll tick..."
