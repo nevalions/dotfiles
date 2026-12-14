@@ -200,6 +200,7 @@ class BuildHqSnapshotTests(unittest.TestCase):
         from lib.hq_snapshot import build_config_snapshot
         from lib.kube_watch import KubeWatchConfig
         from lib.proactive import ProactiveConfig
+        from lib.releases import ReleasesConfig
 
         pcfg = ProactiveConfig(
             enabled=True,
@@ -215,10 +216,12 @@ class BuildHqSnapshotTests(unittest.TestCase):
         )
         fcfg = FleetConfig(role="master", host_name="bay-claw", machines=("archlinux", "asus-nix"), max_lanes=2)
         kw = KubeWatchConfig(enabled=True, paused=False, mode="propose_and_renovate", watch_cves=True)
+        rcfg = ReleasesConfig(auto_deploy_dev=True, auto_deploy_prod=False, bypass_risk_gates=False)
         cfg_snap = build_config_snapshot(
             proactive_cfg=pcfg,
             fleet_cfg=fcfg,
             kube_watch_cfg=kw,
+            releases_cfg=rcfg,
             gates={"intake": True, "escalation": False},
             fleet_hosts=[{"machine": "archlinux", "role": "worker", "ok": True, "state": "connected", "active_lanes": 1, "held_lanes": 2, "max_lanes": 4, "max_held_lanes": 4}],
         )
@@ -234,6 +237,10 @@ class BuildHqSnapshotTests(unittest.TestCase):
         self.assertEqual(hosts["asus-nix"]["online"], False)
         self.assertEqual(hosts["asus-nix"]["auto_lanes"], 1)
         self.assertEqual(snap["config"]["kube_watch"]["mode"], "propose_and_renovate")
+        self.assertEqual(
+            snap["config"]["releases"],
+            {"auto_deploy_dev": True, "auto_deploy_prod": False, "bypass_risk_gates": False},
+        )
         self.assertTrue(snap["config"]["gates"]["intake"])
 
     def test_kpis_aggregate_lanes_beads_tokens_and_alerts(self) -> None:

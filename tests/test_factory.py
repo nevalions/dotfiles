@@ -2893,7 +2893,7 @@ class TestHqTui(unittest.TestCase):
                 )
 
     def test_repos_tab_render_and_key_actions(self) -> None:
-        from lib.hq_tui import hydrate_state_from_hq_snapshot
+        from lib.hq_tui import config_items_list, hydrate_state_from_hq_snapshot
         from lib.proactive import ProactiveConfig
 
         state = self._sample_state()
@@ -2951,7 +2951,7 @@ class TestHqTui(unittest.TestCase):
         self.assertIsNotNone(state.remote_autospawn_repos)
 
     def test_config_tab_render_and_key_actions(self) -> None:
-        from lib.hq_tui import hydrate_state_from_hq_snapshot
+        from lib.hq_tui import config_items_list, hydrate_state_from_hq_snapshot
 
         state = self._sample_state()
         hydrate_state_from_hq_snapshot(
@@ -2973,6 +2973,7 @@ class TestHqTui(unittest.TestCase):
                     },
                     "fleet": {"auto_discover_hc": False, "poll_timeout_s": 25.0},
                     "kube_watch": {"enabled": True, "paused": False, "mode": "propose_and_renovate", "watch_alerts": True, "watch_renovate": True, "watch_cves": True, "auto_close_resolved_alerts": False},
+                    "releases": {"auto_deploy_dev": True, "auto_deploy_prod": False, "bypass_risk_gates": False},
                     "gates": {"intake": True},
                     "hosts": [
                         {"host": "bay-claw", "role": "master", "is_local": True, "online": True, "max_lanes": 2, "max_held_lanes": 2, "max_held_lanes_override": None, "auto_lanes": 2, "auto_lanes_override": 2, "work_lanes": 1, "work_lanes_override": 1},
@@ -2984,9 +2985,11 @@ class TestHqTui(unittest.TestCase):
         )
         _quit, _actions = handle_key(state, "9")
         self.assertEqual(state.active_tab, "config")
-        frame_text = "\n".join(line.text for line in render_hq_tui_frame(state, 112, 26, tz=timezone.utc))
+        frame_text = "\n".join(line.text for line in render_hq_tui_frame(state, 112, 32, tz=timezone.utc))
         self.assertIn(" 9 Config ", frame_text)
         self.assertIn("Autospawn work", frame_text)
+        self.assertIn("Auto-deploy Dev", frame_text)
+        self.assertIn("Auto-deploy Prod", frame_text)
         self.assertIn("bay-claw: Total lanes", frame_text)
 
         # Navigate to Autospawn work (index 2) and toggle it off.
@@ -2995,6 +2998,14 @@ class TestHqTui(unittest.TestCase):
         _quit, actions = handle_key(state, " ")
         self.assertIn("config_action", actions)
         self.assertEqual(state.pending_config_action, ["proactive", "--auto-spawn-work", "false"])
+
+        # Navigate to Auto-deploy Prod row and toggle it on.
+        items = config_items_list(state)
+        prod_idx = next(i for i, it in enumerate(items) if it.get("label") == "Auto-deploy Prod")
+        state.config_selected = prod_idx
+        _quit, actions = handle_key(state, " ")
+        self.assertIn("config_action", actions)
+        self.assertEqual(state.pending_config_action, ["releases", "--prod", "true"])
 
     def test_graphs_tab_navigation_window_and_scroll(self) -> None:
         state = self._sample_state()
@@ -7826,6 +7837,207 @@ apps:
             assert rel is not None
             self.assertEqual(rel.status, "post_merge_ci")
             self.assertEqual(rel.deploy_mode, "manual")
+
+    def test_releases_config_auto_deploy_dev_prod_and_risk_gates(self) -> None:
+        from lib.releases import (
+            ReleaseWatcher,
+            ReleasesConfig,
+            classify_stage_environment,
+            load_releases_config,
+            save_releases_config,
+            should_auto_deploy_stage,
+        )
+
+        self.assertEqual(classify_stage_environment({"name": "dev-bay", "overlay": "app/overlays/dev"}), "dev")
+        self.assertEqual(classify_stage_environment({"name": "staging-bay", "overlay": "app/overlays/staging"}), "dev")
+        self.assertEqual(classify_stage_environment({"name": "prod-bay", "overlay": "app/overlays/prod"}), "prod")
+        self.assertEqual(classify_stage_environment({"name": "lensignal-bay", "overlay": "news/overlays/lensignal"}), "prod")
+        self.assertEqual(classify_stage_environment({"name": "custom", "overlay": "app/overlays/prod", "env": "dev"}), "dev")
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-autodeploy-") as td:
+            base = Path(td)
+            rel_cfg_path = base / "releases.json"
+            self.assertEqual(load_releases_config(config_path=rel_cfg_path, env={}), ReleasesConfig())
+            save_releases_config(
+                ReleasesConfig(auto_deploy_dev=True, auto_deploy_prod=False, bypass_risk_gates=False),
+                config_path=rel_cfg_path,
+            )
+            loaded = load_releases_config(config_path=rel_cfg_path, env={})
+            self.assertTrue(loaded.auto_deploy_dev)
+            self.assertFalse(loaded.auto_deploy_prod)
+            self.assertFalse(loaded.bypass_risk_gates)
+            env_over = load_releases_config(
+                config_path=rel_cfg_path,
+                env={"FACTORY_AUTO_DEPLOY_PROD": "1", "FACTORY_AUTO_DEPLOY_BYPASS_RISK": "true"},
+            )
+            self.assertTrue(env_over.auto_deploy_prod)
+            self.assertTrue(env_over.bypass_risk_gates)
+
+            _, repo, sha = self._init_repo(base, name="demo-auto", with_ci=True)
+            kube_repo = self._make_kube_repo(
+                base,
+                overlays={
+                    "demo-auto/overlays/dev": "images:\n  - name: demo-auto\n    newTag: v0.1.0\n",
+                    "demo-auto/overlays/prod": "images:\n  - name: demo-auto\n    newTag: v0.1.0\n",
+                },
+            )
+            targets_cfg = base / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "kube_repo": str(kube_repo),
+                        "targets": {
+                            "demo-auto": {
+                                "tag_strategy": "release_tag",
+                                "stages": [
+                                    {
+                                        "name": "dev-bay",
+                                        "overlay": "demo-auto/overlays/dev",
+                                        "cluster": "bay",
+                                        "kustomization": "demo-auto-dev",
+                                        "namespace": "demo-auto-dev",
+                                        "images": ["demo-auto"],
+                                    },
+                                    {
+                                        "name": "prod-bay",
+                                        "overlay": "demo-auto/overlays/prod",
+                                        "cluster": "bay",
+                                        "kustomization": "demo-auto-prod",
+                                        "namespace": "demo-auto-prod",
+                                        "images": ["demo-auto"],
+                                    },
+                                ],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            herdr = FakeHerdr()
+            launched: list[tuple[str, str]] = []
+
+            def fake_launcher(rel_obj, stage_obj, _krepo, log_path):
+                launched.append((rel_obj.release_id, str(stage_obj["name"])))
+                log_path.write_text("PR #77: https://git.example/kube/pulls/77\nmerged as " + "1" * 40 + " on master\n", encoding="utf-8")
+                Path(str(log_path) + ".exit").write_text("0\n", encoding="utf-8")
+                return 0
+
+            # With dev=True, prod=False: entering stage 0 (dev) auto-deploys; entering stage 1 (prod) awaits approval.
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                config_path=targets_cfg,
+                releases_config_path=rel_cfg_path,
+                kube_repo_override=kube_repo,
+                deploy_launcher=fake_launcher,
+                poll_interval=0.0,
+            )
+            dev_stage = {
+                "name": "dev-bay",
+                "overlay": "demo-auto/overlays/dev",
+                "cluster": "bay",
+                "kustomization": "demo-auto-dev",
+                "namespace": "demo-auto-dev",
+                "images": ["demo-auto"],
+            }
+            prod_stage = {
+                "name": "prod-bay",
+                "overlay": "demo-auto/overlays/prod",
+                "cluster": "bay",
+                "kustomization": "demo-auto-prod",
+                "namespace": "demo-auto-prod",
+                "images": ["demo-auto"],
+            }
+            rel = ledger.create_release(
+                release_id="demo-auto-r1",
+                repo_root=str(repo),
+                repo_name="demo-auto",
+                commit_sha=sha,
+                tag="v0.2.0",
+                status="post_merge_ci",
+                ci_state="success",
+                risk_flags=["image-deps"],
+                stages=[dev_stage, prod_stage],
+                deploy_mode="manual",
+            )
+            after_dev_enter = watcher._enter_stage(rel, 0)
+            self.assertEqual(after_dev_enter.status, "deploying")
+            self.assertEqual(after_dev_enter.deploy_mode, "auto_factory")
+            self.assertEqual(launched, [("demo-auto-r1", "dev-bay")])
+            self.assertFalse(
+                any(c[0] == "notification_show" and "Deploy ready:" in str(c[1][0]) for c in herdr.calls)
+            )
+
+            # Entering prod stage while prod=False pauses in await_deploy_approval and notifies operator.
+            after_prod_enter = watcher._enter_stage(after_dev_enter, 1)
+            self.assertEqual(after_prod_enter.status, "await_deploy_approval")
+            self.assertEqual(after_prod_enter.deploy_mode, "manual")
+            self.assertTrue(
+                any(c[0] == "notification_show" and "Deploy ready:" in str(c[1][0]) for c in herdr.calls)
+            )
+
+            # Flipping prod=True in releases.json causes tick_all() to auto-deploy the waiting prod release!
+            save_releases_config(
+                ReleasesConfig(auto_deploy_dev=True, auto_deploy_prod=True, bypass_risk_gates=False),
+                config_path=rel_cfg_path,
+            )
+            watcher.tick_all(force=True)
+            refreshed = ledger.get_release("demo-auto-r1")
+            assert refreshed is not None
+            self.assertEqual(refreshed.status, "deploying")
+            self.assertEqual(refreshed.deploy_mode, "auto_factory")
+            self.assertEqual(launched[-1], ("demo-auto-r1", "prod-bay"))
+
+            # High-risk flag (db-migration) or hold=True pauses auto-deploy unless bypass_risk_gates=True.
+            risky_rel = ledger.create_release(
+                release_id="demo-auto-risky",
+                repo_root=str(repo),
+                repo_name="demo-auto",
+                commit_sha="9" * 40,
+                tag="v0.2.1",
+                status="await_deploy_approval",
+                ci_state="success",
+                risk_flags=["db-migration"],
+                stages=[prod_stage],
+                deploy_mode="manual",
+            )
+            ok_risk, reason_risk = should_auto_deploy_stage(
+                risky_rel,
+                prod_stage,
+                ReleasesConfig(auto_deploy_dev=True, auto_deploy_prod=True, bypass_risk_gates=False),
+            )
+            self.assertFalse(ok_risk)
+            self.assertEqual(reason_risk, "high_risk_flags:db-migration")
+
+            held_stage = {**prod_stage, "hold": True}
+            ok_hold, reason_hold = should_auto_deploy_stage(
+                rel,
+                held_stage,
+                ReleasesConfig(auto_deploy_dev=True, auto_deploy_prod=True, bypass_risk_gates=False),
+            )
+            self.assertFalse(ok_hold)
+            self.assertEqual(reason_hold, "stage_on_hold")
+
+            ok_bypass_risk, _ = should_auto_deploy_stage(
+                risky_rel,
+                held_stage,
+                ReleasesConfig(auto_deploy_dev=True, auto_deploy_prod=True, bypass_risk_gates=True),
+            )
+            self.assertTrue(ok_bypass_risk)
+
+            # High-risk release stays in await_deploy_approval while bypass=False, then auto-deploys when bypass=True.
+            watcher.tick_release(risky_rel)
+            self.assertEqual(ledger.get_release("demo-auto-risky").status, "await_deploy_approval")
+            save_releases_config(
+                ReleasesConfig(auto_deploy_dev=True, auto_deploy_prod=True, bypass_risk_gates=True),
+                config_path=rel_cfg_path,
+            )
+            watcher.tick_release(ledger.get_release("demo-auto-risky"))
+            self.assertEqual(ledger.get_release("demo-auto-risky").status, "deploying")
+            self.assertEqual(launched[-1], ("demo-auto-risky", "prod-bay"))
 
 
 class TestStaleIdleAndDeliverDeadEnds(unittest.TestCase):

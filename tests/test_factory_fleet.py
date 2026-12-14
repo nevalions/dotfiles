@@ -5760,6 +5760,7 @@ class TestProactiveRepoToggleAndPriority(unittest.TestCase):
             p_path = Path(tmp) / "proactive.json"
             f_path = Path(tmp) / "fleet.json"
             k_path = Path(tmp) / "kube-watch.json"
+            r_path = Path(tmp) / "releases.json"
             g_path = Path(tmp) / "gates.json"
             db_path = Path(tmp) / "state.db"
             save_fleet_config(FleetConfig(role="master", host_name="bay-claw", machines=("archlinux",), max_lanes=2), config_path=f_path)
@@ -5814,11 +5815,134 @@ class TestProactiveRepoToggleAndPriority(unittest.TestCase):
             self.assertFalse(kw.watch_cves)
             self.assertEqual(kw.max_beads_per_tick, 7)
 
+            from lib.releases import load_releases_config
+
+            _run(["config", "releases", "--dev", "true", "--prod", "true", "--bypass-risk", "false", "--releases-config", str(r_path), "--json"])
+            rcfg = load_releases_config(config_path=r_path, env={})
+            self.assertTrue(rcfg.auto_deploy_dev)
+            self.assertTrue(rcfg.auto_deploy_prod)
+            self.assertFalse(rcfg.bypass_risk_gates)
+
             # config show combines all sections
-            shown = _run(["--db", str(db_path), "config", "show", "--local", "--proactive-config", str(p_path), "--fleet-config", str(f_path), "--kube-config", str(k_path), "--gates-config", str(g_path)])
+            shown = _run(["--db", str(db_path), "config", "show", "--local", "--proactive-config", str(p_path), "--fleet-config", str(f_path), "--kube-config", str(k_path), "--releases-config", str(r_path), "--gates-config", str(g_path)])
             self.assertEqual([h["host"] for h in shown["hosts"]], ["bay-claw", "archlinux"])
             self.assertEqual(shown["hosts"][0]["max_lanes"], 3)
             self.assertEqual(shown["hosts"][1]["auto_lanes"], 3)
+            self.assertEqual(
+                shown["releases"],
+                {"auto_deploy_dev": True, "auto_deploy_prod": True, "bypass_risk_gates": False},
+            )
+
+    def test_master_fleet_auto_deploys_remote_awaiting_release(self) -> None:
+        from lib.controller import FactoryController
+        from lib.fleet import FleetConfig, RemoteHostSnapshot
+        from lib.herdr_client import HerdrClient
+        from lib.ledger import FactoryLedger, ReleaseRecord
+        from lib.releases import ReleaseWatcher, ReleasesConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "master.db")
+            herdr = HerdrClient(dry_run=True)
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                releases_config=ReleasesConfig(auto_deploy_dev=True, auto_deploy_prod=True, bypass_risk_gates=False),
+            )
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                fleet_config=FleetConfig(role="master", host_name="bay-claw", machines=("archlinux",)),
+                release_watcher=watcher,
+                dry_run=False,
+            )
+            prod_stage = {"name": "prod-bay", "overlay": "news-writer/overlays/prod", "images": ["news-writer-backend"]}
+            rel_ok = ReleaseRecord(
+                release_id="archlinux:nw-ok",
+                lane_id="archlinux:nw-1",
+                issue_id="nw-1",
+                repo_root="/r/nw",
+                repo_name="news-writer",
+                repo_slug="o/nw",
+                base_branch="main",
+                commit_sha="a" * 40,
+                pr_number=1,
+                pr_url=None,
+                tag="v1.2.3",
+                status="await_deploy_approval",
+                ci_state="success",
+                ci_checks={},
+                failed_checks=[],
+                risk_flags=[],
+                stages=[prod_stage],
+                current_stage_idx=0,
+                deploy_mode="manual",
+                deploy_pid=None,
+                deploy_log_path=None,
+                kube_pr_number=None,
+                kube_pr_url=None,
+                kube_merge_sha=None,
+                previous_pins={},
+                rollback_cmd=None,
+                rollout_detail=None,
+                error_summary=None,
+                last_notified_key=None,
+                created_at=100.0,
+                updated_at=100.0,
+                completed_at=None,
+                machine="archlinux",
+            )
+            rel_risky = ReleaseRecord(
+                release_id="archlinux:sw-risky",
+                lane_id="archlinux:sw-1",
+                issue_id="sw-1",
+                repo_root="/r/sw",
+                repo_name="scenario-writer",
+                repo_slug="o/sw",
+                base_branch="main",
+                commit_sha="b" * 40,
+                pr_number=2,
+                pr_url=None,
+                tag="v2.0.0",
+                status="await_deploy_approval",
+                ci_state="success",
+                ci_checks={},
+                failed_checks=[],
+                risk_flags=["db-migration"],
+                stages=[{"name": "prod-bay", "overlay": "scenario-writer/overlays/prod", "images": ["scenario-writer-backend"]}],
+                current_stage_idx=0,
+                deploy_mode="manual",
+                deploy_pid=None,
+                deploy_log_path=None,
+                kube_pr_number=None,
+                kube_pr_url=None,
+                kube_merge_sha=None,
+                previous_pins={},
+                rollback_cmd=None,
+                rollout_detail=None,
+                error_summary=None,
+                last_notified_key=None,
+                created_at=101.0,
+                updated_at=101.0,
+                completed_at=None,
+                machine="archlinux",
+            )
+            snap = RemoteHostSnapshot(
+                machine="archlinux",
+                state="connected",
+                ok=True,
+                role="worker",
+                host_name="archlinux",
+                ts=102.0,
+                releases=[rel_ok, rel_risky],
+            )
+            with mock.patch("lib.controller.run_remote_factory_json", return_value={"status": "deploying"}) as spy:
+                ctl._auto_deploy_remote_releases([snap], mono_now=500.0)
+                spy.assert_called_once()
+                self.assertEqual(spy.call_args.args[0], "archlinux")
+                self.assertEqual(spy.call_args.args[1], ["release", "deploy", "nw-ok"])
+                # Cooldown suppresses duplicate remote calls within 120s.
+                ctl._auto_deploy_remote_releases([snap], mono_now=520.0)
+                spy.assert_called_once()
 
 
 if __name__ == "__main__":

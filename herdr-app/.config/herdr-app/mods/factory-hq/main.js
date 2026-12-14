@@ -2075,6 +2075,10 @@ export default class FactoryHq extends View {
     const engineTone = !p ? t.muted : !p.enabled ? t.dim : p.paused ? c.warn : c.ok;
     const workOn = Boolean(p?.auto_spawn_work);
     const workMaxP = num(p?.auto_spawn_work_max_priority, 2);
+    const relCfg = this.data?.config?.releases ?? {};
+    const relDev = Boolean(relCfg.auto_deploy_dev);
+    const relProd = Boolean(relCfg.auto_deploy_prod);
+    const relTag = relDev && relProd ? "auto-deploy dev+prod" : relProd ? "auto-deploy prod" : relDev ? "auto-deploy dev" : null;
     const goRepos = (_e, cx) => {
       this.setTab("repos", cx);
       cx.notify();
@@ -2090,6 +2094,16 @@ export default class FactoryHq extends View {
               cx.notify();
             })
             .child(pill(workOn ? `work ON ≤P${workMaxP}` : "work OFF", workOn ? c.info : t.dim))
+        : null,
+      relTag
+        ? div()
+            .id("dash-autodeploy-pill")
+            .cursor_pointer()
+            .on_click((_e, cx) => {
+              this.setTab("config", cx);
+              cx.notify();
+            })
+            .child(pill(relTag, relProd ? c.warn : c.ok))
         : null,
       repos.length > 0
         ? div().id("dash-autospawn-summary").cursor_pointer().on_click(goRepos).child(pill(`${enabledRepos.length}/${repos.length} repos`, enabledRepos.length ? c.ok : c.warn))
@@ -3947,6 +3961,7 @@ export default class FactoryHq extends View {
       proactive: p,
       fleet: { max_lanes: d.max_lanes ?? 4, resolved_max_lanes: d.max_lanes ?? 4 },
       kube_watch: null,
+      releases: { auto_deploy_dev: false, auto_deploy_prod: false, bypass_risk_gates: false },
       gates: d.gates ?? {},
       hosts,
     };
@@ -4126,12 +4141,19 @@ export default class FactoryHq extends View {
     const p = cfg.proactive ?? {};
     const fl = cfg.fleet ?? {};
     const kw = cfg.kube_watch ?? null;
+    const rel = cfg.releases ?? {};
     const gates = cfg.gates ?? {};
     const hosts = Array.isArray(cfg.hosts) ? cfg.hosts : [];
     const workers = hosts.filter((h) => !h.is_local);
     const gateEntries = Object.entries(gates).sort((a, b) => a[0].localeCompare(b[0]));
     const activeGateCount = gateEntries.filter(([, on]) => Boolean(on)).length;
     const busy = Boolean(this.busyAction);
+
+    const relDev = Boolean(rel.auto_deploy_dev);
+    const relProd = Boolean(rel.auto_deploy_prod);
+    const relBypass = Boolean(rel.bypass_risk_gates);
+    const relLabel = relDev && relProd ? "Dev + Prod" : relProd ? "Prod" : relDev ? "Dev" : "OFF";
+    const relTone = relProd ? c.warn : relDev ? c.ok : t.dim;
 
     const pEnabled = Boolean(p.enabled);
     const pPaused = Boolean(p.paused);
@@ -4174,6 +4196,7 @@ export default class FactoryHq extends View {
           summary: [
             [`proactive ${engineLabel.toLowerCase()}`, engineTone],
             pWork ? [`work ≤P${pWorkMaxP}`, c.info] : "work off",
+            [`auto-deploy ${relLabel.toLowerCase()}`, relTone],
             `${hosts.length} host${hosts.length === 1 ? "" : "s"}`,
             [`kube-watch ${kwLabel.toLowerCase()}`, kw ? kwTone : null],
             `gates ${activeGateCount}/${gateEntries.length}`,
@@ -4187,6 +4210,7 @@ export default class FactoryHq extends View {
           .gap(8)
           .child(tile(t, "Proactive", engineLabel, { tone: engineTone, sub: words(pMode) }))
           .child(tile(t, "Autospawn work", pWork ? `ON ≤P${pWorkMaxP}` : "OFF", { tone: pWork ? c.info : t.dim, sub: "idle-slot work beads" }))
+          .child(tile(t, "Auto-deploy", relLabel, { tone: relTone, sub: relBypass ? "risk bypass ON" : "risk gates ON" }))
           .child(tile(t, "Fleet auto cap", pMaxAuto, { sub: `${hosts.length} host${hosts.length === 1 ? "" : "s"}` }))
           .child(tile(t, "Kube-Watch", kwLabel, { tone: kwTone, sub: kw ? words(kw.mode || "propose") : "not loaded" }))
           .child(tile(t, "Jev gates", `${activeGateCount}/${gateEntries.length}`, { tone: activeGateCount ? c.ok : t.dim, sub: "active in gates.json" })),
@@ -4423,6 +4447,30 @@ export default class FactoryHq extends View {
                     this.chip(t, `cfg-esc-${secs}`, lbl, Math.round(pEscalation) === secs, (_e, cx) => this.cfgAction(`cfg-esc-${secs}`, `Escalation ${lbl}`, ["config", "proactive", "--proposal-escalation", String(secs)], cx)),
                   ),
                 ),
+            ),
+        }),
+      )
+      .child(
+        card(t, {
+          title: "Release Auto-Deploy",
+          accent: relTone,
+          right: cardRight(t, "~/.config/factory/releases.json · synced to workers"),
+          body: v_flex()
+            .gap(8)
+            .child(
+              h_flex()
+                .gap(8)
+                .flex_wrap()
+                .items_center()
+                .child(toggleBtn("cfg-rel-dev", "Auto-deploy Dev", relDev, ["config", "releases", "--dev", relDev ? "false" : "true"], { onTone: c.ok }))
+                .child(toggleBtn("cfg-rel-prod", "Auto-deploy Prod", relProd, ["config", "releases", "--prod", relProd ? "false" : "true"], { onTone: c.warn }))
+                .child(toggleBtn("cfg-rel-bypass", "Bypass Risk Gates", relBypass, ["config", "releases", "--bypass-risk", relBypass ? "false" : "true"], { onTone: c.alert })),
+            )
+            .child(
+              div()
+                .text_size(11)
+                .text_color(t.dim)
+                .child("Automatically runs kube-lvl47 bump-image.sh when post-merge CI is green instead of asking HQ approval. Risk gates pause on db-migration, env-or-config, or hold:true unless bypassed."),
             ),
         }),
       )

@@ -90,7 +90,7 @@ from .proactive import (
     update_proactive_repo_policy,
 )
 from .progress import ProgressSnapshot, _fmt_age, resolve_lane_progress
-from .releases import ReleaseWatcher
+from .releases import ReleaseWatcher, ReleasesConfig, load_releases_config
 from .skills_report import SORT_MODES as SKILL_SORT_MODES
 from .skills_report import compute_skills_report, render_skills_segments
 from .stats import BREAKDOWN_DIMENSIONS, compute_stats, parse_since, render_compact_kpis
@@ -1921,6 +1921,7 @@ def _effective_config_snapshot(state: HqTuiState) -> dict[str, Any]:
         proactive_cfg=state.proactive_config,
         fleet_cfg=FleetConfig(max_lanes=state.max_lanes),
         kube_watch_cfg=None,
+        releases_cfg=ReleasesConfig(),
         gates=state.active_gates,
         fleet_hosts=state.fleet_hosts,
         lanes=state.lanes,
@@ -1933,6 +1934,7 @@ def config_items_list(state: HqTuiState) -> list[dict[str, Any]]:
     p = cfg.get("proactive") or {}
     fl = cfg.get("fleet") or {}
     kw = cfg.get("kube_watch")
+    rel_cfg = cfg.get("releases") or {}
     gates = cfg.get("gates") or {}
     hosts = cfg.get("hosts") or []
     items: list[dict[str, Any]] = []
@@ -2020,6 +2022,32 @@ def config_items_list(state: HqTuiState) -> list[dict[str, Any]]:
                 "inc_argv": ["proactive", "--worker-work-lanes", str(1 if p_w_work is None else min(16, int(p_w_work) + 1))],
                 "dec_argv": ["proactive", "--worker-work-lanes", str(0 if p_w_work is None else max(0, int(p_w_work) - 1))],
                 "reset_argv": ["proactive", "--worker-work-lanes", "-1"] if p_w_work is not None else None,
+            },
+        ]
+    )
+
+    r_dev = bool(rel_cfg.get("auto_deploy_dev", False))
+    r_prod = bool(rel_cfg.get("auto_deploy_prod", False))
+    r_bypass = bool(rel_cfg.get("bypass_risk_gates", False))
+    items.extend(
+        [
+            {
+                "section": "Release Auto-Deploy",
+                "label": "Auto-deploy Dev",
+                "value": "ON" if r_dev else "OFF",
+                "toggle_argv": ["releases", "--dev", "false" if r_dev else "true"],
+            },
+            {
+                "section": "Release Auto-Deploy",
+                "label": "Auto-deploy Prod",
+                "value": "ON" if r_prod else "OFF",
+                "toggle_argv": ["releases", "--prod", "false" if r_prod else "true"],
+            },
+            {
+                "section": "Release Auto-Deploy",
+                "label": "Bypass risk gates (db/env/hold)",
+                "value": "ON" if r_bypass else "OFF",
+                "toggle_argv": ["releases", "--bypass-risk", "false" if r_bypass else "true"],
             },
         ]
     )
@@ -2153,8 +2181,20 @@ def render_config_view(state: HqTuiState, width: int, height: int) -> list[Rende
     h = max(1, height)
     cfg = _effective_config_snapshot(state)
     p = cfg.get("proactive") or {}
+    rel_cfg = cfg.get("releases") or {}
     items = config_items_list(state)
     work_on = bool(p.get("auto_spawn_work"))
+    r_dev = bool(rel_cfg.get("auto_deploy_dev"))
+    r_prod = bool(rel_cfg.get("auto_deploy_prod"))
+    rel_summary = (
+        ("auto-deploy dev+prod", "warn")
+        if (r_dev and r_prod)
+        else ("auto-deploy prod", "warn")
+        if r_prod
+        else ("auto-deploy dev", "accent")
+        if r_dev
+        else ("auto-deploy OFF", "muted")
+    )
     if not p.get("enabled"):
         engine = ("proactive OFF", "muted")
     elif p.get("paused"):
@@ -2165,6 +2205,7 @@ def render_config_view(state: HqTuiState, width: int, height: int) -> list[Rende
         [
             engine,
             (f"work autospawn ON <=P{p.get('auto_spawn_work_max_priority', 2)}" if work_on else "work autospawn OFF", "accent" if work_on else "muted"),
+            rel_summary,
             (f"{len(cfg.get('hosts') or [])} host{'' if len(cfg.get('hosts') or []) == 1 else 's'}", "normal"),
         ]
     )
@@ -3850,6 +3891,7 @@ def run_hq_tui(
                                 proactive_cfg=refreshed_pcfg,
                                 fleet_cfg=load_fleet_config(),
                                 kube_watch_cfg=load_kube_watch_config(),
+                                releases_cfg=load_releases_config(),
                                 gates=gates,
                                 fleet_hosts=fleet_host_summaries,
                                 lanes=lanes,

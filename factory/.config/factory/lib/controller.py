@@ -168,7 +168,7 @@ from .ledger import (
 )
 from .progress import ProgressSnapshot, resolve_lane_progress
 from .permissions_stats import infer_resolution_outcome, parse_permission_prompt
-from .releases import ReleaseWatcher, is_release_needs_operator_decision
+from .releases import ReleaseWatcher, is_release_needs_operator_decision, should_auto_deploy_stage
 from .repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy
 from .stats import (
     SIDEBAR_AUX_TOKENS,
@@ -1135,6 +1135,7 @@ class FactoryController:
         self._relayed_fleet_wake_keys: set[str] = self._load_relayed_fleet_wake_keys()
         self._last_ceo_session_epoch_ts: float = self._load_last_ceo_session_epoch_ts()
         self._fleet_revive_cooldown: dict[str, float] = {}
+        self._fleet_auto_deploy_cooldown: dict[str, float] = {}
         self._proactive_last_tick: float = 0.0
         self._last_collected_agents: list[dict[str, Any]] = []
         self._session_label_cache: dict[str, str] = {}
@@ -8803,10 +8804,64 @@ class FactoryController:
             self._fleet_poll_thread.start()
         return self._fleet_snapshots
 
+    def _auto_deploy_remote_releases(self, snapshots: list[RemoteHostSnapshot], *, mono_now: float) -> None:
+        rel_cfg = self.releases._get_releases_config()
+        if not rel_cfg.auto_deploy_dev and not rel_cfg.auto_deploy_prod:
+            return
+        for snap in snapshots:
+            if not snap.ok or not snap.releases:
+                continue
+            latest_by_repo: dict[tuple[str, str], Any] = {}
+            for rel in snap.releases:
+                if rel.status != "await_deploy_approval":
+                    continue
+                rkey = (
+                    (rel.repo_name or "").strip(),
+                    (rel.base_branch or "main").strip() or "main",
+                )
+                prev = latest_by_repo.get(rkey)
+                if prev is None or float(rel.created_at or 0.0) > float(prev.created_at or 0.0):
+                    latest_by_repo[rkey] = rel
+            for rel in latest_by_repo.values():
+                stage = rel.current_stage
+                if stage is None or not (rel.tag or "").strip():
+                    continue
+                eligible, reason = should_auto_deploy_stage(rel, stage, rel_cfg)
+                if not eligible:
+                    continue
+                last_sent = self._fleet_auto_deploy_cooldown.get(rel.release_id, 0.0)
+                if last_sent and (mono_now - last_sent) < 120.0:
+                    continue
+                _, raw_rel_id = split_machine_key(rel.release_id)
+                self._fleet_auto_deploy_cooldown[rel.release_id] = mono_now
+                try:
+                    res = run_remote_factory_json(
+                        snap.machine,
+                        ["release", "deploy", raw_rel_id],
+                        hc_binary=self.herdr.hc_binary,
+                        timeout_s=min(float(self.fleet_config.poll_timeout_s), 20.0),
+                    )
+                    self.ledger.record_event(
+                        "fleet_release_auto_deployed",
+                        {
+                            "machine": snap.machine,
+                            "release_id": raw_rel_id,
+                            "repo_name": rel.repo_name,
+                            "tag": rel.tag,
+                            "stage": stage.get("name"),
+                            "reason": reason,
+                            "status": res.get("status") if isinstance(res, dict) else None,
+                        },
+                        lane_id=rel.lane_id,
+                    )
+                except Exception:
+                    pass
+
     def _apply_fleet_snapshots(self, snapshots: list[RemoteHostSnapshot], *, mono_now: float) -> None:
         self._fleet_snapshots = snapshots
         self._persist_master_fleet_discovery(snapshots)
         self._reconcile_remote_lane_alerts(snapshots)
+        self._auto_deploy_remote_releases(snapshots, mono_now=mono_now)
         for snap in snapshots:
             if not snap.ok:
                 continue

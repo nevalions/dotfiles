@@ -66,7 +66,7 @@ from .proactive import (
     effective_worker_work_lanes,
 )
 from .progress import ProgressSnapshot, resolve_lane_progress
-from .releases import is_release_needs_operator_decision
+from .releases import ReleasesConfig, is_release_needs_operator_decision
 
 SCHEMA_VERSION = 1
 EVENT_FEED_WINDOW_SECONDS = 7 * 86400
@@ -660,6 +660,7 @@ def build_config_snapshot(
     proactive_cfg: ProactiveConfig,
     fleet_cfg: FleetConfig,
     kube_watch_cfg: KubeWatchConfig | None = None,
+    releases_cfg: ReleasesConfig | None = None,
     gates: Mapping[str, bool] | None = None,
     fleet_hosts: Sequence[Mapping[str, Any]] = (),
     lanes: Sequence[LaneRecord] = (),
@@ -779,10 +780,13 @@ def build_config_snapshot(
             "cve_poll_interval_s": kube_watch_cfg.cve_poll_interval_s,
         }
 
+    rel_out = (releases_cfg or ReleasesConfig()).to_dict()
+
     return {
         "proactive": proactive_cfg.to_dict(),
         "fleet": fleet_out,
         "kube_watch": kube_out,
+        "releases": rel_out,
         "gates": dict(gates or {}),
         "hosts": hosts,
     }

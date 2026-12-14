@@ -156,7 +156,13 @@ from lib.progress import (  # noqa: E402
     resolve_lane_progress,
     write_progress,
 )
-from lib.releases import ReleaseWatcher, render_releases_board, resolve_deploy_target  # noqa: E402
+from lib.releases import (  # noqa: E402
+    ReleaseWatcher,
+    load_releases_config,
+    render_releases_board,
+    resolve_deploy_target,
+    save_releases_config,
+)
 from lib.repo_policy import resolve_repo_policy  # noqa: E402
 from lib.skills_eval import (  # noqa: E402
     AgyHeadlessEvalAdapter,
@@ -1304,6 +1310,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
             proactive_cfg=load_proactive_config(),
             fleet_cfg=fleet_cfg,
             kube_watch_cfg=load_kube_watch_config(),
+            releases_cfg=load_releases_config(),
             gates=active_gates,
             fleet_hosts=[s.summary_dict() for s in fleet_snaps],
             lanes=all_lanes,
@@ -3532,12 +3539,14 @@ def cmd_config(args: argparse.Namespace) -> int:
     proactive_path = Path(args.proactive_config).expanduser() if getattr(args, "proactive_config", None) else None
     fleet_path = Path(args.fleet_config).expanduser() if getattr(args, "fleet_config", None) else None
     kube_path = Path(args.kube_config).expanduser() if getattr(args, "kube_config", None) else None
+    releases_path = Path(args.releases_config).expanduser() if getattr(args, "releases_config", None) else None
     gates_path = Path(args.gates_config).expanduser() if getattr(args, "gates_config", None) else None
 
     if action == "show":
         fleet_cfg = load_fleet_config(config_path=fleet_path)
         pcfg = load_proactive_config(config_path=proactive_path)
         kw_cfg = load_kube_watch_config(config_path=kube_path)
+        rel_cfg = load_releases_config(config_path=releases_path)
         gates = load_gate_modes(config_path=gates_path)
         db_path = Path(args.db) if getattr(args, "db", None) else None
         ledger = FactoryLedger(db_path=db_path)
@@ -3563,6 +3572,7 @@ def cmd_config(args: argparse.Namespace) -> int:
             proactive_cfg=pcfg,
             fleet_cfg=fleet_cfg,
             kube_watch_cfg=kw_cfg,
+            releases_cfg=rel_cfg,
             gates=gates,
             fleet_hosts=fleet_hosts,
             lanes=lanes,
@@ -3822,6 +3832,51 @@ def cmd_config(args: argparse.Namespace) -> int:
             print(json.dumps({"saved": str(saved), "config": updated.to_dict()}, indent=2))
         else:
             print(f"updated kube-watch ({', '.join(sorted(updates.keys())) or 'unchanged'})")
+        return 0
+
+    if action == "releases":
+        cur = load_releases_config(config_path=releases_path, env={})
+        updates = {}
+        for attr, field_name in (
+            ("dev", "auto_deploy_dev"),
+            ("prod", "auto_deploy_prod"),
+            ("bypass_risk", "bypass_risk_gates"),
+        ):
+            bval = _parse_cli_bool_str(getattr(args, attr, None))
+            if bval is not None:
+                updates[field_name] = bval
+        updated = replace(cur, **updates) if updates else cur
+        saved = save_releases_config(updated, config_path=releases_path)
+        synced: dict[str, str] = {}
+        if not bool(getattr(args, "no_sync", False)) and releases_path is None:
+            fleet_cfg = load_fleet_config(config_path=fleet_path)
+            if fleet_cfg.is_master() and fleet_cfg.machines:
+                remote_argv = [
+                    "config",
+                    "releases",
+                    "--dev",
+                    "true" if updated.auto_deploy_dev else "false",
+                    "--prod",
+                    "true" if updated.auto_deploy_prod else "false",
+                    "--bypass-risk",
+                    "true" if updated.bypass_risk_gates else "false",
+                    "--no-sync",
+                    "--json",
+                ]
+                for mach in fleet_cfg.machines:
+                    try:
+                        run_remote_factory_json(
+                            mach,
+                            remote_argv,
+                            timeout_s=min(10.0, float(fleet_cfg.poll_timeout_s)),
+                        )
+                        synced[mach] = "ok"
+                    except Exception as exc:
+                        synced[mach] = f"error: {str(exc)[:80]}"
+        if getattr(args, "json", False):
+            print(json.dumps({"saved": str(saved), "config": updated.to_dict(), "synced_workers": synced}, indent=2))
+        else:
+            print(f"updated releases config ({', '.join(sorted(updates.keys())) or 'unchanged'})")
         return 0
 
     raise RuntimeError(f"Unknown config subcommand: {action}")
@@ -4983,11 +5038,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg = sub.add_parser("config", help="View and update HQ, proactive, per-host lane, kube-watch, and Jev gate configs")
     cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
 
-    p_cfg_show = cfg_sub.add_parser("show", help="Show unified HQ/proactive/host/kube-watch/gates config JSON")
+    p_cfg_show = cfg_sub.add_parser("show", help="Show unified HQ/proactive/host/kube-watch/releases/gates config JSON")
     p_cfg_show.add_argument("--local", action="store_true", help="Skip remote fleet poll")
     p_cfg_show.add_argument("--proactive-config", default=None)
     p_cfg_show.add_argument("--fleet-config", default=None)
     p_cfg_show.add_argument("--kube-config", default=None)
+    p_cfg_show.add_argument("--releases-config", default=None)
     p_cfg_show.add_argument("--gates-config", default=None)
     p_cfg_show.set_defaults(func=cmd_config)
 
@@ -5061,6 +5117,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_kw.add_argument("--json", action="store_true")
     p_cfg_kw.add_argument("--kube-config", default=None)
     p_cfg_kw.set_defaults(func=cmd_config)
+
+    p_cfg_rel = cfg_sub.add_parser("releases", help="Update releases.json auto-deploy settings (partial patch)")
+    p_cfg_rel.add_argument("--dev", default=None, help="true/false — auto-deploy dev/staging overlays")
+    p_cfg_rel.add_argument("--prod", default=None, help="true/false — auto-deploy prod overlays")
+    p_cfg_rel.add_argument("--bypass-risk", default=None, help="true/false — bypass high-risk flags (db-migration, env-or-config) and hold:true")
+    p_cfg_rel.add_argument("--no-sync", action="store_true", help="Skip syncing releases.json to fleet workers")
+    p_cfg_rel.add_argument("--json", action="store_true")
+    p_cfg_rel.add_argument("--releases-config", default=None)
+    p_cfg_rel.add_argument("--fleet-config", default=None)
+    p_cfg_rel.set_defaults(func=cmd_config)
 
     return p
 

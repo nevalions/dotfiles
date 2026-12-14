@@ -76,4 +76,4 @@ When blocked at intake or review, write a compact JSON file with exact keys:
   "needs_human": false
 }
 ```
-Set `"needs_human": false` by default so Factory HQ (`ceo`) triages and resolves policy, scope, or cross-repo blockers first. Use `"needs_human": true` ONLY for real human-only decisions (product ambiguity unsettled by Honcho/Wiki/docs, live prod deploy/mutation, destructive op, or secret rotation).
+Set `"needs_human": false` by default so Factory HQ (`ceo`) triages and resolves policy, scope, deploy-approval (per `releases.json` auto-deploy settings), or cross-repo blockers first. Use `"needs_human": true` ONLY for real human-only decisions (product ambiguity unsettled by Honcho/Wiki/docs, destructive op, or secret rotation).

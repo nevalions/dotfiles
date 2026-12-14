@@ -1059,6 +1059,11 @@ test("config tab toggles autospawn work, adjusts per-host total/auto/work/held l
         use_flash: true,
         max_beads_per_tick: 5,
       },
+      releases: {
+        auto_deploy_dev: true,
+        auto_deploy_prod: false,
+        bypass_risk_gates: false,
+      },
       gates: {
         intake: true,
         escalation: false,
@@ -1103,6 +1108,7 @@ test("config tab toggles autospawn work, adjusts per-host total/auto/work/held l
   const { view, cx, sink, settle } = await boot(snap, { props: { tab: "dash" } });
   const dashText = text(view.render(cx)[ELEMENT]);
   assert.match(dashText, /work ON ≤P2/);
+  assert.match(dashText, /auto-deploy dev/);
 
   // Switch to Config tab via key 9.
   view.onKey({ key: "9" }, cx);
@@ -1111,6 +1117,9 @@ test("config tab toggles autospawn work, adjusts per-host total/auto/work/held l
   sink.handlers.length = 0;
   const out = text(view.render(cx)[ELEMENT]);
   assert.match(out, /Autospawn & Proactive Settings/);
+  assert.match(out, /Release Auto-Deploy/);
+  assert.match(out, /Auto-deploy Dev: ON/);
+  assert.match(out, /Auto-deploy Prod: OFF/);
   assert.match(out, /Hosts — Master HQ & Worker Lane Limits \(2\)/);
   assert.match(out, /bay-claw/);
   assert.match(out, /archlinux/);
@@ -1138,6 +1147,29 @@ test("config tab toggles autospawn work, adjusts per-host total/auto/work/held l
   const gateCall = sink.execs.find((e) => e.args.includes("gate"));
   assert.ok(gateCall, "expected config gate exec");
   assert.deepEqual(gateCall.args, ["--on", "bay-claw", "config", "gate", "escalation", "toggle"]);
+
+  // Single-click Auto-deploy Prod toggle and Bypass Risk Gates toggle.
+  sink.handlers.length = 0;
+  view.render(cx);
+  sink.execs.length = 0;
+  const prodBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).includes("Auto-deploy Prod: OFF"));
+  assert.ok(prodBtn, "expected Auto-deploy Prod toggle button");
+  prodBtn.fn({}, cx);
+  await settle();
+  const prodCall = sink.execs.find((e) => e.args.includes("releases") && e.args.includes("--prod"));
+  assert.ok(prodCall, "expected config releases --prod exec");
+  assert.deepEqual(prodCall.args, ["--on", "bay-claw", "config", "releases", "--prod", "true"]);
+
+  sink.handlers.length = 0;
+  view.render(cx);
+  sink.execs.length = 0;
+  const bypassBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).includes("Bypass Risk Gates: OFF"));
+  assert.ok(bypassBtn, "expected Bypass Risk Gates toggle button");
+  bypassBtn.fn({}, cx);
+  await settle();
+  const bypassCall = sink.execs.find((e) => e.args.includes("releases") && e.args.includes("--bypass-risk"));
+  assert.ok(bypassCall, "expected config releases --bypass-risk exec");
+  assert.deepEqual(bypassCall.args, ["--on", "bay-claw", "config", "releases", "--bypass-risk", "true"]);
 });
 
 test("factory-hq renders physical permission status separately from decisions and shows permission stats & candidates", async () => {

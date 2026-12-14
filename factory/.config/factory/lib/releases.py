@@ -13,7 +13,7 @@ import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from .forgejo_pr import ForgejoAPIError, ForgejoClient, load_forgejo_token, parse_forgejo_remote
 from .herdr_client import HerdrClient
@@ -22,6 +22,132 @@ from .repo_policy import resolve_repo_policy
 
 DEFAULT_DEPLOY_TARGETS_PATH = Path(__file__).resolve().parent.parent / "deploy-targets.json"
 DEFAULT_KUBE_REPO = Path.home() / "code/kube-lvl47"
+HIGH_RISK_DEPLOY_FLAGS: frozenset[str] = frozenset({"db-migration", "env-or-config"})
+_DEV_STAGE_TOKENS: frozenset[str] = frozenset({"dev", "development", "staging", "stage", "test", "qa", "preview"})
+_PROD_STAGE_TOKENS: frozenset[str] = frozenset({"prod", "production"})
+
+
+@dataclass(frozen=True)
+class ReleasesConfig:
+    """Operator-controlled auto-deploy policy persisted in `~/.config/factory/releases.json`."""
+
+    auto_deploy_dev: bool = False
+    auto_deploy_prod: bool = False
+    bypass_risk_gates: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "auto_deploy_dev": bool(self.auto_deploy_dev),
+            "auto_deploy_prod": bool(self.auto_deploy_prod),
+            "bypass_risk_gates": bool(self.bypass_risk_gates),
+        }
+
+
+def default_releases_config_path() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")).expanduser()
+    return base / "factory" / "releases.json"
+
+
+def _parse_env_bool(value: str | None) -> bool | None:
+    if value is None:
+        return None
+    raw = str(value).strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def load_releases_config(
+    config_path: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> ReleasesConfig:
+    """Load `releases.json` with optional `FACTORY_AUTO_DEPLOY_*` environment overrides."""
+    path = config_path or default_releases_config_path()
+    data: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            data = {}
+
+    active_env = os.environ if env is None else env
+    auto_dev = bool(data.get("auto_deploy_dev", False))
+    auto_prod = bool(data.get("auto_deploy_prod", False))
+    bypass_risk = bool(data.get("bypass_risk_gates", False))
+
+    env_dev = _parse_env_bool(active_env.get("FACTORY_AUTO_DEPLOY_DEV"))
+    if env_dev is not None:
+        auto_dev = env_dev
+    env_prod = _parse_env_bool(active_env.get("FACTORY_AUTO_DEPLOY_PROD"))
+    if env_prod is not None:
+        auto_prod = env_prod
+    env_bypass = _parse_env_bool(active_env.get("FACTORY_AUTO_DEPLOY_BYPASS_RISK"))
+    if env_bypass is not None:
+        bypass_risk = env_bypass
+
+    return ReleasesConfig(
+        auto_deploy_dev=auto_dev,
+        auto_deploy_prod=auto_prod,
+        bypass_risk_gates=bypass_risk,
+    )
+
+
+def save_releases_config(cfg: ReleasesConfig, config_path: Path | None = None) -> Path:
+    """Atomically persist `releases.json`."""
+    path = config_path or default_releases_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg.to_dict(), indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def classify_stage_environment(stage: Mapping[str, Any]) -> str:
+    """Classify a deploy stage as `'dev'` or `'prod'` (fail-safe default `'prod'`)."""
+    raw_env = str(stage.get("env") or stage.get("environment") or "").strip().lower()
+    if raw_env in _DEV_STAGE_TOKENS:
+        return "dev"
+    if raw_env in _PROD_STAGE_TOKENS:
+        return "prod"
+    for field_name in ("overlay", "name", "kustomization", "namespace"):
+        val = str(stage.get(field_name) or "").strip().lower()
+        if not val:
+            continue
+        tokens = [tok for tok in re.split(r"[/\-_.\s]+", val) if tok]
+        if any(tok in _DEV_STAGE_TOKENS for tok in tokens):
+            return "dev"
+    return "prod"
+
+
+def should_auto_deploy_stage(
+    rel: ReleaseRecord,
+    stage: Mapping[str, Any],
+    cfg: ReleasesConfig,
+) -> tuple[bool, str]:
+    """Return `(eligible, reason)` for Factory-triggered auto-deploy of a manual stage."""
+    env_kind = classify_stage_environment(stage)
+    if env_kind == "dev" and not cfg.auto_deploy_dev:
+        return (False, "auto_deploy_dev_disabled")
+    if env_kind == "prod" and not cfg.auto_deploy_prod:
+        return (False, "auto_deploy_prod_disabled")
+    if not cfg.bypass_risk_gates:
+        if bool(stage.get("hold")):
+            return (False, "stage_on_hold")
+        high_risk = sorted(
+            {
+                str(flag).strip().lower()
+                for flag in (rel.risk_flags or ())
+                if str(flag).strip().lower() in HIGH_RISK_DEPLOY_FLAGS
+            }
+        )
+        if high_risk:
+            return (False, f"high_risk_flags:{','.join(high_risk)}")
+    return (True, f"auto_deploy_{env_kind}")
 DEFAULT_RELEASE_POLL_INTERVAL = 30.0
 DEFAULT_POST_MERGE_CI_SUPERSEDE_GRACE = 120.0  # 2m before checking git fetch for superseded SHAs
 DEFAULT_POST_MERGE_CI_NO_STATUS_TIMEOUT = 1800.0  # 30m with zero Forgejo commit statuses
@@ -261,6 +387,7 @@ def _normalize_stage(raw_stage: Mapping[str, Any], *, auto_deploy: bool = False)
         "namespace": str(raw_stage.get("namespace") or raw_stage.get("kustomization") or ""),
         "images": images,
         "also_verify": also_verify,
+        "env": classify_stage_environment(raw_stage),
         "auto_deploy": bool(raw_stage.get("auto_deploy", auto_deploy)),
         "hold": bool(raw_stage.get("hold", False)),
         "track": str(raw_stage.get("track") or ""),
@@ -1030,6 +1157,8 @@ class ReleaseWatcher:
         *,
         herdr: HerdrClient | None = None,
         config_path: Path | None = None,
+        releases_config_path: Path | None = None,
+        releases_config: ReleasesConfig | None = None,
         kube_repo_override: Path | None = None,
         client_factory: Callable[[str], ForgejoClient] | None = None,
         kubectl_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
@@ -1046,6 +1175,13 @@ class ReleaseWatcher:
         self.ledger = ledger
         self.herdr = herdr or HerdrClient(dry_run=dry_run)
         self.config_path = config_path
+        if releases_config_path is not None:
+            self.releases_config_path: Path | None = releases_config_path
+        elif config_path is not None and config_path.resolve() != DEFAULT_DEPLOY_TARGETS_PATH.resolve():
+            self.releases_config_path = config_path.parent / "releases.json"
+        else:
+            self.releases_config_path = None
+        self._explicit_releases_config = releases_config
         self.kube_repo_override = kube_repo_override
         self._client_factory = client_factory
         self._kubectl_runner = kubectl_runner
@@ -1060,6 +1196,11 @@ class ReleaseWatcher:
         self.dry_run = dry_run
         self._clients: dict[str, ForgejoClient] = {}
         self._last_tick_mono: float = 0.0
+
+    def _get_releases_config(self) -> ReleasesConfig:
+        if self._explicit_releases_config is not None:
+            return self._explicit_releases_config
+        return load_releases_config(config_path=self.releases_config_path)
 
     def _state_logs_dir(self) -> Path:
         base = self.ledger.db_path.parent if self.ledger.db_path else DEFAULT_DB_PATH.parent
@@ -1216,7 +1357,13 @@ class ReleaseWatcher:
                 return True
         return False
 
-    def approve_deploy(self, target: str) -> ReleaseRecord:
+    def approve_deploy(
+        self,
+        target: str,
+        *,
+        trigger: str = "manual",
+        auto_reason: str | None = None,
+    ) -> ReleaseRecord:
         """Start background kube-lvl47 bump-image.sh deployment for the release's current stage."""
         rel = self.find_release(target)
         if rel is None:
@@ -1259,10 +1406,16 @@ class ReleaseWatcher:
         except OSError:
             pass
 
+        next_deploy_mode = "auto_factory" if trigger == "auto_config" else rel.deploy_mode
+        extra_ev: dict[str, Any] = {"trigger": trigger}
+        if auto_reason:
+            extra_ev["auto_reason"] = auto_reason
+
         if self._has_other_running_deploy(rel.release_id):
             rel = self.ledger.update_release(
                 rel.release_id,
                 status="deploying",
+                deploy_mode=next_deploy_mode,
                 deploy_pid=None,
                 deploy_log_path=str(log_path),
                 previous_pins=prev_pins,
@@ -1279,6 +1432,7 @@ class ReleaseWatcher:
                     "tag": rel.tag,
                     "log_path": str(log_path),
                     "reason": "serialized_kube_repo_deploy",
+                    **extra_ev,
                 },
                 lane_id=rel.lane_id,
             )
@@ -1309,6 +1463,7 @@ class ReleaseWatcher:
                 rel = self.ledger.update_release(
                     rel.release_id,
                     status="deploying",
+                    deploy_mode=next_deploy_mode,
                     deploy_pid=None,
                     deploy_log_path=str(log_path),
                     previous_pins=prev_pins,
@@ -1324,6 +1479,7 @@ class ReleaseWatcher:
                         "overlay": overlay,
                         "tag": rel.tag,
                         "log_path": str(log_path),
+                        **extra_ev,
                     },
                     lane_id=rel.lane_id,
                 )
@@ -1332,6 +1488,7 @@ class ReleaseWatcher:
         rel = self.ledger.update_release(
             rel.release_id,
             status="deploying",
+            deploy_mode=next_deploy_mode,
             deploy_pid=pid,
             deploy_log_path=str(log_path),
             previous_pins=prev_pins,
@@ -1348,10 +1505,41 @@ class ReleaseWatcher:
                 "tag": rel.tag,
                 "pid": pid,
                 "log_path": str(log_path),
+                **extra_ev,
             },
             lane_id=rel.lane_id,
         )
         return rel
+
+    def _auto_trigger_deploy(
+        self,
+        rel: ReleaseRecord,
+        stage: Mapping[str, Any],
+        *,
+        reason: str,
+    ) -> ReleaseRecord:
+        try:
+            return self.approve_deploy(
+                rel.release_id,
+                trigger="auto_config",
+                auto_reason=reason,
+            )
+        except Exception as exc:
+            summary = f"Auto-deploy failed to start ({reason}): {exc}"
+            failed = self.ledger.update_release(
+                rel.release_id,
+                status="deploy_failed",
+                deploy_mode="auto_factory",
+                deploy_pid=None,
+                error_summary=summary,
+            )
+            return self._notify_once(
+                failed,
+                f"auto_deploy_start_failed:{rel.current_stage_idx}:{rel.tag or rel.commit_sha[:8]}",
+                f"Auto-deploy failed: {rel.repo_name} {rel.tag or ''}".strip(),
+                summary,
+                sound="request",
+            )
 
     def _spawn_release_command(
         self,
@@ -1598,6 +1786,20 @@ class ReleaseWatcher:
                 rollout_detail=f"Watching auto-deploy PR for {stage.get('overlay')} ({rel.tag})",
             )
 
+        eligible, auto_reason = should_auto_deploy_stage(rel, stage, self._get_releases_config())
+        if eligible and not (self.dry_run and self._deploy_launcher is None):
+            rel = self.ledger.update_release(
+                rel.release_id,
+                current_stage_idx=stage_idx,
+                status="await_deploy_approval",
+                deploy_mode="auto_factory",
+                kube_pr_number=None,
+                kube_pr_url=None,
+                kube_merge_sha=None,
+                rollout_detail=f"Auto-deploying {stage.get('name')} ({stage.get('overlay')})",
+            )
+            return self._auto_trigger_deploy(rel, stage, reason=auto_reason)
+
         rel = self.ledger.update_release(
             rel.release_id,
             current_stage_idx=stage_idx,
@@ -1610,10 +1812,15 @@ class ReleaseWatcher:
         )
         flags_txt = f" | risk: {', '.join(rel.risk_flags)}" if rel.risk_flags else " | no risk flags"
         hold_txt = " [auto-deploy on hold]" if stage.get("hold") else ""
+        gate_txt = (
+            f" | auto-deploy paused ({auto_reason})"
+            if auto_reason.startswith(("high_risk_flags:", "stage_on_hold"))
+            else ""
+        )
         stage_label = f"{stage.get('name')} ({stage_idx + 1}/{len(rel.stages)})"
         body = (
             f"{rel.repo_name} {rel.tag or rel.commit_sha[:8]} CI green → {stage.get('overlay')} "
-            f"[{stage_label}]{hold_txt}{flags_txt}. "
+            f"[{stage_label}]{hold_txt}{flags_txt}{gate_txt}. "
             f"Run: factory-ctl release deploy {rel.release_id} (or press 'd' in Releases tab)"
         )
         return self._notify_once(
@@ -2160,7 +2367,7 @@ class ReleaseWatcher:
         images = [str(i) for i in (stage.get("images") or []) if str(i).strip()]
         if not overlay or not images:
             return rel
-        if self.dry_run and self._kubectl_runner is None:
+        if self.dry_run and self._kubectl_runner is None and self._deploy_launcher is None:
             return rel
 
         target = resolve_deploy_target(
@@ -2195,6 +2402,9 @@ class ReleaseWatcher:
             )
             return skipped
         if not _overlay_pins_match_tag(kustomize_text, images, rel.tag or ""):
+            eligible, auto_reason = should_auto_deploy_stage(rel, stage, self._get_releases_config())
+            if eligible and not (self.dry_run and self._deploy_launcher is None):
+                return self._auto_trigger_deploy(rel, stage, reason=auto_reason)
             return self._maybe_auto_retry_deploy_failed(rel, stage=stage, kube_repo=kube_repo, overlay=overlay)
 
         res = verify_stage_rollout(
@@ -2237,7 +2447,7 @@ class ReleaseWatcher:
         stage = rel.current_stage
         if stage is None or not (rel.tag or "").strip():
             return rel
-        if self.dry_run and self._kubectl_runner is None:
+        if self.dry_run and self._kubectl_runner is None and self._deploy_launcher is None:
             return rel
         age_s = time.time() - float(rel.updated_at or rel.created_at or 0.0)
         if age_s > 86_400.0:
@@ -2279,6 +2489,9 @@ class ReleaseWatcher:
             )
             return skipped
         if not _overlay_pins_match_tag(kustomize_text, images, rel.tag or ""):
+            eligible, auto_reason = should_auto_deploy_stage(rel, stage, self._get_releases_config())
+            if eligible and not (self.dry_run and self._deploy_launcher is None):
+                return self._auto_trigger_deploy(rel, stage, reason=auto_reason)
             return self._maybe_auto_retry_deploy_failed(rel, stage=stage, kube_repo=kube_repo, overlay=overlay)
 
         res = verify_stage_rollout(
@@ -2315,7 +2528,7 @@ class ReleaseWatcher:
         )
 
     def _stage_deploy_authorized(self, rel: ReleaseRecord, stage: Mapping[str, Any], overlay: str) -> bool:
-        if rel.deploy_mode == "auto_watch" or bool(stage.get("auto_deploy")):
+        if rel.deploy_mode in ("auto_watch", "auto_factory") or bool(stage.get("auto_deploy")):
             return True
         stage_name = str(stage.get("name") or "")
         for ev in self.ledger.list_events(kind="release_deploy_started", limit=60):
@@ -2464,7 +2677,7 @@ class ReleaseWatcher:
         stage = rel.current_stage
         if stage is None:
             return rel
-        if self.dry_run and self._kubectl_runner is None:
+        if self.dry_run and self._kubectl_runner is None and self._deploy_launcher is None:
             return rel
         age_s = time.time() - float(rel.updated_at or rel.created_at or 0.0)
         if age_s > 86_400.0:
@@ -2601,7 +2814,7 @@ class ReleaseWatcher:
         return rel
 
     def tick_all(self, *, force: bool = False) -> list[ReleaseRecord]:
-        if self.dry_run and self._client_factory is None and self._kubectl_runner is None:
+        if self.dry_run and self._client_factory is None and self._kubectl_runner is None and self._deploy_launcher is None:
             return []
         active = self.ledger.list_releases(active_only=True)
         has_queued_deploy = any(
@@ -2615,6 +2828,13 @@ class ReleaseWatcher:
             return []
         self._last_tick_mono = now_mono
         updated: list[ReleaseRecord] = []
+        pre_superseded = self._supersede_ci_failed_releases(
+            active,
+            self.ledger.list_releases(active_only=False, limit=100),
+        )
+        if pre_superseded:
+            updated.extend(pre_superseded)
+            active = self.ledger.list_releases(active_only=True)
         fetched_kube_repos: set[Path] = set()
         for rel in active:
             if rel.status in (
