@@ -15,11 +15,13 @@ Use current primary evidence. Label local-only, committed, pushed, deployed, and
 
 Only the top-level parent/coordinator publishes. Children and forks return a concise draft with source, checks, independent verification, and intended target to their parent; they must not manufacture a shell grant to bypass native thread restrictions.
 
-A matching automatic parent-thread repository grant authorizes eligible repository findings at task completion under the standing policy for `~/code` and `~/ansible`; do not ask again for that authorized write. Outside that scope, require the user's explicit save authorization and a matching explicit grant. User preferences always require explicit save authorization and an explicit `linroot` grant. Repository authority never implies authority to publish preferences or widen the audience to project peers or `code-wide`.
+A matching automatic parent-thread repository grant—or standing user-out-of-loop policy in `agy` / `dotfiles`—authorizes saving eligible verified repository findings at task completion across `~/dotfiles`, `~/code`, and `~/ansible` without asking the user each time. User preferences on `linroot` still require an explicitly confirmed durable preference (never invent preferences). Repository authority never implies authority to widen audience to unrelated peers or store secrets/raw transcripts.
 
-## Publish through the live grant
+## Publish through the live grant or AGY MCP
 
-Discover the Honcho tools by name if necessary. Prefer the native `get_grant`, `readback`, and `publish_verified` tools. Their availability does not establish write authorization.
+In **AGY** (`honcho_honcho` MCP): call `honcho_conclude` directly on the target repository peer (with immutable revision/source, checks, and verification cited) and confirm persistence with `honcho_context` or `honcho_search` readback before reporting saved. Do not wait for `get_grant`/`publish_verified` when `honcho_honcho/honcho_conclude` is available.
+
+In **Codex / Pi** (publisher gateway): prefer the native `get_grant`, `readback`, and `publish_verified` tools when present:
 
 1. Call `get_grant` with `{}`. Parse its returned JSON text and inspect the current authorization against this task and intended audience. Copy its exact five scope keys: `workspace_id`, `peer_id`, `target_peer_id`, `session_id`, `task`. Never infer IDs from the checkout name or reuse another task's grant. Missing or denied grants leave publication blocked.
 2. Call `readback` with `{"scope": <exact grant>}` before appending. Read its returned JSON text and recent conclusion records; look for the same fact, source, task, checks, and verification. An already matching record needs no duplicate. An empty readback means no matching memory was returned, not that a peer is absent. An empty peer card is also not an existence check.

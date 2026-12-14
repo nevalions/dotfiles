@@ -94,6 +94,7 @@ from lib.fleet import (  # noqa: E402
     format_fleet_agents_text,
     format_fleet_status_text,
     format_fleet_sync_beads_text,
+    format_fleet_sync_dotfiles_text,
     list_fleet_agents,
     load_fleet_config,
     merge_beads_snapshots,
@@ -105,6 +106,7 @@ from lib.fleet import (  # noqa: E402
     save_fleet_config,
     split_machine_key,
     sync_fleet_beads,
+    sync_fleet_dotfiles,
 )
 from lib.proactive import (  # noqa: E402
     DEFAULT_TRIAGE_SNOOZE_HOURS,
@@ -3073,6 +3075,25 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             return 0
         return 1
 
+    if action == "sync-dotfiles":
+        report = sync_fleet_dotfiles(
+            cfg,
+            repo_dir=Path(args.repo).expanduser() if getattr(args, "repo", None) else None,
+            packages=tuple(args.package or ()),
+            include_all=bool(args.all),
+            pull=not bool(args.no_pull),
+            dry_run=bool(args.dry_run),
+            local_only=bool(args.local),
+            machine_filter=tuple(args.machine or ()),
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_fleet_sync_dotfiles_text(report))
+        if args.dry_run or report.get("summary", {}).get("ok", True):
+            return 0
+        return 1
+
     if action == "capabilities":
         pcfg = load_proactive_config()
         min_ram = float(args.min_free_ram) if getattr(args, "min_free_ram", None) is not None else pcfg.min_free_ram_gb
@@ -5287,6 +5308,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_sb.add_argument("--json", action="store_true")
     p_fl_sb.add_argument("--config", default=None, help="Override path to fleet.json")
     p_fl_sb.set_defaults(func=cmd_fleet)
+
+    p_fl_sd = fl_sub.add_parser("sync-dotfiles", help="Pull ~/dotfiles and safely re-apply stowed packages across local and connected hc machines")
+    p_fl_sd.add_argument("--dry-run", action="store_true", help="Simulate stow/installer checks without modifying git or symlinks")
+    p_fl_sd.add_argument("--local", action="store_true", help="Sync only localhost without calling remote hc machines")
+    p_fl_sd.add_argument("--no-pull", action="store_true", help="Apply stowed packages without running git pull --ff-only")
+    p_fl_sd.add_argument("--repo", default=None, help="Override dotfiles repository path (default: ~/dotfiles)")
+    p_fl_sd.add_argument("--package", action="append", default=None, help="Explicit package to stow/apply (repeatable)")
+    p_fl_sd.add_argument("--all", action="store_true", help="Apply all standard agent/factory dotfiles packages")
+    p_fl_sd.add_argument("--machine", action="append", default=None, help="Filter to a specific remote hc machine (repeatable)")
+    p_fl_sd.add_argument("--json", action="store_true")
+    p_fl_sd.add_argument("--config", default=None, help="Override path to fleet.json")
+    p_fl_sd.set_defaults(func=cmd_fleet)
 
     p_fl_cap = fl_sub.add_parser("capabilities", help="Probe local host and per-repo Factory execution capabilities")
     p_fl_cap.add_argument("--repo", action="append", default=None, help="Explicit repo path to check (repeatable)")

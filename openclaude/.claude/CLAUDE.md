@@ -11,9 +11,9 @@ Branches: feature/ bugfix/ hotfix/ refactor/ docs/ → atomic commits → squash
 kube-lvl47: the squash happens server-side through a PR (`scripts/ship.sh`); never merge
 into master locally, never work in the main clone — worktree per task.
 
-## Requested Git workflows
+## Requested Git & User-Out-of-Loop Closeout
 
-An unqualified `push` or `commit and push` means validate the task, squash-merge it locally into the actual default branch, and push the merged result. Use the `merge` workflow; for `commit and push`, commit the scoped task changes first. Do not create a PR unless explicitly requested or required by repository instructions. Explicit feature-branch-only pushes (for example, `push only this branch`) and PR requests use `pr` and retain the task branch/worktree. A commit-only request uses `commit-task` and does not authorize pushing or merging. Repository-specific integration rules take precedence, including kube-lvl47’s server-side PR merge through `scripts/ship.sh`.
+Unless the user explicitly requested `local-only`, `commit-only`, `branch-only`, `PR`, `draft`, `no-push`, or `skip wiki/honcho`, standing user-out-of-loop policy authorizes validating, committing scoped task changes on a task branch, squash-merging into `origin/HEAD` (or running the repo's required PR/`scripts/ship.sh` flow), pushing, running guarded cleanup, running `factory-ctl fleet sync-dotfiles` when `dotfiles` changed, updating `/home/linroot/vault/linroot-wiki-code/RW/` for material changes (lint + commit + push + remote check, never `RO/`), and saving verified durable findings to Honcho with readback — without stopping to ask for routine confirmation. An unqualified `push` or `commit and push` also runs `merge`. Explicit feature-branch-only pushes (`push only this branch`) and PR requests use `pr` and retain the task branch/worktree. A commit-only request uses `commit-task` and does not authorize pushing or merging. Repository-specific integration rules take precedence, including kube-lvl47’s server-side PR merge through `scripts/ship.sh`.
 
 ## Merged task cleanup
 

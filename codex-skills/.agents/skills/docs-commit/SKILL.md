@@ -5,7 +5,7 @@ description: Use when the user requests updating documentation affected by curre
 
 ## Authorization
 
-Automatic selection loads this workflow; it does not authorize mutations. Execute only the Git stages, remote writes, release actions, or issue filing covered by the user’s request and applicable repository instructions. Complete authorized read-only preparation before seeking any missing authorization.
+Unless the user explicitly requested `local-only`, `no-commit`, or read-only review, standing user-out-of-loop policy authorizes updating stale docs and committing them without asking for routine confirmation.
 
 ## Model selection
 

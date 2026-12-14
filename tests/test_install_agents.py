@@ -293,6 +293,22 @@ class UnifiedTests(unittest.TestCase):
             self.assertEqual((dest / name).read_text(), 'private')
         self.assertFalse((self.base / 'unrelated').exists())
 
+    def test_agy_stows_without_folding_and_supports_check(self):
+        self.copy_package('agy')
+        args = ['--tools', 'agy', '--target', str(self.home)]
+        check_res = self.run_install(*args, '--check')
+        self.assertEqual(check_res.returncode, 0, check_res.stdout + check_res.stderr)
+        self.assertFalse(self.home.exists())
+
+        apply_res = self.run_install(*args)
+        self.assertEqual(apply_res.returncode, 0, apply_res.stdout + apply_res.stderr)
+        workflow_rules = self.home / '.gemini/config/plugins/workflow/rules/AGENTS.md'
+        honcho_rules = self.home / '.gemini/config/plugins/honcho/rules/AGENTS.md'
+        self.assertTrue(workflow_rules.is_symlink())
+        self.assertTrue(honcho_rules.is_symlink())
+        self.assertFalse((self.home / '.gemini/config/plugins').is_symlink())
+        self.assertFalse((self.home / '.gemini/antigravity-cli').is_symlink())
+
 
 if __name__ == '__main__':
     unittest.main()

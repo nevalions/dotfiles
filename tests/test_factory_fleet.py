@@ -5953,5 +5953,132 @@ class TestProactiveRepoToggleAndPriority(unittest.TestCase):
                 spy.assert_called_once()
 
 
+class TestFleetSyncDotfiles(unittest.TestCase):
+    """Tests for `factory-ctl fleet sync-dotfiles` local and multi-node behavior."""
+
+    def _init_git_repo(self, repo: Path) -> None:
+        subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True, text=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        pkg_file = repo / "agy" / ".gemini" / "config" / "plugins" / "workflow" / "plugin.json"
+        pkg_file.parent.mkdir(parents=True, exist_ok=True)
+        pkg_file.write_text('{"name":"workflow"}\n', encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+
+    def test_sync_local_dotfiles_dry_run_and_apply_no_pull(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "dotfiles"
+            home = base / "home"
+            home.mkdir()
+            self._init_git_repo(repo)
+
+            dry = fleet.sync_local_dotfiles(
+                repo_dir=repo,
+                target_home=home,
+                packages=["agy"],
+                pull=False,
+                dry_run=True,
+            )
+            self.assertTrue(dry["ok"], dry)
+            self.assertEqual(dry["would_apply"], ["agy"])
+            self.assertFalse((home / ".gemini/config/plugins/workflow/plugin.json").exists())
+
+            applied = fleet.sync_local_dotfiles(
+                repo_dir=repo,
+                target_home=home,
+                packages=["agy"],
+                pull=False,
+                dry_run=False,
+            )
+            self.assertTrue(applied["ok"], applied)
+            self.assertEqual(applied["applied"], ["agy"])
+            target_link = home / ".gemini/config/plugins/workflow/plugin.json"
+            self.assertTrue(target_link.is_symlink())
+            self.assertEqual(target_link.resolve(), (repo / "agy/.gemini/config/plugins/workflow/plugin.json").resolve())
+
+    def test_sync_local_dotfiles_rejects_dirty_worktree_on_pull(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "dotfiles"
+            home = base / "home"
+            home.mkdir()
+            self._init_git_repo(repo)
+            (repo / "agy/.gemini/config/plugins/workflow/plugin.json").write_text('{"name":"dirty"}\n', encoding="utf-8")
+
+            res = fleet.sync_local_dotfiles(
+                repo_dir=repo,
+                target_home=home,
+                packages=["agy"],
+                pull=True,
+                dry_run=False,
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["dirty"])
+            self.assertEqual(res["pull_skipped"], "dirty_worktree")
+
+    def test_sync_local_dotfiles_reports_stow_conflict_without_clobbering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "dotfiles"
+            home = base / "home"
+            home.mkdir()
+            self._init_git_repo(repo)
+            conflict = home / ".gemini/config/plugins/workflow/plugin.json"
+            conflict.parent.mkdir(parents=True, exist_ok=True)
+            conflict.write_text("local-real-file\n", encoding="utf-8")
+
+            res = fleet.sync_local_dotfiles(
+                repo_dir=repo,
+                target_home=home,
+                packages=["agy"],
+                pull=False,
+                dry_run=False,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["failed"], 1)
+            self.assertEqual(res["conflicts"][0]["package"], "agy")
+            self.assertEqual(conflict.read_text(encoding="utf-8"), "local-real-file\n")
+
+    def test_sync_fleet_dotfiles_handles_connected_and_offline_machines(self) -> None:
+        cfg = FleetConfig(role="master", host_name="bay-claw")
+        machines = [
+            FleetMachine(name="archlinux", state="connected"),
+            FleetMachine(name="asus-nix", state="offline", why="unreachable"),
+        ]
+
+        def fake_local(**_kwargs):
+            return {"ok": True, "head_sha": "abc1234", "pulled": True, "applied": ["agy", "factory"], "failed": 0}
+
+        def fake_remote(machine, **_kwargs):
+            return {"ok": True, "head_sha": "abc1234", "pulled": True, "applied": ["agy"], "failed": 0}
+
+        report = fleet.sync_fleet_dotfiles(
+            cfg,
+            machines_override=machines,
+            local_sync_fn=fake_local,
+            remote_sync_fn=fake_remote,
+        )
+        self.assertTrue(report["summary"]["ok"])
+        self.assertEqual(report["offline_machines"], ["asus-nix"])
+        self.assertEqual(report["summary"]["applied_packages"], 3)
+        text = fleet.format_fleet_sync_dotfiles_text(report)
+        self.assertIn("bay-claw", text)
+        self.assertIn("archlinux", text)
+        self.assertIn("asus-nix: offline", text)
+
+    def test_factory_ctl_parses_sync_dotfiles_subcommand(self) -> None:
+        mod = _load_factory_ctl_module()
+        parser = mod.build_parser()
+        args = parser.parse_args(["fleet", "sync-dotfiles", "--dry-run", "--local", "--no-pull", "--package", "agy", "--json"])
+        self.assertEqual(args.fleet_cmd, "sync-dotfiles")
+        self.assertTrue(args.dry_run)
+        self.assertTrue(args.local)
+        self.assertTrue(args.no_pull)
+        self.assertEqual(args.package, ["agy"])
+        self.assertTrue(args.json)
+
+
 if __name__ == "__main__":
     unittest.main()

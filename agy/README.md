@@ -58,9 +58,12 @@ dotfiles (main*) | Gemini 4 Hydrogen (High) | [▓▓░░░░░░░░] 1
 
 For hosts where `statusLine` is disabled, you can optionally register `osc7577.py --hook` in `~/.gemini/config/hooks.json` (the script reads hook JSON from stdin, emits OSC 7577 best-effort, and writes `{}` to stdout).
 
-## Honcho MCP Plugin
+## Honcho & Workflow Plugins
 
-`stow --no-folding agy` also links `~/.gemini/config/plugins/honcho/` (`plugin.json`, `rules/AGENTS.md`, `mcp_config.json`, `mcp_server.py`), exposing `honcho_honcho/{honcho_profile,honcho_context,honcho_search,honcho_reasoning,honcho_conclude}` to `agy`.
+`stow --no-folding agy` also links:
+
+- `~/.gemini/config/plugins/honcho/` (`plugin.json`, `rules/AGENTS.md`, `mcp_config.json`, `mcp_server.py`), exposing `honcho_honcho/{honcho_profile,honcho_context,honcho_search,honcho_reasoning,honcho_conclude}` to `agy`.
+- `~/.gemini/config/plugins/workflow/` (`plugin.json`, `rules/AGENTS.md`), enforcing proactive subagent delegation (`invoke_subagent` / `run_workflow`) on non-trivial chats, pre-task Honcho/Wiki recall, and standing user-out-of-loop closeout (validate, commit, squash-merge, push, `factory-ctl fleet sync-dotfiles` across nodes, Wiki `RW/` update, and Honcho readback-verified conclude).
 
 `mcp_config.json` is secret-free and defaults to `http://100.64.0.16:18000` (bypassing `HTTP_PROXY`/`HTTPS_PROXY` for `100.64.0.0/10`, RFC1918, and loopback hosts). At runtime, `mcp_server.py` resolves `HONCHO_API_KEY` from:
 

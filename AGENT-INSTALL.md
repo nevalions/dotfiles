@@ -7,8 +7,8 @@ downloaded by the installer itself; plugin commands may access the network.
 
 ```sh
 # Select tools explicitly; there is no implicit "install everything" mode.
-python3 install-agents.py --tools claude codex hermes pi --check
-python3 install-agents.py --tools claude codex hermes pi --skip-plugins
+python3 install-agents.py --tools agy claude codex hermes pi --check
+python3 install-agents.py --tools agy claude codex hermes pi --skip-plugins
 
 # Named Hermes packages instead of the default Hermes package:
 python3 install-agents.py --tools hermes --profiles dotfiles-sync --check
@@ -26,6 +26,7 @@ authoritative. Named profile settings commands set `HERMES_HOME` to exactly
 
 ## Default tools
 
+- **AGY:** GNU Stow with `--no-folding` for `agy` (statusline, `osc7577.py`, `agy_proxy.py`, and global `honcho/` + `workflow/` plugins under `~/.gemini/config/plugins/`).
 - **Claude:** plain GNU Stow of `openclaude` and `claude-skills`. Git settings
   and `claude-mods` are not implicitly installed.
 - **Codex:** delegates to `codex/install.py`, retaining its private-settings

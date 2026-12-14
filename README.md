@@ -82,7 +82,7 @@ setup; choose the package matching the desktop instead of applying both.
 | **Factory** | Workday Herdr Agent Factory (`factory-ctl` 2x2 HQ, `deliver-pr` Forgejo PR CI/merge workflow, post-merge `release` watcher + `kube-lvl47` deploy trigger & rollout verifier, `[5] Releases` HQ TUI tab, `hq-snapshot` JSON feed for the herdr-app `factory-hq` mod, stats/graphs/experiments/advisor, role prompts, and `jevgate` router); apply with `stow --no-folding factory` | `factory/` |
 | **Claude skills** | Agent skills stowed into `~/.claude/skills/` | `claude-skills/` |
 | **Claude mods** | Claude Code mods (status line under the prompt: dir, model, context, 5h/7d usage, peak hours), loaded in place — not stowed | `claude-mods/` |
-| **Antigravity CLI** | Antigravity CLI (`agy`) status line script (dir, branch, model, context, session usage, 5h/7d quota limits); [installation](agy/README.md) | `agy/` |
+| **Antigravity CLI** | Antigravity CLI (`agy`) status line, `osc7577.py`, `agy_proxy.py`, and global `honcho`/`workflow` plugins (mandatory subagents + user-out-of-loop closeout); [installation](agy/README.md) | `agy/` |
 | **Codex** | Codex instructions, agents and MCP defaults; [installation](codex/README.md) | `codex/` |
 | **Codex skills** | Adapted task workflows and skills at `~/.agents/skills/` | `codex-skills/` |
 | **Kimi Code** | Kimi Code CLI global instructions at `~/.kimi-code/AGENTS.md`; [installation](kimi/README.md) | `kimi/` |

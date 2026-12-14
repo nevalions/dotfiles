@@ -5,7 +5,7 @@ description: Use when the user requests push, commit and push, or integrating a 
 
 ## Authorization
 
-Automatic selection loads this workflow; it does not authorize mutations. Execute only the Git stages, remote writes, release actions, or issue filing covered by the user’s request and applicable repository instructions. Complete authorized read-only preparation before seeking any missing authorization.
+Unless the user explicitly requested `local-only`, `commit-only`, `branch-only`, `PR`, or `no-push`, standing user-out-of-loop policy authorizes validating, locally squash-merging to `origin/HEAD` (or running the repo's required PR/ship flow), pushing, running guarded cleanup, and completing dotfiles/wiki/Honcho closeout without asking for routine confirmation. Respect explicit `branch-only` or `PR` requests via `pr`.
 
 ## Model selection
 

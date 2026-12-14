@@ -5,7 +5,7 @@ description: Use when the user requests committing repository changes for a bd (
 
 ## Authorization
 
-Automatic selection loads this workflow; it does not authorize mutations. Execute only the Git stages, remote writes, release actions, or issue filing covered by the user’s request and applicable repository instructions. Complete authorized read-only preparation before seeking any missing authorization.
+Unless the user explicitly requested `local-only`, `no-commit`, `draft`, or read-only inspection, standing user-out-of-loop policy authorizes validating, committing scoped task changes, and continuing to `merge` (and dotfiles/wiki/Honcho closeout where applicable) without asking for routine confirmation. Respect explicit `commit-only` requests by stopping after the commit and tracking steps.
 
 ## Model selection
 
@@ -22,16 +22,11 @@ A commit-only request ends after the authorized commit and tracking steps. For `
 Commit changes and update bd issue <arguments supplied by the user>.
 
 Steps:
-1. Guard — do not commit onto the default branch without asking:
+1. Guard — keep commits off the default branch automatically:
    - `BASE=$(git symbolic-ref --short refs/remotes/origin/HEAD | sed 's|^origin/||')`
      (if that errors the clone has no origin/HEAD: run `git remote set-head origin -a` once)
    - `CUR=$(git rev-parse --abbrev-ref HEAD)`
-   - `"$CUR" = "$BASE"` → STOP before staging anything. Report it and propose a
-     branch `<feat|fix|refactor|docs|chore>/<slug>`; `git checkout -b <name>`
-     carries the uncommitted changes over, so nothing is lost by branching now.
-     Proceed on the default branch only if the user confirms, or the repo's own
-     documented flow commits there (kube-lvl47's Flux cutover bumps `newTag` on
-     `master` directly — workspace CLAUDE.md, step 3).
+   - `"$CUR" = "$BASE"` → unless the repo's documented flow commits directly on `$BASE` (e.g., `kube-lvl47`'s Flux `newTag` bump on `master`), create `<feat|fix|refactor|docs|chore>/<slug>` via `git checkout -b <name>` automatically (preserving uncommitted changes) and continue without asking.
    - `"$CUR" = "HEAD"` (detached) → STOP and ask; do not commit.
 2. Show the issue: `bd show <arguments supplied by the user>`
 3. Review changes: git status && git diff HEAD

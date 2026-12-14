@@ -2488,3 +2488,568 @@ def format_fleet_sync_beads_text(report: Mapping[str, Any]) -> str:
             f"failed={h_res.get('failed', 0)}"
         )
     return "\n".join(lines)
+
+
+NO_FOLDING_DOTFILES_PACKAGES: tuple[str, ...] = ("agy", "factory", "herdr-app", "rbw", "pi")
+DEFAULT_DOTFILES_PACKAGES: tuple[str, ...] = (
+    "agy",
+    "factory",
+    "herdr-app",
+    "rbw",
+    "openclaude",
+    "claude-skills",
+    "git",
+    "zshrc",
+    "pi",
+    "kimi",
+    "codex-skills",
+)
+CORE_DOTFILES_PACKAGES: tuple[str, ...] = ("agy", "factory")
+_DOTFILES_IGNORE_NAMES: frozenset[str] = frozenset({"__pycache__", ".stow-local-ignore", "README.md", "install.py"})
+
+
+def _resolve_dotfiles_default_branch(repo_path: Path) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo_path), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip().removeprefix("origin/")
+    for cand in ("main", "master"):
+        chk = subprocess.run(
+            ["git", "-C", str(repo_path), "show-ref", "--verify", "--quiet", f"refs/heads/{cand}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if chk.returncode == 0:
+            return cand
+    return "main"
+
+
+def _package_links_into_home(pkg_dir: Path, target_home: Path) -> bool:
+    """Return True if any symlink under target_home resolves inside pkg_dir."""
+    try:
+        pkg_resolved = pkg_dir.resolve()
+    except OSError:
+        return False
+    for root, dirs, files in os.walk(pkg_dir):
+        dirs[:] = [d for d in dirs if d not in _DOTFILES_IGNORE_NAMES]
+        rel_root = Path(root).relative_to(pkg_dir)
+        for name in (*dirs, *files):
+            if name in _DOTFILES_IGNORE_NAMES:
+                continue
+            rel = rel_root / name
+            cur = target_home
+            for part in rel.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    try:
+                        if cur.resolve().is_relative_to(pkg_resolved):
+                            return True
+                    except OSError:
+                        pass
+                    break
+    return False
+
+
+def _detect_dotfiles_packages(
+    repo_path: Path,
+    target_home: Path,
+    *,
+    requested: Sequence[str] = (),
+    include_all: bool = False,
+) -> list[str]:
+    if requested:
+        return [p for p in dict.fromkeys(p.strip() for p in requested if p and p.strip()) if (repo_path / p).is_dir()]
+    if include_all:
+        candidates = [*DEFAULT_DOTFILES_PACKAGES, "codex", "hermes"]
+        return [p for p in dict.fromkeys(candidates) if (repo_path / p).is_dir()]
+
+    selected: list[str] = []
+    for pkg in (*CORE_DOTFILES_PACKAGES, *DEFAULT_DOTFILES_PACKAGES, "codex", "hermes"):
+        pkg_dir = repo_path / pkg
+        if not pkg_dir.is_dir():
+            continue
+        if pkg in CORE_DOTFILES_PACKAGES or _package_links_into_home(pkg_dir, target_home):
+            if pkg not in selected:
+                selected.append(pkg)
+    return selected
+
+
+def sync_local_dotfiles(
+    *,
+    repo_dir: Path | None = None,
+    target_home: Path | None = None,
+    packages: Sequence[str] = (),
+    include_all: bool = False,
+    pull: bool = True,
+    dry_run: bool = False,
+    timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    """Pull ~/dotfiles (when clean on default branch) and safely re-apply stowed packages locally."""
+    home = (target_home or Path.home()).expanduser().resolve()
+    repo = (repo_dir or (home / "dotfiles")).expanduser().resolve()
+
+    if not repo.is_dir() or not (repo / ".git").exists():
+        return {
+            "ok": False,
+            "repo": str(repo),
+            "error": f"dotfiles git repository not found at {repo}",
+            "pulled": False,
+            "dirty": False,
+            "applied": [],
+            "would_apply": [],
+            "conflicts": [],
+            "failed": 1,
+        }
+
+    status_res = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    dirty = bool((status_res.stdout or "").strip()) if status_res.returncode == 0 else False
+
+    branch_res = subprocess.run(
+        ["git", "-C", str(repo), "symbolic-ref", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    branch = branch_res.stdout.strip() if branch_res.returncode == 0 else "HEAD"
+    default_branch = _resolve_dotfiles_default_branch(repo)
+
+    pulled = False
+    pull_skipped = ""
+    pull_error = ""
+    if pull:
+        if dirty:
+            pull_skipped = "dirty_worktree"
+            if not dry_run:
+                return {
+                    "ok": False,
+                    "repo": str(repo),
+                    "branch": branch,
+                    "dirty": True,
+                    "pulled": False,
+                    "pull_skipped": pull_skipped,
+                    "error": "dirty dotfiles worktree; commit or pass --no-pull before syncing",
+                    "applied": [],
+                    "would_apply": [],
+                    "conflicts": [],
+                    "failed": 1,
+                }
+        elif branch != default_branch:
+            pull_skipped = f"on_branch:{branch}"
+        elif dry_run:
+            pull_skipped = "dry_run"
+        else:
+            pull_res = subprocess.run(
+                ["git", "-C", str(repo), "pull", "--ff-only", "origin", default_branch],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            if pull_res.returncode != 0:
+                pull_error = (pull_res.stderr or pull_res.stdout or f"git pull exited {pull_res.returncode}").strip()
+                return {
+                    "ok": False,
+                    "repo": str(repo),
+                    "branch": branch,
+                    "dirty": False,
+                    "pulled": False,
+                    "error": pull_error,
+                    "applied": [],
+                    "would_apply": [],
+                    "conflicts": [],
+                    "failed": 1,
+                }
+            pulled = "already up to date" not in (pull_res.stdout or "").lower()
+
+    head_res = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    head_sha = head_res.stdout.strip() if head_res.returncode == 0 else ""
+
+    target_packages = _detect_dotfiles_packages(
+        repo,
+        home,
+        requested=packages,
+        include_all=include_all,
+    )
+    applied: list[str] = []
+    would_apply: list[str] = []
+    conflicts: list[dict[str, str]] = []
+    skipped_tools: list[str] = []
+    env = {**os.environ, "HOME": str(home)}
+
+    for pkg in target_packages:
+        if pkg in ("codex", "hermes"):
+            installer = repo / pkg / "install.py"
+            if not installer.is_file():
+                skipped_tools.append(pkg)
+                continue
+            base_cmd = [sys.executable, str(installer)]
+            base_cmd += ["--target", str(home)] if pkg == "codex" else ["--home", str(home / ".hermes")]
+            base_cmd.append("--skip-plugins")
+            sim_proc = subprocess.run(
+                [*base_cmd, "--check"],
+                cwd=str(repo),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            if sim_proc.returncode != 0:
+                conflicts.append(
+                    {
+                        "package": pkg,
+                        "error": (sim_proc.stderr or sim_proc.stdout or f"{pkg}/install.py --check failed").strip(),
+                    }
+                )
+                continue
+            if dry_run:
+                would_apply.append(pkg)
+                continue
+            run_proc = subprocess.run(
+                base_cmd,
+                cwd=str(repo),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            if run_proc.returncode != 0:
+                conflicts.append(
+                    {
+                        "package": pkg,
+                        "error": (run_proc.stderr or run_proc.stdout or f"{pkg}/install.py failed").strip(),
+                    }
+                )
+                continue
+            applied.append(pkg)
+            continue
+
+        if shutil.which("stow") is None:
+            conflicts.append({"package": pkg, "error": "stow executable not found in PATH"})
+            continue
+
+        stow_flags = ["--no-folding"] if pkg in NO_FOLDING_DOTFILES_PACKAGES else []
+        sim_cmd = ["stow", "--simulate", *stow_flags, "--dir", str(repo), "--target", str(home), pkg]
+        sim_proc = subprocess.run(
+            sim_cmd,
+            cwd=str(home),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if sim_proc.returncode != 0:
+            conflicts.append(
+                {
+                    "package": pkg,
+                    "error": (sim_proc.stderr or sim_proc.stdout or f"stow --simulate failed for {pkg}").strip(),
+                }
+            )
+            continue
+        if dry_run:
+            would_apply.append(pkg)
+            continue
+        apply_cmd = ["stow", "-R", *stow_flags, "--dir", str(repo), "--target", str(home), pkg]
+        apply_proc = subprocess.run(
+            apply_cmd,
+            cwd=str(home),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if apply_proc.returncode != 0:
+            conflicts.append(
+                {
+                    "package": pkg,
+                    "error": (apply_proc.stderr or apply_proc.stdout or f"stow -R failed for {pkg}").strip(),
+                }
+            )
+            continue
+        applied.append(pkg)
+
+    failed = len(conflicts)
+    return {
+        "ok": failed == 0,
+        "repo": str(repo),
+        "branch": branch,
+        "head_sha": head_sha,
+        "dirty": dirty,
+        "pulled": pulled,
+        "pull_skipped": pull_skipped,
+        "packages": target_packages,
+        "applied": applied,
+        "would_apply": would_apply,
+        "skipped": skipped_tools,
+        "conflicts": conflicts,
+        "failed": failed,
+    }
+
+
+def _run_remote_sync_dotfiles(
+    machine: str,
+    *,
+    dry_run: bool = False,
+    pull: bool = True,
+    packages: Sequence[str] = (),
+    include_all: bool = False,
+    hc_binary: str = "hc",
+    remote_factory_bin: str = "factory-ctl",
+    timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    argv = ["fleet", "sync-dotfiles", "--local", "--json"]
+    if dry_run:
+        argv.append("--dry-run")
+    if not pull:
+        argv.append("--no-pull")
+    if include_all:
+        argv.append("--all")
+    for pkg in packages:
+        argv.extend(["--package", pkg])
+
+    proc = run_remote_factory_ctl(
+        machine,
+        argv,
+        hc_binary=hc_binary,
+        remote_factory_bin=remote_factory_bin,
+        timeout_s=timeout_s,
+        capture_output=True,
+    )
+    stdout = (proc.stdout or "").strip()
+    if stdout:
+        try:
+            payload = json.loads(stdout)
+            if isinstance(payload, dict):
+                return payload
+        except ValueError:
+            pass
+
+    err_text = (proc.stderr or proc.stdout or "").strip()
+    if proc.returncode == 2 and "sync-dotfiles" in err_text and pull and not dry_run:
+        # Bootstrap remote host that has not pulled the sync-dotfiles subcommand yet.
+        bootstrap_argv = [
+            resolve_hc_binary(hc_binary),
+            "exec",
+            "--on",
+            machine,
+            "--timeout",
+            str(max(1, min(600, int(round(timeout_s))))),
+            "--",
+            "sh",
+            "-c",
+            (
+                'PATH="$HOME/.local/bin:$HOME/.gemini/antigravity-cli/bin:$PATH"; export PATH; '
+                'REPO="${DOTFILES_DIR:-$HOME/dotfiles}"; '
+                'if [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]; then '
+                'echo "dirty dotfiles worktree on remote host" >&2; exit 3; fi; '
+                'git -C "$REPO" pull --ff-only && '
+                'exec "$REPO/factory/.local/bin/factory-ctl" "$@"'
+            ),
+            "_",
+            "fleet",
+            "sync-dotfiles",
+            "--local",
+            "--no-pull",
+            "--json",
+            *(["--all"] if include_all else []),
+            *[arg for pkg in packages for arg in ("--package", pkg)],
+        ]
+        boot_proc = subprocess.run(
+            bootstrap_argv,
+            capture_output=True,
+            text=True,
+            timeout=max(5.0, float(timeout_s) + 5.0),
+            check=False,
+        )
+        boot_out = (boot_proc.stdout or "").strip()
+        if boot_out:
+            try:
+                payload = json.loads(boot_out)
+                if isinstance(payload, dict):
+                    return payload
+            except ValueError:
+                pass
+        err_text = (boot_proc.stderr or boot_proc.stdout or err_text or f"bootstrap exited {boot_proc.returncode}").strip()
+
+    return {
+        "ok": False,
+        "error": err_text or f"remote sync-dotfiles exited {proc.returncode}",
+        "applied": [],
+        "would_apply": [],
+        "conflicts": [],
+        "failed": 1,
+    }
+
+
+def sync_fleet_dotfiles(
+    cfg: FleetConfig,
+    *,
+    repo_dir: Path | None = None,
+    target_home: Path | None = None,
+    packages: Sequence[str] = (),
+    include_all: bool = False,
+    pull: bool = True,
+    dry_run: bool = False,
+    local_only: bool = False,
+    machine_filter: Sequence[str] = (),
+    hc_binary: str = "hc",
+    remote_factory_bin: str = "factory-ctl",
+    machines_override: Sequence[FleetMachine | str] | None = None,
+    local_sync_fn: Callable[..., Mapping[str, Any]] | None = None,
+    remote_sync_fn: Callable[..., Mapping[str, Any]] | None = None,
+    timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    """Pull and apply dotfiles locally and across connected `hc` fleet machines."""
+    local_host = cfg.resolved_host_name()
+    do_local = local_sync_fn or sync_local_dotfiles
+    do_remote = remote_sync_fn or _run_remote_sync_dotfiles
+
+    local_res = dict(
+        do_local(
+            repo_dir=repo_dir,
+            target_home=target_home,
+            packages=packages,
+            include_all=include_all,
+            pull=pull,
+            dry_run=dry_run,
+            timeout_s=timeout_s,
+        )
+    )
+    local_res.setdefault("ok", int(local_res.get("failed", 0) or 0) == 0)
+
+    hosts_out: dict[str, dict[str, Any]] = {local_host: local_res}
+    offline_machines: list[str] = []
+
+    target_machines: list[FleetMachine] = []
+    if not local_only and not (cfg.role == "standalone" and machines_override is None):
+        if machines_override is not None:
+            target_machines = [
+                m if isinstance(m, FleetMachine) else FleetMachine(name=str(m), state="connected")
+                for m in machines_override
+            ]
+        else:
+            target_machines = discover_hc_machines(cfg=cfg, hc_binary=hc_binary)
+        m_filters = {m.strip() for m in machine_filter if m and m.strip()}
+        if m_filters:
+            target_machines = [m for m in target_machines if m.name in m_filters]
+
+    for m in target_machines:
+        if not m.connected:
+            offline_machines.append(m.name)
+            hosts_out[m.name] = {
+                "ok": False,
+                "state": m.state,
+                "error": m.why or m.state,
+                "applied": [],
+                "would_apply": [],
+                "conflicts": [],
+                "failed": 0,
+            }
+            continue
+        try:
+            raw_res = dict(
+                do_remote(
+                    m.name,
+                    dry_run=dry_run,
+                    pull=pull,
+                    packages=packages,
+                    include_all=include_all,
+                    hc_binary=hc_binary,
+                    remote_factory_bin=remote_factory_bin,
+                    timeout_s=timeout_s,
+                )
+            )
+            if isinstance(raw_res.get("hosts"), Mapping):
+                extracted = _extract_host_sync_counts(raw_res, m.name)
+                if "applied" not in extracted and isinstance(raw_res.get("applied"), list):
+                    extracted["applied"] = raw_res["applied"]
+                host_res = extracted
+            else:
+                host_res = raw_res
+            host_res.setdefault("ok", int(host_res.get("failed", 0) or 0) == 0 and not host_res.get("error"))
+        except Exception as exc:
+            host_res = {
+                "ok": False,
+                "error": str(exc),
+                "applied": [],
+                "would_apply": [],
+                "conflicts": [],
+                "failed": 1,
+            }
+        hosts_out[m.name] = host_res
+
+    applied_count = 0
+    would_apply_count = 0
+    failed_hosts = 0
+    for h_name, h_res in hosts_out.items():
+        if h_name in offline_machines:
+            continue
+        applied_count += len(h_res.get("applied") or ())
+        would_apply_count += len(h_res.get("would_apply") or ())
+        if not h_res.get("ok", True) or int(h_res.get("failed", 0) or 0) > 0:
+            failed_hosts += 1
+
+    return {
+        "dry_run": dry_run,
+        "local_only": local_only,
+        "host": local_host,
+        "role": cfg.role,
+        "hosts": hosts_out,
+        "offline_machines": offline_machines,
+        "summary": {
+            "ok": failed_hosts == 0,
+            "hosts_total": len(hosts_out) - len(offline_machines),
+            "failed_hosts": failed_hosts,
+            "applied_packages": applied_count,
+            "would_apply_packages": would_apply_count,
+            "offline_machines": len(offline_machines),
+        },
+    }
+
+
+def format_fleet_sync_dotfiles_text(report: Mapping[str, Any]) -> str:
+    """Render a concise summary of local and remote dotfiles pull + stow/install results."""
+    summary = report.get("summary") or {}
+    mode = "DRY-RUN" if report.get("dry_run") else "APPLY"
+    lines = [
+        f"Fleet Dotfiles {mode} ({report.get('host', 'local')} / {report.get('role', 'standalone')}): "
+        f"ok={summary.get('ok', False)} applied={summary.get('applied_packages', 0)} "
+        f"would_apply={summary.get('would_apply_packages', 0)} failed_hosts={summary.get('failed_hosts', 0)}"
+    ]
+    offline = set(str(m) for m in (report.get("offline_machines") or ()))
+    if offline:
+        lines.append(f"Offline machines: {', '.join(sorted(offline))}")
+    for h_name, h_res in sorted((report.get("hosts") or {}).items()):
+        if h_name in offline:
+            lines.append(f"  {h_name}: offline ({h_res.get('error', 'unreachable')})")
+            continue
+        pkgs = h_res.get("would_apply") if report.get("dry_run") else h_res.get("applied")
+        pkg_text = ",".join(str(p) for p in (pkgs or ())) or "-"
+        sha = h_res.get("head_sha") or "-"
+        err = f" error={h_res['error']}" if h_res.get("error") else ""
+        lines.append(
+            f"  {h_name}: ok={h_res.get('ok', True)} head={sha} pulled={h_res.get('pulled', False)} "
+            f"packages=[{pkg_text}] failed={h_res.get('failed', 0)}{err}"
+        )
+    return "\n".join(lines)
