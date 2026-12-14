@@ -38,6 +38,7 @@ _bootstrap_lib()
 from lib.advisor import render_advisor_report, run_advisor  # noqa: E402
 from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate, read_json  # noqa: E402
 from lib.osc7577 import clear_self_resume, emit_self_resume  # noqa: E402
+from lib.permissions_stats import compute_permission_stats, render_permission_stats  # noqa: E402
 from lib.forgejo_logs import (  # noqa: E402
     DEFAULT_TAIL_LINES,
     collect_ci_failure_report,
@@ -1998,6 +1999,81 @@ def cmd_stats(args: argparse.Namespace) -> int:
         initial_group_by=args.by,
         render_text_fn=lambda report, _width: render_stats(report, group_by=args.by),
     )
+
+
+def _collect_remote_permission_requests(fleet_cfg: Any) -> list[Any]:
+    extra: list[Any] = []
+    if fleet_cfg.is_master():
+        try:
+            for snap in collect_fleet_snapshots(fleet_cfg, include_beads=False):
+                if snap.ok:
+                    extra.extend(snap.permission_requests)
+        except Exception:
+            return []
+    return extra
+
+
+def cmd_permissions(args: argparse.Namespace) -> int:
+    db_path = Path(args.db) if getattr(args, "db", None) else None
+    sub = getattr(args, "perm_cmd", None) or "stats"
+    since_ts = parse_since(getattr(args, "since", None))
+    repo_f = getattr(args, "repo", None)
+    role_f = getattr(args, "role", None)
+    fleet_cfg = load_fleet_config()
+    use_fleet = fleet_cfg.is_master() and not bool(getattr(args, "local", False))
+    try:
+        ledger = FactoryLedger(db_path=db_path, read_only=True)
+        local_rows = ledger.list_permission_requests(
+            open_only=bool(getattr(args, "open", False)) if sub == "list" else False,
+            since=since_ts,
+        )
+    except FileNotFoundError:
+        local_rows = []
+    extra_rows = _collect_remote_permission_requests(fleet_cfg) if use_fleet else []
+    if sub == "list":
+        combined = [*local_rows, *extra_rows]
+        if getattr(args, "open", False):
+            combined = [r for r in combined if r.status == "open"]
+        if repo_f:
+            rf = repo_f.strip().lower()
+            combined = [r for r in combined if (r.repo_name or "").lower() == rf]
+        if role_f:
+            rl = role_f.strip().lower()
+            combined = [r for r in combined if (r.role or "").lower() == rl]
+        if since_ts is not None:
+            combined = [r for r in combined if float(r.requested_at or 0.0) >= since_ts]
+        combined.sort(key=lambda r: float(r.requested_at or 0.0), reverse=True)
+        lim = max(1, int(getattr(args, "limit", 50) or 50))
+        rows = [r.to_dict() for r in combined[:lim]]
+        if getattr(args, "json", False):
+            print(json.dumps({"permission_requests": rows}, indent=2, sort_keys=True))
+            return 0
+        if not rows:
+            print("No permission requests recorded.")
+            return 0
+        for row in rows:
+            st = row.get("status", "open")
+            out = row.get("outcome", "open")
+            loc = row.get("lane_id") or row.get("space_name") or row.get("role") or "hq"
+            repo_s = f" [{row['repo_name']}]" if row.get("repo_name") else ""
+            wait_s = f" wait={row['wait_seconds']:.0f}s" if row.get("wait_seconds") is not None else ""
+            print(f"{row.get('request_id')}  {st}/{out:<9}  {row.get('role', '?'):<10} {loc}{repo_s}  {row.get('normalized_pattern') or row.get('excerpt')}{wait_s}")
+        return 0
+
+    min_count = max(1, int(getattr(args, "min_count", 2) or 2))
+    report = compute_permission_stats(
+        local_rows,
+        since=since_ts,
+        repo=repo_f,
+        role=role_f,
+        extra_records=extra_rows,
+        min_candidate_count=min_count,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(render_permission_stats(report, candidates_only=(sub == "candidates")))
+    return 0
 
 
 def cmd_graphs(args: argparse.Namespace) -> int:
@@ -4362,6 +4438,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("--plain", action="store_true", help="Force plain ANSI refresh loop instead of interactive curses TUI with --watch")
     p_stats.add_argument("--local", action="store_true", help="Only include local host lanes (skip fleet polling on Master HQ)")
     p_stats.set_defaults(func=cmd_stats)
+
+    p_perm = sub.add_parser("permissions", help="Inspect interactive permission prompt stats and propose-only allowlist candidates")
+    p_perm.set_defaults(func=cmd_permissions, perm_cmd="stats", since=None, repo=None, role=None, min_count=2, local=False, json=False)
+    perm_sub = p_perm.add_subparsers(dest="perm_cmd")
+    for pname, phelp in (
+        ("stats", "Show permission prompt counts, wait times, top patterns, and allowlist candidates"),
+        ("candidates", "Show only propose-only candidate rules for permissions.json"),
+    ):
+        pp = perm_sub.add_parser(pname, help=phelp)
+        pp.add_argument("--since", help="Time window (today, 24h, 7d, 30d, 2w, YYYY-MM-DD, ISO-8601, all)")
+        pp.add_argument("--repo", help="Filter by repository name")
+        pp.add_argument("--role", help="Filter by agent role (ceo, proactive, orch, brain, build)")
+        pp.add_argument("--min-count", type=int, default=2, help="Minimum prompt count for allowlist candidates (default: 2)")
+        pp.add_argument("--local", action="store_true", help="Only include local host records (skip fleet polling)")
+        pp.add_argument("--json", action="store_true", help="Output JSON")
+        pp.set_defaults(func=cmd_permissions)
+    p_perm_ls = perm_sub.add_parser("list", help="List recent or open permission prompt records")
+    p_perm_ls.add_argument("--open", action="store_true", help="Show only currently open permission prompts")
+    p_perm_ls.add_argument("--since", help="Time window (today, 24h, 7d, 30d, 2w, YYYY-MM-DD, ISO-8601, all)")
+    p_perm_ls.add_argument("--repo", help="Filter by repository name")
+    p_perm_ls.add_argument("--role", help="Filter by agent role")
+    p_perm_ls.add_argument("--limit", type=int, default=50, help="Maximum rows to show (default: 50)")
+    p_perm_ls.add_argument("--local", action="store_true", help="Only include local host records (skip fleet polling)")
+    p_perm_ls.add_argument("--json", action="store_true", help="Output JSON")
+    p_perm_ls.set_defaults(func=cmd_permissions)
 
     p_graphs = sub.add_parser("graphs", help="Render terminal charts for throughput, stage durations, and token usage")
     p_graphs.add_argument("--since", help="Time window (today, 24h, 7d, 30d, 2w, YYYY-MM-DD, ISO-8601, all)")

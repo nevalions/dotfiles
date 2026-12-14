@@ -362,6 +362,31 @@ CREATE TABLE IF NOT EXISTS wiki_queue (
     applied_at REAL
 );
 
+CREATE TABLE IF NOT EXISTS permission_requests (
+    request_id TEXT PRIMARY KEY,
+    machine TEXT NOT NULL DEFAULT '',
+    workspace_id TEXT NOT NULL DEFAULT '',
+    space_name TEXT NOT NULL DEFAULT '',
+    lane_id TEXT NOT NULL DEFAULT '',
+    repo_name TEXT NOT NULL DEFAULT '',
+    stage TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    pane_id TEXT NOT NULL DEFAULT '',
+    agent_name TEXT NOT NULL DEFAULT '',
+    prompt_kind TEXT NOT NULL DEFAULT 'permission',
+    tool_kind TEXT NOT NULL DEFAULT 'unknown',
+    requested_action TEXT NOT NULL DEFAULT '',
+    normalized_pattern TEXT NOT NULL DEFAULT '',
+    suggested_rule TEXT NOT NULL DEFAULT '',
+    bypass_sandbox INTEGER NOT NULL DEFAULT 0,
+    excerpt TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    outcome TEXT NOT NULL DEFAULT 'open',
+    requested_at REAL NOT NULL,
+    resolved_at REAL,
+    wait_seconds REAL
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_lane_created ON events (lane_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events (kind, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_lane ON agent_tasks (lane_id, started_at, id);
@@ -383,6 +408,9 @@ CREATE INDEX IF NOT EXISTS idx_wiki_queue_status ON wiki_queue (status, created_
 CREATE INDEX IF NOT EXISTS idx_wiki_queue_lane ON wiki_queue (lane_id);
 CREATE INDEX IF NOT EXISTS idx_proactive_proposals_status ON proactive_proposals (status, proposed_at);
 CREATE INDEX IF NOT EXISTS idx_proactive_proposals_issue ON proactive_proposals (issue_id, status);
+CREATE INDEX IF NOT EXISTS idx_perm_req_status ON permission_requests (status, requested_at);
+CREATE INDEX IF NOT EXISTS idx_perm_req_pane ON permission_requests (pane_id, status);
+CREATE INDEX IF NOT EXISTS idx_perm_req_pattern ON permission_requests (role, repo_name, normalized_pattern);
 """
 
 _LANE_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -1258,6 +1286,58 @@ class AlertRecord:
         if self.dedupe_key:
             out["dedupe_key"] = self.dedupe_key
         return out
+
+
+@dataclass(frozen=True)
+class PermissionRequestRecord:
+    request_id: str
+    machine: str
+    workspace_id: str
+    space_name: str
+    lane_id: str
+    repo_name: str
+    stage: str
+    role: str
+    pane_id: str
+    agent_name: str
+    prompt_kind: str
+    tool_kind: str
+    requested_action: str
+    normalized_pattern: str
+    suggested_rule: str
+    bypass_sandbox: bool
+    excerpt: str
+    status: str
+    outcome: str
+    requested_at: float
+    resolved_at: float | None = None
+    wait_seconds: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "machine": self.machine,
+            "workspace_id": self.workspace_id,
+            "space_name": self.space_name,
+            "lane_id": self.lane_id,
+            "repo_name": self.repo_name,
+            "stage": self.stage,
+            "role": self.role,
+            "pane_id": self.pane_id,
+            "agent_name": self.agent_name,
+            "prompt_kind": self.prompt_kind,
+            "tool_kind": self.tool_kind,
+            "requested_action": self.requested_action,
+            "normalized_pattern": self.normalized_pattern,
+            "suggested_rule": self.suggested_rule,
+            "bypass_sandbox": self.bypass_sandbox,
+            "excerpt": self.excerpt,
+            "status": self.status,
+            "outcome": self.outcome,
+            "requested_at": self.requested_at,
+            "resolved_at": self.resolved_at,
+            "wait_seconds": self.wait_seconds,
+        }
 
 
 class FactoryLedger:
@@ -2971,6 +3051,293 @@ class FactoryLedger:
                     ),
                 )
         return len(rows)
+
+    @staticmethod
+    def _row_to_permission_request(row: sqlite3.Row) -> PermissionRequestRecord:
+        return PermissionRequestRecord(
+            request_id=str(row["request_id"]),
+            machine=str(row["machine"] or ""),
+            workspace_id=str(row["workspace_id"] or ""),
+            space_name=str(row["space_name"] or ""),
+            lane_id=str(row["lane_id"] or ""),
+            repo_name=str(row["repo_name"] or ""),
+            stage=str(row["stage"] or ""),
+            role=str(row["role"] or ""),
+            pane_id=str(row["pane_id"] or ""),
+            agent_name=str(row["agent_name"] or ""),
+            prompt_kind=str(row["prompt_kind"] or "permission"),
+            tool_kind=str(row["tool_kind"] or "unknown"),
+            requested_action=str(row["requested_action"] or ""),
+            normalized_pattern=str(row["normalized_pattern"] or ""),
+            suggested_rule=str(row["suggested_rule"] or ""),
+            bypass_sandbox=bool(row["bypass_sandbox"]),
+            excerpt=str(row["excerpt"] or ""),
+            status=str(row["status"] or "open"),
+            outcome=str(row["outcome"] or "open"),
+            requested_at=float(row["requested_at"]),
+            resolved_at=float(row["resolved_at"]) if row["resolved_at"] is not None else None,
+            wait_seconds=float(row["wait_seconds"]) if row["wait_seconds"] is not None else None,
+        )
+
+    def open_permission_request(
+        self,
+        *,
+        role: str,
+        pane_id: str,
+        agent_name: str = "",
+        lane_id: str = "",
+        repo_name: str = "",
+        stage: str = "",
+        workspace_id: str = "",
+        space_name: str = "",
+        machine: str = "",
+        prompt_kind: str = "permission",
+        tool_kind: str = "other",
+        requested_action: str = "",
+        normalized_pattern: str = "",
+        suggested_rule: str = "",
+        bypass_sandbox: bool = False,
+        excerpt: str = "",
+        now: float | None = None,
+    ) -> tuple[PermissionRequestRecord, bool]:
+        """Record an active interactive permission prompt, deduping while open on the same pane."""
+        self._require_writable()
+        ts = time.time() if now is None else float(now)
+        pane_key = str(pane_id or "").strip()
+        pat_key = str(normalized_pattern or "").strip()
+        act_key = str(requested_action or "").strip()
+        with self._connect() as conn:
+            existing: sqlite3.Row | None = None
+            if pane_key:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM permission_requests
+                    WHERE status = 'open' AND pane_id = ?
+                    ORDER BY requested_at DESC LIMIT 1
+                    """,
+                    (pane_key,),
+                ).fetchone()
+            elif lane_id and role:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM permission_requests
+                    WHERE status = 'open' AND lane_id = ? AND role = ?
+                    ORDER BY requested_at DESC LIMIT 1
+                    """,
+                    (str(lane_id), str(role)),
+                ).fetchone()
+
+            if existing is not None:
+                same_prompt = (
+                    (pat_key and str(existing["normalized_pattern"] or "") == pat_key)
+                    or (act_key and str(existing["requested_action"] or "") == act_key)
+                    or (not pat_key and not act_key)
+                )
+                if same_prompt:
+                    # Enrich any previously missing fields without resetting requested_at.
+                    conn.execute(
+                        """
+                        UPDATE permission_requests
+                        SET workspace_id = CASE WHEN workspace_id = '' THEN ? ELSE workspace_id END,
+                            space_name = CASE WHEN space_name = '' THEN ? ELSE space_name END,
+                            excerpt = CASE WHEN ? != '' THEN ? ELSE excerpt END,
+                            requested_action = CASE WHEN requested_action = '' THEN ? ELSE requested_action END,
+                            suggested_rule = CASE WHEN suggested_rule = '' THEN ? ELSE suggested_rule END
+                        WHERE request_id = ?
+                        """,
+                        (
+                            str(workspace_id or ""),
+                            str(space_name or ""),
+                            str(excerpt or ""),
+                            str(excerpt or ""),
+                            act_key,
+                            str(suggested_rule or ""),
+                            str(existing["request_id"]),
+                        ),
+                    )
+                    refreshed = conn.execute(
+                        "SELECT * FROM permission_requests WHERE request_id = ?",
+                        (str(existing["request_id"]),),
+                    ).fetchone()
+                    return self._row_to_permission_request(refreshed or existing), False
+                # Different prompt on the same pane means previous prompt was resolved before this one appeared.
+                prev_wait = max(0.0, ts - float(existing["requested_at"]))
+                conn.execute(
+                    """
+                    UPDATE permission_requests
+                    SET status = 'resolved', outcome = 'approved', resolved_at = ?, wait_seconds = ?
+                    WHERE request_id = ?
+                    """,
+                    (ts, prev_wait, str(existing["request_id"])),
+                )
+
+            req_id = f"perm-{uuid.uuid4().hex[:10]}"
+            conn.execute(
+                """
+                INSERT INTO permission_requests (
+                    request_id, machine, workspace_id, space_name, lane_id, repo_name, stage, role,
+                    pane_id, agent_name, prompt_kind, tool_kind, requested_action, normalized_pattern,
+                    suggested_rule, bypass_sandbox, excerpt, status, outcome, requested_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 'open', ?)
+                """,
+                (
+                    req_id,
+                    str(machine or ""),
+                    str(workspace_id or ""),
+                    str(space_name or ""),
+                    str(lane_id or ""),
+                    str(repo_name or ""),
+                    str(stage or ""),
+                    str(role or ""),
+                    pane_key,
+                    str(agent_name or ""),
+                    str(prompt_kind or "permission"),
+                    str(tool_kind or "other"),
+                    act_key[:240],
+                    pat_key[:160],
+                    str(suggested_rule or "")[:160],
+                    1 if bypass_sandbox else 0,
+                    str(excerpt or "")[:240],
+                    ts,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                (
+                    lane_id or None,
+                    "permission_requested",
+                    json.dumps(
+                        {
+                            "request_id": req_id,
+                            "role": role,
+                            "pane_id": pane_key,
+                            "repo_name": repo_name,
+                            "stage": stage,
+                            "tool_kind": tool_kind,
+                            "normalized_pattern": pat_key,
+                            "excerpt": str(excerpt or "")[:160],
+                        },
+                        sort_keys=True,
+                    ),
+                    ts,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM permission_requests WHERE request_id = ?",
+                (req_id,),
+            ).fetchone()
+        return self._row_to_permission_request(row), True
+
+    def resolve_permission_requests(
+        self,
+        *,
+        request_id: str | None = None,
+        pane_id: str | None = None,
+        lane_id: str | None = None,
+        role: str | None = None,
+        outcome: str = "approved",
+        now: float | None = None,
+    ) -> list[PermissionRequestRecord]:
+        """Resolve open permission requests and compute wait duration."""
+        self._require_writable()
+        if request_id is None and pane_id is None and lane_id is None and role is None:
+            raise ValueError("resolve_permission_requests requires at least one selector")
+        clauses: list[str] = ["status = 'open'"]
+        params: list[Any] = []
+        if request_id is not None:
+            clauses.append("request_id = ?")
+            params.append(request_id)
+        if pane_id is not None:
+            clauses.append("pane_id = ?")
+            params.append(pane_id)
+        if lane_id is not None:
+            clauses.append("lane_id = ?")
+            params.append(lane_id)
+        if role is not None:
+            clauses.append("role = ?")
+            params.append(role)
+        where = " AND ".join(clauses)
+        ts = time.time() if now is None else float(now)
+        norm_outcome = str(outcome or "unknown").strip().lower() or "unknown"
+        resolved: list[PermissionRequestRecord] = []
+        with self._connect() as conn:
+            rows = conn.execute(f"SELECT * FROM permission_requests WHERE {where}", params).fetchall()
+            if not rows:
+                return []
+            for row in rows:
+                wait_s = round(max(0.0, ts - float(row["requested_at"])), 2)
+                conn.execute(
+                    """
+                    UPDATE permission_requests
+                    SET status = 'resolved', outcome = ?, resolved_at = ?, wait_seconds = ?
+                    WHERE request_id = ?
+                    """,
+                    (norm_outcome, ts, wait_s, str(row["request_id"])),
+                )
+                conn.execute(
+                    "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                    (
+                        str(row["lane_id"]) or None,
+                        "permission_resolved",
+                        json.dumps(
+                            {
+                                "request_id": str(row["request_id"]),
+                                "role": str(row["role"] or ""),
+                                "pane_id": str(row["pane_id"] or ""),
+                                "normalized_pattern": str(row["normalized_pattern"] or ""),
+                                "outcome": norm_outcome,
+                                "wait_seconds": wait_s,
+                            },
+                            sort_keys=True,
+                        ),
+                        ts,
+                    ),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM permission_requests WHERE request_id = ?",
+                    (str(row["request_id"]),),
+                ).fetchone()
+                if updated is not None:
+                    resolved.append(self._row_to_permission_request(updated))
+        return resolved
+
+    def list_permission_requests(
+        self,
+        *,
+        open_only: bool = False,
+        since: float | None = None,
+        repo_name: str | None = None,
+        role: str | None = None,
+        lane_id: str | None = None,
+        limit: int | None = None,
+    ) -> list[PermissionRequestRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if open_only:
+            clauses.append("status = 'open'")
+        if since is not None:
+            clauses.append("requested_at >= ?")
+            params.append(float(since))
+        if repo_name is not None:
+            clauses.append("repo_name = ?")
+            params.append(repo_name)
+        if role is not None:
+            clauses.append("role = ?")
+            params.append(role)
+        if lane_id is not None:
+            clauses.append("lane_id = ?")
+            params.append(lane_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim_sql = f" LIMIT {max(1, int(limit))}" if limit is not None else ""
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT * FROM permission_requests {where} ORDER BY requested_at DESC, request_id DESC{lim_sql}",
+                    params,
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [self._row_to_permission_request(row) for row in rows]
 
     def _row_to_provider_health(self, row: sqlite3.Row) -> ProviderHealthRecord:
         return ProviderHealthRecord(

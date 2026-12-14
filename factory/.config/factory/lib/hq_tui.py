@@ -252,7 +252,9 @@ class HqTuiState:
     fleet_hosts: list[dict[str, Any]] = field(default_factory=list)
     agent_statuses: dict[str, str] = field(default_factory=dict)
     ceo_blocked: bool = False
+    ceo_permission: bool = False
     ceo_detail: str = ""
+    permission_blocks: list[dict[str, Any]] = field(default_factory=list)
     max_lanes: int = DEFAULT_MAX_LANES
 
     skills_report: dict[str, Any] | None = None
@@ -1620,10 +1622,15 @@ def render_decisions_view(
         state.decisions_selected = 0
 
     title = f"DECISIONS [HQ:{state.hq_machine}]" if state.hq_machine else "DECISIONS"
+    perm_n = len(state.permission_blocks)
     head_summary = summary_segments(
         [
+            (f"🔑{perm_n} perm" if perm_n else "", "warn"),
             (f"▲{len(items)} pending" if items else "✓ all clear", "error" if items else "accent"),
-            ("▲ CEO BLOCKED" if state.ceo_blocked else "● CEO ok", "error" if state.ceo_blocked else "accent"),
+            (
+                "🔑 CEO PERM" if state.ceo_permission else ("▲ CEO BLOCKED" if state.ceo_blocked else "● CEO ok"),
+                "warn" if state.ceo_permission else ("error" if state.ceo_blocked else "accent"),
+            ),
             (f"{active_n}/{state.max_lanes} active", "normal"),
             (f"▲{attn_n} attn" if attn_n else "", "error"),
             (f"⏸{held_n} held" if held_n else "", "warn"),
@@ -3155,7 +3162,9 @@ def hydrate_state_from_hq_snapshot(state: HqTuiState, payload: dict[str, Any], *
     state.hq_machine = str(payload.get("hq_machine") or hq_machine or "")
     ceo = payload.get("ceo") if isinstance(payload.get("ceo"), dict) else {}
     state.ceo_blocked = bool(ceo.get("blocked"))
+    state.ceo_permission = bool(ceo.get("permission"))
     state.ceo_detail = str(ceo.get("detail") or "")
+    state.permission_blocks = list(payload.get("permission_blocks") or []) if isinstance(payload.get("permission_blocks"), list) else []
     state.max_lanes = max(1, int(payload.get("max_lanes") or state.max_lanes or DEFAULT_MAX_LANES))
     state.fleet_hosts = list(payload.get("fleet") or []) if isinstance(payload.get("fleet"), list) else []
 

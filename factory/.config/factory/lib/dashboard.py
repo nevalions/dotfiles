@@ -85,6 +85,8 @@ def describe_lane_status(
 
     if raw == "AWAIT_INTAKE":
         return LaneStatusMeta("needs_intake", "Needs intake", "intake", "▲", "alert", "error", 0, "attention")
+    if raw == "NEEDS_USER" and str(lane.failure_category or "").strip().lower() == "permission_blocked":
+        return LaneStatusMeta("permission", "Needs perm", "perm", "🔑", "perm", "warn", 0, "attention")
     if raw == "NEEDS_USER":
         return LaneStatusMeta("needs_user", "Needs you", "user", "▲", "alert", "error", 0, "attention")
     if raw in ("RUN", "RUNNING") and "blocked" in pane_states:
@@ -456,7 +458,9 @@ def collect_attention(
             progress=progress.get(lane.lane_id),
             max_width=40,
         )
-        if token == "factory_alert":
+        if token == "factory_perm":
+            severity = "perm"
+        elif token == "factory_alert":
             severity = "alert"
         elif token == "factory_warn":
             severity = "warn"
@@ -466,15 +470,15 @@ def collect_attention(
         detail = _clean(lane.blocker_summary)
         if not detail and prog is not None and prog.detail:
             detail = _clean(prog.detail)
-        if severity == "alert":
+        if severity in ("perm", "alert"):
             lane_alert_items[lane.lane_id] = len(items)
         items.append(
             AttentionItem(
                 severity=severity,
-                kind="lane",
+                kind="permission" if severity == "perm" else "lane",
                 target_id=lane.lane_id,
                 tab="lanes",
-                label=text.lstrip("▲⏱ "),
+                label=text.lstrip("🔑▲⏱ "),
                 detail=detail,
                 sort_ts=lane.updated_at,
             )
@@ -497,13 +501,14 @@ def collect_attention(
                     sort_ts=min(existing.sort_ts, alert.created_at),
                 )
             continue
+        is_perm_alert = alert.source in ("permission_blocked", "ceo_permission", "proactive_permission")
         items.append(
             AttentionItem(
-                severity="alert",
-                kind="alert",
+                severity="perm" if is_perm_alert else "alert",
+                kind="permission" if is_perm_alert else "alert",
                 target_id=alert.alert_id,
                 tab="dash",
-                label=_clean(alert.title) or "HUMAN ALERT",
+                label=_clean(alert.title) or ("PERMISSION NEEDED" if is_perm_alert else "HUMAN ALERT"),
                 detail=_clean(alert.body),
                 sort_ts=alert.created_at,
             )
@@ -1028,9 +1033,19 @@ def summarize_event(ev: EventRecord) -> tuple[str, str]:
         return (f"ceo wake {evt}".strip(), "warn" if p.get("notify_user") else "muted")
     if kind == "ceo_blocked":
         detail = _clean(p.get("detail") or "factory-hq needs input")
-        return (f"ceo blocked: {detail}"[:48], "error")
+        prefix = "ceo perm" if p.get("is_permission") else "ceo blocked"
+        return (f"{prefix}: {detail}"[:48], "warn" if p.get("is_permission") else "error")
     if kind == "ceo_unblocked":
         return ("ceo unblocked", "accent")
+    if kind == "permission_requested":
+        pat = _clean(p.get("normalized_pattern") or p.get("excerpt") or "permission")
+        role = _clean(p.get("role") or "")
+        head = f"perm ({role})" if role else "perm"
+        return (f"{head}: {pat}"[:48], "warn")
+    if kind == "permission_resolved":
+        pat = _clean(p.get("normalized_pattern") or "permission")
+        out = _clean(p.get("outcome") or "resolved")
+        return (f"perm {out}: {pat}"[:48], "accent" if out == "approved" else "error")
     if kind == "human_alert_opened":
         title = _clean(p.get("title") or "human alert")
         return (f"alert: {title}"[:48], "error")

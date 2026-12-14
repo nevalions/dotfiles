@@ -167,9 +167,11 @@ from .ledger import (
     write_watch_pid,
 )
 from .progress import ProgressSnapshot, resolve_lane_progress
+from .permissions_stats import infer_resolution_outcome, parse_permission_prompt
 from .releases import ReleaseWatcher, is_release_needs_operator_decision
 from .repo_policy import copy_worktree_includes, effective_delivery_mode, resolve_repo_policy
 from .stats import (
+    SIDEBAR_AUX_TOKENS,
     SIDEBAR_STALE_IDLE_SECONDS,
     SIDEBAR_TOKENS,
     compute_stats,
@@ -1115,6 +1117,12 @@ class FactoryController:
         self._lane_watchdog_extensions: dict[str, tuple[float, int]] = {}
         self._lane_progress_extensions: dict[str, tuple[float, int, float]] = {}
         self._ceo_blocked_notified: bool = False
+        self._ceo_blocked_is_permission: bool = False
+        self._ceo_pane_id: str | None = None
+        self._proactive_blocked_notified: bool = False
+        self._proactive_blocked_is_permission: bool = False
+        self._proactive_pane_id: str | None = None
+        self._proactive_live_status: str | None = None
         self._last_ceo_status: str | None = None
         self._ceo_settled_at: float | None = None
         self._ignore_next_ceo_reply_clear: bool = False
@@ -1259,6 +1267,7 @@ class FactoryController:
             "command(factory-ctl drain)",
             "command(factory-ctl resume)",
             "command(factory-ctl stats)",
+            "command(factory-ctl permissions)",
             "command(factory-ctl experiments list)",
             "command(factory-ctl experiments report)",
             "command(factory-ctl agent list)",
@@ -4505,6 +4514,7 @@ class FactoryController:
             for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
             if pid
         )
+        lane = self._resolve_lane_permission_blocks_if_unblocked(lane, statuses)
         blocker = read_json(fdir / "blocker.json")
         if (
             lane.stage == "plan"
@@ -4533,13 +4543,14 @@ class FactoryController:
 
         if blocker is None and lane.stage == "plan" and not has_plan_md:
             if blocked_pane:
-                is_perm_block, perm_detail = self._detect_permission_block(lane, statuses)
-                if is_perm_block:
+                perm_info = self._detect_permission_block_info(lane, statuses)
+                if perm_info is not None:
                     self._lane_intake_idle_since.pop(lane.lane_id, None)
                     return self._enter_permission_blocked(
                         lane,
-                        detail=perm_detail or "Command permission approval required in lane pane",
+                        detail=str(perm_info.get("detail") or "Command permission approval required in lane pane"),
                         statuses=statuses,
+                        perm_info=perm_info,
                     )
                 plan_genuine_block = self.dry_run
                 if not self.dry_run:
@@ -4602,6 +4613,15 @@ class FactoryController:
             else:
                 self._lane_intake_idle_since.pop(lane.lane_id, None)
         if blocker is not None or blocked_pane:
+            if blocker is None and blocked_pane:
+                perm_info = self._detect_permission_block_info(lane, statuses)
+                if perm_info is not None:
+                    return self._enter_permission_blocked(
+                        lane,
+                        detail=str(perm_info.get("detail") or "Command permission approval required in lane pane"),
+                        statuses=statuses,
+                        perm_info=perm_info,
+                    )
             blocked_roles: list[tuple[str, str]] = []
             for role_prefix, pid in (("orch", lane.orch_pane), ("brain", lane.brain_pane), ("build", lane.build_pane)):
                 if pid and statuses.get(pid) == "blocked":
@@ -4730,7 +4750,7 @@ class FactoryController:
                     cleaned_meta, meta_changed = _clear_startup_pending_meta(lane.pipeline_meta)
                     if meta_changed:
                         updates["pipeline_meta"] = cleaned_meta
-                    if lane.failure_category == "startup_blocked":
+                    if lane.failure_category in ("startup_blocked", "permission_blocked"):
                         updates["failure_category"] = None
                     lane = self.ledger.update_lane(lane.lane_id, **updates)
                     self._lane_idle_since.pop(lane.lane_id, None)
@@ -6860,32 +6880,94 @@ class FactoryController:
                 pass
         return updated
 
+    def _detect_permission_block_info(
+        self,
+        lane: LaneRecord,
+        statuses: dict[str, str],
+        blocked_details: dict[str, tuple[str | None, str | None]] | None = None,
+    ) -> dict[str, Any] | None:
+        details_map = blocked_details if blocked_details is not None else self._pane_blocked_details
+        blocked_entries: list[tuple[str, str]] = [
+            (role, pid)
+            for role, pid in (("orch", lane.orch_pane), ("brain", lane.brain_pane), ("build", lane.build_pane))
+            if pid and statuses.get(pid) == "blocked"
+        ]
+        for role, pid in blocked_entries:
+            kind, msg = details_map.get(pid, (None, None))
+            recent = ""
+            if not self.dry_run:
+                try:
+                    recent = self.herdr.agent_read(pid, lines=30)
+                except Exception:
+                    recent = ""
+            is_explicit_kind = str(kind or "").strip().lower() == "permission"
+            if not is_explicit_kind and recent and not _is_genuine_pane_block(kind, recent):
+                continue
+            parsed = parse_permission_prompt(
+                recent,
+                status_kind=kind,
+                status_msg=msg,
+                role=role,
+            )
+            if is_explicit_kind or parsed.get("is_physical_permission"):
+                detail = str(parsed.get("excerpt") or msg or summarize_blocked_pane_output(recent, fallback="") or "Command permission approval required in lane pane")
+                return {
+                    "role": role,
+                    "pane_id": pid,
+                    "agent_name": _agent_name(role, lane.lane_id),
+                    "detail": detail,
+                    "parsed": parsed,
+                }
+        return None
+
     def _detect_permission_block(
         self,
         lane: LaneRecord,
         statuses: dict[str, str],
         blocked_details: dict[str, tuple[str | None, str | None]] | None = None,
     ) -> tuple[bool, str | None]:
-        details_map = blocked_details if blocked_details is not None else self._pane_blocked_details
-        blocked_pids = [
-            pid
-            for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
-            if pid and statuses.get(pid) == "blocked"
-        ]
-        for pid in blocked_pids:
-            kind, msg = details_map.get(pid, (None, None))
-            if str(kind or "").strip().lower() == "permission":
-                return True, (msg or "Command permission approval required in lane pane")
-        if not self.dry_run:
-            for pid in blocked_pids:
+        info = self._detect_permission_block_info(lane, statuses, blocked_details=blocked_details)
+        if info is not None:
+            return True, str(info.get("detail") or "Command permission approval required in lane pane")
+        return False, None
+
+    def _resolve_lane_permission_blocks_if_unblocked(
+        self,
+        lane: LaneRecord,
+        statuses: dict[str, str],
+    ) -> LaneRecord:
+        open_reqs = self.ledger.list_permission_requests(open_only=True, lane_id=lane.lane_id)
+        if not open_reqs:
+            return lane
+        still_blocked_any = False
+        for req in open_reqs:
+            pid = req.pane_id
+            cur_st = str(statuses.get(pid) or "").strip().lower() if pid else ""
+            if pid and cur_st == "blocked":
+                still_blocked_any = True
+                continue
+            recent = ""
+            if pid and not self.dry_run:
                 try:
-                    recent = self.herdr.agent_read(pid, lines=25)
+                    recent = self.herdr.agent_read(pid, lines=15)
                 except Exception:
                     recent = ""
-                summary = summarize_blocked_pane_output(recent, fallback="")
-                if summary and _looks_like_permission_prompt(recent):
-                    return True, summary
-        return False, None
+            outcome = infer_resolution_outcome(recent, next_status=cur_st or None)
+            self.ledger.resolve_permission_requests(request_id=req.request_id, outcome=outcome)
+        if not still_blocked_any:
+            self.ledger.resolve_alerts(
+                lane_id=lane.lane_id,
+                source="permission_blocked",
+                resolved_by="permission_resolved",
+            )
+            if lane.status == "NEEDS_USER" and lane.failure_category == "permission_blocked":
+                lane = self.ledger.update_lane(
+                    lane.lane_id,
+                    status="RUN",
+                    blocker_summary=None,
+                    failure_category=None,
+                )
+        return lane
 
     def _enter_permission_blocked(
         self,
@@ -6893,6 +6975,7 @@ class FactoryController:
         *,
         detail: str,
         statuses: dict[str, str],
+        perm_info: Mapping[str, Any] | None = None,
     ) -> LaneRecord:
         clean_detail = detail.strip() or "Command permission approval required in lane pane"
         summary = (
@@ -6900,6 +6983,41 @@ class FactoryController:
             if clean_detail.lower().startswith("permission ")
             else f"Permission required: {clean_detail}"
         )[:240]
+        info = dict(perm_info or {})
+        parsed = dict(info.get("parsed") or {}) if isinstance(info.get("parsed"), Mapping) else parse_permission_prompt(clean_detail)
+        pane_id = str(info.get("pane_id") or "")
+        role = str(info.get("role") or "")
+        agent_name = str(info.get("agent_name") or "")
+        if not pane_id:
+            for r, pid in (("orch", lane.orch_pane), ("brain", lane.brain_pane), ("build", lane.build_pane)):
+                if pid and statuses.get(pid) == "blocked":
+                    pane_id = pid
+                    role = role or r
+                    agent_name = agent_name or _agent_name(r, lane.lane_id)
+                    break
+
+        try:
+            self.ledger.open_permission_request(
+                role=role or "lane",
+                pane_id=pane_id,
+                agent_name=agent_name,
+                lane_id=lane.lane_id,
+                repo_name=lane.repo_name,
+                stage=lane.stage,
+                workspace_id=lane.workspace_id or "",
+                space_name=lane.lane_id,
+                machine=lane.machine or "",
+                prompt_kind=str(parsed.get("prompt_kind") or "permission"),
+                tool_kind=str(parsed.get("tool_kind") or "command"),
+                requested_action=str(parsed.get("requested_action") or clean_detail),
+                normalized_pattern=str(parsed.get("normalized_pattern") or ""),
+                suggested_rule=str(parsed.get("suggested_rule") or ""),
+                bypass_sandbox=bool(parsed.get("bypass_sandbox")),
+                excerpt=str(parsed.get("excerpt") or clean_detail),
+            )
+        except Exception:
+            pass
+
         was_same = (
             lane.status == "NEEDS_USER"
             and lane.failure_category == "permission_blocked"
@@ -6923,14 +7041,16 @@ class FactoryController:
                 body=summary,
                 lane_id=lane.lane_id,
                 source="permission_blocked",
-                sound="request",
+                sound="permission",
             )
             if created:
                 try:
                     self.herdr.notification_show(
                         f"Permission needed: {lane.lane_id}",
                         body=summary,
-                        sound="request",
+                        sound="permission",
+                        space_name=lane.lane_id,
+                        pane_id=pane_id or None,
                     )
                 except Exception:
                     pass
@@ -6981,29 +7101,61 @@ class FactoryController:
         statuses = agent_statuses or {}
         stale_after = self._stale_idle_threshold()
 
-        def _send(ws_id: str, token_name: str, value: str) -> None:
+        def _send(
+            ws_id: str,
+            token_name: str,
+            value: str,
+            *,
+            extra_tokens: dict[str, str] | None = None,
+        ) -> None:
+            extras = {k: v for k, v in (extra_tokens or {}).items() if v}
+            cache_val = f"{value}|{json.dumps(extras, sort_keys=True)}" if extras else value
             prev = self._sidebar_meta_cache.get(ws_id)
-            if prev is not None and prev[0] == token_name and prev[1] == value and (now - prev[2]) < refresh_sec:
+            if prev is not None and prev[0] == token_name and prev[1] == cache_val and (now - prev[2]) < refresh_sec:
                 return
-            clear_list = [tok for tok in SIDEBAR_TOKENS if tok != token_name]
+            payload_tokens = {token_name: value, **extras}
+            clear_list = [
+                tok
+                for tok in (*SIDEBAR_TOKENS, *SIDEBAR_AUX_TOKENS)
+                if tok not in payload_tokens
+            ]
             try:
                 self.herdr.workspace_report_metadata(
                     ws_id,
                     source="factory-ctl",
-                    tokens={token_name: value},
+                    tokens=payload_tokens,
                     clear_tokens=clear_list,
                     ttl_ms=ttl_ms,
                 )
-                self._sidebar_meta_cache[ws_id] = (token_name, value, now)
+                self._sidebar_meta_cache[ws_id] = (token_name, cache_val, now)
             except Exception:
                 pass
 
         attention_count = 0
+        permission_count = 0
         ceo_count = 0
         stale_count = 0
         alert_lane_ids: set[str] = set()
+        perm_lane_ids: set[str] = set()
         remote_lanes: list[LaneRecord] = []
         remote_tokens: list[TokenUsageRecord] = []
+        open_perm_reqs = self.ledger.list_permission_requests(open_only=True)
+        open_perm_by_lane: dict[str, list[str]] = {}
+        for req in open_perm_reqs:
+            if req.lane_id:
+                open_perm_by_lane.setdefault(req.lane_id, [])
+                if req.pane_id and req.pane_id not in open_perm_by_lane[req.lane_id]:
+                    open_perm_by_lane[req.lane_id].append(req.pane_id)
+        ceo_perm_active = bool(self._ceo_blocked_is_permission) or any(
+            req.role == "ceo" and not req.lane_id for req in open_perm_reqs
+        )
+        proactive_perm_active = bool(self._proactive_blocked_is_permission) or any(
+            req.role == "proactive" and not req.lane_id for req in open_perm_reqs
+        )
+        if ceo_perm_active:
+            permission_count += 1
+        if proactive_perm_active:
+            permission_count += 1
         try:
             wall_now = time.time()
             token_totals: dict[str, int] = {}
@@ -7025,6 +7177,22 @@ class FactoryController:
                     statuses=statuses,
                     mono_now=now,
                 )
+                lane_perm_panes = list(open_perm_by_lane.get(lane.lane_id) or ())
+                for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane):
+                    if not pid or statuses.get(pid) != "blocked":
+                        continue
+                    kind, _msg = self._pane_blocked_details.get(pid, (None, None))
+                    if str(kind or "").strip().lower() == "permission" and pid not in lane_perm_panes:
+                        lane_perm_panes.append(pid)
+                has_perm_block = bool(lane_perm_panes) or (
+                    lane.status == "NEEDS_USER" and lane.failure_category == "permission_blocked"
+                )
+                if has_perm_block and not lane_perm_panes:
+                    lane_perm_panes = [
+                        pid
+                        for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
+                        if pid and statuses.get(pid) == "blocked"
+                    ]
 
                 progress = (
                     resolve_lane_progress(lane.worktree_path, lane_id=lane.lane_id)
@@ -7038,27 +7206,43 @@ class FactoryController:
                     idle_seconds=idle_seconds,
                     stale_after_seconds=stale_after,
                     has_blocked_pane=has_blocked_pane,
+                    has_permission_block=has_perm_block,
                     progress=progress,
                 )
-                if token_name == "factory_alert":
+                if token_name == "factory_perm":
+                    permission_count += 1
+                    perm_lane_ids.add(lane.lane_id)
+                elif token_name == "factory_alert":
                     attention_count += 1
                     alert_lane_ids.add(lane.lane_id)
                 elif lane.status == "NEEDS_CEO":
                     ceo_count += 1
                 elif token_name == "factory_warn" and lane.status == "RUN":
                     stale_count += 1
-                _send(lane.workspace_id, token_name, text)
+                extra_toks = {"factory_perm_panes": ",".join(lane_perm_panes)} if token_name == "factory_perm" and lane_perm_panes else None
+                _send(lane.workspace_id, token_name, text, extra_tokens=extra_toks)
             for alert in self.ledger.list_alerts(open_only=True):
+                if alert.source in ("ceo_permission", "proactive_permission", "permission_blocked"):
+                    continue
                 if ceo_blocked and alert.source == "ceo_blocked":
                     continue
-                if alert.lane_id is None or alert.lane_id not in alert_lane_ids:
+                if alert.lane_id is None or (alert.lane_id not in alert_lane_ids and alert.lane_id not in perm_lane_ids):
                     attention_count += 1
             for snap in self._fleet_snapshots:
                 if not snap.ok:
                     continue
                 remote_tokens.extend(snap.token_usage)
                 remote_alert_lane_ids: set[str] = set()
+                remote_perm_lane_ids: set[str] = set()
                 remote_ceo_lane_ids: set[str] = set()
+                remote_open_perm_lanes: set[str] = set()
+                for rreq in snap.permission_requests:
+                    if rreq.status != "open":
+                        continue
+                    if rreq.lane_id:
+                        remote_open_perm_lanes.add(rreq.lane_id)
+                    else:
+                        permission_count += 1
                 for rlane in snap.lanes:
                     remote_lanes.append(rlane)
                     if rlane.status in ("CLEANED", "CANCELLED"):
@@ -7068,14 +7252,21 @@ class FactoryController:
                         for pid in (rlane.orch_pane, rlane.brain_pane, rlane.build_pane)
                         if pid
                     )
+                    r_has_perm = rlane.lane_id in remote_open_perm_lanes or (
+                        rlane.status == "NEEDS_USER" and rlane.failure_category == "permission_blocked"
+                    )
                     r_prog = snap.progress.get(rlane.lane_id) if rlane.status == "RUN" else None
                     r_tok, _r_text = format_lane_sidebar_badge(
                         rlane,
                         now=wall_now,
                         has_blocked_pane=r_has_blocked,
+                        has_permission_block=r_has_perm,
                         progress=r_prog,
                     )
-                    if r_tok == "factory_alert":
+                    if r_tok == "factory_perm":
+                        permission_count += 1
+                        remote_perm_lane_ids.add(rlane.lane_id)
+                    elif r_tok == "factory_alert":
                         attention_count += 1
                         remote_alert_lane_ids.add(rlane.lane_id)
                     elif rlane.status == "NEEDS_CEO":
@@ -7084,12 +7275,14 @@ class FactoryController:
                     elif r_tok == "factory_warn" and rlane.status == "RUN":
                         stale_count += 1
                 for ralert in snap.open_alerts:
-                    if ralert.lane_id is None or ralert.lane_id not in remote_alert_lane_ids:
+                    if ralert.source in ("ceo_permission", "proactive_permission", "permission_blocked"):
+                        continue
+                    if ralert.lane_id is None or (ralert.lane_id not in remote_alert_lane_ids and ralert.lane_id not in remote_perm_lane_ids):
                         attention_count += 1
                 for pkt in snap.pending_ceo_packets:
                     raw_lid = str(pkt.get("lane_id") or "")
                     q_lid = qualify_machine_key(snap.machine, raw_lid) if raw_lid else ""
-                    if q_lid and (q_lid in remote_ceo_lane_ids or q_lid in remote_alert_lane_ids):
+                    if q_lid and (q_lid in remote_ceo_lane_ids or q_lid in remote_alert_lane_ids or q_lid in remote_perm_lane_ids):
                         continue
                     ceo_count += 1
             for stale_id in list(self._lane_idle_since):
@@ -7136,16 +7329,30 @@ class FactoryController:
                     attention_count=attention_count,
                     ceo_count=ceo_count,
                     stale_count=stale_count,
-                    ceo_blocked=ceo_blocked,
+                    ceo_blocked=ceo_blocked and not ceo_perm_active,
+                    permission_count=permission_count,
+                    ceo_permission=ceo_perm_active,
                 )
-                _send(hq_ws, hq_tok, hq_text)
+                hq_extra = (
+                    {"factory_perm_panes": self._ceo_pane_id}
+                    if ceo_perm_active and self._ceo_pane_id
+                    else None
+                )
+                _send(hq_ws, hq_tok, hq_text, extra_tokens=hq_extra)
+            proactive_ws, _ = self._find_existing_proactive()
+            if proactive_ws:
+                if proactive_perm_active:
+                    p_extra = {"factory_perm_panes": self._proactive_pane_id} if self._proactive_pane_id else None
+                    _send(proactive_ws, "factory_perm", "🔑PERM", extra_tokens=p_extra)
+                else:
+                    _send(proactive_ws, "factory_stats", "active")
             dec_ws = self._find_existing_decisions()
             if dec_ws:
                 decisions_count = self._pending_decisions_badge_count()
                 queued_count = len(self._collect_undelivered_human_decisions())
                 if decisions_count > 0:
                     _send(dec_ws, "factory_alert", f"▲{decisions_count} DECIDE")
-                elif ceo_blocked:
+                elif ceo_blocked and not ceo_perm_active:
                     _send(dec_ws, "factory_alert", "▲CEO BLOCKED")
                 elif queued_count > 0:
                     _send(dec_ws, "factory_warn", f"◌{queued_count} queued")
@@ -7159,9 +7366,14 @@ class FactoryController:
         blocked_details: dict[str, tuple[str | None, str | None]] = {}
         ceo_pane: str | None = None
         ceo_status: str | None = None
+        proactive_pane: str | None = None
+        proactive_status: str | None = None
         self._last_collected_agents = []
         if self.dry_run or not self.herdr.is_inside_herdr():
             self._pane_blocked_details = blocked_details
+            self._ceo_pane_id = None
+            self._proactive_pane_id = None
+            self._proactive_live_status = None
             return statuses, ceo_pane, ceo_status
 
         try:
@@ -7189,12 +7401,21 @@ class FactoryController:
                         str(st_kind) if st_kind else None,
                         str(st_msg) if st_msg else None,
                     )
-            if str(agent.get("name") or "").strip().lower() == "ceo":
+            agent_name_low = str(agent.get("name") or "").strip().lower()
+            if agent_name_low == "ceo":
                 ceo_pane = pid or ceo_pane
                 norm = st_str.strip().lower()
                 if norm:
                     ceo_status = norm
+            elif agent_name_low == "proactive":
+                proactive_pane = pid or proactive_pane
+                norm = st_str.strip().lower()
+                if norm:
+                    proactive_status = norm
         self._pane_blocked_details = blocked_details
+        self._ceo_pane_id = ceo_pane
+        self._proactive_pane_id = proactive_pane
+        self._proactive_live_status = proactive_status
         return statuses, ceo_pane, ceo_status
 
     @staticmethod
@@ -8027,31 +8248,188 @@ class FactoryController:
         if ceo_blocked and not self._ceo_blocked_notified:
             raw_output = ""
             try:
-                raw_output = self.herdr.agent_read("ceo", lines=15)
+                raw_output = self.herdr.agent_read("ceo", lines=25)
             except Exception:
                 raw_output = ""
-            detail = summarize_blocked_pane_output(raw_output)
+            kind, msg = self._pane_blocked_details.get(ceo_pane, (None, None)) if ceo_pane else (None, None)
+            parsed = parse_permission_prompt(raw_output, status_kind=kind, status_msg=msg, role="ceo")
+            is_perm = str(kind or "").strip().lower() == "permission" or bool(parsed.get("is_physical_permission"))
+            detail = (
+                str(parsed.get("excerpt") or "")
+                if is_perm
+                else summarize_blocked_pane_output(raw_output)
+            ) or "CEO pane in factory-hq is blocked waiting for input"
             self._ceo_blocked_notified = True
-            try:
-                self.herdr.notification_show(
-                    "Factory HQ chat needs input",
+            self._ceo_blocked_is_permission = is_perm
+            if is_perm:
+                hq_ws = ""
+                try:
+                    ws_id, _ = self._find_existing_hq()
+                    hq_ws = ws_id or ""
+                except Exception:
+                    hq_ws = ""
+                try:
+                    self.ledger.open_permission_request(
+                        role="ceo",
+                        pane_id=ceo_pane or "ceo",
+                        agent_name="ceo",
+                        workspace_id=hq_ws,
+                        space_name="factory-hq",
+                        prompt_kind=str(parsed.get("prompt_kind") or "permission"),
+                        tool_kind=str(parsed.get("tool_kind") or "command"),
+                        requested_action=str(parsed.get("requested_action") or detail),
+                        normalized_pattern=str(parsed.get("normalized_pattern") or ""),
+                        suggested_rule=str(parsed.get("suggested_rule") or ""),
+                        bypass_sandbox=bool(parsed.get("bypass_sandbox")),
+                        excerpt=detail,
+                    )
+                except Exception:
+                    pass
+                try:
+                    self.herdr.notification_show(
+                        "Permission needed: Factory HQ CEO",
+                        body=detail,
+                        sound="permission",
+                        space_name="factory-hq",
+                        pane_id=ceo_pane,
+                    )
+                except Exception:
+                    pass
+                self.ledger.open_alert(
+                    "Permission needed: Factory HQ CEO",
                     body=detail,
-                    sound="request",
+                    source="ceo_permission",
+                    sound="permission",
+                    dedupe_key="hq:ceo_permission",
                 )
-            except Exception:
-                pass
-            self.ledger.open_alert(
-                "Factory HQ CEO blocked on input",
-                body=detail or "CEO pane is blocked awaiting permission/input",
-                source="ceo_blocked",
-                sound="request",
-                dedupe_key="hq:ceo_blocked",
+            else:
+                try:
+                    self.herdr.notification_show(
+                        "Factory HQ chat needs input",
+                        body=detail,
+                        sound="request",
+                        space_name="factory-hq",
+                        pane_id=ceo_pane,
+                    )
+                except Exception:
+                    pass
+                self.ledger.open_alert(
+                    "Factory HQ CEO blocked on input",
+                    body=detail or "CEO pane is blocked awaiting permission/input",
+                    source="ceo_blocked",
+                    sound="request",
+                    dedupe_key="hq:ceo_blocked",
+                )
+            self.ledger.record_event(
+                "ceo_blocked",
+                {
+                    "pane_id": ceo_pane,
+                    "detail": detail,
+                    "is_permission": is_perm,
+                    "normalized_pattern": str(parsed.get("normalized_pattern") or "") if is_perm else "",
+                },
             )
-            self.ledger.record_event("ceo_blocked", {"pane_id": ceo_pane, "detail": detail})
         elif not ceo_blocked and self._ceo_blocked_notified:
+            was_perm = self._ceo_blocked_is_permission
             self._ceo_blocked_notified = False
+            self._ceo_blocked_is_permission = False
+            if was_perm or self.ledger.list_permission_requests(open_only=True, role="ceo"):
+                raw_after = ""
+                if not self.dry_run:
+                    try:
+                        raw_after = self.herdr.agent_read("ceo", lines=15)
+                    except Exception:
+                        raw_after = ""
+                outcome = infer_resolution_outcome(raw_after, next_status="working")
+                try:
+                    self.ledger.resolve_permission_requests(role="ceo", outcome=outcome)
+                except Exception:
+                    pass
+                self.ledger.resolve_alerts(dedupe_key="hq:ceo_permission", source="ceo_permission", resolved_by="ceo_unblocked")
             self.ledger.resolve_alerts(dedupe_key="hq:ceo_blocked", source="ceo_blocked", resolved_by="ceo_unblocked")
-            self.ledger.record_event("ceo_unblocked", {"pane_id": ceo_pane})
+            self.ledger.record_event("ceo_unblocked", {"pane_id": ceo_pane, "was_permission": was_perm})
+
+    def _handle_proactive_blocked_transition(self, proactive_pane: str | None, proactive_status: str | None) -> None:
+        proactive_blocked = proactive_status == "blocked"
+        if proactive_blocked and not self._proactive_blocked_notified:
+            raw_output = ""
+            if not self.dry_run:
+                try:
+                    raw_output = self.herdr.agent_read(proactive_pane or "proactive", lines=25)
+                except Exception:
+                    raw_output = ""
+            kind, msg = self._pane_blocked_details.get(proactive_pane, (None, None)) if proactive_pane else (None, None)
+            parsed = parse_permission_prompt(raw_output, status_kind=kind, status_msg=msg, role="proactive")
+            is_perm = str(kind or "").strip().lower() == "permission" or bool(parsed.get("is_physical_permission"))
+            detail = (
+                str(parsed.get("excerpt") or "")
+                if is_perm
+                else summarize_blocked_pane_output(raw_output, fallback="Proactive pane is blocked waiting for input")
+            ) or "Proactive pane is blocked waiting for input"
+            self._proactive_blocked_notified = True
+            self._proactive_blocked_is_permission = is_perm
+            if is_perm:
+                pro_ws = ""
+                try:
+                    ws_id, _ = self._find_existing_proactive()
+                    pro_ws = ws_id or ""
+                except Exception:
+                    pro_ws = ""
+                try:
+                    self.ledger.open_permission_request(
+                        role="proactive",
+                        pane_id=proactive_pane or "proactive",
+                        agent_name="proactive",
+                        workspace_id=pro_ws,
+                        space_name="factory-proactive",
+                        prompt_kind=str(parsed.get("prompt_kind") or "permission"),
+                        tool_kind=str(parsed.get("tool_kind") or "command"),
+                        requested_action=str(parsed.get("requested_action") or detail),
+                        normalized_pattern=str(parsed.get("normalized_pattern") or ""),
+                        suggested_rule=str(parsed.get("suggested_rule") or ""),
+                        bypass_sandbox=bool(parsed.get("bypass_sandbox")),
+                        excerpt=detail,
+                    )
+                except Exception:
+                    pass
+                try:
+                    self.herdr.notification_show(
+                        "Permission needed: Factory Proactive",
+                        body=detail,
+                        sound="permission",
+                        space_name="factory-proactive",
+                        pane_id=proactive_pane,
+                    )
+                except Exception:
+                    pass
+                self.ledger.open_alert(
+                    "Permission needed: Factory Proactive",
+                    body=detail,
+                    source="proactive_permission",
+                    sound="permission",
+                    dedupe_key="hq:proactive_permission",
+                )
+        elif not proactive_blocked and self._proactive_blocked_notified:
+            was_perm = self._proactive_blocked_is_permission
+            self._proactive_blocked_notified = False
+            self._proactive_blocked_is_permission = False
+            if was_perm or self.ledger.list_permission_requests(open_only=True, role="proactive"):
+                raw_after = ""
+                if not self.dry_run:
+                    try:
+                        raw_after = self.herdr.agent_read(proactive_pane or "proactive", lines=15)
+                    except Exception:
+                        raw_after = ""
+                outcome = infer_resolution_outcome(raw_after, next_status=proactive_status)
+                try:
+                    self.ledger.resolve_permission_requests(role="proactive", outcome=outcome)
+                except Exception:
+                    pass
+                self.ledger.resolve_alerts(
+                    dedupe_key="hq:proactive_permission",
+                    source="proactive_permission",
+                    resolved_by="proactive_unblocked",
+                )
 
     def _handle_ceo_state_transitions(self, ceo_pane: str | None, ceo_status: str | None) -> None:
         ceo_blocked = ceo_status == "blocked"
@@ -8810,6 +9188,7 @@ class FactoryController:
             pass
         ceo_blocked = ceo_status == "blocked"
         self._handle_ceo_state_transitions(ceo_pane, ceo_status)
+        self._handle_proactive_blocked_transition(self._proactive_pane_id, self._proactive_live_status)
         updated: list[LaneRecord] = []
         for lane in self.ledger.list_lanes(active_only=True):
             if lane.status == "HELD":

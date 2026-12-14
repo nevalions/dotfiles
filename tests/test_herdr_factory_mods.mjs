@@ -149,7 +149,7 @@ function setupEnv(overrides = {}) {
 }
 
 const { default: AgentsPlus, isFactoryTerminal, displayStatus } = await import("../herdr-app/.config/herdr-app/mods/agents-plus/main.js");
-const { default: ToastPlus, classifyAgentDoneToast } = await import("../herdr-app/.config/herdr-app/mods/toast-plus/main.js");
+const { default: ToastPlus, classifyAgentDoneToast, classifyPermissionToast } = await import("../herdr-app/.config/herdr-app/mods/toast-plus/main.js");
 const { default: SpacesPlus, aggregateAgents } = await import("../herdr-app/.config/herdr-app/mods/spaces-plus/main.js");
 
 test("agents-plus puts factory working/done/idle under Factory work and keeps non-factory working/done separate", () => {
@@ -394,4 +394,60 @@ test("agents-plus lists separate factory-decisions session in Needs you when ale
   assert.match(clearText, /Factory work/);
   assert.match(clearText, /factory-decisions/);
   assert.match(clearText, /✓ clear/);
+});
+
+test("agents-plus puts physical permission factory panes in Needs permission above Needs you", () => {
+  const { cx } = setupEnv({
+    shared: {
+      "agents.sort": "priority",
+      "spaces-plus.badges": {
+        "sp-lane": { key: "factory_perm", text: "🔑PERM:impl 2m" },
+        "sp-dec": { key: "factory_alert", text: "▲1 DECIDE" },
+      },
+      "spaces-plus.permPanes": ["t4w"],
+    },
+    spaces: [
+      { id: "sp-lane", name: "kube-impl-1", tabs: [{ id: "tb-lane", name: "1", named: false, active: true }] },
+      { id: "sp-dec", name: "factory-decisions", tabs: [{ id: "tb-dec", name: "1", named: false, active: true }] },
+    ],
+    panes: [{ pane: "p-dec", tab: "tb-dec", terminal: "t-dec", focused: false }],
+    terminals: [{ address: "t4w", state: "live", labels: { "factory.agent": "build-kube-impl-1" } }],
+    agents: [
+      { address: "t4w", pane: "p-build", space: "sp-lane", space_name: "kube-impl-1", tab: "tb-lane", status: "blocked", seq: 6, focused: false, pinned: false, program: { key: "agy", name: "agy" } },
+    ],
+  });
+
+  assert.equal(displayStatus("blocked", true, true), "permission");
+  assert.equal(displayStatus("blocked", true, false), "blocked");
+
+  const view = new AgentsPlus();
+  view.init({}, cx);
+  const tree = view.render(cx)[ELEMENT];
+  const secPerm = findNodes(tree, (n) => n.id === "sec-6");
+  const secNeedsYou = findNodes(tree, (n) => n.id === "sec-5");
+  assert.equal(secPerm.length, 1);
+  assert.match(flattenText(secPerm[0]), /Needs permission 1/);
+  assert.equal(secNeedsYou.length, 1);
+  assert.match(flattenText(secNeedsYou[0]), /Needs you 1/);
+});
+
+test("toast-plus distinguishes physical permission toasts with PERM badge", () => {
+  assert.deepEqual(classifyPermissionToast({ level: "warning", title: "Permission needed: kube-impl-1" }), { isPermission: true });
+  assert.deepEqual(classifyPermissionToast({ level: "error", title: "Factory HQ chat needs input" }), { isPermission: false });
+
+  const env = setupEnv({
+    props: {
+      overlay: "ov-perm",
+      level: "warning",
+      title: "Permission needed: kube-impl-1",
+      body: "docker compose up",
+      action: { name: "pane.focus", args: { pane: "p-build" } },
+    },
+  });
+  const toast = new ToastPlus();
+  toast.init({}, env.cx);
+  assert.equal(toast.suppressed, false);
+  const rendered = flattenText(toast.render(env.cx)[ELEMENT]);
+  assert.match(rendered, /PERM/);
+  assert.match(rendered, /Permission needed: kube-impl-1/);
 });

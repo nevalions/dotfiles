@@ -640,6 +640,9 @@ class HerdrBackend(ABC):
         title: str,
         body: str | None = None,
         sound: str | None = None,
+        *,
+        space_name: str | None = None,
+        pane_id: str | None = None,
     ) -> dict[str, Any]:
         ...
 
@@ -925,12 +928,16 @@ class HerdrTuiBackend(HerdrBackend):
         title: str,
         body: str | None = None,
         sound: str | None = None,
+        *,
+        space_name: str | None = None,
+        pane_id: str | None = None,
     ) -> dict[str, Any]:
         cmd = ["notification", "show", title]
         if body is not None:
             cmd.extend(["--body", body])
         if sound is not None:
-            cmd.extend(["--sound", sound])
+            norm_s = "request" if sound.strip().lower() == "permission" else sound
+            cmd.extend(["--sound", norm_s])
         return unwrap_result(self._run(cmd))
 
     def subscribe_events(
@@ -2433,13 +2440,14 @@ class HerdrAppBackend(HerdrBackend):
         sound: str | None,
         level: str,
         space_name: str | None = "factory-hq",
+        pane_id: str | None = None,
     ) -> dict[str, Any]:
         notif_path = self._notifications_file()
         notif_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = notif_path.with_name("notifications.lock")
         now_ms = int(time.time() * 1000)
         entry_id = uuid.uuid4().hex
-        entry = {
+        entry: dict[str, Any] = {
             "id": entry_id,
             "ts_ms": now_ms,
             "title": title,
@@ -2448,6 +2456,8 @@ class HerdrAppBackend(HerdrBackend):
             "level": level,
             "space_name": space_name,
         }
+        if pane_id:
+            entry["pane_id"] = pane_id
         with open(lock_path, "a+", encoding="utf-8") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
@@ -2491,11 +2501,13 @@ class HerdrAppBackend(HerdrBackend):
     def _play_host_sound(sound: str) -> dict[str, Any]:
         norm = sound.strip().lower()
         sound_files = {
+            "permission": "/usr/share/sounds/freedesktop/stereo/bell.oga",
             "request": "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
             "blocked": "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
             "done": "/usr/share/sounds/freedesktop/stereo/complete.oga",
         }
         event_names = {
+            "permission": "bell",
             "request": "dialog-warning",
             "blocked": "dialog-warning",
             "done": "complete",
@@ -2545,11 +2557,16 @@ class HerdrAppBackend(HerdrBackend):
         title: str,
         body: str | None = None,
         sound: str | None = None,
+        *,
+        space_name: str | None = None,
+        pane_id: str | None = None,
     ) -> dict[str, Any]:
         raw_sound = (sound or "").strip()
         norm_sound: str | None = None if raw_sound.lower() in ("", "none", "off") else raw_sound
         lower_sound = (norm_sound or "").lower()
-        if lower_sound in ("request", "blocked"):
+        if lower_sound == "permission":
+            level = "permission"
+        elif lower_sound in ("request", "blocked"):
             level = "error"
         elif lower_sound == "done":
             level = "success"
@@ -2563,7 +2580,8 @@ class HerdrAppBackend(HerdrBackend):
                     body=body,
                     sound=norm_sound,
                     level=level,
-                    space_name="factory-hq",
+                    space_name=space_name or "factory-hq",
+                    pane_id=pane_id,
                 )
             except OSError as exc:
                 app_channel = {"queued": False, "reason": str(exc)}
@@ -2572,7 +2590,9 @@ class HerdrAppBackend(HerdrBackend):
 
         if shutil.which("notify-send"):
             cmd = ["notify-send", "--app-name=Factory"]
-            if (norm_sound or "").lower() in ("request", "blocked"):
+            if lower_sound == "permission":
+                cmd.extend(["-u", "critical", "-i", "dialog-password"])
+            elif lower_sound in ("request", "blocked"):
                 cmd.extend(["-u", "critical"])
             cmd.extend([title, body or ""])
             try:

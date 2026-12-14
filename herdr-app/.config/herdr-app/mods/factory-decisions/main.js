@@ -258,7 +258,7 @@ export default class FactoryDecisions extends View {
     const items = [];
     for (const al of d.alerts ?? []) {
       if (al.status && al.status !== "open") continue;
-      if (al.source === "ceo_blocked") continue;
+      if (al.source === "ceo_blocked" || al.source === "permission_blocked" || al.source === "ceo_permission" || al.source === "proactive_permission") continue;
       const ln = al.lane_id ? lanesById.get(al.lane_id) : null;
       if (al.lane_id) covered.add(al.lane_id);
       const body = String(al.body ?? "");

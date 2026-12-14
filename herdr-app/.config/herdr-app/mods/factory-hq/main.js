@@ -28,6 +28,7 @@ const REPO_FILTERS = ["all", "enabled", "prioritized", "disabled"];
 
 export function palette(t) {
   return {
+    perm: "#fab387",
     alert: t.ansi1 || t.blocked || "#f38ba8",
     warn: t.ansi3 || "#f9e2af",
     ok: t.ansi2 || t.done || "#a6e3a1",
@@ -197,6 +198,9 @@ export function laneStatusMeta(lane, c, nowSec = Date.now() / 1000) {
   });
 
   if (raw === "AWAIT_INTAKE") return make("needs_intake", "Needs intake", "intake", "▲", "alert", 0, "attention");
+  if (raw === "NEEDS_USER" && String(lane?.failure_category ?? "").trim().toLowerCase() === "permission_blocked") {
+    return make("permission", "Needs perm", "perm", "🔑", "perm", 0, "attention");
+  }
   if (raw === "NEEDS_USER") return make("needs_user", "Needs you", "user", "▲", "alert", 0, "attention");
   if ((raw === "RUN" || raw === "RUNNING") && paneStates.includes("blocked")) {
     return make("pane_blocked", "Pane blocked", "blocked", "▲", "alert", 0, "attention");
@@ -1006,10 +1010,66 @@ export default class FactoryHq extends View {
 
   ceoState() {
     const d = this.data;
-    if (d?.ceo?.blocked) return { blocked: true, detail: d.ceo.detail || "factory-hq needs input" };
     const ceo = agents().find((a) => String(a.pane_name ?? "").toLowerCase() === "ceo" || (a.space_name === "factory-hq" && /ceo/i.test(a.title ?? "")));
-    if (ceo?.status === "blocked") return { blocked: true, detail: ceo.title || "CEO is waiting for you", address: ceo.address };
-    return { blocked: false, status: ceo?.status ?? null, address: ceo?.address ?? null };
+    if (d?.ceo?.permission) return { blocked: true, permission: true, detail: d.ceo.detail || "CEO needs permission", address: ceo?.address ?? null, pane: ceo?.pane ?? null };
+    if (d?.ceo?.blocked) return { blocked: true, permission: false, detail: d.ceo.detail || "factory-hq needs input", address: ceo?.address ?? null, pane: ceo?.pane ?? null };
+    if (ceo?.status === "blocked") {
+      const isPerm = String(ceo.status_kind ?? "").toLowerCase() === "permission";
+      return { blocked: true, permission: isPerm, detail: ceo.title || (isPerm ? "CEO needs permission" : "CEO is waiting for you"), address: ceo.address, pane: ceo.pane ?? null };
+    }
+    return { blocked: false, permission: false, status: ceo?.status ?? null, address: ceo?.address ?? null, pane: ceo?.pane ?? null };
+  }
+
+  permissionBlocks() {
+    return Array.isArray(this.data?.permission_blocks) ? this.data.permission_blocks : [];
+  }
+
+  focusPermissionBlock(pb) {
+    if (!pb) return;
+    const rawPane = String(pb.pane_id ?? "").trim();
+    const mach = String(pb.machine ?? "").trim();
+    const barePane = rawPane.includes(":") ? rawPane.split(":").slice(1).join(":") : rawPane;
+    const slashPane = mach && barePane && !barePane.startsWith(`${mach}/`) ? `${mach}/${barePane}` : barePane;
+    const allPanes = panes();
+    const allAgents = agents();
+    if (barePane) {
+      const pMatch = allPanes.find(
+        (p) => p.pane === rawPane || p.pane === barePane || p.pane === slashPane || p.terminal === barePane || p.terminal === slashPane,
+      );
+      if (pMatch?.pane) {
+        run("pane.focus", { pane: pMatch.pane });
+        return;
+      }
+      const aMatch = allAgents.find(
+        (a) => a.address === rawPane || a.address === barePane || a.address === slashPane || a.pane === barePane || a.pane === slashPane,
+      );
+      if (aMatch?.pane) {
+        run("pane.focus", { pane: aMatch.pane });
+        return;
+      }
+      if (aMatch?.address) {
+        run("agent.focus", { terminal: aMatch.address });
+        return;
+      }
+    }
+    const targetName = String(pb.agent_name || pb.role || "").trim().toLowerCase();
+    if (targetName) {
+      const aByName = allAgents.find((a) => String(a.pane_name ?? "").trim().toLowerCase() === targetName);
+      if (aByName?.pane) {
+        run("pane.focus", { pane: aByName.pane });
+        return;
+      }
+      if (aByName?.address) {
+        run("agent.focus", { terminal: aByName.address });
+        return;
+      }
+    }
+    const spName = String(pb.space_name || pb.lane_id || "").trim();
+    const spId = String(pb.workspace_id || "").trim();
+    const sp = spaces().find(
+      (s) => (spId && (s.id === spId || s.id.endsWith(`/${spId}`))) || (spName && s.name === spName),
+    );
+    if (sp?.id) run("space.select", { id: sp.id });
   }
 
   button(t, id, label, { tone, onClick, disabled = false, confirm = false } = {}) {
@@ -1217,14 +1277,52 @@ export default class FactoryHq extends View {
           .px(10)
           .h(26)
           .rounded(999)
-          .bg(alpha(ceo.blocked ? c.alert : c.ok, 0.14))
+          .bg(alpha(ceo.permission ? c.perm : ceo.blocked ? c.alert : c.ok, 0.14))
           .border_1()
-          .border_color(alpha(ceo.blocked ? c.alert : c.ok, 0.45))
-          .when(Boolean(ceo.address), (el) => el.cursor_pointer().on_click(() => run("agent.focus", { terminal: ceo.address })))
+          .border_color(alpha(ceo.permission ? c.perm : ceo.blocked ? c.alert : c.ok, 0.45))
+          .when(Boolean(ceo.pane || ceo.address), (el) =>
+            el.cursor_pointer().on_click(() => (ceo.pane ? run("pane.focus", { pane: ceo.pane }) : run("agent.focus", { terminal: ceo.address }))),
+          )
           .tooltip(ceo.blocked ? clip(ceo.detail, 200) : "CEO pane")
-          .child(dot(ceo.blocked ? c.alert : ceo.status === "working" ? c.working : c.ok).when(ceo.blocked, (el) => el.loop("opacity", { from: 0.3, to: 1, period: 900 })))
-          .child(div().text_size(11).font_medium().text_color(ceo.blocked ? c.alert : c.ok).child(ceo.blocked ? "CEO blocked" : "CEO ok")),
+          .child(
+            dot(ceo.permission ? c.perm : ceo.blocked ? c.alert : ceo.status === "working" ? c.working : c.ok).when(ceo.blocked, (el) =>
+              el.loop("opacity", { from: 0.3, to: 1, period: 900 }),
+            ),
+          )
+          .child(
+            div()
+              .text_size(11)
+              .font_medium()
+              .text_color(ceo.permission ? c.perm : ceo.blocked ? c.alert : c.ok)
+              .child(ceo.permission ? "CEO perm" : ceo.blocked ? "CEO blocked" : "CEO ok"),
+          ),
       )
+      .when(this.permissionBlocks().length > 0, (el) => {
+        const perms = this.permissionBlocks();
+        return el.child(
+          h_flex()
+            .id("header-perm-pill")
+            .gap(6)
+            .items_center()
+            .px(10)
+            .h(26)
+            .rounded(999)
+            .bg(alpha(c.perm, 0.18))
+            .border_1()
+            .border_color(alpha(c.perm, 0.55))
+            .cursor_pointer()
+            .tooltip(clip(perms[0]?.excerpt || perms[0]?.normalized_pattern || "Physical permission approval needed in pane", 200))
+            .on_click((_e, cx) => {
+              if (perms.length === 1) this.focusPermissionBlock(perms[0]);
+              else {
+                this.setTab("dash");
+                cx.notify();
+              }
+            })
+            .child(dot(c.perm).loop("opacity", { from: 0.3, to: 1, period: 900 }))
+            .child(div().text_size(11).font_semibold().text_color(c.perm).child(`${perms.length} perm`)),
+        );
+      })
       .when(attention > 0, (el) =>
         el.child(
           div()
@@ -2015,8 +2113,10 @@ export default class FactoryHq extends View {
     const d = this.data;
     const k = d.kpis ?? {};
     const att = d.attention ?? [];
+    const perms = this.permissionBlocks();
     const alertN = att.filter((a) => a.severity === "alert").length;
-    const attTone = att.length ? (alertN ? c.alert : c.warn) : c.ok;
+    const permN = perms.length;
+    const attTone = permN ? c.perm : att.length ? (alertN ? c.alert : c.warn) : c.ok;
     const relAll = (d.releases ?? []).filter((r) => !RELEASE_SETTLED.has(r.status));
     const rel = relAll.slice(0, 5);
     const relFailed = relAll.filter((r) => RELEASE_FAILED.has(r.status)).length;
@@ -2033,7 +2133,8 @@ export default class FactoryHq extends View {
           title: "Dash",
           tone: attTone,
           summary: [
-            att.length ? [`▲ ${att.length} need you`, attTone] : ["✓ all clear", c.ok],
+            permN ? [`🔑 ${permN} perm`, c.perm] : null,
+            att.length ? [`▲ ${att.length} need you`, alertN ? c.alert : c.warn] : !permN ? ["✓ all clear", c.ok] : null,
             `${activeN}/${num(k.max_lanes, 4)} lanes`,
             heldN ? [`⏸ ${heldN} held`, c.warn] : null,
             `${num(k.open_beads)} open beads`,
@@ -2043,6 +2144,63 @@ export default class FactoryHq extends View {
       )
       .when(Boolean(fleet), (el) => el.child(fleet))
       .when(Boolean(autospawn), (el) => el.child(autospawn))
+      .when(permN > 0, (el) =>
+        el.child(
+          card(t, {
+            title: "Physical permissions needed (not decisions)",
+            accent: c.perm,
+            right: cardRight(t, `${permN} waiting in terminal pane`),
+            body: v_flex().gap(6).children(
+              perms.map((pb, idx) =>
+                h_flex()
+                  .id(`perm-block-${idx}`)
+                  .px(10)
+                  .py(7)
+                  .rounded(8)
+                  .gap(10)
+                  .items_center()
+                  .bg(alpha(c.perm, 0.08))
+                  .border_1()
+                  .border_color(alpha(c.perm, 0.35))
+                  .child(pill(`${String(pb.role || "pane").toUpperCase()}`, c.perm, { size: 10 }))
+                  .child(
+                    v_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(2)
+                      .child(
+                        div()
+                          .text_size(11.5)
+                          .font_semibold()
+                          .text_color(t.foreground)
+                          .truncate()
+                          .child(
+                            `${pb.lane_id || pb.space_name || pb.role || "factory"}${pb.repo_name ? ` · ${pb.repo_name}` : ""}${pb.stage ? ` (${pb.stage})` : ""}${pb.machine ? ` @ ${pb.machine}` : ""}`,
+                          ),
+                      )
+                      .child(
+                        div()
+                          .text_size(11)
+                          .text_color(c.perm)
+                          .truncate()
+                          .child(clip(pb.normalized_pattern || pb.excerpt || pb.requested_action || "Interactive permission prompt", 140)),
+                      ),
+                  )
+                  .child(div().flex_none().text_size(10).text_color(t.dim).child(fmtDur(pb.wait_seconds)))
+                  .child(
+                    this.button(t, `focus-perm-${idx}`, "Focus pane", {
+                      tone: c.perm,
+                      onClick: (_e, cx) => {
+                        cx.stop_propagation();
+                        this.focusPermissionBlock(pb);
+                      },
+                    }),
+                  ),
+              ),
+            ),
+          }),
+        ),
+      )
       .child(
         card(t, {
           title: "Attention",
@@ -2446,7 +2604,84 @@ export default class FactoryHq extends View {
                 )
             : emptyState(t, "No token data", "run factory-ctl stats --sync-tokens to import usage"),
         }),
-      );
+      )
+      .child(this.permissionsStatsCard(t, c, s.permissions));
+  }
+
+  permissionsStatsCard(t, c, perms) {
+    const p = perms ?? {};
+    const total = num(p.total_requests);
+    const openN = num(p.open_count);
+    const out = p.by_outcome ?? {};
+    const waits = p.wait_seconds ?? {};
+    const top = Array.isArray(p.top_patterns) ? p.top_patterns : [];
+    const cands = Array.isArray(p.candidate_rules) ? p.candidate_rules : [];
+    return card(t, {
+      title: "Permission requests & allowlist candidates",
+      accent: openN > 0 ? c.perm : c.teal,
+      right: cardRight(t, `${total} total · ${num(out.approved)} appr · ${num(out.denied) + num(out.cancelled)} denied · wait ${fmtDur(waits.total)}`),
+      body: total === 0
+        ? emptyState(t, "No permission prompts recorded yet", "interactive prompts across lanes, CEO, and proactive are logged automatically")
+        : v_flex()
+            .gap(10)
+            .child(
+              h_flex()
+                .flex_wrap()
+                .gap(8)
+                .child(pill(`open ${openN}`, openN ? c.perm : t.dim))
+                .child(pill(`approved ${num(out.approved)}`, num(out.approved) ? c.ok : t.dim))
+                .child(pill(`denied/cancel ${num(out.denied) + num(out.cancelled)}`, num(out.denied) + num(out.cancelled) ? c.alert : t.dim))
+                .child(pill(`median wait ${fmtDur(waits.median)}`, t.muted)),
+            )
+            .when(top.length > 0, (el) =>
+              el.child(
+                v_flex()
+                  .gap(3)
+                  .child(
+                    tableHeader(t, [
+                      { label: "Count", w: 46, right: true },
+                      { label: "Pattern", flex: true },
+                      { label: "Roles", w: 110 },
+                      { label: "Repo", w: 110 },
+                      { label: "Appr/Deny", w: 72, right: true },
+                      { label: "Wait", w: 56, right: true },
+                    ]),
+                  )
+                  .children(
+                    top.slice(0, 10).map((row, idx) =>
+                      rowShell(t, { id: `perm-pat-${idx}`, compact: true })
+                        .child(div().w(46).flex_none().text_size(11).font_semibold().text_color(c.perm).text_right().child(`${num(row.count)}x`))
+                        .child(div().flex_1().min_w(0).text_size(11).truncate().child(row.pattern || "?"))
+                        .child(div().w(110).flex_none().text_size(10).text_color(t.muted).truncate().child((row.roles ?? []).join(",")))
+                        .child(div().w(110).flex_none().text_size(10).text_color(t.dim).truncate().child(row.repo || "(hq)"))
+                        .child(div().w(72).flex_none().text_size(10).text_color(t.muted).text_right().child(`${num(row.approved)}/${num(row.denied) + num(row.cancelled)}`))
+                        .child(div().w(56).flex_none().text_size(10).text_color(t.dim).text_right().child(fmtDur(row.total_wait_s))),
+                    ),
+                  ),
+              ),
+            )
+            .when(cands.length > 0, (el) =>
+              el.child(
+                v_flex()
+                  .gap(4)
+                  .pt(4)
+                  .border_t(1)
+                  .border_color(t.border)
+                  .child(div().text_size(11).font_semibold().text_color(c.ok).child("Propose-only permissions.json allowlist candidates"))
+                  .children(
+                    cands.slice(0, 8).map((cand, idx) =>
+                      h_flex()
+                        .id(`perm-cand-${idx}`)
+                        .gap(8)
+                        .items_center()
+                        .child(pill(cand.target_section || "lane.allow", c.teal, { size: 10 }))
+                        .child(div().text_size(11).font_semibold().text_color(t.foreground).child(cand.rule || ""))
+                        .child(div().flex_1().min_w(0).text_size(10).text_color(t.dim).truncate().child(cand.rationale || "")),
+                    ),
+                  ),
+              ),
+            ),
+    });
   }
 
   laneRow(t, c, l, { compact = false } = {}) {
@@ -2462,7 +2697,8 @@ export default class FactoryHq extends View {
     const elapsed = fmtDur((l.completed_at ?? nowSec) - num(l.created_at));
     const createdAgo = fmtAgo(l.created_at);
     const createdSuffix = createdAgo ? ` · ${createdAgo} ago` : "";
-    const canDecide = !compact && (meta.code === "needs_user" || meta.code === "needs_intake" || meta.code === "blocked");
+    const isPerm = meta.code === "permission";
+    const canDecide = !compact && !isPerm && (meta.code === "needs_user" || meta.code === "needs_intake" || meta.code === "blocked");
     const row = rowShell(t, {
       id: `lane-${l.lane_id}-${compact ? "c" : "f"}`,
       tone,
@@ -2530,6 +2766,19 @@ export default class FactoryHq extends View {
             .flex_none()
             .gap(4)
             .justify_end()
+            .when(!compact && isPerm, (el2) =>
+              el2.child(
+                this.button(t, `perm-lane-${l.lane_id}`, "Focus pane", {
+                  tone: c.perm,
+                  onClick: (_e, cx) => {
+                    cx.stop_propagation();
+                    const hit = this.permissionBlocks().find((pb) => pb.lane_id === l.lane_id);
+                    if (hit) this.focusPermissionBlock(hit);
+                    else if (space?.id) run("space.select", { id: space.id });
+                  },
+                }),
+              ),
+            )
             .when(canDecide, (el2) =>
               el2.child(
                 this.button(t, `decide-lane-${l.lane_id}`, "Decide", {
@@ -3072,7 +3321,7 @@ export default class FactoryHq extends View {
     const items = [];
     for (const al of d.alerts ?? []) {
       if (al.status && al.status !== "open") continue;
-      if (al.source === "ceo_blocked") continue;
+      if (al.source === "ceo_blocked" || al.source === "permission_blocked" || al.source === "ceo_permission" || al.source === "proactive_permission") continue;
       const ln = al.lane_id ? lanesById.get(al.lane_id) : null;
       if (al.lane_id) covered.add(al.lane_id);
       const body = String(al.body ?? "");

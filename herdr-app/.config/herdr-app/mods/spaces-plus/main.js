@@ -56,6 +56,7 @@ const AT_ONCE = 6;
 const META_POLL_MS = 3000;
 
 const FACTORY_COLORS = {
+  factory_perm: { fg: "#fab387", bg: "#fab38724", bold: true },
   factory_alert: { fg: "#f38ba8", bg: "#f38ba822", bold: true },
   factory_warn: { fg: "#f9e2af", bg: "#f9e2af20", bold: true },
   factory_stats: { fg: "#94e2d5", bg: "#94e2d51a", bold: false },
@@ -149,7 +150,7 @@ function normalizeMetaWorkspaces(raw, nowMs) {
 
 function activeFactoryBadge(tokens) {
   if (!tokens) return null;
-  for (const key of ["factory_alert", "factory_warn", "factory_stats"]) {
+  for (const key of ["factory_perm", "factory_alert", "factory_warn", "factory_stats"]) {
     if (tokens[key]) return { key, text: tokens[key], style: FACTORY_COLORS[key] };
   }
   return null;
@@ -364,8 +365,9 @@ export default class SpacesPlus extends View {
               const targetName =
                 typeof entry.space_name === "string" && entry.space_name ? entry.space_name : "factory-hq";
               const rawLevel = typeof entry.level === "string" ? entry.level.toLowerCase() : "info";
+              const isPermNotif = rawLevel === "permission" || String(entry.sound ?? "").toLowerCase() === "permission";
               const normLevel =
-                rawLevel === "warn"
+                isPermNotif || rawLevel === "warn"
                   ? "warning"
                   : ["info", "success", "warning", "error"].includes(rawLevel)
                     ? rawLevel
@@ -375,11 +377,31 @@ export default class SpacesPlus extends View {
               const match = spaces().find(
                 (s) => (s.machine ?? null) === machine && s.name === targetName,
               );
+              let action = match ? { name: "space.select", args: { id: match.id } } : undefined;
+              const rawPane = typeof entry.pane_id === "string" ? entry.pane_id.trim() : "";
+              if (rawPane) {
+                const qualifiedPane = machine && !rawPane.startsWith(`${machine}/`) ? `${machine}/${rawPane}` : rawPane;
+                const matchedPane = panes().find(
+                  (p) => p.pane === qualifiedPane || p.pane === rawPane || p.terminal === qualifiedPane || p.terminal === rawPane,
+                );
+                if (matchedPane?.pane) {
+                  action = { name: "pane.focus", args: { pane: matchedPane.pane } };
+                } else {
+                  const matchedAgent = agents().find(
+                    (a) => a.address === qualifiedPane || a.address === rawPane || a.pane === qualifiedPane || a.pane === rawPane,
+                  );
+                  if (matchedAgent?.pane) {
+                    action = { name: "pane.focus", args: { pane: matchedAgent.pane } };
+                  } else if (matchedAgent?.address) {
+                    action = { name: "agent.focus", args: { terminal: matchedAgent.address } };
+                  }
+                }
+              }
               notify({
                 title,
                 body: entry.body ? String(entry.body) : undefined,
                 level: normLevel,
-                action: match ? { name: "space.select", args: { id: match.id } } : undefined,
+                action,
               });
             } catch {}
             if (
@@ -389,7 +411,12 @@ export default class SpacesPlus extends View {
               entry.sound !== "off" &&
               settings()?.sounds?.enabled !== false
             ) {
-              const mapped = entry.sound === "request" ? "blocked" : entry.sound;
+              const mapped =
+                entry.sound === "permission"
+                  ? (settings()?.sounds?.permission ?? "blocked")
+                  : entry.sound === "request"
+                    ? "blocked"
+                    : entry.sound;
               const targetSound = mapped === "done" ? "sounds/done.mp3" : mapped;
               try {
                 playSound(targetSound);
@@ -446,11 +473,25 @@ export default class SpacesPlus extends View {
         this.meta = next;
         this.metaDigest = digest;
         const badges = {};
+        const permPanes = new Set();
         for (const [wsId, tokens] of Object.entries(next)) {
           const b = activeFactoryBadge(tokens);
           if (b) badges[wsId] = b;
+          const rawPerm = tokens?.factory_perm_panes;
+          if (typeof rawPerm === "string" && rawPerm.trim()) {
+            const machPrefix = wsId.includes("/") ? wsId.split("/", 1)[0] : null;
+            for (const part of rawPerm.split(",")) {
+              const pid = part.trim();
+              if (!pid) continue;
+              permPanes.add(pid);
+              if (machPrefix && !pid.startsWith(`${machPrefix}/`)) {
+                permPanes.add(`${machPrefix}/${pid}`);
+              }
+            }
+          }
         }
         setShared("spaces-plus.badges", badges);
+        setShared("spaces-plus.permPanes", [...permPanes]);
         cx.notify();
       }
     });
@@ -1006,6 +1047,7 @@ export default class SpacesPlus extends View {
   }
 
   accentColor(w, agg, badge, t) {
+    if (badge?.key === "factory_perm") return FACTORY_COLORS.factory_perm.fg;
     if (badge?.key === "factory_alert") return FACTORY_COLORS.factory_alert.fg;
     if (agg.status === "blocked") return t.blocked;
     if (badge?.key === "factory_warn") return FACTORY_COLORS.factory_warn.fg;
@@ -1290,7 +1332,10 @@ export default class SpacesPlus extends View {
   compact({ w, i, g }, agg, badge, t) {
     let dotColor = tone(t, agg.status ?? w.status);
     let dotGlyph = glyph(agg.status ?? w.status);
-    if (badge?.key === "factory_alert") {
+    if (badge?.key === "factory_perm") {
+      dotColor = FACTORY_COLORS.factory_perm.fg;
+      dotGlyph = "●";
+    } else if (badge?.key === "factory_alert") {
       dotColor = FACTORY_COLORS.factory_alert.fg;
       dotGlyph = "●";
     } else if (agg.status === "blocked") {

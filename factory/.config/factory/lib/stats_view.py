@@ -284,6 +284,62 @@ def _tokens(report: Mapping[str, Any], width: int) -> list[DashLine]:
     return lines
 
 
+def _permissions(report: Mapping[str, Any], width: int) -> list[DashLine]:
+    perms = report.get("permissions")
+    if not isinstance(perms, Mapping):
+        return []
+    total = int(perms.get("total_requests") or 0)
+    open_n = int(perms.get("open_count") or 0)
+    outcomes = perms.get("by_outcome") or {}
+    waits = perms.get("wait_seconds") or {}
+    right = (
+        f"total {total} · open {open_n} · appr {int(outcomes.get('approved', 0))} "
+        f"· deny {int(outcomes.get('denied', 0)) + int(outcomes.get('cancelled', 0))} "
+        f"· wait {_fmt_dur(waits.get('total'))}"
+    )
+    lines: list[DashLine] = [section_title("PERMISSION PROMPTS", width, right)]
+    top = list(perms.get("top_patterns") or [])
+    if not top:
+        lines.append(((" (none recorded)", "muted"),))
+        return lines
+    rows: list[list[Segment]] = []
+    for item in top[:8]:
+        rows.append(
+            [
+                (f"{int(item.get('count', 0))}x", "warn"),
+                (str(item.get("pattern") or "?"), "normal"),
+                (",".join(item.get("roles") or ()), "header"),
+                (str(item.get("repo") or "(hq)"), "muted"),
+                (f"{int(item.get('approved', 0))}/{int(item.get('denied', 0)) + int(item.get('cancelled', 0))}", "accent"),
+                (_fmt_dur(item.get("total_wait_s")), "muted"),
+            ]
+        )
+    cols = [
+        ("CNT", 4, ">", 0),
+        ("PATTERN", 34, "<", 0),
+        ("ROLES", 12, "<", 2),
+        ("REPO", 14, "<", 2),
+        ("A/D", 5, ">", 1),
+        ("WAIT", 8, ">", 1),
+    ]
+    lines.extend(table(cols, rows, width))
+    cands = list(perms.get("candidate_rules") or [])
+    if cands:
+        lines.append(((" Candidate allowlist rules (propose-only):", "accent"),))
+        for cand in cands[:5]:
+            lines.append(
+                clamp_segments(
+                    (
+                        (f"  [{cand.get('target_section', 'lane.allow')}] ", "header"),
+                        (str(cand.get("rule") or ""), "normal"),
+                        (f"  ({cand.get('rationale', '')})", "muted"),
+                    ),
+                    width,
+                )
+            )
+    return lines
+
+
 def _jev(report: Mapping[str, Any], width: int) -> list[DashLine]:
     jev = report.get("jev")
     if jev is None:
@@ -431,6 +487,7 @@ def render_stats_segments(
         block(_agent_tasks(report, w))
         block(_versions(report, w))
     block(_tokens(report, w))
+    block(_permissions(report, w))
     block(_jev(report, w))
     block(_experiments_and_advisor(report, w))
     return [clamp_segments(line, w) if line else line for line in out]

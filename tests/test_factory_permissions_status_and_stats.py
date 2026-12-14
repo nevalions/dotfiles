@@ -1,0 +1,495 @@
+"""Tests for physical permission detection, herdr-app status separation, and permission stats."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FACTORY_DIR = REPO_ROOT / "factory/.config/factory"
+FACTORY_CTL = REPO_ROOT / "factory/.local/bin/factory-ctl"
+if str(FACTORY_DIR) not in sys.path:
+    sys.path.insert(0, str(FACTORY_DIR))
+
+from lib.advisor import build_deterministic_recommendations  # noqa: E402
+from lib.controller import FactoryController  # noqa: E402
+from lib.dashboard import describe_lane_status  # noqa: E402
+from lib.fleet import FleetConfig, build_local_snapshot, deserialize_remote_snapshot  # noqa: E402
+from lib.herdr_client import HerdrClient  # noqa: E402
+from lib.hq_snapshot import build_hq_snapshot, build_pending_decisions  # noqa: E402
+from lib.ledger import FactoryLedger  # noqa: E402
+from lib.permissions_stats import (  # noqa: E402
+    compute_permission_stats,
+    infer_resolution_outcome,
+    parse_permission_prompt,
+    render_permission_stats,
+)
+from lib.stats import compute_stats, format_hq_sidebar_badge, format_lane_sidebar_badge  # noqa: E402
+
+
+class FakeBackend:
+    """Minimal Herdr backend stub recording notifications and workspace metadata."""
+
+    def __init__(self) -> None:
+        self.notifications: list[dict[str, object]] = []
+        self.metadata: dict[str, dict[str, object]] = {}
+        self.agents: list[dict[str, object]] = []
+        self.pane_outputs: dict[str, str] = {}
+        self.workspaces: list[dict[str, object]] = []
+
+    def is_inside_herdr(self) -> bool:
+        return True
+
+    def agent_list(self) -> list[dict[str, object]]:
+        return list(self.agents)
+
+    def agent_read(self, target: str, source: str = "recent-unwrapped", lines: int = 40) -> str:
+        return self.pane_outputs.get(target, "")
+
+    def workspace_list(self) -> list[dict[str, object]]:
+        return list(self.workspaces)
+
+    def workspace_report_metadata(
+        self,
+        workspace_id: str,
+        *,
+        source: str,
+        tokens: dict[str, str],
+        clear_tokens: list[str] | None = None,
+        ttl_ms: int | None = None,
+    ) -> dict[str, object]:
+        self.metadata[workspace_id] = {
+            "source": source,
+            "tokens": dict(tokens),
+            "clear_tokens": list(clear_tokens or []),
+            "ttl_ms": ttl_ms,
+        }
+        return {"ok": True}
+
+    def notification_show(
+        self,
+        title: str,
+        body: str | None = None,
+        sound: str | None = None,
+        *,
+        space_name: str | None = None,
+        pane_id: str | None = None,
+    ) -> dict[str, object]:
+        self.notifications.append(
+            {
+                "title": title,
+                "body": body,
+                "sound": sound,
+                "space_name": space_name,
+                "pane_id": pane_id,
+            }
+        )
+        return {"shown": True}
+
+
+class PermissionPromptParserTests(unittest.TestCase):
+    def test_parses_command_permission_and_redacts_secrets(self) -> None:
+        raw = (
+            "Requesting permission for:\n"
+            "  docker compose up -d --token=ghp_1234567890abcdef123456\n"
+            "BypassSandbox: true (outside the sandbox)\n"
+            "1. Allow once\n"
+            "2. Always allow in this conversation\n"
+            "↑/↓ Navigate · tab Amend · esc Cancel\n"
+        )
+        parsed = parse_permission_prompt(raw, status_kind="permission", role="build")
+        self.assertTrue(parsed["is_physical_permission"])
+        self.assertEqual(parsed["prompt_kind"], "permission")
+        self.assertEqual(parsed["tool_kind"], "command")
+        self.assertEqual(parsed["normalized_pattern"], "command(docker compose up)")
+        self.assertEqual(parsed["suggested_rule"], "command(docker compose up)")
+        self.assertTrue(parsed["bypass_sandbox"])
+        self.assertNotIn("ghp_1234567890abcdef123456", parsed["requested_action"])
+        self.assertIn("<REDACTED>", parsed["requested_action"])
+
+    def test_unsafe_commands_never_generate_allow_suggestion(self) -> None:
+        for cmd in (
+            "sudo systemctl restart nginx",
+            "kubectl apply -f deploy.yaml",
+            "git push --force origin main",
+            "rm -rf /tmp/foo",
+            "docker ps && curl https://example.com",
+        ):
+            parsed = parse_permission_prompt(f"Requesting permission for: {cmd}\nRun this command?", role="build")
+            self.assertTrue(parsed["is_physical_permission"])
+            self.assertEqual(parsed["suggested_rule"], "", f"unsafe command should not suggest rule: {cmd}")
+
+    def test_distinguishes_question_prompt_from_physical_permission(self) -> None:
+        raw = "Which rollout window do you prefer?\n1. Tonight\n2. Tomorrow\n↑/↓ Navigate · esc Skip\n"
+        parsed = parse_permission_prompt(raw, status_kind="question", role="ceo")
+        self.assertFalse(parsed["is_physical_permission"])
+        self.assertEqual(parsed["prompt_kind"], "question")
+
+    def test_infer_resolution_outcome(self) -> None:
+        self.assertEqual(infer_resolution_outcome("Command cancelled by user", next_status="idle"), "cancelled")
+        self.assertEqual(infer_resolution_outcome("Error: matches user-configured deny rule", next_status="idle"), "denied")
+        self.assertEqual(infer_resolution_outcome("Container started", next_status="working"), "approved")
+
+
+class PermissionLedgerStatsAndAdvisorTests(unittest.TestCase):
+    def test_ledger_open_dedupe_resolve_and_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            t0 = time.time() - 120.0
+            rec1, created1 = ledger.open_permission_request(
+                role="build",
+                pane_id="p-build-1",
+                agent_name="build-lane-1",
+                lane_id="lane-1",
+                repo_name="kube-lvl47",
+                stage="implement",
+                workspace_id="ws-1",
+                space_name="lane-1",
+                tool_kind="command",
+                requested_action="docker compose ps",
+                normalized_pattern="command(docker compose ps)",
+                suggested_rule="command(docker compose ps)",
+                excerpt="docker compose ps",
+                now=t0,
+            )
+            self.assertTrue(created1)
+            rec1_dup, created_dup = ledger.open_permission_request(
+                role="build",
+                pane_id="p-build-1",
+                lane_id="lane-1",
+                repo_name="kube-lvl47",
+                stage="implement",
+                tool_kind="command",
+                requested_action="docker compose ps",
+                normalized_pattern="command(docker compose ps)",
+                suggested_rule="command(docker compose ps)",
+                now=t0 + 5.0,
+            )
+            self.assertFalse(created_dup)
+            self.assertEqual(rec1.request_id, rec1_dup.request_id)
+
+            resolved = ledger.resolve_permission_requests(pane_id="p-build-1", outcome="approved", now=t0 + 35.0)
+            self.assertEqual(len(resolved), 1)
+            self.assertEqual(resolved[0].outcome, "approved")
+            self.assertAlmostEqual(resolved[0].wait_seconds or 0.0, 35.0, places=1)
+
+            # Second approved occurrence triggers propose-only candidate rule
+            rec2, _ = ledger.open_permission_request(
+                role="build",
+                pane_id="p-build-2",
+                lane_id="lane-2",
+                repo_name="kube-lvl47",
+                stage="implement",
+                tool_kind="command",
+                requested_action="docker compose ps --all",
+                normalized_pattern="command(docker compose ps)",
+                suggested_rule="command(docker compose ps)",
+                now=t0 + 50.0,
+            )
+            ledger.resolve_permission_requests(request_id=rec2.request_id, outcome="approved", now=t0 + 70.0)
+
+            # Denied pattern must NOT be proposed
+            rec3, _ = ledger.open_permission_request(
+                role="build",
+                pane_id="p-build-3",
+                lane_id="lane-3",
+                repo_name="kube-lvl47",
+                stage="implement",
+                tool_kind="command",
+                requested_action="helm upgrade foo",
+                normalized_pattern="command(helm upgrade)",
+                suggested_rule="",
+                now=t0 + 80.0,
+            )
+            ledger.resolve_permission_requests(request_id=rec3.request_id, outcome="denied", now=t0 + 85.0)
+
+            perms_cfg = {"ceo": {"allow": [], "deny": []}, "lane": {"allow": [], "deny": []}, "repos": {"kube-lvl47": {"allow": []}}}
+            stats = compute_permission_stats(ledger, existing_permissions=perms_cfg)
+            self.assertEqual(stats["total_requests"], 3)
+            self.assertEqual(stats["open_count"], 0)
+            self.assertEqual(stats["by_outcome"]["approved"], 2)
+            self.assertEqual(stats["by_outcome"]["denied"], 1)
+            self.assertEqual(len(stats["candidate_rules"]), 1)
+            cand = stats["candidate_rules"][0]
+            self.assertEqual(cand["rule"], "command(docker compose ps)")
+            self.assertEqual(cand["target_section"], "repos.kube-lvl47.allow")
+
+            rendered = render_permission_stats(stats)
+            self.assertIn("command(docker compose ps)", rendered)
+            self.assertIn("repos.kube-lvl47.allow", rendered)
+
+            full_report = compute_stats(ledger, include_jev=False)
+            full_report["permissions"] = stats
+            recs = build_deterministic_recommendations(full_report, {"decision": {"action": "hold"}})
+            perm_recs = [r for r in recs if r.get("category") == "permissions"]
+            self.assertEqual(len(perm_recs), 1)
+            self.assertIn("command(docker compose ps)", perm_recs[0]["title"])
+
+    def test_fleet_snapshot_roundtrips_permission_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            ledger.open_permission_request(
+                role="build",
+                pane_id="t9",
+                lane_id="dotfiles-abc",
+                repo_name="dotfiles",
+                stage="implement",
+                workspace_id="ws-9",
+                space_name="dotfiles-abc",
+                tool_kind="command",
+                requested_action="cargo clippy",
+                normalized_pattern="command(cargo clippy)",
+                suggested_rule="command(cargo clippy)",
+            )
+            raw = build_local_snapshot(
+                ledger,
+                cfg=FleetConfig(role="worker", host_name="bay-claw"),
+                include_beads=False,
+                include_tokens=False,
+                include_skills=False,
+            )
+            self.assertEqual(len(raw["permission_requests"]), 1)
+            snap = deserialize_remote_snapshot("bay-claw", raw)
+            self.assertEqual(len(snap.permission_requests), 1)
+            self.assertEqual(snap.permission_requests[0].machine, "bay-claw")
+            self.assertEqual(snap.permission_requests[0].lane_id, "bay-claw:dotfiles-abc")
+            self.assertEqual(snap.permission_requests[0].pane_id, "bay-claw:t9")
+
+
+class ControllerAndSnapshotPermissionSeparationTests(unittest.TestCase):
+    def _make_controller(self, tmp: Path) -> tuple[FactoryController, FakeBackend, FactoryLedger]:
+        ledger = FactoryLedger(db_path=tmp / "state.db")
+        backend = FakeBackend()
+        herdr = HerdrClient(dry_run=True)
+        herdr.dry_run = False
+        herdr._backend = backend  # type: ignore[assignment]
+        ctrl = FactoryController(ledger=ledger, herdr=herdr, dry_run=False)
+        return ctrl, backend, ledger
+
+    def test_implement_stage_permission_block_is_separated_from_decisions_and_resolves(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            wt = tmp / "wt"
+            (wt / ".factory").mkdir(parents=True)
+            (wt / ".factory" / "plan.md").write_text("# Plan\n", encoding="utf-8")
+
+            ctrl, backend, ledger = self._make_controller(tmp)
+            lane = ledger.create_lane(
+                lane_id="kube-impl-1",
+                issue_id="kube-1",
+                repo_root=str(tmp),
+                repo_name="kube-lvl47",
+                worktree_path=str(wt),
+                branch="feat/kube-1",
+                base_branch="main",
+                base_sha="abc123",
+                delivery_mode="pr_ci",
+                delivery_style="pr",
+                lane_count=2,
+                builder_model="gpt-5",
+                workspace_id="ws-lane-1",
+                brain_pane="p-brain",
+                build_pane="p-build",
+            )
+            ledger.update_lane(lane.lane_id, stage="implement", status="RUN")
+            backend.workspaces = [
+                {"workspace_id": "ws-hq", "label": "factory-hq"},
+                {"workspace_id": "ws-dec", "label": "factory-decisions"},
+                {"workspace_id": "ws-lane-1", "label": "kube-impl-1"},
+            ]
+            backend.agents = [
+                {"pane_id": "p-ceo", "name": "ceo", "agent_status": "idle"},
+                {
+                    "pane_id": "p-build",
+                    "name": "build-kube-impl-1",
+                    "agent_status": "blocked",
+                    "status_kind": "permission",
+                    "status_msg": "Approve bash: docker compose up",
+                },
+            ]
+            backend.pane_outputs["p-build"] = "Requesting permission for: docker compose up\nRun this command?\n1. Allow once\n↑/↓ Navigate · tab Amend\n"
+
+            ctrl.process_all()
+
+            updated = ledger.get_lane("kube-impl-1")
+            assert updated is not None
+            self.assertEqual(updated.status, "NEEDS_USER")
+            self.assertEqual(updated.failure_category, "permission_blocked")
+            self.assertEqual(updated.ceo_wakes, 0)
+            self.assertEqual(describe_lane_status(updated).code, "permission")
+
+            open_perms = ledger.list_permission_requests(open_only=True)
+            self.assertEqual(len(open_perms), 1)
+            self.assertEqual(open_perms[0].role, "build")
+            self.assertEqual(open_perms[0].normalized_pattern, "command(docker compose up)")
+
+            # Toast uses distinct permission sound + targets the lane space & pane
+            self.assertTrue(any(n["sound"] == "permission" and n["space_name"] == "kube-impl-1" and n["pane_id"] == "p-build" for n in backend.notifications))
+
+            # Sidebar publishes factory_perm + factory_perm_panes on lane & HQ, NOT DECIDE on factory-decisions
+            self.assertIn("factory_perm", backend.metadata["ws-lane-1"]["tokens"])
+            self.assertEqual(backend.metadata["ws-lane-1"]["tokens"]["factory_perm_panes"], "p-build")
+            self.assertIn("factory_perm", backend.metadata["ws-hq"]["tokens"])
+            self.assertIn("factory_stats", backend.metadata["ws-dec"]["tokens"])
+
+            # Decisions list & HQ snapshot cleanly exclude permission prompts
+            open_alerts = ledger.list_alerts(open_only=True)
+            decisions = build_pending_decisions(alerts=open_alerts, lanes=[updated])
+            self.assertEqual(decisions, [])
+
+            snap = build_hq_snapshot(
+                beads_snapshot={},
+                lanes=[updated],
+                releases=[],
+                events=[],
+                alerts=open_alerts,
+                stats_report=compute_stats(ledger, include_jev=False),
+                permission_requests=open_perms,
+            )
+            self.assertEqual(snap["decisions"], [])
+            self.assertEqual(len(snap["permission_blocks"]), 1)
+            self.assertEqual(snap["permission_blocks"][0]["normalized_pattern"], "command(docker compose up)")
+
+            # Now user approves in pane -> pane resumes working -> auto-resolves permission request & lane
+            backend.agents = [
+                {"pane_id": "p-ceo", "name": "ceo", "agent_status": "idle"},
+                {"pane_id": "p-build", "name": "build-kube-impl-1", "agent_status": "working"},
+            ]
+            backend.pane_outputs["p-build"] = "Started container\n"
+            ctrl.process_all()
+
+            resumed = ledger.get_lane("kube-impl-1")
+            assert resumed is not None
+            self.assertEqual(resumed.status, "RUN")
+            self.assertIsNone(resumed.failure_category)
+            self.assertEqual(ledger.list_permission_requests(open_only=True), [])
+            all_perms = ledger.list_permission_requests(open_only=False)
+            self.assertEqual(len(all_perms), 1)
+            self.assertEqual(all_perms[0].outcome, "approved")
+
+    def test_ceo_and_proactive_permission_blocks_badge_separately_from_decisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            ctrl, backend, ledger = self._make_controller(tmp)
+            backend.workspaces = [
+                {"workspace_id": "ws-hq", "label": "factory-hq"},
+                {"workspace_id": "ws-pro", "label": "factory-proactive"},
+                {"workspace_id": "ws-dec", "label": "factory-decisions"},
+            ]
+            backend.agents = [
+                {"pane_id": "p-ceo", "name": "ceo", "agent_status": "blocked", "status_kind": "permission"},
+                {"pane_id": "p-pro", "name": "proactive", "agent_status": "blocked", "status_kind": "permission"},
+            ]
+            backend.pane_outputs["ceo"] = "Requesting permission for: factory-ctl fleet status\nRun this command?\n"
+            backend.pane_outputs["p-pro"] = "Requesting permission for: bd list --json\nRun this command?\n"
+
+            ctrl.process_all()
+
+            open_perms = ledger.list_permission_requests(open_only=True)
+            roles = {r.role for r in open_perms}
+            self.assertEqual(roles, {"ceo", "proactive"})
+
+            self.assertIn("factory_perm", backend.metadata["ws-hq"]["tokens"])
+            self.assertIn("CEO", backend.metadata["ws-hq"]["tokens"]["factory_perm"])
+            self.assertIn("factory_perm", backend.metadata["ws-pro"]["tokens"])
+            # Decisions workspace must stay clear (not CEO BLOCKED)
+            self.assertIn("factory_stats", backend.metadata["ws-dec"]["tokens"])
+
+            snap = build_hq_snapshot(
+                beads_snapshot={},
+                lanes=[],
+                releases=[],
+                events=[],
+                alerts=ledger.list_alerts(open_only=True),
+                stats_report=None,
+                ceo_blocked=True,
+                permission_requests=open_perms,
+            )
+            self.assertTrue(snap["ceo"]["permission"])
+            self.assertEqual(snap["decisions"], [])
+            self.assertEqual(len(snap["permission_blocks"]), 2)
+
+    def test_sidebar_badge_helpers(self) -> None:
+        report = {"summary": {"active_lanes": 1, "completed_lanes": 3, "repairs": {"avg_rounds": 0.0}, "completion_rate": 1.0}}
+        tok, txt = format_hq_sidebar_badge(report, permission_count=2, ceo_permission=False)
+        self.assertEqual(tok, "factory_perm")
+        self.assertIn("2 PERM", txt)
+
+        tok2, txt2 = format_hq_sidebar_badge(report, permission_count=1, ceo_permission=True)
+        self.assertEqual(tok2, "factory_perm")
+        self.assertIn("CEO PERM", txt2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            lane = ledger.create_lane(
+                lane_id="l-1",
+                issue_id="i-1",
+                repo_root=tmp,
+                repo_name="dotfiles",
+                worktree_path=tmp,
+                branch="feat/i-1",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="direct_main",
+                delivery_style="direct",
+                lane_count=2,
+                builder_model="gpt-5",
+            )
+            lane = ledger.update_lane("l-1", stage="implement", status="NEEDS_USER", failure_category="permission_blocked")
+            ltok, ltxt = format_lane_sidebar_badge(lane)
+            self.assertEqual(ltok, "factory_perm")
+            self.assertIn("PERM:impl", ltxt)
+
+    def test_cli_permissions_subcommands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            ledger = FactoryLedger(db_path=db)
+            for idx in range(2):
+                rec, _ = ledger.open_permission_request(
+                    role="build",
+                    pane_id=f"p-{idx}",
+                    lane_id=f"lane-{idx}",
+                    repo_name="dotfiles",
+                    stage="implement",
+                    tool_kind="command",
+                    requested_action="cargo test --workspace",
+                    normalized_pattern="command(cargo test)",
+                    suggested_rule="command(cargo test)",
+                    now=time.time() - 30.0 + idx * 10.0,
+                )
+                ledger.resolve_permission_requests(request_id=rec.request_id, outcome="approved", now=time.time() - 20.0 + idx * 10.0)
+
+            env = dict(os.environ)
+            env["FACTORY_FLEET_ROLE"] = "standalone"
+            res = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "--db", str(db), "permissions", "stats", "--local", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            payload = json.loads(res.stdout)
+            self.assertEqual(payload["total_requests"], 2)
+
+            res_ls = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "--db", str(db), "permissions", "list", "--local", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res_ls.returncode, 0, msg=res_ls.stderr)
+            ls_payload = json.loads(res_ls.stdout)
+            self.assertEqual(len(ls_payload["permission_requests"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -360,6 +360,29 @@ def build_deterministic_recommendations(
 
     _append_skill_recommendations(recs, skills_report)
 
+    perms = report.get("permissions")
+    if isinstance(perms, Mapping):
+        for cand in list(perms.get("candidate_rules") or [])[:5]:
+            if not isinstance(cand, Mapping):
+                continue
+            rule = str(cand.get("rule") or "").strip()
+            target_sec = str(cand.get("target_section") or "lane.allow").strip()
+            if not rule:
+                continue
+            recs.append(
+                {
+                    "priority": 2,
+                    "category": "permissions",
+                    "title": f"Allowlist candidate [{target_sec}]: {rule}",
+                    "rationale": str(cand.get("rationale") or f"Repeatedly approved permission prompt for {rule}."),
+                    "proposed_action": (
+                        f"Review sample action ({cand.get('sample_action') or rule}) and, if safe, "
+                        f"add \"{rule}\" to {target_sec} in factory/.config/factory/permissions.json."
+                    ),
+                    "source": "deterministic",
+                }
+            )
+
     action = str((jev_decisions.get("decision") or {}).get("action") or "")
     if action in ("investigate_regression", "fix_prompt_or_workflow", "adjust_model_tier") and not recs:
         recs.append(
@@ -400,6 +423,16 @@ def _compact_stats_for_llm(
         "experiments": report.get("experiments") or [],
         "tokens": report.get("tokens") or {},
     }
+    perms = report.get("permissions")
+    if isinstance(perms, Mapping):
+        out["permissions"] = {
+            "total_requests": perms.get("total_requests"),
+            "open_count": perms.get("open_count"),
+            "by_outcome": perms.get("by_outcome") or {},
+            "wait_seconds": perms.get("wait_seconds") or {},
+            "top_patterns": list(perms.get("top_patterns") or [])[:8],
+            "candidate_rules": list(perms.get("candidate_rules") or [])[:5],
+        }
     if isinstance(skills_report, Mapping):
         raw_skills = skills_report.get("skills") if isinstance(skills_report.get("skills"), Sequence) else []
         top_skills = [

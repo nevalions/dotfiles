@@ -42,14 +42,17 @@ export function isFactoryTerminal(addr, termMap, spaceName = null, paneName = nu
   return false;
 }
 
-export function displayStatus(rawStatus, isFactory) {
+const PERM_COLOR = "#fab387";
+
+export function displayStatus(rawStatus, isFactory, isPermission = false) {
   if (!isFactory) return rawStatus;
-  if (rawStatus === "blocked" || rawStatus === "error") return "blocked";
+  if (rawStatus === "blocked" || rawStatus === "error") return isPermission ? "permission" : "blocked";
   if (rawStatus === "working" || rawStatus === "done" || rawStatus === "idle") return "factory";
   return rawStatus;
 }
 
 function statusTone(t, st) {
+  if (st === "permission") return PERM_COLOR;
   if (st === "factory") return t.ansi6 ?? "#94e2d5";
   return t[st] ?? t.dim;
 }
@@ -72,15 +75,15 @@ function title(tab, l) {
   return (tab.name === prog || !tab.named) && telling ? live : tab.name;
 }
 
-const RANK = { blocked: 5, done: 4, working: 3, factory: 2, idle: 1 };
+const RANK = { permission: 6, blocked: 5, done: 4, working: 3, factory: 2, idle: 1 };
 const SUB_RANK = { working: 3, done: 2, idle: 1 };
 const SORTS = [
   { id: "priority", label: "Priority", icon: "clock" },
   { id: "grouped", label: "Grouped by space", icon: "layers" },
 ];
 const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
-const SECTION = { 5: "Needs you", 4: "Done", 3: "Working", 2: "Factory work", 1: "Idle" };
-const SECTION_STATUS = { 5: "blocked", 4: "done", 3: "working", 2: "factory" };
+const SECTION = { 6: "Needs permission", 5: "Needs you", 4: "Done", 3: "Working", 2: "Factory work", 1: "Idle" };
+const SECTION_STATUS = { 6: "permission", 5: "blocked", 4: "done", 3: "working", 2: "factory" };
 
 const kidStatus = (k, listedEff, termMap) => {
   if (listedEff.has(k.address)) return listedEff.get(k.address);
@@ -229,6 +232,8 @@ export default class AgentsPlus extends View {
     const eff = a.effectiveStatus ?? a.status;
     const color = statusTone(t, eff);
     if (eff === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
+    if (eff === "permission" && compact) return div().size(14).flex_none().rounded(4).bg(PERM_COLOR + "28").text_size(10.5).font_bold().text_color(PERM_COLOR).flex().items_center().justify_center().child("P");
+    if (eff === "permission") return div().flex_none().px(6).h(18).rounded(5).bg(PERM_COLOR + "26").text_size(10.5).font_semibold().text_color(PERM_COLOR).flex().items_center().child("PERM");
     if (eff === "blocked" && a.isDecisionSession && !compact) return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child(a.decisionBadge || "DECIDE");
     if (eff === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
     if (eff === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child(a.decisionBadge || "Needs you");
@@ -264,9 +269,18 @@ export default class AgentsPlus extends View {
     const allSpaces = spaces();
     const allPanes = panes();
     const spaceBadges = shared("spaces-plus.badges") ?? {};
+    const permPanesRaw = shared("spaces-plus.permPanes");
+    const permPanes = new Set(Array.isArray(permPanesRaw) ? permPanesRaw : []);
     let list = agents().map((a) => {
       const factory = isFactoryTerminal(a.address, this.termMap, a.space_name, a.pane_name);
-      return { ...a, isFactory: factory, effectiveStatus: displayStatus(a.status, factory) };
+      const isPerm =
+        factory &&
+        (a.status === "blocked" || a.status === "error") &&
+        (String(a.status_kind ?? "").toLowerCase() === "permission" ||
+          permPanes.has(a.address) ||
+          (a.pane && permPanes.has(a.pane)) ||
+          spaceBadges[a.space]?.key === "factory_perm");
+      return { ...a, isFactory: factory, isPermission: isPerm, effectiveStatus: displayStatus(a.status, factory, isPerm) };
     });
     const coveredSpaces = new Set(list.map((a) => a.space));
     for (const sp of allSpaces) {

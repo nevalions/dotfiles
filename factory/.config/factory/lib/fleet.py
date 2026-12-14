@@ -34,6 +34,7 @@ from .ledger import (
     EventRecord,
     FactoryLedger,
     LaneRecord,
+    PermissionRequestRecord,
     ReleaseRecord,
     SkillAttemptTotalRecord,
     SkillEvaluationRecord,
@@ -205,6 +206,7 @@ class RemoteHostSnapshot:
     skill_observations: list[SkillObservationRecord] = field(default_factory=list)
     skill_attempt_totals: list[SkillAttemptTotalRecord] = field(default_factory=list)
     skill_evaluations: list[SkillEvaluationRecord] = field(default_factory=list)
+    permission_requests: list[PermissionRequestRecord] = field(default_factory=list)
 
     def summary_dict(self) -> dict[str, Any]:
         active_lanes = sum(1 for ln in self.lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED", "HELD"))
@@ -908,6 +910,37 @@ def _skill_evaluation_from_dict(raw: Mapping[str, Any], *, machine: str) -> Skil
     )
 
 
+def _permission_request_from_dict(raw: Mapping[str, Any], *, machine: str) -> PermissionRequestRecord:
+    raw_id = str(raw.get("request_id") or "")
+    raw_lane = str(raw.get("lane_id") or "")
+    raw_ws = str(raw.get("workspace_id") or "")
+    raw_pane = str(raw.get("pane_id") or "")
+    return PermissionRequestRecord(
+        request_id=qualify_machine_key(machine, raw_id) if raw_id else "",
+        machine=str(raw.get("machine") or machine),
+        workspace_id=qualify_machine_key(machine, raw_ws) if raw_ws else "",
+        space_name=str(raw.get("space_name") or ""),
+        lane_id=qualify_machine_key(machine, raw_lane) if raw_lane else "",
+        repo_name=str(raw.get("repo_name") or ""),
+        stage=str(raw.get("stage") or ""),
+        role=str(raw.get("role") or ""),
+        pane_id=qualify_machine_key(machine, raw_pane) if raw_pane else "",
+        agent_name=str(raw.get("agent_name") or ""),
+        prompt_kind=str(raw.get("prompt_kind") or "permission"),
+        tool_kind=str(raw.get("tool_kind") or "other"),
+        requested_action=str(raw.get("requested_action") or ""),
+        normalized_pattern=str(raw.get("normalized_pattern") or ""),
+        suggested_rule=str(raw.get("suggested_rule") or ""),
+        bypass_sandbox=bool(raw.get("bypass_sandbox")),
+        excerpt=str(raw.get("excerpt") or ""),
+        status=str(raw.get("status") or "open"),
+        outcome=str(raw.get("outcome") or "open"),
+        requested_at=float(raw.get("requested_at") or 0.0),
+        resolved_at=_opt_float(raw.get("resolved_at")),
+        wait_seconds=_opt_float(raw.get("wait_seconds")),
+    )
+
+
 def _bead_from_dict(raw: Mapping[str, Any], *, machine: str) -> BeadIssue:
     repo = str(raw.get("repo") or "")
     repo_path = str(raw.get("repo_path") or "")
@@ -995,6 +1028,7 @@ def build_local_snapshot(
     skill_observations = [r.to_dict() for r in ledger.list_skill_observations()[-1500:]] if include_skills else []
     skill_attempt_totals = [r.to_dict() for r in ledger.list_skill_attempt_totals()] if include_skills else []
     skill_evaluations = [r.to_dict() for r in ledger.list_skill_evaluations()] if include_skills else []
+    permission_requests = [r.to_dict() for r in ledger.list_permission_requests(limit=500)]
 
     progress_out: dict[str, dict[str, Any]] = {}
     for ln in lanes:
@@ -1074,6 +1108,7 @@ def build_local_snapshot(
         "skill_observations": skill_observations,
         "skill_attempt_totals": skill_attempt_totals,
         "skill_evaluations": skill_evaluations,
+        "permission_requests": permission_requests,
         "beads_snapshot": beads_payload,
     }
 
@@ -1118,6 +1153,11 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
     skill_evaluations = [
         _skill_evaluation_from_dict(item, machine=machine)
         for item in (payload.get("skill_evaluations") or [])
+        if isinstance(item, Mapping)
+    ]
+    permission_requests = [
+        _permission_request_from_dict(item, machine=machine)
+        for item in (payload.get("permission_requests") or [])
         if isinstance(item, Mapping)
     ]
 
@@ -1218,6 +1258,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         skill_observations=skill_observations,
         skill_attempt_totals=skill_attempt_totals,
         skill_evaluations=skill_evaluations,
+        permission_requests=permission_requests,
     )
 
 

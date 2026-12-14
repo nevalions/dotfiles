@@ -13,7 +13,8 @@ from typing import Any, Mapping, Sequence
 
 from .experiments import compute_experiment_stats, load_experiments_config
 from .jev_questions import DEFAULT_CALIBRATION_LOG, load_gate_modes
-from .ledger import AgentTaskRecord, FactoryLedger, LaneRecord, TokenUsageRecord
+from .ledger import AgentTaskRecord, FactoryLedger, LaneRecord, PermissionRequestRecord, TokenUsageRecord
+from .permissions_stats import compute_permission_stats
 from .progress import ProgressSnapshot
 from .telemetry import (
     classify_failure_category,
@@ -965,6 +966,7 @@ def compute_stats(
     sync_tokens: bool | str = False,
     extra_lanes: Sequence[LaneRecord] | None = None,
     extra_token_usage: Sequence[TokenUsageRecord] | None = None,
+    extra_permission_requests: Sequence[PermissionRequestRecord] | None = None,
     herdr_agents: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute pipeline KPIs, stage timings, breakdowns, and optional Jev gate telemetry."""
@@ -1098,6 +1100,13 @@ def compute_stats(
         "failures": _compute_failure_stats(ledger, lanes, lane_ids),
         "agent_tasks": _compute_agent_task_stats(ledger, lane_ids=lane_ids, repo=repo, since=since),
         "tokens": tokens_report,
+        "permissions": compute_permission_stats(
+            ledger,
+            since=since,
+            repo=repo,
+            extra_records=extra_permission_requests,
+            now=ref_now,
+        ),
         "timeseries": _compute_timeseries(lanes, token_rows, since=since, now=ref_now),
         "pipeline_versions": _compute_pipeline_version_stats(ledger, lanes),
         "experiments": compute_experiment_stats(lanes, token_rows=token_rows, experiments_config=exp_cfg),
@@ -1154,7 +1163,8 @@ def _fmt_dur(seconds: float | None) -> str:
 
 
 SIDEBAR_STALE_IDLE_SECONDS = 300.0
-SIDEBAR_TOKENS = ("factory_alert", "factory_warn", "factory_stats")
+SIDEBAR_TOKENS = ("factory_perm", "factory_alert", "factory_warn", "factory_stats")
+SIDEBAR_AUX_TOKENS = ("factory_perm_panes",)
 
 _SIDEBAR_STAGE_SHORT = {
     "plan": "plan",
@@ -1251,14 +1261,17 @@ def format_lane_sidebar_badge(
     idle_seconds: float | None = None,
     stale_after_seconds: float = SIDEBAR_STALE_IDLE_SECONDS,
     has_blocked_pane: bool = False,
+    has_permission_block: bool = False,
     progress: ProgressSnapshot | None = None,
     max_width: int = 24,
 ) -> tuple[str, str]:
-    """Return `(token_name, text)` with alert/warn/normal severity for Herdr's sidebar."""
+    """Return `(token_name, text)` with perm/alert/warn/normal severity for Herdr's sidebar."""
     stage = _SIDEBAR_STAGE_SHORT.get(lane.stage, lane.stage[:5])
     ref_now = now if now is not None else time.time()
     elapsed = _fmt_compact_elapsed((lane.completed_at or ref_now) - lane.created_at)
 
+    if has_permission_block or (lane.status == "NEEDS_USER" and lane.failure_category == "permission_blocked"):
+        return ("factory_perm", f"🔑PERM:{stage} {elapsed}"[:max_width])
     if lane.status == "AWAIT_INTAKE":
         return ("factory_alert", f"▲INTAKE {elapsed}"[:max_width])
     if lane.status == "NEEDS_USER" or has_blocked_pane:
@@ -1307,9 +1320,11 @@ def format_hq_sidebar_badge(
     ceo_count: int = 0,
     stale_count: int = 0,
     ceo_blocked: bool = False,
+    permission_count: int = 0,
+    ceo_permission: bool = False,
     max_width: int = 24,
 ) -> tuple[str, str]:
-    """Return `(token_name, text)` for `factory-hq` surfacing attention/ceo/stale counts."""
+    """Return `(token_name, text)` for `factory-hq` surfacing permission/attention/ceo/stale counts."""
     summary = report["summary"]
     active = int(summary.get("active_lanes") or 0)
     done = int(summary.get("completed_lanes") or 0)
@@ -1320,6 +1335,13 @@ def format_hq_sidebar_badge(
             return (token, full)
         return (token, f"{head} {active}/{max_lanes}act"[:max_width])
 
+    if ceo_permission:
+        other_perms = max(0, permission_count - 1)
+        head = f"🔑CEO+{other_perms}P" if other_perms > 0 else "🔑CEO PERM"
+        return _fit("factory_perm", head)
+    if permission_count > 0:
+        head = f"🔑{permission_count}P ▲{attention_count}" if attention_count > 0 else f"🔑{permission_count} PERM"
+        return _fit("factory_perm", head)
     if ceo_blocked:
         return _fit("factory_alert", f"▲CEO+{attention_count}" if attention_count > 0 else "▲CEO BLOCKED")
     if attention_count > 0:

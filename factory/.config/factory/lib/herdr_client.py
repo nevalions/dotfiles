@@ -691,10 +691,24 @@ class HerdrClient:
         title: str,
         body: str | None = None,
         sound: str | None = None,
+        *,
+        space_name: str | None = None,
+        pane_id: str | None = None,
     ) -> dict[str, Any]:
         """Show a notification toast."""
         if self.dry_run:
             return unwrap_result(self._dry_run_response(["notification", "show", title]))
+        if space_name is not None or pane_id is not None:
+            try:
+                return self._backend.notification_show(
+                    title,
+                    body=body,
+                    sound=sound,
+                    space_name=space_name,
+                    pane_id=pane_id,
+                )
+            except TypeError:
+                pass
         return self._backend.notification_show(title, body=body, sound=sound)
 
     def find_socket(self) -> Path | None:

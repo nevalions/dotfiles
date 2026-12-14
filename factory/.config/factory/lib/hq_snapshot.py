@@ -48,6 +48,7 @@ from .ledger import (
     EventRecord,
     FactoryLedger,
     LaneRecord,
+    PermissionRequestRecord,
     ProactiveProposalRecord,
     ReleaseRecord,
     SkillAttemptTotalRecord,
@@ -56,6 +57,7 @@ from .ledger import (
     TokenUsageRecord,
     extract_alert_bead_refs,
 )
+from .permissions_stats import compute_permission_stats
 from .proactive import (
     ProactiveConfig,
     build_autospawn_repos,
@@ -70,7 +72,8 @@ SCHEMA_VERSION = 1
 EVENT_FEED_WINDOW_SECONDS = 7 * 86400
 EVENT_FEED_LIMIT = 60
 DESCRIPTION_LIMIT = 400
-STATS_KEYS: tuple[str, ...] = ("filters", "summary", "stages", "verdicts", "failures", "tokens", "timeseries", "agent_tasks", "jev")
+STATS_KEYS: tuple[str, ...] = ("filters", "summary", "stages", "verdicts", "failures", "tokens", "permissions", "timeseries", "agent_tasks", "jev")
+_PERMISSION_ALERT_SOURCES: frozenset[str] = frozenset({"permission_blocked", "ceo_permission", "proactive_permission"})
 
 
 def _jsonable(value: Any) -> Any:
@@ -204,7 +207,7 @@ def build_pending_decisions(
     for al in alerts:
         if al.status != "open":
             continue
-        if al.source == "ceo_blocked":
+        if al.source == "ceo_blocked" or al.source in _PERMISSION_ALERT_SOURCES:
             continue
         if not include_unverified_timeouts and al.source in _UNVERIFIED_TIMEOUT_SOURCES:
             continue
@@ -357,6 +360,8 @@ def build_pending_decisions(
 
     for ln in lanes:
         if ln.status not in ("NEEDS_USER", "AWAIT_INTAKE") or ln.lane_id in covered_lanes:
+            continue
+        if ln.status == "NEEDS_USER" and str(ln.failure_category or "").strip().lower() == "permission_blocked":
             continue
         body_text = read_lane_blocker_context(
             None if ln.machine else ln.worktree_path,
@@ -804,6 +809,7 @@ def build_hq_snapshot(
     config_summary: Mapping[str, Any] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
+    permission_requests: Sequence[PermissionRequestRecord] | None = None,
     max_lanes: int = DEFAULT_MAX_LANES,
     since: str = "all",
     errors: Mapping[str, str] | None = None,
@@ -885,12 +891,39 @@ def build_hq_snapshot(
     )
     recent_decisions_rows = build_recent_decisions(dec_events)
 
+    open_perm_rows: list[dict[str, Any]] = []
+    seen_perm_ids: set[str] = set()
+    for req in permission_requests or ():
+        if req.status != "open":
+            continue
+        if req.request_id in seen_perm_ids:
+            continue
+        seen_perm_ids.add(req.request_id)
+        d = req.to_dict()
+        d["wait_seconds"] = round(max(0.0, ref_now - float(req.requested_at or ref_now)), 1)
+        open_perm_rows.append(d)
+    open_perm_rows.sort(key=lambda item: float(item.get("requested_at") or 0.0))
+
+    ceo_permission = any(
+        r.get("role") == "ceo" for r in open_perm_rows
+    ) or any(
+        al.status == "open" and al.source == "ceo_permission" for al in alerts
+    )
+    proactive_permission = any(
+        r.get("role") == "proactive" for r in open_perm_rows
+    ) or any(
+        al.status == "open" and al.source == "proactive_permission" for al in alerts
+    )
+    if isinstance(proactive_out, dict):
+        proactive_out["permission_blocked"] = bool(proactive_permission)
+
     return {
         "schema": SCHEMA_VERSION,
         "generated_at": ref_now,
         "since": since,
         "max_lanes": max_lanes,
-        "ceo": {"blocked": bool(ceo_blocked), "detail": ceo_detail or ""},
+        "ceo": {"blocked": bool(ceo_blocked), "permission": bool(ceo_permission), "detail": ceo_detail or ""},
+        "permission_blocks": open_perm_rows,
         "kpis": _kpis(
             stats_report,
             active_lanes=active_count,
@@ -1002,6 +1035,7 @@ def collect_hq_snapshot(
     events = list(_try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS, limit=EVENT_FEED_LIMIT), []))
     decision_events = list(_try("decision_events", lambda: load_decision_events(ledger), []))
     alerts = list(_try("alerts", lambda: ledger.list_alerts(open_only=True), []))
+    permission_requests = list(_try("permission_requests", lambda: ledger.list_permission_requests(limit=500), []))
     proactive_proposals = list(_try("proactive_proposals", lambda: ledger.list_proactive_proposals(status="pending"), []))
     wiki_lock = _try("wiki_lock", lambda: ledger.lock_status("wiki"), None)
     wiki_queue = _try("wiki_queue", wiki_queue_fn, None) if wiki_queue_fn is not None else _try("wiki_queue", ledger.wiki_queue_summary, None)
@@ -1033,6 +1067,7 @@ def collect_hq_snapshot(
     remote_skill_observations: list[SkillObservationRecord] = []
     remote_skill_attempt_totals: list[SkillAttemptTotalRecord] = []
     remote_skill_evaluations: list[SkillEvaluationRecord] = []
+    remote_permission_requests: list[PermissionRequestRecord] = []
     if fleet_snapshots_fn is not None:
         fleet_snaps = list(async_results.get("fleet") or [])
         if fleet_snaps:
@@ -1046,9 +1081,11 @@ def collect_hq_snapshot(
                 remote_skill_observations.extend(rsnap.skill_observations)
                 remote_skill_attempt_totals.extend(rsnap.skill_attempt_totals)
                 remote_skill_evaluations.extend(rsnap.skill_evaluations)
+                remote_permission_requests.extend(rsnap.permission_requests)
                 lanes.extend(rsnap.lanes)
                 releases.extend(rsnap.releases)
                 alerts.extend(rsnap.open_alerts)
+                permission_requests.extend(rsnap.permission_requests)
                 events.extend(rsnap.recent_events)
                 progress.update(rsnap.progress)
                 statuses.update(rsnap.agent_statuses)
@@ -1063,6 +1100,12 @@ def collect_hq_snapshot(
         stats_report = _try("stats", lambda: stats_fn(since_ts), None)
     else:
         stats_report = None
+    if isinstance(stats_report, dict) and remote_permission_requests:
+        stats_report = dict(stats_report)
+        stats_report["permissions"] = compute_permission_stats(
+            permission_requests,
+            since=since_ts,
+        )
     if skills_with_fleet_fn is not None:
         skills_report = _try(
             "skills",
@@ -1106,6 +1149,7 @@ def collect_hq_snapshot(
         config_summary=config_summary,
         ceo_blocked=ceo_blocked,
         ceo_detail=ceo_detail,
+        permission_requests=permission_requests,
         max_lanes=effective_max_lanes,
         since=since,
         errors=errors,

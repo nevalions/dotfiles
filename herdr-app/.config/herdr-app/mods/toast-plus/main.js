@@ -3,8 +3,18 @@ import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, closeOverlay, panes, playSound, props, run, settings, terminals, theme } from "herdr";
 
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
+const PERM_COLOR = "#fab387";
 const FACTORY_AGENT_NAME_RE = /^(?:brain|build|orch)-|^(?:ceo|proactive)$/i;
 const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker"]);
+
+export function classifyPermissionToast(p) {
+  const level = String(p?.level ?? "").trim().toLowerCase();
+  const title = String(p?.title ?? "").trim();
+  const isPerm =
+    level === "permission" ||
+    /^(?:\[[^\]]+\]\s*)?(?:🔑\s*)?(?:permission needed\b|\[perm\]|.*\bneeds permission\b)/i.test(title);
+  return { isPermission: isPerm };
+}
 
 function isFactoryTerminal(addr, termMap, spaceName = null, paneName = null) {
   let cur = addr ? termMap.get(addr) : null;
@@ -79,6 +89,7 @@ export default class ToastPlus extends View {
     const p = props() ?? {};
     const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run hc machine login \1$/.exec(p.body ?? "");
     const command = login ? `hc machine login ${login[1]}` : null;
+    const { isPermission } = classifyPermissionToast(p);
     const text = (value) => (p.fitHeight
       ? div().child(value)
       : div().truncate().child(typeof value === "string" ? value.split("\n", 1)[0] : value));
@@ -90,13 +101,30 @@ export default class ToastPlus extends View {
       .gap(12)
       .items_center()
       .bg(t.popover)
+      .when(isPermission, (el) => el.border_l(3).border_color(PERM_COLOR))
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .on_click(() => {
         if (p.action?.name) run(p.action.name, p.action.args ?? {});
         closeOverlay(p.overlay);
       })
-      .child(p.icon ? image(p.icon).w(18).h(18).flex_none() : div().size(8).rounded(4).flex_none().bg(t[DOT[p.level] ?? "accent"]))
+      .when(isPermission, (el) =>
+        el.child(
+          div()
+            .flex_none()
+            .px(6)
+            .py(2)
+            .rounded(5)
+            .bg(PERM_COLOR + "28")
+            .text_size(10)
+            .font_bold()
+            .text_color(PERM_COLOR)
+            .child("PERM"),
+        ),
+      )
+      .when(!isPermission, (el) =>
+        el.child(p.icon ? image(p.icon).w(18).h(18).flex_none() : div().size(8).rounded(4).flex_none().bg(t[DOT[p.level] ?? "accent"])),
+      )
       .child(
         v_flex()
           .flex_1()

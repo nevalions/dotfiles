@@ -1139,3 +1139,96 @@ test("config tab toggles autospawn work, adjusts per-host total/auto/work/held l
   assert.ok(gateCall, "expected config gate exec");
   assert.deepEqual(gateCall.args, ["--on", "bay-claw", "config", "gate", "escalation", "toggle"]);
 });
+
+test("factory-hq renders physical permission status separately from decisions and shows permission stats & candidates", async () => {
+  const permSnap = {
+    ...SNAPSHOT,
+    ceo: { blocked: true, permission: true, detail: "Approve bash: factory-ctl fleet status" },
+    decisions: [],
+    permission_blocks: [
+      {
+        request_id: "perm-1",
+        machine: "",
+        workspace_id: "ws-lane-perm",
+        space_name: "kube-perm-1",
+        lane_id: "kube-perm-1",
+        repo_name: "kube-lvl47",
+        stage: "implement",
+        role: "build",
+        pane_id: "p-perm-build",
+        agent_name: "build-kube-perm-1",
+        tool_kind: "command",
+        normalized_pattern: "command(docker compose up)",
+        excerpt: "docker compose up -d",
+        wait_seconds: 42,
+      },
+    ],
+    lanes: [
+      {
+        ...SNAPSHOT.lanes[0],
+        lane_id: "kube-perm-1",
+        status: "NEEDS_USER",
+        failure_category: "permission_blocked",
+        blocker_summary: "Permission required: docker compose up -d",
+      },
+    ],
+    stats: {
+      ...SNAPSHOT.stats,
+      permissions: {
+        total_requests: 5,
+        open_count: 1,
+        by_outcome: { approved: 4, denied: 0, cancelled: 0, open: 1 },
+        wait_seconds: { total: 120, avg: 30, median: 25, p95: 55 },
+        top_patterns: [
+          {
+            pattern: "command(docker compose up)",
+            roles: ["build"],
+            repo: "kube-lvl47",
+            count: 4,
+            approved: 4,
+            denied: 0,
+            cancelled: 0,
+            total_wait_s: 100,
+          },
+        ],
+        candidate_rules: [
+          {
+            target_section: "repos.kube-lvl47.allow",
+            rule: "command(docker compose up)",
+            rationale: "Prompted 4x (4 approved, 0 denied, 100s waited) for build in kube-lvl47",
+          },
+        ],
+      },
+    },
+  };
+
+  const { view, cx, sink, settle } = await boot(permSnap, {
+    props: { tab: "dash" },
+    panes: [{ pane: "p-perm-build", tab: "tb-1", terminal: "t-perm-build", focused: false }],
+  });
+  const dashOut = text(view.render(cx)[ELEMENT]);
+  assert.match(dashOut, /CEO perm/);
+  assert.match(dashOut, /1 perm/);
+  assert.match(dashOut, /Physical permissions needed \(not decisions\)/);
+  assert.match(dashOut, /command\(docker compose up\)/);
+
+  const focusBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node) === "Focus pane");
+  assert.ok(focusBtn, "expected Focus pane button on Dash permission card");
+  focusBtn.fn({ stop_propagation() {} }, cx);
+  assert.deepEqual(sink.runs.at(-1), { name: "pane.focus", args: { pane: "p-perm-build" } });
+
+  // Lanes tab labels it Needs perm with Focus pane (not Decide)
+  view.setTab("lanes", cx);
+  await settle();
+  const lanesOut = text(view.render(cx)[ELEMENT]);
+  assert.match(lanesOut, /Needs perm/);
+  assert.match(lanesOut, /Focus pane/);
+
+  // Stats tab renders Permission requests & allowlist candidates
+  view.setTab("stats", cx);
+  await settle();
+  const statsOut = text(view.render(cx)[ELEMENT]);
+  assert.match(statsOut, /Permission requests & allowlist candidates/);
+  assert.match(statsOut, /repos\.kube-lvl47\.allow/);
+  assert.match(statsOut, /command\(docker compose up\)/);
+});
