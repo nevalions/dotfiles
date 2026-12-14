@@ -426,6 +426,8 @@ def collect_attention(
     ceo_blocked: bool = False,
     ceo_detail: str = "",
     ceo_ts: float | None = None,
+    approval_reminder_seconds: float = 1800.0,
+    stage_entered_by_rel: Mapping[str, float] | None = None,
     now: float | None = None,
 ) -> list[AttentionItem]:
     """Collect CEO, lane, release, alert, and scan items needing a human, alerts first then oldest first."""
@@ -537,9 +539,31 @@ def collect_attention(
             )
         )
 
+    if releases:
+        from .releases import is_release_approval_stalled
+
     for rel in releases:
         if rel.status == "await_deploy_approval":
-            risk = f"risk: {', '.join(rel.risk_flags)} — " if rel.risk_flags else ""
+            stage = rel.current_stage or {}
+            stage_entered_at = None
+            if stage_entered_by_rel:
+                stage_entered_at = stage_entered_by_rel.get(rel.release_id)
+                if stage_entered_at is None and ":" in rel.release_id:
+                    stage_entered_at = stage_entered_by_rel.get(rel.release_id.split(":", 1)[1])
+            stalled, wait_s = is_release_approval_stalled(
+                rel,
+                now=ref_now,
+                reminder_seconds=approval_reminder_seconds,
+                stage_entered_at=stage_entered_at,
+            )
+            parts: list[str] = []
+            if bool(stage.get("hold")):
+                parts.append("[hold]")
+            if stalled:
+                parts.append(f"stalled {_fmt_dur(wait_s)}" if wait_s >= 1.0 else "stalled")
+            if rel.risk_flags:
+                parts.append(f"risk: {', '.join(rel.risk_flags)}")
+            prefix = f"{' · '.join(parts)} — " if parts else ""
             items.append(
                 AttentionItem(
                     severity="warn",
@@ -547,7 +571,7 @@ def collect_attention(
                     target_id=rel.release_id,
                     tab="releases",
                     label=f"DEPLOY? {rel.tag or rel.commit_sha[:8]}",
-                    detail=f"{risk}d=deploy s=skip",
+                    detail=f"{prefix}d=deploy s=skip",
                     sort_ts=rel.updated_at,
                 )
             )

@@ -47,4 +47,5 @@ Merge the task branch to the repository default branch, then clean up after requ
 
 5) Verify/report and close the linked issue when complete:
    - Verify task refs are absent locally and remotely and eligible task worktrees are removed. Report CI evidence, what was cleaned and anything retained with its reason; pending cleanup must remain explicit.
+   - When merging into a repo with factory release targets (`deploy-targets.json` / `kube-lvl47` stages), check `factory-ctl release list --active-only` or `factory-ctl release wait <repo> --timeout 0` and report whether the commit is `deployed`, in-flight, or paused in `await_deploy_approval` (`stage_on_hold`).
    - Close the linked bd issue only when its acceptance criteria are met: `bd close <id>`.

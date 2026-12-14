@@ -175,6 +175,7 @@ from .releases import (
     ReleaseWatcher,
     build_release_remediation_bead,
     classify_remediation_target,
+    is_release_approval_stalled,
     is_release_auto_remediable,
     is_release_needs_operator_decision,
     read_deploy_log_tail,
@@ -1133,6 +1134,7 @@ class FactoryController:
         self._ceo_blocked_is_permission: bool = False
         self._ceo_pane_id: str | None = None
         self._proactive_blocked_notified: bool = False
+        self._deployments_auto_opened: bool = False
         self._proactive_blocked_is_permission: bool = False
         self._proactive_pane_id: str | None = None
         self._proactive_live_status: str | None = None
@@ -2506,6 +2508,30 @@ class FactoryController:
         except Exception:
             pass
         return None
+
+    def _ensure_deployments_visible_for_release(self) -> bool:
+        """Best-effort single-shot background open of `factory-deployments` when active releases exist."""
+        if self.dry_run or self._deployments_auto_opened:
+            return False
+        if not self.herdr.is_inside_herdr():
+            return False
+        try:
+            if not self.releases._get_releases_config().auto_open_deployments:
+                return False
+        except Exception:
+            return False
+        existing_hq, _ = self._find_existing_hq()
+        if not existing_hq:
+            return False
+        if self._find_existing_deployments() is not None:
+            self._deployments_auto_opened = True
+            return False
+        self._deployments_auto_opened = True
+        try:
+            self.up_deployments(focus=False)
+            return True
+        except Exception:
+            return False
 
     def up_deployments(self, hq_cwd: str | Path | None = None, *, focus: bool = True) -> dict[str, Any]:
         """Ensure the singleton `factory-deployments` Herdr space running `factory-ctl deployments --watch` is up."""
@@ -5326,7 +5352,7 @@ class FactoryController:
                     merged_sha = str(delivery.get("merge_commit_sha") or delivery.get("commit_sha") or "").strip()
                     if merged_sha:
                         try:
-                            self.releases.track_release(
+                            rel = self.releases.track_release(
                                 lane.repo_root,
                                 merged_sha,
                                 lane_id=lane.lane_id,
@@ -5334,6 +5360,8 @@ class FactoryController:
                                 pr_number=int(delivery["pr_number"]) if delivery.get("pr_number") else None,
                                 pr_url=str(delivery.get("pr_url") or "") or None,
                             )
+                            if rel is not None and rel.stages:
+                                self._ensure_deployments_visible_for_release()
                         except Exception:
                             pass
                 self._clear_stale_stage_progress(fdir)
@@ -7435,7 +7463,12 @@ class FactoryController:
                     fix_suffix = f" · ⚙{dep_sum['remediating']}" if dep_sum["remediating"] > 0 else ""
                     _send(dep_ws, "factory_alert", f"▲{dep_sum['failed']} FAIL{fix_suffix}")
                 elif dep_sum["awaiting"] > 0:
-                    _send(dep_ws, "factory_warn", f"◌{dep_sum['awaiting']} APPROVE")
+                    stalled_suffix = (
+                        f" · ⏱{dep_sum['stalled_approvals']}"
+                        if dep_sum.get("stalled_approvals", 0) > 0
+                        else ""
+                    )
+                    _send(dep_ws, "factory_warn", f"◌{dep_sum['awaiting']} APPROVE{stalled_suffix}")
                 elif dep_sum["live"] > 0:
                     _send(dep_ws, "factory_stats", f"●{dep_sum['live']} LIVE")
                 else:
@@ -9345,6 +9378,18 @@ class FactoryController:
                 pass
         if not self.dry_run and self.fleet_config.is_master():
             self._poll_fleet_master()
+        try:
+            has_active_release = any(
+                r.status not in RELEASE_SETTLED_STATUSES
+                for r in self.ledger.list_releases(active_only=True)
+            ) or any(
+                snap.ok and any(r.status not in RELEASE_SETTLED_STATUSES for r in snap.releases)
+                for snap in self._fleet_snapshots
+            )
+            if has_active_release:
+                self._ensure_deployments_visible_for_release()
+        except Exception:
+            pass
         if not self.dry_run:
             try:
                 self._flush_pending_ceo_session_replay(ceo_status)
@@ -9895,6 +9940,16 @@ class FactoryController:
             events.extend(ev for ev in snap.recent_events if ev.kind == "release_remediation_spawned")
         failed = sum(1 for r in releases if r.status in RELEASE_FAILED_STATUSES)
         awaiting = sum(1 for r in releases if r.status == "await_deploy_approval")
+        try:
+            reminder_s = self.releases._get_releases_config().approval_reminder_seconds
+        except Exception:
+            reminder_s = 1800.0
+        stalled_approvals = sum(
+            1
+            for r in releases
+            if r.status == "await_deploy_approval"
+            and is_release_approval_stalled(r, reminder_seconds=reminder_s)[0]
+        )
         live = sum(
             1
             for r in releases
@@ -9913,6 +9968,7 @@ class FactoryController:
         return {
             "failed": failed,
             "awaiting": awaiting,
+            "stalled_approvals": stalled_approvals,
             "live": live,
             "remediating": len(remediating_lanes),
         }
@@ -10920,4 +10976,87 @@ class FactoryController:
             remaining = max(0, len(lanes) - (start + len(visible_lanes)))
             more_msg = f"... +{remaining} more (offset {start}/{len(lanes)})" if start > 0 else f"... +{remaining} more"
             lines.append(self._clamp_board_line(more_msg, width))
+
+        active_rel_by_id: dict[str, ReleaseRecord] = {}
+        for rel in self.ledger.list_releases(active_only=True):
+            if rel.status not in RELEASE_SETTLED_STATUSES:
+                active_rel_by_id[rel.release_id] = rel
+        for snap in self._fleet_snapshots:
+            if not snap.ok:
+                continue
+            for rel in snap.releases:
+                if rel.status not in RELEASE_SETTLED_STATUSES and rel.release_id not in active_rel_by_id:
+                    active_rel_by_id[rel.release_id] = rel
+        if active_rel_by_id:
+            try:
+                rel_cfg = self.releases._get_releases_config()
+            except Exception:
+                rel_cfg = None
+
+            def _rel_urgency(r: ReleaseRecord) -> tuple[int, float]:
+                if r.status in RELEASE_FAILED_STATUSES:
+                    bucket = 0
+                elif r.status == "await_deploy_approval":
+                    bucket = 1
+                else:
+                    bucket = 2
+                return (bucket, -(r.updated_at or r.created_at or 0.0))
+
+            sorted_rels = sorted(active_rel_by_id.values(), key=_rel_urgency)
+            failed_n = sum(1 for r in sorted_rels if r.status in RELEASE_FAILED_STATUSES)
+            awaiting_n = sum(1 for r in sorted_rels if r.status == "await_deploy_approval")
+            live_n = len(sorted_rels) - failed_n - awaiting_n
+            bucket_parts: list[str] = []
+            if failed_n:
+                bucket_parts.append(f"▲{failed_n} failed")
+            if awaiting_n:
+                bucket_parts.append(f"◌{awaiting_n} awaiting")
+            if live_n:
+                bucket_parts.append(f"●{live_n} live")
+            summary_header = (
+                f"Releases in flight: {len(sorted_rels)} ({' · '.join(bucket_parts)}) — factory-ctl deployments --up"
+            )
+            lines.append("")
+            lines.append(self._clamp_board_line(summary_header, width))
+            max_rel_rows = 6
+            for rel in sorted_rels[:max_rel_rows]:
+                if rel.status in RELEASE_FAILED_STATUSES:
+                    glyph = "▲"
+                elif rel.status == "await_deploy_approval":
+                    glyph = "◌"
+                else:
+                    glyph = "●"
+                tag_or_sha = rel.tag or rel.commit_sha[:8]
+                st = rel.current_stage
+                stage_str = (
+                    f"{st.get('name', '?')}({rel.current_stage_idx + 1}/{len(rel.stages)})"
+                    if st and rel.stages
+                    else "-"
+                )
+                detail_bits: list[str] = []
+                if rel.status == "await_deploy_approval" and st is not None:
+                    if bool(st.get("hold")):
+                        detail_bits.append("stage_on_hold")
+                    if rel_cfg is not None:
+                        _elig, auto_reason = should_auto_deploy_stage(rel, st, rel_cfg)
+                        if auto_reason and auto_reason not in detail_bits:
+                            detail_bits.append(auto_reason)
+                raw_detail = (rel.error_summary or rel.rollout_detail or "").replace("\r", " ").replace("\n", " ").strip()
+                if raw_detail:
+                    detail_bits.append(raw_detail)
+                detail_str = " | ".join(detail_bits)
+                row_text = (
+                    f"  {glyph} {rel.release_id}  {rel.repo_name} {tag_or_sha}  {rel.status}  {stage_str}"
+                )
+                if detail_str:
+                    row_text = f"{row_text}  {detail_str}"
+                lines.append(self._clamp_board_line(row_text, width))
+            if len(sorted_rels) > max_rel_rows:
+                rem_rels = len(sorted_rels) - max_rel_rows
+                lines.append(
+                    self._clamp_board_line(
+                        f"... +{rem_rels} more releases (run: factory-ctl release list --active-only)",
+                        width,
+                    )
+                )
         return "\n".join(lines)

@@ -86,6 +86,7 @@ from lib.fleet import (  # noqa: E402
     FleetConfig,
     VALID_ROLES,
     _norm_str_tuple,
+    _release_from_dict,
     build_local_snapshot,
     collect_fleet_snapshots,
     default_fleet_config_path,
@@ -145,6 +146,7 @@ from lib.jev_questions import (  # noqa: E402
 from lib.ledger import (  # noqa: E402
     FactoryLedger,
     LaneRecord,
+    ReleaseRecord,
     SkillAttemptTotalRecord,
     SkillEvaluationRecord,
     SkillObservationRecord,
@@ -158,6 +160,9 @@ from lib.progress import (  # noqa: E402
     write_progress,
 )
 from lib.releases import (  # noqa: E402
+    DEFAULT_APPROVAL_REMINDER_SECONDS,
+    RELEASE_FAILED_STATUSES,
+    RELEASE_SETTLED_STATUSES,
     ReleaseWatcher,
     load_releases_config,
     read_deploy_log_tail,
@@ -504,6 +509,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         ctl._poll_fleet_master(force=True)
     if args.json:
         all_lanes = list(ctl.ledger.list_lanes(active_only=args.active_only))
+        rel_by_id: dict[str, ReleaseRecord] = {
+            r.release_id: r for r in ctl.ledger.list_releases(active_only=args.active_only)
+        }
         for snap in ctl._fleet_snapshots:
             if not snap.ok:
                 continue
@@ -511,10 +519,32 @@ def cmd_status(args: argparse.Namespace) -> int:
                 if args.active_only and ln.status in ("DONE", "CLEANED", "CANCELLED"):
                     continue
                 all_lanes.append(ln)
+            for rel in snap.releases:
+                if args.active_only and rel.status in RELEASE_SETTLED_STATUSES:
+                    continue
+                if rel.release_id not in rel_by_id:
+                    rel_by_id[rel.release_id] = rel
+        all_releases = sorted(
+            rel_by_id.values(),
+            key=lambda r: float(r.created_at or 0.0),
+            reverse=True,
+        )
+        failed_n = sum(1 for r in all_releases if r.status in RELEASE_FAILED_STATUSES)
+        awaiting_n = sum(1 for r in all_releases if r.status == "await_deploy_approval")
+        active_n = sum(1 for r in all_releases if r.status not in RELEASE_SETTLED_STATUSES)
+        live_n = max(0, active_n - failed_n - awaiting_n)
         payload: dict[str, object] = {
             "lanes": [ln.to_dict() for ln in all_lanes],
             "wiki_lock": ctl.ledger.lock_status("wiki"),
             "wiki_queue": ctl.ledger.wiki_queue_summary(),
+            "releases": [r.to_dict() for r in all_releases],
+            "releases_summary": {
+                "total": len(all_releases),
+                "active": active_n,
+                "failed": failed_n,
+                "awaiting": awaiting_n,
+                "live": live_n,
+            },
         }
         if ctl._fleet_snapshots:
             payload["fleet"] = [snap.summary_dict() for snap in ctl._fleet_snapshots]
@@ -530,16 +560,25 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _source_fingerprint() -> tuple[tuple[str, int], ...]:
-    here = Path(__file__).resolve()
-    files: list[Path] = [here]
+def _source_fingerprint() -> tuple[tuple[str, str, int, int, int], ...]:
+    raw_self = Path(__file__)
+    candidates: list[Path] = [raw_self, raw_self.resolve()]
     controller_file = Path(sys.modules[FactoryController.__module__].__file__ or "").resolve()
     if controller_file.parent.is_dir():
-        files.extend(sorted(controller_file.parent.glob("*.py")))
-    fp: list[tuple[str, int]] = []
-    for f in files:
+        for py_file in sorted(controller_file.parent.rglob("*.py")):
+            if "__pycache__" in py_file.parts:
+                continue
+            candidates.append(py_file)
+    seen: set[str] = set()
+    fp: list[tuple[str, str, int, int, int]] = []
+    for f in candidates:
+        key = str(f)
+        if key in seen:
+            continue
+        seen.add(key)
         try:
-            fp.append((str(f), f.stat().st_mtime_ns))
+            st = f.stat()
+            fp.append((key, str(f.resolve()), st.st_mtime_ns, st.st_size, st.st_ino))
         except OSError:
             pass
     return tuple(fp)
@@ -554,7 +593,7 @@ def _reload_smoke_ok(script_path: Path | None = None) -> bool:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=8.0,
+            timeout=15.0,
             check=False,
         )
         return proc.returncode == 0
@@ -566,25 +605,34 @@ def _make_safe_reload_fingerprint_fn(
     *,
     raw_fp_fn: Callable[[], Any] | None = None,
     smoke_fn: Callable[[], bool] | None = None,
+    retry_after_s: float = 60.0,
+    monotonic_fn: Callable[[], float] | None = None,
 ) -> Callable[[], Any]:
     """Return a fingerprint callback that suppresses reload while edited source fails import smoke check."""
     fp_fn = raw_fp_fn or _source_fingerprint
     check_fn = smoke_fn or _reload_smoke_ok
+    mono = monotonic_fn or time.monotonic
     initial_fp = fp_fn()
-    checked_bad: dict[Any, bool] = {}
+    checked_bad: dict[Any, float] = {}
 
     def _safe_fp() -> Any:
         cur = fp_fn()
         if cur == initial_fp:
             return cur
-        if checked_bad.get(cur) is True:
+        failed_at = checked_bad.get(cur)
+        if failed_at is not None and (mono() - failed_at) < max(0.0, float(retry_after_s)):
             return initial_fp
         if check_fn():
+            checked_bad.pop(cur, None)
             return cur
-        checked_bad[cur] = True
+        checked_bad[cur] = mono()
         return initial_fp
 
     return _safe_fp
+
+
+def _exec_reload() -> None:
+    os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
@@ -599,9 +647,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
             print(ctl.render_board(sort_by=sort_by, filter_mode=filter_mode, agent_statuses=_herdr_agent_statuses(backend=backend)))
         return 0
 
-    initial_fp = _source_fingerprint()
-    plain_safe_fp_fn = _make_safe_reload_fingerprint_fn()
     safe_fp_fn = _make_safe_reload_fingerprint_fn()
+    initial_fp = safe_fp_fn()
     stop = threading.Event()
     wake = threading.Event()
     resized = threading.Event()
@@ -757,7 +804,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             release_watch_lock(ctl.ledger.db_path, watch_fd)
             watch_fd = None
             if outcome == "reload":
-                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+                _exec_reload()
             clear_self_resume()
             return 0
         except curses.error:
@@ -788,7 +835,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             if safe_fp_fn() != initial_fp:
                 stop.set()
                 release_watch_lock(ctl.ledger.db_path, watch_fd)
-                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+                _exec_reload()
             if watch_fd is None:
                 watch_fd = acquire_watch_lock(ctl.ledger.db_path)
                 if watch_fd is not None:
@@ -830,6 +877,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 else:
                     print(ctl.render_board(sort_by=sort_by, filter_mode=filter_mode, agent_statuses=statuses), flush=True)
             wake.wait(timeout=args.interval)
+            if not stop.is_set() and safe_fp_fn() != initial_fp:
+                stop.set()
+                release_watch_lock(ctl.ledger.db_path, watch_fd)
+                _exec_reload()
         clean_exit = True
     except KeyboardInterrupt:
         stop.set()
@@ -1096,15 +1147,14 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 beads_interval=max(60.0, float(args.interval) * 4.0),
             )
             if outcome == "reload":
-                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+                _exec_reload()
             clear_self_resume()
             return 0
         except curses.error:
             pass
 
-    initial_fp = _source_fingerprint()
-    plain_safe_fp_fn = _make_safe_reload_fingerprint_fn()
     safe_fp_fn = _make_safe_reload_fingerprint_fn()
+    initial_fp = safe_fp_fn()
     stop = threading.Event()
     wake = threading.Event()
     resized = threading.Event()
@@ -1126,9 +1176,9 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
     try:
         while not stop.is_set():
             wake.clear()
-            if plain_safe_fp_fn() != initial_fp:
+            if safe_fp_fn() != initial_fp:
                 stop.set()
-                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+                _exec_reload()
             now = time.monotonic()
             resize_only = resized.is_set()
             resized.clear()
@@ -1539,6 +1589,129 @@ def cmd_ci_logs(args: argparse.Namespace) -> int:
     return 0 if report.get("available") else 1
 
 
+def _collect_releases_for_list(
+    args: argparse.Namespace,
+    *,
+    active_only: bool,
+    max_cache_age_s: float = 15.0,
+) -> list[ReleaseRecord]:
+    db_arg = getattr(args, "db", None)
+    local_only = bool(getattr(args, "local", False))
+    if local_only or db_arg:
+        ledger = FactoryLedger(db_path=Path(db_arg) if db_arg else None)
+        return ledger.list_releases(active_only=active_only)
+
+    fleet_cfg = load_fleet_config()
+    if fleet_cfg.is_master():
+        ledger = FactoryLedger()
+        by_id: dict[str, ReleaseRecord] = {
+            r.release_id: r for r in ledger.list_releases(active_only=active_only)
+        }
+        try:
+            snaps = collect_fleet_snapshots(
+                fleet_cfg,
+                include_beads=False,
+                include_labeled=False,
+                include_tokens=False,
+                include_skills=False,
+                active_only_lanes=True,
+                max_cache_age_s=max_cache_age_s,
+            )
+            for snap in snaps:
+                if not snap.ok:
+                    continue
+                for r in snap.releases:
+                    if active_only and r.status in RELEASE_SETTLED_STATUSES:
+                        continue
+                    if r.release_id not in by_id:
+                        by_id[r.release_id] = r
+        except Exception:
+            pass
+        return sorted(by_id.values(), key=lambda r: float(r.created_at or 0.0), reverse=True)
+
+    if fleet_cfg.is_worker() and fleet_cfg.master:
+        try:
+            argv = ["release", "list", "--json"]
+            if active_only:
+                argv.append("--active-only")
+            raw_list = run_remote_factory_json(
+                fleet_cfg.master,
+                argv,
+                timeout_s=max(15.0, float(fleet_cfg.poll_timeout_s)),
+            )
+            if isinstance(raw_list, list):
+                out: list[ReleaseRecord] = []
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    mach = str(
+                        item.get("machine")
+                        or split_machine_key(str(item.get("release_id") or ""))[0]
+                        or ""
+                    )
+                    rec = _release_from_dict(item, machine=mach)
+                    if active_only and rec.status in RELEASE_SETTLED_STATUSES:
+                        continue
+                    out.append(rec)
+                return sorted(out, key=lambda r: float(r.created_at or 0.0), reverse=True)
+        except Exception:
+            pass
+
+    return FactoryLedger().list_releases(active_only=active_only)
+
+
+def _resolve_release_target(
+    releases: list[ReleaseRecord],
+    target: str,
+    *,
+    sha_filter: str | None = None,
+) -> ReleaseRecord | None:
+    q = (target or ".").strip()
+    sha_q = (sha_filter or "").strip().lower()
+    pool = [
+        r for r in releases
+        if not sha_q or (r.commit_sha or "").lower().startswith(sha_q)
+    ]
+    if not pool:
+        return None
+
+    def _sort_key(r: ReleaseRecord) -> tuple[int, float, float]:
+        is_active = 1 if r.status not in RELEASE_SETTLED_STATUSES else 0
+        return (is_active, float(r.updated_at or 0.0), float(r.created_at or 0.0))
+
+    for r in pool:
+        if r.release_id == q or split_machine_key(r.release_id)[1] == q:
+            return r
+
+    if q != ".":
+        for r in pool:
+            if r.lane_id == q or (r.lane_id and split_machine_key(r.lane_id)[1] == q):
+                return r
+            if r.issue_id == q:
+                return r
+        if len(q) >= 6:
+            sha_matches = [r for r in pool if (r.commit_sha or "").lower().startswith(q.lower())]
+            if sha_matches:
+                sha_matches.sort(key=_sort_key, reverse=True)
+                return sha_matches[0]
+
+    repo_name = q
+    if q == "." or Path(q).expanduser().exists():
+        try:
+            repo_name = resolve_repo_policy(q).repo_name
+        except Exception:
+            repo_name = Path(q).expanduser().resolve().name
+    repo_matches = [
+        r for r in pool
+        if r.repo_name.lower() == repo_name.lower()
+        or (r.repo_slug and r.repo_slug.split("/")[-1].lower() == repo_name.lower())
+    ]
+    if not repo_matches:
+        return None
+    repo_matches.sort(key=_sort_key, reverse=True)
+    return repo_matches[0]
+
+
 def cmd_release(args: argparse.Namespace) -> int:
     ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
     watcher = ReleaseWatcher(
@@ -1548,12 +1721,98 @@ def cmd_release(args: argparse.Namespace) -> int:
     )
     action = args.release_cmd
     if action == "list":
-        rels = ledger.list_releases(active_only=bool(args.active_only))
+        rels = _collect_releases_for_list(args, active_only=bool(args.active_only))
         if args.json:
             print(json.dumps([r.to_dict() for r in rels], indent=2))
         else:
             print(render_releases_board(rels))
         return 0
+    if action == "wait":
+        timeout = max(0.0, float(getattr(args, "timeout", 120.0) or 0.0))
+        interval = max(1.0, float(getattr(args, "interval", 10.0) or 10.0))
+        wait_for_approval = bool(getattr(args, "wait_for_approval", False))
+        do_tick = bool(getattr(args, "tick", False))
+        sha_filter = getattr(args, "sha", None)
+        deadline = time.monotonic() + timeout
+        rel: ReleaseRecord | None = None
+        while True:
+            if do_tick:
+                try:
+                    watcher.tick_all(force=True)
+                except Exception:
+                    pass
+            rels = _collect_releases_for_list(args, active_only=False, max_cache_age_s=0.0)
+            rel = _resolve_release_target(rels, getattr(args, "target", "."), sha_filter=sha_filter)
+            if rel is None:
+                payload = {
+                    "found": False,
+                    "target": getattr(args, "target", "."),
+                    "exit_code": 1,
+                    "error": f"No tracked release found for {getattr(args, 'target', '.')!r}",
+                }
+                if getattr(args, "json", False):
+                    print(json.dumps(payload, indent=2))
+                else:
+                    print(payload["error"], file=sys.stderr)
+                return 1
+            if rel.status in ("deployed", "ci_green", "skipped"):
+                exit_code = 0
+                break
+            if rel.status in RELEASE_FAILED_STATUSES:
+                exit_code = 3
+                break
+            if rel.status == "await_deploy_approval" and not wait_for_approval:
+                exit_code = 2
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                exit_code = 4
+                break
+            time.sleep(min(interval, remaining))
+
+        st = rel.current_stage
+        stage_hold = bool((st or {}).get("hold"))
+        mach, raw_rid = split_machine_key(rel.release_id)
+        target_mach = rel.machine or mach
+        if exit_code == 0:
+            next_action = "none"
+        elif exit_code == 2:
+            if target_mach:
+                next_action = f"factory-ctl --on {target_mach} release deploy {raw_rid or rel.release_id}"
+            else:
+                next_action = f"factory-ctl release deploy {rel.release_id}"
+        elif exit_code == 3:
+            next_action = f"factory-ctl release fix {rel.release_id}"
+        else:
+            next_action = f"factory-ctl release wait {rel.release_id} --timeout 120"
+        payload = {
+            "found": True,
+            "release_id": rel.release_id,
+            "repo_name": rel.repo_name,
+            "commit_sha": rel.commit_sha,
+            "tag": rel.tag,
+            "status": rel.status,
+            "current_stage_idx": rel.current_stage_idx,
+            "stages_total": len(rel.stages),
+            "stage": st.get("name") if st else None,
+            "stage_hold": stage_hold,
+            "rollout_detail": rel.rollout_detail,
+            "error_summary": rel.error_summary,
+            "next_action": next_action,
+            "exit_code": exit_code,
+            "release": rel.to_dict(),
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=2))
+        else:
+            hold_tag = " [stage_on_hold]" if stage_hold else ""
+            stage_label = f"{st.get('name', '?')}({rel.current_stage_idx + 1}/{len(rel.stages)})" if st and rel.stages else "-"
+            detail = rel.error_summary or rel.rollout_detail or ""
+            print(
+                f"{rel.release_id}: {rel.repo_name} {rel.tag or rel.commit_sha[:8]} "
+                f"status={rel.status}{hold_tag} stage={stage_label} | {detail} | next={next_action}"
+            )
+        return exit_code
     if action == "track":
         rel = watcher.track_release(
             args.repo,
@@ -1946,6 +2205,7 @@ def _run_report_view(
     emit_self_resume([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], cwd=os.getcwd())
 
     if sys.stdout.isatty() and sys.stdin.isatty() and not getattr(args, "plain", False) and not args.json:
+        safe_fp_fn = _make_safe_reload_fingerprint_fn()
         hooks = _make_hq_tui_hooks(
             args,
             fleet_include_beads=False,
@@ -1958,7 +2218,7 @@ def _run_report_view(
                 ledger_factory=lambda: FactoryLedger(db_path=db_path),
                 active_gates_fn=load_gate_modes,
                 interval=args.interval,
-                source_fingerprint_fn=_make_safe_reload_fingerprint_fn(),
+                source_fingerprint_fn=safe_fp_fn,
                 initial_tab=initial_tab,
                 initial_since=args.since,
                 initial_group_by=initial_group_by,
@@ -1981,15 +2241,14 @@ def _run_report_view(
                 beads_interval=120.0,
             )
             if outcome == "reload":
-                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+                _exec_reload()
             clear_self_resume()
             return 0
         except curses.error:
             pass
 
-    initial_fp = _source_fingerprint()
-    plain_safe_fp_fn = _make_safe_reload_fingerprint_fn()
     safe_fp_fn = _make_safe_reload_fingerprint_fn()
+    initial_fp = safe_fp_fn()
     stop = threading.Event()
     wake = threading.Event()
     resized = threading.Event()
@@ -2011,9 +2270,9 @@ def _run_report_view(
     try:
         while not stop.is_set():
             wake.clear()
-            if plain_safe_fp_fn() != initial_fp:
+            if safe_fp_fn() != initial_fp:
                 stop.set()
-                os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+                _exec_reload()
             now = time.monotonic()
             resize_only = resized.is_set()
             resized.clear()
@@ -2208,7 +2467,7 @@ def cmd_skills(args: argparse.Namespace) -> int:
                     fleet_snapshots_fn=fleet_snaps_fn,
                 )
                 if outcome == "reload":
-                    os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+                    _exec_reload()
                 return 0
             except curses.error:
                 pass
@@ -3510,7 +3769,7 @@ def _run_decide_watch(args: argparse.Namespace) -> int:
                 max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
             )
             if outcome == "reload":
-                os.execv(sys.executable, [sys.executable, *sys.argv])
+                _exec_reload()
             return 0
 
     db_path = Path(args.db) if getattr(args, "db", None) else None
@@ -3566,7 +3825,7 @@ def _run_decide_watch(args: argparse.Namespace) -> int:
             is_master=fleet_cfg.is_master() and not local_only,
         )
         if outcome == "reload":
-            os.execv(sys.executable, [sys.executable, *sys.argv])
+            _exec_reload()
         return 0
 
 
@@ -3628,7 +3887,7 @@ def _run_deployments_watch(args: argparse.Namespace) -> int:
                 hq_machine=master,
             )
             if outcome == "reload":
-                os.execv(sys.executable, [sys.executable, *sys.argv])
+                _exec_reload()
             return 0
 
     db_path = Path(args.db) if getattr(args, "db", None) else None
@@ -3705,7 +3964,7 @@ def _run_deployments_watch(args: argparse.Namespace) -> int:
             interval=interval,
         )
         if outcome == "reload":
-            os.execv(sys.executable, [sys.executable, *sys.argv])
+            _exec_reload()
         return 0
 
 
@@ -3721,8 +3980,7 @@ def cmd_deployments(args: argparse.Namespace) -> int:
     if getattr(args, "watch", False):
         return _run_deployments_watch(args)
     if getattr(args, "list", False) or not sys.stdin.isatty():
-        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
-        rels = ledger.list_releases(active_only=bool(getattr(args, "active_only", False)))
+        rels = _collect_releases_for_list(args, active_only=bool(getattr(args, "active_only", False)))
         if args.json:
             print(json.dumps([r.to_dict() for r in rels], indent=2))
         else:
@@ -4044,16 +4302,20 @@ def cmd_config(args: argparse.Namespace) -> int:
 
     if action == "releases":
         cur = load_releases_config(config_path=releases_path, env={})
-        updates = {}
+        updates: dict[str, Any] = {}
         for attr, field_name in (
             ("dev", "auto_deploy_dev"),
             ("prod", "auto_deploy_prod"),
             ("bypass_risk", "bypass_risk_gates"),
             ("auto_remediate", "auto_remediate_failures"),
+            ("auto_open", "auto_open_deployments"),
         ):
             bval = _parse_cli_bool_str(getattr(args, attr, None))
             if bval is not None:
                 updates[field_name] = bval
+        raw_reminder = getattr(args, "approval_reminder", None)
+        if raw_reminder is not None:
+            updates["approval_reminder_seconds"] = max(0.0, float(raw_reminder))
         updated = replace(cur, **updates) if updates else cur
         saved = save_releases_config(updated, config_path=releases_path)
         synced: dict[str, str] = {}
@@ -4071,9 +4333,12 @@ def cmd_config(args: argparse.Namespace) -> int:
                     "true" if updated.bypass_risk_gates else "false",
                     "--auto-remediate",
                     "true" if updated.auto_remediate_failures else "false",
-                    "--no-sync",
-                    "--json",
                 ]
+                if "approval_reminder_seconds" in updates:
+                    remote_argv.extend(["--approval-reminder", str(updated.approval_reminder_seconds)])
+                if "auto_open_deployments" in updates:
+                    remote_argv.extend(["--auto-open", "true" if updated.auto_open_deployments else "false"])
+                remote_argv.extend(["--no-sync", "--json"])
                 for mach in fleet_cfg.machines:
                     try:
                         run_remote_factory_json(
@@ -4582,8 +4847,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rl = rel_sub.add_parser("list", help="List tracked post-merge releases")
     p_rl.add_argument("--active-only", action="store_true")
+    p_rl.add_argument("--local", action="store_true", help="Skip remote fleet polling / worker proxy")
     p_rl.add_argument("--json", action="store_true")
     p_rl.set_defaults(func=cmd_release)
+
+    p_rwait = rel_sub.add_parser("wait", help="Wait (bounded) for a release to settle, pause for approval, or fail")
+    p_rwait.add_argument("target", nargs="?", default=".", help="Release ID, lane ID, issue ID, SHA prefix, repo name, or repo path")
+    p_rwait.add_argument("--sha", default=None, help="Optional commit SHA prefix filter")
+    p_rwait.add_argument("--timeout", type=float, default=120.0, help="Max wait seconds (0 = immediate check; default: 120)")
+    p_rwait.add_argument("--interval", type=float, default=10.0, help="Poll interval seconds (min 1.0; default: 10)")
+    p_rwait.add_argument("--tick", action="store_true", help="Run a release poll tick each cycle")
+    p_rwait.add_argument("--wait-for-approval", action="store_true", help="Keep waiting instead of returning immediately on await_deploy_approval")
+    p_rwait.add_argument("--local", action="store_true", help="Inspect local ledger only")
+    p_rwait.add_argument("--json", action="store_true")
+    p_rwait.set_defaults(func=cmd_release)
 
     p_rt = rel_sub.add_parser("track", help="Track post-merge CI and deploy lifecycle for a repo commit")
     p_rt.add_argument("repo", nargs="?", default=".")
@@ -5372,6 +5649,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_rel.add_argument("--prod", default=None, help="true/false — auto-deploy prod overlays")
     p_cfg_rel.add_argument("--bypass-risk", default=None, help="true/false — bypass high-risk flags (db-migration, env-or-config) and hold:true")
     p_cfg_rel.add_argument("--auto-remediate", default=None, help="true/false — automatically create a new bead and spawn a persistent-fix factory lane on failing releases")
+    p_cfg_rel.add_argument("--approval-reminder", type=float, default=None, help="Seconds before reminding on stalled await_deploy_approval (0 disables)")
+    p_cfg_rel.add_argument("--auto-open", default=None, help="true/false — auto-open factory-deployments space in background when releases enter flight")
     p_cfg_rel.add_argument("--no-sync", action="store_true", help="Skip syncing releases.json to fleet workers")
     p_cfg_rel.add_argument("--json", action="store_true")
     p_cfg_rel.add_argument("--releases-config", default=None)

@@ -244,6 +244,8 @@ class BuildHqSnapshotTests(unittest.TestCase):
                 "auto_deploy_prod": False,
                 "bypass_risk_gates": False,
                 "auto_remediate_failures": False,
+                "approval_reminder_seconds": 1800.0,
+                "auto_open_deployments": True,
             },
         )
         self.assertTrue(snap["config"]["gates"]["intake"])

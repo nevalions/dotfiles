@@ -575,6 +575,7 @@ export default class FactoryDecisions extends View {
       .child(div().flex_1())
       .child(div().text_size(11).text_color(t.dim).child(this.loading ? "syncing…" : this.lastOk ? `updated ${fmtAgo(this.lastOk / 1000)} ago` : ""))
       .child(this.button(t, "fd-cli", "CLI Session", { tone: c.teal, onClick: () => this.openCliSession() }))
+      .child(this.button(t, "fd-deployments", "Deployments", { tone: c.teal, onClick: () => run("mod.open", { name: "factory-deployments" }) }))
       .child(this.button(t, "fd-hq", "Factory HQ", { tone: c.violet, onClick: () => run("mod.open", { name: "factory-hq" }) }))
       .child(this.button(t, "fd-refresh", "Refresh", { onClick: (_e, cx) => this.refresh(cx, { fresh: true }), disabled: this.loading }));
   }

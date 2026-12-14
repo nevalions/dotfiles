@@ -494,3 +494,21 @@ test("agents-plus lists separate factory-deployments session in Needs you on fai
   assert.match(warnText, /factory-deployments/);
   assert.match(warnText, /◌2 APPROVE/);
 });
+
+test("toast-plus suppresses auto-done toasts for factory-deployments and factory-decisions", () => {
+  for (const spaceName of ["factory-deployments", "factory-decisions"]) {
+    const env = setupEnv({
+      terminals: [{ address: "t-1", state: "live", labels: {} }],
+      agents: [{ address: "t-1", pane: "p-1", space_name: spaceName, pane_name: null, status: "done" }],
+      props: {
+        overlay: `ov-${spaceName}`,
+        title: `${spaceName} finished`,
+        level: "success",
+        action: { name: "pane.focus", args: { pane: "p-1" } },
+      },
+    });
+    const toast = new ToastPlus();
+    toast.init({}, env.cx);
+    assert.equal(toast.suppressed, true);
+  }
+});

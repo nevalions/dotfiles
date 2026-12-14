@@ -5,7 +5,7 @@ import { agents, checking, closeOverlay, panes, playSound, props, run, settings,
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 const PERM_COLOR = "#fab387";
 const FACTORY_AGENT_NAME_RE = /^(?:brain|build|orch)-|^(?:ceo|proactive)$/i;
-const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker"]);
+const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker", "factory-decisions", "factory-deployments"]);
 
 export function classifyPermissionToast(p) {
   const level = String(p?.level ?? "").trim().toLowerCase();

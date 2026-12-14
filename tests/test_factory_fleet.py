@@ -5145,6 +5145,7 @@ class TestMasterFleetPersistence(unittest.TestCase):
             stop_mock.assert_called_once_with("p-ceo")
 
         # When context_tokens >= 90,000, scheduled_timer rotates.
+        ctl._singleton_last_prompt_at.clear()
         agents_busy = [
             {
                 "name": "ceo",
@@ -5835,6 +5836,8 @@ class TestProactiveRepoToggleAndPriority(unittest.TestCase):
                     "auto_deploy_prod": True,
                     "bypass_risk_gates": False,
                     "auto_remediate_failures": False,
+                    "approval_reminder_seconds": 1800.0,
+                    "auto_open_deployments": True,
                 },
             )
 

@@ -813,6 +813,10 @@ export default class FactoryDeployments extends View {
       .child(div().w(148).flex_none().child(pill(words(r.status), tone, { size: 10 })))
       .child(div().w(84).flex_none().child(pill(`ci ${r.ci_state ?? "?"}`, ciTone, { size: 10 })))
       .child(h_flex().w(72).flex_none().gap(3).children(this.stageBar(t, c, r)))
+      .when(r.status === "await_deploy_approval" && (r.stage_hold || r.auto_deploy_reason), (el) =>
+        el.child(pill(r.stage_hold || r.auto_deploy_reason === "stage_on_hold" ? "HOLD" : words(r.auto_deploy_reason), c.warn, { size: 10 })),
+      )
+      .when(Boolean(r.approval_stalled), (el) => el.child(pill("⏱ stalled", c.alert, { size: 10 })))
       .when(Boolean(rem), (el) => el.child(pill(rem.lane_active ? `⚙ FIX ${rem.issue_id || ""}` : `fix ${rem.issue_id || ""}`, rem.lane_active ? c.teal : t.muted, { size: 10 })))
       .child(div().flex_1().min_w(0).text_size(11).text_color(failed ? c.alert : t.muted).truncate().child(r.error_summary || r.rollout_detail || ""))
       .child(div().w(36).flex_none().text_right().text_size(10).text_color(t.dim).child(fmtAgo(r.updated_at || r.created_at)));
@@ -867,7 +871,11 @@ export default class FactoryDeployments extends View {
             .child(pill(`mode: ${r.deploy_mode || "?"}`, c.info))
             .when(Boolean(r.issue_id), (el) => el.child(pill(`bead ${r.issue_id}`, c.violet)))
             .when(Boolean(r.machine), (el) => el.child(pill(`host: ${r.machine}`, c.violet)))
-            .when(Boolean(r.auto_deploy_reason), (el) => el.child(pill(words(r.auto_deploy_reason), r.auto_deploy_eligible ? c.ok : c.warn))),
+            .when(Boolean(r.auto_deploy_reason), (el) => el.child(pill(words(r.auto_deploy_reason), r.auto_deploy_eligible ? c.ok : c.warn)))
+            .when(Boolean(r.approval_stalled), (el) => {
+              const waitMin = Math.max(1, Math.round(Number(r.approval_wait_seconds || 0) / 60));
+              return el.child(pill(`⏱ stalled ${waitMin}m`, c.warn));
+            }),
         )
         .when(Boolean(r.error_summary || r.rollout_detail || r.rollback_cmd || r.pr_url || r.kube_pr_url), (el) =>
           el.child(

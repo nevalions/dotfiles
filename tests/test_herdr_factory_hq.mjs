@@ -1633,3 +1633,90 @@ test("factory-deployments keyboard flow: filters, selection, confirmed deploy, n
   assert.match(out, /All clear — no failing deployments/);
   assert.doesNotMatch(out, /Inspector/);
 });
+
+test("factory-deployments surfaces hold and stalled badges and factory-hq/decisions expose Deployments handoff", async () => {
+  const { default: FactoryDeployments } = await import("../herdr-app/.config/herdr-app/mods/factory-deployments/main.js");
+  const { default: FactoryHq } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
+  const { default: FactoryDecisions } = await import("../herdr-app/.config/herdr-app/mods/factory-decisions/main.js");
+
+  const stalledRel = {
+    release_id: "archlinux:gt-1",
+    repo_name: "government-tenders",
+    commit_sha: "b53ad43b1111",
+    tag: "v0.2.0",
+    status: "await_deploy_approval",
+    ci_state: "success",
+    stage_hold: true,
+    auto_deploy_reason: "stage_on_hold",
+    approval_stalled: true,
+    approval_wait_seconds: 2400,
+    stages: [{ name: "prod", hold: true }],
+    current_stage_idx: 0,
+    machine: "archlinux",
+  };
+  const baseSnap = {
+    schema_version: 1,
+    generated_at: 1000,
+    kpis: {},
+    lanes: [],
+    releases: [stalledRel],
+    alerts: [],
+    decisions: [],
+    attention: [
+      {
+        severity: "warn",
+        kind: "release",
+        target_id: "archlinux:gt-1",
+        tab: "releases",
+        label: "DEPLOY? v0.2.0",
+        detail: "[hold] · stalled 40m — d=deploy s=skip",
+      },
+    ],
+    deployments_summary: { counts: { total: 1, in_flight: 1, failed: 0, awaiting: 1, stalled_approvals: 1, deploying: 0, verifying: 0, ci: 0, deployed: 0, skipped: 0, remediating: 0 }, config: {} },
+    config: { releases: { auto_deploy_dev: false, auto_deploy_prod: false, bypass_risk_gates: false, auto_remediate_failures: false } },
+  };
+
+  const hDep = harness(baseSnap);
+  const depView = new FactoryDeployments();
+  depView.init({}, hDep.cx);
+  await hDep.settle();
+  const depOut = text(depView.render(hDep.cx)[ELEMENT]);
+  assert.match(depOut, /HOLD/);
+  assert.match(depOut, /⏱ stalled/);
+  assert.match(depOut, /⏱ stalled 40m/);
+
+  const hHq = harness(baseSnap);
+  const hqView = new FactoryHq();
+  hqView.init({}, hHq.cx);
+  await hHq.settle();
+  // Expanded Dash attention release item exposes Deployments handoff button (dash-att-dep-0).
+  hqView.expanded.add("attention:release:archlinux:gt-1");
+  hHq.sink.handlers.length = 0;
+  hqView.render(hHq.cx);
+  const dashDepBtn = hHq.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).trim() === "Deployments");
+  assert.ok(dashDepBtn);
+  hHq.sink.runs.length = 0;
+  dashDepBtn.fn({ stop_propagation() {} }, hHq.cx);
+  assert.deepEqual(hHq.sink.runs.at(-1), { name: "mod.open", args: { name: "factory-deployments" } });
+
+  hqView.tab = "releases";
+  hHq.sink.handlers.length = 0;
+  hqView.render(hHq.cx);
+  const openDepBtn = hHq.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).trim() === "Deployments");
+  assert.ok(openDepBtn);
+  hHq.sink.runs.length = 0;
+  openDepBtn.fn({ stop_propagation() {} }, hHq.cx);
+  assert.deepEqual(hHq.sink.runs.at(-1), { name: "mod.open", args: { name: "factory-deployments" } });
+
+  const hDec = harness(baseSnap);
+  const decView = new FactoryDecisions();
+  decView.init({}, hDec.cx);
+  await hDec.settle();
+  hDec.sink.handlers.length = 0;
+  decView.render(hDec.cx);
+  const decDepBtn = hDec.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).trim() === "Deployments");
+  assert.ok(decDepBtn);
+  hDec.sink.runs.length = 0;
+  decDepBtn.fn({}, hDec.cx);
+  assert.deepEqual(hDec.sink.runs.at(-1), { name: "mod.open", args: { name: "factory-deployments" } });
+});

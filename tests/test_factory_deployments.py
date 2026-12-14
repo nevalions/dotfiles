@@ -492,6 +492,329 @@ class FactoryDeploymentsTests(unittest.TestCase):
             self.assertTrue(payload["config"]["auto_remediate_failures"])
             self.assertTrue(load_releases_config(config_path=r_path, env={}).auto_remediate_failures)
 
+    def test_render_board_shows_active_releases_and_clamps_width(self) -> None:
+        from lib.fleet import FleetConfig, RemoteHostSnapshot, _release_from_dict
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "factory.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=HerdrClient(dry_run=True),
+                fleet_config=FleetConfig(role="master"),
+                dry_run=True,
+            )
+            empty_board = ctl.render_board(width=90)
+            self.assertNotIn("Releases in flight:", empty_board)
+
+            r_local = ledger.create_release(
+                release_id="rel-local-1",
+                repo_root="/tmp/alpha",
+                repo_name="alpha",
+                commit_sha="1111222233334444",
+                tag="v1.0.0",
+                status="deploy_failed",
+                stages=[{"name": "dev", "overlay": "apps/dev/alpha", "images": ["alpha"]}],
+            )
+            ledger.update_release(r_local.release_id, current_stage_idx=0, error_summary="boom")
+            remote_rel = _release_from_dict(
+                {
+                    "release_id": "government-tenders-b53ad43b",
+                    "repo_root": "/tmp/gt",
+                    "repo_name": "government-tenders",
+                    "commit_sha": "b53ad43b11112222",
+                    "tag": "v0.2.0",
+                    "status": "await_deploy_approval",
+                    "stages": [{"name": "prod", "overlay": "apps/prod/gt", "images": ["gt"], "hold": True}],
+                    "current_stage_idx": 0,
+                },
+                machine="archlinux",
+            )
+            ctl._fleet_snapshots = [
+                RemoteHostSnapshot(machine="archlinux", ok=True, state="online", releases=[remote_rel]),
+            ]
+            board = ctl.render_board(width=88)
+            self.assertIn("Releases in flight: 2", board)
+            self.assertIn("▲1 failed", board)
+            self.assertIn("◌1 awaiting", board)
+            self.assertIn("archlinux:government-tenders-b53ad43b", board)
+            for line in board.splitlines():
+                self.assertLessEqual(len(line), 88)
+
+    def test_status_json_and_federated_release_list_and_wait(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from lib.fleet import FleetConfig, RemoteHostSnapshot, _release_from_dict
+
+        loader = importlib.machinery.SourceFileLoader("factory_ctl_test_mod", str(FACTORY_CTL))
+        spec = importlib.util.spec_from_loader("factory_ctl_test_mod", loader)
+        assert spec is not None
+        fctl = importlib.util.module_from_spec(spec)
+        loader.exec_module(fctl)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "master.db"
+            ledger = FactoryLedger(db_path=db_path)
+            r_dep = ledger.create_release(
+                release_id="rel-deployed",
+                repo_root="/tmp/alpha",
+                repo_name="alpha",
+                commit_sha="aaaa1111bbbb2222",
+                tag="v1.0.0",
+                status="deployed",
+                stages=[{"name": "dev", "overlay": "apps/dev/alpha", "images": ["alpha"]}],
+            )
+            ledger.update_release(r_dep.release_id, current_stage_idx=1)
+            ledger.create_release(
+                release_id="rel-in-flight",
+                repo_root="/tmp/gamma",
+                repo_name="gamma",
+                commit_sha="cccc3333dddd4444",
+                status="watching_ci",
+                stages=[{"name": "dev", "overlay": "apps/dev/gamma", "images": ["gamma"]}],
+            )
+            remote_hold = _release_from_dict(
+                {
+                    "release_id": "government-tenders-b53ad43b",
+                    "repo_root": "/tmp/gt",
+                    "repo_name": "government-tenders",
+                    "commit_sha": "b53ad43b99990000",
+                    "tag": "v0.2.0",
+                    "status": "await_deploy_approval",
+                    "stages": [{"name": "prod", "overlay": "apps/prod/gt", "images": ["gt"], "hold": True}],
+                    "current_stage_idx": 0,
+                },
+                machine="archlinux",
+            )
+            remote_fail = _release_from_dict(
+                {
+                    "release_id": "rel-fail",
+                    "repo_root": "/tmp/delta",
+                    "repo_name": "delta",
+                    "commit_sha": "dddd5555eeee6666",
+                    "status": "ci_failed",
+                    "error_summary": "test failed",
+                },
+                machine="archlinux",
+            )
+            snaps = [
+                RemoteHostSnapshot(machine="archlinux", ok=True, state="online", releases=[remote_hold, remote_fail]),
+            ]
+
+            with (
+                mock.patch.object(fctl, "load_fleet_config", return_value=FleetConfig(role="master")),
+                mock.patch.object(fctl, "FactoryLedger", side_effect=lambda *_a, **_kw: FactoryLedger(db_path=db_path)),
+                mock.patch.object(fctl, "collect_fleet_snapshots", return_value=snaps),
+            ):
+                listed = fctl._collect_releases_for_list(SimpleNamespace(local=False, db=None), active_only=True)
+                self.assertEqual(
+                    {r.release_id for r in listed},
+                    {"rel-in-flight", "archlinux:government-tenders-b53ad43b", "archlinux:rel-fail"},
+                )
+                local_only = fctl._collect_releases_for_list(SimpleNamespace(local=True, db=None), active_only=True)
+                self.assertEqual([r.release_id for r in local_only], ["rel-in-flight"])
+
+                # Worker proxy + offline fallback
+                with mock.patch.object(fctl, "load_fleet_config", return_value=FleetConfig(role="worker", master="bay-claw")):
+                    with mock.patch.object(
+                        fctl,
+                        "run_remote_factory_json",
+                        return_value=[remote_hold.to_dict()],
+                    ):
+                        proxied = fctl._collect_releases_for_list(SimpleNamespace(local=False, db=None), active_only=True)
+                        self.assertEqual([r.release_id for r in proxied], ["archlinux:government-tenders-b53ad43b"])
+                    with mock.patch.object(fctl, "run_remote_factory_json", side_effect=RuntimeError("offline")):
+                        fallback = fctl._collect_releases_for_list(SimpleNamespace(local=False, db=None), active_only=True)
+                        self.assertEqual([r.release_id for r in fallback], ["rel-in-flight"])
+
+                # release wait exit codes
+                def _run_wait(target: str) -> tuple[int, dict]:
+                    buf = io.StringIO()
+                    ns = SimpleNamespace(
+                        db=None,
+                        dry_run=True,
+                        backend=None,
+                        release_cmd="wait",
+                        target=target,
+                        sha=None,
+                        timeout=0.0,
+                        interval=1.0,
+                        tick=False,
+                        wait_for_approval=False,
+                        local=False,
+                        json=True,
+                    )
+                    with redirect_stdout(buf):
+                        rc = fctl.cmd_release(ns)
+                    return rc, json.loads(buf.getvalue())
+
+                rc0, p0 = _run_wait("rel-deployed")
+                self.assertEqual(rc0, 0)
+                self.assertEqual(p0["status"], "deployed")
+
+                rc2, p2 = _run_wait("government-tenders")
+                self.assertEqual(rc2, 2)
+                self.assertTrue(p2["stage_hold"])
+                self.assertEqual(
+                    p2["next_action"],
+                    "factory-ctl --on archlinux release deploy government-tenders-b53ad43b",
+                )
+
+                rc3, p3 = _run_wait("delta")
+                self.assertEqual(rc3, 3)
+                self.assertEqual(p3["status"], "ci_failed")
+
+                rc4, p4 = _run_wait("gamma")
+                self.assertEqual(rc4, 4)
+                self.assertEqual(p4["status"], "watching_ci")
+
+                rc1, p1 = _run_wait("nonexistent-repo")
+                self.assertEqual(rc1, 1)
+                self.assertFalse(p1["found"])
+
+            # cmd_status --json additive releases + releases_summary
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=HerdrClient(dry_run=True),
+                fleet_config=FleetConfig(role="master"),
+                dry_run=True,
+            )
+            ctl._fleet_snapshots = snaps
+            with mock.patch.object(fctl, "_make_controller", return_value=ctl):
+                ctl._poll_fleet_master = lambda force=True: snaps  # type: ignore[method-assign]
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc_st = fctl.cmd_status(SimpleNamespace(json=True, active_only=True, local=False))
+                self.assertEqual(rc_st, 0)
+                st_payload = json.loads(buf.getvalue())
+                self.assertIn("lanes", st_payload)
+                self.assertIn("wiki_lock", st_payload)
+                self.assertIn("wiki_queue", st_payload)
+                self.assertIn("fleet", st_payload)
+                self.assertEqual(st_payload["releases_summary"]["active"], 3)
+                self.assertEqual(st_payload["releases_summary"]["awaiting"], 1)
+                self.assertEqual(st_payload["releases_summary"]["failed"], 1)
+                self.assertEqual(st_payload["releases_summary"]["live"], 1)
+
+    def test_approval_stall_reminder_sidebar_badge_and_auto_open(self) -> None:
+        from unittest import mock
+        from lib.releases import APPROVAL_STALL_NOTIFY_PREFIX, ReleaseWatcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            r_path = Path(tmp) / "releases.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(FACTORY_CTL),
+                    "config",
+                    "releases",
+                    "--approval-reminder",
+                    "900",
+                    "--auto-open",
+                    "false",
+                    "--releases-config",
+                    str(r_path),
+                    "--no-sync",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            cfg_out = json.loads(proc.stdout)["config"]
+            self.assertEqual(cfg_out["approval_reminder_seconds"], 900.0)
+            self.assertFalse(cfg_out["auto_open_deployments"])
+
+            ledger = FactoryLedger(db_path=Path(tmp) / "stall.db")
+            herdr = HerdrClient(dry_run=True)
+            notifs: list[tuple[str, str | None]] = []
+            herdr.notification_show = lambda title, body=None, sound=None, *, space_name=None, pane_id=None: (  # type: ignore[method-assign]
+                notifs.append((title, space_name)) or {"ok": True}
+            )
+            kube_repo = Path(tmp) / "kube-lvl47"
+            overlay_dir = kube_repo / "apps/prod/gt"
+            overlay_dir.mkdir(parents=True, exist_ok=True)
+            (overlay_dir / "kustomization.yaml").write_text("images:\n- name: gt\n  newTag: v0.1.0\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(kube_repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(kube_repo), "config", "user.email", "t@e.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(kube_repo), "config", "user.name", "T"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(kube_repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(kube_repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            old_ts = time.time() - 2400.0
+            rel = ledger.create_release(
+                release_id="rel-stall",
+                repo_root="/tmp/gt",
+                repo_name="government-tenders",
+                commit_sha="b53ad43b11112222",
+                tag="v0.2.0",
+                status="await_deploy_approval",
+                stages=[{"name": "prod", "overlay": "apps/prod/gt", "images": ["gt"], "hold": True}],
+            )
+            ledger.update_release(rel.release_id, current_stage_idx=0)
+            with ledger._connect() as conn:
+                conn.execute(
+                    "UPDATE releases SET created_at = ?, updated_at = ? WHERE release_id = ?",
+                    (old_ts, old_ts, rel.release_id),
+                )
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                kube_repo_override=kube_repo,
+                releases_config=ReleasesConfig(approval_reminder_seconds=1800.0),
+                dry_run=False,
+            )
+            with mock.patch("lib.releases.resolve_deploy_target") as m_target:
+                m_target.return_value = SimpleNamespace(kube_repo=kube_repo)
+                r1 = watcher._tick_await_deploy_approval(ledger.get_release("rel-stall"), fetched_kube_repos={kube_repo})
+                r2 = watcher._tick_await_deploy_approval(r1, fetched_kube_repos={kube_repo})
+            self.assertTrue((r1.last_notified_key or "").startswith(APPROVAL_STALL_NOTIFY_PREFIX))
+            self.assertEqual(r1.last_notified_key, r2.last_notified_key)
+            self.assertEqual(len(notifs), 1)
+            self.assertEqual(notifs[0][1], "factory-deployments")
+
+            ctl = FactoryController(ledger=ledger, herdr=herdr, release_watcher=watcher, dry_run=False)
+            dep_sum = ctl._deployments_badge_summary()
+            self.assertEqual(dep_sum["awaiting"], 1)
+            self.assertEqual(dep_sum["stalled_approvals"], 1)
+
+            # Verify build_hq_snapshot preserves real stage_entered_at duration in attention even after _notify_once bumped updated_at.
+            ledger.record_event(
+                "release_stage_entered",
+                {"release_id": "rel-stall", "stage_idx": 0, "stage": "prod"},
+            )
+            with ledger._connect() as conn:
+                conn.execute(
+                    "UPDATE events SET created_at = ? WHERE kind = 'release_stage_entered'",
+                    (old_ts,),
+                )
+            snap = build_hq_snapshot(
+                beads_snapshot={"repos_scanned": 0, "repos_with_beads": 0, "issues": [], "status_counts": {}, "errors": {}},
+                lanes=[],
+                releases=[ledger.get_release("rel-stall")],
+                events=ledger.list_events(limit=50),
+                alerts=[],
+                stats_report=None,
+                config_summary={"releases": {"approval_reminder_seconds": 1800.0}},
+            )
+            rel_att = [a for a in snap["attention"] if a["kind"] == "release" and a["target_id"] == "rel-stall"]
+            self.assertEqual(len(rel_att), 1)
+            self.assertIn("[hold]", rel_att[0]["detail"])
+            self.assertIn("stalled ", rel_att[0]["detail"])
+            self.assertNotIn("stalled 0s", rel_att[0]["detail"])
+
+            # Single-shot auto-open deployments
+            ctl.herdr.is_inside_herdr = lambda: True  # type: ignore[method-assign]
+            ctl._find_existing_hq = lambda: ("ws-hq", "ws-hq")  # type: ignore[method-assign]
+            ctl._find_existing_deployments = lambda: None  # type: ignore[method-assign]
+            opened: list[bool] = []
+            ctl.up_deployments = lambda hq_cwd=None, *, focus=True: opened.append(focus) or {"action": "created"}  # type: ignore[method-assign]
+            self.assertTrue(ctl._ensure_deployments_visible_for_release())
+            self.assertFalse(ctl._ensure_deployments_visible_for_release())
+            self.assertEqual(opened, [False])
+
 
 if __name__ == "__main__":
     unittest.main()

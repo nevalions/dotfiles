@@ -67,9 +67,11 @@ from .proactive import (
 )
 from .progress import ProgressSnapshot, resolve_lane_progress
 from .releases import (
+    DEFAULT_APPROVAL_REMINDER_SECONDS,
     RELEASE_FAILED_STATUSES,
     RELEASE_SETTLED_STATUSES,
     ReleasesConfig,
+    is_release_approval_stalled,
     is_release_needs_operator_decision,
     read_deploy_log_tail,
     should_auto_deploy_stage,
@@ -184,11 +186,20 @@ def _coerce_releases_config(
     if isinstance(releases_cfg, ReleasesConfig):
         return releases_cfg
     if isinstance(releases_cfg, Mapping):
+        try:
+            reminder_s = max(
+                0.0,
+                float(releases_cfg.get("approval_reminder_seconds", DEFAULT_APPROVAL_REMINDER_SECONDS)),
+            )
+        except (TypeError, ValueError):
+            reminder_s = DEFAULT_APPROVAL_REMINDER_SECONDS
         return ReleasesConfig(
             auto_deploy_dev=bool(releases_cfg.get("auto_deploy_dev", False)),
             auto_deploy_prod=bool(releases_cfg.get("auto_deploy_prod", False)),
             bypass_risk_gates=bool(releases_cfg.get("bypass_risk_gates", False)),
             auto_remediate_failures=bool(releases_cfg.get("auto_remediate_failures", False)),
+            approval_reminder_seconds=reminder_s,
+            auto_open_deployments=bool(releases_cfg.get("auto_open_deployments", True)),
         )
     return None
 
@@ -285,6 +296,7 @@ def build_deployments_summary(
         "deployed": 0,
         "skipped": 0,
         "remediating": 0,
+        "stalled_approvals": 0,
     }
     for row in release_rows:
         st = str(row.get("status") or "")
@@ -294,6 +306,8 @@ def build_deployments_summary(
             counts["failed"] += 1
         elif st == "await_deploy_approval":
             counts["awaiting"] += 1
+            if row.get("approval_stalled"):
+                counts["stalled_approvals"] += 1
         elif st in ("deploying", "watching_autodeploy"):
             counts["deploying"] += 1
         elif st == "verifying_rollout":
@@ -1023,6 +1037,25 @@ def build_hq_snapshot(
         for p in (proactive_proposals or ())
         if p.status == "pending" and p.issue_id not in active_lane_issues
     ]
+    rel_cfg_raw = config_summary.get("releases") if isinstance(config_summary, Mapping) else None
+    eff_rel_cfg = _coerce_releases_config(rel_cfg_raw)
+    all_rel_events = list(release_events or ()) + [ev for ev in events if str(ev.kind or "").startswith("release_")]
+    all_rel_events.sort(key=lambda ev: (ev.created_at, ev.id))
+    remediations_by_rel = build_release_remediations(all_rel_events, lanes)
+    stage_entered_by_rel: dict[str, float] = {}
+    for ev in all_rel_events:
+        if ev.kind not in ("release_stage_entered", "release_recheck"):
+            continue
+        payload = ev.payload if isinstance(ev.payload, Mapping) else {}
+        ev_rid = str(payload.get("release_id") or "").strip()
+        if not ev_rid:
+            continue
+        ev_ts = float(ev.created_at or 0.0)
+        for key in (ev_rid, split_machine_key(ev_rid)[1] or ev_rid):
+            if ev_ts > stage_entered_by_rel.get(key, 0.0):
+                stage_entered_by_rel[key] = ev_ts
+
+    reminder_s = eff_rel_cfg.approval_reminder_seconds if eff_rel_cfg is not None else DEFAULT_APPROVAL_REMINDER_SECONDS
     attention: list[AttentionItem] = collect_attention(
         lanes=lanes,
         releases=releases,
@@ -1033,6 +1066,8 @@ def build_hq_snapshot(
         beads_errors=beads_errors,
         ceo_blocked=ceo_blocked,
         ceo_detail=ceo_detail,
+        approval_reminder_seconds=reminder_s,
+        stage_entered_by_rel=stage_entered_by_rel,
         now=ref_now,
     )
     attention_by_lane: dict[str, str] = {}
@@ -1051,12 +1086,6 @@ def build_hq_snapshot(
     lane_summary = summarize_lane_statuses(lanes, progress=prog_map, agent_statuses=statuses, now=ref_now)
     occupancy = dict(lane_summary.get("stage_occupancy") or {st: 0 for st in PIPELINE_STAGES})
 
-    rel_cfg_raw = config_summary.get("releases") if isinstance(config_summary, Mapping) else None
-    eff_rel_cfg = _coerce_releases_config(rel_cfg_raw)
-    all_rel_events = list(release_events or ()) + [ev for ev in events if str(ev.kind or "").startswith("release_")]
-    all_rel_events.sort(key=lambda ev: (ev.created_at, ev.id))
-    remediations_by_rel = build_release_remediations(all_rel_events, lanes)
-
     release_rows: list[dict[str, Any]] = []
     for r in releases:
         rd = _jsonable(r)
@@ -1066,10 +1095,22 @@ def build_hq_snapshot(
             tail = read_deploy_log_tail(r.deploy_log_path, max_lines=25, max_chars=2500)
             if tail:
                 rd["deploy_log_tail"] = tail
-        if r.status == "await_deploy_approval" and r.current_stage is not None and eff_rel_cfg is not None:
-            eligible, reason = should_auto_deploy_stage(r, r.current_stage, eff_rel_cfg)
-            rd["auto_deploy_eligible"] = bool(eligible)
-            rd["auto_deploy_reason"] = reason
+        if r.status == "await_deploy_approval":
+            stage_entered_ts = stage_entered_by_rel.get(r.release_id) or stage_entered_by_rel.get(raw_rid)
+            stalled, wait_s = is_release_approval_stalled(
+                r,
+                now=ref_now,
+                reminder_seconds=reminder_s,
+                stage_entered_at=stage_entered_ts,
+            )
+            rd["stage_hold"] = bool((r.current_stage or {}).get("hold"))
+            rd["stage_entered_at"] = stage_entered_ts
+            rd["approval_wait_seconds"] = round(wait_s, 1)
+            rd["approval_stalled"] = bool(stalled)
+            if r.current_stage is not None and eff_rel_cfg is not None:
+                eligible, reason = should_auto_deploy_stage(r, r.current_stage, eff_rel_cfg)
+                rd["auto_deploy_eligible"] = bool(eligible)
+                rd["auto_deploy_reason"] = reason
         release_rows.append(rd)
     release_rows.sort(key=lambda d: -(d.get("updated_at") or d.get("created_at") or 0.0))
     deployments_summary = build_deployments_summary(release_rows, all_rel_events, rel_cfg_raw)

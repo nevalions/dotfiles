@@ -1876,18 +1876,28 @@ export default class FactoryHq extends View {
                       ),
                     )
                     .when(Boolean(info.releaseId), (el2) =>
-                      el2.child(
-                        this.button(t, `att-open-rel-${i}`, "Open release", {
-                          tone: c.info,
-                          onClick: (_e, cx) => {
-                            cx.stop_propagation();
-                            if (info.rel && RELEASE_SETTLED.has(info.rel.status)) this.releasesAll = true;
-                            this.setTab("releases");
-                            this.expanded.add(`releases:${info.releaseId}`);
-                            cx.notify();
-                          },
-                        }),
-                      ),
+                      el2
+                        .child(
+                          this.button(t, `att-open-rel-${i}`, "Open release", {
+                            tone: c.info,
+                            onClick: (_e, cx) => {
+                              cx.stop_propagation();
+                              if (info.rel && RELEASE_SETTLED.has(info.rel.status)) this.releasesAll = true;
+                              this.setTab("releases");
+                              this.expanded.add(`releases:${info.releaseId}`);
+                              cx.notify();
+                            },
+                          }),
+                        )
+                        .child(
+                          this.button(t, `dash-att-dep-${i}`, "Deployments", {
+                            tone: c.teal,
+                            onClick: (_e, cx) => {
+                              cx.stop_propagation();
+                              run("mod.open", { name: "factory-deployments" });
+                            },
+                          }),
+                        ),
                     )
                     .when(Boolean(ctx?.issueId), (el2) =>
                       el2.child(
@@ -3169,6 +3179,12 @@ export default class FactoryHq extends View {
             awaitN ? [`◌ ${awaitN} awaiting approval`, c.warn] : null,
             deployedN ? [`✓ ${deployedN} deployed`, c.ok] : null,
             `${rels.length} tracked`,
+          ],
+          right: [
+            this.button(t, "hq-open-deployments", "Deployments", {
+              tone: c.teal,
+              onClick: () => run("mod.open", { name: "factory-deployments" }),
+            }),
           ],
         }),
       )

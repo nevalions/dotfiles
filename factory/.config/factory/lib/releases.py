@@ -26,6 +26,8 @@ DEFAULT_KUBE_REPO = Path.home() / "code/kube-lvl47"
 HIGH_RISK_DEPLOY_FLAGS: frozenset[str] = frozenset({"db-migration", "env-or-config"})
 _DEV_STAGE_TOKENS: frozenset[str] = frozenset({"dev", "development", "staging", "stage", "test", "qa", "preview"})
 _PROD_STAGE_TOKENS: frozenset[str] = frozenset({"prod", "production"})
+DEFAULT_APPROVAL_REMINDER_SECONDS = 1800.0
+APPROVAL_STALL_NOTIFY_PREFIX = "approve_stall:"
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,8 @@ class ReleasesConfig:
     auto_deploy_prod: bool = False
     bypass_risk_gates: bool = False
     auto_remediate_failures: bool = False
+    approval_reminder_seconds: float = DEFAULT_APPROVAL_REMINDER_SECONDS
+    auto_open_deployments: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,6 +47,8 @@ class ReleasesConfig:
             "auto_deploy_prod": bool(self.auto_deploy_prod),
             "bypass_risk_gates": bool(self.bypass_risk_gates),
             "auto_remediate_failures": bool(self.auto_remediate_failures),
+            "approval_reminder_seconds": max(0.0, float(self.approval_reminder_seconds)),
+            "auto_open_deployments": bool(self.auto_open_deployments),
         }
 
 
@@ -83,6 +89,14 @@ def load_releases_config(
     auto_prod = bool(data.get("auto_deploy_prod", False))
     bypass_risk = bool(data.get("bypass_risk_gates", False))
     auto_remediate = bool(data.get("auto_remediate_failures", False))
+    try:
+        approval_reminder = max(
+            0.0,
+            float(data.get("approval_reminder_seconds", DEFAULT_APPROVAL_REMINDER_SECONDS)),
+        )
+    except (TypeError, ValueError):
+        approval_reminder = DEFAULT_APPROVAL_REMINDER_SECONDS
+    auto_open_dep = bool(data.get("auto_open_deployments", True))
 
     env_dev = _parse_env_bool(active_env.get("FACTORY_AUTO_DEPLOY_DEV"))
     if env_dev is not None:
@@ -96,12 +110,23 @@ def load_releases_config(
     env_remediate = _parse_env_bool(active_env.get("FACTORY_AUTO_REMEDIATE_FAILURES"))
     if env_remediate is not None:
         auto_remediate = env_remediate
+    raw_reminder = active_env.get("FACTORY_APPROVAL_REMINDER_SECONDS")
+    if raw_reminder is not None:
+        try:
+            approval_reminder = max(0.0, float(raw_reminder))
+        except (TypeError, ValueError):
+            pass
+    env_auto_open = _parse_env_bool(active_env.get("FACTORY_AUTO_OPEN_DEPLOYMENTS"))
+    if env_auto_open is not None:
+        auto_open_dep = env_auto_open
 
     return ReleasesConfig(
         auto_deploy_dev=auto_dev,
         auto_deploy_prod=auto_prod,
         bypass_risk_gates=bypass_risk,
         auto_remediate_failures=auto_remediate,
+        approval_reminder_seconds=approval_reminder,
+        auto_open_deployments=auto_open_dep,
     )
 
 
@@ -280,6 +305,31 @@ def release_remediation_fingerprint(rel: ReleaseRecord) -> str:
     err = (rel.error_summary or rel.rollout_detail or "").strip()
     digest = hashlib.sha256(err.encode("utf-8", errors="replace")).hexdigest()[:10] if err else "none"
     return f"{scope}:{digest}"
+
+
+def is_release_approval_stalled(
+    rel: ReleaseRecord,
+    *,
+    now: float | None = None,
+    reminder_seconds: float = DEFAULT_APPROVAL_REMINDER_SECONDS,
+    stage_entered_at: float | None = None,
+) -> tuple[bool, float]:
+    """Return `(stalled, wait_seconds)` for releases waiting in `await_deploy_approval`."""
+    if rel.status != "await_deploy_approval":
+        return (False, 0.0)
+    ref_now = time.time() if now is None else float(now)
+    anchor = (
+        float(stage_entered_at)
+        if stage_entered_at is not None
+        else float(rel.updated_at or rel.created_at or ref_now)
+    )
+    wait_seconds = max(0.0, ref_now - anchor)
+    if (rel.last_notified_key or "").startswith(APPROVAL_STALL_NOTIFY_PREFIX):
+        return (True, wait_seconds)
+    threshold = max(0.0, float(reminder_seconds))
+    if threshold <= 0.0:
+        return (False, 0.0)
+    return (wait_seconds >= threshold, wait_seconds)
 
 
 def is_release_auto_remediable(rel: ReleaseRecord) -> tuple[bool, str]:
@@ -1479,11 +1529,12 @@ class ReleaseWatcher:
         body: str,
         *,
         sound: str = "request",
+        space_name: str | None = "factory-deployments",
     ) -> ReleaseRecord:
         if rel.last_notified_key == key:
             return rel
         try:
-            self.herdr.notification_show(title, body=body, sound=sound)
+            self.herdr.notification_show(title, body=body, sound=sound, space_name=space_name)
         except Exception:
             pass
         return self.ledger.update_release(rel.release_id, last_notified_key=key)
@@ -2069,7 +2120,7 @@ class ReleaseWatcher:
         body = (
             f"{rel.repo_name} {rel.tag or rel.commit_sha[:8]} CI green → {stage.get('overlay')} "
             f"[{stage_label}]{hold_txt}{flags_txt}{gate_txt}. "
-            f"Run: factory-ctl release deploy {rel.release_id} (or press 'd' in Releases tab)"
+            f"Run: factory-ctl release deploy {rel.release_id} | factory-ctl deployments --up | Ctrl+A r"
         )
         return self._notify_once(
             rel,
@@ -2650,10 +2701,50 @@ class ReleaseWatcher:
             )
             return skipped
         if not _overlay_pins_match_tag(kustomize_text, images, rel.tag or ""):
-            eligible, auto_reason = should_auto_deploy_stage(rel, stage, self._get_releases_config())
+            cfg = self._get_releases_config()
+            eligible, auto_reason = should_auto_deploy_stage(rel, stage, cfg)
             if eligible and not (self.dry_run and self._deploy_launcher is None):
                 return self._auto_trigger_deploy(rel, stage, reason=auto_reason)
-            return self._maybe_auto_retry_deploy_failed(rel, stage=stage, kube_repo=kube_repo, overlay=overlay)
+            updated_rel = self._maybe_auto_retry_deploy_failed(rel, stage=stage, kube_repo=kube_repo, overlay=overlay)
+            if updated_rel.status == "await_deploy_approval" and cfg.approval_reminder_seconds > 0:
+                elapsed = self._stage_elapsed_seconds(updated_rel, ("release_stage_entered", "release_recheck"))
+                if elapsed >= cfg.approval_reminder_seconds:
+                    tag_or_sha = updated_rel.tag or updated_rel.commit_sha[:8]
+                    stall_key = f"{APPROVAL_STALL_NOTIFY_PREFIX}{updated_rel.current_stage_idx}:{tag_or_sha}"
+                    if updated_rel.last_notified_key != stall_key:
+                        self.ledger.record_event(
+                            "release_approval_stalled",
+                            {
+                                "release_id": updated_rel.release_id,
+                                "stage_idx": updated_rel.current_stage_idx,
+                                "stage": stage.get("name"),
+                                "elapsed_s": round(elapsed, 1),
+                                "reason": auto_reason,
+                                "stage_hold": bool(stage.get("hold")),
+                            },
+                            lane_id=updated_rel.lane_id,
+                        )
+                        wait_str = f"{int(elapsed // 60)}m" if elapsed >= 60 else f"{int(elapsed)}s"
+                        reasons: list[str] = []
+                        if stage.get("hold"):
+                            reasons.append("stage_on_hold")
+                        if updated_rel.risk_flags:
+                            reasons.append(f"high_risk_flags:{','.join(updated_rel.risk_flags)}")
+                        if auto_reason and auto_reason not in reasons:
+                            reasons.append(auto_reason)
+                        reason_txt = ", ".join(reasons) if reasons else "awaiting approval"
+                        return self._notify_once(
+                            updated_rel,
+                            stall_key,
+                            title=f"Deploy still awaiting approval: {updated_rel.repo_name} {tag_or_sha}",
+                            body=(
+                                f"Waiting {wait_str} on {stage.get('name')} ({reason_txt}). "
+                                f"Run: factory-ctl release deploy {updated_rel.release_id} or press Ctrl+A r"
+                            ),
+                            sound="request",
+                            space_name="factory-deployments",
+                        )
+            return updated_rel
 
         res = verify_stage_rollout(
             stage,
@@ -3104,8 +3195,14 @@ class ReleaseWatcher:
 def render_releases_board(releases: list[ReleaseRecord], *, width: int | None = None) -> str:
     """Render a compact text table of tracked releases for CLI output."""
     header = "=== FACTORY RELEASES ==="
-    col_hdr = f"{'RELEASE':<24} {'REPO':<16} {'TAG/SHA':<14} {'STATUS':<22} {'STAGE':<14} DETAIL"
-    div = "-" * (min(width, 118) if width else 118)
+    rel_col_w = (
+        max(24, min(42, max((len(r.release_id) for r in releases), default=24)))
+        if (width is None or width >= 110)
+        else 24
+    )
+    col_hdr = f"{'RELEASE':<{rel_col_w}} {'REPO':<16} {'TAG/SHA':<14} {'STATUS':<22} {'STAGE':<14} DETAIL"
+    div_w = min(width, 118 + (rel_col_w - 24)) if width else (118 + (rel_col_w - 24))
+    div = "-" * div_w
     lines = [header, "", col_hdr, div]
     if not releases:
         lines.append("(no tracked releases yet — run: factory-ctl release track <repo> [sha])")
@@ -3119,10 +3216,16 @@ def render_releases_board(releases: list[ReleaseRecord], *, width: int | None = 
             else "-"
         )
         detail = (rel.error_summary or rel.rollout_detail or "").replace("\r", " ").replace("\n", " ")
-        if rel.risk_flags and rel.status == "await_deploy_approval":
-            detail = f"[risk: {','.join(rel.risk_flags)}] {detail}"
+        prefixes: list[str] = []
+        if rel.status == "await_deploy_approval":
+            if bool((st or {}).get("hold")):
+                prefixes.append("[hold]")
+            if rel.risk_flags:
+                prefixes.append(f"[risk: {','.join(rel.risk_flags)}]")
+        if prefixes:
+            detail = f"{' '.join(prefixes)} {detail}".strip()
         row = (
-            f"{rel.release_id[:24]:<24} {rel.repo_name[:16]:<16} {tag_or_sha[:14]:<14} "
+            f"{rel.release_id[:rel_col_w]:<{rel_col_w}} {rel.repo_name[:16]:<16} {tag_or_sha[:14]:<14} "
             f"{rel.status[:22]:<22} {stage_str[:14]:<14} {detail[:48]}"
         )
         lines.append(row[:width] if width else row)

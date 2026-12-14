@@ -2438,6 +2438,67 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertEqual(resolve_max_held_lanes(None, fleet_config=FleetConfig(max_lanes=4), max_lanes=4, env={}), 4)
         self.assertIsNone(resolve_max_held_lanes(0, fleet_config=FleetConfig(max_lanes=2), max_lanes=2, env={}))
 
+    def test_watch_source_fingerprint_covers_lib_and_cooldown_retries(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("factory_ctl_reload_test", str(WORKTREE_ROOT / "factory/.local/bin/factory-ctl"))
+        spec = importlib.util.spec_from_loader("factory_ctl_reload_test", loader)
+        assert spec is not None
+        fctl = importlib.util.module_from_spec(spec)
+        loader.exec_module(fctl)
+
+        fp = fctl._source_fingerprint()
+        paths = {entry[0] for entry in fp}
+        for name in ("deployments_tui.py", "decisions_tui.py", "hq_snapshot.py", "releases.py"):
+            self.assertTrue(any(p.endswith(f"/{name}") for p in paths), f"missing {name} in fingerprint")
+            matching = [e for e in fp if e[0].endswith(f"/{name}")]
+            self.assertEqual(len(matching[0]), 5)
+
+        # Cooldown retry after transient smoke failure
+        clock = {"t": 100.0}
+        fps = iter(["fp0", "fp1", "fp1", "fp1", "fp1"])
+        smoke_calls = {"n": 0}
+        smoke_results = iter([False, True])
+
+        def _smoke() -> bool:
+            smoke_calls["n"] += 1
+            return next(smoke_results)
+
+        safe_fn = fctl._make_safe_reload_fingerprint_fn(
+            raw_fp_fn=lambda: next(fps),
+            smoke_fn=_smoke,
+            retry_after_s=60.0,
+            monotonic_fn=lambda: clock["t"],
+        )
+        self.assertEqual(safe_fn(), "fp0")
+        self.assertEqual(safe_fn(), "fp0")
+        self.assertEqual(smoke_calls["n"], 1)
+        clock["t"] = 120.0
+        self.assertEqual(safe_fn(), "fp0")
+        self.assertEqual(smoke_calls["n"], 1)
+        clock["t"] = 161.0
+        self.assertEqual(safe_fn(), "fp1")
+        self.assertEqual(smoke_calls["n"], 2)
+
+        # _exec_reload resolves script path even when sys.argv[0] is relative, and _run_deployments_watch uses it.
+        exec_calls: list[tuple[str, list[str]]] = []
+        with (
+            mock.patch.object(fctl.sys, "argv", ["factory-ctl", "deployments", "--watch"]),
+            mock.patch.object(fctl.os, "execv", side_effect=lambda exe, argv: exec_calls.append((exe, argv))),
+        ):
+            fctl._exec_reload()
+        self.assertEqual(len(exec_calls), 1)
+        self.assertEqual(exec_calls[0][1][1], str(Path(fctl.__file__).resolve()))
+        self.assertEqual(exec_calls[0][1][2:], ["deployments", "--watch"])
+
+        with (
+            mock.patch.object(fctl, "load_fleet_config", return_value=FleetConfig(role="master")),
+            mock.patch.object(fctl, "run_deployments_tui", return_value="reload"),
+            mock.patch.object(fctl, "_exec_reload", side_effect=SystemExit(99)) as exec_reload_mock,
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                fctl._run_deployments_watch(mock.Mock(local=True, interval=1.0, db=None))
+            self.assertEqual(ctx.exception.code, 99)
+            exec_reload_mock.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
