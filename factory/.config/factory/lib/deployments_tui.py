@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from .dashboard import is_lane_active, summarize_event
+from .dashboard import summarize_event
 from .fleet import (
     RemoteHostSnapshot,
     _event_from_dict,
@@ -51,9 +51,19 @@ FIX_TARGET_MODES: tuple[tuple[str, str], ...] = (
 VIEW_FILTERS: tuple[tuple[str, str], ...] = (
     ("in_flight", "In-Flight"),
     ("failed", "Failed"),
+    ("awaiting", "Awaiting"),
     ("all", "All"),
 )
 CONFIRM_TTL_S = 6.0
+ROLLING_STATUSES = frozenset({"deploying", "verifying_rollout", "watching_autodeploy"})
+CI_STATUSES = frozenset({"post_merge_ci", "ci_green"})
+DEPLOYABLE_STATUSES = frozenset({"await_deploy_approval", "deploy_failed"})
+STAGE_FAILED_STATUSES = frozenset({"deploy_failed", "rollout_failed"})
+LOG_TAIL_LINES = 12
+RECENT_EVENTS_LIMIT = 6
+ENTER_KEYS = ("\n", "\r", "KEY_ENTER")
+BACKSPACE_KEYS = ("KEY_BACKSPACE", "\x7f", "\b")
+FORCE_TOGGLE_KEY = "\x06"
 
 
 @dataclass
@@ -71,6 +81,7 @@ class DeploymentsTuiState:
 
     view_filter: str = "in_flight"
     selected_index: int = 0
+    selected_release_id: str = ""
     scroll: int = 0
 
     fix_open: bool = False
@@ -83,6 +94,7 @@ class DeploymentsTuiState:
     fix_target_idx: int = 0
     fix_note: str = ""
     fix_force: bool = False
+    fix_existing: dict[str, Any] | None = None
 
     confirm_action: tuple[str, str, float] | None = None
     pending_action: dict[str, Any] | None = None
@@ -93,15 +105,28 @@ class DeploymentsTuiState:
     status_message: str = ""
 
 
+@dataclass
+class LocalDeploymentsSnapshot:
+    """Ledger + fleet data gathered off the UI lock for one local refresh."""
+
+    releases: list[ReleaseRecord] = field(default_factory=list)
+    lanes: list[LaneRecord] = field(default_factory=list)
+    events: list[EventRecord] = field(default_factory=list)
+    remediations: dict[str, dict[str, Any]] = field(default_factory=dict)
+    log_tails: dict[str, str] = field(default_factory=dict)
+    fleet_hosts: list[dict[str, Any]] = field(default_factory=list)
+    releases_config: ReleasesConfig = field(default_factory=ReleasesConfig)
+
+
 def _release_urgency(rel: ReleaseRecord) -> int:
     st = (rel.status or "").strip()
     if st in RELEASE_FAILED_STATUSES:
         return 0
     if st == "await_deploy_approval":
         return 1
-    if st in ("deploying", "verifying_rollout", "watching_autodeploy"):
+    if st in ROLLING_STATUSES:
         return 2
-    if st in ("post_merge_ci", "ci_green"):
+    if st in CI_STATUSES:
         return 3
     if st == "deployed":
         return 4
@@ -114,11 +139,26 @@ def _release_style(status: str) -> str:
         return "error"
     if st == "await_deploy_approval":
         return "warn"
-    if st in ("deploying", "verifying_rollout", "watching_autodeploy", "post_merge_ci", "ci_green"):
-        return "accent"
-    if st == "deployed":
+    if st in ROLLING_STATUSES or st in CI_STATUSES or st == "deployed":
         return "accent"
     return "muted"
+
+
+def _release_label(rel: ReleaseRecord, n: int = 10) -> str:
+    return rel.tag or (rel.commit_sha or "")[:n] or rel.release_id
+
+
+def _one_line(text: Any) -> str:
+    return str(text or "").replace("\r", " ").replace("\n", " ").strip()
+
+
+def _divider(width: int) -> RenderedLine:
+    return RenderedLine("─" * width, "divider")
+
+
+def _segments_line(segs: Sequence[tuple[str, str]], style: str = "normal") -> RenderedLine:
+    segs_t = tuple(segs)
+    return RenderedLine("".join(t for t, _ in segs_t), style, segs_t)
 
 
 def _release_remediation(state: DeploymentsTuiState, rel: ReleaseRecord) -> dict[str, Any] | None:
@@ -126,39 +166,71 @@ def _release_remediation(state: DeploymentsTuiState, rel: ReleaseRecord) -> dict
     return state.remediations.get(rel.release_id) or state.remediations.get(raw_rid)
 
 
+def _matches_filter(rel: ReleaseRecord, view_filter: str) -> bool:
+    if view_filter == "failed":
+        return rel.status in RELEASE_FAILED_STATUSES
+    if view_filter == "awaiting":
+        return rel.status == "await_deploy_approval"
+    if view_filter == "all":
+        return True
+    return rel.status not in RELEASE_SETTLED_STATUSES
+
+
 def visible_releases(state: DeploymentsTuiState) -> list[ReleaseRecord]:
-    if state.view_filter == "failed":
-        rows = [r for r in state.releases if r.status in RELEASE_FAILED_STATUSES]
-    elif state.view_filter == "all":
-        rows = list(state.releases)
-    else:
-        rows = [r for r in state.releases if r.status not in RELEASE_SETTLED_STATUSES]
+    rows = [r for r in state.releases if _matches_filter(r, state.view_filter)]
     rows.sort(key=lambda r: (_release_urgency(r), -(float(r.updated_at or r.created_at or 0.0))))
     return rows
 
 
+def _resolve_selection(state: DeploymentsTuiState, rows: Sequence[ReleaseRecord]) -> ReleaseRecord | None:
+    """Keep the selected release stable by id across refreshes and re-sorts."""
+    if not rows:
+        state.selected_index = 0
+        return None
+    if state.selected_release_id:
+        for idx, rel in enumerate(rows):
+            if rel.release_id == state.selected_release_id:
+                state.selected_index = idx
+                return rel
+    state.selected_index = max(0, min(state.selected_index, len(rows) - 1))
+    sel = rows[state.selected_index]
+    state.selected_release_id = sel.release_id
+    return sel
+
+
+def _select_index(state: DeploymentsTuiState, rows: Sequence[ReleaseRecord], index: int) -> None:
+    if not rows:
+        return
+    state.selected_index = max(0, min(len(rows) - 1, index))
+    state.selected_release_id = rows[state.selected_index].release_id
+    state.scroll = 0
+
+
 def deployment_counts(state: DeploymentsTuiState) -> dict[str, int]:
-    in_flight = sum(1 for r in state.releases if r.status not in RELEASE_SETTLED_STATUSES)
-    failed = sum(1 for r in state.releases if r.status in RELEASE_FAILED_STATUSES)
-    awaiting = sum(1 for r in state.releases if r.status == "await_deploy_approval")
-    rolling = sum(1 for r in state.releases if r.status in ("deploying", "verifying_rollout", "watching_autodeploy"))
-    deployed = sum(1 for r in state.releases if r.status == "deployed")
-    remediating = 0
-    seen_lanes: set[str] = set()
-    for rem in state.remediations.values():
-        lid = str(rem.get("lane_id") or "").strip()
-        if rem.get("lane_active") and lid and lid not in seen_lanes:
-            seen_lanes.add(lid)
-            remediating += 1
-    return {
-        "total": len(state.releases),
-        "in_flight": in_flight,
-        "failed": failed,
-        "awaiting": awaiting,
-        "rolling": rolling,
-        "deployed": deployed,
-        "remediating": remediating,
+    rels = state.releases
+    active_fix_lanes = {
+        str(rem.get("lane_id") or "").strip()
+        for rem in state.remediations.values()
+        if rem.get("lane_active") and str(rem.get("lane_id") or "").strip()
     }
+    return {
+        "total": len(rels),
+        "in_flight": sum(1 for r in rels if r.status not in RELEASE_SETTLED_STATUSES),
+        "failed": sum(1 for r in rels if r.status in RELEASE_FAILED_STATUSES),
+        "awaiting": sum(1 for r in rels if r.status == "await_deploy_approval"),
+        "rolling": sum(1 for r in rels if r.status in ROLLING_STATUSES),
+        "deployed": sum(1 for r in rels if r.status == "deployed"),
+        "remediating": len(active_fix_lanes),
+    }
+
+
+def _releases_config_from(cfg_raw: Mapping[str, Any]) -> ReleasesConfig:
+    return ReleasesConfig(
+        auto_deploy_dev=bool(cfg_raw.get("auto_deploy_dev", False)),
+        auto_deploy_prod=bool(cfg_raw.get("auto_deploy_prod", False)),
+        bypass_risk_gates=bool(cfg_raw.get("bypass_risk_gates", False)),
+        auto_remediate_failures=bool(cfg_raw.get("auto_remediate_failures", False)),
+    )
 
 
 def hydrate_deployments_from_snapshot(
@@ -172,19 +244,13 @@ def hydrate_deployments_from_snapshot(
     state.hq_machine = str(payload.get("hq_machine") or hq_machine or "")
     state.fleet_hosts = list(payload.get("fleet") or []) if isinstance(payload.get("fleet"), list) else []
 
-    cfg_raw = None
-    dep_block = payload.get("deployments")
-    if isinstance(dep_block, Mapping) and isinstance(dep_block.get("config"), Mapping):
-        cfg_raw = dep_block["config"]
-    elif isinstance(payload.get("config"), Mapping) and isinstance(payload["config"].get("releases"), Mapping):
-        cfg_raw = payload["config"]["releases"]
+    dep_block = payload.get("deployments") if isinstance(payload.get("deployments"), Mapping) else {}
+    cfg_raw = dep_block.get("config")
+    if not isinstance(cfg_raw, Mapping):
+        cfg_root = payload.get("config")
+        cfg_raw = cfg_root.get("releases") if isinstance(cfg_root, Mapping) else None
     if isinstance(cfg_raw, Mapping):
-        state.releases_config = ReleasesConfig(
-            auto_deploy_dev=bool(cfg_raw.get("auto_deploy_dev", False)),
-            auto_deploy_prod=bool(cfg_raw.get("auto_deploy_prod", False)),
-            bypass_risk_gates=bool(cfg_raw.get("bypass_risk_gates", False)),
-            auto_remediate_failures=bool(cfg_raw.get("auto_remediate_failures", False)),
-        )
+        state.releases_config = _releases_config_from(cfg_raw)
 
     lanes: list[LaneRecord] = []
     for raw_ln in payload.get("lanes") or []:
@@ -203,42 +269,108 @@ def hydrate_deployments_from_snapshot(
             continue
         try:
             rel = _release_from_dict(raw_rel, machine="")
-            releases.append(rel)
-            if isinstance(raw_rel.get("remediation"), dict):
-                remediations[rel.release_id] = dict(raw_rel["remediation"])
-            if isinstance(raw_rel.get("deploy_log_tail"), str) and raw_rel["deploy_log_tail"].strip():
-                log_tails[rel.release_id] = raw_rel["deploy_log_tail"]
         except Exception:
             continue
+        releases.append(rel)
+        if isinstance(raw_rel.get("remediation"), dict):
+            remediations[rel.release_id] = dict(raw_rel["remediation"])
+        tail = raw_rel.get("deploy_log_tail")
+        if isinstance(tail, str) and tail.strip():
+            log_tails[rel.release_id] = tail
     state.releases = releases
     state.deploy_log_tails = log_tails
 
-    events: list[EventRecord] = []
-    raw_evs = []
-    if isinstance(dep_block, Mapping) and isinstance(dep_block.get("recent_events"), list):
+    raw_evs: list[Any] = []
+    if isinstance(dep_block.get("recent_events"), list):
         raw_evs.extend(dep_block["recent_events"])
     if isinstance(payload.get("events"), list):
         raw_evs.extend(payload["events"])
+    events: list[EventRecord] = []
     seen_ev: set[tuple[str, float, str]] = set()
     for raw_ev in raw_evs:
         if not isinstance(raw_ev, dict):
             continue
         try:
             ev = _event_from_dict(raw_ev, machine="")
-            sig = (ev.kind, round(float(ev.created_at or 0.0), 3), str(ev.lane_id or ""))
-            if sig in seen_ev:
-                continue
-            seen_ev.add(sig)
-            events.append(ev)
         except Exception:
             continue
+        sig = (ev.kind, round(float(ev.created_at or 0.0), 3), str(ev.lane_id or ""))
+        if sig in seen_ev:
+            continue
+        seen_ev.add(sig)
+        events.append(ev)
     events.sort(key=lambda e: e.created_at)
     state.recent_events = events[-DEPLOYMENTS_EVENT_LIMIT:]
 
-    computed_rem = build_release_remediations(events, lanes)
-    for k, v in computed_rem.items():
+    for k, v in build_release_remediations(events, lanes).items():
         remediations.setdefault(k, v)
     state.remediations = remediations
+
+
+def load_local_deployments_snapshot(
+    *,
+    ledger_factory: Callable[[], FactoryLedger] | None,
+    fleet_snapshots_fn: Callable[[], Sequence[RemoteHostSnapshot]] | None,
+) -> LocalDeploymentsSnapshot:
+    snap = LocalDeploymentsSnapshot()
+    if ledger_factory is not None:
+        ledger = ledger_factory()
+        snap.releases = list(ledger.list_releases(active_only=False))
+        snap.lanes = [ln for ln in ledger.list_lanes(active_only=False) if ln.status not in ("CLEANED", "CANCELLED")]
+        snap.events = load_release_events(ledger, window_s=DEPLOYMENTS_EVENT_WINDOW_SECONDS, limit=DEPLOYMENTS_EVENT_LIMIT)
+        for rel in snap.releases:
+            if rel.status not in RELEASE_SETTLED_STATUSES and rel.deploy_log_path:
+                tail = read_deploy_log_tail(rel.deploy_log_path, max_lines=20, max_chars=2000)
+                if tail:
+                    snap.log_tails[rel.release_id] = tail
+    fleet_snaps: list[RemoteHostSnapshot] = []
+    if fleet_snapshots_fn is not None:
+        try:
+            fleet_snaps = list(fleet_snapshots_fn() or [])
+        except Exception:
+            fleet_snaps = []
+    for rsnap in fleet_snaps:
+        snap.fleet_hosts.append(rsnap.summary_dict())
+        if not rsnap.ok:
+            continue
+        snap.releases.extend(rsnap.releases)
+        snap.lanes.extend(rsnap.lanes)
+        snap.events.extend(ev for ev in rsnap.recent_events if str(ev.kind or "").startswith("release_"))
+    snap.events.sort(key=lambda e: e.created_at)
+    snap.events = snap.events[-DEPLOYMENTS_EVENT_LIMIT:]
+    snap.remediations = build_release_remediations(snap.events, snap.lanes)
+    try:
+        snap.releases_config = load_releases_config()
+    except Exception:
+        snap.releases_config = ReleasesConfig()
+    return snap
+
+
+def apply_local_deployments_snapshot(state: DeploymentsTuiState, snap: LocalDeploymentsSnapshot, *, elapsed_ms: int = 0) -> None:
+    state.releases = snap.releases
+    state.lanes = snap.lanes
+    state.recent_events = snap.events
+    state.remediations = snap.remediations
+    state.deploy_log_tails = snap.log_tails
+    state.fleet_hosts = snap.fleet_hosts
+    state.releases_config = snap.releases_config
+    state.last_refreshed_at = datetime.now()
+    state.last_refresh_ms = elapsed_ms
+    state.refresh_in_flight = False
+
+
+def _log_tail_for(state: DeploymentsTuiState, rel: ReleaseRecord) -> str:
+    """Return the cached deploy log tail, lazily reading a local settled release's log at most once per refresh."""
+    if rel.release_id in state.deploy_log_tails:
+        return state.deploy_log_tails[rel.release_id]
+    tail = ""
+    if rel.deploy_log_path and not rel.machine:
+        try:
+            tail = read_deploy_log_tail(rel.deploy_log_path, max_lines=20, max_chars=2000) or ""
+        except Exception:
+            tail = ""
+    state.deploy_log_tails[rel.release_id] = tail
+    return tail
 
 
 def _open_fix_composer(state: DeploymentsTuiState, rel: ReleaseRecord) -> None:
@@ -247,12 +379,13 @@ def _open_fix_composer(state: DeploymentsTuiState, rel: ReleaseRecord) -> None:
     state.fix_release_id = rel.release_id
     state.fix_machine = rel.machine or ""
     state.fix_repo_name = rel.repo_name
-    state.fix_tag_label = rel.tag or (rel.commit_sha or "")[:10] or rel.release_id
+    state.fix_tag_label = _release_label(rel)
     state.fix_status = rel.status
     state.fix_error = (rel.error_summary or rel.rollout_detail or "").strip()
     state.fix_target_idx = 0
     state.fix_note = ""
-    state.fix_force = bool(rem is not None)
+    state.fix_force = False
+    state.fix_existing = dict(rem) if rem and rem.get("lane_active") else None
     state.status_message = ""
 
 
@@ -265,33 +398,222 @@ def _render_fix_composer(state: DeploymentsTuiState, width: int, height: int) ->
             clamp_text(f" Release: {state.fix_repo_name} {state.fix_tag_label} ({state.fix_status})", w),
             "error" if state.fix_status in RELEASE_FAILED_STATUSES else "header",
         ),
-        RenderedLine("─" * w, "divider"),
-        RenderedLine(
-            clamp_text(" Creates a new P1 bead and spawns an autonomous factory lane for a persistent Git-backed fix.", w),
-            "detail",
-        ),
+        _divider(w),
+        RenderedLine(clamp_text(" Creates a new P1 bead and spawns an autonomous factory lane for a persistent Git-backed fix.", w), "detail"),
     ]
     if state.fix_error:
         for wl in wrap_lines(f"Failure: {state.fix_error}", max(10, w - 2))[:4]:
             lines.append(RenderedLine(clamp_text(f"  {wl}", w), "warn"))
-    lines.append(RenderedLine("─" * w, "divider"))
+    lines.append(_divider(w))
     lines.append(RenderedLine(clamp_text(" Target repository (Tab or Up/Down to switch):", w), "header"))
     for idx, (mode_key, desc) in enumerate(FIX_TARGET_MODES):
         is_sel = idx == state.fix_target_idx
-        prefix = " ▸ " if is_sel else "   "
-        lines.append(RenderedLine(clamp_text(f"{prefix}[{mode_key}] {desc}", w), "selected" if is_sel else "normal"))
-    if state.fix_force:
+        lines.append(RenderedLine(clamp_text(f"{' ▸ ' if is_sel else '   '}[{mode_key}] {desc}", w), "selected" if is_sel else "normal"))
+    if state.fix_existing:
+        ex = state.fix_existing
         lines.append(
             RenderedLine(
-                clamp_text(" Note: a remediation lane already existed for this release — submitting spawns a fresh bead (--force).", w),
+                clamp_text(f" Active fix lane exists: bead={ex.get('issue_id') or '-'} lane={ex.get('lane_id') or '-'} ({ex.get('lane_stage') or '?'})", w),
                 "warn",
             )
         )
-    lines.append(RenderedLine("─" * w, "divider"))
+        force_txt = "ON — Enter spawns a fresh duplicate bead/lane" if state.fix_force else "off — Enter reuses the active lane (Ctrl+F to force a fresh one)"
+        lines.append(RenderedLine(clamp_text(f" Force: {force_txt}", w), "error" if state.fix_force else "muted"))
+    elif state.fix_force:
+        lines.append(RenderedLine(clamp_text(" Force: ON — bypasses the in-progress remediation lock (Ctrl+F to turn off)", w), "error"))
+    lines.append(_divider(w))
     lines.append(RenderedLine(clamp_text(f" Optional hint: {state.fix_note}_", w), "accent"))
-    while len(lines) < h:
-        lines.append(RenderedLine("", "normal"))
+    lines.extend(RenderedLine("", "normal") for _ in range(h - len(lines)))
     return lines[:h]
+
+
+def _render_top_line(state: DeploymentsTuiState, counts: Mapping[str, int], w: int, tz: tzinfo | None) -> RenderedLine:
+    hq_tag = f" [HQ:{state.hq_machine}]" if state.hq_machine else ""
+    if counts["failed"] > 0:
+        badge = f" ▲{counts['failed']} FAIL"
+    elif counts["awaiting"] > 0:
+        badge = f" ◌{counts['awaiting']} APPROVE"
+    elif counts["in_flight"] > 0:
+        badge = f" ●{counts['in_flight']} LIVE"
+    else:
+        badge = " ✓"
+    ts_str = state.last_refreshed_at.astimezone(tz).strftime("%H:%M:%S") if state.last_refreshed_at else "--:--:--"
+    ms_tag = f" {state.last_refresh_ms}ms" if state.last_refresh_ms else ""
+    sync_tag = " [sync]" if state.refresh_in_flight else ""
+    left_hdr = f" FACTORY DEPLOYMENTS{hq_tag}{badge}"
+    right_hdr = f"{ts_str}{ms_tag}{sync_tag} "
+    gap = max(1, w - len(left_hdr) - len(right_hdr))
+    style = "error" if counts["failed"] > 0 else ("tab_active" if counts["awaiting"] > 0 else "header")
+    return RenderedLine(clamp_text(left_hdr + (" " * gap) + right_hdr, w), style)
+
+
+def _render_footer(state: DeploymentsTuiState, w: int) -> RenderedLine:
+    if state.fix_open:
+        txt = "Tab/Up/Down:target  Type:hint  Ctrl+F:force  Enter:create bead & spawn fix lane  Esc:cancel"
+        return RenderedLine(clamp_text(f"{state.status_message} | {txt}" if state.status_message else txt, w), "accent")
+    if state.status_message:
+        return RenderedLine(clamp_text(state.status_message, w), "accent")
+    if w >= 100:
+        return RenderedLine(clamp_text("f/Ent:spawn fix  d:deploy  c:recheck  s:skip  A:auto-fix  1-4/v:filter  t:tick  j/k  PgUp/PgDn  r:ref  q:quit", w), "muted")
+    return RenderedLine(clamp_text("f:fix d:dep c:rechk s:skip A:auto 1-4:filt r:ref q:quit", w), "muted")
+
+
+def _toggle_seg(label: str, on: bool, on_style: str = "accent") -> tuple[str, str]:
+    return (f"{label}:{'ON' if on else 'off'}", on_style if on else "muted")
+
+
+def _render_status_section(state: DeploymentsTuiState, counts: Mapping[str, int], w: int) -> list[RenderedLine]:
+    cfg = state.releases_config
+    segs: list[tuple[str, str]] = [
+        (" ", "normal"),
+        (f"In-Flight {counts['in_flight']}", "accent" if counts["in_flight"] else "muted"),
+        (f"  ▲Fail {counts['failed']}", "error" if counts["failed"] else "muted"),
+        (f"  ◌Await {counts['awaiting']}", "warn" if counts["awaiting"] else "muted"),
+        (f"  ●Rollout {counts['rolling']}", "accent" if counts["rolling"] else "muted"),
+        (f"  ⚙Fix {counts['remediating']}", "accent" if counts["remediating"] else "muted"),
+        (f"  ✓Done {counts['deployed']}", "muted"),
+        ("  |  ", "divider"),
+        _toggle_seg("AutoFix", cfg.auto_remediate_failures),
+        (" ", "normal"),
+        _toggle_seg("Dev", cfg.auto_deploy_dev),
+        (" ", "normal"),
+        _toggle_seg("Prod", cfg.auto_deploy_prod, "warn"),
+    ]
+    if cfg.bypass_risk_gates:
+        segs.append((" RiskGates:BYPASS", "error"))
+    if state.fleet_hosts:
+        segs.append(("  |  FLEET: ", "header"))
+        for idx, host in enumerate(state.fleet_hosts):
+            if idx:
+                segs.append((" · ", "muted"))
+            m = str(host.get("machine") or "?")
+            ok = bool(host.get("ok"))
+            segs.append((m if ok else f"{m}(off)", "accent" if ok else "warn"))
+
+    filter_counts = {"in_flight": counts["in_flight"], "failed": counts["failed"], "awaiting": counts["awaiting"], "all": counts["total"]}
+    filter_segs: list[tuple[str, str]] = [(" VIEW: ", "header")]
+    for idx, (fkey, flbl) in enumerate(VIEW_FILTERS, start=1):
+        if idx > 1:
+            filter_segs.append(("  ", "normal"))
+        filter_segs.append((f"[{idx}] {flbl} ({filter_counts[fkey]})", "tab_active" if state.view_filter == fkey else "muted"))
+    return [_segments_line(segs), _segments_line(filter_segs), _divider(w)]
+
+
+def _empty_message(view_filter: str) -> str:
+    return {
+        "failed": "  ✓ No failed deployments right now.",
+        "awaiting": "  ✓ No releases awaiting manual deploy approval.",
+        "in_flight": "  ✓ No releases in flight — press 4 for full release history or t to tick.",
+    }.get(view_filter, "  No tracked releases yet — merged lanes with deploy targets appear here.")
+
+
+def _release_row(state: DeploymentsTuiState, rel: ReleaseRecord, is_sel: bool, w: int, now: float) -> RenderedLine:
+    tag_label = (rel.tag or (rel.commit_sha or "")[:8] or "?")[:14]
+    st = rel.current_stage
+    stage_s = f"{rel.current_stage_idx + 1}/{len(rel.stages)}:{st.get('name', '?')}" if (st and rel.stages) else "-"
+    rem = _release_remediation(state, rel)
+    fix_tag = ""
+    if rem:
+        fix_tag = f" [⚙FIX:{rem.get('issue_id') or rem.get('lane_id') or 'active'}]" if rem.get("lane_active") else f" [fix:{rem.get('issue_id') or 'done'}]"
+    age_s = _fmt_age(now - float(rel.updated_at or rel.created_at or now))
+    detail = _one_line(rel.error_summary or rel.rollout_detail)
+    mach_tag = f"@{rel.machine} " if rel.machine else ""
+    row_txt = f" {'▸' if is_sel else ' '} {mach_tag}{rel.repo_name[:18]:<18} {tag_label:<12} {rel.status[:20]:<20} {stage_s[:16]:<16}{fix_tag} {detail}"
+    if age_s and len(row_txt) + len(age_s) + 2 <= w:
+        row_txt = f"{row_txt}{' ' * (w - len(row_txt) - len(age_s) - 1)}{age_s}"
+    return RenderedLine(clamp_text(row_txt, w), "selected" if is_sel else _release_style(rel.status))
+
+
+def _render_release_list(state: DeploymentsTuiState, rows: Sequence[ReleaseRecord], body_h: int, w: int, now: float) -> list[RenderedLine]:
+    max_rows = min(len(rows), max(4, body_h // 3))
+    start_idx = state.selected_index - max_rows + 1 if state.selected_index >= max_rows else 0
+    out = [_release_row(state, rel, start_idx + off == state.selected_index, w, now) for off, rel in enumerate(rows[start_idx : start_idx + max_rows])]
+    hidden = len(rows) - max_rows
+    if hidden > 0:
+        out.append(RenderedLine(clamp_text(f"   … {start_idx} above · {hidden - start_idx} below (j/k to move)", w), "muted"))
+    return out
+
+
+def _render_stages(sel: ReleaseRecord, w: int) -> list[RenderedLine]:
+    if not sel.stages:
+        return []
+    lines = [RenderedLine(clamp_text(" STAGES:", w), "header")]
+    for sidx, st in enumerate(sel.stages):
+        done = sidx < sel.current_stage_idx or sel.status == "deployed"
+        cur = sidx == sel.current_stage_idx and sel.status not in RELEASE_SETTLED_STATUSES
+        failed_here = cur and sel.status in STAGE_FAILED_STATUSES
+        mark = "✓" if done else ("✗" if failed_here else ("●" if cur else "·"))
+        st_style = "error" if failed_here else ("accent" if (done or cur) else "muted")
+        imgs = ", ".join(str(im) for im in (st.get("images") or []))
+        hold_tag = " [HOLD]" if st.get("hold") else (" [auto]" if st.get("auto_deploy") else "")
+        st_line = (
+            f"  {mark} {sidx + 1}. {st.get('name', '?')}  cluster={st.get('cluster', '?')}  ns={st.get('namespace', '?')}  "
+            f"overlay={st.get('overlay', '?')}  images={imgs}{hold_tag}"
+        )
+        lines.append(RenderedLine(clamp_text(st_line, w), st_style))
+    return lines
+
+
+def _render_remediation(state: DeploymentsTuiState, sel: ReleaseRecord, w: int) -> list[RenderedLine]:
+    rem = _release_remediation(state, sel)
+    if rem:
+        rem_state = "ACTIVE" if rem.get("lane_active") else str(rem.get("lane_status") or "recorded").upper()
+        rem_line = (
+            f" REMEDIATION ({rem_state}): bead={rem.get('issue_id') or '-'}  lane={rem.get('lane_id') or '-'}  "
+            f"stage={rem.get('lane_stage') or '-'}  repo={rem.get('target_repo_name') or rem.get('target_repo') or '-'}  "
+            f"mode={'auto' if rem.get('auto') else 'manual'}  attempts={rem.get('attempts', 1)}"
+        )
+        return [RenderedLine(clamp_text(rem_line, w), "accent" if rem.get("lane_active") else "header")]
+    if sel.status in RELEASE_FAILED_STATUSES:
+        return [RenderedLine(clamp_text("  Tip: press f (or Enter) to create a new bead and spawn an autonomous persistent-fix factory lane.", w), "warn")]
+    return []
+
+
+def _render_inspector(state: DeploymentsTuiState, sel: ReleaseRecord, w: int) -> list[RenderedLine]:
+    mach_bit = f"machine={sel.machine}" if sel.machine else "local"
+    lines = [
+        _divider(w),
+        RenderedLine(
+            clamp_text(f" SELECTED: {sel.release_id} · {sel.repo_name} {_release_label(sel)} · {sel.status} · ci={sel.ci_state} · {mach_bit}", w),
+            _release_style(sel.status),
+        ),
+        RenderedLine(
+            clamp_text(f"  Branch: {sel.base_branch} @ {(sel.commit_sha or '')[:12]}   Mode: {sel.deploy_mode}   Issue: {sel.issue_id or '-'}", w),
+            "detail",
+        ),
+    ]
+    pr_bits = [b for b in (f"PR: {sel.pr_url}" if sel.pr_url else "", f"Kube PR: {sel.kube_pr_url}" if sel.kube_pr_url else "") if b]
+    if pr_bits:
+        lines.append(RenderedLine(clamp_text(f"  {'  |  '.join(pr_bits)}", w), "detail"))
+    if sel.risk_flags:
+        lines.append(RenderedLine(clamp_text(f"  Risk flags: {', '.join(sel.risk_flags)}", w), "warn"))
+    if sel.failed_checks:
+        lines.append(RenderedLine(clamp_text(f"  Failed CI: {', '.join(sel.failed_checks)}", w), "error"))
+    if sel.error_summary:
+        lines.extend(RenderedLine(clamp_text(f"  {wl}", w), "error") for wl in wrap_lines(f"Error: {sel.error_summary}", max(10, w - 2)))
+    if sel.rollout_detail and sel.rollout_detail != sel.error_summary:
+        lines.extend(RenderedLine(clamp_text(f"  {wl}", w), "detail") for wl in wrap_lines(f"Detail: {sel.rollout_detail}", max(10, w - 2)))
+    if sel.rollback_cmd:
+        lines.append(RenderedLine(clamp_text(f"  Rollback: {sel.rollback_cmd}", w), "warn"))
+    lines.extend(_render_stages(sel, w))
+    lines.extend(_render_remediation(state, sel, w))
+    log_tail = _log_tail_for(state, sel)
+    if log_tail:
+        lines.append(RenderedLine(clamp_text(" DEPLOY LOG TAIL:", w), "header"))
+        lines.extend(RenderedLine(clamp_text(f"  {raw_ln}", w), "muted") for raw_ln in log_tail.splitlines()[-LOG_TAIL_LINES:])
+    return lines
+
+
+def _render_events(state: DeploymentsTuiState, w: int, now: float) -> list[RenderedLine]:
+    rel_events = [ev for ev in reversed(state.recent_events) if str(ev.kind or "").startswith("release_")][:RECENT_EVENTS_LIMIT]
+    if not rel_events:
+        return []
+    lines = [_divider(w), RenderedLine(clamp_text(f" RECENT DEPLOYMENT EVENTS ({len(rel_events)})", w), "header")]
+    for ev in rel_events:
+        age_s = _fmt_age(now - float(ev.created_at or now))
+        ev_style = "error" if "failed" in ev.kind else ("accent" if "remediation" in ev.kind or "recovered" in ev.kind else "muted")
+        lines.append(RenderedLine(clamp_text(f"  {age_s:>4}  {summarize_event(ev)}", w), ev_style))
+    return lines
 
 
 def render_deployments_tui_frame(
@@ -304,208 +626,84 @@ def render_deployments_tui_frame(
     w = max(24, width)
     h = max(6, height)
     now = time.time()
-
     rows = visible_releases(state)
-    if rows:
-        state.selected_index = max(0, min(state.selected_index, len(rows) - 1))
-    else:
-        state.selected_index = 0
-
+    sel = _resolve_selection(state, rows)
     counts = deployment_counts(state)
-    hq_tag = f" [HQ:{state.hq_machine}]" if state.hq_machine else ""
-    if counts["failed"] > 0:
-        badge = f" ▲{counts['failed']} FAIL"
-    elif counts["awaiting"] > 0:
-        badge = f" ◌{counts['awaiting']} APPROVE"
-    elif counts["in_flight"] > 0:
-        badge = f" ●{counts['in_flight']} LIVE"
-    else:
-        badge = " ✓"
-
-    ts_str = state.last_refreshed_at.astimezone(tz).strftime("%H:%M:%S") if state.last_refreshed_at else "--:--:--"
-    ms_tag = f" {state.last_refresh_ms}ms" if state.last_refresh_ms else ""
-    sync_tag = " [sync]" if state.refresh_in_flight else ""
-    left_hdr = f" FACTORY DEPLOYMENTS{hq_tag}{badge}"
-    right_hdr = f"{ts_str}{ms_tag}{sync_tag} "
-    gap = max(1, w - len(left_hdr) - len(right_hdr))
-    top_style = "error" if counts["failed"] > 0 else ("tab_active" if counts["awaiting"] > 0 else "header")
-    top_line = RenderedLine(clamp_text(left_hdr + (" " * gap) + right_hdr, w), top_style)
+    top_line = _render_top_line(state, counts, w, tz)
+    footer_line = _render_footer(state, w)
+    body_h = max(1, h - 2)
 
     if state.fix_open:
-        footer_txt = "Tab/Up/Down:target  Type:hint  Enter:create bead & spawn fix lane  Esc:cancel"
-        if state.status_message:
-            footer_txt = f"{state.status_message} | {footer_txt}"
-        footer_line = RenderedLine(clamp_text(footer_txt, w), "accent")
-        body = _render_fix_composer(state, w, max(1, h - 2))
-        return [top_line, *body, footer_line][:h]
+        return [top_line, *_render_fix_composer(state, w, body_h), footer_line][:h]
 
-    if state.status_message:
-        footer_line = RenderedLine(clamp_text(state.status_message, w), "accent")
-    elif w >= 92:
-        footer_line = RenderedLine(
-            clamp_text("f/Ent:spawn fix  d:deploy  c:recheck  s:skip  A:auto-fix  1-3/v:filter  t:tick  j/k  r:ref  q:quit", w),
-            "muted",
-        )
+    lines = _render_status_section(state, counts, w)
+    if sel is None:
+        lines.append(RenderedLine(clamp_text(_empty_message(state.view_filter), w), "muted"))
     else:
-        footer_line = RenderedLine(clamp_text("f:fix d:dep c:rechk s:skip A:auto v:filt r:ref q:quit", w), "muted")
+        lines.extend(_render_release_list(state, rows, body_h, w, now))
+        lines.extend(_render_inspector(state, sel, w))
+    lines.extend(_render_events(state, w, now))
 
-    body_h = max(1, h - 2)
-    lines: list[RenderedLine] = []
-
-    cfg = state.releases_config
-    status_segs: list[tuple[str, str]] = [
-        (" ", "normal"),
-        (f"In-Flight {counts['in_flight']}", "accent" if counts["in_flight"] else "muted"),
-        (f"  ▲Fail {counts['failed']}", "error" if counts["failed"] else "muted"),
-        (f"  ◌Await {counts['awaiting']}", "warn" if counts["awaiting"] else "muted"),
-        (f"  ●Rollout {counts['rolling']}", "accent" if counts["rolling"] else "muted"),
-        (f"  ⚙Fix {counts['remediating']}", "accent" if counts["remediating"] else "muted"),
-        (f"  ✓Done {counts['deployed']}", "muted"),
-        ("  |  ", "divider"),
-        (f"AutoFix:{'ON' if cfg.auto_remediate_failures else 'off'}", "accent" if cfg.auto_remediate_failures else "muted"),
-        (f" Dev:{'ON' if cfg.auto_deploy_dev else 'off'}", "accent" if cfg.auto_deploy_dev else "muted"),
-        (f" Prod:{'ON' if cfg.auto_deploy_prod else 'off'}", "warn" if cfg.auto_deploy_prod else "muted"),
-    ]
-    if state.fleet_hosts:
-        status_segs.append(("  |  FLEET: ", "header"))
-        for idx, host in enumerate(state.fleet_hosts):
-            if idx:
-                status_segs.append((" · ", "muted"))
-            m = str(host.get("machine") or "?")
-            ok = bool(host.get("ok"))
-            status_segs.append((m if ok else f"{m}(off)", "accent" if ok else "warn"))
-    lines.append(RenderedLine("".join(t for t, _ in status_segs), "normal", tuple(status_segs)))
-
-    filter_segs: list[tuple[str, str]] = [(" VIEW: ", "header")]
-    filter_counts = {"in_flight": counts["in_flight"], "failed": counts["failed"], "all": counts["total"]}
-    for idx, (fkey, flbl) in enumerate(VIEW_FILTERS, start=1):
-        if idx > 1:
-            filter_segs.append(("  ", "normal"))
-        active = state.view_filter == fkey
-        filter_segs.append((f"[{idx}] {flbl} ({filter_counts[fkey]})", "tab_active" if active else "muted"))
-    lines.append(RenderedLine("".join(t for t, _ in filter_segs), "normal", tuple(filter_segs)))
-    lines.append(RenderedLine("─" * w, "divider"))
-
-    if not rows:
-        empty_msg = (
-            "  ✓ No failed deployments right now."
-            if state.view_filter == "failed"
-            else "  ✓ No releases in flight — press 3 for full release history or t to tick."
-            if state.view_filter == "in_flight"
-            else "  No tracked releases yet — merged lanes with deploy targets appear here."
-        )
-        lines.append(RenderedLine(clamp_text(empty_msg, w), "muted"))
-    else:
-        max_rows = min(len(rows), max(4, body_h // 3))
-        start_idx = 0
-        if state.selected_index >= max_rows:
-            start_idx = state.selected_index - max_rows + 1
-        visible_slice = rows[start_idx : start_idx + max_rows]
-        for rel_offset, rel in enumerate(visible_slice):
-            idx = start_idx + rel_offset
-            is_sel = idx == state.selected_index
-            prefix = "▸" if is_sel else " "
-            tag_label = (rel.tag or (rel.commit_sha or "")[:8] or "?")[:14]
-            st = rel.current_stage
-            stage_s = f"{rel.current_stage_idx + 1}/{len(rel.stages)}:{st.get('name', '?')}" if (st and rel.stages) else "-"
-            rem = _release_remediation(state, rel)
-            fix_tag = ""
-            if rem:
-                fix_tag = f" [⚙FIX:{rem.get('issue_id') or rem.get('lane_id') or 'active'}]" if rem.get("lane_active") else f" [fix:{rem.get('issue_id') or 'done'}]"
-            age_s = _fmt_age(now - float(rel.updated_at or rel.created_at or now))
-            detail = (rel.error_summary or rel.rollout_detail or "").replace("\r", " ").replace("\n", " ").strip()
-            mach_tag = f"@{rel.machine} " if rel.machine else ""
-            row_txt = f" {prefix} {mach_tag}{rel.repo_name[:18]:<18} {tag_label:<12} {rel.status[:20]:<20} {stage_s[:16]:<16}{fix_tag} {detail}"
-            if age_s and len(row_txt) + len(age_s) + 2 <= w:
-                row_txt = f"{row_txt}{' ' * (w - len(row_txt) - len(age_s) - 1)}{age_s}"
-            lines.append(RenderedLine(clamp_text(row_txt, w), "selected" if is_sel else _release_style(rel.status)))
-
-        sel = rows[state.selected_index]
-        lines.append(RenderedLine("─" * w, "divider"))
-        sel_tag = sel.tag or (sel.commit_sha or "")[:10]
-        mach_bit = f"machine={sel.machine}" if sel.machine else "local"
-        lines.append(
-            RenderedLine(
-                clamp_text(f" SELECTED: {sel.release_id} · {sel.repo_name} {sel_tag} · {sel.status} · ci={sel.ci_state} · {mach_bit}", w),
-                _release_style(sel.status),
-            )
-        )
-        lines.append(
-            RenderedLine(
-                clamp_text(f"  Branch: {sel.base_branch} @ {(sel.commit_sha or '')[:12]}   Mode: {sel.deploy_mode}   Issue: {sel.issue_id or '-'}", w),
-                "detail",
-            )
-        )
-        if sel.pr_url or sel.kube_pr_url:
-            pr_bits = [b for b in (f"PR: {sel.pr_url}" if sel.pr_url else "", f"Kube PR: {sel.kube_pr_url}" if sel.kube_pr_url else "") if b]
-            lines.append(RenderedLine(clamp_text(f"  {'  |  '.join(pr_bits)}", w), "detail"))
-        if sel.risk_flags:
-            lines.append(RenderedLine(clamp_text(f"  Risk flags: {', '.join(sel.risk_flags)}", w), "warn"))
-        if sel.failed_checks:
-            lines.append(RenderedLine(clamp_text(f"  Failed CI: {', '.join(sel.failed_checks)}", w), "error"))
-        if sel.error_summary:
-            for wl in wrap_lines(f"Error: {sel.error_summary}", max(10, w - 2)):
-                lines.append(RenderedLine(clamp_text(f"  {wl}", w), "error"))
-        if sel.rollout_detail and sel.rollout_detail != sel.error_summary:
-            for wl in wrap_lines(f"Detail: {sel.rollout_detail}", max(10, w - 2)):
-                lines.append(RenderedLine(clamp_text(f"  {wl}", w), "detail"))
-        if sel.rollback_cmd:
-            lines.append(RenderedLine(clamp_text(f"  Rollback: {sel.rollback_cmd}", w), "warn"))
-
-        if sel.stages:
-            lines.append(RenderedLine(clamp_text(" STAGES:", w), "header"))
-            for sidx, st in enumerate(sel.stages):
-                done = sidx < sel.current_stage_idx or sel.status == "deployed"
-                cur = sidx == sel.current_stage_idx and sel.status not in RELEASE_SETTLED_STATUSES
-                failed_here = cur and sel.status in ("deploy_failed", "rollout_failed")
-                mark = "✓" if done else ("✗" if failed_here else ("●" if cur else "·"))
-                st_style = "error" if failed_here else ("accent" if (done or cur) else "muted")
-                imgs = ", ".join(str(im) for im in (st.get("images") or []))
-                hold_tag = " [HOLD]" if st.get("hold") else (" [auto]" if st.get("auto_deploy") else "")
-                st_line = f"  {mark} {sidx + 1}. {st.get('name', '?')}  cluster={st.get('cluster', '?')}  ns={st.get('namespace', '?')}  overlay={st.get('overlay', '?')}  images={imgs}{hold_tag}"
-                lines.append(RenderedLine(clamp_text(st_line, w), st_style))
-
-        rem = _release_remediation(state, sel)
-        if rem:
-            rem_state = "ACTIVE" if rem.get("lane_active") else (str(rem.get("lane_status") or "recorded").upper())
-            rem_line = (
-                f" REMEDIATION ({rem_state}): bead={rem.get('issue_id') or '-'}  lane={rem.get('lane_id') or '-'}  "
-                f"stage={rem.get('lane_stage') or '-'}  repo={rem.get('target_repo_name') or rem.get('target_repo') or '-'}  "
-                f"mode={'auto' if rem.get('auto') else 'manual'}  attempts={rem.get('attempts', 1)}"
-            )
-            lines.append(RenderedLine(clamp_text(rem_line, w), "accent" if rem.get("lane_active") else "header"))
-        elif sel.status in RELEASE_FAILED_STATUSES:
-            lines.append(
-                RenderedLine(
-                    clamp_text("  Tip: press f (or Enter) to create a new bead and spawn an autonomous persistent-fix factory lane.", w),
-                    "warn",
-                )
-            )
-
-        log_tail = state.deploy_log_tails.get(sel.release_id, "")
-        if not log_tail and sel.deploy_log_path and not sel.machine:
-            log_tail = read_deploy_log_tail(sel.deploy_log_path, max_lines=20, max_chars=2000)
-        if log_tail:
-            lines.append(RenderedLine(clamp_text(" DEPLOY LOG TAIL:", w), "header"))
-            for raw_ln in log_tail.splitlines()[-12:]:
-                lines.append(RenderedLine(clamp_text(f"  {raw_ln}", w), "muted"))
-
-    rel_events = [ev for ev in reversed(state.recent_events) if str(ev.kind or "").startswith("release_")][:6]
-    if rel_events:
-        lines.append(RenderedLine("─" * w, "divider"))
-        lines.append(RenderedLine(clamp_text(f" RECENT DEPLOYMENT EVENTS ({len(rel_events)})", w), "header"))
-        for ev in rel_events:
-            age_s = _fmt_age(now - float(ev.created_at or now))
-            summary = summarize_event(ev)
-            ev_style = "error" if "failed" in ev.kind else ("accent" if "remediation" in ev.kind or "recovered" in ev.kind else "muted")
-            lines.append(RenderedLine(clamp_text(f"  {age_s:>4}  {summary}", w), ev_style))
-
-    max_scroll = max(0, len(lines) - body_h)
-    state.scroll = max(0, min(state.scroll, max_scroll))
+    state.scroll = max(0, min(state.scroll, max(0, len(lines) - body_h)))
     visible_body = lines[state.scroll : state.scroll + body_h]
-    while len(visible_body) < body_h:
-        visible_body.append(RenderedLine("", "normal"))
+    visible_body.extend(RenderedLine("", "normal") for _ in range(body_h - len(visible_body)))
     return [top_line, *visible_body, footer_line][:h]
+
+
+def _handle_fix_key(state: DeploymentsTuiState, k: str) -> set[str]:
+    actions: set[str] = set()
+    if k == "\x1b":
+        state.fix_open = False
+        state.status_message = "Cancelled fix spawn"
+    elif k in ("\t", "KEY_DOWN", "KEY_RIGHT"):
+        state.fix_target_idx = (state.fix_target_idx + 1) % len(FIX_TARGET_MODES)
+    elif k in ("KEY_BTAB", "KEY_UP", "KEY_LEFT"):
+        state.fix_target_idx = (state.fix_target_idx - 1) % len(FIX_TARGET_MODES)
+    elif k == FORCE_TOGGLE_KEY:
+        state.fix_force = not state.fix_force
+    elif k in ENTER_KEYS:
+        mode_key = FIX_TARGET_MODES[state.fix_target_idx][0]
+        state.pending_action = {
+            "kind": "fix",
+            "release_id": state.fix_release_id,
+            "machine": state.fix_machine,
+            "target": mode_key,
+            "note": state.fix_note.strip(),
+            "force": state.fix_force,
+        }
+        state.fix_open = False
+        state.status_message = f"Spawning persistent-fix factory ({mode_key}) for {state.fix_repo_name}..."
+        actions.add("action")
+    elif k in BACKSPACE_KEYS:
+        state.fix_note = state.fix_note[:-1]
+    elif len(k) == 1 and k.isprintable():
+        state.fix_note += k
+    return actions
+
+
+def _confirm(state: DeploymentsTuiState, kind: str, target: str, key_label: str, *, what: str = "") -> bool:
+    now = time.time()
+    if state.confirm_action is not None:
+        ck, ctarget, cts = state.confirm_action
+        if ck == kind and ctarget == target and (now - cts) <= CONFIRM_TTL_S:
+            state.confirm_action = None
+            return True
+    state.confirm_action = (kind, target, now)
+    state.status_message = f"Press {key_label} again within {int(CONFIRM_TTL_S)}s to confirm {what or kind} on {target}"
+    return False
+
+
+def _set_filter(state: DeploymentsTuiState, idx: int) -> None:
+    fkey, flbl = VIEW_FILTERS[idx % len(VIEW_FILTERS)]
+    state.view_filter = fkey
+    state.selected_index = 0
+    state.selected_release_id = ""
+    state.scroll = 0
+    state.status_message = f"Filter: {flbl}"
+
+
+def _release_action(kind: str, rel: ReleaseRecord) -> dict[str, Any]:
+    return {"kind": kind, "release_id": rel.release_id, "machine": rel.machine or ""}
 
 
 def handle_deployments_key(
@@ -515,149 +713,77 @@ def handle_deployments_key(
     page_size: int = 10,
 ) -> tuple[bool, set[str]]:
     """Process one keystroke; returns `(should_quit, triggered_actions)`."""
-    actions: set[str] = set()
     k = _normalize_key(ch)
-    if not k:
-        return (False, actions)
-
+    if not k or k == "KEY_RESIZE":
+        return (False, set())
     if state.fix_open:
-        if k == "\x1b":
-            state.fix_open = False
-            state.status_message = "Cancelled fix spawn"
-            return (False, actions)
-        if k in ("\t", "KEY_DOWN", "KEY_RIGHT"):
-            state.fix_target_idx = (state.fix_target_idx + 1) % len(FIX_TARGET_MODES)
-            return (False, actions)
-        if k in ("KEY_BTAB", "KEY_UP", "KEY_LEFT"):
-            state.fix_target_idx = (state.fix_target_idx - 1) % len(FIX_TARGET_MODES)
-            return (False, actions)
-        if k in ("\n", "\r", "KEY_ENTER"):
-            mode_key = FIX_TARGET_MODES[state.fix_target_idx][0]
-            state.pending_action = {
-                "kind": "fix",
-                "release_id": state.fix_release_id,
-                "machine": state.fix_machine,
-                "target": mode_key,
-                "note": state.fix_note.strip(),
-                "force": state.fix_force,
-            }
-            state.fix_open = False
-            state.status_message = f"Spawning persistent-fix factory ({mode_key}) for {state.fix_repo_name}..."
-            actions.add("action")
-            return (False, actions)
-        if k in ("KEY_BACKSPACE", "\x7f", "\b"):
-            state.fix_note = state.fix_note[:-1]
-            return (False, actions)
-        if len(k) == 1 and k.isprintable():
-            state.fix_note += k
-            return (False, actions)
+        return (False, _handle_fix_key(state, k))
+
+    actions: set[str] = set()
+    state.status_message = ""
+    if k in ("q", "Q"):
+        return (True, actions)
+    if k == "\x1b":
+        state.confirm_action = None
         return (False, actions)
 
     rows = visible_releases(state)
-    sel = rows[max(0, min(state.selected_index, len(rows) - 1))] if rows else None
+    sel = _resolve_selection(state, rows)
     step = max(1, int(page_size))
 
-    def _confirm(kind: str, release_id: str, label: str) -> bool:
-        now = time.time()
-        if state.confirm_action is not None:
-            ck, crid, cts = state.confirm_action
-            if ck == kind and crid == release_id and (now - cts) <= CONFIRM_TTL_S:
-                state.confirm_action = None
-                return True
-        state.confirm_action = (kind, release_id, now)
-        state.status_message = f"Press {label} again within {int(CONFIRM_TTL_S)}s to confirm {kind} on {release_id}"
-        return False
-
-    if k in ("q", "Q", "\x1b"):
-        return (True, actions)
     if k == "r":
         state.status_message = "Refreshing deployments..."
         actions.add("refresh")
-        return (False, actions)
-    if k in ("j", "KEY_DOWN"):
-        if rows:
-            state.selected_index = min(len(rows) - 1, state.selected_index + 1)
-            state.scroll = 0
-        return (False, actions)
-    if k in ("k", "KEY_UP"):
-        if rows:
-            state.selected_index = max(0, state.selected_index - 1)
-            state.scroll = 0
-        return (False, actions)
-    if k in ("g", "KEY_HOME"):
-        state.selected_index = 0
-        state.scroll = 0
-        return (False, actions)
-    if k in ("G", "KEY_END"):
-        if rows:
-            state.selected_index = len(rows) - 1
-            state.scroll = 0
-        return (False, actions)
-    if k in ("KEY_NPAGE", "\x04"):
+    elif k in ("j", "KEY_DOWN"):
+        _select_index(state, rows, state.selected_index + 1)
+    elif k in ("k", "KEY_UP"):
+        _select_index(state, rows, state.selected_index - 1)
+    elif k in ("g", "KEY_HOME"):
+        _select_index(state, rows, 0)
+    elif k in ("G", "KEY_END"):
+        _select_index(state, rows, len(rows) - 1)
+    elif k in ("KEY_NPAGE", "\x04"):
         state.scroll += step
-        return (False, actions)
-    if k in ("KEY_PPAGE", "\x15"):
+    elif k in ("KEY_PPAGE", "\x15"):
         state.scroll = max(0, state.scroll - step)
-        return (False, actions)
-    if k in ("1", "2", "3"):
-        state.view_filter = VIEW_FILTERS[int(k) - 1][0]
-        state.selected_index = 0
-        state.scroll = 0
-        state.status_message = f"Filter: {VIEW_FILTERS[int(k) - 1][1]}"
-        return (False, actions)
-    if k == "v":
+    elif k in ("1", "2", "3", "4"):
+        _set_filter(state, int(k) - 1)
+    elif k == "v":
         cur_idx = next((i for i, (fk, _) in enumerate(VIEW_FILTERS) if fk == state.view_filter), 0)
-        nxt = VIEW_FILTERS[(cur_idx + 1) % len(VIEW_FILTERS)]
-        state.view_filter = nxt[0]
-        state.selected_index = 0
-        state.scroll = 0
-        state.status_message = f"Filter: {nxt[1]}"
-        return (False, actions)
-    if k in ("f", "\n", "\r", "KEY_ENTER"):
-        if sel is None:
-            state.status_message = "No release selected"
-        else:
-            _open_fix_composer(state, sel)
-        return (False, actions)
-    if k == "d":
-        if sel is None:
-            state.status_message = "No release selected"
-        elif sel.status not in ("await_deploy_approval", "deploy_failed"):
-            state.status_message = f"Cannot deploy release in status '{sel.status}'"
-        elif _confirm("deploy", sel.release_id, "d"):
-            state.pending_action = {"kind": "deploy", "release_id": sel.release_id, "machine": sel.machine or ""}
-            state.status_message = f"Deploying {sel.repo_name} ({sel.release_id})..."
-            actions.add("action")
-        return (False, actions)
-    if k == "s":
-        if sel is None:
-            state.status_message = "No release selected"
-        elif sel.status in RELEASE_SETTLED_STATUSES:
-            state.status_message = f"Release is already {sel.status}"
-        elif _confirm("skip", sel.release_id, "s"):
-            state.pending_action = {"kind": "skip", "release_id": sel.release_id, "machine": sel.machine or ""}
-            state.status_message = f"Skipping {sel.repo_name} ({sel.release_id})..."
-            actions.add("action")
-        return (False, actions)
-    if k == "c":
-        if sel is None:
-            state.status_message = "No release selected"
-        else:
-            state.pending_action = {"kind": "recheck", "release_id": sel.release_id, "machine": sel.machine or ""}
-            state.status_message = f"Rechecking {sel.repo_name} ({sel.release_id})..."
-            actions.add("action")
-        return (False, actions)
-    if k == "t":
+        _set_filter(state, cur_idx + 1)
+    elif k == "t":
         state.pending_action = {"kind": "tick"}
         state.status_message = "Running release poll tick..."
         actions.add("action")
-        return (False, actions)
-    if k == "A":
+    elif k == "A":
         nxt_val = not bool(state.releases_config.auto_remediate_failures)
-        state.pending_action = {"kind": "toggle_auto_remediate", "enabled": nxt_val}
-        state.status_message = f"Setting auto-remediate failures -> {'ON' if nxt_val else 'OFF'}..."
+        if not nxt_val or _confirm(state, "auto-fix", "all failed releases", "A", what="enable auto-remediation"):
+            state.pending_action = {"kind": "toggle_auto_remediate", "enabled": nxt_val}
+            state.status_message = f"Setting auto-remediate failures -> {'ON' if nxt_val else 'OFF'}..."
+            actions.add("action")
+    elif sel is None:
+        if k in ("f", "d", "s", "c", *ENTER_KEYS):
+            state.status_message = "No release selected"
+    elif k in ("f", *ENTER_KEYS):
+        _open_fix_composer(state, sel)
+    elif k == "d":
+        if sel.status not in DEPLOYABLE_STATUSES:
+            state.status_message = f"Cannot deploy release in status '{sel.status}'"
+        elif _confirm(state, "deploy", sel.release_id, "d"):
+            state.pending_action = _release_action("deploy", sel)
+            state.status_message = f"Deploying {sel.repo_name} ({sel.release_id})..."
+            actions.add("action")
+    elif k == "s":
+        if sel.status in RELEASE_SETTLED_STATUSES:
+            state.status_message = f"Release is already {sel.status}"
+        elif _confirm(state, "skip", sel.release_id, "s"):
+            state.pending_action = _release_action("skip", sel)
+            state.status_message = f"Skipping {sel.repo_name} ({sel.release_id})..."
+            actions.add("action")
+    elif k == "c":
+        state.pending_action = _release_action("recheck", sel)
+        state.status_message = f"Rechecking {sel.repo_name} ({sel.release_id})..."
         actions.add("action")
-        return (False, actions)
     return (False, actions)
 
 
@@ -694,6 +820,7 @@ def run_deployments_tui(
     """Run the fast standalone Factory Deployments curses TUI; returns `'quit'` or `'reload'`."""
     initial_fp = source_fingerprint_fn() if source_fingerprint_fn is not None else None
     result_holder = ["quit"]
+    refresh_period = max(1.0, float(interval))
 
     def _main(stdscr: Any) -> None:
         try:
@@ -711,101 +838,54 @@ def run_deployments_tui(
         force_refresh = threading.Event()
         force_refresh.set()
 
+        def _run_action(pending: dict[str, Any]) -> bool:
+            try:
+                if action_fn is None:
+                    raise RuntimeError("deployment action handler unavailable")
+                msg = action_fn(pending)
+            except Exception as exc:
+                with state_lock:
+                    state.status_message = f"Action failed: {exc}"
+                return False
+            with state_lock:
+                state.status_message = msg or "Done"
+            return True
+
+        def _refresh() -> None:
+            t0 = time.monotonic()
+            with state_lock:
+                state.refresh_in_flight = True
+            try:
+                if remote_snapshot_fn is not None:
+                    payload = remote_snapshot_fn()
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    with state_lock:
+                        hydrate_deployments_from_snapshot(state, payload, hq_machine=hq_machine)
+                        state.last_refreshed_at = datetime.now()
+                        state.last_refresh_ms = elapsed_ms
+                        state.refresh_in_flight = False
+                    return
+                snap = load_local_deployments_snapshot(ledger_factory=ledger_factory, fleet_snapshots_fn=fleet_snapshots_fn)
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                with state_lock:
+                    apply_local_deployments_snapshot(state, snap, elapsed_ms=elapsed_ms)
+            except Exception as exc:
+                prefix = "HQ sync error" if remote_snapshot_fn is not None else "Refresh error"
+                with state_lock:
+                    state.refresh_in_flight = False
+                    state.status_message = f"{prefix}: {exc}"
+
         def _worker() -> None:
             last_refresh = 0.0
-            refresh_period = max(1.0, float(interval))
             while not stop_event.is_set():
-                now_mono = time.monotonic()
-                do_refresh = force_refresh.is_set() or (now_mono - last_refresh >= refresh_period)
-
                 with state_lock:
-                    pending = state.pending_action
-                    state.pending_action = None
-
-                if pending is not None:
-                    try:
-                        if action_fn is None:
-                            raise RuntimeError("deployment action handler unavailable")
-                        msg = action_fn(pending)
-                        with state_lock:
-                            state.status_message = msg or "Done"
-                        force_refresh.set()
-                        do_refresh = True
-                    except Exception as exc:
-                        with state_lock:
-                            state.status_message = f"Action failed: {exc}"
-
-                if do_refresh:
+                    pending, state.pending_action = state.pending_action, None
+                if pending is not None and _run_action(pending):
+                    force_refresh.set()
+                if force_refresh.is_set() or (time.monotonic() - last_refresh >= refresh_period):
                     force_refresh.clear()
-                    t0 = time.monotonic()
-                    with state_lock:
-                        state.refresh_in_flight = True
-                    if remote_snapshot_fn is not None:
-                        try:
-                            payload = remote_snapshot_fn()
-                            elapsed_ms = int((time.monotonic() - t0) * 1000)
-                            with state_lock:
-                                hydrate_deployments_from_snapshot(state, payload, hq_machine=hq_machine)
-                                state.last_refreshed_at = datetime.now()
-                                state.last_refresh_ms = elapsed_ms
-                                state.refresh_in_flight = False
-                        except Exception as exc:
-                            with state_lock:
-                                state.refresh_in_flight = False
-                                state.status_message = f"HQ sync error: {exc}"
-                        last_refresh = time.monotonic()
-                        continue
-
-                    try:
-                        releases: list[ReleaseRecord] = []
-                        lanes: list[LaneRecord] = []
-                        events: list[EventRecord] = []
-                        log_tails: dict[str, str] = {}
-                        if ledger_factory is not None:
-                            ledger = ledger_factory()
-                            releases = list(ledger.list_releases(active_only=False))
-                            lanes = [ln for ln in ledger.list_lanes(active_only=False) if ln.status not in ("CLEANED", "CANCELLED")]
-                            events = load_release_events(ledger, window_s=DEPLOYMENTS_EVENT_WINDOW_SECONDS, limit=DEPLOYMENTS_EVENT_LIMIT)
-                            for rel in releases:
-                                if rel.status not in RELEASE_SETTLED_STATUSES and rel.deploy_log_path:
-                                    tail = read_deploy_log_tail(rel.deploy_log_path, max_lines=20, max_chars=2000)
-                                    if tail:
-                                        log_tails[rel.release_id] = tail
-                        fleet_snaps: list[RemoteHostSnapshot] = []
-                        if fleet_snapshots_fn is not None:
-                            try:
-                                fleet_snaps = list(fleet_snapshots_fn() or [])
-                            except Exception:
-                                fleet_snaps = []
-                        fleet_hosts: list[dict[str, Any]] = []
-                        for rsnap in fleet_snaps:
-                            fleet_hosts.append(rsnap.summary_dict())
-                            if not rsnap.ok:
-                                continue
-                            releases.extend(rsnap.releases)
-                            lanes.extend(rsnap.lanes)
-                            events.extend(ev for ev in rsnap.recent_events if str(ev.kind or "").startswith("release_"))
-                        events.sort(key=lambda e: e.created_at)
-                        events = events[-DEPLOYMENTS_EVENT_LIMIT:]
-                        remediations = build_release_remediations(events, lanes)
-                        elapsed_ms = int((time.monotonic() - t0) * 1000)
-                        with state_lock:
-                            state.releases = releases
-                            state.lanes = lanes
-                            state.recent_events = events
-                            state.remediations = remediations
-                            state.deploy_log_tails = log_tails
-                            state.fleet_hosts = fleet_hosts
-                            state.releases_config = load_releases_config()
-                            state.last_refreshed_at = datetime.now()
-                            state.last_refresh_ms = elapsed_ms
-                            state.refresh_in_flight = False
-                    except Exception as exc:
-                        with state_lock:
-                            state.refresh_in_flight = False
-                            state.status_message = f"Refresh error: {exc}"
+                    _refresh()
                     last_refresh = time.monotonic()
-
                 worker_wake.wait(timeout=0.5)
                 worker_wake.clear()
 
@@ -837,8 +917,7 @@ def run_deployments_tui(
                     break
                 if "refresh" in actions:
                     force_refresh.set()
-                    worker_wake.set()
-                elif "action" in actions:
+                if actions:
                     worker_wake.set()
         finally:
             stop_event.set()

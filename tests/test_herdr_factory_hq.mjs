@@ -1419,6 +1419,9 @@ test("standalone factory-deployments mod renders pipeline, deploy log tail, auto
   const autoFixBtn = h.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).trim() === "Auto-Fix: off");
   assert.ok(autoFixBtn);
   autoFixBtn.fn({}, h.cx);
+  assert.equal(h.sink.execs.length, 0, "enabling auto-fix must be confirmed");
+  assert.match(text(view.render(h.cx)[ELEMENT]), /Enable auto-fix\?/);
+  autoFixBtn.fn({}, h.cx);
   await h.settle();
   const cfgExec = h.sink.execs.find((e) => e.args.includes("--auto-remediate"));
   assert.deepEqual(cfgExec.args, ["--on", "bay-claw", "config", "releases", "--auto-remediate", "true", "--json"]);
@@ -1434,8 +1437,11 @@ test("standalone factory-deployments mod renders pipeline, deploy log tail, auto
   h.sink.handlers.length = 0;
   h.sink.execs.length = 0;
   view.render(h.cx);
-  const spawnBtn = h.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).includes("Spawn Fresh Fix"));
+  assert.equal(h.sink.handlers.some((x) => x.kind === "on_click" && text(x.node).includes("Spawn Fix Lane")), false, "running fix lane must not offer a plain spawn");
+  const spawnBtn = h.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).includes("Force Fresh Fix"));
   assert.ok(spawnBtn);
+  spawnBtn.fn({}, h.cx);
+  assert.equal(h.sink.execs.length, 0, "forced duplicate fix must be confirmed");
   spawnBtn.fn({}, h.cx);
   await h.settle();
   const fixExec = h.sink.execs.find((e) => e.args.includes("fix"));
@@ -1453,4 +1459,177 @@ test("standalone factory-deployments mod renders pipeline, deploy log tail, auto
     "bump memory limit to 512Mi",
     "--force",
   ]);
+});
+
+test("standalone factory-decisions mod: keyboard select/option/submit, release busy key, ack confirm, stale options, CEO permission", async () => {
+  const { default: FactoryDecisions, decisionTargetId, decisionBodyLines, bodyLineTone } = await import("../herdr-app/.config/herdr-app/mods/factory-decisions/main.js");
+  const nowSec = Date.now() / 1000;
+  const alertItem = {
+    target: "al-9", kind: "alert", alert_id: "al-9", lane_id: "demo-1", repo: "demo", target_agent: "ceo",
+    sibling_alert_ids: ["al-10"], title: "Apply DNS CNAME", body: "Options:\\n1) Apply now\\n2) Hold\nRecommended: Option 1",
+    options: [{ key: "1", label: "Apply now" }, { key: "2", label: "Hold" }], recommended_key: "1", created_at: nowSec - 120,
+  };
+  const releaseItem = {
+    target: "rel-x", kind: "release", alert_id: null, release_id: "rel-x", lane_id: null, repo: "statsboard", target_agent: "deploy",
+    title: "DEPLOY? statsboard v1.4.0", body: "Hold: prod stage gated\n1) Deploy\n2) Skip\nRecommended: Option 1",
+    options: [{ key: "1", label: "Deploy" }, { key: "2", label: "Skip" }], recommended_key: "1", created_at: nowSec - 60,
+  };
+  const snap = {
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    ceo: { blocked: false, permission: false, detail: "" },
+    lanes: [lane("demo-1", { status: "NEEDS_USER", workspace_id: "bay-claw:ws-demo1", machine: "bay-claw", blocker_summary: "Apply CNAME?" })],
+    decisions: [alertItem, releaseItem],
+    recent_decisions: [{ decision_id: "d-1", lane_id: "demo-0", option: "1", decision: "", delivered: true, delivery_via: "ceo", created_at: nowSec - 30 }],
+  };
+
+  assert.equal(decisionTargetId(releaseItem), "rel-x");
+  assert.equal(decisionTargetId(alertItem), "al-9");
+  assert.deepEqual(decisionBodyLines(alertItem.body), ["Options:", "1) Apply now", "2) Hold", "Recommended: Option 1"]);
+  assert.equal(bodyLineTone("Hold: prod stage gated"), "warn");
+  assert.equal(bodyLineTone("recommended: Option 2"), "ok");
+
+  const h = harness(snap, { spaces: [{ id: "bay-claw/ws-demo1", name: "demo-1", tabs: [] }] });
+  const view = new FactoryDecisions();
+  view.init({}, h.cx);
+  await h.settle();
+  let out = text(view.render(h.cx)[ELEMENT]);
+  assert.match(out, /Pending Operator Decisions \(2\)/);
+  assert.match(out, /Apply DNS CNAME/);
+  assert.match(out, /\+1 duplicate/);
+  assert.match(out, /Submit Option 1/);
+  assert.match(out, /CEO ok/);
+  assert.match(out, /enter\s+submit/);
+
+  const key = (k) => view.onKey({ key: k }, h.cx);
+
+  // 1-9 picks an option on the active decision; Enter submits via the HQ with --on.
+  key("2");
+  out = text(view.render(h.cx)[ELEMENT]);
+  assert.match(out, /Submit Option 2/);
+  h.sink.execs.length = 0;
+  key("enter");
+  await h.settle();
+  assert.deepEqual(h.sink.execs[0].args, ["--on", "bay-claw", "decide", "al-9", "--json", "--option", "2"]);
+  assert.match(view.flash.text, /Decision al-9: sent/);
+
+  // j moves to the release decision; busy state uses the same release id the submit targets.
+  key("j");
+  out = text(view.render(h.cx)[ELEMENT]);
+  assert.match(out, /→ DEPLOY/);
+  h.sink.execs.length = 0;
+  key("enter");
+  assert.equal(view.busyAction, "submit-rel-x");
+  out = text(view.render(h.cx)[ELEMENT]);
+  assert.match(out, /Sending…/);
+  await h.settle();
+  assert.deepEqual(h.sink.execs[0].args, ["--on", "bay-claw", "decide", "rel-x", "--json", "--option", "1"]);
+
+  // Ack requires a confirm press; release items have no alert so 'a' is a no-op there.
+  h.sink.execs.length = 0;
+  key("j");
+  key("a");
+  assert.equal(view.pending, null);
+  assert.equal(h.sink.execs.length, 0);
+  key("k");
+  key("a");
+  assert.equal(h.sink.execs.length, 0);
+  out = text(view.render(h.cx)[ELEMENT]);
+  assert.match(out, /Confirm ack only\?/);
+  key("a");
+  await h.settle();
+  assert.deepEqual(h.sink.execs[0].args, ["--on", "bay-claw", "alert", "ack", "--id", "al-9"]);
+
+  // 'o' opens the linked lane space.
+  key("o");
+  assert.deepEqual(h.sink.runs.at(-1), { name: "space.select", args: { id: "bay-claw/ws-demo1" } });
+
+  // Stale option selections are ignored and an empty submit is refused.
+  view.decisionOptionByTarget.set("al-9", "9");
+  assert.equal(view.selectedDecisionOption(alertItem), null);
+  h.sink.execs.length = 0;
+  key("enter");
+  assert.equal(h.sink.execs.length, 0);
+  assert.match(view.flash.text, /Select an option or type a decision/);
+
+  // Empty decisions + CEO permission state.
+  const h2 = harness({ ...snap, decisions: [], ceo: { blocked: true, permission: true, detail: "approve tool use" } });
+  const empty = new FactoryDecisions();
+  empty.init({}, h2.cx);
+  await h2.settle();
+  out = text(empty.render(h2.cx)[ELEMENT]);
+  assert.match(out, /All clear/);
+  assert.match(out, /CEO permission/);
+  assert.doesNotMatch(out, /enter\s+submit/);
+});
+
+test("factory-deployments keyboard flow: filters, selection, confirmed deploy, non-forced fix, prod confirm, hidden inspector on empty filter", async () => {
+  const { default: FactoryDeployments, matchesFilter, releaseCounts } = await import("../herdr-app/.config/herdr-app/mods/factory-deployments/main.js");
+  const nowSec = Date.now() / 1000;
+  const rel = (id, status, extra = {}) => ({ release_id: id, repo_name: id.split("-")[0], base_branch: "main", commit_sha: "abcdef123456", tag: "v1", status, ci_state: "success", deploy_mode: "manual", current_stage_idx: 0, stages: [{ name: "prod", cluster: "bay", namespace: "ns" }], updated_at: nowSec - 10, ...extra });
+  const snap = {
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    lanes: [],
+    deployments: { config: { auto_deploy_dev: false, auto_deploy_prod: false, bypass_risk_gates: false, auto_remediate_failures: false }, recent_events: [] },
+    releases: [
+      rel("alpha-1", "rollout_failed", { error_summary: "CrashLoopBackOff" }),
+      rel("beta-2", "await_deploy_approval", { machine: "archlinux", release_id: "archlinux:beta-2" }),
+      rel("gamma-3", "deployed", { updated_at: nowSec - 900 }),
+    ],
+  };
+  assert.equal(matchesFilter({ status: "deployed" }, "in_flight"), false);
+  assert.deepEqual(releaseCounts(snap.releases), { in_flight: 2, failed: 1, awaiting: 1, rolling: 0, all: 3, fixing: 0 });
+
+  const h = harness(snap);
+  const view = new FactoryDeployments();
+  view.init({}, h.cx);
+  await h.settle();
+  const key = (k) => view.onKey({ key: k }, h.cx);
+  let out = text(view.render(h.cx)[ELEMENT]);
+  assert.match(out, /Inspector · alpha/);
+  assert.match(out, /j\/k\s+select/);
+
+  // j selects the awaiting remote release; d needs two presses and targets the release host.
+  key("j");
+  assert.equal(view.activeRelease().release_id, "archlinux:beta-2");
+  h.sink.execs.length = 0;
+  key("d");
+  assert.equal(h.sink.execs.length, 0);
+  key("d");
+  await h.settle();
+  assert.deepEqual(h.sink.execs[0].args, ["--on", "archlinux", "release", "deploy", "beta-2"]);
+
+  // f on a failed release without an active fix lane spawns without --force (after confirm).
+  key("k");
+  h.sink.execs.length = 0;
+  key("f");
+  key("f");
+  await h.settle();
+  const fixExec = h.sink.execs.find((e) => e.args.includes("fix"));
+  assert.deepEqual(fixExec.args, ["--on", "bay-claw", "release", "fix", "alpha-1", "--target", "auto", "--no-focus", "--json"]);
+
+  // Enabling Prod auto-deploy needs confirmation.
+  h.sink.handlers.length = 0;
+  view.render(h.cx);
+  const prodBtn = h.sink.handlers.find((x) => x.kind === "on_click" && text(x.node).trim() === "Prod: off");
+  h.sink.execs.length = 0;
+  prodBtn.fn({}, h.cx);
+  assert.equal(h.sink.execs.length, 0);
+  prodBtn.fn({}, h.cx);
+  await h.settle();
+  assert.deepEqual(h.sink.execs[0].args, ["--on", "bay-claw", "config", "releases", "--prod", "true", "--json"]);
+
+  // Filter "awaiting" (3) then "failed" with nothing matching hides the inspector instead of showing a stale release.
+  key("3");
+  out = text(view.render(h.cx)[ELEMENT]);
+  assert.match(out, /Inspector · beta/);
+  const h2 = harness({ ...snap, releases: [rel("gamma-3", "deployed")] });
+  const empty = new FactoryDeployments();
+  empty.init({ release_id: "gamma-3" }, h2.cx);
+  await h2.settle();
+  empty.onKey({ key: "2" }, h2.cx);
+  out = text(empty.render(h2.cx)[ELEMENT]);
+  assert.match(out, /All clear — no failing deployments/);
+  assert.doesNotMatch(out, /Inspector/);
 });
