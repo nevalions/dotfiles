@@ -751,6 +751,38 @@ class TestProactiveFastPathIntegration(unittest.TestCase):
             alerts = ledger.list_alerts()
             self.assertEqual(alerts, [])
 
+    def test_factory_ctl_local_flash_bump_cli_parses_repo_and_issue(self) -> None:
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+
+        ctl_path = Path(__file__).resolve().parents[1] / "factory" / ".local" / "bin" / "factory-ctl"
+        spec = spec_from_loader("factory_ctl_cli_mod", SourceFileLoader("factory_ctl_cli_mod", str(ctl_path)))
+        assert spec is not None and spec.loader is not None
+        ctl_mod = module_from_spec(spec)
+        spec.loader.exec_module(ctl_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, repo = _init_repo_with_origin(base)
+            db_path = base / "state.db"
+            seen: list[tuple[Path, str, bool]] = []
+
+            class DummyCtl:
+                def flash_bump(self, repo_path: Path, issue_id: str, *, allow_blocking_ci: bool = True):
+                    seen.append((Path(repo_path), issue_id, allow_blocking_ci))
+                    return {"handled": False, "issue_id": issue_id, "reason": "declined_test"}
+
+            with mock.patch.object(ctl_mod, "_make_controller", return_value=DummyCtl()):
+                rc = ctl_mod.main(["--db", str(db_path), "flash-bump", "--repo", str(repo), "kube-123"])
+                self.assertEqual(rc, 2)
+                rc2 = ctl_mod.main(["--db", str(db_path), "flash-bump", str(repo), "kube-456"])
+                self.assertEqual(rc2, 2)
+
+            self.assertEqual(
+                [(p.resolve(), iid, allow) for p, iid, allow in seen],
+                [(repo.resolve(), "kube-123", False), (repo.resolve(), "kube-456", False)],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

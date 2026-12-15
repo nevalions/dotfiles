@@ -4923,8 +4923,8 @@ def build_parser() -> argparse.ArgumentParser:
         "flash-bump",
         help="Attempt DeepSeek Flash fast-path for a Renovate PR or bounded pin-bump Bead",
     )
-    p_fb.add_argument("target", help="Bead issue ID (or repo path)")
-    p_fb.add_argument("issue", nargs="?", help="Bead issue ID when target is repo path")
+    p_fb.add_argument("first", metavar="target", help="Bead issue ID (or repo path)")
+    p_fb.add_argument("second", metavar="issue", nargs="?", help="Bead issue ID when target is repo path")
     p_fb.add_argument("--repo", help="Repository path (default: current repository)")
     p_fb.add_argument("--allow-blocking-ci", action="store_true", help="Allow blocking Forgejo PR CI waits for pr_ci pin bumps")
     p_fb.add_argument("--fallback-spawn", action="store_true", help="Fall back to spawning a normal AGY lane if fast-path declines")
@@ -5872,31 +5872,31 @@ def _sync_local_after_remote_bead_action(argv: list[str], stdout: str = "") -> N
     issue_id = ""
     status = ""
     resolved_by = ""
-    if args.cmd == "spawn":
+    if args.cmd in {"spawn", "flash-bump"}:
         if getattr(args, "second", None):
             issue_id = str(args.second).strip()
         elif getattr(args, "first", None) and not Path(str(args.first)).is_dir():
             issue_id = str(args.first).strip()
-        status = "spawned"
-        resolved_by = "remote_lane_spawned"
-    elif args.cmd == "flash-bump":
-        try:
-            payload = json.loads(stdout or "{}")
-        except ValueError:
-            return
-        if not isinstance(payload, dict):
-            return
-        issue_id = str(
-            getattr(args, "issue", "") or getattr(args, "target", "") or payload.get("issue_id") or ""
-        ).strip()
-        if payload.get("handled") is True:
-            status = "delivered"
-            resolved_by = "flash_fast_path"
-        elif isinstance(payload.get("fallback_spawned"), dict):
+        if args.cmd == "flash-bump":
+            try:
+                payload = json.loads(stdout or "{}")
+            except ValueError:
+                return
+            if not isinstance(payload, dict):
+                return
+            if not issue_id:
+                issue_id = str(payload.get("issue_id") or "").strip()
+            if payload.get("handled") is True:
+                status = "delivered"
+                resolved_by = "flash_fast_path"
+            elif isinstance(payload.get("fallback_spawned"), dict):
+                status = "spawned"
+                resolved_by = "remote_lane_spawned"
+            else:
+                return
+        else:
             status = "spawned"
             resolved_by = "remote_lane_spawned"
-        else:
-            return
     elif args.cmd == "bead" and getattr(args, "bead_cmd", None) == "close":
         issue_id = str(getattr(args, "issue_id", "") or "").strip()
         status = "closed"
