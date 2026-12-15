@@ -31,6 +31,9 @@ from .artifacts import (
     write_json,
 )
 from .beads import (
+    _extract_json,
+    _extract_single_issue_dict,
+    _run_bd_readonly,
     canonical_repo_name,
     collect_local_beads,
     create_bead,
@@ -864,24 +867,21 @@ def _resolve_spawn_base(
 
 
 def _read_beads_issue(repo_root: Path, issue_id: str) -> dict[str, Any]:
-    proc = subprocess.run(
-        ["bd", "show", issue_id, "--json"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = _run_bd_readonly(
+            repo_root,
+            ["show", issue_id, "--json"],
+            timeout=20.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
     if proc.returncode != 0 or not proc.stdout.strip():
         return {}
-    try:
-        data = json.loads(proc.stdout)
-        if isinstance(data, list) and data and isinstance(data[0], dict):
-            return data[0]
-        if isinstance(data, dict):
-            return data
-    except ValueError:
-        pass
-    return {}
+    parsed = _extract_json(proc.stdout)
+    if parsed is None:
+        return {}
+    extracted = _extract_single_issue_dict(parsed)
+    return extracted if isinstance(extracted, dict) else {}
 
 
 def _find_existing_worktree(repo_root: Path, issue_id: str) -> tuple[Path, str] | None:

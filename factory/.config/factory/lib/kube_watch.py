@@ -22,6 +22,7 @@ from .alert_reader_kubeconfig import inspect_kubeconfig_token_expiry
 from .beads import (
     BeadDetail,
     BeadIssue,
+    _repo_bd_lock,
     close_bead,
     create_bead,
     get_bead_detail,
@@ -1423,15 +1424,19 @@ def _format_bead_description(
 def _best_effort_dolt_sync(repo_root: Path, direction: str) -> None:
     if not (repo_root / ".beads" / "config.yaml").is_file():
         return
+    cmd = ["bd", "dolt", direction]
+    if direction == "push":
+        cmd.append("--no-adopt")
     try:
-        subprocess.run(
-            ["bd", "dolt", direction],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            timeout=15.0,
-            check=False,
-        )
+        with _repo_bd_lock(repo_root, timeout=30.0):
+            subprocess.run(
+                cmd,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
     except (OSError, subprocess.TimeoutExpired):
         pass
 

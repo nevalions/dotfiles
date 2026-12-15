@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone, tzinfo
+import errno
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
 import os
@@ -13,9 +19,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 
 EXCLUDED_STATUSES: frozenset[str] = frozenset({"closed", "tombstone"})
@@ -239,8 +246,7 @@ class BeadDetail:
     machine: str = ""
 
 
-def _extract_json(stdout: str) -> Any:
-    """Parse the first valid JSON value from `bd --json` output, ignoring leading warnings or trailing notes."""
+def _extract_json_with_span(stdout: str) -> tuple[Any, int, int] | None:
     if not stdout or not stdout.strip():
         return None
     decoder = json.JSONDecoder()
@@ -254,11 +260,833 @@ def _extract_json(stdout: str) -> Any:
             return None
         start = min(candidates)
         try:
-            value, _ = decoder.raw_decode(stdout, start)
-            return value
+            value, end = decoder.raw_decode(stdout, start)
+            return (value, start, end)
         except json.JSONDecodeError:
             idx = start + 1
     return None
+
+
+def _extract_json(stdout: str) -> Any:
+    """Parse the first valid JSON value from `bd --json` output, ignoring leading warnings or trailing notes."""
+    found = _extract_json_with_span(stdout)
+    return found[0] if found is not None else None
+
+
+_BD_LOCK_GUARD = threading.Lock()
+_BD_LOCK_REFCNT: dict[tuple[int, str], int] = {}
+_VALID_CONFLICT_STRATEGIES: frozenset[str] = frozenset({"ours", "theirs"})
+
+
+def _resolve_bd_lock_dir() -> Path:
+    """Resolve a writable advisory lock directory outside any repository `.beads/`."""
+    candidates: list[Path] = []
+    env_dir = os.environ.get("FACTORY_BEADS_LOCK_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    else:
+        xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+        if xdg_state:
+            candidates.append(Path(xdg_state).expanduser() / "factory" / "locks")
+        else:
+            candidates.append(Path.home() / ".local" / "state" / "factory" / "locks")
+    candidates.append(Path(tempfile.gettempdir()) / f"factory-bd-locks-{os.getuid()}")
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            if os.access(candidate, os.W_OK | os.X_OK):
+                return candidate
+        except OSError:
+            continue
+    return Path(tempfile.gettempdir())
+
+
+@contextmanager
+def _repo_bd_lock(repo_root: str | Path, *, timeout: float = 15.0) -> Iterator[Path | None]:
+    """Acquire a re-entrant per-repo advisory file lock outside `<repo>/.beads/`."""
+    raw = Path(repo_root).expanduser()
+    try:
+        resolved = raw.resolve()
+    except OSError:
+        resolved = raw
+    digest = hashlib.sha1(str(resolved).encode("utf-8", errors="replace")).hexdigest()[:16]
+    lock_path = _resolve_bd_lock_dir() / f"bd-{digest}.lock"
+    key = (threading.get_ident(), str(lock_path))
+
+    with _BD_LOCK_GUARD:
+        depth = _BD_LOCK_REFCNT.get(key, 0)
+        if depth > 0:
+            _BD_LOCK_REFCNT[key] = depth + 1
+            reentered = True
+        else:
+            reentered = False
+
+    if reentered:
+        try:
+            yield lock_path
+        finally:
+            with _BD_LOCK_GUARD:
+                cur = _BD_LOCK_REFCNT.get(key, 1)
+                if cur <= 1:
+                    _BD_LOCK_REFCNT.pop(key, None)
+                else:
+                    _BD_LOCK_REFCNT[key] = cur - 1
+        return
+
+    if fcntl is None:
+        with _BD_LOCK_GUARD:
+            _BD_LOCK_REFCNT[key] = 1
+        try:
+            yield None
+        finally:
+            with _BD_LOCK_GUARD:
+                _BD_LOCK_REFCNT.pop(key, None)
+        return
+
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Timed out after {timeout:.1f}s waiting for beads lock {lock_path}") from exc
+                time.sleep(min(0.05, max(0.005, remaining)))
+        with _BD_LOCK_GUARD:
+            _BD_LOCK_REFCNT[key] = 1
+        yield lock_path
+    finally:
+        with _BD_LOCK_GUARD:
+            _BD_LOCK_REFCNT.pop(key, None)
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _non_json_stdout_text(stdout: str) -> str:
+    if not stdout:
+        return ""
+    found = _extract_json_with_span(stdout)
+    if found is None:
+        return stdout
+    _, start, end = found
+    return f"{stdout[:start]}\n{stdout[end:]}"
+
+
+def extract_bd_warnings(stdout: str, stderr: str) -> list[str]:
+    """Extract deduplicated `bd` / `embeddeddolt` warning lines while ignoring JSON bodies and `--json` notes."""
+    warnings: list[str] = []
+    seen: set[str] = set()
+    stdout_non_json = _non_json_stdout_text(stdout or "")
+    for stream in (stderr or "", stdout_non_json):
+        for raw_line in stream.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            low = line.lower()
+            if "note: bd --json output format will change" in low:
+                continue
+            has_warn_prefix = bool(re.match(r"^(?:warn(?:\[\d+\]|:|\s)|warning:)", low))
+            has_structured_marker = (
+                "incomplete database directory" in low
+                or "workspace gate acquisition failed" in low
+                or ("repo_state.json" in low and ("incomplete" in low or "warn" in low or "error" in low))
+            )
+            if has_warn_prefix or has_structured_marker:
+                bounded = line[:400]
+                if bounded not in seen:
+                    seen.add(bounded)
+                    warnings.append(bounded)
+                    if len(warnings) >= 20:
+                        return warnings
+    return warnings
+
+
+def is_embeddeddolt_conflict_error(text: str) -> bool:
+    """Return True when `text` indicates an embedded Dolt Error 1105 merge conflict."""
+    low = (text or "").lower()
+    return (
+        "error 1105" in low
+        or "merge conflict detected" in low
+        or "@autocommit transaction rolled back" in low
+        or "dolt_conflicts" in low
+        or "unresolved merge conflict" in low
+    )
+
+
+def classify_bd_error(text: str, *, timed_out: bool = False) -> str:
+    """Classify a `bd` error string into a canonical recovery category."""
+    low = (text or "").lower()
+    if timed_out or "timed out" in low or "timeoutexpired" in low:
+        return "timeout"
+    if is_embeddeddolt_conflict_error(low):
+        return "merge_conflict_1105"
+    if "already closed" in low:
+        return "already_closed"
+    if any(
+        token in low
+        for token in (
+            "workspace gate acquisition failed",
+            "database is locked",
+            "lock busy",
+            "lock is held",
+            "could not acquire lock",
+            "failed to acquire lock",
+            "cannot acquire lock",
+            "embeddeddolt/.lock",
+            "embeddeddolt.gate.lock",
+            "another bd process",
+            "resource temporarily unavailable",
+        )
+    ):
+        return "lock_busy"
+    if "incomplete database directory" in low or "repo_state.json" in low:
+        return "incomplete_db"
+    return "other"
+
+
+def _is_unknown_readonly_flag(proc: subprocess.CompletedProcess[str]) -> bool:
+    combined = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+    if "readonly" not in combined:
+        return False
+    return any(
+        marker in combined
+        for marker in (
+            "unknown flag",
+            "flag provided but not defined",
+            "unrecognized",
+            "unknown option",
+            "no such option",
+        )
+    )
+
+
+def _run_bd_readonly(
+    repo_path: str | Path,
+    subcmd: Sequence[str],
+    *,
+    timeout: float,
+    run_fn: Any = None,
+    max_lock_retries: int = 1,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a read-only `bd` command with `--readonly`, unknown-flag fallback, and `lock_busy` retry."""
+    runner = run_fn or subprocess.run
+    sleeper = sleep_fn or time.sleep
+    use_readonly = True
+    attempt = 0
+    while True:
+        cmd = ["bd", "--readonly", *subcmd] if use_readonly else ["bd", *subcmd]
+        proc = runner(
+            cmd,
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc
+        if use_readonly and _is_unknown_readonly_flag(proc):
+            use_readonly = False
+            continue
+        combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+        if classify_bd_error(combined) == "lock_busy" and attempt < max_lock_retries:
+            attempt += 1
+            sleeper(0.25)
+            continue
+        return proc
+
+
+def _resolve_beads_dir(root: Path) -> tuple[Path, str | None]:
+    beads_dir = root / ".beads"
+    redirect_file = beads_dir / "redirect"
+    if redirect_file.is_file():
+        try:
+            raw_target = redirect_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            raw_target = ""
+        if raw_target:
+            target = Path(raw_target).expanduser()
+            if not target.is_absolute():
+                target = (beads_dir / target).resolve()
+            else:
+                target = target.resolve()
+            if target.is_dir():
+                return (target, str(target))
+            return (beads_dir, str(target))
+    return (beads_dir, None)
+
+
+def inspect_embeddeddolt_layout(repo_path: str | Path) -> dict[str, Any]:
+    """Inspect `.beads/embeddeddolt/` layout and lock files on disk without spawning subprocesses."""
+    raw = Path(repo_path).expanduser()
+    try:
+        root = raw.resolve()
+    except OSError:
+        root = raw
+    beads_dir, redirect_target = _resolve_beads_dir(root)
+    metadata_path = beads_dir / "metadata.json"
+    metadata: dict[str, Any] = {"dolt_mode": "", "dolt_database": "", "backend": ""}
+    metadata_valid = False
+    if metadata_path.is_file():
+        try:
+            loaded = json.loads(metadata_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                metadata_valid = True
+                metadata["dolt_mode"] = str(loaded.get("dolt_mode") or "").strip()
+                metadata["dolt_database"] = str(loaded.get("dolt_database") or "").strip()
+                metadata["backend"] = str(loaded.get("backend") or "").strip()
+        except (OSError, ValueError):
+            metadata_valid = False
+
+    active_db_name = metadata["dolt_database"]
+    embedded_dir = beads_dir / "embeddeddolt"
+    databases: list[dict[str, Any]] = []
+    if embedded_dir.is_dir():
+        try:
+            entries = sorted(embedded_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.is_dir():
+                continue
+            dolt_dir = entry / ".dolt"
+            repo_state_path = dolt_dir / "repo_state.json"
+            manifest_path = dolt_dir / "noms" / "manifest"
+            has_dolt_dir = dolt_dir.is_dir()
+            has_repo_state = False
+            if repo_state_path.is_file():
+                try:
+                    raw_state = repo_state_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if raw_state:
+                        parsed_state = json.loads(raw_state)
+                        has_repo_state = isinstance(parsed_state, dict)
+                except (OSError, ValueError):
+                    has_repo_state = False
+            has_manifest = False
+            if manifest_path.is_file():
+                try:
+                    has_manifest = manifest_path.stat().st_size > 0
+                except OSError:
+                    has_manifest = False
+            healthy = has_dolt_dir and has_repo_state and has_manifest
+            if active_db_name:
+                if entry.name == active_db_name:
+                    classification = "healthy_active" if healthy else "incomplete_active"
+                else:
+                    classification = "healthy_extra" if healthy else "incomplete_inactive"
+            else:
+                classification = "healthy_extra" if healthy else "incomplete_unknown"
+            databases.append(
+                {
+                    "name": entry.name,
+                    "path": str(entry),
+                    "classification": classification,
+                    "healthy": healthy,
+                    "has_dolt_dir": has_dolt_dir,
+                    "has_repo_state": has_repo_state,
+                    "has_manifest": has_manifest,
+                }
+            )
+
+    lock_candidates = (
+        embedded_dir / ".lock",
+        beads_dir / "embeddeddolt.gate.lock",
+        beads_dir / "backup.lock",
+    )
+    lock_files = [str(p) for p in lock_candidates if p.exists()]
+
+    incomplete_inactive_dirs = [
+        d["name"] for d in databases if d["classification"] == "incomplete_inactive"
+    ]
+    active_database_healthy = any(d["classification"] == "healthy_active" for d in databases)
+    incomplete_active = any(d["classification"] == "incomplete_active" for d in databases)
+
+    warnings: list[str] = []
+    if embedded_dir.is_dir() and not metadata_valid:
+        warnings.append("metadata.json missing or invalid; active dolt_database unknown")
+    if incomplete_active:
+        warnings.append(f"active embeddeddolt database '{active_db_name}' is incomplete")
+    for name in incomplete_inactive_dirs:
+        warnings.append(f"incomplete inactive embeddeddolt directory: {name}")
+    for d in databases:
+        if d["classification"] == "incomplete_unknown":
+            warnings.append(f"incomplete embeddeddolt directory with unknown active DB: {d['name']}")
+
+    return {
+        "beads_dir": str(beads_dir),
+        "redirect_target": redirect_target,
+        "metadata": metadata,
+        "databases": databases,
+        "lock_files": lock_files,
+        "incomplete_inactive_dirs": incomplete_inactive_dirs,
+        "active_database_healthy": active_database_healthy,
+        "incomplete_active": incomplete_active,
+        "warnings": warnings,
+    }
+
+
+def _extract_conflicted_tables(parsed: Any) -> list[str]:
+    tables: list[str] = []
+    seen: set[str] = set()
+    items: list[Any] = []
+    if isinstance(parsed, list):
+        items = parsed
+    elif isinstance(parsed, dict):
+        for key in ("conflicted_tables", "tables"):
+            if isinstance(parsed.get(key), list):
+                items.extend(parsed[key])
+        if isinstance(parsed.get("conflicts"), list):
+            items.extend(parsed["conflicts"])
+    for item in items:
+        if isinstance(item, dict):
+            name = str(item.get("table") or item.get("table_name") or item.get("name") or "").strip()
+            if name and name not in seen:
+                seen.add(name)
+                tables.append(name)
+        elif isinstance(item, str) and item.strip() and item.strip() not in seen:
+            seen.add(item.strip())
+            tables.append(item.strip())
+    return tables
+
+
+def _count_conflicts(parsed: Any) -> int:
+    if isinstance(parsed, list):
+        return len(parsed)
+    if isinstance(parsed, dict):
+        conflicts_val = parsed.get("conflicts")
+        if isinstance(conflicts_val, int) and not isinstance(conflicts_val, bool):
+            return max(0, int(conflicts_val))
+        if isinstance(conflicts_val, list):
+            return len(conflicts_val)
+        if isinstance(parsed.get("count"), int) and not isinstance(parsed.get("count"), bool):
+            return max(0, int(parsed["count"]))
+        if isinstance(parsed.get("total"), int) and not isinstance(parsed.get("total"), bool):
+            return max(0, int(parsed["total"]))
+    return 0
+
+
+def _detect_uncommitted_from_vc_status(parsed: Any) -> bool:
+    if not isinstance(parsed, dict):
+        return False
+    for key in ("dirty", "has_uncommitted", "staged", "unstaged", "uncommitted", "changes", "modified", "tables"):
+        val = parsed.get(key)
+        if isinstance(val, bool):
+            if val:
+                return True
+        elif isinstance(val, (list, dict, set, tuple)):
+            if len(val) > 0:
+                return True
+        elif isinstance(val, (int, float)):
+            if val > 0:
+                return True
+        elif isinstance(val, str):
+            if val.strip() and val.strip().lower() not in ("false", "0", "none", "clean"):
+                return True
+    return False
+
+
+def probe_bd_dolt_state(
+    repo_path: str | Path,
+    *,
+    timeout: float = 15.0,
+    run_fn: Any = None,
+) -> dict[str, Any]:
+    """Probe live `bd --readonly conflicts list --json` and `bd --readonly vc status --json` state."""
+    raw = Path(repo_path).expanduser()
+    try:
+        root = raw.resolve()
+    except OSError:
+        root = raw
+
+    conflicts = 0
+    merging = False
+    conflicted_tables: list[str] = []
+    branch = ""
+    commit = ""
+    has_uncommitted = False
+    warnings: list[str] = []
+    errors: list[str] = []
+
+    try:
+        c_proc = _run_bd_readonly(root, ["conflicts", "list", "--json"], timeout=timeout, run_fn=run_fn)
+        warnings.extend(extract_bd_warnings(c_proc.stdout, c_proc.stderr))
+        if c_proc.returncode == 0:
+            c_parsed = _extract_json(c_proc.stdout or "")
+            if c_parsed is not None:
+                conflicts = _count_conflicts(c_parsed)
+                conflicted_tables = _extract_conflicted_tables(c_parsed)
+                if isinstance(c_parsed, dict):
+                    blockers = c_parsed.get("blockers")
+                    if bool(c_parsed.get("merging") or c_parsed.get("is_merging")) or (
+                        isinstance(blockers, dict) and bool(blockers.get("merging") or blockers.get("is_merging"))
+                    ):
+                        merging = True
+        else:
+            err = (c_proc.stderr or c_proc.stdout or f"bd conflicts list exited {c_proc.returncode}").strip()
+            errors.append(err)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        errors.append(f"bd conflicts list failed: {exc}")
+
+    try:
+        s_proc = _run_bd_readonly(root, ["vc", "status", "--json"], timeout=timeout, run_fn=run_fn)
+        warnings.extend(extract_bd_warnings(s_proc.stdout, s_proc.stderr))
+        if s_proc.returncode == 0:
+            s_parsed = _extract_json(s_proc.stdout or "")
+            if isinstance(s_parsed, dict):
+                branch = str(s_parsed.get("branch") or s_parsed.get("current_branch") or "").strip()
+                commit = str(s_parsed.get("commit") or s_parsed.get("head") or s_parsed.get("commit_hash") or "").strip()
+                if bool(s_parsed.get("merging") or s_parsed.get("is_merging") or s_parsed.get("in_merge")):
+                    merging = True
+                has_uncommitted = _detect_uncommitted_from_vc_status(s_parsed)
+        else:
+            err = (s_proc.stderr or s_proc.stdout or f"bd vc status exited {s_proc.returncode}").strip()
+            errors.append(err)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        errors.append(f"bd vc status failed: {exc}")
+
+    dedup_warnings: list[str] = []
+    seen_w: set[str] = set()
+    for w in warnings:
+        if w not in seen_w:
+            seen_w.add(w)
+            dedup_warnings.append(w)
+
+    return {
+        "conflicts": conflicts,
+        "merging": merging,
+        "conflicted_tables": conflicted_tables,
+        "branch": branch,
+        "commit": commit,
+        "has_uncommitted": has_uncommitted,
+        "warnings": dedup_warnings,
+        "errors": errors,
+        "probe_ok": len(errors) == 0,
+    }
+
+
+def diagnose_beads_dolt(
+    repo_path: str | Path,
+    *,
+    timeout: float = 15.0,
+    run_fn: Any = None,
+) -> dict[str, Any]:
+    """Diagnose `.beads/embeddeddolt/` layout and live Dolt conflict/working-set state."""
+    raw = Path(repo_path).expanduser()
+    try:
+        root = raw.resolve()
+    except OSError:
+        root = raw
+
+    layout = inspect_embeddeddolt_layout(root)
+    probe = probe_bd_dolt_state(root, timeout=timeout, run_fn=run_fn)
+
+    issues: list[str] = []
+    recommended_actions: list[str] = []
+
+    if layout["incomplete_active"]:
+        issues.append(f"Active embeddeddolt database '{layout['metadata'].get('dolt_database')}' is incomplete")
+    if layout["incomplete_inactive_dirs"]:
+        issues.append(
+            f"Incomplete inactive embeddeddolt directories: {', '.join(layout['incomplete_inactive_dirs'])}"
+        )
+        if layout["active_database_healthy"]:
+            recommended_actions.append(
+                f"factory-ctl bead repair --repo {root} --quarantine-incomplete"
+            )
+    if probe["conflicts"] > 0:
+        tables = ", ".join(probe["conflicted_tables"]) or "unknown"
+        issues.append(f"Live Dolt merge conflicts ({probe['conflicts']}) on tables: {tables}")
+        recommended_actions.append(
+            f"factory-ctl bead repair --repo {root} --resolve-conflicts theirs"
+        )
+    elif probe["merging"]:
+        issues.append("Dolt merge in progress with 0 remaining conflicts (needs --conclude)")
+        recommended_actions.append(f"factory-ctl bead repair --repo {root}")
+    if probe["has_uncommitted"]:
+        issues.append("Dolt working set has uncommitted changes")
+        recommended_actions.append(f"factory-ctl bead repair --repo {root}")
+    for err in probe["errors"]:
+        issues.append(err)
+
+    if layout["incomplete_active"]:
+        status = "incomplete_active"
+    elif probe["conflicts"] > 0 or probe["merging"]:
+        status = "conflicts"
+    elif probe["errors"]:
+        status = "error"
+    elif layout["incomplete_inactive_dirs"] or layout["warnings"] or probe["warnings"] or probe["has_uncommitted"]:
+        status = "warning"
+    else:
+        status = "healthy"
+
+    return {
+        "repo": root.name,
+        "repo_path": str(root),
+        "status": status,
+        "issues": issues,
+        "recommended_actions": recommended_actions,
+        "layout": layout,
+        "probe": probe,
+    }
+
+
+def _validate_conflict_strategy(conflict_strategy: str | None) -> str | None:
+    if conflict_strategy is None:
+        return None
+    cleaned = str(conflict_strategy).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in _VALID_CONFLICT_STRATEGIES:
+        raise ValueError(f"Invalid conflict_strategy {conflict_strategy!r}; expected 'ours', 'theirs', or None")
+    return cleaned
+
+
+def recover_beads_dolt(
+    repo_path: str | Path,
+    *,
+    conflict_strategy: str | None = None,
+    quarantine_incomplete: bool = False,
+    commit_dirty: bool = True,
+    dry_run: bool = False,
+    timeout: float = 30.0,
+    run_fn: Any = None,
+) -> dict[str, Any]:
+    """Safely diagnose and recover embedded Dolt merge/dirty/incomplete-sibling state."""
+    strategy = _validate_conflict_strategy(conflict_strategy)
+    raw = Path(repo_path).expanduser()
+    try:
+        root = raw.resolve()
+    except OSError:
+        root = raw
+    runner = run_fn or subprocess.run
+
+    actions: list[dict[str, Any]] = []
+    error = ""
+    ok = True
+    status = "healthy"
+    layout = inspect_embeddeddolt_layout(root)
+    before: dict[str, Any] = {
+        "conflicts": 0,
+        "merging": False,
+        "conflicted_tables": [],
+        "branch": "",
+        "commit": "",
+        "has_uncommitted": False,
+        "warnings": [],
+        "errors": [],
+        "probe_ok": False,
+    }
+    after = dict(before)
+
+    def _run_recovery_cmd(cmd: list[str]) -> tuple[subprocess.CompletedProcess[str] | None, str]:
+        try:
+            proc = runner(cmd, cwd=str(root), capture_output=True, text=True, timeout=timeout, check=False)
+            return (proc, "")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return (None, str(exc))
+
+    lock_cm = None
+    try:
+        lock_cm = nullcontext() if dry_run else _repo_bd_lock(root, timeout=timeout)
+        lock_cm.__enter__()
+    except OSError as exc:
+        err = f"recover_beads_dolt failed acquiring repo lock: {exc}"
+        return {
+            "ok": False,
+            "status": "error",
+            "dry_run": dry_run,
+            "repo": root.name,
+            "repo_path": str(root),
+            "actions": actions,
+            "layout": layout,
+            "before": before,
+            "after": after,
+            "warnings": list(layout.get("warnings", [])),
+            "error": err,
+        }
+
+    try:
+        layout = inspect_embeddeddolt_layout(root)
+        if quarantine_incomplete:
+            if layout["active_database_healthy"] and layout["incomplete_inactive_dirs"]:
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                quarantine_root = Path(layout["beads_dir"]) / ".quarantine"
+                for dir_name in layout["incomplete_inactive_dirs"]:
+                    src = Path(layout["beads_dir"]) / "embeddeddolt" / dir_name
+                    dst = quarantine_root / f"embeddeddolt-{dir_name}-{ts}"
+                    suffix = 1
+                    while dst.exists():
+                        dst = quarantine_root / f"embeddeddolt-{dir_name}-{ts}-{suffix}"
+                        suffix += 1
+                    if dry_run:
+                        actions.append(
+                            {"action": "quarantine_incomplete", "src": str(src), "dst": str(dst), "status": "planned"}
+                        )
+                    else:
+                        try:
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.move(str(src), str(dst))
+                            actions.append(
+                                {"action": "quarantine_incomplete", "src": str(src), "dst": str(dst), "ok": True}
+                            )
+                        except OSError as exc:
+                            ok = False
+                            status = "error"
+                            error = f"Failed to quarantine {src} to {dst}: {exc}"
+                            actions.append(
+                                {"action": "quarantine_incomplete", "src": str(src), "dst": str(dst), "ok": False, "error": str(exc)}
+                            )
+            elif layout["incomplete_inactive_dirs"]:
+                ok = False
+                status = "refused_unhealthy_active"
+                error = (
+                    "Refused to quarantine incomplete sibling directories because active embeddeddolt database "
+                    "is not healthy"
+                )
+                actions.append(
+                    {
+                        "action": "quarantine_incomplete",
+                        "ok": False,
+                        "skipped": True,
+                        "reason": "active_database_not_healthy",
+                    }
+                )
+
+        before = probe_bd_dolt_state(root, timeout=min(timeout, 15.0), run_fn=runner)
+
+        if ok:
+            if before["conflicts"] == 0 and before["merging"]:
+                cmd = ["bd", "conflicts", "resolve", "--conclude"]
+                if dry_run:
+                    actions.append({"action": "conclude_merge", "cmd": cmd, "status": "planned"})
+                    status = "would_recover"
+                else:
+                    proc, call_err = _run_recovery_cmd(cmd)
+                    if proc is None:
+                        ok = False
+                        status = "error"
+                        error = f"bd conflicts resolve --conclude failed: {call_err}"
+                        actions.append({"action": "conclude_merge", "cmd": cmd, "ok": False, "error": error})
+                    elif proc.returncode != 0:
+                        ok = False
+                        status = "error"
+                        error = (proc.stderr or proc.stdout or f"bd conflicts resolve --conclude exited {proc.returncode}").strip()
+                        actions.append({"action": "conclude_merge", "cmd": cmd, "ok": False, "error": error})
+                    else:
+                        actions.append({"action": "conclude_merge", "cmd": cmd, "ok": True})
+                        status = "recovered"
+            elif before["conflicts"] > 0:
+                if strategy in _VALID_CONFLICT_STRATEGIES:
+                    cmd = ["bd", "conflicts", "resolve", "--all", f"--{strategy}"]
+                    if dry_run:
+                        actions.append({"action": f"resolve_conflicts_{strategy}", "cmd": cmd, "status": "planned"})
+                        status = "would_recover"
+                    else:
+                        proc, call_err = _run_recovery_cmd(cmd)
+                        if proc is None:
+                            ok = False
+                            status = "error"
+                            error = f"bd conflicts resolve failed: {call_err}"
+                            actions.append({"action": f"resolve_conflicts_{strategy}", "cmd": cmd, "ok": False, "error": error})
+                        elif proc.returncode != 0:
+                            ok = False
+                            status = "error"
+                            error = (proc.stderr or proc.stdout or f"bd conflicts resolve exited {proc.returncode}").strip()
+                            actions.append({"action": f"resolve_conflicts_{strategy}", "cmd": cmd, "ok": False, "error": error})
+                        else:
+                            actions.append({"action": f"resolve_conflicts_{strategy}", "cmd": cmd, "ok": True})
+                            mid = probe_bd_dolt_state(root, timeout=min(timeout, 15.0), run_fn=runner)
+                            if mid["conflicts"] == 0 and mid["merging"]:
+                                c_cmd = ["bd", "conflicts", "resolve", "--conclude"]
+                                c_proc, c_call_err = _run_recovery_cmd(c_cmd)
+                                if c_proc is None:
+                                    ok = False
+                                    status = "error"
+                                    error = f"bd conflicts resolve --conclude failed: {c_call_err}"
+                                    actions.append({"action": "conclude_merge", "cmd": c_cmd, "ok": False, "error": error})
+                                elif c_proc.returncode != 0:
+                                    ok = False
+                                    status = "error"
+                                    error = (c_proc.stderr or c_proc.stdout or f"bd conflicts resolve --conclude exited {c_proc.returncode}").strip()
+                                    actions.append({"action": "conclude_merge", "cmd": c_cmd, "ok": False, "error": error})
+                                else:
+                                    actions.append({"action": "conclude_merge", "cmd": c_cmd, "ok": True})
+                                    status = "recovered"
+                            else:
+                                status = "recovered" if mid["conflicts"] == 0 else "error"
+                                ok = mid["conflicts"] == 0
+                                if not ok:
+                                    error = f"{mid['conflicts']} conflicts remain after --{strategy}"
+                else:
+                    ok = False
+                    status = "conflicts_require_strategy"
+                    tables = ", ".join(before["conflicted_tables"]) or "unknown"
+                    error = (
+                        f"{before['conflicts']} live Dolt merge conflict(s) on tables [{tables}]; "
+                        f"pass --resolve-conflicts ours|theirs (or inspect with `factory-ctl bead doctor --repo {root}`)"
+                    )
+            elif commit_dirty and before["has_uncommitted"]:
+                cmd = ["bd", "dolt", "commit", "-m", "factory: commit pending beads working set"]
+                if dry_run:
+                    actions.append({"action": "commit_dirty", "cmd": cmd, "status": "planned"})
+                    status = "would_recover"
+                else:
+                    proc, call_err = _run_recovery_cmd(cmd)
+                    if proc is None:
+                        ok = False
+                        status = "error"
+                        error = f"bd dolt commit failed: {call_err}"
+                        actions.append({"action": "commit_dirty", "cmd": cmd, "ok": False, "error": error})
+                    else:
+                        combined = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+                        if proc.returncode != 0 and "nothing to commit" not in combined:
+                            ok = False
+                            status = "error"
+                            error = (proc.stderr or proc.stdout or f"bd dolt commit exited {proc.returncode}").strip()
+                            actions.append({"action": "commit_dirty", "cmd": cmd, "ok": False, "error": error})
+                        else:
+                            actions.append({"action": "commit_dirty", "cmd": cmd, "ok": True})
+                            status = "recovered"
+            elif dry_run and any(a.get("status") == "planned" for a in actions):
+                status = "would_recover"
+            elif not dry_run and any(a.get("ok") is True for a in actions):
+                status = "recovered"
+
+        after = before if dry_run else probe_bd_dolt_state(root, timeout=min(timeout, 15.0), run_fn=runner)
+        if not dry_run and quarantine_incomplete:
+            layout = inspect_embeddeddolt_layout(root)
+    finally:
+        lock_cm.__exit__(None, None, None)
+
+    warnings = list(dict.fromkeys([*layout.get("warnings", []), *before.get("warnings", []), *after.get("warnings", [])]))
+    return {
+        "ok": ok,
+        "status": status,
+        "dry_run": dry_run,
+        "repo": root.name,
+        "repo_path": str(root),
+        "actions": actions,
+        "layout": layout,
+        "before": before,
+        "after": after,
+        "warnings": warnings,
+        "error": error,
+    }
 
 
 def _extract_issue_list(parsed: Any) -> list[dict[str, Any]]:
@@ -412,20 +1240,13 @@ def _list_repo_beads_with_closed(
     repo_name = resolved.name or str(resolved)
     repo_path = str(resolved)
 
-    cmd = ["bd", "list"]
+    subcmd = ["list"]
     if limit == 0:
-        cmd.append("--all")
-    cmd.extend(["--brief", "--skip-labels", "--limit", str(limit), "--json"])
+        subcmd.append("--all")
+    subcmd.extend(["--brief", "--skip-labels", "--limit", str(limit), "--json"])
 
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        proc = _run_bd_readonly(repo_path, subcmd, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return ([], {}, str(exc))
 
@@ -477,13 +1298,10 @@ def list_open_beads(
     repo_path = str(resolved)
 
     try:
-        proc = subprocess.run(
-            ["bd", "list", "--brief", "--skip-labels", "--limit", str(limit), "--json"],
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
+        proc = _run_bd_readonly(
+            repo_path,
+            ["list", "--brief", "--skip-labels", "--limit", str(limit), "--json"],
             timeout=timeout,
-            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return ([], str(exc))
@@ -634,9 +1452,10 @@ def get_bead_detail(
     repo_root: str | Path,
     issue_id: str,
     *,
-    timeout: float = 10.0,
+    timeout: float = 20.0,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> tuple[BeadDetail | None, str | None]:
-    """Fetch full details for `issue_id` via `bd show <issue_id> --json`."""
+    """Fetch full details for `issue_id` via `bd --readonly show <issue_id> --json`."""
     clean_id = str(issue_id or "").strip()
     if not clean_id:
         return (None, "missing issue_id")
@@ -650,13 +1469,12 @@ def get_bead_detail(
     repo_path = str(resolved)
 
     try:
-        proc = subprocess.run(
-            ["bd", "show", clean_id, "--json"],
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
+        proc = _run_bd_readonly(
+            repo_path,
+            ["show", clean_id, "--json"],
             timeout=timeout,
-            check=False,
+            max_lock_retries=1,
+            sleep_fn=sleep_fn,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return (None, str(exc))
@@ -1171,7 +1989,208 @@ def render_beads_board(
     return "\n".join(lines)
 
 
-def create_bead(
+def _format_bd_failure(
+    action_label: str,
+    repo_root: Path,
+    err_text: str,
+    *,
+    layout: dict[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
+) -> str:
+    parts = [f"{action_label} failed: {err_text}"]
+    if state and state.get("conflicts", 0) > 0:
+        tables = ", ".join(state.get("conflicted_tables") or ()) or "unknown"
+        parts.append(f"live_conflicts={state['conflicts']} tables=[{tables}]")
+    if layout and layout.get("incomplete_inactive_dirs"):
+        parts.append(f"incomplete_inactive_dirs={layout['incomplete_inactive_dirs']}")
+    if layout and layout.get("incomplete_active"):
+        parts.append("incomplete_active=True")
+    parts.append(f"inspect: factory-ctl bead doctor --repo {repo_root}")
+    if state and state.get("conflicts", 0) > 0:
+        parts.append(f"repair: factory-ctl bead repair --repo {repo_root} --resolve-conflicts theirs")
+    elif layout and layout.get("incomplete_inactive_dirs"):
+        parts.append(f"repair: factory-ctl bead repair --repo {repo_root} --quarantine-incomplete")
+    return " | ".join(parts)
+
+
+def _run_bd_mutation(
+    repo_root: str | Path,
+    cmd: list[str],
+    *,
+    action_label: str,
+    issue_id: str = "",
+    conflict_strategy: str | None = None,
+    timeout: float = 30.0,
+    max_retries: int = 2,
+    sleep_fn: Callable[[float], None] | None = None,
+    allow_already_closed_on_retry: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], list[str], list[str]]:
+    """Run a mutating `bd` command under `_repo_bd_lock` with bounded lossless Error 1105/lock recovery."""
+    strategy = _validate_conflict_strategy(conflict_strategy)
+    raw = Path(repo_root).expanduser()
+    try:
+        root = raw.resolve()
+    except OSError:
+        root = raw
+    sleeper = sleep_fn or time.sleep
+    warnings: list[str] = []
+    recovery_actions: list[str] = []
+
+    def _add_warnings(stdout: str, stderr: str) -> None:
+        for w in extract_bd_warnings(stdout, stderr):
+            if w not in warnings:
+                warnings.append(w)
+
+    try:
+        lock_cm = _repo_bd_lock(root, timeout=timeout)
+        lock_cm.__enter__()
+    except OSError as exc:
+        raise RuntimeError(f"{action_label} failed acquiring repo lock: {exc}") from exc
+
+    try:
+        for attempt in range(max_retries + 1):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                layout = inspect_embeddeddolt_layout(root)
+                raise RuntimeError(
+                    _format_bd_failure(action_label, root, str(exc), layout=layout)
+                ) from exc
+
+            _add_warnings(proc.stdout, proc.stderr)
+            if proc.returncode == 0:
+                return (proc, warnings, recovery_actions)
+
+            err_text = (proc.stderr or proc.stdout or f"{action_label} exited with code {proc.returncode}").strip()
+            kind = classify_bd_error(err_text)
+
+            if kind == "already_closed":
+                if allow_already_closed_on_retry and attempt > 0 and issue_id:
+                    try:
+                        chk = _run_bd_readonly(
+                            root,
+                            ["show", issue_id, "--json"],
+                            timeout=min(timeout, 15.0),
+                            sleep_fn=sleeper,
+                        )
+                        if chk.returncode == 0 and chk.stdout.strip():
+                            parsed = _extract_json(chk.stdout)
+                            raw_issue = _extract_single_issue_dict(parsed) if parsed is not None else None
+                            if raw_issue and str(raw_issue.get("status") or "").strip().lower() == "closed":
+                                recovery_actions.append("verified_already_closed_after_retry")
+                                return (proc, warnings, recovery_actions)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                raise RuntimeError(f"{action_label} failed: {err_text}")
+
+            if kind == "merge_conflict_1105":
+                layout = inspect_embeddeddolt_layout(root)
+                state = probe_bd_dolt_state(root, timeout=min(timeout, 15.0))
+                for w in state.get("warnings", []):
+                    if w not in warnings:
+                        warnings.append(w)
+                if attempt >= max_retries:
+                    raise RuntimeError(
+                        _format_bd_failure(action_label, root, err_text, layout=layout, state=state)
+                    )
+                if state["conflicts"] == 0 and state["merging"]:
+                    try:
+                        c_proc = subprocess.run(
+                            ["bd", "conflicts", "resolve", "--conclude"],
+                            cwd=str(root),
+                            capture_output=True,
+                            text=True,
+                            timeout=timeout,
+                            check=False,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        raise RuntimeError(
+                            _format_bd_failure(action_label, root, f"{err_text}; conclude failed: {exc}", layout=layout, state=state)
+                        ) from exc
+                    _add_warnings(c_proc.stdout, c_proc.stderr)
+                    if c_proc.returncode != 0:
+                        c_err = (c_proc.stderr or c_proc.stdout or f"exit {c_proc.returncode}").strip()
+                        raise RuntimeError(
+                            _format_bd_failure(action_label, root, f"{err_text}; conclude failed: {c_err}", layout=layout, state=state)
+                        )
+                    recovery_actions.append("auto_conclude_clean_merge")
+                    continue
+                if state["conflicts"] == 0 and state["has_uncommitted"]:
+                    try:
+                        d_proc = subprocess.run(
+                            ["bd", "dolt", "commit", "-m", "factory: commit pending beads working set"],
+                            cwd=str(root),
+                            capture_output=True,
+                            text=True,
+                            timeout=timeout,
+                            check=False,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        raise RuntimeError(
+                            _format_bd_failure(action_label, root, f"{err_text}; dolt commit failed: {exc}", layout=layout, state=state)
+                        ) from exc
+                    _add_warnings(d_proc.stdout, d_proc.stderr)
+                    d_combined = f"{d_proc.stderr or ''}\n{d_proc.stdout or ''}".lower()
+                    if d_proc.returncode != 0 and "nothing to commit" not in d_combined:
+                        d_err = (d_proc.stderr or d_proc.stdout or f"exit {d_proc.returncode}").strip()
+                        raise RuntimeError(
+                            _format_bd_failure(action_label, root, f"{err_text}; dolt commit failed: {d_err}", layout=layout, state=state)
+                        )
+                    recovery_actions.append("auto_commit_dirty_working_set")
+                    continue
+                if state["conflicts"] == 0:
+                    sleeper(0.25 if attempt == 0 else 0.75)
+                    recovery_actions.append("backoff_retry_1105")
+                    continue
+                if strategy in _VALID_CONFLICT_STRATEGIES:
+                    rec = recover_beads_dolt(
+                        root,
+                        conflict_strategy=strategy,
+                        quarantine_incomplete=False,
+                        timeout=timeout,
+                    )
+                    for w in rec.get("warnings", []):
+                        if w not in warnings:
+                            warnings.append(w)
+                    if not rec.get("ok"):
+                        raise RuntimeError(
+                            _format_bd_failure(
+                                action_label,
+                                root,
+                                f"{err_text}; conflict resolution failed: {rec.get('error')}",
+                                layout=layout,
+                                state=state,
+                            )
+                        )
+                    recovery_actions.append(f"resolved_conflicts_{strategy}")
+                    continue
+                raise RuntimeError(
+                    _format_bd_failure(action_label, root, err_text, layout=layout, state=state)
+                )
+
+            if kind == "lock_busy" and attempt < max_retries:
+                sleeper(0.25 if attempt == 0 else 0.75)
+                recovery_actions.append("backoff_retry_lock_busy")
+                continue
+
+            layout = inspect_embeddeddolt_layout(root)
+            if layout.get("incomplete_inactive_dirs") or layout.get("incomplete_active"):
+                raise RuntimeError(_format_bd_failure(action_label, root, err_text, layout=layout))
+            raise RuntimeError(f"{action_label} failed: {err_text}")
+
+        raise RuntimeError(f"{action_label} failed after {max_retries + 1} attempts")
+    finally:
+        lock_cm.__exit__(None, None, None)
+
+
+def _create_bead_with_meta(
     repo_root: str | Path,
     title: str,
     *,
@@ -1181,8 +2200,12 @@ def create_bead(
     acceptance: str = "",
     labels: Iterable[str] = (),
     actor: str | None = None,
-) -> BeadIssue:
-    """Create a new bead via `bd create --json` and return the created `BeadIssue`."""
+    timeout: float = 30.0,
+    conflict_strategy: str | None = None,
+    max_retries: int = 2,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> tuple[BeadIssue, list[str], list[str]]:
+    """Create a new bead via `bd create --json` and return `(BeadIssue, warnings, recovery_actions)`."""
     cmd: list[str] = ["bd"]
     if actor:
         cmd.extend(["--actor", actor])
@@ -1197,21 +2220,15 @@ def create_bead(
             cmd.extend(["-l", cleaned])
     cmd.append("--json")
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(f"bd create failed: {exc}") from exc
-
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or f"bd create exited with code {proc.returncode}").strip()
-        raise RuntimeError(err)
+    proc, warnings, recovery_actions = _run_bd_mutation(
+        repo_root,
+        cmd,
+        action_label="bd create",
+        conflict_strategy=conflict_strategy,
+        timeout=timeout,
+        max_retries=max_retries,
+        sleep_fn=sleep_fn,
+    )
 
     parsed = _extract_json(proc.stdout)
     if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
@@ -1221,7 +2238,7 @@ def create_bead(
         err = (proc.stderr or proc.stdout or "bd create did not return a JSON object with id").strip()
         raise RuntimeError(err)
 
-    return _issue_from_dict(
+    issue = _issue_from_dict(
         parsed,
         default_title=title,
         default_status="open",
@@ -1229,6 +2246,40 @@ def create_bead(
         default_description=description,
         default_issue_type=issue_type,
     )
+    return (issue, warnings, recovery_actions)
+
+
+def create_bead(
+    repo_root: str | Path,
+    title: str,
+    *,
+    description: str = "",
+    priority: int = 2,
+    issue_type: str = "task",
+    acceptance: str = "",
+    labels: Iterable[str] = (),
+    actor: str | None = None,
+    timeout: float = 30.0,
+    conflict_strategy: str | None = None,
+    max_retries: int = 2,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> BeadIssue:
+    """Create a new bead via `bd create --json` and return the created `BeadIssue`."""
+    issue, _warnings, _recovery = _create_bead_with_meta(
+        repo_root,
+        title,
+        description=description,
+        priority=priority,
+        issue_type=issue_type,
+        acceptance=acceptance,
+        labels=labels,
+        actor=actor,
+        timeout=timeout,
+        conflict_strategy=conflict_strategy,
+        max_retries=max_retries,
+        sleep_fn=sleep_fn,
+    )
+    return issue
 
 
 def pick_item(
@@ -1417,41 +2468,53 @@ def sync_local_repo_dolt(
     if push:
         steps.append(("push", push_cmd))
 
-    for action_name, cmd in steps:
-        try:
-            proc = runner(
-                cmd,
-                cwd=repo_path,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            err = str(exc)
-            actions.append({"action": action_name, "cmd": cmd, "ok": False, "error": err})
-            return {
-                "repo": repo_name,
-                "repo_path": repo_path,
-                "ok": False,
-                "status": "error",
-                "remotes": remotes,
-                "actions": actions,
-                "error": err,
-            }
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or f"bd dolt {action_name} exited with code {proc.returncode}").strip()
-            actions.append({"action": action_name, "cmd": cmd, "ok": False, "error": err})
-            return {
-                "repo": repo_name,
-                "repo_path": repo_path,
-                "ok": False,
-                "status": "error",
-                "remotes": remotes,
-                "actions": actions,
-                "error": err,
-            }
-        actions.append({"action": action_name, "cmd": cmd, "ok": True})
+    try:
+        with _repo_bd_lock(resolved, timeout=timeout):
+            for action_name, cmd in steps:
+                try:
+                    proc = runner(
+                        cmd,
+                        cwd=repo_path,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    err = str(exc)
+                    actions.append({"action": action_name, "cmd": cmd, "ok": False, "error": err})
+                    return {
+                        "repo": repo_name,
+                        "repo_path": repo_path,
+                        "ok": False,
+                        "status": "error",
+                        "remotes": remotes,
+                        "actions": actions,
+                        "error": err,
+                    }
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or f"bd dolt {action_name} exited with code {proc.returncode}").strip()
+                    actions.append({"action": action_name, "cmd": cmd, "ok": False, "error": err})
+                    return {
+                        "repo": repo_name,
+                        "repo_path": repo_path,
+                        "ok": False,
+                        "status": "error",
+                        "remotes": remotes,
+                        "actions": actions,
+                        "error": err,
+                    }
+                actions.append({"action": action_name, "cmd": cmd, "ok": True})
+    except OSError as exc:
+        return {
+            "repo": repo_name,
+            "repo_path": repo_path,
+            "ok": False,
+            "status": "error",
+            "remotes": remotes,
+            "actions": actions,
+            "error": str(exc),
+        }
 
     return {
         "repo": repo_name,
@@ -1532,17 +2595,18 @@ def sync_local_beads_repos(
     }
 
 
-def _best_effort_bd_dolt_push(repo_path: Path, *, timeout: float = 15.0) -> bool:
+def _best_effort_bd_dolt_push(repo_path: Path, *, timeout: float = 30.0) -> bool:
     try:
-        proc = subprocess.run(
-            ["bd", "dolt", "push"],
-            cwd=str(repo_path),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        return proc.returncode == 0
+        with _repo_bd_lock(repo_path, timeout=timeout):
+            proc = subprocess.run(
+                ["bd", "dolt", "push", "--no-adopt"],
+                cwd=str(repo_path),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            return proc.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -1554,7 +2618,8 @@ def inspect_bead_context(
     grep_term: str = "",
     path_filter: str = "",
     git_log_limit: int = 15,
-    timeout: float = 15.0,
+    timeout: float = 30.0,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     """Read-only inspection bundle for proactive subagents verifying a bead against repo reality."""
     root = Path(repo_path).expanduser().resolve()
@@ -1563,25 +2628,35 @@ def inspect_bead_context(
 
     bead_raw: dict[str, Any] = {}
     bead_error = ""
+    bead_error_kind = ""
+    bead_warnings: list[str] = []
+    timed_out = False
     try:
-        proc = subprocess.run(
-            ["bd", "show", issue_id, "--json"],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
+        proc = _run_bd_readonly(
+            root,
+            ["show", issue_id, "--json"],
             timeout=timeout,
-            check=False,
+            max_lock_retries=1,
+            sleep_fn=sleep_fn,
         )
+        bead_warnings = extract_bd_warnings(proc.stdout, proc.stderr)
         if proc.returncode == 0 and proc.stdout.strip():
-            parsed = json.loads(proc.stdout)
-            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
-                bead_raw = parsed[0]
-            elif isinstance(parsed, dict):
-                bead_raw = parsed
+            parsed = _extract_json(proc.stdout)
+            extracted = _extract_single_issue_dict(parsed) if parsed is not None else None
+            if extracted is not None:
+                bead_raw = extracted
+            else:
+                bead_error = f"issue {issue_id} not found or malformed JSON from bd show"
         else:
             bead_error = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
         bead_error = str(exc)
+    except (OSError, ValueError) as exc:
+        bead_error = str(exc)
+
+    if bead_error:
+        bead_error_kind = classify_bd_error(bead_error, timed_out=timed_out)
 
     recent_commits: list[str] = []
     path_commits: list[str] = []
@@ -1625,23 +2700,22 @@ def inspect_bead_context(
 
     similar_open: list[dict[str, Any]] = []
     target_title = str(bead_raw.get("title") or "").strip().lower()
-    target_tokens = {tok for tok in target_title.replace("/", " ").replace(":", " ").replace("(", " ").replace(")", " ").split() if len(tok) >= 4}
-    open_issues, _err = list_open_beads(root)
-    for other in open_issues:
-        if other.id == issue_id:
-            continue
-        other_title = other.title.strip().lower()
-        if not target_title:
-            continue
-        if other_title == target_title:
-            similar_open.append({"id": other.id, "title": other.title, "priority": other.priority, "exact_title": True})
-            continue
-        if target_tokens:
-            other_tokens = {tok for tok in other_title.replace("/", " ").replace(":", " ").replace("(", " ").replace(")", " ").split() if len(tok) >= 4}
-            overlap = len(target_tokens & other_tokens)
-            if overlap >= max(3, int(len(target_tokens) * 0.6)):
-                similar_open.append({"id": other.id, "title": other.title, "priority": other.priority, "exact_title": False})
-    similar_open = similar_open[:10]
+    if target_title:
+        target_tokens = {tok for tok in target_title.replace("/", " ").replace(":", " ").replace("(", " ").replace(")", " ").split() if len(tok) >= 4}
+        open_issues, _err = list_open_beads(root, timeout=timeout)
+        for other in open_issues:
+            if other.id == issue_id:
+                continue
+            other_title = other.title.strip().lower()
+            if other_title == target_title:
+                similar_open.append({"id": other.id, "title": other.title, "priority": other.priority, "exact_title": True})
+                continue
+            if target_tokens:
+                other_tokens = {tok for tok in other_title.replace("/", " ").replace(":", " ").replace("(", " ").replace(")", " ").split() if len(tok) >= 4}
+                overlap = len(target_tokens & other_tokens)
+                if overlap >= max(3, int(len(target_tokens) * 0.6)):
+                    similar_open.append({"id": other.id, "title": other.title, "priority": other.priority, "exact_title": False})
+        similar_open = similar_open[:10]
 
     grep_matches: list[str] = []
     if grep_term.strip():
@@ -1661,12 +2735,17 @@ def inspect_bead_context(
         except (OSError, subprocess.TimeoutExpired):
             pass
 
+    dolt_diagnostics = inspect_embeddeddolt_layout(root)
+
     return {
         "repo": root.name,
         "repo_path": str(root),
         "issue_id": issue_id,
         "bead": bead_raw,
         "bead_error": bead_error,
+        "bead_error_kind": bead_error_kind,
+        "bead_warnings": bead_warnings,
+        "dolt_diagnostics": dolt_diagnostics,
         "git_branch": git_branch,
         "recent_commits": recent_commits,
         "path_filter": cleaned_path,
@@ -1683,26 +2762,30 @@ def close_bead(
     *,
     reason: str,
     push_dolt: bool = True,
-    timeout: float = 15.0,
+    timeout: float = 30.0,
+    conflict_strategy: str | None = None,
+    max_retries: int = 2,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
-    """Close a bead with an explicit verified reason and best-effort Dolt push."""
+    """Close a bead with an explicit verified reason, Error 1105 recovery, and best-effort Dolt push."""
     root = Path(repo_path).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"Repository path not found: {root}")
     cleaned_reason = (reason or "").strip()
     if not cleaned_reason:
         raise ValueError("close_bead requires a non-empty --reason")
-    proc = subprocess.run(
+    _proc, warnings, recovery_actions = _run_bd_mutation(
+        root,
         ["bd", "close", issue_id, "--reason", cleaned_reason],
-        cwd=str(root),
-        capture_output=True,
-        text=True,
+        action_label=f"bd close {issue_id}",
+        issue_id=issue_id,
+        conflict_strategy=conflict_strategy,
         timeout=timeout,
-        check=False,
+        max_retries=max_retries,
+        sleep_fn=sleep_fn,
+        allow_already_closed_on_retry=True,
     )
-    if proc.returncode != 0:
-        raise RuntimeError(f"bd close {issue_id} failed: {(proc.stderr or proc.stdout).strip()}")
-    dolt_pushed = _best_effort_bd_dolt_push(root) if push_dolt else False
+    dolt_pushed = _best_effort_bd_dolt_push(root, timeout=timeout) if push_dolt else False
     return {
         "ok": True,
         "repo": root.name,
@@ -1710,6 +2793,8 @@ def close_bead(
         "issue_id": issue_id,
         "reason": cleaned_reason,
         "dolt_pushed": dolt_pushed,
+        "warnings": warnings,
+        "recovery_actions": recovery_actions,
     }
 
 
@@ -1720,45 +2805,60 @@ def label_bead(
     add: Sequence[str] = (),
     remove: Sequence[str] = (),
     push_dolt: bool = True,
-    timeout: float = 15.0,
+    timeout: float = 30.0,
+    conflict_strategy: str | None = None,
+    max_retries: int = 2,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
-    """Add or remove labels on a bead and best-effort push Dolt state."""
+    """Add or remove labels on a bead under lock and best-effort push Dolt state."""
     root = Path(repo_path).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"Repository path not found: {root}")
+    _validate_conflict_strategy(conflict_strategy)
     added: list[str] = []
     removed: list[str] = []
+    warnings: list[str] = []
+    recovery_actions: list[str] = []
+
+    def _merge_meta(w_list: list[str], r_list: list[str]) -> None:
+        for w in w_list:
+            if w not in warnings:
+                warnings.append(w)
+        recovery_actions.extend(r_list)
+
     for raw_lbl in add:
         lbl = str(raw_lbl or "").strip()
         if not lbl:
             continue
-        proc = subprocess.run(
+        _proc, w_list, r_list = _run_bd_mutation(
+            root,
             ["bd", "label", "add", issue_id, lbl],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
+            action_label=f"bd label add {issue_id} {lbl}",
+            issue_id=issue_id,
+            conflict_strategy=conflict_strategy,
             timeout=timeout,
-            check=False,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
         )
-        if proc.returncode != 0:
-            raise RuntimeError(f"bd label add {issue_id} {lbl} failed: {(proc.stderr or proc.stdout).strip()}")
+        _merge_meta(w_list, r_list)
         added.append(lbl)
     for raw_lbl in remove:
         lbl = str(raw_lbl or "").strip()
         if not lbl:
             continue
-        proc = subprocess.run(
+        _proc, w_list, r_list = _run_bd_mutation(
+            root,
             ["bd", "label", "remove", issue_id, lbl],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
+            action_label=f"bd label remove {issue_id} {lbl}",
+            issue_id=issue_id,
+            conflict_strategy=conflict_strategy,
             timeout=timeout,
-            check=False,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
         )
-        if proc.returncode != 0:
-            raise RuntimeError(f"bd label remove {issue_id} {lbl} failed: {(proc.stderr or proc.stdout).strip()}")
+        _merge_meta(w_list, r_list)
         removed.append(lbl)
-    dolt_pushed = _best_effort_bd_dolt_push(root) if (push_dolt and (added or removed)) else False
+    dolt_pushed = _best_effort_bd_dolt_push(root, timeout=timeout) if (push_dolt and (added or removed)) else False
     return {
         "ok": True,
         "repo": root.name,
@@ -1767,6 +2867,8 @@ def label_bead(
         "added": added,
         "removed": removed,
         "dolt_pushed": dolt_pushed,
+        "warnings": warnings,
+        "recovery_actions": recovery_actions,
     }
 
 
@@ -1779,8 +2881,12 @@ def file_bead(
     issue_type: str = "bug",
     labels: Iterable[str] = (),
     push_dolt: bool = True,
+    timeout: float = 30.0,
+    conflict_strategy: str | None = None,
+    max_retries: int = 2,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
-    """Create a bead via `create_bead` with best-effort Dolt push."""
+    """Create a bead via `create_bead` with Error 1105 recovery and best-effort Dolt push."""
     root = Path(repo_path).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"Repository path not found: {root}")
@@ -1788,15 +2894,19 @@ def file_bead(
     if not cleaned_title:
         raise ValueError("file_bead requires a non-empty --title")
     cleaned_labels = [str(lbl or "").strip() for lbl in labels if str(lbl or "").strip()]
-    created = create_bead(
+    created, warnings, recovery_actions = _create_bead_with_meta(
         root,
         cleaned_title,
         description=description,
         priority=int(priority),
         issue_type=(issue_type or "bug").strip() or "bug",
         labels=cleaned_labels,
+        timeout=timeout,
+        conflict_strategy=conflict_strategy,
+        max_retries=max_retries,
+        sleep_fn=sleep_fn,
     )
-    dolt_pushed = _best_effort_bd_dolt_push(root) if push_dolt else False
+    dolt_pushed = _best_effort_bd_dolt_push(root, timeout=timeout) if push_dolt else False
     return {
         "ok": True,
         "repo": root.name,
@@ -1808,6 +2918,8 @@ def file_bead(
         "issue_type": created.issue_type,
         "labels": cleaned_labels,
         "dolt_pushed": dolt_pushed,
+        "warnings": warnings,
+        "recovery_actions": recovery_actions,
     }
 
 

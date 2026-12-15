@@ -58,6 +58,7 @@ from lib.beads import (  # noqa: E402
     close_bead,
     collect_local_beads,
     create_bead,
+    diagnose_beads_dolt,
     discover_local_bead_repos,
     file_bead,
     get_bead_detail,
@@ -66,6 +67,7 @@ from lib.beads import (  # noqa: E402
     list_beads,
     parse_iso_timestamp,
     pick_item,
+    recover_beads_dolt,
     render_beads_board,
 )
 from lib.capabilities import (  # noqa: E402
@@ -3478,6 +3480,7 @@ def cmd_proactive(args: argparse.Namespace) -> int:
 def cmd_bead(args: argparse.Namespace) -> int:
     action = args.bead_cmd
     repo_path = Path(args.repo).expanduser().resolve()
+    raw_timeout = getattr(args, "timeout", None)
     if action == "inspect":
         ctx = inspect_bead_context(
             repo_path,
@@ -3485,6 +3488,7 @@ def cmd_bead(args: argparse.Namespace) -> int:
             grep_term=getattr(args, "grep", "") or "",
             path_filter=getattr(args, "path", "") or "",
             git_log_limit=int(getattr(args, "commits", 15) or 15),
+            timeout=float(raw_timeout) if raw_timeout is not None else 30.0,
         )
         ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
         active_lanes = [
@@ -3501,6 +3505,8 @@ def cmd_bead(args: argparse.Namespace) -> int:
             args.issue_id,
             reason=args.reason,
             push_dolt=not bool(getattr(args, "no_push", False)),
+            timeout=float(raw_timeout) if raw_timeout is not None else 30.0,
+            conflict_strategy=getattr(args, "conflict_strategy", None),
         )
         try:
             ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
@@ -3529,6 +3535,8 @@ def cmd_bead(args: argparse.Namespace) -> int:
             issue_type=getattr(args, "type", "bug") or "bug",
             labels=args.label or (),
             push_dolt=not bool(getattr(args, "no_push", False)),
+            timeout=float(raw_timeout) if raw_timeout is not None else 30.0,
+            conflict_strategy=getattr(args, "conflict_strategy", None),
         )
         print(json.dumps(res, indent=2))
         return 0
@@ -3539,9 +3547,29 @@ def cmd_bead(args: argparse.Namespace) -> int:
             add=args.add or (),
             remove=args.remove or (),
             push_dolt=not bool(getattr(args, "no_push", False)),
+            timeout=float(raw_timeout) if raw_timeout is not None else 30.0,
+            conflict_strategy=getattr(args, "conflict_strategy", None),
         )
         print(json.dumps(res, indent=2))
         return 0
+    if action == "doctor":
+        res = diagnose_beads_dolt(
+            repo_path,
+            timeout=float(raw_timeout) if raw_timeout is not None else 15.0,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("status") in ("healthy", "warning") else 1
+    if action == "repair":
+        res = recover_beads_dolt(
+            repo_path,
+            conflict_strategy=getattr(args, "resolve_conflicts", None),
+            quarantine_incomplete=bool(getattr(args, "quarantine_incomplete", False)),
+            commit_dirty=not bool(getattr(args, "no_commit_dirty", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            timeout=float(raw_timeout) if raw_timeout is not None else 30.0,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
     raise RuntimeError(f"Unknown bead subcommand: {action}")
 
 
@@ -5450,7 +5478,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_tr_clr.add_argument("--issue", required=True)
     p_pr_tr_clr.set_defaults(func=cmd_proactive)
 
-    p_bd = sub.add_parser("bead", help="Inspect, label, or close Beads issues (supports --on <machine>)")
+    p_bd = sub.add_parser("bead", help="Inspect, label, close, or diagnose Beads issues (supports --on <machine>)")
     bd_sub = p_bd.add_subparsers(dest="bead_cmd", required=True)
     p_bd_ins = bd_sub.add_parser("inspect", help="Read-only inspection of a bead plus recent git log and duplicate check")
     p_bd_ins.add_argument("--repo", required=True, help="Local repository path")
@@ -5458,6 +5486,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bd_ins.add_argument("--grep", default="", help="Optional grep pattern inside the repo")
     p_bd_ins.add_argument("--path", default="", help="Optional relative subdir/file path for scoped git log and listing")
     p_bd_ins.add_argument("--commits", type=int, default=15, help="Recent commit count")
+    p_bd_ins.add_argument("--timeout", type=float, default=30.0, help="bd show/list timeout in seconds")
     p_bd_ins.add_argument("--json", action="store_true", default=True)
     p_bd_ins.set_defaults(func=cmd_bead)
     p_bd_cls = bd_sub.add_parser("close", help="Close a verified stale/duplicate/completed bead")
@@ -5465,6 +5494,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bd_cls.add_argument("issue_id", help="Bead issue ID")
     p_bd_cls.add_argument("--reason", required=True, help="Verified closure reason with evidence")
     p_bd_cls.add_argument("--no-push", action="store_true", help="Skip best-effort bd dolt push")
+    p_bd_cls.add_argument("--timeout", type=float, default=30.0, help="bd close timeout in seconds")
+    p_bd_cls.add_argument("--conflict-strategy", choices=("ours", "theirs"), default=None, help="Explicit Dolt conflict resolution strategy if live conflicts block write")
     p_bd_cls.set_defaults(func=cmd_bead)
     p_bd_lbl = bd_sub.add_parser("label", help="Add or remove labels on a bead")
     p_bd_lbl.add_argument("--repo", required=True, help="Local repository path")
@@ -5472,6 +5503,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bd_lbl.add_argument("--add", action="append", default=None, help="Label to add (repeatable)")
     p_bd_lbl.add_argument("--remove", action="append", default=None, help="Label to remove (repeatable)")
     p_bd_lbl.add_argument("--no-push", action="store_true", help="Skip best-effort bd dolt push")
+    p_bd_lbl.add_argument("--timeout", type=float, default=30.0, help="bd label timeout in seconds")
+    p_bd_lbl.add_argument("--conflict-strategy", choices=("ours", "theirs"), default=None, help="Explicit Dolt conflict resolution strategy if live conflicts block write")
     p_bd_lbl.set_defaults(func=cmd_bead)
     p_bd_crt = bd_sub.add_parser("create", help="Create a new Beads issue")
     p_bd_crt.add_argument("--repo", required=True, help="Local repository path")
@@ -5481,7 +5514,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_bd_crt.add_argument("--type", choices=("bug", "task"), default="bug", help="Issue type")
     p_bd_crt.add_argument("--label", action="append", default=None, help="Label to add (repeatable)")
     p_bd_crt.add_argument("--no-push", action="store_true", help="Skip best-effort bd dolt push")
+    p_bd_crt.add_argument("--timeout", type=float, default=30.0, help="bd create timeout in seconds")
+    p_bd_crt.add_argument("--conflict-strategy", choices=("ours", "theirs"), default=None, help="Explicit Dolt conflict resolution strategy if live conflicts block write")
     p_bd_crt.set_defaults(func=cmd_bead)
+    p_bd_doc = bd_sub.add_parser("doctor", help="Diagnose .beads/embeddeddolt layout and live Dolt conflict/working-set state")
+    p_bd_doc.add_argument("--repo", required=True, help="Local repository path")
+    p_bd_doc.add_argument("--timeout", type=float, default=15.0, help="bd probe timeout in seconds")
+    p_bd_doc.add_argument("--json", action="store_true", default=True)
+    p_bd_doc.set_defaults(func=cmd_bead)
+    p_bd_rep = bd_sub.add_parser("repair", help="Safely repair embedded Dolt merge/dirty/incomplete-sibling state")
+    p_bd_rep.add_argument("--repo", required=True, help="Local repository path")
+    p_bd_rep.add_argument("--resolve-conflicts", choices=("ours", "theirs"), default=None, help="Explicitly resolve live Dolt conflicts using ours or theirs")
+    p_bd_rep.add_argument("--quarantine-incomplete", action="store_true", help="Move incomplete inactive sibling directories under .beads/.quarantine/")
+    p_bd_rep.add_argument("--no-commit-dirty", action="store_true", help="Skip committing uncommitted Dolt working set changes")
+    p_bd_rep.add_argument("--dry-run", action="store_true", help="Report planned recovery actions without modifying files or Dolt state")
+    p_bd_rep.add_argument("--timeout", type=float, default=30.0, help="bd recovery timeout in seconds")
+    p_bd_rep.add_argument("--json", action="store_true", default=True)
+    p_bd_rep.set_defaults(func=cmd_bead)
 
     p_kw = sub.add_parser("kube-watch", help="Watch Kubernetes alerts, CVE triage levers, and Forgejo Renovate PRs")
     kw_sub = p_kw.add_subparsers(dest="kube_watch_cmd", required=True)
