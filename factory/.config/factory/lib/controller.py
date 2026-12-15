@@ -60,6 +60,7 @@ from .dashboard import (
     summarize_lane_statuses,
 )
 from .experiments import assign_experiments, load_experiments_config, resolve_prompt_path
+from .flash_bumps import try_flash_version_bump_fast_path
 from .fleet import (
     DEFAULT_MAX_LANES,
     FleetConfig,
@@ -131,6 +132,7 @@ from .kube_watch import (
     KubeWatcher,
     load_kube_watch_config,
 )
+from .llm_router import FlashRouter
 from .osc7577 import (
     agy_conversation_exists,
     build_agy_resume_args,
@@ -1087,6 +1089,7 @@ class FactoryController:
         proactive_config: ProactiveConfig | None = None,
         kube_watch_config: KubeWatchConfig | None = None,
         kube_watcher: KubeWatcher | None = None,
+        flash_router: FlashRouter | None = None,
     ) -> None:
         self.ledger = ledger or FactoryLedger()
         self.herdr = herdr or HerdrClient(dry_run=dry_run)
@@ -1095,6 +1098,8 @@ class FactoryController:
         self.prompts_dir = prompts_dir or PROMPTS_DIR
         self.dry_run = dry_run
         self.cleanup_auditor = cleanup_auditor or run_cleanup_audit
+        self._explicit_flash_router = flash_router
+        self._lazy_flash_router: FlashRouter | None = None
         self.experiments_config_path = experiments_config_path
         self.agy_brain_dir = agy_brain_dir
         self.ci_log_collector = ci_log_collector
@@ -1115,6 +1120,7 @@ class FactoryController:
         self.kube_watcher = kube_watcher or KubeWatcher(
             self.ledger,
             jev_router=self.jev,
+            flash_router=flash_router,
             notify_human_fn=self._notify_kube_escalation,
         )
         self.releases = release_watcher or ReleaseWatcher(
@@ -2685,6 +2691,28 @@ class FactoryController:
             persisted = False
         return bool(repaired or persisted)
 
+    def flash_bump(
+        self,
+        repo_path: str | Path,
+        issue_id: str,
+        *,
+        title: str = "",
+        description: str = "",
+        allow_blocking_ci: bool = True,
+    ) -> dict[str, Any]:
+        """Attempt a DeepSeek Flash fast-path for a Renovate PR or bounded pin-bump Bead."""
+        res = try_flash_version_bump_fast_path(
+            repo_path,
+            issue_id,
+            ledger=self.ledger,
+            flash_router=self._get_flash_router(),
+            title=title,
+            description=description,
+            allow_blocking_ci=allow_blocking_ci,
+            track_release_fn=self.releases.track_release,
+        )
+        return res.to_dict()
+
     def tick_proactive(self, *, force: bool = False, dry_run: bool = False) -> dict[str, Any]:
         """Run one bounded proactive evaluation + execution tick (works standalone or Master HQ)."""
         self._refresh_fleet_config()
@@ -2878,12 +2906,32 @@ class FactoryController:
             )
             return dict(res.decision)
 
+        def _fast_path(cand: Any) -> dict[str, Any] | None:
+            canon_repo = canonical_repo_name(cand.repo, cand.repo_path, cand.machine)
+            local_repo = (
+                cand.repo_path
+                if not (cand.machine or "").strip()
+                else local_issue_paths.get((canon_repo, cand.issue_id))
+            )
+            if not local_repo or not Path(local_repo).expanduser().is_dir():
+                return None
+            return try_flash_version_bump_fast_path(
+                local_repo,
+                cand.issue_id,
+                ledger=self.ledger,
+                flash_router=self._get_flash_router(),
+                title=cand.title,
+                allow_blocking_ci=False,
+                track_release_fn=self.releases.track_release,
+            ).to_dict()
+
         exec_res = execute_proactive_plan(
             plan,
             ledger=self.ledger,
             spawn_local_fn=_spawn_local,
             notify_agent_fn=_notify_proactive,
             subagent_tier_fn=_subagent_tier,
+            fast_path_fn=_fast_path if (cfg.flash_fast_path and not dry_run and not self.dry_run) else None,
             dry_run=dry_run or self.dry_run,
         )
         if reconcile_res.get("escalated"):
@@ -5854,6 +5902,19 @@ class FactoryController:
                 return True
         return False
 
+    def _get_flash_router(self) -> FlashRouter | None:
+        if self._explicit_flash_router is not None:
+            return self._explicit_flash_router
+        if self.dry_run:
+            return None
+        if self._lazy_flash_router is None:
+            self._lazy_flash_router = FlashRouter(ledger=self.ledger)
+        return self._lazy_flash_router
+
+    def _cleanup_use_flash_enabled(self) -> bool:
+        raw = os.environ.get("FACTORY_CLEANUP_USE_FLASH", "1").strip().lower()
+        return raw not in ("0", "false", "no", "off")
+
     def _process_done_cleanup(self, lane: LaneRecord) -> LaneRecord:
         if lane.stage != "done" or lane.status != "DONE":
             return lane
@@ -6144,29 +6205,39 @@ class FactoryController:
             )
             return self.ledger.get_lane(lane.lane_id) or lane
 
-        audit = self.cleanup_auditor(
-            wt,
-            summary={
-                "lane_id": lane.lane_id,
-                "issue_id": lane.issue_id,
-                "delivery_mode": lane.delivery_mode,
-                "head_sha": head_sha,
-                "delivered_commit_ancestor_of_origin_base": delivered_on_remote,
-                "worktree_head_ancestor_of_origin_base": head_on_remote,
-                "head_contained_on_remote": head_contained,
-                "squash_delivered": squash_delivered,
-                "hq_approved": hq_approved,
-                "bead_closed": bead_closed,
-                "delivery": delivery,
-                "closeout": closeout,
-                "dirty_files": dirty_files,
-                "wiki_lock_held_by_lane": wiki_held_by_lane,
-            },
-            model=MODEL_ORCHESTRATOR,
-            effort="high",
-            dry_run=self.dry_run,
-        )
-        if not self.dry_run and isinstance(audit, Mapping) and isinstance(audit.get("usage"), Mapping):
+        cleanup_summary = {
+            "lane_id": lane.lane_id,
+            "issue_id": lane.issue_id,
+            "delivery_mode": lane.delivery_mode,
+            "head_sha": head_sha,
+            "delivered_commit_ancestor_of_origin_base": delivered_on_remote,
+            "worktree_head_ancestor_of_origin_base": head_on_remote,
+            "head_contained_on_remote": head_contained,
+            "squash_delivered": squash_delivered,
+            "hq_approved": hq_approved,
+            "bead_closed": bead_closed,
+            "delivery": delivery,
+            "closeout": closeout,
+            "dirty_files": dirty_files,
+            "wiki_lock_held_by_lane": wiki_held_by_lane,
+        }
+        cleanup_kwargs: dict[str, Any] = {
+            "summary": cleanup_summary,
+            "model": MODEL_ORCHESTRATOR,
+            "effort": "high",
+            "dry_run": self.dry_run,
+        }
+        if self.cleanup_auditor is run_cleanup_audit and self._cleanup_use_flash_enabled():
+            cleanup_kwargs["flash_router"] = self._get_flash_router()
+        audit = self.cleanup_auditor(wt, **cleanup_kwargs)
+        if (
+            not self.dry_run
+            and isinstance(audit, Mapping)
+            and isinstance(audit.get("usage"), Mapping)
+            and not audit.get("usage_recorded")
+        ):
+            audit_runtime = str(audit.get("runtime") or "agy")
+            audit_source = "opencode_api" if audit_runtime != "agy" else "agy_stream_json"
             self._record_cold_audit_token_usage(
                 lane.lane_id,
                 role="cleanup",
@@ -6174,6 +6245,8 @@ class FactoryController:
                 session_id=str(audit.get("conversation_id") or f"cleanup:{head_sha[:12]}:{prev_retries}"),
                 usage=audit["usage"],
                 api_calls=int(audit.get("api_calls") or 1),
+                runtime=audit_runtime,
+                source=audit_source,
             )
         verdict = str(audit.get("verdict") or "HOLD").upper()
         reason = str(audit.get("reason") or "hydrogen_cleanup_hold")
@@ -6320,11 +6393,13 @@ class FactoryController:
         session_id: str,
         usage: Mapping[str, Any],
         api_calls: int,
+        runtime: str = "agy",
+        source: str = "agy_stream_json",
     ) -> None:
         self.ledger.upsert_token_usage(
             lane_id=lane_id,
             scope="cold_audit",
-            runtime="agy",
+            runtime=runtime,
             role=role,
             model=model,
             session_id=session_id,
@@ -6336,7 +6411,7 @@ class FactoryController:
             reasoning_tokens=int(usage.get("reasoning_tokens") or 0),
             api_calls=max(1, int(api_calls or 1)),
             cost_usd=None,
-            source="agy_stream_json",
+            source=source,
         )
 
     def _submit_candidate_for_review(

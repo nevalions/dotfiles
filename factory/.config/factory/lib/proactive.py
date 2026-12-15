@@ -106,6 +106,7 @@ class ProactiveConfig:
     auto_spawn_work: bool = False
     auto_spawn_work_max_priority: int = 2
     max_held_lanes: int | None = None
+    flash_fast_path: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -138,6 +139,7 @@ class ProactiveConfig:
             "auto_spawn_work": self.auto_spawn_work,
             "auto_spawn_work_max_priority": self.auto_spawn_work_max_priority,
             "max_held_lanes": self.max_held_lanes,
+            "flash_fast_path": self.flash_fast_path,
         }
 
 
@@ -469,6 +471,12 @@ def load_proactive_config(
             max_held_lanes = max(0, int(raw_held))
         except (TypeError, ValueError):
             max_held_lanes = None
+    flash_fast_path = bool(data.get("flash_fast_path", True))
+    env_flash = active_env.get("FACTORY_PROACTIVE_FLASH_FAST_PATH", "").strip().lower()
+    if env_flash in ("1", "true", "yes", "on"):
+        flash_fast_path = True
+    elif env_flash in ("0", "false", "no", "off"):
+        flash_fast_path = False
 
     return ProactiveConfig(
         enabled=enabled,
@@ -500,6 +508,7 @@ def load_proactive_config(
         auto_spawn_work=auto_spawn_work,
         auto_spawn_work_max_priority=auto_spawn_work_max_priority,
         max_held_lanes=max_held_lanes,
+        flash_fast_path=flash_fast_path,
     )
 
 
@@ -2436,6 +2445,7 @@ def execute_proactive_plan(
     spawn_remote_fn: Callable[[str, str, str], dict[str, Any]] | None = None,
     notify_agent_fn: Callable[[str], bool | Mapping[str, Any]] | None = None,
     subagent_tier_fn: Callable[[ProactiveCandidate], Mapping[str, Any]] | None = None,
+    fast_path_fn: Callable[[ProactiveCandidate], Mapping[str, Any] | None] | None = None,
     dry_run: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
@@ -2447,16 +2457,57 @@ def execute_proactive_plan(
             "execution_mode": plan.execution_mode,
             "online_workers": list(plan.online_workers),
             "spawned": [],
+            "fast_pathed": [],
             "proposed": [],
         }
 
     ref_now = time.time() if now is None else float(now)
     spawned: list[dict[str, Any]] = []
+    fast_pathed: list[dict[str, Any]] = []
     errors: list[str] = []
 
     for cand in plan.spawn_actions:
         remote_machine, raw_path = split_machine_key(cand.repo_path)
         target_machine = cand.machine or remote_machine
+        if not dry_run and fast_path_fn is not None:
+            try:
+                fp_res = fast_path_fn(cand)
+            except Exception as exc:
+                fp_res = {"handled": False, "reason": f"fast_path_error:{type(exc).__name__}"}
+            if isinstance(fp_res, Mapping) and fp_res.get("handled"):
+                fp_dict = dict(fp_res)
+                ledger.record_event(
+                    "proactive_flash_fast_path",
+                    {
+                        "dedupe_key": cand.dedupe_key(),
+                        "issue_id": cand.issue_id,
+                        "repo": cand.repo,
+                        "machine": target_machine or "local",
+                        "execution_mode": plan.execution_mode,
+                        "result": fp_dict,
+                    },
+                )
+                ledger.resolve_proactive_proposals(
+                    dedupe_key=cand.dedupe_key(),
+                    status="delivered",
+                    now=ref_now,
+                )
+                ledger.resolve_alerts(
+                    dedupe_key=cand.dedupe_key(),
+                    issue_id=cand.issue_id,
+                    repo=cand.repo,
+                    resolved_by="flash_fast_path",
+                    now=ref_now,
+                )
+                fast_pathed.append(
+                    {
+                        "issue_id": cand.issue_id,
+                        "repo": cand.repo,
+                        "machine": target_machine or "local",
+                        "result": fp_dict,
+                    }
+                )
+                continue
         if dry_run:
             spawned.append({"issue_id": cand.issue_id, "repo": cand.repo, "machine": target_machine or "local", "dry_run": True})
             continue
@@ -2691,6 +2742,7 @@ def execute_proactive_plan(
         "active_lanes": plan.active_lanes,
         "available_slots": plan.available_slots,
         "spawned": spawned,
+        "fast_pathed": fast_pathed,
         "proposed": proposed,
         "release_alerts": list(plan.release_alerts),
         "errors": errors,

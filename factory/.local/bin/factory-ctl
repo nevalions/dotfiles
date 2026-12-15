@@ -494,6 +494,24 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_flash_bump(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    repo_arg, issue = _resolve_repo_and_issue(args)
+    if not issue:
+        raise ValueError("flash-bump requires a Bead issue ID")
+    policy = resolve_repo_policy(repo_arg)
+    res = ctl.flash_bump(
+        Path(policy.repo_root),
+        issue,
+        allow_blocking_ci=bool(getattr(args, "allow_blocking_ci", False)),
+    )
+    if not res.get("handled") and getattr(args, "fallback_spawn", False):
+        lane = ctl.spawn(Path(policy.repo_root), issue, focus=False)
+        res = {"flash_fast_path": res, "fallback_spawned": lane.to_dict()}
+    print(json.dumps(res, indent=2))
+    return 0 if (res.get("handled") or res.get("fallback_spawned")) else 2
+
+
 def cmd_resume(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
     repo_root: Path | None = None
@@ -3268,6 +3286,11 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 if getattr(args, "work_max_priority", None) is not None
                 else existing.auto_spawn_work_max_priority
             ),
+            flash_fast_path=(
+                bool(args.flash_fast_path)
+                if getattr(args, "flash_fast_path", None) is not None
+                else existing.flash_fast_path
+            ),
         )
         saved = save_proactive_config(cfg, config_path=cfg_path)
         print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
@@ -4159,6 +4182,9 @@ def cmd_config(args: argparse.Namespace) -> int:
         b_work = _parse_cli_bool_str(getattr(args, "auto_spawn_work", None))
         if b_work is not None:
             updates["auto_spawn_work"] = b_work
+        b_flash = _parse_cli_bool_str(getattr(args, "flash_fast_path", None))
+        if b_flash is not None:
+            updates["flash_fast_path"] = b_flash
         if getattr(args, "work_max_priority", None) is not None:
             updates["auto_spawn_work_max_priority"] = max(0, min(4, int(args.work_max_priority)))
         if getattr(args, "max_auto_lanes", None) is not None:
@@ -4893,6 +4919,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_cb.add_argument("worktree", nargs="?", default=".")
     p_cb.set_defaults(func=cmd_clear_blocker)
 
+    p_fb = sub.add_parser(
+        "flash-bump",
+        help="Attempt DeepSeek Flash fast-path for a Renovate PR or bounded pin-bump Bead",
+    )
+    p_fb.add_argument("target", help="Bead issue ID (or repo path)")
+    p_fb.add_argument("issue", nargs="?", help="Bead issue ID when target is repo path")
+    p_fb.add_argument("--repo", help="Repository path (default: current repository)")
+    p_fb.add_argument("--allow-blocking-ci", action="store_true", help="Allow blocking Forgejo PR CI waits for pr_ci pin bumps")
+    p_fb.add_argument("--fallback-spawn", action="store_true", help="Fall back to spawning a normal AGY lane if fast-path declines")
+    p_fb.set_defaults(func=cmd_flash_bump)
+
     p_dp = sub.add_parser("deliver-push", help="Verified non-force push for task delivery or RW-only wiki closeout")
     p_dp.add_argument("worktree", nargs="?", default=".")
     p_dp.add_argument("--squash", action="store_true", help="Fetch, squash-merge task branch into base branch, and commit before pushing")
@@ -5435,6 +5472,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_init.add_argument("--min-free-disk", type=float, default=None, help="Min free disk GiB required for Master fallback (default: 10.0)")
     p_pr_init.add_argument("--paused", action="store_true", help="Initialize in paused state")
     p_pr_init.add_argument("--disabled", action="store_true", help="Initialize disabled")
+    p_pr_init.add_argument("--flash-fast-path", dest="flash_fast_path", action="store_true", default=None, help="Enable FlashRouter Renovate/pin-bump fast-path (default: enabled)")
+    p_pr_init.add_argument("--no-flash-fast-path", dest="flash_fast_path", action="store_false", help="Disable FlashRouter Renovate/pin-bump fast-path")
     p_pr_init.add_argument("--config", default=None, help="Override path to proactive.json")
     p_pr_init.set_defaults(func=cmd_proactive)
 
@@ -5714,6 +5753,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_pr.add_argument("--paused", default=None, help="true/false")
     p_cfg_pr.add_argument("--mode", choices=("propose", "propose_and_labeled", "auto_spawn"), default=None)
     p_cfg_pr.add_argument("--auto-spawn-work", default=None, help="true/false")
+    p_cfg_pr.add_argument("--flash-fast-path", default=None, help="true/false")
     p_cfg_pr.add_argument("--work-max-priority", type=int, choices=(0, 1, 2, 3, 4), default=None)
     p_cfg_pr.add_argument("--max-auto-lanes", type=int, default=None)
     p_cfg_pr.add_argument("--max-held-lanes", type=int, default=None, help=">=0 or -1 for auto")

@@ -619,6 +619,85 @@ def _cleanup_audit_env(*, env_path: Path | None = None) -> dict[str, str]:
     return apply_agy_proxy_env(env)
 
 
+def _run_cleanup_audit_flash(
+    summary: Mapping[str, Any],
+    *,
+    flash_router: Any,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Attempt stateless cleanup safety audit via FlashRouter before falling back to agy."""
+    compact = json.dumps(dict(summary), ensure_ascii=False, sort_keys=True)
+    system_prompt = (
+        "Cold stateless worktree cleanup safety audit ONLY. "
+        "Decide strictly from the verified Facts JSON whether this completed factory worktree "
+        "and task branch are 100% safe to delete without losing unpushed work, unclosed Beads, "
+        "or incomplete closeout. Respond ONLY with a JSON object containing keys: "
+        "'verdict' ('APPROVE' or 'HOLD') and 'reason' (concise 1-line reason)."
+    )
+    lane_id = str(summary.get("lane_id") or "")
+    try:
+        res = flash_router.chat_json(
+            system_prompt=system_prompt,
+            user_prompt=compact,
+            session_prefix="factory-cleanup-audit",
+            temperature=0.0,
+            role="cleanup",
+            scope="cold_audit",
+            lane_id=lane_id,
+        )
+    except Exception as exc:
+        return None, {
+            "attempted": True,
+            "ok": False,
+            "verdict": "HOLD",
+            "reason": f"flash_error:{type(exc).__name__}",
+            "error": str(exc),
+        }
+
+    parsed = res.parsed if isinstance(getattr(res, "parsed", None), Mapping) else {}
+    verdict = str(parsed.get("verdict") or "HOLD").strip().upper()
+    if verdict not in ("APPROVE", "HOLD"):
+        verdict = "HOLD"
+    reason = str(parsed.get("reason") or getattr(res, "error", "") or "flash_cleanup_hold").strip()[:200]
+    attempts = list(getattr(res, "attempts", ()) or ())
+    meta = {
+        "attempted": True,
+        "ok": bool(getattr(res, "ok", False)),
+        "provider": str(getattr(res, "provider", "") or ""),
+        "model": str(getattr(res, "model", "") or ""),
+        "verdict": verdict,
+        "reason": reason,
+        "error": str(getattr(res, "error", "") or ""),
+        "attempts": attempts,
+    }
+    if not getattr(res, "ok", False) or verdict != "APPROVE":
+        return None, meta
+
+    provider = str(getattr(res, "provider", "") or "")
+    resp_model = str(getattr(res, "model", "") or "deepseek-v4.1-flash")
+    full_model = f"{provider}/{resp_model}" if provider and "/" not in resp_model else resp_model
+    runtime = str(getattr(res, "runtime", "") or "opencode_go")
+    usage = getattr(res, "usage", None)
+    session_id = str(getattr(res, "session_id", "") or "")
+    usage_recorded = getattr(res, "usage_row", None) is not None
+    raw_text = f"CLEANUP_VERDICT: APPROVE\nREASON: {reason}"
+    return (
+        {
+            "model": full_model,
+            "runtime": runtime,
+            "verdict": "APPROVE",
+            "reason": reason,
+            "raw": raw_text[:1000],
+            "transient": False,
+            "usage": usage,
+            "api_calls": 1,
+            "conversation_id": session_id,
+            "usage_recorded": usage_recorded,
+            "flash_attempts": attempts,
+        },
+        meta,
+    )
+
+
 def run_cleanup_audit(
     worktree: str | Path,
     *,
@@ -627,8 +706,10 @@ def run_cleanup_audit(
     effort: str = "high",
     dry_run: bool = False,
     dry_run_verdict: str = "APPROVE",
+    flash_router: Any | None = None,
+    use_flash: bool = False,
 ) -> dict[str, Any]:
-    """Run a cold stateless agy --print cleanup safety audit and return verdict dict."""
+    """Run a cold stateless cleanup safety audit (FlashRouter first when configured, agy fallback)."""
     wt = Path(worktree).resolve()
     if dry_run:
         verdict = "APPROVE" if str(dry_run_verdict).upper() == "APPROVE" else "HOLD"
@@ -642,6 +723,16 @@ def run_cleanup_audit(
             "api_calls": 0,
             "conversation_id": "",
         }
+    flash_meta: dict[str, Any] | None = None
+    router = flash_router
+    if router is None and use_flash:
+        from .llm_router import FlashRouter
+
+        router = FlashRouter()
+    if router is not None:
+        flash_audit, flash_meta = _run_cleanup_audit_flash(summary, flash_router=router)
+        if flash_audit is not None:
+            return flash_audit
     compact = json.dumps(dict(summary), ensure_ascii=False, sort_keys=True)
     prompt = (
         "Cold stateless worktree cleanup safety audit ONLY. Do NOT call any tools or run any shell commands; "
@@ -676,7 +767,7 @@ def run_cleanup_audit(
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return {
+        out = {
             "model": model,
             "verdict": "HOLD",
             "reason": "agy cleanup audit timed out after 180s",
@@ -686,8 +777,11 @@ def run_cleanup_audit(
             "api_calls": 0,
             "conversation_id": "",
         }
+        if flash_meta is not None:
+            out["flash_fallback"] = flash_meta
+        return out
     except OSError as exc:
-        return {
+        out = {
             "model": model,
             "verdict": "HOLD",
             "reason": f"agy cleanup audit spawn failed: {exc}",
@@ -697,6 +791,9 @@ def run_cleanup_audit(
             "api_calls": 0,
             "conversation_id": "",
         }
+        if flash_meta is not None:
+            out["flash_fallback"] = flash_meta
+        return out
     parsed = parse_agy_stream_json((proc.stdout or "").splitlines(), {})
     resolved_model = str(parsed.get("model") or "").strip()
     if not resolved_model or resolved_model == "unknown":
@@ -717,7 +814,7 @@ def run_cleanup_audit(
             reason = f"agy exit {proc.returncode}: {stderr.splitlines()[-1][:180]}"
         else:
             reason = f"agy exit {proc.returncode} (empty stdout)"
-    return {
+    out = {
         "model": resolved_model,
         "verdict": verdict,
         "reason": reason,
@@ -727,6 +824,9 @@ def run_cleanup_audit(
         "api_calls": int(parsed.get("api_calls") or (1 if parsed.get("usage") else 0)),
         "conversation_id": str(parsed.get("conversation_id") or ""),
     }
+    if flash_meta is not None:
+        out["flash_fallback"] = flash_meta
+    return out
 
 
 def _is_wiki_repo(wt: Path, remote: str) -> bool:
