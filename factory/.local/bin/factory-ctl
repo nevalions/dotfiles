@@ -7,11 +7,13 @@ import argparse
 import contextlib
 import curses
 from dataclasses import asdict, replace
+import importlib.util
 import io
 import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -329,6 +331,52 @@ def cmd_honcho_check(args: argparse.Namespace) -> int:
         else:
             print(f"Honcho memory readiness: BLOCKED ({', '.join(res['reasons'])}) — {res['detail']}")
     return 0 if res["ok"] else 1
+
+
+def _load_honcho_mcp_module():
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[3] / "agy/.gemini/config/plugins/honcho/mcp_server.py",
+        Path.home() / ".gemini/config/plugins/honcho/mcp_server.py",
+    ]
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("honcho_mcp_server", path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    raise RuntimeError("Could not locate agy/.gemini/config/plugins/honcho/mcp_server.py")
+
+
+def cmd_honcho_provision(args: argparse.Namespace) -> int:
+    card: list[str] | None = None
+    card_file = getattr(args, "card_file", None)
+    if card_file:
+        card_path = Path(card_file).expanduser()
+        try:
+            st = os.lstat(card_path)
+        except OSError as exc:
+            raise ValueError(f"card file unreadable: {card_file}") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"card file must be a regular non-symlink file: {card_file}")
+        if st.st_size > 65536:
+            raise ValueError(f"card file exceeds 65536 bytes: {card_file}")
+        parsed = json.loads(card_path.read_text(encoding="utf-8"))
+        if not isinstance(parsed, list) or any(not isinstance(item, str) or not item.strip() for item in parsed):
+            raise ValueError("card file must contain a JSON list of non-empty strings")
+        card = [item.strip() for item in parsed]
+
+    mod = _load_honcho_mcp_module()
+    res = mod.provision_peer(args.peer, card=card)
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+    else:
+        print(
+            f"Honcho peer provisioned: {res['peer_id']} in {res['workspace_id']} "
+            f"(card_items={res['card_count']})"
+        )
+    return 0
 
 
 def cmd_spawn(args: argparse.Namespace) -> int:
@@ -4711,6 +4759,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_hc.add_argument("--alert", action="store_true", help="Open or resolve host honcho_not_configured alert in ledger")
     p_hc.add_argument("--json", action="store_true", help="Output JSON readiness result")
     p_hc.set_defaults(func=cmd_honcho_check)
+
+    p_hp = sub.add_parser("honcho-provision", help="Materialize a Honcho peer and optionally seed its card")
+    p_hp.add_argument("peer", help="Honcho peer ID to materialize in the configured workspace")
+    p_hp.add_argument("--card-file", help="Optional JSON file containing a list of peer card strings to PUT")
+    p_hp.add_argument("--json", action="store_true", help="Output JSON result")
+    p_hp.set_defaults(func=cmd_honcho_provision)
 
     p_re = sub.add_parser("resume", help="Pick an existing lane or bead and resume work in Herdr")
     p_re.add_argument("target", nargs="?", help="Optional lane ID or Beads issue ID (opens picker if omitted)")

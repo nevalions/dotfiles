@@ -594,6 +594,418 @@ class TestAgyHonchoMcp(unittest.TestCase):
             ),
         )
 
+    def _base_env(self, **overrides):
+        env = {
+            "HONCHO_API_KEY": "tok-test",
+            "HONCHO_BASE_URL": "http://100.64.0.16:18000",
+            "HONCHO_WORKSPACE_ID": "hermes-personal",
+            "HONCHO_PEER_ID": "linroot",
+            "HONCHO_AI_PEER_ID": "antigravity",
+            "HONCHO_ALLOWED_PEERS": "",
+            "HONCHO_AUTO_PROVISION_PEERS": "1",
+            "HONCHO_ENABLE_CARD_PUT": "",
+            "HONCHO_ENABLE_DELETE": "",
+        }
+        env.update(overrides)
+        return env
+
+    def test_conclude_lazy_404_provisions_and_deduplicates_peers(self):
+        calls = []
+
+        def fake_http(method, url, api_key, body=None, timeout=30.0):
+            calls.append((method, url, body))
+            if method == "POST" and url.endswith("/conclusions") and len(calls) == 1:
+                raise self.mod._HonchoHTTPError(404, "Honcho request denied or failed (HTTP 404)")
+            return {"ok": True, "created": True}
+
+        with (
+            mock.patch.dict(os.environ, self._base_env(), clear=False),
+            mock.patch.object(self.mod, "_http_json", side_effect=fake_http),
+        ):
+            res = self.mod.handle_tool_call(
+                "honcho_conclude",
+                {"peer": "government-tenders", "conclusion": "verified OKPD2"},
+            )
+            self.assertEqual(res, {"ok": True, "created": True})
+
+            calls_same = []
+
+            def fake_http_same(method, url, api_key, body=None, timeout=30.0):
+                calls_same.append((method, url, body))
+                if method == "POST" and url.endswith("/conclusions") and len(calls_same) == 1:
+                    raise self.mod._HonchoHTTPError(404, "HTTP 404")
+                return {"ok": True}
+
+            with mock.patch.object(self.mod, "_http_json", side_effect=fake_http_same):
+                self.mod.handle_tool_call(
+                    "honcho_conclude",
+                    {"peer": "antigravity", "observer": "antigravity", "conclusion": "self note"},
+                )
+
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "POST",
+                    "http://100.64.0.16:18000/v3/workspaces/hermes-personal/conclusions",
+                    {"conclusions": [{"content": "verified OKPD2", "observer_id": "antigravity", "observed_id": "government-tenders"}]},
+                ),
+                (
+                    "POST",
+                    "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers",
+                    {"id": "antigravity"},
+                ),
+                (
+                    "POST",
+                    "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers",
+                    {"id": "government-tenders"},
+                ),
+                (
+                    "POST",
+                    "http://100.64.0.16:18000/v3/workspaces/hermes-personal/conclusions",
+                    {"conclusions": [{"content": "verified OKPD2", "observer_id": "antigravity", "observed_id": "government-tenders"}]},
+                ),
+            ],
+        )
+        self.assertEqual(len(calls_same), 3)
+        self.assertEqual(
+            [c[2] for c in calls_same if c[1].endswith("/peers")],
+            [{"id": "antigravity"}],
+        )
+
+    def test_conclude_404_end_to_end_urllib_retry(self):
+        requests_seen = []
+
+        def fake_open(req, timeout=30.0):
+            requests_seen.append((req.get_method(), req.full_url, json.loads(req.data.decode("utf-8"))))
+            if req.full_url.endswith("/conclusions") and len(requests_seen) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 404, "Not Found", {}, io.BytesIO(b'{"detail":"Peer not found"}')
+                )
+            return FakeHTTPResponse({"id": "conc-1"})
+
+        fake_opener = mock.MagicMock()
+        fake_opener.open.side_effect = fake_open
+        with (
+            mock.patch.dict(os.environ, self._base_env(), clear=False),
+            mock.patch.object(urllib.request, "build_opener", return_value=fake_opener),
+        ):
+            res = self.mod.handle_tool_call(
+                "honcho_conclude",
+                {"peer": "government-tenders", "conclusion": "hydrated"},
+            )
+        self.assertEqual(res, {"id": "conc-1"})
+        self.assertEqual(len(requests_seen), 4)
+        self.assertEqual(requests_seen[1][1], "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers")
+        self.assertEqual(requests_seen[2][1], "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers")
+
+    def test_ensure_peer_ignores_409_conflict(self):
+        calls = []
+
+        def fake_http(method, url, api_key, body=None, timeout=30.0):
+            calls.append((method, url, body))
+            if method == "POST" and url.endswith("/conclusions") and len(calls) == 1:
+                raise self.mod._HonchoHTTPError(404, "HTTP 404")
+            if method == "POST" and url.endswith("/peers") and body == {"id": "antigravity"}:
+                raise self.mod._HonchoHTTPError(409, "HTTP 409")
+            return {"ok": True}
+
+        with (
+            mock.patch.dict(os.environ, self._base_env(), clear=False),
+            mock.patch.object(self.mod, "_http_json", side_effect=fake_http),
+        ):
+            res = self.mod.handle_tool_call(
+                "honcho_conclude",
+                {"peer": "government-tenders", "conclusion": "ok"},
+            )
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(len(calls), 4)
+
+    def test_conclude_404_retries_at_most_once(self):
+        calls = []
+
+        def fake_http(method, url, api_key, body=None, timeout=30.0):
+            calls.append((method, url, body))
+            if method == "POST" and url.endswith("/conclusions"):
+                raise self.mod._HonchoHTTPError(404, "HTTP 404")
+            return {"ok": True}
+
+        with (
+            mock.patch.dict(os.environ, self._base_env(), clear=False),
+            mock.patch.object(self.mod, "_http_json", side_effect=fake_http),
+        ):
+            with self.assertRaises(self.mod._HonchoHTTPError) as ctx:
+                self.mod.handle_tool_call(
+                    "honcho_conclude",
+                    {"peer": "government-tenders", "conclusion": "still 404"},
+                )
+        self.assertIsInstance(ctx.exception, RuntimeError)
+        self.assertEqual(sum(1 for _, u, _ in calls if u.endswith("/conclusions")), 2)
+        self.assertEqual(sum(1 for _, u, _ in calls if u.endswith("/peers")), 2)
+
+    def test_conclude_non_404_errors_do_not_provision_peers(self):
+        for code in (401, 403, 422, 500):
+            calls = []
+
+            def fake_http(method, url, api_key, body=None, timeout=30.0, code=code):
+                calls.append((method, url, body))
+                raise self.mod._HonchoHTTPError(code, f"HTTP {code}")
+
+            with (
+                mock.patch.dict(os.environ, self._base_env(), clear=False),
+                mock.patch.object(self.mod, "_http_json", side_effect=fake_http),
+            ):
+                with self.assertRaises(self.mod._HonchoHTTPError):
+                    self.mod.handle_tool_call(
+                        "honcho_conclude",
+                        {"peer": "government-tenders", "conclusion": "fail"},
+                    )
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(any(u.endswith("/peers") for _, u, _ in calls))
+
+    def test_allowed_peers_blocks_before_any_http_or_provision(self):
+        with (
+            mock.patch.dict(
+                os.environ,
+                self._base_env(HONCHO_ALLOWED_PEERS="dotfiles,antigravity"),
+                clear=False,
+            ),
+            mock.patch.object(self.mod, "_http_json") as http_mock,
+        ):
+            with self.assertRaises(RuntimeError):
+                self.mod.handle_tool_call(
+                    "honcho_conclude",
+                    {"peer": "government-tenders", "conclusion": "blocked"},
+                )
+            with self.assertRaises(RuntimeError):
+                self.mod.handle_tool_call(
+                    "honcho_conclude",
+                    {"peer": "dotfiles", "observer": "intruder", "conclusion": "blocked"},
+                )
+            http_mock.assert_not_called()
+
+    def test_invalid_peer_and_observer_ids_rejected_before_http(self):
+        with (
+            mock.patch.dict(os.environ, self._base_env(), clear=False),
+            mock.patch.object(self.mod, "_http_json") as http_mock,
+        ):
+            for bad in ("..", "foo/bar"):
+                with self.assertRaises(ValueError):
+                    self.mod.handle_tool_call("honcho_conclude", {"peer": bad, "conclusion": "x"})
+                with self.assertRaises(ValueError):
+                    self.mod.handle_tool_call(
+                        "honcho_conclude",
+                        {"peer": "dotfiles", "observer": bad, "conclusion": "x"},
+                    )
+            for bad_id in ("..", "foo/bar", "bad peer!", ""):
+                with self.assertRaises(ValueError):
+                    self.mod._ensure_peer("http://100.64.0.16:18000", "hermes-personal", bad_id, "tok-test")
+            http_mock.assert_not_called()
+
+    def test_auto_provision_disabled_reraises_404(self):
+        calls = []
+
+        def fake_http(method, url, api_key, body=None, timeout=30.0):
+            calls.append((method, url, body))
+            raise self.mod._HonchoHTTPError(404, "HTTP 404")
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                self._base_env(HONCHO_AUTO_PROVISION_PEERS="0"),
+                clear=False,
+            ),
+            mock.patch.object(self.mod, "_http_json", side_effect=fake_http),
+        ):
+            with self.assertRaises(self.mod._HonchoHTTPError):
+                self.mod.handle_tool_call(
+                    "honcho_conclude",
+                    {"peer": "government-tenders", "conclusion": "no auto"},
+                )
+        self.assertEqual(len(calls), 1)
+
+    def test_profile_card_put_lazy_404_and_gate(self):
+        with (
+            mock.patch.dict(os.environ, self._base_env(), clear=False),
+            mock.patch.object(self.mod, "_http_json") as http_mock,
+        ):
+            with self.assertRaises(RuntimeError):
+                self.mod.handle_tool_call("honcho_profile", {"peer": "government-tenders", "card": ["a"]})
+            http_mock.assert_not_called()
+
+        ok_calls = []
+
+        def fake_ok(method, url, api_key, body=None, timeout=30.0):
+            ok_calls.append((method, url, body))
+            return {"ok": True}
+
+        with (
+            mock.patch.dict(os.environ, self._base_env(HONCHO_ENABLE_CARD_PUT="1"), clear=False),
+            mock.patch.object(self.mod, "_http_json", side_effect=fake_ok),
+        ):
+            self.mod.handle_tool_call("honcho_profile", {"peer": "government-tenders", "card": ["fact"]})
+        self.assertEqual(len(ok_calls), 1)
+
+        retry_calls = []
+
+        def fake_404(method, url, api_key, body=None, timeout=30.0):
+            retry_calls.append((method, url, body))
+            if method == "PUT" and len(retry_calls) == 1:
+                raise self.mod._HonchoHTTPError(404, "HTTP 404")
+            return {"ok": True}
+
+        with (
+            mock.patch.dict(os.environ, self._base_env(HONCHO_ENABLE_CARD_PUT="1"), clear=False),
+            mock.patch.object(self.mod, "_http_json", side_effect=fake_404),
+        ):
+            res = self.mod.handle_tool_call(
+                "honcho_profile",
+                {"peer": "government-tenders", "target": "antigravity", "card": ["fact"]},
+            )
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(
+            [c[2] for c in retry_calls if c[1].endswith("/peers")],
+            [{"id": "government-tenders"}, {"id": "antigravity"}],
+        )
+        self.assertEqual(sum(1 for c in retry_calls if c[0] == "PUT"), 2)
+
+    def test_reads_and_deletes_never_provision_peers_on_404(self):
+        calls = []
+
+        def fake_404(method, url, api_key, body=None, timeout=30.0):
+            calls.append((method, url, body))
+            raise self.mod._HonchoHTTPError(404, "HTTP 404")
+
+        invocations = [
+            ("honcho_context", {"peer": "government-tenders"}),
+            ("honcho_profile", {"peer": "government-tenders"}),
+            ("honcho_search", {"peer": "government-tenders", "query": "okpd2"}),
+            ("honcho_reasoning", {"peer": "government-tenders", "query": "status?"}),
+            ("honcho_conclude", {"peer": "government-tenders", "list": True}),
+            ("honcho_conclude", {"delete_id": "conc-123"}),
+        ]
+        with (
+            mock.patch.dict(os.environ, self._base_env(HONCHO_ENABLE_DELETE="1"), clear=False),
+            mock.patch.object(self.mod, "_http_json", side_effect=fake_404),
+        ):
+            for tool_name, tool_args in invocations:
+                with self.assertRaises(self.mod._HonchoHTTPError):
+                    self.mod.handle_tool_call(tool_name, tool_args)
+
+        self.assertEqual(len(calls), len(invocations))
+        self.assertFalse(any(u.endswith("/peers") for _, u, _ in calls))
+
+    def test_provision_peer_helper(self):
+        calls = []
+
+        def fake_http(method, url, api_key, body=None, timeout=30.0):
+            calls.append((method, url, body))
+            return {"ok": True}
+
+        with (
+            mock.patch.dict(os.environ, self._base_env(), clear=False),
+            mock.patch.object(self.mod, "_http_json", side_effect=fake_http),
+        ):
+            res_no_card = self.mod.provision_peer("government-tenders")
+            self.assertEqual(
+                res_no_card,
+                {
+                    "ok": True,
+                    "workspace_id": "hermes-personal",
+                    "peer_id": "government-tenders",
+                    "card_updated": False,
+                    "card_count": 0,
+                },
+            )
+            self.assertNotIn("api_key", res_no_card)
+
+            res_with_card = self.mod.provision_peer("government-tenders", card=[" item 1 ", "item 2"])
+            self.assertEqual(
+                res_with_card,
+                {
+                    "ok": True,
+                    "workspace_id": "hermes-personal",
+                    "peer_id": "government-tenders",
+                    "card_updated": True,
+                    "card_count": 2,
+                },
+            )
+            self.assertNotIn("api_key", res_with_card)
+
+        self.assertEqual(
+            calls,
+            [
+                ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers", {"id": "government-tenders"}),
+                ("POST", "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers", {"id": "government-tenders"}),
+                (
+                    "PUT",
+                    "http://100.64.0.16:18000/v3/workspaces/hermes-personal/peers/government-tenders/card",
+                    {"peer_card": ["item 1", "item 2"]},
+                ),
+            ],
+        )
+
+        with (
+            mock.patch.dict(os.environ, self._base_env(HONCHO_ALLOWED_PEERS="dotfiles"), clear=False),
+            mock.patch.object(self.mod, "_http_json") as http_mock,
+        ):
+            with self.assertRaises(RuntimeError):
+                self.mod.provision_peer("government-tenders")
+            for bad_card in ("not-a-list", ["", "ok"], [123]):
+                with self.assertRaises(ValueError):
+                    self.mod.provision_peer("dotfiles", card=bad_card)
+            for bad_peer in ("..", "foo/bar", "bad peer!"):
+                with self.assertRaises(ValueError):
+                    self.mod.provision_peer(bad_peer)
+            http_mock.assert_not_called()
+
+    def test_factory_ctl_honcho_provision_cli(self):
+        factory_ctl_path = REPO_ROOT / "factory" / ".local" / "bin" / "factory-ctl"
+        loader = importlib.machinery.SourceFileLoader("factory_ctl_mod", str(factory_ctl_path))
+        spec = importlib.util.spec_from_loader("factory_ctl_mod", loader)
+        fc_mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(fc_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            card_file = root / "card.json"
+            card_file.write_text(json.dumps(["fact 1", "fact 2"]), encoding="utf-8")
+            bad_card_file = root / "bad.json"
+            bad_card_file.write_text(json.dumps({"not": "a list"}), encoding="utf-8")
+            sym_card_file = root / "sym.json"
+            sym_card_file.symlink_to(card_file)
+
+            fake_mcp = mock.MagicMock()
+            fake_mcp.provision_peer.return_value = {
+                "ok": True,
+                "workspace_id": "hermes-personal",
+                "peer_id": "government-tenders",
+                "card_updated": True,
+                "card_count": 2,
+            }
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(fc_mod, "_load_honcho_mcp_module", return_value=fake_mcp),
+                mock.patch("sys.stdout", stdout),
+            ):
+                ns = fc_mod.argparse.Namespace(peer="government-tenders", card_file=str(card_file), json=True)
+                rc = fc_mod.cmd_honcho_provision(ns)
+            self.assertEqual(rc, 0)
+            fake_mcp.provision_peer.assert_called_once_with("government-tenders", card=["fact 1", "fact 2"])
+            out_json = json.loads(stdout.getvalue())
+            self.assertEqual(out_json["peer_id"], "government-tenders")
+            self.assertEqual(out_json["card_count"], 2)
+
+            with self.assertRaises(ValueError):
+                fc_mod.cmd_honcho_provision(
+                    fc_mod.argparse.Namespace(peer="government-tenders", card_file=str(bad_card_file), json=False)
+                )
+            with self.assertRaises(ValueError):
+                fc_mod.cmd_honcho_provision(
+                    fc_mod.argparse.Namespace(peer="government-tenders", card_file=str(sym_card_file), json=False)
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

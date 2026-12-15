@@ -386,6 +386,14 @@ def _validation_detail(error: urllib.error.HTTPError) -> str:
         return ""
 
 
+class _HonchoHTTPError(RuntimeError):
+    """HTTP error raised by _http_json carrying the sanitized status code."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def _http_json(
     method: str,
     url: str,
@@ -422,9 +430,10 @@ def _http_json(
     except urllib.error.HTTPError as exc:
         detail = _validation_detail(exc) if exc.code == 422 else ""
         suffix = f" Validation: {detail}." if detail else ""
-        raise RuntimeError(
+        raise _HonchoHTTPError(
+            exc.code,
             f"Honcho request denied or failed (HTTP {exc.code}); "
-            f"no credential or transport fallback was attempted.{suffix}"
+            f"no credential or transport fallback was attempted.{suffix}",
         ) from None
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Honcho connection error: {exc.reason}") from exc
@@ -498,6 +507,88 @@ def _assert_peer_allowed(peer_id: str) -> None:
         )
 
 
+_PEER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _validate_peer_id(value: str, label: str = "peer") -> str:
+    """Validate a peer identifier against traversal and Honcho ID syntax."""
+    _quote_segment(value, label)
+    cleaned = value.strip()
+    if not _PEER_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return cleaned
+
+
+def _auto_provision_peers_enabled() -> bool:
+    """Return True unless HONCHO_AUTO_PROVISION_PEERS explicitly disables 404 peer creation."""
+    return os.environ.get("HONCHO_AUTO_PROVISION_PEERS", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def _ensure_peer(base_url: str, ws: str, peer_id: str, api_key: str) -> None:
+    """Idempotently materialize a peer in the workspace, treating HTTP 409 as already present."""
+    cleaned = _validate_peer_id(peer_id, "peer")
+    _assert_peer_allowed(cleaned)
+    try:
+        _http_json(
+            "POST",
+            _build_url(base_url, f"/v3/workspaces/{ws}/peers"),
+            api_key,
+            {"id": cleaned},
+        )
+    except _HonchoHTTPError as exc:
+        if exc.status_code != 409:
+            raise
+
+
+def provision_peer(peer_id: str, card: list[str] | None = None) -> dict[str, Any]:
+    """Materialize a peer in the configured Honcho workspace and optionally PUT its card."""
+    settings = resolve_settings()
+    api_key = settings["api_key"]
+    if not api_key:
+        raise RuntimeError(
+            "HONCHO_API_KEY is not configured. Set HONCHO_API_KEY, create a 0600 "
+            "~/.config/factory/.env or ~/.honcho/config.json, or unlock rbw."
+        )
+
+    base = settings["base_url"]
+    _validate_base_url(base)
+    ws = _quote_segment(settings["workspace_id"], "workspace_id")
+    resolved_peer = _resolve_peer(peer_id, settings, default_key="peer_id")
+    cleaned = _validate_peer_id(resolved_peer, "peer")
+    _assert_peer_allowed(cleaned)
+    quoted_peer = _quote_segment(cleaned, "peer")
+
+    normalized_card: list[str] = []
+    if card is not None:
+        if not isinstance(card, list):
+            raise ValueError("card must be a list of non-empty strings")
+        for item in card:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("card items must be non-empty strings")
+            normalized_card.append(item.strip())
+
+    _ensure_peer(base, ws, cleaned, api_key)
+    if card is not None:
+        _http_json(
+            "PUT",
+            _build_url(base, f"/v3/workspaces/{ws}/peers/{quoted_peer}/card"),
+            api_key,
+            {"peer_card": normalized_card},
+        )
+    return {
+        "ok": True,
+        "workspace_id": settings["workspace_id"],
+        "peer_id": cleaned,
+        "card_updated": card is not None,
+        "card_count": len(normalized_card) if card is not None else 0,
+    }
+
+
 def _quote_segment(value: str, label: str = "identifier") -> str:
     """Validate and URL-encode a single REST path segment, blocking traversal."""
     cleaned = value.strip()
@@ -537,7 +628,15 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> Any:
                 raise RuntimeError(
                     "honcho_profile card updates are disabled; set HONCHO_ENABLE_CARD_PUT=1 to enable"
                 )
-            return _http_json("PUT", url, api_key, {"peer_card": list(args["card"])})
+            card_body = {"peer_card": list(args["card"])}
+            try:
+                return _http_json("PUT", url, api_key, card_body)
+            except _HonchoHTTPError as exc:
+                if exc.status_code != 404 or not _auto_provision_peers_enabled():
+                    raise
+                for pid in dict.fromkeys(p for p in (observed_id, resolved_target) if p):
+                    _ensure_peer(base, ws, pid, api_key)
+                return _http_json("PUT", url, api_key, card_body)
         return _http_json("GET", url, api_key)
 
     if name == "honcho_context":
@@ -603,6 +702,7 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> Any:
         if not isinstance(conclusion, str) or not conclusion.strip():
             raise ValueError("honcho_conclude requires 'conclusion', 'list=true', or 'delete_id'")
         observer_id = _resolve_peer(args.get("observer"), settings, default_key="ai_peer_id")
+        _quote_segment(observer_id, "observer")
         _assert_peer_allowed(observer_id)
         item: dict[str, Any] = {
             "content": conclusion.strip(),
@@ -612,7 +712,15 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> Any:
         if args.get("session_id") is not None:
             item["session_id"] = args["session_id"]
         url = _build_url(base, f"/v3/workspaces/{ws}/conclusions")
-        return _http_json("POST", url, api_key, {"conclusions": [item]})
+        payload_body = {"conclusions": [item]}
+        try:
+            return _http_json("POST", url, api_key, payload_body)
+        except _HonchoHTTPError as exc:
+            if exc.status_code != 404 or not _auto_provision_peers_enabled():
+                raise
+            for pid in dict.fromkeys((observer_id, observed_id)):
+                _ensure_peer(base, ws, pid, api_key)
+            return _http_json("POST", url, api_key, payload_body)
 
     raise ValueError(f"Unknown tool: {name}")
 
