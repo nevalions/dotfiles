@@ -561,6 +561,196 @@ class TestProactiveFastPathIntegration(unittest.TestCase):
             self.assertEqual([x["issue_id"] for x in res["fast_pathed"]], ["kube-1"])
             self.assertEqual(spawned_ids, ["kube-2"])
 
+    def test_tick_proactive_remote_worker_flash_bump_relay_and_fallback(self) -> None:
+        from lib.beads import BeadIssue
+        from lib.fleet import FleetConfig, RemoteHostSnapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg_path = base / "proactive.json"
+            save_proactive_config(
+                ProactiveConfig(
+                    enabled=True,
+                    mode="propose_and_labeled",
+                    max_auto_lanes=2,
+                    flash_fast_path=True,
+                    poll_interval_s=0.0,
+                ),
+                config_path=cfg_path,
+            )
+            ctl = FactoryController(
+                ledger=FactoryLedger(base / "state.db"),
+                proactive_config=load_proactive_config(config_path=cfg_path, env={}),
+                fleet_config=FleetConfig(role="master", host_name="bay-claw"),
+            )
+            remote_snap = RemoteHostSnapshot(
+                machine="archlinux",
+                state="connected",
+                role="worker",
+                ok=True,
+                max_lanes=2,
+                beads_snapshot={
+                    "capabilities": {"capable": True},
+                    "issues": [
+                        BeadIssue(
+                            id="kube-r1",
+                            title="[renovate] kube-lvl47#901: Update certifi",
+                            status="open",
+                            priority=2,
+                            repo="kube-lvl47",
+                            repo_path="/remote/code/kube-lvl47",
+                            machine="archlinux",
+                        ),
+                        BeadIssue(
+                            id="kube-r2",
+                            title="Bump urllib3",
+                            status="open",
+                            priority=2,
+                            repo="kube-lvl47",
+                            repo_path="/remote/code/kube-lvl47",
+                            machine="archlinux",
+                        ),
+                    ],
+                    "labeled_issues": {
+                        "auto-factory": {
+                            "/remote/code/kube-lvl47": ["kube-r1", "kube-r2"],
+                        }
+                    },
+                },
+            )
+            remote_calls: list[tuple[str, list[str], float]] = []
+
+            def fake_remote_ctl(
+                machine: str,
+                argv: list[str],
+                *,
+                hc_binary: str = "hc",
+                timeout_s: float = 60.0,
+                capture_output: bool = False,
+                **_kw,
+            ) -> subprocess.CompletedProcess[str]:
+                remote_calls.append((machine, list(argv), float(timeout_s)))
+                if argv[0] == "flash-bump":
+                    if argv[-1] == "kube-r1":
+                        return subprocess.CompletedProcess(
+                            argv,
+                            0,
+                            stdout=json.dumps(
+                                {
+                                    "handled": True,
+                                    "kind": "renovate_pr",
+                                    "issue_id": "kube-r1",
+                                    "merge_sha": "deadbeef",
+                                }
+                            ),
+                            stderr="",
+                        )
+                    return subprocess.CompletedProcess(
+                        argv,
+                        2,
+                        stdout=json.dumps({"handled": False, "issue_id": "kube-r2", "reason": "checks_not_green"}),
+                        stderr="",
+                    )
+                if argv[0] == "spawn":
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=json.dumps({"lane_id": f"lane-{argv[3]}"}),
+                        stderr="",
+                    )
+                raise AssertionError(f"Unexpected remote argv: {argv}")
+
+            with (
+                mock.patch("lib.controller.collect_fleet_snapshots", return_value=[remote_snap]),
+                mock.patch("lib.controller.discover_local_bead_repos", return_value=[]),
+                mock.patch("lib.controller.collect_local_beads", return_value={"issues": [], "repo_paths": []}),
+                mock.patch("lib.controller.load_fleet_config", return_value=FleetConfig(role="master", host_name="bay-claw")),
+                mock.patch("lib.controller.run_remote_factory_ctl", side_effect=fake_remote_ctl),
+                mock.patch("lib.proactive.run_remote_factory_json") as mock_remote_spawn,
+            ):
+                mock_remote_spawn.return_value = {"lane_id": "lane-kube-r2"}
+                res = ctl.tick_proactive(force=True)
+
+            self.assertEqual([x["issue_id"] for x in res["fast_pathed"]], ["kube-r1"])
+            self.assertEqual([x["issue_id"] for x in res["spawned"]], ["kube-r2"])
+            self.assertEqual(
+                remote_calls,
+                [
+                    ("archlinux", ["flash-bump", "--repo", "/remote/code/kube-lvl47", "kube-r1"], 150.0),
+                    ("archlinux", ["flash-bump", "--repo", "/remote/code/kube-lvl47", "kube-r2"], 150.0),
+                ],
+            )
+            mock_remote_spawn.assert_called_once()
+            spawn_args = mock_remote_spawn.call_args
+            self.assertEqual(spawn_args.args[0], "archlinux")
+            self.assertEqual(spawn_args.args[1], ["spawn", "--repo", "/remote/code/kube-lvl47", "kube-r2", "--no-focus"])
+
+            # Verify exit != 0/2 degrades cleanly to None without crashing _flash_bump_remote.
+            with mock.patch(
+                "lib.controller.run_remote_factory_ctl",
+                return_value=subprocess.CompletedProcess(["flash-bump"], 1, stdout="", stderr="ssh timeout"),
+            ):
+                self.assertIsNone(ctl._flash_bump_remote("archlinux", "/remote/code/kube-lvl47", "kube-r3"))
+
+    def test_factory_ctl_remote_flash_bump_syncs_master_ledger(self) -> None:
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+
+        ctl_path = Path(__file__).resolve().parents[1] / "factory" / ".local" / "bin" / "factory-ctl"
+        spec = spec_from_loader("factory_ctl_test_mod", SourceFileLoader("factory_ctl_test_mod", str(ctl_path)))
+        assert spec is not None and spec.loader is not None
+        ctl_mod = module_from_spec(spec)
+        spec.loader.exec_module(ctl_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "state.db"
+            ledger = FactoryLedger(db_path)
+            ledger.upsert_proactive_proposal(
+                dedupe_key="kube-lvl47:kube-99",
+                kind="bead",
+                issue_id="kube-99",
+                title="Bump certifi",
+                repo="kube-lvl47",
+                repo_path="archlinux:/home/linroot/code/kube-lvl47",
+                machine="archlinux",
+            )
+            ledger.open_alert(
+                "Proposal: Bump certifi",
+                source="proactive_notify",
+                body="Bead: kube-99",
+                issue_id="kube-99",
+                repo="kube-lvl47",
+                dedupe_key="kube-lvl47:kube-99",
+            )
+
+            proc = subprocess.CompletedProcess(
+                ["hc"],
+                0,
+                stdout=json.dumps({"handled": True, "kind": "pin_bump", "issue_id": "kube-99"}),
+                stderr="",
+            )
+            with mock.patch.object(ctl_mod, "run_remote_factory_ctl", return_value=proc) as mock_run:
+                rc = ctl_mod.main(
+                    [
+                        "--on",
+                        "archlinux",
+                        "--db",
+                        str(db_path),
+                        "flash-bump",
+                        "--repo",
+                        "/home/linroot/code/kube-lvl47",
+                        "kube-99",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            mock_run.assert_called_once()
+            self.assertEqual(mock_run.call_args.kwargs.get("timeout_s"), 150.0)
+            self.assertTrue(mock_run.call_args.kwargs.get("capture_output"))
+            proposals = ledger.list_proactive_proposals()
+            self.assertEqual(proposals[0].status, "delivered")
+            alerts = ledger.list_alerts()
+            self.assertEqual(alerts, [])
+
 
 if __name__ == "__main__":
     unittest.main()

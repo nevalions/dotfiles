@@ -34,6 +34,7 @@
       "command(factory-ctl proactive)",
       "command(factory-ctl kube-watch)",
       "command(factory-ctl spawn)",
+      "command(factory-ctl flash-bump)",
       "command(factory-ctl status)",
       "command(factory-ctl config show)",
       "command(factory-ctl progress)",

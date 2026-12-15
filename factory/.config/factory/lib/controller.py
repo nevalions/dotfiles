@@ -73,6 +73,7 @@ from .fleet import (
     resolve_fleet_max_lanes,
     resolve_max_held_lanes,
     resolve_max_lanes,
+    run_remote_factory_ctl,
     run_remote_factory_json,
     split_machine_key,
     sync_master_fleet_config,
@@ -1340,6 +1341,7 @@ class FactoryController:
         tpl = self._load_permissions_template()["ceo"]
         proactive_extra_allow = [
             "command(factory-ctl spawn)",
+            "command(factory-ctl flash-bump)",
             "command(factory-ctl proactive)",
             "command(factory-ctl advise)",
             "command(factory-ctl beads-watch)",
@@ -2713,6 +2715,37 @@ class FactoryController:
         )
         return res.to_dict()
 
+    def _flash_bump_remote(
+        self,
+        machine: str,
+        repo_path: str,
+        issue_id: str,
+        *,
+        allow_blocking_ci: bool = False,
+        timeout_s: float = 150.0,
+    ) -> dict[str, Any] | None:
+        """Relay `factory-ctl flash-bump` to a remote worker and accept exit 0/2 JSON payloads."""
+        argv = ["flash-bump", "--repo", repo_path, issue_id]
+        if allow_blocking_ci:
+            argv.append("--allow-blocking-ci")
+        proc = run_remote_factory_ctl(
+            machine,
+            argv,
+            hc_binary=self.herdr.hc_binary,
+            timeout_s=timeout_s,
+            capture_output=True,
+        )
+        if proc.returncode not in (0, 2):
+            return None
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
     def tick_proactive(self, *, force: bool = False, dry_run: bool = False) -> dict[str, Any]:
         """Run one bounded proactive evaluation + execution tick (works standalone or Master HQ)."""
         self._refresh_fleet_config()
@@ -2908,10 +2941,27 @@ class FactoryController:
 
         def _fast_path(cand: Any) -> dict[str, Any] | None:
             canon_repo = canonical_repo_name(cand.repo, cand.repo_path, cand.machine)
+            remote_machine, raw_path = split_machine_key(cand.repo_path)
+            target_machine = (cand.machine or remote_machine or "").strip()
+            local_host = (self.fleet_config.host_name or "").strip()
+            if target_machine and target_machine != local_host:
+                remote_repo = (
+                    worker_issue_paths.get(target_machine, {}).get((canon_repo, cand.issue_id))
+                    or raw_path
+                    or cand.repo_path
+                )
+                if not remote_repo:
+                    return None
+                return self._flash_bump_remote(
+                    target_machine,
+                    remote_repo,
+                    cand.issue_id,
+                    allow_blocking_ci=False,
+                )
             local_repo = (
-                cand.repo_path
-                if not (cand.machine or "").strip()
-                else local_issue_paths.get((canon_repo, cand.issue_id))
+                raw_path or cand.repo_path
+                if not target_machine
+                else (local_issue_paths.get((canon_repo, cand.issue_id)) or raw_path or cand.repo_path)
             )
             if not local_repo or not Path(local_repo).expanduser().is_dir():
                 return None

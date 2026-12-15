@@ -5879,6 +5879,24 @@ def _sync_local_after_remote_bead_action(argv: list[str], stdout: str = "") -> N
             issue_id = str(args.first).strip()
         status = "spawned"
         resolved_by = "remote_lane_spawned"
+    elif args.cmd == "flash-bump":
+        try:
+            payload = json.loads(stdout or "{}")
+        except ValueError:
+            return
+        if not isinstance(payload, dict):
+            return
+        issue_id = str(
+            getattr(args, "issue", "") or getattr(args, "target", "") or payload.get("issue_id") or ""
+        ).strip()
+        if payload.get("handled") is True:
+            status = "delivered"
+            resolved_by = "flash_fast_path"
+        elif isinstance(payload.get("fallback_spawned"), dict):
+            status = "spawned"
+            resolved_by = "remote_lane_spawned"
+        else:
+            return
     elif args.cmd == "bead" and getattr(args, "bead_cmd", None) == "close":
         issue_id = str(getattr(args, "issue_id", "") or "").strip()
         status = "closed"
@@ -5929,13 +5947,20 @@ def main(argv: list[str] | None = None) -> int:
             print("factory-ctl error: --on requires a subcommand", file=sys.stderr)
             return 2
         sub_argv = _strip_leading_global_flags(forwarded_argv)
-        need_capture = (
+        is_flash_bump = bool(sub_argv) and sub_argv[0] == "flash-bump"
+        need_capture = is_flash_bump or (
             len(sub_argv) >= 2
             and sub_argv[0] == "kube-watch"
             and sub_argv[1] == "verify"
             and "--auto-close" in forwarded_argv
         )
-        proc = run_remote_factory_ctl(remote_machine, forwarded_argv, capture_output=need_capture)
+        remote_timeout = 150.0 if is_flash_bump else 60.0
+        proc = run_remote_factory_ctl(
+            remote_machine,
+            forwarded_argv,
+            timeout_s=remote_timeout,
+            capture_output=need_capture,
+        )
         if need_capture:
             if proc.stdout:
                 sys.stdout.write(proc.stdout)
