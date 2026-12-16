@@ -643,6 +643,54 @@ class VoiceWorkerTests(XdgSandboxMixin, unittest.TestCase):
                 proc_spy.assert_called_once()
             self.assertEqual(worker.state["phase"], "listening")
 
+    def test_socks_proxy_detection_and_curl_post_fallback(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "https_proxy": "socks5h://100.64.0.32:1080",
+                "no_proxy": "localhost,127.0.0.1,.local",
+            },
+            clear=False,
+        ):
+            self.assertTrue(voice_router._has_socks_proxy_for_url("https://generativelanguage.googleapis.com/v1beta/models"))
+            self.assertFalse(voice_router._has_socks_proxy_for_url("http://127.0.0.1:8080/health"))
+            self.assertFalse(voice_router._has_socks_proxy_for_url("http://bay.local/api"))
+
+            captured: dict[str, object] = {}
+
+            def fake_run(cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["input"] = kwargs.get("input", "")
+                return mock.MagicMock(returncode=0, stdout='{"ok": true}\n200', stderr="")
+
+            with (
+                mock.patch.object(voice_router.shutil, "which", return_value="/usr/bin/curl"),
+                mock.patch.object(voice_router.subprocess, "run", side_effect=fake_run),
+            ):
+                res = voice_router._default_http_post(
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                    {"contents": []},
+                    {"Content-Type": "application/json", "x-goog-api-key": "AIza-secret-test"},
+                    timeout=10.0,
+                )
+            self.assertEqual(res, {"ok": True})
+            self.assertNotIn("AIza-secret-test", " ".join(captured["cmd"]))
+            self.assertIn("x-goog-api-key: AIza-secret-test", captured["input"])
+
+            def fake_run_err(cmd, **kwargs):
+                return mock.MagicMock(returncode=0, stdout='{"error":{"message":"bad key"}}\n403', stderr="")
+
+            with (
+                mock.patch.object(voice_router.shutil, "which", return_value="/usr/bin/curl"),
+                mock.patch.object(voice_router.subprocess, "run", side_effect=fake_run_err),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
+                    voice_router._default_http_post(
+                        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                        {"contents": []},
+                        {"Content-Type": "application/json"},
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

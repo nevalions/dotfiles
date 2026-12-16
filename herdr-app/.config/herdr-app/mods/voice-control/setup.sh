@@ -35,12 +35,13 @@ if [ ! -x "${VENV_DIR}/bin/python" ]; then
   uv venv --python "${PYTHON_BIN}" "${VENV_DIR}"
 fi
 
-echo "==> Installing Python packages (faster-whisper, kokoro-onnx, soundfile, numpy)"
+echo "==> Installing Python packages (faster-whisper, kokoro-onnx, soundfile, numpy, socksio)"
 uv pip install --python "${VENV_DIR}/bin/python" \
   faster-whisper \
   kokoro-onnx \
   soundfile \
-  numpy
+  numpy \
+  socksio
 
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
   echo "==> NVIDIA GPU detected; installing optional CUDA runtime wheels for CTranslate2"
