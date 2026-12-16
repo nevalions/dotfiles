@@ -507,6 +507,129 @@ agy() {
     command agy "$@"
 }
 
+_colab_default_proxy() {
+  emulate -L zsh
+  local host=${HOST:-$(hostname 2>/dev/null)}
+  host=${${host%%.*}:l}
+  local mesh_proxy=${COLAB_MESH_PROXY_URL:-http://100.64.0.32:1087}
+  local local_proxy='http://127.0.0.1:1087'
+
+  # bay-claw and xray hosts route via the local xray HTTP proxy on 127.0.0.1:1087.
+  if [[ $host == bay-claw ]] || {
+    command -v systemctl >/dev/null 2>&1 &&
+    systemctl is-active --quiet xray.service 2>/dev/null
+  }; then
+    print -r -- "$local_proxy"
+    return 0
+  fi
+
+  local mesh_endpoint=${mesh_proxy#*://}
+  mesh_endpoint=${mesh_endpoint%%[/?#]*}
+  mesh_endpoint=${mesh_endpoint##*@}
+  local mesh_host=''
+  local mesh_port=80
+  if [[ $mesh_proxy == https://* ]]; then
+    mesh_port=443
+  fi
+  if [[ $mesh_endpoint == \[*\] ]]; then
+    mesh_host=${${mesh_endpoint#\[}%\]}
+  elif [[ $mesh_endpoint == \[*\]:* ]]; then
+    mesh_host=${${mesh_endpoint#\[}%%\]*}
+    mesh_port=${mesh_endpoint##*\]:}
+  elif [[ $mesh_endpoint == \[* || $mesh_endpoint == *:*:* ]]; then
+    mesh_host=''
+  elif [[ $mesh_endpoint == *:* ]]; then
+    mesh_host=${mesh_endpoint%:*}
+    mesh_port=${mesh_endpoint##*:}
+  else
+    mesh_host=$mesh_endpoint
+  fi
+
+  # Prefer the Tailscale mesh HTTP CONNECT proxy when reachable within 0.5s.
+  if [[ -n $mesh_host && $mesh_port == <-> ]] &&
+    command timeout 0.5 zsh -fc 'zmodload zsh/net/tcp && ztcp "$1" "$2" && ztcp -c "$REPLY"' _ "$mesh_host" "$mesh_port" 2>/dev/null; then
+    print -r -- "$mesh_proxy"
+    return 0
+  fi
+
+  if [[ $host == archlinux || $host == asus-nix ]]; then
+    print -r -- "$mesh_proxy"
+    return 0
+  fi
+
+  print -r -- "$local_proxy"
+}
+
+colab() {
+  emulate -L zsh
+  if [[ ${COLAB_STRICT_PROXY:-1} == 0 ]]; then
+    command colab "$@"
+    return $?
+  fi
+
+  local proxy=${COLAB_PROXY_URL:-}
+  [[ -n $proxy ]] || proxy=$(_colab_default_proxy)
+
+  case $proxy in
+    http://?*|https://?*) ;;
+    *)
+      print -u2 'colab: COLAB_PROXY_URL must be an http:// or https:// URL (websocket-client requires HTTP CONNECT, not socks5h://)'
+      return 2
+      ;;
+  esac
+
+  local proxy_endpoint=${proxy#*://}
+  proxy_endpoint=${proxy_endpoint%%[/?#]*}
+  proxy_endpoint=${proxy_endpoint##*@}
+  local proxy_host=''
+  local proxy_port=80
+  if [[ $proxy == https://* ]]; then
+    proxy_port=443
+  fi
+  if [[ $proxy_endpoint == \[*\] ]]; then
+    proxy_host=${${proxy_endpoint#\[}%\]}
+  elif [[ $proxy_endpoint == \[*\]:* ]]; then
+    proxy_host=${${proxy_endpoint#\[}%%\]*}
+    proxy_port=${proxy_endpoint##*\]:}
+  elif [[ $proxy_endpoint == \[* || $proxy_endpoint == *:*:* ]]; then
+    proxy_host=''
+  elif [[ $proxy_endpoint == *:* ]]; then
+    proxy_host=${proxy_endpoint%:*}
+    proxy_port=${proxy_endpoint##*:}
+  else
+    proxy_host=$proxy_endpoint
+  fi
+
+  if [[ -z $proxy_host || $proxy_port != <-> ]]; then
+    print -u2 "colab: invalid proxy endpoint in COLAB_PROXY_URL: $proxy"
+    return 2
+  fi
+
+  if ! command timeout 1 zsh -fc 'zmodload zsh/net/tcp && ztcp "$1" "$2" && ztcp -c "$REPLY"' _ "$proxy_host" "$proxy_port" 2>/dev/null; then
+    print -u2 "colab: strict proxy unreachable at $proxy (refusing direct fallback; set COLAB_PROXY_URL or COLAB_STRICT_PROXY=0 to override)"
+    return 2
+  fi
+
+  local -a bypass_entries=(
+    localhost 127.0.0.1 ::1 127.0.0.0/8
+    10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+    100.64.0.0/10 .local .mesh.internal
+  )
+  local existing_no_proxy="${NO_PROXY:-},${no_proxy:-}"
+  local cleaned=${existing_no_proxy//[[:space:]]/}
+  if [[ -n $cleaned ]]; then
+    bypass_entries+=(${(s:,:)cleaned})
+  fi
+  bypass_entries=(${bypass_entries:#})
+  typeset -U bypass_entries
+  local bypass=${(j:,:)bypass_entries}
+
+  HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy" \
+    http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy" \
+    NO_PROXY="$bypass" no_proxy="$bypass" \
+    command colab "$@"
+}
+
 # opencode wrapper that works with direnv exec
 opencode() {
   local env_dir="$HOME/dotfiles/opencode/.config/opencode"
