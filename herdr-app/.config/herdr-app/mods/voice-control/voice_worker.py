@@ -80,7 +80,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_listen_on_open": False,
     "target_terminal": "",
     "whisper_model": "small.en",
-    "gemini_model": "gemini-2.5-flash",
+    "gemini_model": "gemini-3.5-flash-lite",
     "kokoro_voice": "af_heart",
     "kokoro_speed": 1.0,
     "vad_pause_sec": 1.8,

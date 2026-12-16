@@ -450,6 +450,26 @@ class VoiceRouterTests(XdgSandboxMixin, unittest.TestCase):
 
             self.assertIsNone(voice_router.route_text_with_flash("take me to devops", SAMPLE_CONTEXT, http_post=err_post))
 
+    def test_llm_space_select_name_resolution_and_rejection(self) -> None:
+        resolved = voice_router._apply_llm_decision(
+            {"intent": "command", "command": "space.select", "args": {"name": "devops"}},
+            "switch to devops",
+            SAMPLE_CONTEXT,
+            "auto",
+            "gemini",
+        )
+        self.assertEqual(resolved["command"], "space.select")
+        self.assertEqual(resolved["args"], {"id": "sp-2"})
+
+        rejected = voice_router._apply_llm_decision(
+            {"intent": "command", "command": "space.select", "args": {"name": "unknown-space"}},
+            "write some code",
+            SAMPLE_CONTEXT,
+            "auto",
+            "gemini",
+        )
+        self.assertEqual(rejected["intent"], "dictate")
+
 
 class VoiceWorkerTests(XdgSandboxMixin, unittest.TestCase):
     def test_pcm_rms_and_level_and_wav_bytes(self) -> None:
@@ -668,7 +688,7 @@ class VoiceWorkerTests(XdgSandboxMixin, unittest.TestCase):
                 mock.patch.object(voice_router.subprocess, "run", side_effect=fake_run),
             ):
                 res = voice_router._default_http_post(
-                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
                     {"contents": []},
                     {"Content-Type": "application/json", "x-goog-api-key": "AIza-secret-test"},
                     timeout=10.0,
@@ -686,7 +706,7 @@ class VoiceWorkerTests(XdgSandboxMixin, unittest.TestCase):
             ):
                 with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
                     voice_router._default_http_post(
-                        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
                         {"contents": []},
                         {"Content-Type": "application/json"},
                     )

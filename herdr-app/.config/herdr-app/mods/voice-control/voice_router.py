@@ -393,6 +393,20 @@ def _validate_command_and_args(command: Any, args: Any) -> Optional[tuple[str, d
         if not isinstance(node_id, str) or not node_id.strip():
             return None
         clean_args["id"] = node_id.strip()
+    elif cmd == "space.select":
+        sp_id = clean_args.get("id")
+        idx = clean_args.get("index")
+        if (not isinstance(sp_id, str) or not sp_id.strip()) and (not isinstance(idx, int) or idx < 1):
+            return None
+        if isinstance(sp_id, str):
+            clean_args["id"] = sp_id.strip()
+    elif cmd == "tab.select":
+        tb_id = clean_args.get("id")
+        idx = clean_args.get("index")
+        if (not isinstance(tb_id, str) or not tb_id.strip()) and (not isinstance(idx, int) or idx < 1):
+            return None
+        if isinstance(tb_id, str):
+            clean_args["id"] = tb_id.strip()
     elif cmd == "agent.select":
         idx = clean_args.get("index")
         if not isinstance(idx, int) or idx < 1:
@@ -823,7 +837,17 @@ def _apply_llm_decision(
         return _decision("interrupt", terminal=terminal_str, text="", reason=reason, transcript=transcript)
 
     if intent == "command":
-        validated = _validate_command_and_args(raw_obj.get("command"), raw_obj.get("args"))
+        cmd_name = raw_obj.get("command")
+        cmd_args = dict(raw_obj.get("args")) if isinstance(raw_obj.get("args"), dict) else {}
+        if cmd_name == "space.select" and not cmd_args.get("id") and not cmd_args.get("index") and cmd_args.get("name"):
+            sp = _match_space(str(cmd_args["name"]), context)
+            if sp is not None:
+                cmd_args = {"id": sp["id"]} if sp.get("id") else {"index": sp.get("index", 1)}
+        elif cmd_name == "tab.select" and not cmd_args.get("id") and not cmd_args.get("index") and cmd_args.get("name"):
+            tb = _match_tab(str(cmd_args["name"]), context)
+            if tb is not None:
+                cmd_args = {"id": tb["id"]} if tb.get("id") else {"index": tb.get("index", 1)}
+        validated = _validate_command_and_args(cmd_name, cmd_args)
         if validated is not None:
             cmd, args = validated
             return _decision(
@@ -860,7 +884,7 @@ def transcribe_and_route_gemini(
     wav_bytes: bytes,
     context: Optional[dict[str, Any]],
     api_key: str,
-    model: str = "gemini-2.5-flash",
+    model: str = "gemini-3.5-flash-lite",
     route_mode: str = "auto",
     http_post: Optional[Callable[[str, dict[str, Any], dict[str, str]], dict[str, Any]]] = None,
 ) -> dict[str, Any]:
