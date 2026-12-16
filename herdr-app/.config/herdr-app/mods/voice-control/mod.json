@@ -1,0 +1,29 @@
+{
+  "place": "none",
+  "title": "Voice Control",
+  "focusable": true,
+  "overlay": { "kind": "dialog", "width": 0.68, "height": 0.78 },
+  "palette": [
+    {
+      "title": "Voice Control: Open HUD",
+      "command": "mod.open",
+      "args": { "name": "voice-control" },
+      "words": "voice control hud microphone speech stt whisper gemini tts kokoro"
+    },
+    {
+      "title": "Voice Control: Toggle Listening",
+      "command": "voice-control.toggle",
+      "words": "voice control listen mic start stop toggle"
+    },
+    {
+      "title": "Voice Control: Switch Local / Gemini",
+      "command": "voice-control.switch_backend",
+      "words": "voice control backend local whisper gemini switch"
+    },
+    {
+      "title": "Voice Control: Toggle TTS",
+      "command": "voice-control.toggle_tts",
+      "words": "voice control tts kokoro speech audio mute toggle"
+    }
+  ]
+}

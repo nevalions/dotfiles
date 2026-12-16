@@ -9,6 +9,7 @@
     "ctrl-a f": "mod.open:factory-hq",
     "ctrl-a d": "mod.open:factory-decisions",
     "ctrl-a r": "mod.open:factory-deployments",
+    "ctrl-a v": "mod.open:voice-control",
     "ctrl-a g": "app.palette",
     "ctrl-a shift-n": "space.new",
     "ctrl-a shift-w": "space.rename",
