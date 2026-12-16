@@ -505,6 +505,18 @@ _BRIEF_ACCEPTANCE_RE = re.compile(
 )
 
 
+def merge_body_with_user_note(body: str, user_note: str) -> str:
+    clean_note = str(user_note or "").strip()
+    raw_body = str(body or "")
+    if not clean_note:
+        return raw_body
+    if not raw_body.strip():
+        return clean_note
+    if raw_body.strip() == clean_note or f"## Operator Instructions\n{clean_note}" in raw_body:
+        return raw_body
+    return f"{raw_body.rstrip()}\n\n## Operator Instructions\n{clean_note}"
+
+
 def _compute_brief_quality(title: str, body: str) -> bool:
     """Deterministic vagueness check for a spawn brief.
 
@@ -3262,6 +3274,7 @@ class FactoryController:
         *,
         title: str = "",
         body: str = "",
+        user_note: str = "",
         requested_mode: str = "auto",
         lanes_opt: str = "auto",
         worktree_base_dir: Path | None = None,
@@ -3293,6 +3306,9 @@ class FactoryController:
             if not body:
                 body = str(beads.get("description") or "")
 
+        clean_note = str(user_note or "").strip()
+        effective_body = merge_body_with_user_note(body, clean_note)
+
         experiments_config = load_experiments_config(self.experiments_config_path)
         exp_res = assign_experiments(
             issue_id=issue_id,
@@ -3304,11 +3320,11 @@ class FactoryController:
         jev_gate_overrides = dict(exp_effects.get("jev_gates") or {})
         prompt_variant = exp_effects.get("prompt_variant")
 
-        brief_quality = _compute_brief_quality(title, body)
+        brief_quality = _compute_brief_quality(title, effective_body)
         gate1 = self.jev.gate1_intake(
             issue_id=issue_id,
             title=title,
-            body=body,
+            body=effective_body,
             repo_name=policy.repo_name,
             computed={
                 "delivery_style": policy.delivery_style,
@@ -3413,7 +3429,7 @@ class FactoryController:
             "lane_id": lane_id,
             "issue_id": issue_id,
             "title": title,
-            "body": body,
+            "body": effective_body,
             "repo_root": str(repo_root),
             "repo_name": policy.repo_name,
             "worktree_path": str(wt_path),
@@ -3441,6 +3457,8 @@ class FactoryController:
             },
             "prompts": prompts_map,
         }
+        if clean_note:
+            task_payload["user_note"] = clean_note
         write_json(fdir / "task.json", task_payload)
 
         orch_pane: str | None = None
@@ -3830,8 +3848,10 @@ class FactoryController:
         lanes_opt: str = "auto",
         worktree_base_dir: Path | None = None,
         use_herdr_worktree: bool = True,
+        user_note: str = "",
     ) -> dict[str, Any]:
         """Resume an existing factory lane or adopt/spawn a lane for an existing Bead."""
+        clean_note = str(user_note or "").strip()
         repo_root: Path | None = None
         if repo_path is not None:
             try:
@@ -4006,7 +4026,17 @@ class FactoryController:
                     lane = self.ledger.update_lane(lane.lane_id, **resume_updates)
                     reopened = True
 
+            task_path = wt_path / FACTORY_DIR_NAME / "task.json"
+            if clean_note and task_path.is_file():
+                existing_task = read_json(task_path)
+                if isinstance(existing_task, dict):
+                    existing_task = dict(existing_task)
+                    existing_task["body"] = merge_body_with_user_note(str(existing_task.get("body") or ""), clean_note)
+                    existing_task["user_note"] = clean_note
+                    write_json(task_path, existing_task)
             nudge_target, nudge_text = self._resume_nudge(lane)
+            if clean_note and nudge_text:
+                nudge_text = f"{nudge_text} (updated {task_path} user_note)"
             if not startup_blocked and nudge_target and lane.status not in ("DONE", "CLEANED"):
                 clear_updates: dict[str, Any] = {}
                 if lane.status in ("NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "WAIT_WIKI_LOCK", "AWAIT_INTAKE", "HELD"):
@@ -4056,15 +4086,16 @@ class FactoryController:
                 )
             beads = _read_beads_issue(repo_root, target)
             title = str(beads.get("title") or target)
-            body = str(beads.get("description") or "")
+            body = merge_body_with_user_note(str(beads.get("description") or ""), clean_note)
             delivery_mode = effective_delivery_mode(policy, requested_mode)
             base_sha = _git_output(repo_root, "rev-parse", "HEAD")
             lane_count = int(lanes_opt) if lanes_opt in ("2", "3") else 2
             builder_model = MODEL_BUILDER_DEFAULT
             lane_id = _make_lane_id(policy.repo_name, target)
             fdir = factory_dir(wt_path)
-            if not (fdir / "task.json").exists():
-                write_json(fdir / "task.json", {
+            adopt_task_path = fdir / "task.json"
+            if not adopt_task_path.exists():
+                adopt_payload: dict[str, Any] = {
                     "lane_id": lane_id,
                     "issue_id": target,
                     "title": title,
@@ -4085,7 +4116,17 @@ class FactoryController:
                         "max_total_rounds": MAX_TOTAL_ROUNDS,
                         "rotate_after_round": ROTATE_AFTER_ROUND,
                     },
-                })
+                }
+                if clean_note:
+                    adopt_payload["user_note"] = clean_note
+                write_json(adopt_task_path, adopt_payload)
+            elif clean_note:
+                existing_adopt_task = read_json(adopt_task_path)
+                if isinstance(existing_adopt_task, dict):
+                    existing_adopt_task = dict(existing_adopt_task)
+                    existing_adopt_task["body"] = merge_body_with_user_note(str(existing_adopt_task.get("body") or ""), clean_note)
+                    existing_adopt_task["user_note"] = clean_note
+                    write_json(adopt_task_path, existing_adopt_task)
             ws_id: str | None = None
             orch_p = brain_p = build_p = None
             startup_blocked = []
@@ -4148,6 +4189,8 @@ class FactoryController:
                 lane = self.ledger.update_lane(lane_id, **adopt_updates)
             else:
                 nudge_target, nudge_text = self._resume_nudge(lane)
+                if clean_note and nudge_text:
+                    nudge_text = f"{nudge_text} (updated {adopt_task_path} user_note)"
                 if nudge_target:
                     self.herdr.agent_prompt(_lane_prompt_target(lane, nudge_target), nudge_text, wait=False)
             self.ledger.record_event("worktree_adopted", {"worktree": str(wt_path), "branch": branch, "startup_blocked": startup_blocked}, lane_id=lane_id)
@@ -4161,10 +4204,12 @@ class FactoryController:
         spawned = self.spawn(
             repo_root,
             target,
+            user_note=clean_note,
             requested_mode=requested_mode,
             lanes_opt=lanes_opt,
             worktree_base_dir=worktree_base_dir,
             use_herdr_worktree=use_herdr_worktree,
+            focus=focus,
         )
         return {"action": "spawned_for_resume", "reopened": True, "lane": spawned.to_dict()}
 

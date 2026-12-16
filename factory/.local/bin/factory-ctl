@@ -82,6 +82,7 @@ from lib.controller import (  # noqa: E402
     FactoryController,
     acquire_watch_lock,
     is_watch_running,
+    merge_body_with_user_note,
     release_watch_lock,
 )
 from lib.dashboard import LANE_FILTER_MODES, LANE_SORT_MODES, summarize_blocked_pane_output  # noqa: E402
@@ -386,6 +387,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     repo_root = Path(policy.repo_root)
     title = args.title or ""
     body = args.body or ""
+    note = (getattr(args, "note", None) or "").strip()
     new_title = (getattr(args, "new", None) or "").strip()
 
     if new_title:
@@ -393,16 +395,17 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             raise ValueError("Cannot combine --new/--create with an existing issue ID")
         prio = max(0, min(4, int(getattr(args, "priority", 2))))
         labels = list(getattr(args, "label", None) or ())
+        bead_description = merge_body_with_user_note(body, note)
         created = create_bead(
             repo_root,
             new_title,
-            description=body,
+            description=bead_description,
             priority=prio,
             labels=labels,
         )
         issue = created.id
         title = title or created.title
-        body = body or created.description
+        body = bead_description or created.description
 
     if not issue:
         beads = list_beads(repo_root)
@@ -445,11 +448,12 @@ def cmd_spawn(args: argparse.Namespace) -> int:
                 res = ctl.resume(
                     issue,
                     repo_path=repo_root,
-                    focus=True,
+                    focus=not args.no_focus,
                     requested_mode=args.mode,
                     lanes_opt=args.lanes,
                     worktree_base_dir=Path(args.worktree_dir) if args.worktree_dir else None,
                     use_herdr_worktree=not args.git_worktree_only,
+                    user_note=note,
                 )
                 print(json.dumps(res, indent=2))
                 return 0
@@ -459,11 +463,12 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         res = ctl.resume(
             existing.lane_id,
             repo_path=repo_root,
-            focus=True,
+            focus=not args.no_focus,
             requested_mode=args.mode,
             lanes_opt=args.lanes,
             worktree_base_dir=Path(args.worktree_dir) if args.worktree_dir else None,
             use_herdr_worktree=not args.git_worktree_only,
+            user_note=note,
         )
         print(json.dumps(res, indent=2))
         return 0
@@ -483,6 +488,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         issue,
         title=title,
         body=body,
+        user_note=note,
         requested_mode=args.mode,
         lanes_opt=args.lanes,
         worktree_base_dir=wt_base,
@@ -864,6 +870,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 decision_action_fn=hooks.get("decision_action_fn"),
                 repo_action_fn=hooks.get("repo_action_fn"),
                 config_action_fn=hooks.get("config_action_fn"),
+                spawn_action_fn=hooks.get("spawn_action_fn"),
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 watch_tick_fn=_watch_tick,
@@ -1099,6 +1106,46 @@ def _make_hq_tui_hooks(
             parsed.func(parsed)
         return f"Updated config ({' '.join(str(a) for a in sub_argv[:2])})"
 
+    def _spawn_action(machine: str, sub_argv: Sequence[str]) -> str:
+        full_argv = ["spawn", *[str(a) for a in sub_argv]]
+        target_machine = str(machine or "").strip()
+        if target_machine:
+            payload = run_remote_factory_json(target_machine, full_argv, timeout_s=90.0)
+        else:
+            local_argv: list[str] = []
+            if getattr(args, "db", None):
+                local_argv.extend(["--db", str(args.db)])
+            if getattr(args, "dry_run", False):
+                local_argv.append("--dry-run")
+            if getattr(args, "backend", None):
+                local_argv.extend(["--backend", str(args.backend)])
+            if getattr(args, "max_lanes", None) is not None:
+                local_argv.extend(["--max-lanes", str(args.max_lanes)])
+            local_argv.extend(full_argv)
+            try:
+                parsed = build_parser().parse_args(local_argv)
+            except SystemExit as exc:
+                raise RuntimeError(f"Invalid spawn arguments (exit {exc.code})") from None
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                parsed.func(parsed)
+            try:
+                raw_payload = json.loads(buf.getvalue() or "{}")
+            except ValueError:
+                raw_payload = {}
+            payload = raw_payload if isinstance(raw_payload, dict) else {}
+        lane_obj = payload.get("lane") if isinstance(payload, dict) and isinstance(payload.get("lane"), dict) else {}
+        lane_id = str(
+            (payload.get("lane_id") if isinstance(payload, dict) else None)
+            or lane_obj.get("lane_id")
+            or (payload.get("issue_id") if isinstance(payload, dict) else None)
+            or lane_obj.get("issue_id")
+            or ""
+        ).strip()
+        if target_machine:
+            return f"[{target_machine}] spawned {lane_id}" if lane_id else f"[{target_machine}] spawned factory work"
+        return f"Spawned {lane_id}" if lane_id else "Spawned factory work"
+
     return {
         "collect_beads_fn": _collect_beads,
         "fetch_bead_detail_fn": _fetch_bead_detail,
@@ -1111,6 +1158,7 @@ def _make_hq_tui_hooks(
         "decision_action_fn": _decision_action,
         "repo_action_fn": _repo_action,
         "config_action_fn": _config_action,
+        "spawn_action_fn": _spawn_action,
         "max_lanes": resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
         "is_master": fleet_cfg.is_master(),
     }
@@ -1212,6 +1260,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 decision_action_fn=hooks.get("decision_action_fn"),
                 repo_action_fn=hooks.get("repo_action_fn"),
                 config_action_fn=hooks.get("config_action_fn"),
+                spawn_action_fn=hooks.get("spawn_action_fn"),
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 beads_interval=max(60.0, float(args.interval) * 4.0),
@@ -2306,6 +2355,7 @@ def _run_report_view(
                 decision_action_fn=hooks.get("decision_action_fn"),
                 repo_action_fn=hooks.get("repo_action_fn"),
                 config_action_fn=hooks.get("config_action_fn"),
+                spawn_action_fn=hooks.get("spawn_action_fn"),
                 max_lanes=hooks["max_lanes"],
                 is_master=bool(hooks["is_master"]),
                 beads_interval=120.0,
@@ -4770,6 +4820,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--label", action="append", default=None, help="Label to apply when creating a new bead with --new (repeatable)")
     p_sp.add_argument("--title", help="Override issue title")
     p_sp.add_argument("--body", help="Override issue body")
+    p_sp.add_argument(
+        "--note",
+        "--annotation",
+        dest="note",
+        default="",
+        help="Optional user annotation or description/instructions for agent work",
+    )
     p_sp.add_argument("--mode", default="auto", choices=("auto", "local-only", "commit-only", "pr", "deliver"))
     p_sp.add_argument("--lanes", default="auto", choices=("auto", "2", "3"))
     p_sp.add_argument("--worktree-dir", help="Override worktree parent directory")

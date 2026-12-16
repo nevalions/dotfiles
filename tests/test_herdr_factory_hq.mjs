@@ -1801,3 +1801,409 @@ test("factory-decisions and factory-deployments GUI: focus recovery on Escape, A
   assert.equal(dep.fixInputFocused, false);
   assert.ok(depFocusCalls > depBeforeEsc, "Escape from fix input must restore root focus");
 });
+
+test("alert without issue_id renders New work, prefills composer, submits --new with --body/--note, and acks alert", async () => {
+  const snap = {
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    autospawn_repos: [
+      {
+        repo: "kube-lvl47",
+        enabled: true,
+        repo_paths: ["/home/linroot/code/kube-lvl47"],
+      },
+      {
+        repo: "dotfiles",
+        enabled: true,
+        repo_paths: ["archlinux:/home/linroot/dotfiles"],
+      },
+    ],
+    attention: [
+      {
+        severity: "alert",
+        kind: "alert",
+        target_id: "al-unlinked",
+        tab: "dash",
+        label: "Pod OOMKilled in prod",
+        detail: "news-writer-backend OOMKilled",
+        sort_ts: NOW - 15,
+      },
+    ],
+    alerts: [
+      {
+        alert_id: "al-unlinked",
+        lane_id: null,
+        source: "kube_watch",
+        title: "Pod OOMKilled in prod",
+        body: "Namespace: news-writer\nContainer killed with exit 137",
+        repo: "kube-lvl47",
+        repo_path: "",
+        machine: "",
+        status: "open",
+        created_at: NOW - 15,
+        updated_at: NOW - 15,
+      },
+    ],
+  };
+
+  const { view, cx, sink, settle } = await boot(snap);
+  globalThis.__hq.herdr.exec = async (cmd, args, opts) => {
+    sink.execs.push({ cmd, args, opts });
+    if (args[0] === "hq-snapshot") return { code: 0, stdout: JSON.stringify(snap), stderr: "" };
+    if (args.includes("spawn")) return { code: 0, stdout: JSON.stringify({ issue_id: "kube-999", lane_id: "kube-lvl47-kube-999" }), stderr: "" };
+    return { code: 0, stdout: "ok", stderr: "" };
+  };
+
+  sink.handlers.length = 0;
+  const dashOut = text(view.render(cx)[ELEMENT]);
+  assert.ok(dashOut.includes("New work"), "unlinked alert renders New work button");
+
+  const newWorkBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "New work");
+  assert.ok(newWorkBtn, "New work button handler present");
+  newWorkBtn.fn({}, cx);
+
+  assert.ok(view.spawnDraft, "composer opened");
+  assert.equal(view.spawnDraft.mode, "new");
+  assert.equal(view.spawnDraft.title, "Pod OOMKilled in prod");
+  assert.equal(view.spawnDraft.priority, 1);
+  assert.equal(view.spawnDraft.repo, "kube-lvl47");
+  assert.equal(view.spawnDraft.repoPath, "/home/linroot/code/kube-lvl47");
+  assert.match(view.spawnDraft.alertContext, /Pod OOMKilled in prod/);
+  assert.match(view.spawnDraft.alertContext, /Container killed with exit 137/);
+
+  view.spawnNoteInput.set_value("Raise memory limit to 512Mi and verify pod stability");
+  view.spawnNoteInput.emit("change", {}, cx);
+
+  sink.handlers.length = 0;
+  const compOut = text(view.render(cx)[ELEMENT]);
+  assert.match(compOut, /Start New Factory Work/);
+  assert.match(compOut, /Alert details will be attached to the new bead description/);
+  assert.match(compOut, /☐ Ack alert after start/);
+
+  const ackChip = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).includes("Ack alert after start"));
+  assert.ok(ackChip, "Ack alert toggle chip rendered");
+  ackChip.fn({}, cx);
+  assert.equal(view.spawnDraft.ackAlert, true);
+
+  sink.handlers.length = 0;
+  sink.execs.length = 0;
+  view.render(cx);
+  const submitBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Create Bead & Start Work");
+  assert.ok(submitBtn, "Create Bead & Start Work button rendered");
+  submitBtn.fn({}, cx);
+  await settle();
+
+  const spawnCall = sink.execs.find((e) => e.args.includes("spawn"));
+  assert.ok(spawnCall, "factory-ctl spawn called");
+  assert.deepEqual(spawnCall.args.slice(0, 7), [
+    "--on",
+    "bay-claw",
+    "spawn",
+    "--repo",
+    "/home/linroot/code/kube-lvl47",
+    "--new",
+    "Pod OOMKilled in prod",
+  ]);
+  const priIdx = spawnCall.args.indexOf("--priority");
+  assert.equal(spawnCall.args[priIdx + 1], "1");
+  const bodyIdx = spawnCall.args.indexOf("--body");
+  assert.ok(bodyIdx > 0 && spawnCall.args[bodyIdx + 1].includes("Container killed with exit 137"));
+  const noteIdx = spawnCall.args.indexOf("--note");
+  assert.equal(spawnCall.args[noteIdx + 1], "Raise memory limit to 512Mi and verify pod stability");
+  assert.equal(spawnCall.args.at(-1), "--no-focus");
+
+  const ackCall = sink.execs.find((e) => e.args.includes("ack"));
+  assert.ok(ackCall, "follow-up alert ack executed");
+  assert.deepEqual(ackCall.args, ["--on", "bay-claw", "alert", "ack", "--id", "al-unlinked"]);
+  assert.equal(view.spawnDraft, null, "composer closes after successful spawn");
+  assert.match(view.flash.text, /kube-999/);
+  assert.match(view.flash.text, /lane kube-lvl47-kube-999/);
+});
+
+test("bead-linked alert renders Spawn and Start…, supports existing-bead note and switching to New bead mode", async () => {
+  const snap = {
+    ...SNAPSHOT,
+    attention: [
+      { severity: "alert", kind: "alert", target_id: "archlinux:al-linked", tab: "dash", label: "Kube alert", detail: "Bead: other-1 (other)", sort_ts: NOW - 20 },
+    ],
+    alerts: [
+      {
+        alert_id: "archlinux:al-linked",
+        lane_id: null,
+        source: "kube_watch",
+        title: "Kube alert",
+        body: "Bead: other-1 (other)\nDeployment degraded",
+        issue_id: "other-1",
+        repo: "other",
+        repo_path: "archlinux:/r/other",
+        machine: "archlinux",
+        status: "open",
+        created_at: NOW - 20,
+        updated_at: NOW - 20,
+      },
+    ],
+  };
+  const { view, cx, sink, settle } = await boot(snap);
+  sink.handlers.length = 0;
+  const out = text(view.render(cx)[ELEMENT]);
+  assert.ok(out.includes("Spawn"), "keeps existing quick Spawn button");
+  assert.ok(out.includes("Start…"), "renders Start… button alongside Spawn");
+
+  const startBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Start…");
+  assert.ok(startBtn);
+  startBtn.fn({}, cx);
+
+  assert.equal(view.spawnDraft.mode, "existing");
+  assert.equal(view.spawnDraft.hasExisting, true);
+  assert.equal(view.spawnDraft.issueId, "other-1");
+  assert.equal(view.spawnDraft.machine, "archlinux");
+  assert.equal(view.spawnDraft.repoPath, "/r/other");
+
+  view.spawnNoteInput.set_value("Focus on helm rollout diff first");
+  view.spawnNoteInput.emit("change", {}, cx);
+
+  sink.handlers.length = 0;
+  sink.execs.length = 0;
+  const compOut = text(view.render(cx)[ELEMENT]);
+  assert.match(compOut, /Start Factory Work · other-1/);
+  assert.match(compOut, /Existing bead other-1/);
+  assert.match(compOut, /New bead/);
+
+  const submitBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Start Factory Work");
+  assert.ok(submitBtn);
+  submitBtn.fn({}, cx);
+  await settle();
+
+  const existingCall = sink.execs.find((e) => e.args.includes("spawn"));
+  assert.deepEqual(existingCall.args, [
+    "--on",
+    "archlinux",
+    "spawn",
+    "--repo",
+    "/r/other",
+    "other-1",
+    "--note",
+    "Focus on helm rollout diff first",
+    "--no-focus",
+  ]);
+
+  // Re-open via Start…, switch to "New bead" mode, and submit a fresh bead.
+  sink.handlers.length = 0;
+  view.render(cx);
+  const startBtn2 = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Start…");
+  startBtn2.fn({}, cx);
+  sink.handlers.length = 0;
+  view.render(cx);
+  const newModeChip = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "New bead");
+  assert.ok(newModeChip, "New bead mode chip present");
+  newModeChip.fn({}, cx);
+  assert.equal(view.spawnDraft.mode, "new");
+
+  view.spawnTitleInput.set_value("Follow-up hardening for deployment");
+  view.spawnTitleInput.emit("change", {}, cx);
+  view.spawnNoteInput.set_value("Separate follow-up from alert");
+  view.spawnNoteInput.emit("change", {}, cx);
+
+  sink.handlers.length = 0;
+  sink.execs.length = 0;
+  view.render(cx);
+  const submitNew = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Create Bead & Start Work");
+  assert.ok(submitNew);
+  submitNew.fn({}, cx);
+  await settle();
+
+  const newCall = sink.execs.find((e) => e.args.includes("spawn"));
+  assert.equal(newCall.args[0], "--on");
+  assert.equal(newCall.args[1], "archlinux");
+  assert.ok(newCall.args.includes("--new"));
+  assert.equal(newCall.args[newCall.args.indexOf("--new") + 1], "Follow-up hardening for deployment");
+  assert.equal(newCall.args[newCall.args.indexOf("--note") + 1], "Separate follow-up from alert");
+  assert.equal(newCall.args.at(-1), "--no-focus");
+});
+
+test("beads tab + New Work validates empty title then creates and spawns with chosen repo, priority, lanes, mode, and note", async () => {
+  const snap = {
+    ...SNAPSHOT,
+    autospawn_repos: [
+      { repo: "dotfiles", enabled: true, repo_paths: ["/home/linroot/dotfiles"] },
+      { repo: "other", enabled: true, repo_paths: ["worker1:/r/other"] },
+    ],
+  };
+  const { view, cx, sink, settle } = await boot(snap, { props: { tab: "beads" } });
+  sink.handlers.length = 0;
+  const out = text(view.render(cx)[ELEMENT]);
+  assert.ok(out.includes("+ New Work"), "Beads header renders + New Work button");
+
+  const newBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "+ New Work");
+  assert.ok(newBtn);
+  newBtn.fn({}, cx);
+  assert.equal(view.spawnDraft.mode, "new");
+
+  // Empty title is rejected without calling exec.
+  sink.handlers.length = 0;
+  sink.execs.length = 0;
+  view.render(cx);
+  const submitEmpty = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Create Bead & Start Work");
+  submitEmpty.fn({}, cx);
+  await settle();
+  assert.equal(sink.execs.length, 0, "empty title does not execute factory-ctl");
+  assert.match(view.flash.text, /Enter a bead title/);
+
+  // Pick remote repo worker1/other, priority P0, lanes 3, mode pr, enter title and annotation.
+  const repoChip = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "worker1/other");
+  assert.ok(repoChip, "remote repo chip rendered");
+  repoChip.fn({}, cx);
+  const p0Chip = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "P0");
+  assert.ok(p0Chip);
+  p0Chip.fn({}, cx);
+  const lanes3Chip = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "3");
+  assert.ok(lanes3Chip);
+  lanes3Chip.fn({}, cx);
+  const prModeChip = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "pr");
+  assert.ok(prModeChip);
+  prModeChip.fn({}, cx);
+
+  view.spawnTitleInput.set_value("Add graceful shutdown handler");
+  view.spawnTitleInput.emit("change", {}, cx);
+  view.spawnNoteInput.set_value("Keep backwards compatibility with existing CLI flags");
+  view.spawnNoteInput.emit("change", {}, cx);
+
+  sink.handlers.length = 0;
+  sink.execs.length = 0;
+  view.render(cx);
+  const submitBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Create Bead & Start Work");
+  submitBtn.fn({}, cx);
+  await settle();
+
+  const spawnCall = sink.execs.find((e) => e.args.includes("spawn"));
+  assert.deepEqual(spawnCall.args, [
+    "--on",
+    "worker1",
+    "spawn",
+    "--repo",
+    "/r/other",
+    "--new",
+    "Add graceful shutdown handler",
+    "--priority",
+    "0",
+    "--note",
+    "Keep backwards compatibility with existing CLI flags",
+    "--lanes",
+    "3",
+    "--mode",
+    "pr",
+    "--no-focus",
+  ]);
+});
+
+test("beads tab and blocked bead expose Start… and Start with note… to spawn existing bead with annotation", async () => {
+  const { view, cx, sink, settle } = await boot(SNAPSHOT, { props: { tab: "beads" } });
+  view.beadStatus = "blocked";
+  view.expanded.add("beads:other:other-1");
+  sink.handlers.length = 0;
+  const out = text(view.render(cx)[ELEMENT]);
+  assert.ok(out.includes("Start…"), "blocked bead row shows Start… button");
+  assert.ok(out.includes("Start with note…"), "expanded blocked bead shows Start with note… button");
+
+  const startWithNote = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Start with note…");
+  assert.ok(startWithNote);
+  startWithNote.fn({}, cx);
+
+  assert.equal(view.spawnDraft.mode, "existing");
+  assert.equal(view.spawnDraft.issueId, "other-1");
+  assert.equal(view.spawnDraft.repoPath, "/r/other");
+
+  view.spawnNoteInput.set_value("Unblocked now — rerun migrations");
+  view.spawnNoteInput.emit("change", {}, cx);
+
+  sink.handlers.length = 0;
+  sink.execs.length = 0;
+  view.render(cx);
+  const submitBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Start Factory Work");
+  submitBtn.fn({}, cx);
+  await settle();
+
+  const spawnCall = sink.execs.find((e) => e.args.includes("spawn"));
+  assert.deepEqual(spawnCall.args, [
+    "spawn",
+    "--repo",
+    "/r/other",
+    "other-1",
+    "--note",
+    "Unblocked now — rerun migrations",
+    "--no-focus",
+  ]);
+});
+
+test("spawn composer keyboard focus guard blocks hotkeys while typing, blurs on Escape, and closes on second Escape", async () => {
+  const { view, cx, sink, settle } = await boot(SNAPSHOT, { props: { tab: "beads" } });
+  let focusCalls = 0;
+  view.focus = { focus: () => { focusCalls += 1; } };
+
+  view.openNewBeadWork(cx);
+  assert.ok(view.spawnDraft, "composer open");
+
+  // While title input is focused, digit/refresh/nav keys must NOT switch tabs or refresh.
+  sink.execs.length = 0;
+  view.spawnTitleInput.emit("focus", {}, cx);
+  assert.equal(view.spawnTitleFocused, true);
+  view.onKey({ key: "0" }, cx);
+  view.onKey({ key: "r" }, cx);
+  view.onKey({ key: "l" }, cx);
+  await settle();
+  assert.equal(view.tab, "beads");
+  assert.equal(sink.execs.length, 0);
+
+  // First Escape blurs title input and restores root focus without closing composer.
+  view.onKey({ key: "escape" }, cx);
+  assert.equal(view.spawnTitleFocused, false);
+  assert.ok(focusCalls >= 1, "Escape restores root focus");
+  assert.ok(view.spawnDraft, "composer stays open after blurring input");
+
+  // While note input is focused, hotkeys are also blocked; Escape blurs note input.
+  view.spawnNoteInput.emit("focus", {}, cx);
+  assert.equal(view.spawnNoteFocused, true);
+  view.onKey({ key: "3" }, cx);
+  assert.equal(view.tab, "beads");
+  view.onKey({ key: "Escape" }, cx);
+  assert.equal(view.spawnNoteFocused, false);
+  assert.ok(view.spawnDraft, "composer stays open after blurring note input");
+
+  // Second Escape with no input focused closes composer.
+  view.onKey({ key: "escape" }, cx);
+  assert.equal(view.spawnDraft, null, "second Escape closes spawn composer");
+});
+
+test("spawn composer handles leading-dash values with = syntax, resumed lane JSON, and resets title focus when switching to existing", async () => {
+  const { view, cx, sink, settle } = await boot(SNAPSHOT, { props: { tab: "beads" } });
+  const prevExec = globalThis.__hq.herdr.exec;
+  globalThis.__hq.herdr.exec = async (cmd, args, opts) => {
+    sink.execs.push({ cmd, args, opts });
+    if (args.includes("spawn")) {
+      return { code: 0, stdout: JSON.stringify({ action: "resumed_lane", lane: { lane_id: "demo-demo-9", issue_id: "demo-9" } }), stderr: "" };
+    }
+    return prevExec(cmd, args, opts);
+  };
+
+  view.openSpawnFromBead(SNAPSHOT.beads.issues[0], cx);
+  view.spawnDraft.mode = "new";
+  view.spawnTitleInput.emit("focus", {}, cx);
+  assert.equal(view.spawnTitleFocused, true);
+
+  sink.handlers.length = 0;
+  view.render(cx);
+  const existingChip = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Existing bead demo-9");
+  assert.ok(existingChip);
+  existingChip.fn({}, cx);
+  assert.equal(view.spawnTitleFocused, false, "switching back to existing clears unmounted title input focus");
+
+  view.spawnNoteInput.set_value("- leading dash annotation");
+  view.spawnNoteInput.emit("change", {}, cx);
+  sink.execs.length = 0;
+  view.submitSpawnWork(cx);
+  await settle();
+
+  const spawnCall = sink.execs.find((e) => e.args.includes("spawn"));
+  assert.ok(spawnCall.args.includes("--note=- leading dash annotation"), "leading-dash note uses --note= form");
+  assert.match(view.flash.text, /demo-9 · lane demo-demo-9/, "extracts issue_id and lane_id from resumed_lane payload");
+});

@@ -694,6 +694,7 @@ const BEAD_COLS = [
   { label: "Type", w: 64 },
   { label: "Repo", w: 130 },
   { label: "Updated", w: 56, right: true },
+  { label: "", w: 68 },
 ];
 const RELEASE_ACT_W = 150;
 const RELEASE_COLS = [
@@ -738,6 +739,11 @@ export default class FactoryHq extends View {
     this.decisionNote = "";
     this.decisionInputFocused = false;
     this.decisionInput = null;
+    this.spawnDraft = null;
+    this.spawnTitleFocused = false;
+    this.spawnNoteFocused = false;
+    this.spawnTitleInput = null;
+    this.spawnNoteInput = null;
     this.focus = cx.focus_handle();
     if (checking()) return;
     if (typeof InputState?.new === "function") {
@@ -757,6 +763,40 @@ export default class FactoryHq extends View {
       this.decisionInput.on("submit", (_e, cx) => {
         const cur = this.activeDecisionItem();
         if (cur) this.submitDecision(cur, cx);
+      });
+      this.spawnTitleInput = InputState.new({ placeholder: "New bead title for factory work…" });
+      this.spawnTitleInput.on("change", (_e, cx) => {
+        if (this.spawnDraft) this.spawnDraft.title = this.spawnTitleInput.value();
+        cx.notify();
+      });
+      this.spawnTitleInput.on("focus", (_e, cx) => {
+        this.spawnTitleFocused = true;
+        cx.notify();
+      });
+      this.spawnTitleInput.on("blur", (_e, cx) => {
+        this.spawnTitleFocused = false;
+        cx.notify();
+      });
+      this.spawnTitleInput.on("submit", (_e, cx) => {
+        if (!this.spawnDraft) return;
+        if (this.spawnNoteInput) this.spawnNoteInput.focus?.();
+        else this.submitSpawnWork(cx);
+      });
+      this.spawnNoteInput = InputState.new({ placeholder: "Annotation or description for agent work (optional)…" });
+      this.spawnNoteInput.on("change", (_e, cx) => {
+        if (this.spawnDraft) this.spawnDraft.note = this.spawnNoteInput.value();
+        cx.notify();
+      });
+      this.spawnNoteInput.on("focus", (_e, cx) => {
+        this.spawnNoteFocused = true;
+        cx.notify();
+      });
+      this.spawnNoteInput.on("blur", (_e, cx) => {
+        this.spawnNoteFocused = false;
+        cx.notify();
+      });
+      this.spawnNoteInput.on("submit", (_e, cx) => {
+        if (this.spawnDraft) this.submitSpawnWork(cx);
       });
     }
     const every = Math.max(5000, num(p0.interval_ms, DEFAULT_INTERVAL_MS));
@@ -1199,7 +1239,8 @@ export default class FactoryHq extends View {
   }
 
   onKey(e, cx) {
-    const key = String(e?.key ?? "");
+    const rawKey = String(e?.key ?? "");
+    const key = rawKey === "Escape" || rawKey === "Esc" ? "escape" : rawKey;
     if (this.decisionInputFocused) {
       if (key === "escape") {
         this.decisionInput?.blur();
@@ -1208,6 +1249,28 @@ export default class FactoryHq extends View {
         cx.stop_propagation();
         cx.notify();
       }
+      return;
+    }
+    if (this.spawnTitleFocused || this.spawnNoteFocused) {
+      if (key === "escape") {
+        if (this.spawnTitleFocused) {
+          this.spawnTitleInput?.blur?.();
+          this.spawnTitleFocused = false;
+        }
+        if (this.spawnNoteFocused) {
+          this.spawnNoteInput?.blur?.();
+          this.spawnNoteFocused = false;
+        }
+        this.focus?.focus();
+        cx.stop_propagation();
+        cx.notify();
+      }
+      return;
+    }
+    if (this.spawnDraft && key === "escape") {
+      this.closeSpawnWork();
+      cx.stop_propagation();
+      cx.notify();
       return;
     }
     const tab = TABS.find((x) => x.key === key);
@@ -1460,28 +1523,41 @@ export default class FactoryHq extends View {
         .child(div().text_size(14).text_color(t.muted).child(this.loading || checking() ? "Loading factory snapshot…" : "No factory data"))
         .child(div().text_size(11).text_color(t.dim).child(`${this.command()} hq-snapshot --since ${this.since} --no-sync-tokens`));
     }
+    let tabBody;
     switch (this.tab) {
       case "beads":
-        return this.beadsView(t, c);
+        tabBody = this.beadsView(t, c);
+        break;
       case "stats":
-        return this.statsView(t, c);
+        tabBody = this.statsView(t, c);
+        break;
       case "lanes":
-        return this.lanesView(t, c);
+        tabBody = this.lanesView(t, c);
+        break;
       case "graphs":
-        return this.graphsView(t, c);
+        tabBody = this.graphsView(t, c);
+        break;
       case "releases":
-        return this.releasesView(t, c);
+        tabBody = this.releasesView(t, c);
+        break;
       case "skills":
-        return this.skillsView(t, c);
+        tabBody = this.skillsView(t, c);
+        break;
       case "decisions":
-        return this.decisionsView(t, c, cx);
+        tabBody = this.decisionsView(t, c, cx);
+        break;
       case "repos":
-        return this.reposView(t, c);
+        tabBody = this.reposView(t, c);
+        break;
       case "config":
-        return this.configView(t, c);
+        tabBody = this.configView(t, c);
+        break;
       default:
-        return this.dashView(t, c);
+        tabBody = this.dashView(t, c);
+        break;
     }
+    if (!this.spawnDraft) return tabBody;
+    return v_flex().gap(12).child(this.spawnComposer(t, c, cx)).child(tabBody);
   }
 
   kpiTiles(t, c) {
@@ -1597,6 +1673,620 @@ export default class FactoryHq extends View {
 
   beadActionArgs(ctx, subArgs) {
     return ctx.machine ? ["--on", ctx.machine, ...subArgs] : subArgs;
+  }
+
+  bareRepoName(rawRepo, machine, repoPath = "") {
+    let r = String(rawRepo ?? "").trim();
+    const mach = String(machine ?? "").trim();
+    if (mach && r.startsWith(`${mach}/`)) r = r.slice(mach.length + 1);
+    if (!r && repoPath) {
+      const parts = String(repoPath).replace(/\/+$/, "").split("/").filter(Boolean);
+      r = parts.at(-1) ?? "";
+    }
+    return r;
+  }
+
+  spawnRepoCatalog() {
+    const d = this.data ?? {};
+    const byKey = new Map();
+    const add = (rawRepo, rawPath, explicitMachine = "") => {
+      const split = this.splitMachineRepo(rawPath, explicitMachine);
+      const repoPath = String(split.repoPath ?? "").trim();
+      if (!repoPath) return;
+      const machine = String(split.machine ?? "").trim();
+      const key = `${machine}:${repoPath}`;
+      if (byKey.has(key)) return;
+      const repo = this.bareRepoName(rawRepo, machine, repoPath);
+      const label = machine ? `${machine}/${repo}` : repo;
+      byKey.set(key, { key, repo, repoPath, machine, label });
+    };
+    for (const r of d.autospawn_repos ?? []) {
+      for (const p of r.repo_paths ?? []) add(r.repo, p, "");
+    }
+    for (const i of d.beads?.issues ?? []) {
+      add(i.repo, i.repo_path, i.machine || "");
+    }
+    for (const l of d.lanes ?? []) {
+      add(l.repo_name, l.repo_root, l.machine || "");
+    }
+    for (const al of d.alerts ?? []) {
+      add(al.repo, al.repo_path, al.machine || "");
+    }
+    for (const rel of d.releases ?? []) {
+      add(rel.repo_name, rel.repo_root, rel.machine || "");
+    }
+    return [...byKey.values()].sort((a, b) => {
+      const aRemote = a.machine ? 1 : 0;
+      const bRemote = b.machine ? 1 : 0;
+      return aRemote - bRemote || a.label.localeCompare(b.label) || a.repoPath.localeCompare(b.repoPath);
+    });
+  }
+
+  findRepoTarget(preferredRepo = "", preferredPath = "", preferredMachine = "") {
+    const catalog = this.spawnRepoCatalog();
+    const split = this.splitMachineRepo(preferredPath, preferredMachine);
+    const prefPath = String(split.repoPath ?? "").trim();
+    const prefMach = String(split.machine ?? "").trim();
+    const rawRepo = String(preferredRepo ?? "").trim();
+    const slashIdx = rawRepo.indexOf("/");
+    const repoMach = !prefMach && slashIdx > 0 ? rawRepo.slice(0, slashIdx) : prefMach;
+    const bareRepo = this.bareRepoName(rawRepo, repoMach, prefPath);
+
+    if (prefPath) {
+      const exact = catalog.find((x) => x.repoPath === prefPath && x.machine === prefMach);
+      if (exact) return exact;
+      if (!prefMach) {
+        const byPath = catalog.find((x) => x.repoPath === prefPath);
+        if (byPath) return byPath;
+      }
+      const repo = bareRepo || this.bareRepoName("", prefMach, prefPath);
+      return {
+        key: `${prefMach}:${prefPath}`,
+        repo,
+        repoPath: prefPath,
+        machine: prefMach,
+        label: prefMach ? `${prefMach}/${repo}` : repo,
+      };
+    }
+    if (rawRepo) {
+      const exactLabel = catalog.find((x) => x.label === rawRepo);
+      if (exactLabel) return exactLabel;
+      if (repoMach && bareRepo) {
+        const byMachRepo = catalog.find((x) => x.machine === repoMach && x.repo === bareRepo);
+        if (byMachRepo) return byMachRepo;
+      }
+      if (bareRepo) {
+        const localHit = catalog.find((x) => !x.machine && x.repo === bareRepo);
+        if (localHit) return localHit;
+        const anyHit = catalog.find((x) => x.repo === bareRepo);
+        if (anyHit) return anyHit;
+      }
+    }
+    if (prefMach) {
+      const machHit = catalog.find((x) => x.machine === prefMach);
+      if (machHit) return machHit;
+    }
+    return catalog[0] ?? { key: "", repo: bareRepo || rawRepo, repoPath: "", machine: prefMach, label: bareRepo || rawRepo };
+  }
+
+  resolveRepoTargetForAlert(a, ctx, al, rel, lane) {
+    if (ctx?.repoPath) {
+      return {
+        repo: this.bareRepoName(ctx.repo, ctx.machine, ctx.repoPath),
+        repoPath: ctx.repoPath,
+        machine: ctx.machine || "",
+      };
+    }
+    if (al?.repo_path || al?.repo) {
+      return this.findRepoTarget(al.repo, al.repo_path, al.machine);
+    }
+    if (al?.lane_id) {
+      const ln = (this.data?.lanes ?? []).find((x) => x.lane_id === al.lane_id);
+      if (ln && (ln.repo_root || ln.repo_name)) {
+        return this.findRepoTarget(ln.repo_name, ln.repo_root, ln.machine);
+      }
+    }
+    if (rel && (rel.repo_root || rel.repo_name)) {
+      return this.findRepoTarget(rel.repo_name, rel.repo_root, rel.machine);
+    }
+    if (lane && (lane.repo_root || lane.repo_name)) {
+      return this.findRepoTarget(lane.repo_name, lane.repo_root, lane.machine);
+    }
+    if (ctx?.repo) {
+      return this.findRepoTarget(ctx.repo, "", ctx.machine);
+    }
+    const catalog = this.spawnRepoCatalog();
+    const hay = `${al?.title ?? ""} ${al?.body ?? ""} ${a?.label ?? ""} ${a?.detail ?? ""}`;
+    for (const item of catalog) {
+      if (item.repo && item.repo.length >= 3) {
+        const escaped = item.repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp(`(^|[^A-Za-z0-9_-])${escaped}($|[^A-Za-z0-9_-])`).test(hay)) return item;
+      }
+    }
+    return catalog[0] ?? { repo: "", repoPath: "", machine: "" };
+  }
+
+  closeSpawnWork(cx = null) {
+    this.spawnDraft = null;
+    this.spawnTitleFocused = false;
+    this.spawnNoteFocused = false;
+    this.spawnTitleInput?.set_value?.("");
+    this.spawnNoteInput?.set_value?.("");
+    cx?.notify?.();
+  }
+
+  syncSpawnInputs(draft) {
+    this.spawnTitleFocused = false;
+    this.spawnNoteFocused = false;
+    this.spawnTitleInput?.set_value?.(draft?.title || "");
+    this.spawnNoteInput?.set_value?.(draft?.note || "");
+  }
+
+  openSpawnFromAlert(a, cx, { preferNew = false } = {}) {
+    const d = this.data ?? {};
+    const ctx = this.attentionBeadContext(a);
+    const info = this.attentionDetails(a, ctx);
+    const al = info?.al ?? (a.kind === "alert" ? (d.alerts ?? []).find((x) => x.alert_id === a.target_id) : null);
+    const rel = info?.rel ?? (a.kind === "release" ? (d.releases ?? []).find((x) => x.release_id === a.target_id) : null);
+    const lane = info?.lane ?? (a.kind === "lane" ? (d.lanes ?? []).find((x) => x.lane_id === a.target_id) : null);
+
+    const ctxParts = [];
+    const kindTag = a.kind === "alert" ? "Alert" : `Attention (${a.kind})`;
+    ctxParts.push(`${kindTag}: ${a.label || info?.title || a.target_id || "item"}`);
+    if (a.target_id) ctxParts.push(`Target: ${a.target_id}`);
+    if (al?.source) ctxParts.push(`Source: ${al.source}`);
+    if (Array.isArray(info?.lines) && info.lines.length > 0) {
+      ctxParts.push("", ...info.lines);
+    }
+    let alertContext = ctxParts.join("\n").trim();
+    if (alertContext.length > 800) alertContext = `${alertContext.slice(0, 799)}…`;
+
+    const hasExisting = Boolean(ctx?.issueId && ctx?.repoPath);
+    const mode = !preferNew && hasExisting ? "existing" : "new";
+    const target = this.resolveRepoTargetForAlert(a, ctx, al, rel, lane);
+    const title = String(al?.title || info?.title || a.label || "").trim();
+
+    this.spawnDraft = {
+      mode,
+      hasExisting,
+      source: "alert",
+      sourceLabel: a.target_id ? `${a.kind === "alert" ? "alert" : a.kind} ${a.target_id}` : a.label || a.kind,
+      issueId: ctx?.issueId || "",
+      issueTitle: info?.title || a.label || "",
+      repo: target.repo || "",
+      repoPath: target.repoPath || "",
+      machine: target.machine || "",
+      existingRepo: ctx?.repo || target.repo || "",
+      existingRepoPath: ctx?.repoPath || target.repoPath || "",
+      existingMachine: ctx?.machine || target.machine || "",
+      title,
+      priority: a.severity === "alert" ? 1 : 2,
+      alertContext,
+      note: "",
+      alertId: a.kind === "alert" ? (al?.alert_id ?? a.target_id ?? "") : "",
+      alertObj: al ?? null,
+      ackAlert: false,
+      lanes: "auto",
+      modeOpt: "auto",
+    };
+    this.syncSpawnInputs(this.spawnDraft);
+    if (mode === "existing" || title) this.spawnNoteInput?.focus?.();
+    else this.spawnTitleInput?.focus?.();
+    cx?.notify?.();
+  }
+
+  openSpawnFromBead(i, cx) {
+    const split = this.splitMachineRepo(i.repo_path, i.machine || "");
+    const target = this.findRepoTarget(i.repo, split.repoPath, split.machine);
+    this.spawnDraft = {
+      mode: "existing",
+      hasExisting: Boolean(i.id && target.repoPath),
+      source: "bead",
+      sourceLabel: `bead ${i.id}`,
+      issueId: String(i.id || ""),
+      issueTitle: String(i.title || ""),
+      repo: target.repo || String(i.repo || ""),
+      repoPath: target.repoPath || "",
+      machine: target.machine || "",
+      existingRepo: target.repo || String(i.repo || ""),
+      existingRepoPath: target.repoPath || "",
+      existingMachine: target.machine || "",
+      title: String(i.title || ""),
+      priority: num(i.priority, 2),
+      alertContext: "",
+      note: "",
+      alertId: "",
+      alertObj: null,
+      ackAlert: false,
+      lanes: "auto",
+      modeOpt: "auto",
+    };
+    this.syncSpawnInputs(this.spawnDraft);
+    this.spawnNoteInput?.focus?.();
+    cx?.notify?.();
+  }
+
+  openNewBeadWork(cx, { repo = null } = {}) {
+    const target = this.findRepoTarget(repo || this.beadRepo || "", "", "");
+    this.spawnDraft = {
+      mode: "new",
+      hasExisting: false,
+      source: "beads-new",
+      sourceLabel: "new factory work",
+      issueId: "",
+      issueTitle: "",
+      repo: target.repo || "",
+      repoPath: target.repoPath || "",
+      machine: target.machine || "",
+      existingRepo: "",
+      existingRepoPath: "",
+      existingMachine: "",
+      title: "",
+      priority: 2,
+      alertContext: "",
+      note: "",
+      alertId: "",
+      alertObj: null,
+      ackAlert: false,
+      lanes: "auto",
+      modeOpt: "auto",
+    };
+    this.syncSpawnInputs(this.spawnDraft);
+    this.spawnTitleInput?.focus?.();
+    cx?.notify?.();
+  }
+
+  submitSpawnWork(cx) {
+    const d = this.spawnDraft;
+    if (!d || this.busyAction) return;
+    const title = String(this.spawnTitleInput ? this.spawnTitleInput.value() : d.title ?? "").trim();
+    const note = String(this.spawnNoteInput ? this.spawnNoteInput.value() : d.note ?? "").trim();
+    d.title = title;
+    d.note = note;
+    if (!d.repoPath) {
+      this.flash = { ok: false, text: "Select a target repository before starting work", at: Date.now() };
+      cx.notify();
+      return;
+    }
+    if (d.mode === "new" && !title) {
+      this.flash = { ok: false, text: "Enter a bead title before starting new factory work", at: Date.now() };
+      cx.notify();
+      return;
+    }
+    if (d.mode === "existing" && !d.issueId) {
+      this.flash = { ok: false, text: "Missing bead ID for existing-bead spawn", at: Date.now() };
+      cx.notify();
+      return;
+    }
+    const pushFlag = (arr, flag, val) => {
+      if (String(val).startsWith("-")) arr.push(`${flag}=${val}`);
+      else arr.push(flag, val);
+    };
+    const subArgs = d.mode === "existing" ? ["spawn", "--repo", d.repoPath, d.issueId] : ["spawn", "--repo", d.repoPath];
+    if (d.mode === "new") {
+      pushFlag(subArgs, "--new", title);
+      subArgs.push("--priority", String(num(d.priority, 2)));
+      if (d.alertContext) pushFlag(subArgs, "--body", d.alertContext);
+    }
+    if (note) pushFlag(subArgs, "--note", note);
+    if (d.lanes && d.lanes !== "auto") subArgs.push("--lanes", String(d.lanes));
+    if (d.modeOpt && d.modeOpt !== "auto") subArgs.push("--mode", String(d.modeOpt));
+    subArgs.push("--no-focus");
+
+    const args = d.machine ? ["--on", d.machine, ...subArgs] : this.hqActionArgs(subArgs);
+    const followUpArgs = d.ackAlert && d.alertId ? this.ackAlertArgs(d.alertObj, d.alertId) : null;
+    const label = d.mode === "new" ? `Start ${d.repo || "new work"}` : `Start ${d.issueId}`;
+
+    this.busyAction = "spawn-composer";
+    cx.notify();
+    cx.spawn(async (cx2) => {
+      try {
+        const r = await exec(this.command(), args, { on: this.machine(), timeout: 120000 });
+        let ok = r.code === 0;
+        let detail = "";
+        if (ok) {
+          try {
+            const parsed = JSON.parse(r.stdout);
+            const laneObj = parsed?.lane && typeof parsed.lane === "object" ? parsed.lane : null;
+            const parts = [];
+            const issueId = parsed?.issue_id || laneObj?.issue_id;
+            const laneId = parsed?.lane_id || laneObj?.lane_id;
+            if (issueId) parts.push(issueId);
+            if (laneId) parts.push(`lane ${laneId}`);
+            detail = parts.join(" · ");
+          } catch {
+            detail = String(r.stdout ?? "").trim().split("\n").slice(-1)[0] ?? "";
+          }
+          if (Array.isArray(followUpArgs) && followUpArgs.length > 0) {
+            const r2 = await exec(this.command(), followUpArgs, { on: this.machine(), timeout: 120000 });
+            if (r2.code !== 0) {
+              const ackErr = String(r2.stderr || r2.stdout || `exit ${r2.code}`).trim().split("\n").slice(-1)[0] ?? "";
+              detail = detail ? `${detail} (alert ack failed: ${ackErr})` : `alert ack failed: ${ackErr}`;
+            } else {
+              detail = detail ? `${detail} · alert acked` : "alert acked";
+            }
+          }
+          if (this.spawnDraft === d) this.closeSpawnWork();
+        } else {
+          detail = String(r.stderr || r.stdout || `exit ${r.code}`).trim().split("\n").slice(-1)[0] ?? "";
+        }
+        this.flash = { ok, text: `${label}: ${ok ? "started" : "failed"}${detail ? ` · ${clip(detail, 140)}` : ""}`, at: Date.now() };
+        notify({ title: `Factory HQ · ${label}`, body: clip(detail, 200) || undefined, level: ok ? "success" : "error" });
+      } catch (e) {
+        this.flash = { ok: false, text: `${label}: ${String(e?.message ?? e)}`, at: Date.now() };
+      } finally {
+        this.busyAction = null;
+        cx2.notify();
+        this.refresh(cx2, { fresh: true });
+      }
+    });
+  }
+
+  spawnComposer(t, c, cx) {
+    const d = this.spawnDraft;
+    if (!d) return div();
+    const busy = this.busyAction === "spawn-composer";
+    const catalog = this.spawnRepoCatalog();
+    const selectedKey = d.repoPath ? `${d.machine || ""}:${d.repoPath}` : "";
+    let repoChoices = catalog.slice(0, 16);
+    if (selectedKey && !repoChoices.some((r) => r.key === selectedKey)) {
+      const hit = catalog.find((r) => r.key === selectedKey) ?? {
+        key: selectedKey,
+        repo: d.repo || this.bareRepoName("", d.machine, d.repoPath),
+        repoPath: d.repoPath,
+        machine: d.machine || "",
+        label: d.machine ? `${d.machine}/${d.repo || this.bareRepoName("", d.machine, d.repoPath)}` : d.repo || d.repoPath,
+      };
+      repoChoices = [hit, ...repoChoices.slice(0, 15)];
+    }
+    const ctxLines = d.alertContext
+      ? String(d.alertContext)
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 2)
+      : [];
+    const repoLabel = d.machine ? `${d.machine}/${d.repo || d.repoPath}` : d.repo || d.repoPath || "none";
+    const primaryLabel = busy ? "Starting…" : d.mode === "new" ? "Create Bead & Start Work" : "Start Factory Work";
+
+    return card(t, {
+      title: d.mode === "existing" ? `Start Factory Work · ${d.issueId}` : "Start New Factory Work",
+      accent: d.mode === "new" ? c.violet : c.ok,
+      right: h_flex()
+        .gap(6)
+        .items_center()
+        .when(Boolean(d.sourceLabel), (el) => el.child(pill(d.sourceLabel, d.source === "alert" ? c.warn : c.info, { size: 10 })))
+        .child(
+          this.button(t, "spawn-close", "Close", {
+            tone: t.muted,
+            disabled: busy,
+            onClick: (_e, cx2) => {
+              cx2.stop_propagation();
+              this.closeSpawnWork(cx2);
+            },
+          }),
+        ),
+      body: v_flex()
+        .id("spawn-composer")
+        .gap(10)
+        .when(Boolean(d.hasExisting), (el) =>
+          el.child(
+            chipGroup(t, {
+              label: "target",
+              chips: [
+                this.chip(
+                  t,
+                  "spawn-mode-existing",
+                  `Existing bead ${d.issueId}`,
+                  d.mode === "existing",
+                  () => {
+                    d.mode = "existing";
+                    this.spawnTitleFocused = false;
+                    if (d.existingRepoPath) {
+                      d.repo = d.existingRepo;
+                      d.repoPath = d.existingRepoPath;
+                      d.machine = d.existingMachine;
+                    }
+                  },
+                  c.info,
+                ),
+                this.chip(
+                  t,
+                  "spawn-mode-new",
+                  "New bead",
+                  d.mode === "new",
+                  () => {
+                    d.mode = "new";
+                    if (!d.title && d.issueTitle) {
+                      d.title = d.issueTitle;
+                      this.spawnTitleInput?.set_value?.(d.title);
+                    }
+                  },
+                  c.violet,
+                ),
+              ],
+            }),
+          ),
+        )
+        .when(d.mode === "existing", (el) =>
+          el.child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .flex_wrap()
+              .px(10)
+              .py(7)
+              .rounded(8)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.border)
+              .child(pill(`Bead ${d.issueId}`, c.info, { size: 10 }))
+              .child(pill(`Repo ${repoLabel}`, c.teal, { size: 10 }))
+              .when(Boolean(d.issueTitle), (el2) => el2.child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).truncate().child(d.issueTitle))),
+          ),
+        )
+        .when(d.mode === "new", (el) =>
+          el
+            .child(
+              v_flex()
+                .gap(5)
+                .child(div().text_size(11).text_color(t.muted).child("New bead title:"))
+                .child(
+                  this.spawnTitleInput
+                    ? Input.new(this.spawnTitleInput)
+                        .w_full()
+                        .h(34)
+                        .px(10)
+                        .rounded(8)
+                        .border_1()
+                        .border_color(this.spawnTitleFocused ? t.accent : t.border)
+                        .bg(t.background)
+                        .text_size(12)
+                        .text_color(t.foreground)
+                    : div()
+                        .w_full()
+                        .h(34)
+                        .px(10)
+                        .rounded(8)
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.background)
+                        .flex()
+                        .items_center()
+                        .text_size(12)
+                        .text_color(t.dim)
+                        .child(d.title || "New bead title for factory work…"),
+                ),
+            )
+            .child(
+              repoChoices.length > 0
+                ? chipGroup(t, {
+                    label: "repo",
+                    chips: repoChoices.map((r, idx) =>
+                      this.chip(
+                        t,
+                        `spawn-repo-${idx}`,
+                        r.label,
+                        selectedKey === r.key,
+                        () => {
+                          d.repo = r.repo;
+                          d.repoPath = r.repoPath;
+                          d.machine = r.machine;
+                        },
+                        c.teal,
+                      ),
+                    ),
+                  })
+                : div().text_size(11).text_color(t.dim).child("No target repositories discovered yet — wait for bead scan or press r to refresh."),
+            )
+            .child(
+              chipGroup(t, {
+                label: "priority",
+                chips: [0, 1, 2, 3, 4].map((pr) =>
+                  this.chip(t, `spawn-pri-${pr}`, `P${pr}`, num(d.priority, 2) === pr, () => (d.priority = pr), priorityTone(pr, c)),
+                ),
+              }),
+            )
+            .when(ctxLines.length > 0, (el2) =>
+              el2.child(
+                v_flex()
+                  .px(10)
+                  .py(7)
+                  .gap(2)
+                  .rounded(8)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.border)
+                  .child(div().text_size(10).font_medium().text_color(t.dim).child("Alert details will be attached to the new bead description:"))
+                  .children(ctxLines.map((ln) => div().text_size(11).text_color(t.muted).truncate().child(clip(ln, 140)))),
+              ),
+            ),
+        )
+        .child(
+          v_flex()
+            .gap(5)
+            .child(div().text_size(11).text_color(t.muted).child("Annotation / description for agent work (optional — passed to .factory/task.json & agents):"))
+            .child(
+              this.spawnNoteInput
+                ? Input.new(this.spawnNoteInput)
+                    .w_full()
+                    .h(34)
+                    .px(10)
+                    .rounded(8)
+                    .border_1()
+                    .border_color(this.spawnNoteFocused ? t.accent : t.border)
+                    .bg(t.background)
+                    .text_size(12)
+                    .text_color(t.foreground)
+                : div()
+                    .w_full()
+                    .h(34)
+                    .px(10)
+                    .rounded(8)
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.background)
+                    .flex()
+                    .items_center()
+                    .text_size(12)
+                    .text_color(t.dim)
+                    .child(d.note || "Annotation or description for agent work (optional)…"),
+            ),
+        )
+        .child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .flex_wrap()
+            .child(
+              chipGroup(t, {
+                label: "lanes",
+                chips: ["auto", "2", "3"].map((v) => this.chip(t, `spawn-lanes-${v}`, v, String(d.lanes || "auto") === v, () => (d.lanes = v), c.info)),
+              }),
+            )
+            .child(
+              chipGroup(t, {
+                label: "mode",
+                chips: ["auto", "deliver", "pr", "commit-only", "local-only"].map((v) =>
+                  this.chip(t, `spawn-modeopt-${v}`, v, String(d.modeOpt || "auto") === v, () => (d.modeOpt = v), c.violet),
+                ),
+              }),
+            )
+            .when(Boolean(d.alertId), (el) =>
+              el.child(
+                this.chip(
+                  t,
+                  "spawn-ack-alert",
+                  d.ackAlert ? "☑ Ack alert after start" : "☐ Ack alert after start",
+                  Boolean(d.ackAlert),
+                  () => (d.ackAlert = !d.ackAlert),
+                  c.warn,
+                ),
+              ),
+            )
+            .child(div().flex_1())
+            .child(
+              this.button(t, "spawn-cancel", "Cancel", {
+                tone: t.muted,
+                disabled: busy,
+                onClick: (_e, cx2) => {
+                  cx2.stop_propagation();
+                  this.closeSpawnWork(cx2);
+                },
+              }),
+            )
+            .child(
+              this.button(t, "spawn-submit", primaryLabel, {
+                tone: c.ok,
+                disabled: busy,
+                onClick: (_e, cx2) => {
+                  cx2.stop_propagation();
+                  this.submitSpawnWork(cx2);
+                },
+              }),
+            ),
+        ),
+    });
   }
 
   openBeadInTab(ctx) {
@@ -1774,18 +2464,39 @@ export default class FactoryHq extends View {
           )
           .child(ageCell(t, fmtAgo(a.sort_ts)))
           .when(Boolean(ctx?.issueId && ctx?.repoPath), (el) =>
+            el
+              .child(
+                this.button(t, `spawn-${a.kind}-${a.target_id}`, "Spawn", {
+                  tone: c.info,
+                  confirm: true,
+                  onClick: (_e, cx) => {
+                    cx.stop_propagation();
+                    this.action(
+                      `spawn-${a.kind}-${a.target_id}`,
+                      `Spawn ${ctx.issueId}`,
+                      this.beadActionArgs(ctx, ["spawn", "--repo", ctx.repoPath, ctx.issueId, "--no-focus"]),
+                      cx,
+                    );
+                  },
+                }),
+              )
+              .child(
+                this.button(t, `start-${a.kind}-${a.target_id}`, "Start…", {
+                  tone: c.ok,
+                  onClick: (_e, cx) => {
+                    cx.stop_propagation();
+                    this.openSpawnFromAlert(a, cx);
+                  },
+                }),
+              ),
+          )
+          .when(!(ctx?.issueId && ctx?.repoPath) && (a.kind === "alert" || a.kind === "release" || a.kind === "beads"), (el) =>
             el.child(
-              this.button(t, `spawn-${a.kind}-${a.target_id}`, "Spawn", {
-                tone: c.info,
-                confirm: true,
+              this.button(t, `new-work-${a.kind}-${a.target_id || i}`, "New work", {
+                tone: c.ok,
                 onClick: (_e, cx) => {
                   cx.stop_propagation();
-                  this.action(
-                    `spawn-${a.kind}-${a.target_id}`,
-                    `Spawn ${ctx.issueId}`,
-                    this.beadActionArgs(ctx, ["spawn", "--repo", ctx.repoPath, ctx.issueId, "--no-focus"]),
-                    cx,
-                  );
+                  this.openSpawnFromAlert(a, cx, { preferNew: true });
                 },
               }),
             ),
@@ -1834,6 +2545,7 @@ export default class FactoryHq extends View {
             ),
           );
         if (!open || !info) return row;
+        const canSpawnFromDetail = a.kind === "alert" || a.kind === "proactive" || a.kind === "release" || a.kind === "beads" || a.kind === "lane";
         return v_flex()
           .gap(0)
           .child(row)
@@ -1845,11 +2557,12 @@ export default class FactoryHq extends View {
               )
               .when(info.lines.length === 0, (el) => el.child(div().text_size(11).text_color(t.dim).child("No additional details.")))
               .when(info.facts.length > 0, (el) => el.child(factGrid(t, info.facts)))
-              .when(Boolean(info.ceo?.address || info.laneId || info.releaseId || ctx?.issueId || a.kind === "beads"), (el) =>
+              .when(Boolean(info.ceo?.address || info.laneId || info.releaseId || ctx?.issueId || canSpawnFromDetail), (el) =>
                 el.child(
                   h_flex()
                     .gap(6)
                     .pt(2)
+                    .flex_wrap()
                     .when(Boolean(info.ceo?.address), (el2) =>
                       el2.child(
                         this.button(t, `att-focus-ceo-${i}`, "Focus CEO", {
@@ -1920,6 +2633,28 @@ export default class FactoryHq extends View {
                             cx.stop_propagation();
                             this.setTab("beads");
                             cx.notify();
+                          },
+                        }),
+                      ),
+                    )
+                    .when(canSpawnFromDetail, (el2) =>
+                      el2.child(
+                        this.button(t, `att-start-note-${i}`, "Start with note…", {
+                          tone: c.ok,
+                          onClick: (_e, cx) => {
+                            cx.stop_propagation();
+                            this.openSpawnFromAlert(a, cx);
+                          },
+                        }),
+                      ),
+                    )
+                    .when(Boolean(ctx?.issueId) && canSpawnFromDetail, (el2) =>
+                      el2.child(
+                        this.button(t, `att-new-bead-${i}`, "New bead from alert", {
+                          tone: c.violet,
+                          onClick: (_e, cx) => {
+                            cx.stop_propagation();
+                            this.openSpawnFromAlert(a, cx, { preferNew: true });
                           },
                         }),
                       ),
@@ -2269,6 +3004,16 @@ export default class FactoryHq extends View {
     const key = `beads:${i.repo}:${i.id}`;
     const open = this.expanded.has(key);
     const pt = priorityTone(i.priority, c);
+    const split = this.splitMachineRepo(i.repo_path, i.machine || "");
+    const canStart = (i.status === "open" || i.status === "ready" || i.status === "blocked") && Boolean(split.repoPath);
+    const startBtn = () =>
+      this.button(t, `bead-start-${i.repo}-${i.id}-${compact ? "c" : "f"}`, "Start…", {
+        tone: c.ok,
+        onClick: (_e, cx) => {
+          cx.stop_propagation();
+          this.openSpawnFromBead(i, cx);
+        },
+      });
     const row = rowShell(t, {
       id: `bead-${i.repo}-${i.id}-${compact ? "c" : "f"}`,
       tone: beadTone(i.status, c),
@@ -2285,9 +3030,10 @@ export default class FactoryHq extends View {
       .child(div().flex_1().min_w(0).truncate().child(i.title))
       .when(!compact, (el) => el.child(div().w(64).flex_none().text_size(10).text_color(t.dim).truncate().child(i.issue_type || "—")))
       .child(div().w(compact ? 90 : 130).flex_none().text_size(10).text_color(t.dim).truncate().child(i.repo))
-      .child(ageCell(t, fmtIsoAgo(i.updated_at || i.created_at)));
+      .child(ageCell(t, fmtIsoAgo(i.updated_at || i.created_at)))
+      .when(!compact, (el) => el.child(h_flex().w(68).flex_none().justify_end().when(canStart, (el2) => el2.child(startBtn()))))
+      .when(compact && canStart, (el) => el.child(startBtn()));
     if (!open) return row;
-    const split = this.splitMachineRepo(i.repo_path, "");
     const canAct = (i.status === "open" || i.status === "ready") && Boolean(split.repoPath);
     const ctx = { issueId: i.id, repo: i.repo, rawRepo: i.repo, repoPath: split.repoPath, machine: split.machine };
     return v_flex()
@@ -2310,36 +3056,51 @@ export default class FactoryHq extends View {
             ),
           )
           .child(div().text_size(12).text_color(i.description ? t.foreground : t.dim).child(i.description || "No description."))
-          .when(canAct, (el2) =>
+          .when(canAct || canStart, (el2) =>
             el2.child(
               h_flex()
                 .gap(6)
                 .pt(2)
-                .child(
-                  this.button(t, `bead-spawn-${i.repo}-${i.id}`, "Spawn", {
-                    tone: c.info,
-                    confirm: true,
-                    onClick: (_e, cx) =>
-                      this.action(
-                        `bead-spawn-${i.repo}-${i.id}`,
-                        `Spawn ${i.id}`,
-                        this.beadActionArgs(ctx, ["spawn", "--repo", ctx.repoPath, i.id, "--no-focus"]),
-                        cx,
-                      ),
-                  }),
+                .when(canAct, (el3) =>
+                  el3.child(
+                    this.button(t, `bead-spawn-${i.repo}-${i.id}`, "Spawn", {
+                      tone: c.info,
+                      confirm: true,
+                      onClick: (_e, cx) =>
+                        this.action(
+                          `bead-spawn-${i.repo}-${i.id}`,
+                          `Spawn ${i.id}`,
+                          this.beadActionArgs(ctx, ["spawn", "--repo", ctx.repoPath, i.id, "--no-focus"]),
+                          cx,
+                        ),
+                    }),
+                  ),
                 )
-                .child(
-                  this.button(t, `bead-snooze-${i.repo}-${i.id}`, "Snooze 24h", {
-                    tone: t.muted,
-                    confirm: true,
-                    onClick: (_e, cx) =>
-                      this.action(
-                        `bead-snooze-${i.repo}-${i.id}`,
-                        `Snooze ${i.id}`,
-                        this.hqActionArgs(["proactive", "triage", "record", "--repo", i.repo, "--issue", i.id, "--verdict", "manual_decision", "--reason", "Snoozed from factory-hq", "--snooze-hours", "24"]),
-                        cx,
-                      ),
-                  }),
+                .when(canStart, (el3) =>
+                  el3.child(
+                    this.button(t, `bead-start-note-${i.repo}-${i.id}`, "Start with note…", {
+                      tone: c.ok,
+                      onClick: (_e, cx) => {
+                        cx.stop_propagation();
+                        this.openSpawnFromBead(i, cx);
+                      },
+                    }),
+                  ),
+                )
+                .when(canAct, (el3) =>
+                  el3.child(
+                    this.button(t, `bead-snooze-${i.repo}-${i.id}`, "Snooze 24h", {
+                      tone: t.muted,
+                      confirm: true,
+                      onClick: (_e, cx) =>
+                        this.action(
+                          `bead-snooze-${i.repo}-${i.id}`,
+                          `Snooze ${i.id}`,
+                          this.hqActionArgs(["proactive", "triage", "record", "--repo", i.repo, "--issue", i.id, "--verdict", "manual_decision", "--reason", "Snoozed from factory-hq", "--snooze-hours", "24"]),
+                          cx,
+                        ),
+                    }),
+                  ),
                 ),
             ),
           ),
@@ -2373,6 +3134,12 @@ export default class FactoryHq extends View {
             num(counts.closed) ? [`✓ ${num(counts.closed)} closed`, c.ok] : null,
             `${num(b.repos_with_beads)}/${num(b.repos_scanned)} repos`,
             errs.length ? [`✗ ${errs.length} scan error${errs.length === 1 ? "" : "s"}`, c.alert] : null,
+          ],
+          right: [
+            this.button(t, "beads-new-work", "+ New Work", {
+              tone: c.ok,
+              onClick: (_e, cx) => this.openNewBeadWork(cx),
+            }),
           ],
         }),
       )

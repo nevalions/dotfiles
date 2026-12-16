@@ -229,6 +229,21 @@ class HqTuiState:
     decision_input: str = ""
     decision_scroll: int = 0
     pending_decision_action: tuple[str, str, str, str] | None = None
+    spawn_mode: bool = False
+    spawn_kind: str = "existing"
+    spawn_can_toggle_existing: bool = False
+    spawn_source_label: str = ""
+    spawn_issue_id: str = ""
+    spawn_issue_title: str = ""
+    spawn_repo_options: list[tuple[str, str, str]] = field(default_factory=list)
+    spawn_repo_index: int = 0
+    spawn_existing_repo_index: int = 0
+    spawn_title: str = ""
+    spawn_priority: int = 2
+    spawn_alert_context: str = ""
+    spawn_note: str = ""
+    spawn_field: str = "note"
+    pending_spawn_action: tuple[str, list[str]] | None = None
     decisions_selected: int = 0
     decisions_scroll: int = 0
     remote_decisions: list[dict[str, Any]] | None = None
@@ -589,6 +604,18 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
         if state.status_message:
             hint = f"{state.status_message} | {hint}"
         return RenderedLine(clamp_text(hint, width), "accent")
+    if state.spawn_mode:
+        if state.spawn_kind == "new":
+            hint = "Tab:next field  Left/Right:repo/prio  Ctrl+T:toggle  Enter:start  Esc:cancel"
+            if width < 82:
+                hint = "Tab:field  L/R:repo/prio  ^T:mode  Enter:start  Esc:cancel"
+        else:
+            hint = "Type:annotation  Ctrl+T:new bead  Enter:start  Esc:cancel"
+            if width < 72:
+                hint = "Type:note  ^T:new  Enter:start  Esc:cancel"
+        if state.status_message:
+            hint = f"{state.status_message} | {hint}"
+        return RenderedLine(clamp_text(hint, width), "accent")
     if state.search_mode and state.active_tab == "beads":
         prompt = f"Search: /{state.search_query}_  (Enter=keep, Esc=clear)"
         return RenderedLine(clamp_text(prompt, width), "accent")
@@ -603,18 +630,18 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
 
     if state.active_tab == "dash":
         if width >= 100:
-            hint = "j/k:attention  d:decide  Enter:jump  a:ack  PgUp/PgDn:scroll  w:window  r:refresh  0-6/Tab:view  q:quit"
+            hint = "j/k:attention  d:decide  s:spawn  n:new  Enter:jump  a:ack  PgUp/PgDn:scroll  w:window  r:refresh  0-6/Tab:view  q:quit"
         elif width >= 66:
-            hint = "j/k:attn d:decide Enter:jump a:ack PgDn:scr w:win r:ref 0-6:tab q:quit"
+            hint = "j/k:attn d:dec s:spn n:new Enter:jump a:ack w:win r:ref 0-6:tab q:quit"
         else:
-            hint = "j/k d Enter a w r 0-6 q"
+            hint = "j/k d s n Enter a w r 0-6 q"
     elif state.active_tab == "beads":
         if width >= 96:
-            hint = "j/k:nav  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  0-6/Tab:view  q:quit"
+            hint = "j/k:nav  s:spawn  n:new  Enter/Space:details  /:search  f:status  R:repo  c:clear  r:refresh  0-6/Tab:view  q:quit"
         elif width >= 58:
-            hint = "j/k:nav Enter:detail /:find f:st R:repo r:ref 0-6:tab q:quit"
+            hint = "j/k:nav s:spn n:new Enter:detail /:find f:st R:repo r:ref 0-6:tab q:quit"
         else:
-            hint = "j/k Enter / f R r 0-6 q"
+            hint = "j/k s n Enter / f R r 0-6 q"
     elif state.active_tab == "stats":
         if width >= 88:
             hint = "j/k:scroll  PgUp/PgDn:page  w:window  b:group-by  r:refresh  0-6/Tab:view  q:quit"
@@ -1569,6 +1596,272 @@ def render_decision_modal(state: HqTuiState, width: int, height: int) -> list[Re
     return [*header_lines, *visible_body, *bottom_lines][:h]
 
 
+_SPAWN_NEW_FIELDS: tuple[str, ...] = ("title", "repo", "priority", "note")
+
+
+def _split_repo_path_and_machine(raw_path: str, machine_hint: str = "") -> tuple[str, str]:
+    raw_s = (raw_path or "").strip()
+    m_hint = (machine_hint or "").strip()
+    if m_hint == "local":
+        m_hint = ""
+    if not raw_s:
+        return (m_hint, "")
+    if ":" in raw_s and not raw_s.startswith("/"):
+        m_split, clean_p = split_machine_key(raw_s)
+        eff_machine = m_hint or ("" if m_split == "local" else m_split)
+        return (eff_machine, clean_p.strip())
+    return (m_hint, raw_s)
+
+
+def _collect_spawn_repo_options(state: HqTuiState) -> list[tuple[str, str, str]]:
+    """Collect deduplicated `(label, repo_path, machine)` options from state inventory."""
+    options: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(label_hint: str, raw_path: str, machine_hint: str = "") -> None:
+        eff_machine, eff_path = _split_repo_path_and_machine(raw_path, machine_hint)
+        if not eff_path:
+            return
+        key = (eff_machine, eff_path)
+        if key in seen:
+            return
+        seen.add(key)
+        name = canonical_repo_name(label_hint, eff_path, eff_machine) or Path(eff_path).name or eff_path
+        label = f"{eff_machine}:{name}" if eff_machine else name
+        options.append((label, eff_path, eff_machine))
+
+    raw_autospawn = getattr(state, "autospawn_repos", None)
+    repo_rows = list(raw_autospawn) if isinstance(raw_autospawn, (list, tuple)) else autospawn_repos_list(state, filtered=False)
+    for row in repo_rows:
+        if not isinstance(row, dict):
+            continue
+        rname = str(row.get("repo") or "")
+        for rp in row.get("repo_paths") or ():
+            _add(rname, str(rp or ""), "")
+        if row.get("repo_path"):
+            _add(rname, str(row.get("repo_path") or ""), str(row.get("machine") or ""))
+
+    for rp in state.beads_snapshot.get("repo_paths") or ():
+        _add("", str(rp or ""), "")
+
+    for issue in state.beads_snapshot.get("issues") or ():
+        _add(
+            str(getattr(issue, "repo", "") or ""),
+            str(getattr(issue, "repo_path", "") or ""),
+            str(getattr(issue, "machine", "") or ""),
+        )
+
+    for ln in state.lanes:
+        _add(ln.repo_name, ln.repo_root, ln.machine)
+
+    for al in state.open_alerts:
+        _add(al.repo, al.repo_path, al.machine)
+
+    for pr in state.proactive_proposals:
+        _add(pr.repo, pr.repo_path, pr.machine)
+
+    for rel in state.releases:
+        _add(rel.repo_name, rel.repo_root, rel.machine)
+
+    return options
+
+
+def _open_spawn_modal(
+    state: HqTuiState,
+    *,
+    mode: str,
+    source_label: str,
+    issue_id: str = "",
+    issue_title: str = "",
+    repo: str = "",
+    repo_path: str = "",
+    machine: str = "",
+    title: str = "",
+    priority: int = 2,
+    alert_context: str = "",
+) -> None:
+    eff_machine, eff_repo_path = _split_repo_path_and_machine(repo_path, machine)
+    options = _collect_spawn_repo_options(state)
+    selected_idx = 0
+    if eff_repo_path:
+        match_idx = next(
+            (i for i, (_lbl, opt_p, opt_m) in enumerate(options) if opt_p == eff_repo_path and opt_m == eff_machine),
+            None,
+        )
+        if match_idx is None and not eff_machine:
+            match_idx = next((i for i, (_lbl, opt_p, _opt_m) in enumerate(options) if opt_p == eff_repo_path), None)
+        if match_idx is None:
+            name = canonical_repo_name(repo, eff_repo_path, eff_machine) or Path(eff_repo_path).name or eff_repo_path
+            label = f"{eff_machine}:{name}" if eff_machine else name
+            options.append((label, eff_repo_path, eff_machine))
+            selected_idx = len(options) - 1
+        else:
+            selected_idx = match_idx
+    elif repo:
+        target_canon = canonical_repo_name(repo, "", eff_machine)
+        match_idx = next(
+            (
+                i
+                for i, (opt_lbl, opt_p, opt_m) in enumerate(options)
+                if canonical_repo_name(opt_lbl, opt_p, opt_m) == target_canon
+                and (not eff_machine or opt_m == eff_machine)
+            ),
+            None,
+        )
+        if match_idx is not None:
+            selected_idx = match_idx
+
+    eff_mode = "existing" if mode == "existing" else "new"
+    state.spawn_mode = True
+    state.spawn_kind = eff_mode
+    state.spawn_can_toggle_existing = bool(issue_id.strip() and eff_repo_path)
+    state.spawn_source_label = source_label
+    state.spawn_issue_id = issue_id.strip()
+    state.spawn_issue_title = issue_title.strip()
+    state.spawn_repo_options = options
+    state.spawn_repo_index = selected_idx
+    state.spawn_existing_repo_index = selected_idx
+    state.spawn_title = title
+    state.spawn_priority = max(0, min(4, int(priority)))
+    state.spawn_alert_context = alert_context
+    state.spawn_note = ""
+    state.spawn_field = "note" if (eff_mode == "existing" or title.strip()) else "title"
+    state.status_message = ""
+
+
+def _build_spawn_argv(state: HqTuiState) -> tuple[str, list[str], str | None]:
+    """Validate modal inputs and build `(target_machine, sub_argv, error_msg)`."""
+    selected_repo_path = ""
+    selected_machine = ""
+    if state.spawn_repo_options:
+        idx = max(0, min(state.spawn_repo_index, len(state.spawn_repo_options) - 1))
+        _lbl, selected_repo_path, selected_machine = state.spawn_repo_options[idx]
+
+    target_machine = (selected_machine or state.hq_machine or "").strip()
+    repo_path = selected_repo_path.strip()
+    if not repo_path:
+        return (target_machine, [], "Select a target repository before starting work")
+
+    if state.spawn_kind == "existing":
+        issue_id = state.spawn_issue_id.strip()
+        if not issue_id:
+            return (target_machine, [], "Missing bead ID for existing-bead spawn")
+        sub_argv = ["--repo", repo_path, issue_id]
+    else:
+        title = state.spawn_title.strip()
+        if not title:
+            return (target_machine, [], "Enter a bead title before starting new work")
+        prio = max(0, min(4, int(state.spawn_priority)))
+        sub_argv = ["--repo", repo_path]
+        sub_argv.extend([f"--new={title}"] if title.startswith("-") else ["--new", title])
+        sub_argv.extend(["--priority", str(prio)])
+        ctx = state.spawn_alert_context.strip()
+        if ctx:
+            sub_argv.extend([f"--body={ctx}"] if ctx.startswith("-") else ["--body", ctx])
+
+    note = state.spawn_note.strip()
+    if note:
+        sub_argv.extend([f"--note={note}"] if note.startswith("-") else ["--note", note])
+    sub_argv.append("--no-focus")
+    return (target_machine, sub_argv, None)
+
+
+def render_spawn_modal(state: HqTuiState, width: int, height: int) -> list[RenderedLine]:
+    w = max(20, width)
+    h = max(4, height)
+    head_summary = summary_segments([(state.spawn_source_label, "muted")]) if state.spawn_source_label else []
+    top_lines: list[RenderedLine] = [
+        _dl(page_header("START FACTORY WORK", w, head_summary), "header"),
+    ]
+    if state.spawn_kind == "existing":
+        mode_segs: list[tuple[str, str]] = [
+            (" Mode: ", "muted"),
+            (f"Existing bead {state.spawn_issue_id}", "accent"),
+        ]
+        if state.spawn_can_toggle_existing:
+            mode_segs.append(("  (Ctrl+T -> New bead)", "muted"))
+        top_lines.append(_dl(clamp_segments(tuple(mode_segs), w), "normal"))
+        if state.spawn_issue_title:
+            top_lines.append(RenderedLine(clamp_text(f" Issue: {state.spawn_issue_title}", w), "detail"))
+    else:
+        mode_segs = [
+            (" Mode: ", "muted"),
+            ("New bead", "accent"),
+        ]
+        if state.spawn_can_toggle_existing:
+            mode_segs.append((f"  (Ctrl+T -> Existing bead {state.spawn_issue_id})", "muted"))
+        top_lines.append(_dl(clamp_segments(tuple(mode_segs), w), "normal"))
+
+    repo_label = "(none)"
+    if state.spawn_repo_options:
+        idx = max(0, min(state.spawn_repo_index, len(state.spawn_repo_options) - 1))
+        opt_lbl, opt_path, _opt_mach = state.spawn_repo_options[idx]
+        repo_label = f"{opt_lbl} ({opt_path})" if opt_lbl and opt_lbl != opt_path else opt_path
+    repo_active = state.spawn_kind == "new" and state.spawn_field == "repo"
+    repo_segs: list[tuple[str, str]] = [
+        (" › " if repo_active else "   ", "key" if repo_active else "muted"),
+        ("Target Repo: ", "muted"),
+        (repo_label, "accent" if repo_active else "normal"),
+    ]
+    if repo_active and len(state.spawn_repo_options) > 1:
+        repo_segs.append(("  (←/→)", "muted"))
+    top_lines.append(_dl(clamp_segments(tuple(repo_segs), w), "normal"))
+
+    if state.spawn_kind == "new":
+        title_active = state.spawn_field == "title"
+        title_segs: list[tuple[str, str]] = [
+            (" › " if title_active else "   ", "key" if title_active else "muted"),
+            ("Title: ", "muted"),
+            (state.spawn_title, "accent" if title_active else "normal"),
+        ]
+        if title_active:
+            title_segs.append(("_", "key"))
+        top_lines.append(_dl(clamp_segments(tuple(title_segs), w), "normal"))
+
+        prio_active = state.spawn_field == "priority"
+        prio_val = max(0, min(4, int(state.spawn_priority)))
+        prio_segs: list[tuple[str, str]] = [
+            (" › " if prio_active else "   ", "key" if prio_active else "muted"),
+            ("Priority: ", "muted"),
+            (f"P{prio_val}", "accent" if prio_active else ("warn" if prio_val in (0, 1) else "normal")),
+        ]
+        if prio_active:
+            prio_segs.append(("  (←/→ or 0-4)", "muted"))
+        top_lines.append(_dl(clamp_segments(tuple(prio_segs), w), "normal"))
+
+    note_active = state.spawn_field == "note" or state.spawn_kind == "existing"
+    note_segs: list[tuple[str, str]] = [
+        (" › " if note_active else "   ", "key" if note_active else "muted"),
+        ("Annotation / Note: ", "muted"),
+        (state.spawn_note, "accent" if note_active else "normal"),
+    ]
+    if note_active:
+        note_segs.append(("_", "key"))
+    bottom_lines: list[RenderedLine] = [
+        RenderedLine("─" * w, "divider"),
+        _dl(clamp_segments(tuple(note_segs), w), "accent" if note_active else "normal"),
+        RenderedLine(
+            clamp_text(" Tab next field · ←/→ repo/prio · Ctrl+T toggle existing/new · Enter start · Esc cancel", w),
+            "muted",
+        ),
+    ]
+
+    body_budget = max(0, h - len(top_lines) - len(bottom_lines))
+    middle_lines: list[RenderedLine] = []
+    if body_budget > 0 and state.spawn_alert_context.strip():
+        middle_lines.append(RenderedLine(clamp_text("   Alert Context:", w), "muted"))
+        for raw_ln in state.spawn_alert_context.replace("\\n", "\n").splitlines():
+            for wl in wrap_lines(raw_ln, max(10, w - 5)):
+                if len(middle_lines) >= body_budget:
+                    break
+                middle_lines.append(RenderedLine(clamp_text(f"     {wl}", w), "detail"))
+            if len(middle_lines) >= body_budget:
+                break
+    while len(middle_lines) < body_budget:
+        middle_lines.append(RenderedLine("", "normal"))
+    return [*top_lines, *middle_lines[:body_budget], *bottom_lines][:h]
+
+
 def pending_decisions_list(state: HqTuiState) -> list[dict[str, Any]]:
     if state.remote_decisions is not None:
         return list(state.remote_decisions)
@@ -2310,6 +2603,8 @@ def render_hq_tui_frame(
 
     if state.decision_mode:
         body = render_decision_modal(state, w, body_height)
+    elif state.spawn_mode:
+        body = render_spawn_modal(state, w, body_height)
     elif state.active_tab == "dash":
         body = render_dash_view(state, w, body_height, tz=tz)
     elif state.active_tab == "stats":
@@ -2529,6 +2824,251 @@ def _jump_to_attention(state: HqTuiState, item: AttentionItem) -> set[str]:
     return actions
 
 
+def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
+    """Resolve `item` on Dash into an existing-bead or new-bead spawn modal."""
+    issues = list(state.beads_snapshot.get("issues") or ())
+
+    def _find_issue(issue_id: str, repo_hint: str = "", machine_hint: str = "") -> BeadIssue | None:
+        if not issue_id:
+            return None
+        canon_hint = canonical_repo_name(repo_hint, "", machine_hint) if repo_hint else ""
+        fallback: BeadIssue | None = None
+        for iss in issues:
+            if iss.id != issue_id:
+                continue
+            if canon_hint and canonical_repo_name(iss.repo, iss.repo_path, iss.machine) == canon_hint:
+                return iss
+            if fallback is None:
+                fallback = iss
+        return fallback
+
+    def _from_lane(ln: LaneRecord, alert: AlertRecord | None = None) -> None:
+        issue_id = (ln.issue_id or (alert.issue_id if alert else "") or "").strip()
+        repo = (ln.repo_name or (alert.repo if alert else "") or "").strip()
+        repo_path = (ln.repo_root or (alert.repo_path if alert else "") or "").strip()
+        machine = (ln.machine or (alert.machine if alert else "") or "").strip()
+        matched_iss = _find_issue(issue_id, repo, machine)
+        if matched_iss is not None:
+            repo_path = repo_path or matched_iss.repo_path
+            repo = repo or matched_iss.repo
+            machine = machine or matched_iss.machine
+        issue_title = (ln.issue_title or (matched_iss.title if matched_iss else "") or (alert.title if alert else "") or item.label).strip()
+        ctx = ((alert.body if alert and alert.body else "") or item.detail or ln.blocker_summary or "").replace("\\n", "\n").strip()
+        if issue_id and repo_path:
+            _open_spawn_modal(
+                state,
+                mode="existing",
+                source_label=f"Lane: {ln.lane_id}",
+                issue_id=issue_id,
+                issue_title=issue_title,
+                repo=repo,
+                repo_path=repo_path,
+                machine=machine,
+                title=issue_title,
+                priority=matched_iss.priority if matched_iss is not None else 2,
+                alert_context=ctx,
+            )
+        else:
+            _open_spawn_modal(
+                state,
+                mode="new",
+                source_label=f"Lane: {ln.lane_id}",
+                repo=repo,
+                repo_path=repo_path,
+                machine=machine,
+                title=issue_title,
+                alert_context=ctx,
+            )
+
+    if item.kind in ("alert", "permission"):
+        matched_alert = next((a for a in state.open_alerts if a.alert_id == item.target_id), None)
+        if matched_alert is None and item.kind == "permission":
+            matched_lane = next((ln for ln in state.lanes if ln.lane_id == item.target_id), None)
+            _, raw_lid = split_machine_key(item.target_id)
+            lane_alert = next((a for a in state.open_alerts if a.lane_id in (item.target_id, raw_lid)), None)
+            if matched_lane is not None:
+                _from_lane(matched_lane, lane_alert)
+                return
+            matched_alert = lane_alert
+
+        if matched_alert is not None:
+            issue_id = (matched_alert.issue_id or "").strip()
+            repo = (matched_alert.repo or "").strip()
+            repo_path = (matched_alert.repo_path or "").strip()
+            machine = (matched_alert.machine or "").strip()
+            issue_title = ""
+            prio = 2
+
+            if matched_alert.lane_id:
+                _, raw_lid = split_machine_key(matched_alert.lane_id)
+                ln = next((l for l in state.lanes if l.lane_id in (matched_alert.lane_id, raw_lid)), None)
+                if ln is not None:
+                    issue_id = issue_id or (ln.issue_id or "").strip()
+                    repo = repo or (ln.repo_name or "").strip()
+                    repo_path = repo_path or (ln.repo_root or "").strip()
+                    machine = machine or (ln.machine or "").strip()
+                    issue_title = issue_title or (ln.issue_title or "").strip()
+
+            prop = next(
+                (
+                    p
+                    for p in state.proactive_proposals
+                    if (matched_alert.alert_id and p.alert_id == matched_alert.alert_id)
+                    or (matched_alert.dedupe_key and p.dedupe_key == matched_alert.dedupe_key)
+                    or (issue_id and p.issue_id == issue_id)
+                ),
+                None,
+            )
+            if prop is not None:
+                issue_id = issue_id or (prop.issue_id or "").strip()
+                repo = repo or (prop.repo or "").strip()
+                repo_path = repo_path or (prop.repo_path or "").strip()
+                machine = machine or (prop.machine or "").strip()
+                issue_title = issue_title or (prop.title or "").strip()
+                prio = prop.priority
+
+            matched_iss = _find_issue(issue_id, repo, machine)
+            if matched_iss is not None:
+                repo = repo or matched_iss.repo
+                repo_path = repo_path or matched_iss.repo_path
+                machine = machine or matched_iss.machine
+                issue_title = issue_title or matched_iss.title
+                prio = matched_iss.priority
+
+            title_str = (matched_alert.title or item.label or "").strip()
+            body_str = (matched_alert.body or "").replace("\\n", "\n").strip()
+            if body_str and body_str != title_str:
+                alert_ctx = f"{title_str}\n\n{body_str}" if title_str else body_str
+            else:
+                alert_ctx = body_str or title_str or item.detail
+
+            if issue_id and repo_path:
+                _open_spawn_modal(
+                    state,
+                    mode="existing",
+                    source_label=f"Alert: {matched_alert.alert_id}",
+                    issue_id=issue_id,
+                    issue_title=issue_title or title_str,
+                    repo=repo,
+                    repo_path=repo_path,
+                    machine=machine,
+                    title=issue_title or title_str,
+                    priority=prio,
+                    alert_context=alert_ctx,
+                )
+            else:
+                _open_spawn_modal(
+                    state,
+                    mode="new",
+                    source_label=f"Alert: {matched_alert.alert_id}",
+                    repo=repo,
+                    repo_path=repo_path,
+                    machine=machine,
+                    title=title_str,
+                    priority=prio,
+                    alert_context=alert_ctx,
+                )
+            return
+
+        _open_spawn_modal(
+            state,
+            mode="new",
+            source_label=f"Attention: {item.kind}",
+            title=item.label,
+            alert_context=(item.detail or item.label or "").strip(),
+        )
+        return
+
+    if item.kind == "proactive":
+        prop = next((p for p in state.proactive_proposals if p.issue_id == item.target_id), None)
+        matched_iss = _find_issue(item.target_id, prop.repo if prop else "", prop.machine if prop else "")
+        issue_id = (prop.issue_id if prop else (matched_iss.id if matched_iss else item.target_id)).strip()
+        repo = (prop.repo if prop else (matched_iss.repo if matched_iss else "")).strip()
+        repo_path = (prop.repo_path if prop else (matched_iss.repo_path if matched_iss else "")).strip()
+        machine = (prop.machine if prop else (matched_iss.machine if matched_iss else "")).strip()
+        issue_title = (prop.title if prop else (matched_iss.title if matched_iss else item.detail or item.label)).strip()
+        prio = prop.priority if prop is not None else (matched_iss.priority if matched_iss is not None else 2)
+        ctx = ((prop.reason or prop.tier_reason) if prop is not None else (item.detail or "")).strip()
+        if issue_id and repo_path:
+            _open_spawn_modal(
+                state,
+                mode="existing",
+                source_label=f"Proposal: {issue_id}",
+                issue_id=issue_id,
+                issue_title=issue_title,
+                repo=repo,
+                repo_path=repo_path,
+                machine=machine,
+                title=issue_title,
+                priority=prio,
+                alert_context=ctx,
+            )
+        else:
+            _open_spawn_modal(
+                state,
+                mode="new",
+                source_label=f"Proposal: {issue_id or item.label}",
+                repo=repo,
+                repo_path=repo_path,
+                machine=machine,
+                title=issue_title,
+                priority=prio,
+                alert_context=ctx or item.detail,
+            )
+        return
+
+    if item.kind == "lane":
+        matched_lane = next((ln for ln in state.lanes if ln.lane_id == item.target_id), None)
+        _, raw_lid = split_machine_key(item.target_id)
+        lane_alert = next((a for a in state.open_alerts if a.lane_id in (item.target_id, raw_lid)), None)
+        if matched_lane is not None:
+            _from_lane(matched_lane, lane_alert)
+            return
+
+    if item.kind == "release":
+        rel = next((r for r in state.releases if r.release_id == item.target_id), None)
+        if rel is not None:
+            matched_iss = _find_issue(rel.issue_id or "", rel.repo_name, rel.machine)
+            if (
+                matched_iss is not None
+                and (matched_iss.status or "").strip().lower() in ("open", "ready", "blocked")
+                and matched_iss.repo_path
+            ):
+                _open_spawn_modal(
+                    state,
+                    mode="existing",
+                    source_label=f"Release: {rel.release_id}",
+                    issue_id=matched_iss.id,
+                    issue_title=matched_iss.title,
+                    repo=matched_iss.repo or rel.repo_name,
+                    repo_path=matched_iss.repo_path or rel.repo_root,
+                    machine=matched_iss.machine or rel.machine,
+                    title=matched_iss.title,
+                    priority=matched_iss.priority,
+                    alert_context=(rel.error_summary or rel.rollout_detail or item.detail or "").strip(),
+                )
+            else:
+                _open_spawn_modal(
+                    state,
+                    mode="new",
+                    source_label=f"Release: {rel.release_id}",
+                    repo=rel.repo_name,
+                    repo_path=rel.repo_root,
+                    machine=rel.machine,
+                    title=f"Fix {rel.repo_name}: {item.label}",
+                    alert_context=(rel.error_summary or rel.rollout_detail or item.detail or "").strip(),
+                )
+            return
+
+    _open_spawn_modal(
+        state,
+        mode="new",
+        source_label=f"Attention: {item.kind}",
+        title="" if item.kind == "ceo" else item.label,
+        alert_context=(item.detail or item.label or "").strip(),
+    )
+
+
 def handle_key(
     state: HqTuiState,
     key: int | str,
@@ -2599,6 +3139,58 @@ def handle_key(
                 state.decision_selected_option = matched_opt
             else:
                 state.decision_input += k
+        return (False, actions)
+
+    if state.spawn_mode:
+        if k == "\x1b":
+            state.spawn_mode = False
+            state.status_message = "Spawn cancelled"
+        elif k in ("\t", "KEY_DOWN", "KEY_BTAB", "KEY_UP"):
+            if state.spawn_kind == "new":
+                cur_idx = _SPAWN_NEW_FIELDS.index(state.spawn_field) if state.spawn_field in _SPAWN_NEW_FIELDS else 0
+                delta = -1 if k in ("KEY_BTAB", "KEY_UP") else 1
+                state.spawn_field = _SPAWN_NEW_FIELDS[(cur_idx + delta) % len(_SPAWN_NEW_FIELDS)]
+            else:
+                state.spawn_field = "note"
+        elif k == "\x14":
+            if state.spawn_can_toggle_existing:
+                if state.spawn_kind == "existing":
+                    state.spawn_kind = "new"
+                    state.spawn_field = "note" if state.spawn_title.strip() else "title"
+                else:
+                    state.spawn_kind = "existing"
+                    state.spawn_repo_index = state.spawn_existing_repo_index
+                    state.spawn_field = "note"
+            else:
+                state.status_message = "No existing bead available for this item"
+        elif k in ("KEY_LEFT", "KEY_RIGHT"):
+            delta = -1 if k == "KEY_LEFT" else 1
+            if state.spawn_field == "repo" and state.spawn_repo_options:
+                state.spawn_repo_index = (state.spawn_repo_index + delta) % len(state.spawn_repo_options)
+            elif state.spawn_field == "priority" and state.spawn_kind == "new":
+                state.spawn_priority = max(0, min(4, state.spawn_priority + delta))
+        elif k in ("\n", "\r", "KEY_ENTER"):
+            target_machine, sub_argv, err_msg = _build_spawn_argv(state)
+            if err_msg is not None:
+                state.status_message = err_msg
+            else:
+                state.pending_spawn_action = (target_machine, sub_argv)
+                state.spawn_mode = False
+                state.status_message = f"Starting factory work ({state.spawn_issue_id or clamp_text(state.spawn_title, 32)})..."
+                actions.add("spawn_submit")
+        elif k in ("\x7f", "\b", "KEY_BACKSPACE"):
+            if state.spawn_field == "title" and state.spawn_kind == "new":
+                state.spawn_title = state.spawn_title[:-1]
+            elif state.spawn_field == "note" or state.spawn_kind == "existing":
+                state.spawn_note = state.spawn_note[:-1]
+        elif len(k) == 1 and k.isprintable():
+            if state.spawn_field == "title" and state.spawn_kind == "new":
+                state.spawn_title += k
+            elif state.spawn_field == "priority" and state.spawn_kind == "new":
+                if k in "01234":
+                    state.spawn_priority = int(k)
+            elif state.spawn_field == "note" or state.spawn_kind == "existing":
+                state.spawn_note += k
         return (False, actions)
 
     if state.search_mode and state.active_tab == "beads":
@@ -2750,6 +3342,55 @@ def handle_key(
             state.repo_filter = None
             state.beads_scroll = 0
             sync_beads_selection(state)
+        elif k == "s":
+            visible = sync_beads_selection(state)
+            sel_issue = next((iss for iss in visible if bead_key(iss) == state.selected_key), None)
+            if sel_issue is None:
+                state.status_message = "No bead selected (press n to create a new bead)"
+            elif (sel_issue.status or "").strip().lower() not in ("open", "ready", "blocked"):
+                state.status_message = f"Cannot spawn {sel_issue.id}: status is {sel_issue.status or 'unknown'} (need open, ready, or blocked)"
+            elif not (sel_issue.repo_path or "").strip():
+                state.status_message = f"Cannot spawn {sel_issue.id}: missing repo_path"
+            else:
+                _open_spawn_modal(
+                    state,
+                    mode="existing",
+                    source_label=f"Bead: {sel_issue.id}",
+                    issue_id=sel_issue.id,
+                    issue_title=sel_issue.title,
+                    repo=sel_issue.repo,
+                    repo_path=sel_issue.repo_path,
+                    machine=sel_issue.machine,
+                    title=sel_issue.title,
+                    priority=sel_issue.priority,
+                )
+        elif k == "n":
+            visible = sync_beads_selection(state)
+            sel_issue = next((iss for iss in visible if bead_key(iss) == state.selected_key), None)
+            target_repo = ""
+            target_repo_path = ""
+            target_machine = ""
+            if state.repo_filter:
+                target_repo = state.repo_filter
+                match_iss = next(
+                    (iss for iss in (state.beads_snapshot.get("issues") or ()) if iss.repo == state.repo_filter and iss.repo_path),
+                    None,
+                )
+                if match_iss is not None:
+                    target_repo_path = match_iss.repo_path
+                    target_machine = match_iss.machine
+            elif sel_issue is not None:
+                target_repo = sel_issue.repo
+                target_repo_path = sel_issue.repo_path
+                target_machine = sel_issue.machine
+            _open_spawn_modal(
+                state,
+                mode="new",
+                source_label="Beads: New bead",
+                repo=target_repo,
+                repo_path=target_repo_path,
+                machine=target_machine,
+            )
         elif k == "\x1b":
             if state.expanded_keys:
                 state.expanded_keys.clear()
@@ -2809,6 +3450,14 @@ def handle_key(
                 _open_decision_modal(state, lane_id=item.target_id, title=item.label, body=item.detail)
             else:
                 state.status_message = f"Select an alert or lane to decide ({item.kind})"
+        elif k == "s":
+            if attention:
+                item = attention[max(0, min(state.dash_selected, len(attention) - 1))]
+                _open_spawn_from_attention(state, item)
+            else:
+                state.status_message = "No attention item selected (press n to start new work)"
+        elif k == "n":
+            _open_spawn_modal(state, mode="new", source_label="Dash: New bead")
         return (False, actions)
 
     if state.active_tab == "stats":
@@ -3418,6 +4067,7 @@ def run_hq_tui(
     proactive_config_fn: Callable[[], ProactiveConfig] | None = None,
     config_snapshot_fn: Callable[[Sequence[RemoteHostSnapshot], Sequence[LaneRecord], dict[str, bool]], dict[str, Any]] | None = None,
     config_action_fn: Callable[[Sequence[str]], str] | None = None,
+    spawn_action_fn: Callable[[str, Sequence[str]], str] | None = None,
     remote_snapshot_fn: Callable[[], dict[str, Any]] | None = None,
     hq_machine: str = "",
     max_lanes: int = DEFAULT_MAX_LANES,
@@ -3670,6 +4320,8 @@ def run_hq_tui(
                     state.pending_repo_action = None
                     pending_cfg_act = state.pending_config_action
                     state.pending_config_action = None
+                    pending_spawn_act = state.pending_spawn_action
+                    state.pending_spawn_action = None
                     since_spec = SINCE_OPTIONS[state.since_index % len(SINCE_OPTIONS)]
                     skills_source = state.skills_source_filter
 
@@ -3684,6 +4336,19 @@ def run_hq_tui(
                     except Exception as exc:
                         with state_lock:
                             state.status_message = f"Config update failed: {exc}"
+
+                if pending_spawn_act is not None:
+                    target_machine, sub_argv = pending_spawn_act
+                    try:
+                        if spawn_action_fn is None:
+                            raise RuntimeError("spawn handler unavailable")
+                        msg = spawn_action_fn(target_machine, sub_argv)
+                        with state_lock:
+                            state.status_message = msg or "Started factory work"
+                        force_refresh.set()
+                    except Exception as exc:
+                        with state_lock:
+                            state.status_message = f"Spawn failed: {exc}"
 
                 if pending_repo_act is not None:
                     r_verb, r_name = pending_repo_act
