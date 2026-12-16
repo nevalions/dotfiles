@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import hashlib
 import io
 import json
 import math
@@ -82,7 +83,7 @@ class XdgSandboxMixin:
         }
         self._env_ctx = mock.patch.dict(os.environ, env_patch, clear=False)
         self._env_ctx.start()
-        for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_GO_API_KEY"):
+        for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_GO_API_KEY", "TYPESAFE_API_KEY"):
             os.environ.pop(k, None)
 
         cfg_dir = self.xdg_config / "herdr-voice-control"
@@ -470,6 +471,412 @@ class VoiceRouterTests(XdgSandboxMixin, unittest.TestCase):
         )
         self.assertEqual(rejected["intent"], "dictate")
 
+    def test_vendored_jevgate_sha256_matches_manifest(self) -> None:
+        mod_dir = Path(voice_router.__file__).resolve().parent
+        vendor_path = mod_dir / "jevgate_single.py"
+        sha_path = mod_dir / "jevgate_single.sha256"
+        expected_sha = sha_path.read_text(encoding="utf-8").strip().split()[0]
+        actual_sha = hashlib.sha256(vendor_path.read_bytes()).hexdigest()
+        self.assertEqual(actual_sha, expected_sha)
+
+        jg = voice_router.load_jevgate()
+        for attr in ("Jev", "Noul", "Choice", "Verdict", "Unsure", "JevHttpError", "JevTransportError"):
+            self.assertTrue(hasattr(jg, attr), f"missing {attr} in vendored jevgate_single")
+
+    def test_resolve_typesafe_api_key_precedence(self) -> None:
+        cfg_env, factory_env, hermes_env = voice_router.ENV_CANDIDATE_PATHS
+        hermes_env.parent.mkdir(parents=True, exist_ok=True)
+        factory_env.parent.mkdir(parents=True, exist_ok=True)
+        cfg_env.parent.mkdir(parents=True, exist_ok=True)
+
+        self.assertIsNone(voice_router.resolve_typesafe_api_key())
+
+        hermes_env.write_text('TYPESAFE_API_KEY="from-hermes"\n', encoding="utf-8")
+        self.assertEqual(voice_router.resolve_typesafe_api_key(), "from-hermes")
+
+        factory_env.write_text("export TYPESAFE_API_KEY='from-factory'\n", encoding="utf-8")
+        self.assertEqual(voice_router.resolve_typesafe_api_key(), "from-factory")
+
+        cfg_env.write_text("TYPESAFE_API_KEY=from-voice-cfg\n", encoding="utf-8")
+        self.assertEqual(voice_router.resolve_typesafe_api_key(), "from-voice-cfg")
+
+        with mock.patch.dict(os.environ, {"TYPESAFE_API_KEY": "from-env-typesafe"}, clear=False):
+            self.assertEqual(voice_router.resolve_typesafe_api_key(), "from-env-typesafe")
+
+    def test_jev_post_adapter_error_translation(self) -> None:
+        jg = voice_router.load_jevgate()
+
+        http_err = urllib.error.HTTPError(
+            "https://api.typesafe.ai/v1/systemone",
+            401,
+            "Unauthorized",
+            {},
+            io.BytesIO(b'{"error":"invalid api key"}'),
+        )
+        try:
+            with mock.patch.object(voice_router, "_default_http_post", side_effect=http_err):
+                with self.assertRaises(jg.JevHttpError) as ctx:
+                    voice_router._jev_post_adapter("https://api.typesafe.ai/v1/systemone", {"x": 1}, "ts-key", 5.0)
+            self.assertEqual(ctx.exception.status, 401)
+            self.assertIn("invalid api key", ctx.exception.text)
+        finally:
+            http_err.close()
+
+        with mock.patch.object(
+            voice_router,
+            "_default_http_post",
+            side_effect=RuntimeError("HTTP 401: Unauthorized"),
+        ):
+            with self.assertRaises(jg.JevHttpError) as ctx_rt:
+                voice_router._jev_post_adapter("https://api.typesafe.ai/v1/systemone", {"x": 1}, "ts-key", 5.0)
+        self.assertEqual(ctx_rt.exception.status, 401)
+
+        for timeout_exc in (
+            TimeoutError("timed out"),
+            subprocess.TimeoutExpired(cmd="curl", timeout=5.0),
+            urllib.error.URLError(TimeoutError("timed out")),
+            RuntimeError("curl HTTP POST failed (28): Operation timed out"),
+        ):
+            with self.subTest(timeout_exc=type(timeout_exc).__name__):
+                with mock.patch.object(voice_router, "_default_http_post", side_effect=timeout_exc):
+                    with self.assertRaises(jg.JevTransportError) as ctx_to:
+                        voice_router._jev_post_adapter("https://api.typesafe.ai/v1/systemone", {"x": 1}, "ts-key", 5.0)
+                self.assertEqual(ctx_to.exception.reason, "timeout")
+
+        for transport_exc in (
+            urllib.error.URLError("connection refused"),
+            OSError("network unreachable"),
+            RuntimeError("curl HTTP POST failed (7): Failed to connect"),
+        ):
+            with self.subTest(transport_exc=type(transport_exc).__name__):
+                with mock.patch.object(voice_router, "_default_http_post", side_effect=transport_exc):
+                    with self.assertRaises(jg.JevTransportError) as ctx_tr:
+                        voice_router._jev_post_adapter("https://api.typesafe.ai/v1/systemone", {"x": 1}, "ts-key", 5.0)
+                self.assertEqual(ctx_tr.exception.reason, "transport")
+
+    def _make_fake_jev_client(self, answers_builder):
+        jg = voice_router.load_jevgate()
+
+        class FakeJevClient:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+
+            def ask(self, state: str, questions: dict, *, schema_version: int, context=None):
+                self.calls.append({"state": state, "questions": questions, "schema_version": schema_version})
+                answers = answers_builder(jg, questions)
+                meta = {
+                    "model": "jev-1.13.0",
+                    "model_version": "jev-1.13.0",
+                    "latency_ms": 18,
+                    "input_tokens": 120,
+                    "cost_usd": 0.000005,
+                    "unsure": "timeout" if any(isinstance(v, jg.Unsure) for v in answers.values()) else None,
+                }
+                return jg.Verdict(answers, meta)
+
+        return FakeJevClient()
+
+    def _base_jev_answers(self, jg, questions: dict, **overrides):
+        def ch(val: str, conf: float = 0.92):
+            return jg.Choice(val, {val: conf}, conf)
+
+        answers = {
+            "is_ui_command": jg.Noul(0.05),
+            "is_agent_interrupt": jg.Noul(0.05),
+            "is_dictation_to_agent": jg.Noul(0.05),
+            "ui_command": ch("space.next", 0.20),
+            "direction": ch("left", 0.20),
+            "split_direction": ch("right", 0.20),
+            "terminal_tool": ch("lazygit", 0.20),
+            "scroll_action": ch("up", 0.20),
+            "is_explicit_destructive_intent": jg.Noul(0.10),
+        }
+        if "names_specific_space" in questions:
+            answers["names_specific_space"] = jg.Noul(0.05)
+            answers["target_space"] = ch("sp-1", 0.20)
+        if "names_specific_tab" in questions:
+            answers["names_specific_tab"] = jg.Noul(0.05)
+            answers["target_tab"] = ch("tb-1", 0.20)
+        if "names_specific_agent" in questions:
+            answers["names_specific_agent"] = jg.Noul(0.05)
+            answers["target_agent"] = ch("term-claude", 0.20)
+        if "names_specific_mod" in questions:
+            answers["names_specific_mod"] = jg.Noul(0.05)
+            answers["target_mod"] = ch("picker", 0.20)
+        answers.update(overrides)
+        return answers
+
+    def test_route_text_with_jev_ui_commands_and_target_resolution(self) -> None:
+        cases = [
+            (
+                "bring up the deployments panel",
+                "mod.open",
+                {"name": "factory-deployments"},
+                lambda jg, q: self._base_jev_answers(
+                    jg,
+                    q,
+                    is_ui_command=jg.Noul(0.95),
+                    ui_command=jg.Choice("mod.open", {"mod.open": 0.94}, 0.94),
+                    names_specific_mod=jg.Noul(0.91),
+                    target_mod=jg.Choice("factory-deployments", {"factory-deployments": 0.92}, 0.92),
+                ),
+            ),
+            (
+                "divide this pane vertically downward",
+                "pane.split",
+                {"direction": "down"},
+                lambda jg, q: self._base_jev_answers(
+                    jg,
+                    q,
+                    is_ui_command=jg.Noul(0.93),
+                    ui_command=jg.Choice("pane.split", {"pane.split": 0.95}, 0.95),
+                    split_direction=jg.Choice("down", {"down": 0.91}, 0.91),
+                ),
+            ),
+            (
+                "hop over to devops workspace",
+                "space.select",
+                {"id": "sp-2"},
+                lambda jg, q: self._base_jev_answers(
+                    jg,
+                    q,
+                    is_ui_command=jg.Noul(0.94),
+                    ui_command=jg.Choice("space.select", {"space.select": 0.96}, 0.96),
+                    names_specific_space=jg.Noul(0.92),
+                    target_space=jg.Choice("sp-2", {"sp-2": 0.93}, 0.93),
+                ),
+            ),
+            (
+                "take the terminal back to the very top",
+                "terminal.scroll",
+                {"to": "top"},
+                lambda jg, q: self._base_jev_answers(
+                    jg,
+                    q,
+                    is_ui_command=jg.Noul(0.91),
+                    ui_command=jg.Choice("terminal.scroll", {"terminal.scroll": 0.93}, 0.93),
+                    scroll_action=jg.Choice("top", {"top": 0.92}, 0.92),
+                ),
+            ),
+            (
+                "jump focus over to codex",
+                "agent.focus",
+                {"terminal": "term-codex"},
+                lambda jg, q: self._base_jev_answers(
+                    jg,
+                    q,
+                    is_ui_command=jg.Noul(0.92),
+                    ui_command=jg.Choice("agent.focus", {"agent.focus": 0.93}, 0.93),
+                    names_specific_agent=jg.Noul(0.91),
+                    target_agent=jg.Choice("term-codex", {"term-codex": 0.94}, 0.94),
+                ),
+            ),
+        ]
+        for transcript, exp_cmd, exp_args, builder in cases:
+            with self.subTest(command=exp_cmd):
+                client = self._make_fake_jev_client(builder)
+                dec = voice_router.route_text_with_jev(transcript, SAMPLE_CONTEXT, jev_client=client)
+                self.assertIsNotNone(dec)
+                assert dec is not None
+                self.assertEqual(dec["intent"], "command")
+                self.assertEqual(dec["command"], exp_cmd)
+                self.assertEqual(dec["args"], exp_args)
+                self.assertEqual(dec["router"], "jev")
+                self.assertFalse(dec["needs_confirm"])
+                self.assertEqual(dec["jev_meta"]["model"], "jev-1.13.0")
+                self.assertIn("ui_command", dec["jev_meta"]["probabilities"])
+
+    def test_route_text_with_jev_dictate_vs_commands_mode(self) -> None:
+        client = self._make_fake_jev_client(
+            lambda jg, q: self._base_jev_answers(
+                jg,
+                q,
+                is_dictation_to_agent=jg.Noul(0.94),
+                names_specific_agent=jg.Noul(0.88),
+                target_agent=jg.Choice("term-claude", {"term-claude": 0.90}, 0.90),
+            )
+        )
+        auto_dec = voice_router.route_text_with_jev(
+            "please refactor the parser module",
+            SAMPLE_CONTEXT,
+            route_mode="auto",
+            jev_client=client,
+        )
+        self.assertIsNotNone(auto_dec)
+        assert auto_dec is not None
+        self.assertEqual(auto_dec["intent"], "dictate")
+        self.assertEqual(auto_dec["text"], "please refactor the parser module")
+        self.assertEqual(auto_dec["terminal"], "term-claude")
+        self.assertFalse(auto_dec["needs_confirm"])
+
+        self.assertIsNone(
+            voice_router.route_text_with_jev(
+                "please refactor the parser module",
+                SAMPLE_CONTEXT,
+                route_mode="commands",
+                jev_client=client,
+            )
+        )
+
+        # route_mode="dictate" short-circuits before calling Jev
+        call_count_before = len(client.calls)
+        self.assertIsNone(
+            voice_router.route_text_with_jev(
+                "open hq",
+                SAMPLE_CONTEXT,
+                route_mode="dictate",
+                jev_client=client,
+            )
+        )
+        self.assertEqual(len(client.calls), call_count_before)
+
+    def test_route_text_with_jev_interrupt_and_destructive_confirm_gating(self) -> None:
+        # Interrupt with target_agent matching and is_explicit_destructive_intent < 0.85 -> needs_confirm=True
+        ambiguous_int = self._make_fake_jev_client(
+            lambda jg, q: self._base_jev_answers(
+                jg,
+                q,
+                is_agent_interrupt=jg.Noul(0.92),
+                names_specific_agent=jg.Noul(0.91),
+                target_agent=jg.Choice("term-codex", {"term-codex": 0.93}, 0.93),
+                is_explicit_destructive_intent=jg.Noul(0.72),
+            )
+        )
+        dec_int = voice_router.route_text_with_jev("maybe stop codex for a sec", SAMPLE_CONTEXT, jev_client=ambiguous_int)
+        self.assertIsNotNone(dec_int)
+        assert dec_int is not None
+        self.assertEqual(dec_int["intent"], "interrupt")
+        self.assertEqual(dec_int["terminal"], "term-codex")
+        self.assertTrue(dec_int["needs_confirm"])
+
+        # Explicit interrupt >= 0.85 -> needs_confirm=False
+        explicit_int = self._make_fake_jev_client(
+            lambda jg, q: self._base_jev_answers(
+                jg,
+                q,
+                is_agent_interrupt=jg.Noul(0.96),
+                names_specific_agent=jg.Noul(0.91),
+                target_agent=jg.Choice("term-codex", {"term-codex": 0.93}, 0.93),
+                is_explicit_destructive_intent=jg.Noul(0.91),
+            )
+        )
+        dec_int_exp = voice_router.route_text_with_jev("kill codex right now", SAMPLE_CONTEXT, jev_client=explicit_int)
+        self.assertIsNotNone(dec_int_exp)
+        assert dec_int_exp is not None
+        self.assertFalse(dec_int_exp["needs_confirm"])
+
+        # DESTRUCTIVE_HERDR_COMMANDS (space.close) gates needs_confirm on destructive_gate (0.85)
+        self.assertIn("space.close", voice_router.DESTRUCTIVE_HERDR_COMMANDS)
+        soft_close = self._make_fake_jev_client(
+            lambda jg, q: self._base_jev_answers(
+                jg,
+                q,
+                is_ui_command=jg.Noul(0.91),
+                ui_command=jg.Choice("space.close", {"space.close": 0.92}, 0.92),
+                is_explicit_destructive_intent=jg.Noul(0.65),
+            )
+        )
+        dec_close_soft = voice_router.route_text_with_jev("probably close this workspace", SAMPLE_CONTEXT, jev_client=soft_close)
+        self.assertIsNotNone(dec_close_soft)
+        assert dec_close_soft is not None
+        self.assertEqual(dec_close_soft["command"], "space.close")
+        self.assertTrue(dec_close_soft["needs_confirm"])
+
+        hard_close = self._make_fake_jev_client(
+            lambda jg, q: self._base_jev_answers(
+                jg,
+                q,
+                is_ui_command=jg.Noul(0.97),
+                ui_command=jg.Choice("space.close", {"space.close": 0.96}, 0.96),
+                is_explicit_destructive_intent=jg.Noul(0.93),
+            )
+        )
+        dec_close_hard = voice_router.route_text_with_jev("close this space immediately", SAMPLE_CONTEXT, jev_client=hard_close)
+        self.assertIsNotNone(dec_close_hard)
+        assert dec_close_hard is not None
+        self.assertEqual(dec_close_hard["command"], "space.close")
+        self.assertFalse(dec_close_hard["needs_confirm"])
+
+    def test_route_text_with_jev_unsure_and_ambiguous_return_none(self) -> None:
+        unsure_client = self._make_fake_jev_client(
+            lambda jg, q: self._base_jev_answers(jg, q, is_ui_command=jg.Unsure("timeout"))
+        )
+        self.assertIsNone(voice_router.route_text_with_jev("open hq", SAMPLE_CONTEXT, jev_client=unsure_client))
+
+        multi_true = self._make_fake_jev_client(
+            lambda jg, q: self._base_jev_answers(
+                jg,
+                q,
+                is_ui_command=jg.Noul(0.88),
+                is_agent_interrupt=jg.Noul(0.86),
+            )
+        )
+        self.assertIsNone(voice_router.route_text_with_jev("stop and switch", SAMPLE_CONTEXT, jev_client=multi_true))
+
+        marginal = self._make_fake_jev_client(
+            lambda jg, q: self._base_jev_answers(
+                jg,
+                q,
+                is_ui_command=jg.Noul(0.50),
+                is_agent_interrupt=jg.Noul(0.50),
+                is_dictation_to_agent=jg.Noul(0.50),
+            )
+        )
+        self.assertIsNone(voice_router.route_text_with_jev("hmm", SAMPLE_CONTEXT, jev_client=marginal))
+
+    def test_classify_confirm_reply_deterministic_and_jev(self) -> None:
+        self.assertEqual(voice_router.classify_confirm_reply("yes"), "confirm")
+        self.assertEqual(voice_router.classify_confirm_reply("Go ahead!"), "confirm")
+        self.assertEqual(voice_router.classify_confirm_reply("no"), "cancel")
+        self.assertEqual(voice_router.classify_confirm_reply("Never mind"), "cancel")
+        self.assertEqual(voice_router.classify_confirm_reply(""), "unclear")
+        self.assertEqual(voice_router.classify_confirm_reply("uh maybe"), "unclear")
+
+        jg = voice_router.load_jevgate()
+
+        class FakeConfirmClient:
+            def __init__(self, answers: dict) -> None:
+                self._answers = answers
+
+            def ask(self, _state, _questions, *, schema_version: int):
+                return jg.Verdict(self._answers, {"schema_version": schema_version})
+
+        self.assertEqual(
+            voice_router.classify_confirm_reply(
+                "yep pull the trigger",
+                jev_client=FakeConfirmClient({"is_confirming": jg.Noul(0.91), "is_canceling": jg.Noul(0.05)}),
+            ),
+            "confirm",
+        )
+        self.assertEqual(
+            voice_router.classify_confirm_reply(
+                "hold off on that",
+                jev_client=FakeConfirmClient({"is_confirming": jg.Noul(0.04), "is_canceling": jg.Noul(0.93)}),
+            ),
+            "cancel",
+        )
+        self.assertEqual(
+            voice_router.classify_confirm_reply(
+                "not sure",
+                jev_client=FakeConfirmClient({"is_confirming": jg.Noul(0.60), "is_canceling": jg.Noul(0.60)}),
+            ),
+            "unclear",
+        )
+        self.assertEqual(
+            voice_router.classify_confirm_reply(
+                "yes and no",
+                jev_client=FakeConfirmClient({"is_confirming": jg.Noul(0.90), "is_canceling": jg.Noul(0.90)}),
+            ),
+            "unclear",
+        )
+        self.assertEqual(
+            voice_router.classify_confirm_reply(
+                "pardon",
+                jev_client=FakeConfirmClient({"is_confirming": jg.Unsure("timeout"), "is_canceling": jg.Unsure("timeout")}),
+            ),
+            "unclear",
+        )
+
 
 class VoiceWorkerTests(XdgSandboxMixin, unittest.TestCase):
     def test_pcm_rms_and_level_and_wav_bytes(self) -> None:
@@ -534,6 +941,7 @@ class VoiceWorkerTests(XdgSandboxMixin, unittest.TestCase):
 
         with (
             mock.patch.object(voice_worker, "collect_context", return_value=SAMPLE_CONTEXT),
+            mock.patch.object(voice_worker, "detect_echo_cancel_active", return_value=None),
             mock.patch.object(voice_worker.shutil, "which", return_value="/usr/bin/fake"),
             mock.patch.object(voice_worker.subprocess, "run", side_effect=fake_run),
         ):
@@ -710,6 +1118,191 @@ class VoiceWorkerTests(XdgSandboxMixin, unittest.TestCase):
                         {"contents": []},
                         {"Content-Type": "application/json"},
                     )
+
+    def test_route_transcript_cascade(self) -> None:
+        cfg = dict(voice_worker.DEFAULT_CONFIG, jev_enabled=True)
+
+        # 1. Deterministic match skips Jev and Flash
+        with (
+            mock.patch.object(voice_router, "resolve_typesafe_api_key", return_value="ts-key"),
+            mock.patch.object(voice_router, "route_text_with_jev") as jev_spy,
+            mock.patch.object(voice_router, "route_text_with_flash") as flash_spy,
+        ):
+            dec_det = voice_worker.route_transcript("next space", SAMPLE_CONTEXT, "auto", cfg=cfg)
+        self.assertEqual(dec_det["command"], "space.next")
+        jev_spy.assert_not_called()
+        flash_spy.assert_not_called()
+
+        # 2. Unmatched deterministic -> Jev hit skips Flash
+        jev_hit = {
+            "intent": "command",
+            "command": "mod.open",
+            "args": {"name": "factory-hq"},
+            "terminal": None,
+            "text": "",
+            "reason": "jev mod.open",
+            "router": "jev",
+        }
+        with (
+            mock.patch.object(voice_router, "resolve_typesafe_api_key", return_value="ts-key"),
+            mock.patch.object(voice_router, "route_text_with_jev", return_value=jev_hit) as jev_spy,
+            mock.patch.object(voice_router, "route_text_with_flash") as flash_spy,
+        ):
+            dec_jev = voice_worker.route_transcript("show me the factory board", SAMPLE_CONTEXT, "auto", cfg=cfg)
+        self.assertEqual(dec_jev, jev_hit)
+        jev_spy.assert_called_once()
+        flash_spy.assert_not_called()
+
+        # 3. Jev returns None -> Flash fallback in auto mode
+        flash_hit = {
+            "intent": "command",
+            "command": "space.select",
+            "args": {"id": "sp-2"},
+            "terminal": None,
+            "text": "",
+            "reason": "flash",
+        }
+        with (
+            mock.patch.object(voice_router, "resolve_typesafe_api_key", return_value="ts-key"),
+            mock.patch.object(voice_router, "route_text_with_jev", return_value=None) as jev_spy,
+            mock.patch.object(voice_router, "route_text_with_flash", return_value=flash_hit) as flash_spy,
+        ):
+            dec_flash = voice_worker.route_transcript("take me to devops", SAMPLE_CONTEXT, "auto", cfg=cfg)
+        self.assertEqual(dec_flash, flash_hit)
+        jev_spy.assert_called_once()
+        flash_spy.assert_called_once()
+
+        # 4. Both Jev and Flash return None -> deterministic dictate fallback
+        with (
+            mock.patch.object(voice_router, "resolve_typesafe_api_key", return_value="ts-key"),
+            mock.patch.object(voice_router, "route_text_with_jev", return_value=None),
+            mock.patch.object(voice_router, "route_text_with_flash", return_value=None),
+        ):
+            dec_fb = voice_worker.route_transcript("explain why this test failed", SAMPLE_CONTEXT, "auto", cfg=cfg)
+        self.assertEqual(dec_fb["intent"], "dictate")
+        self.assertEqual(dec_fb["text"], "explain why this test failed")
+
+    def test_run_text_oneshot_destructive_confirm_and_ctl_cancel(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+        with (
+            mock.patch.object(voice_worker, "collect_context", return_value=SAMPLE_CONTEXT),
+            mock.patch.object(voice_worker, "detect_echo_cancel_active", return_value=None),
+            mock.patch.object(voice_worker.shutil, "which", return_value="/usr/bin/fake"),
+            mock.patch.object(voice_worker.subprocess, "run", side_effect=fake_run),
+        ):
+            self.assertEqual(voice_worker.main(["--run-text", "close space"]), 0)
+            self.assertEqual(calls, [])
+
+            st_pending = json.loads(voice_worker.STATE_PATH.read_text(encoding="utf-8"))
+            self.assertEqual(st_pending["phase"], "confirming")
+            self.assertIsNotNone(st_pending["pending_confirm"])
+            self.assertEqual(st_pending["pending_confirm"]["command"], "space.close")
+            self.assertEqual(st_pending["pending_confirm"]["summary"], "close space")
+            self.assertEqual([e["kind"] for e in st_pending["log"]], ["YOU", "CONFIRM"])
+
+            self.assertEqual(voice_worker.main(["--ctl", "confirm"]), 0)
+            self.assertEqual(calls, [["herdr-app", "do", "space.close", "{}"]])
+
+            st_after_confirm = json.loads(voice_worker.STATE_PATH.read_text(encoding="utf-8"))
+            self.assertEqual(st_after_confirm["phase"], "off")
+            self.assertIsNone(st_after_confirm["pending_confirm"])
+            self.assertEqual(st_after_confirm["log"][-1]["kind"], "CMD")
+
+            # Hold another destructive action and cancel it via --ctl cancel
+            self.assertEqual(voice_worker.main(["--run-text", "close tab"]), 0)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(voice_worker.main(["--ctl", "cancel"]), 0)
+            self.assertEqual(len(calls), 1)
+
+            st_after_cancel = json.loads(voice_worker.STATE_PATH.read_text(encoding="utf-8"))
+            self.assertEqual(st_after_cancel["phase"], "off")
+            self.assertIsNone(st_after_cancel["pending_confirm"])
+            self.assertEqual(st_after_cancel["log"][-1]["text"], "Cancelled")
+
+    def test_worker_pending_confirm_utterance_and_ttl_expiration(self) -> None:
+        worker = voice_worker.VoiceWorker()
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+        with (
+            mock.patch.object(voice_worker.shutil, "which", return_value="/usr/bin/fake"),
+            mock.patch.object(voice_worker.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(voice_router, "classify_confirm_reply", side_effect=["unclear", "confirm", "cancel"]),
+        ):
+            worker.state["pending_confirm"] = voice_worker._build_pending_confirm(
+                {"intent": "command", "command": "pane.close", "args": {}, "reason": "close pane"},
+                {"space": "work", "terminal": "term-claude", "label": "work · term-claude"},
+                transcript="close pane",
+            )
+            worker.set_phase("confirming", level=0)
+
+            # 1. Unclear reply keeps pending_confirm active
+            self.assertTrue(worker._handle_pending_confirm_utterance("maybe", SAMPLE_CONTEXT, {}))
+            self.assertIsNotNone(worker.state["pending_confirm"])
+            self.assertEqual(worker.state["phase"], "confirming")
+            self.assertEqual(calls, [])
+
+            # 2. Confirm reply executes and clears pending_confirm
+            self.assertTrue(worker._handle_pending_confirm_utterance("yes", SAMPLE_CONTEXT, {}))
+            self.assertIsNone(worker.state["pending_confirm"])
+            self.assertEqual(worker.state["phase"], "off")
+            self.assertEqual(calls, [["herdr-app", "do", "pane.close", "{}"]])
+
+            # 3. Cancel reply clears pending_confirm without executing
+            worker.state["pending_confirm"] = voice_worker._build_pending_confirm(
+                {"intent": "interrupt", "terminal": "term-codex", "reason": "interrupt"},
+                {"space": "devops", "terminal": "term-codex", "label": "devops · term-codex"},
+                transcript="stop codex",
+            )
+            worker.set_phase("confirming", level=0)
+            self.assertTrue(worker._handle_pending_confirm_utterance("no", SAMPLE_CONTEXT, {}))
+            self.assertIsNone(worker.state["pending_confirm"])
+            self.assertEqual(worker.state["phase"], "off")
+            self.assertEqual(len(calls), 1)
+
+        # 4. TTL expiration clears pending_confirm and returns False from _handle_pending_confirm_utterance
+        expired = {
+            "id": "exp-1",
+            "intent": "command",
+            "command": "space.close",
+            "args": {},
+            "terminal": None,
+            "summary": "close space",
+            "created_at": 1000.0,
+            "expires_at": 1030.0,
+        }
+        self.assertTrue(voice_worker._is_pending_confirm_active(expired, now=1010.0))
+        self.assertFalse(voice_worker._is_pending_confirm_active(expired, now=1030.0))
+        self.assertFalse(voice_worker._is_pending_confirm_active(expired, now=1031.0))
+
+        worker.state["pending_confirm"] = dict(expired)
+        worker.set_phase("confirming", level=0)
+        self.assertFalse(worker._handle_pending_confirm_utterance("yes", SAMPLE_CONTEXT, {}))
+        self.assertIsNone(worker.state["pending_confirm"])
+        self.assertEqual(worker.state["phase"], "off")
+        self.assertEqual(worker.state["log"][-1]["text"], "Confirmation timed out")
+
+        # Expired pending_confirm on disk is also dropped on VoiceWorker startup
+        persisted = voice_worker.default_state(worker.cfg, worker.caps)
+        persisted["pending_confirm"] = dict(expired)
+        voice_worker._atomic_write_json(voice_worker.STATE_PATH, persisted)
+        restarted = voice_worker.VoiceWorker()
+        self.assertIsNone(restarted.state["pending_confirm"])
+
+        # Expired pending_confirm blocks --ctl confirm
+        voice_worker._atomic_write_json(voice_worker.STATE_PATH, persisted)
+        self.assertEqual(voice_worker.main(["--ctl", "confirm"]), 1)
+        st_expired_ctl = json.loads(voice_worker.STATE_PATH.read_text(encoding="utf-8"))
+        self.assertIsNone(st_expired_ctl["pending_confirm"])
+        self.assertEqual(st_expired_ctl["error"], "Confirmation timed out")
 
 
 if __name__ == "__main__":

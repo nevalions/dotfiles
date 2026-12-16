@@ -539,3 +539,216 @@ test("element reuse invariant holds across renders and rejects reused children",
   parentA.child(sharedChild);
   assert.throws(() => parentB.child(sharedChild), /element reused as a child/);
 });
+
+test("renders Jev controls, no key badge, Safe mode, CONFIRMING phase, and confirm banner", async () => {
+  const nowSec = Date.now() / 1000;
+  const { view, cx } = await boot({
+    config: {
+      backend: "local",
+      capture_mode: "ptt",
+      route_mode: "auto",
+      tts_enabled: false,
+      jev_enabled: true,
+      confirm_destructive: true,
+    },
+    state: {
+      phase: "CONFIRMING",
+      beat: nowSec,
+      level: 0,
+      typesafe_key_present: false,
+      pending_confirm: {
+        id: "pc-1",
+        intent: "command",
+        command: "space.close",
+        args: {},
+        summary: "close space",
+        transcript: "close this workspace",
+        reason: "jev space.close",
+      },
+      log: [],
+    },
+  });
+
+  let root = view.render(cx)[ELEMENT];
+  let out = text(root);
+  assert.ok(out.includes("CONFIRMING"));
+  assert.ok(out.includes("Safe: Confirm"));
+
+  const jevToggle = findById(root, "vc-jev-toggle");
+  assert.ok(jevToggle);
+  const jevText = text(jevToggle);
+  assert.ok(jevText.includes("Jev: On"));
+  assert.ok(jevText.includes("no key"));
+
+  const banner = findById(root, "vc-confirm-banner");
+  assert.ok(banner);
+  const bannerText = text(banner);
+  assert.ok(bannerText.includes("Confirm destructive action: close space"));
+  assert.ok(bannerText.includes('"close this workspace"'));
+  assert.ok(bannerText.includes("jev space.close"));
+  assert.ok(findById(banner, "vc-confirm-yes"));
+  assert.ok(findById(banner, "vc-confirm-no"));
+  assert.ok(text(findById(root, "vc-footer")).includes("Y/N"));
+
+  // Toggle to Jev Off (with key present) and Safe: Direct, and clear pending_confirm
+  view.config = {
+    ...view.config,
+    jev_enabled: false,
+    confirm_destructive: false,
+  };
+  view.state = {
+    ...view.state,
+    phase: "OFF",
+    typesafe_key_present: true,
+    pending_confirm: null,
+  };
+  root = view.render(cx)[ELEMENT];
+  out = text(root);
+  const jevOffText = text(findById(root, "vc-jev-toggle"));
+  assert.ok(jevOffText.includes("Jev: Off"));
+  assert.ok(!jevOffText.includes("no key"));
+  assert.ok(out.includes("Safe: Direct"));
+  assert.equal(findById(root, "vc-confirm-banner"), null);
+});
+
+test("clicks on Jev, confirm-mode, confirm-yes, and confirm-no dispatch expected ctl actions", async () => {
+  const nowSec = Date.now() / 1000;
+  const { view, cx, sink, files, settle } = await boot({
+    config: {
+      backend: "local",
+      capture_mode: "ptt",
+      route_mode: "auto",
+      tts_enabled: false,
+      jev_enabled: true,
+      confirm_destructive: true,
+    },
+    state: {
+      phase: "CONFIRMING",
+      beat: nowSec,
+      typesafe_key_present: true,
+      pending_confirm: {
+        id: "pc-click",
+        intent: "command",
+        command: "space.close",
+        summary: "close space",
+      },
+      log: [],
+    },
+    onExec: async (_cmd, args, _opts, f) => {
+      if (args[1] === "--ctl" && args[2] === "set_config") {
+        const patch = JSON.parse(args[4]);
+        const cur = JSON.parse(f[CONFIG_PATH]);
+        f[CONFIG_PATH] = JSON.stringify({ ...cur, ...patch });
+      } else if (args[1] === "--ctl" && (args[2] === "confirm" || args[2] === "cancel")) {
+        const curState = JSON.parse(f[STATE_PATH]);
+        f[STATE_PATH] = JSON.stringify({ ...curState, phase: "off", pending_confirm: null });
+      }
+      return { code: 0, stdout: "ok", stderr: "" };
+    },
+  });
+
+  let root = view.render(cx)[ELEMENT];
+  findById(root, "vc-jev-toggle").handlers.on_click({}, cx);
+  await settle();
+  assert.equal(view.jevEnabled(), false);
+  assert.ok(sink.execs.some((e) => e.args[2] === "set_config" && e.args[4] === '{"jev_enabled":false}'));
+
+  root = view.render(cx)[ELEMENT];
+  findById(root, "vc-confirm-mode-toggle").handlers.on_click({}, cx);
+  await settle();
+  assert.equal(view.confirmDestructive(), false);
+  assert.ok(sink.execs.some((e) => e.args[2] === "set_config" && e.args[4] === '{"confirm_destructive":false}'));
+
+  // Click vc-confirm-yes -> --ctl confirm
+  root = view.render(cx)[ELEMENT];
+  findById(root, "vc-confirm-yes").handlers.on_click({}, cx);
+  await settle();
+  assert.ok(sink.execs.some((e) => e.args[1] === "--ctl" && e.args[2] === "confirm"));
+  assert.equal(view.pendingConfirm(), null);
+
+  // Restore pending_confirm and click vc-confirm-no -> --ctl cancel
+  const pending = { id: "pc-click-2", intent: "interrupt", summary: "interrupt codex" };
+  files[STATE_PATH] = JSON.stringify({ phase: "CONFIRMING", beat: nowSec, pending_confirm: pending, log: [] });
+  view.state = { ...view.state, phase: "CONFIRMING", pending_confirm: pending };
+  root = view.render(cx)[ELEMENT];
+  findById(root, "vc-confirm-no").handlers.on_click({}, cx);
+  await settle();
+  assert.ok(sink.execs.some((e) => e.args[1] === "--ctl" && e.args[2] === "cancel"));
+  assert.equal(view.pendingConfirm(), null);
+});
+
+test("keyboard shortcuts handle j toggle and y/enter/n/escape while pending_confirm is active", async () => {
+  const nowSec = Date.now() / 1000;
+  const pending = { id: "pc-kbd", intent: "command", command: "pane.close", summary: "close pane" };
+  const { view, cx, sink, files, settle } = await boot({
+    config: {
+      backend: "local",
+      capture_mode: "ptt",
+      route_mode: "auto",
+      tts_enabled: false,
+      jev_enabled: true,
+      confirm_destructive: true,
+    },
+    state: {
+      phase: "CONFIRMING",
+      beat: nowSec,
+      pending_confirm: pending,
+      log: [],
+    },
+    onExec: async (_cmd, args, _opts, f) => {
+      if (args[1] === "--ctl" && args[2] === "set_config") {
+        const patch = JSON.parse(args[4]);
+        const cur = JSON.parse(f[CONFIG_PATH]);
+        f[CONFIG_PATH] = JSON.stringify({ ...cur, ...patch });
+      } else if (args[1] === "--ctl" && (args[2] === "confirm" || args[2] === "cancel")) {
+        const curState = JSON.parse(f[STATE_PATH]);
+        f[STATE_PATH] = JSON.stringify({ ...curState, phase: "off", pending_confirm: null });
+      }
+      return { code: 0, stdout: "ok", stderr: "" };
+    },
+  });
+
+  // j toggles jev_enabled
+  view.onKey({ key: "j" }, cx);
+  await settle();
+  assert.equal(view.jevEnabled(), false);
+  assert.ok(sink.execs.some((e) => e.args[2] === "set_config" && e.args[4] === '{"jev_enabled":false}'));
+
+  // y confirms pending action
+  view.onKey({ key: "y" }, cx);
+  await settle();
+  assert.equal(sink.execs.filter((e) => e.args[2] === "confirm").length, 1);
+  assert.equal(view.pendingConfirm(), null);
+  assert.equal(sink.closeOverlays.length, 0);
+
+  // enter confirms pending action
+  files[STATE_PATH] = JSON.stringify({ phase: "CONFIRMING", beat: nowSec, pending_confirm: pending, log: [] });
+  view.state = { ...view.state, phase: "CONFIRMING", pending_confirm: pending };
+  view.onKey({ key: "Return" }, cx);
+  await settle();
+  assert.equal(sink.execs.filter((e) => e.args[2] === "confirm").length, 2);
+  assert.equal(view.pendingConfirm(), null);
+  assert.equal(sink.closeOverlays.length, 0);
+
+  // n cancels pending action without closing overlay
+  files[STATE_PATH] = JSON.stringify({ phase: "CONFIRMING", beat: nowSec, pending_confirm: pending, log: [] });
+  view.state = { ...view.state, phase: "CONFIRMING", pending_confirm: pending };
+  view.onKey({ key: "n" }, cx);
+  await settle();
+  assert.equal(sink.execs.filter((e) => e.args[2] === "cancel").length, 1);
+  assert.equal(view.pendingConfirm(), null);
+  assert.equal(sink.closeOverlays.length, 0);
+
+  // escape cancels pending action without closing overlay
+  files[STATE_PATH] = JSON.stringify({ phase: "CONFIRMING", beat: nowSec, pending_confirm: pending, log: [] });
+  view.state = { ...view.state, phase: "CONFIRMING", pending_confirm: pending };
+  view.onKey({ key: "Escape" }, cx);
+  await settle();
+  assert.equal(sink.execs.filter((e) => e.args[2] === "cancel").length, 2);
+  assert.equal(view.pendingConfirm(), null);
+  assert.equal(sink.closeOverlays.length, 0);
+
+  // escape closes overlay once pending_confirm is cleared
+  view.onKey({ key: "Escape" }, cx);
+  assert.deepEqual(sink.closeOverlays, ["ov-voice"]);
+});

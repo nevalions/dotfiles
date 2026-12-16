@@ -23,17 +23,30 @@ const BEAT_STALE_MS = 5000;
 const FLASH_MS = 8000;
 const LOG_LIMIT = 120;
 
-const PHASES = new Set(["OFF", "LISTENING", "HEARING", "TRANSCRIBING", "ROUTING", "EXECUTING", "SPEAKING", "ERROR"]);
-const ACTIVE_PHASES = new Set(["LISTENING", "HEARING", "TRANSCRIBING", "ROUTING", "EXECUTING", "SPEAKING"]);
+const PHASES = new Set(["OFF", "LISTENING", "HEARING", "TRANSCRIBING", "ROUTING", "CONFIRMING", "EXECUTING", "SPEAKING", "ERROR"]);
+const ACTIVE_PHASES = new Set(["LISTENING", "HEARING", "TRANSCRIBING", "ROUTING", "CONFIRMING", "EXECUTING", "SPEAKING"]);
 
 const KEY_HINTS = [
   ["Space", "Start/Stop"],
   ["M", "Backend"],
   ["V", "PTT/VAD"],
   ["T", "TTS"],
+  ["J", "Jev"],
   ["S", "Skip"],
   ["Esc", "Close"],
 ];
+
+export function defaultConfig() {
+  return {
+    backend: "local",
+    capture_mode: "ptt",
+    route_mode: "auto",
+    tts_enabled: true,
+    auto_listen_on_open: false,
+    jev_enabled: true,
+    confirm_destructive: true,
+  };
+}
 
 function palette(t) {
   return {
@@ -117,6 +130,8 @@ export function phaseTone(phase, c, t) {
       return c.warn;
     case "ROUTING":
       return c.violet;
+    case "CONFIRMING":
+      return c.warn;
     case "EXECUTING":
       return c.perm;
     case "SPEAKING":
@@ -134,8 +149,27 @@ export function logKindTone(kind, c, t) {
   if (k === "CMD") return c.ok;
   if (k === "DICTATE") return c.violet;
   if (k === "TTS") return c.teal;
+  if (k === "JEV") return c.teal;
+  if (k === "CONFIRM") return c.warn;
   if (k === "ERR" || k === "ERROR") return c.alert;
   return t.muted || c.warn;
+}
+
+export function pendingConfirmSummary(pc) {
+  if (!pc || typeof pc !== "object") return "";
+  if (pc.summary) return String(pc.summary);
+  if (pc.action_summary) return String(pc.action_summary);
+  if (pc.label) return String(pc.label);
+  if (pc.description) return String(pc.description);
+  if (pc.action) return String(pc.action);
+  if (pc.command) {
+    const argStr =
+      pc.args && typeof pc.args === "object" && Object.keys(pc.args).length > 0
+        ? ` ${JSON.stringify(pc.args)}`
+        : "";
+    return `${pc.command}${argStr}`;
+  }
+  return "Destructive action pending";
 }
 
 export function formatTimestamp(ts) {
@@ -402,11 +436,30 @@ export default class VoiceControl extends View {
   }
 
   ttsEnabled() {
-    return Boolean(this.effectiveSetting("tts_enabled", true));
+    return Boolean(this.effectiveSetting("tts_enabled", defaultConfig().tts_enabled));
   }
 
   autoListenOnOpen() {
-    return Boolean(this.effectiveSetting("auto_listen_on_open", false));
+    return Boolean(this.effectiveSetting("auto_listen_on_open", defaultConfig().auto_listen_on_open));
+  }
+
+  jevEnabled() {
+    return Boolean(this.effectiveSetting("jev_enabled", defaultConfig().jev_enabled));
+  }
+
+  confirmDestructive() {
+    return Boolean(this.effectiveSetting("confirm_destructive", defaultConfig().confirm_destructive));
+  }
+
+  typesafeKeyPresent() {
+    if (this.state && typeof this.state.typesafe_key_present === "boolean") return this.state.typesafe_key_present;
+    if (this.config && typeof this.config.typesafe_key_present === "boolean") return this.config.typesafe_key_present;
+    return null;
+  }
+
+  pendingConfirm() {
+    const pc = this.state?.pending_confirm;
+    return pc && typeof pc === "object" && !Array.isArray(pc) ? pc : null;
   }
 
   phase() {
@@ -664,6 +717,56 @@ export default class VoiceControl extends View {
     this.setConfig({ auto_listen_on_open: !this.autoListenOnOpen() }, cx);
   }
 
+  toggleJev(cx) {
+    this.setConfig({ jev_enabled: !this.jevEnabled() }, cx);
+  }
+
+  toggleConfirmMode(cx) {
+    this.setConfig({ confirm_destructive: !this.confirmDestructive() }, cx);
+  }
+
+  confirmPending(cx) {
+    if (this.busy) return;
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.runCtl("confirm", {}, cx);
+        if (res.ok) {
+          if (this.state && typeof this.state === "object") {
+            this.state = { ...this.state, pending_confirm: null };
+          }
+          this.setFlash(true, "Confirmed action");
+        }
+      } finally {
+        this.busy = false;
+        this.pollState(cx);
+        cx.notify();
+      }
+    });
+  }
+
+  cancelPending(cx) {
+    if (this.busy) return;
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.runCtl("cancel", {}, cx);
+        if (res.ok) {
+          if (this.state && typeof this.state === "object") {
+            this.state = { ...this.state, pending_confirm: null };
+          }
+          this.setFlash(true, "Cancelled action");
+        }
+      } finally {
+        this.busy = false;
+        this.pollState(cx);
+        cx.notify();
+      }
+    });
+  }
+
   submitTypedCommand(cx) {
     const raw = this.inputState ? this.inputState.value() : this.inputText;
     const text = String(raw ?? "").trim();
@@ -734,10 +837,26 @@ export default class VoiceControl extends View {
     const m = e?.modifiers;
     if (m?.control || m?.alt || m?.platform) return;
 
+    if (this.pendingConfirm()) {
+      if (key === "y" || key === "enter") {
+        this.confirmPending(cx);
+        cx.stop_propagation();
+        cx.notify();
+        return;
+      }
+      if (key === "n" || key === "escape") {
+        this.cancelPending(cx);
+        cx.stop_propagation();
+        cx.notify();
+        return;
+      }
+    }
+
     if (key === "space") this.toggleListening(cx);
     else if (key === "m") this.switchBackend(cx);
     else if (key === "v") this.toggleCaptureMode(cx);
     else if (key === "t") this.toggleTts(cx);
+    else if (key === "j") this.toggleJev(cx);
     else if (key === "s") this.skipTts(cx);
     else if (key === "escape") this.closeSelf();
     else return;
@@ -799,7 +918,7 @@ export default class VoiceControl extends View {
               .text_size(10)
               .text_color(t.dim)
               .child(
-                `${this.backend() === "gemini" ? "Gemini" : "Local Whisper"} · ${this.captureMode().toUpperCase()} · ${this.routeMode()}`,
+                `${this.backend() === "gemini" ? "Gemini" : "Local Whisper"} · ${this.captureMode().toUpperCase()} · ${this.routeMode()}${this.jevEnabled() ? " · Jev" : ""}`,
               ),
           ),
       )
@@ -834,8 +953,11 @@ export default class VoiceControl extends View {
     const route = this.routeMode();
     const ttsOn = this.ttsEnabled();
     const autoListen = this.autoListenOnOpen();
+    const jevEnabled = this.jevEnabled();
+    const confirmDestructive = this.confirmDestructive();
     const fwMissing = this.fasterWhisperInstalled() === false;
     const gemMissing = this.geminiKeyPresent() === false;
+    const typesafeMissing = this.typesafeKeyPresent() === false;
 
     return v_flex()
       .id("vc-mode-bar")
@@ -931,6 +1053,7 @@ export default class VoiceControl extends View {
           .child(div().flex_1())
           .child(
             h_flex()
+              .flex_wrap()
               .gap(6)
               .items_center()
               .child(
@@ -945,6 +1068,22 @@ export default class VoiceControl extends View {
                   active: autoListen,
                   tone: c.perm,
                   onClick: (_e, cx2) => this.toggleAutoListen(cx2),
+                }),
+              )
+              .child(
+                segmentPill(t, "vc-jev-toggle", jevEnabled ? "Jev: On" : "Jev: Off", {
+                  active: jevEnabled,
+                  tone: c.teal,
+                  badge: typesafeMissing ? "no key" : null,
+                  badgeTone: c.warn,
+                  onClick: (_e, cx2) => this.setConfig({ jev_enabled: !jevEnabled }, cx2),
+                }),
+              )
+              .child(
+                segmentPill(t, "vc-confirm-mode-toggle", confirmDestructive ? "Safe: Confirm" : "Safe: Direct", {
+                  active: confirmDestructive,
+                  tone: confirmDestructive ? c.warn : c.perm,
+                  onClick: (_e, cx2) => this.setConfig({ confirm_destructive: !confirmDestructive }, cx2),
                 }),
               ),
           ),
@@ -1159,6 +1298,96 @@ export default class VoiceControl extends View {
 
   renderBanners(t, c) {
     const out = [];
+    const pc = this.pendingConfirm();
+    if (pc) {
+      const summary = clip(pendingConfirmSummary(pc), 96);
+      const transcript = clip(pc.transcript ?? pc.text ?? "", 96);
+      const reason = clip(pc.reason ?? "", 80);
+      out.push(
+        v_flex()
+          .id("vc-confirm-banner")
+          .flex_none()
+          .mx(16)
+          .mt(10)
+          .px(12)
+          .py(10)
+          .gap(8)
+          .rounded(8)
+          .bg(alpha(c.warn, 0.14))
+          .border_1()
+          .border_color(alpha(c.warn, 0.65))
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(div().w(8).h(8).rounded(999).bg(c.warn).flex_none())
+              .child(
+                v_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(2)
+                  .child(
+                    div()
+                      .text_size(12)
+                      .font_semibold()
+                      .text_color(c.warn)
+                      .truncate()
+                      .child(`Confirm destructive action: ${summary}`),
+                  )
+                  .when(Boolean(transcript), (el) =>
+                    el.child(div().text_size(11).text_color(t.foreground).truncate().child(`"${transcript}"`)),
+                  )
+                  .when(Boolean(reason), (el) =>
+                    el.child(div().text_size(10).text_color(t.muted).truncate().child(reason)),
+                  ),
+              )
+              .child(
+                h_flex()
+                  .flex_none()
+                  .gap(6)
+                  .items_center()
+                  .child(
+                    h_flex()
+                      .id("vc-confirm-yes")
+                      .h(28)
+                      .px(10)
+                      .items_center()
+                      .rounded(6)
+                      .bg(alpha(c.warn, 0.22))
+                      .border_1()
+                      .border_color(alpha(c.warn, 0.7))
+                      .text_size(11)
+                      .font_semibold()
+                      .text_color(c.warn)
+                      .when(!this.busy, (el) =>
+                        el.cursor_pointer().hover((s) => s.bg(alpha(c.warn, 0.34))).on_click((_e, cx2) => this.confirmPending(cx2)),
+                      )
+                      .when(this.busy, (el) => el.opacity(0.6))
+                      .child("Confirm (Y)"),
+                  )
+                  .child(
+                    h_flex()
+                      .id("vc-confirm-no")
+                      .h(28)
+                      .px(10)
+                      .items_center()
+                      .rounded(6)
+                      .bg(t.raised)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(11)
+                      .font_semibold()
+                      .text_color(t.muted)
+                      .when(!this.busy, (el) =>
+                        el.cursor_pointer().hover((s) => s.bg(alpha(c.alert, 0.16)).text_color(c.alert)).on_click((_e, cx2) => this.cancelPending(cx2)),
+                      )
+                      .when(this.busy, (el) => el.opacity(0.6))
+                      .child("Cancel (N)"),
+                  ),
+              ),
+          ),
+      );
+    }
     if (this.error) {
       out.push(
         h_flex()
@@ -1291,6 +1520,7 @@ export default class VoiceControl extends View {
   }
 
   renderFooter(t) {
+    const hints = this.pendingConfirm() ? [["Y/N", "Confirm"], ...KEY_HINTS] : KEY_HINTS;
     return h_flex()
       .id("vc-footer")
       .flex_none()
@@ -1303,7 +1533,7 @@ export default class VoiceControl extends View {
       .border_t(1)
       .border_color(t.border)
       .children(
-        KEY_HINTS.map(([k, label]) =>
+        hints.map(([k, label]) =>
           h_flex()
             .flex_none()
             .gap(5)

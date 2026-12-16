@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.parse
@@ -57,6 +59,7 @@ ALLOWED_HERDR_COMMANDS: frozenset[str] = frozenset(
 )
 
 ALLOWED_TERMINAL_OPEN_ARGVS: frozenset[str] = frozenset({"lazygit", "k9s", "factory-ctl"})
+DESTRUCTIVE_HERDR_COMMANDS: frozenset[str] = frozenset({"space.close", "tab.close", "pane.close"})
 ALLOWED_DIRECTIONS: frozenset[str] = frozenset({"left", "right", "up", "down"})
 ALLOWED_SPLIT_DIRECTIONS: frozenset[str] = frozenset({"right", "down"})
 ALLOWED_INTENTS: frozenset[str] = frozenset({"command", "dictate", "interrupt", "noop"})
@@ -218,6 +221,26 @@ def resolve_gemini_api_key() -> Optional[str]:
 def resolve_opencode_go_api_key() -> Optional[str]:
     """Return OPENCODE_GO_API_KEY from env or known .env files."""
     return _resolve_env_keys(("OPENCODE_GO_API_KEY",))
+
+
+def resolve_typesafe_api_key() -> Optional[str]:
+    """Return TYPESAFE_API_KEY from env or known .env files."""
+    return _resolve_env_keys(("TYPESAFE_API_KEY",))
+
+
+def load_jevgate() -> Any:
+    """Load the local single-file jevgate module cleanly."""
+    name = "voice_control_jevgate_single"
+    if name in sys.modules:
+        return sys.modules[name]
+    vendor_path = Path(__file__).resolve().parent / "jevgate_single.py"
+    spec = importlib.util.spec_from_file_location(name, vendor_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load vendored jevgate from {vendor_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def _match_space(query: str, context: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -1024,3 +1047,644 @@ def route_text_with_flash(
         return _apply_llm_decision(parsed, raw, ctx, mode, "flash")
     except (urllib.error.URLError, ValueError, json.JSONDecodeError, OSError):
         return None
+
+
+_HERDR_COMMAND_DESCRIPTIONS: dict[str, str] = {
+    "space.select": "Select or switch to a specific workspace/space by name or index",
+    "space.next": "Switch to the next workspace/space",
+    "space.prev": "Switch to the previous workspace/space",
+    "space.new": "Create or open a new workspace/space",
+    "space.close": "Close or delete the current workspace/space",
+    "space.rename": "Rename the current workspace/space",
+    "tab.select": "Select or switch to a specific tab by name or index",
+    "tab.next": "Switch to the next tab",
+    "tab.prev": "Switch to the previous tab",
+    "tab.new": "Create or open a new tab",
+    "tab.close": "Close the current tab",
+    "tab.rename": "Rename the current tab",
+    "tab.settle": "Settle or park the current tab",
+    "tab.unsettle": "Unsettle or restore a settled tab",
+    "pane.split": "Split the current pane right (side-by-side) or down (stacked)",
+    "pane.close": "Close the current pane",
+    "pane.focus": "Focus a pane",
+    "pane.go": "Move pane focus left, right, up, or down",
+    "pane.zoom": "Toggle zoom/maximize on the current pane",
+    "pane.swap": "Swap the current pane with an adjacent pane",
+    "pane.rename": "Rename the current pane",
+    "agent.next": "Switch focus to the next coding agent",
+    "agent.prev": "Switch focus to the previous coding agent",
+    "agent.select": "Select a coding agent by 1-based index",
+    "agent.focus": "Focus a specific named coding agent",
+    "mod.open": "Open a Herdr mod/panel (picker, factory-hq, factory-decisions, factory-deployments, voice-control)",
+    "overlay.close": "Close or dismiss the current overlay or modal dialog",
+    "layout.toggle": "Toggle a layout panel such as the sidebar",
+    "app.palette": "Open the command palette",
+    "app.settings": "Open Herdr settings or preferences",
+    "app.zoom_in": "Zoom in / increase UI size",
+    "app.zoom_out": "Zoom out / decrease UI size",
+    "app.zoom_reset": "Reset UI zoom to default",
+    "terminal.open": "Launch an allowed terminal tool: lazygit, k9s, or factory-ctl",
+    "terminal.search": "Search inside the active terminal",
+    "terminal.scroll": "Scroll the active terminal up, down, to top, or to bottom",
+}
+
+_CONFIRM_PHRASES: frozenset[str] = frozenset(
+    {
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "confirm",
+        "confirmed",
+        "do it",
+        "go ahead",
+        "proceed",
+        "ok",
+        "okay",
+        "sure",
+        "affirmative",
+        "execute",
+        "approve",
+        "yes please",
+        "confirm it",
+        "confirm that",
+        "yes do it",
+        "yes go ahead",
+        "yeah go ahead",
+        "yes confirm",
+        "yeah do it",
+        "ok do it",
+        "okay do it",
+    }
+)
+
+_CANCEL_PHRASES: frozenset[str] = frozenset(
+    {
+        "no",
+        "nope",
+        "nah",
+        "cancel",
+        "abort",
+        "stop",
+        "dont",
+        "don t",
+        "do not",
+        "never mind",
+        "nevermind",
+        "reject",
+        "deny",
+        "no thanks",
+        "skip",
+        "negative",
+        "cancel it",
+        "cancel that",
+        "abort that",
+        "stop that",
+        "no cancel",
+        "no stop",
+        "no don t",
+        "no dont",
+    }
+)
+
+
+def _jev_post_adapter(
+    url: str,
+    payload: dict[str, Any],
+    api_key: str,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """Post JSON to Jev via _default_http_post (SOCKS-safe) and map errors to Jev exceptions."""
+    jg = load_jevgate()
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+    try:
+        return _default_http_post(url, payload, headers, timeout=timeout_s)
+    except urllib.error.HTTPError as exc:
+        try:
+            text = exc.read().decode("utf-8", "replace")
+        except Exception:
+            text = ""
+        raise jg.JevHttpError(exc.code, text) from None
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise jg.JevTransportError("timeout") from None
+    except urllib.error.URLError as exc:
+        reason = (
+            "timeout"
+            if isinstance(exc.reason, TimeoutError) or "timed out" in str(exc.reason).lower()
+            else "transport"
+        )
+        raise jg.JevTransportError(reason) from None
+    except OSError:
+        raise jg.JevTransportError("transport") from None
+    except RuntimeError as exc:
+        msg = str(exc)
+        m_http = re.match(r"^HTTP\s+(\d{3}):\s*(.*)$", msg, flags=re.DOTALL)
+        if m_http:
+            raise jg.JevHttpError(int(m_http.group(1)), m_http.group(2)) from None
+        if msg.startswith("curl HTTP POST failed (28)") or "timed out" in msg.lower():
+            raise jg.JevTransportError("timeout") from None
+        raise jg.JevTransportError("transport") from None
+
+
+def _extract_positive_int_from_text(raw_text: str) -> Optional[int]:
+    for tok in _normalize_text(raw_text).split():
+        val = _parse_positive_int(tok)
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_named_arg_from_text(raw_text: str) -> str:
+    m = re.search(r"\b(?:to|as|called|named)\s+(.+?)$", raw_text.strip(), flags=re.IGNORECASE)
+    if not m:
+        return ""
+    return m.group(1).strip().strip("\"'`.,!?")
+
+
+def _build_jev_state_and_maps(
+    transcript: str,
+    context: Optional[dict[str, Any]],
+    route_mode: str,
+    max_options: int,
+) -> tuple[
+    dict[str, Any],
+    dict[str, tuple[str, dict[str, Any]]],
+    dict[str, tuple[str, dict[str, Any]]],
+    dict[str, tuple[str, dict[str, Any]]],
+    dict[str, str],
+]:
+    ctx = context if isinstance(context, dict) else {}
+    spaces_in = [s for s in (ctx.get("spaces") or []) if isinstance(s, dict)]
+    tabs_in = [t for t in (ctx.get("tabs") or []) if isinstance(t, dict)]
+    agents_in = [a for a in (ctx.get("agents") or []) if isinstance(a, dict)]
+    mods_in = [str(m).strip() for m in (ctx.get("mods") or []) if isinstance(m, str) and m.strip()]
+
+    spaces_clean = [
+        {
+            "id": s.get("id"),
+            "name": s.get("name"),
+            "index": s.get("index"),
+            "focused": bool(s.get("focused")),
+        }
+        for s in spaces_in
+    ]
+    tabs_clean = [
+        {
+            "id": t.get("id"),
+            "name": t.get("name"),
+            "index": t.get("index"),
+            "focused": bool(t.get("focused")),
+        }
+        for t in tabs_in
+    ]
+    agents_clean = [
+        {
+            "terminal": a.get("terminal"),
+            "name": a.get("name"),
+            "space": a.get("space"),
+            "index": a.get("index"),
+            "focused": bool(a.get("focused")),
+        }
+        for a in agents_in
+    ]
+    state_obj = {
+        "transcript": transcript,
+        "route_mode": route_mode,
+        "focused": ctx.get("focused") if isinstance(ctx.get("focused"), dict) else {},
+        "spaces": spaces_clean,
+        "tabs": tabs_clean,
+        "agents": agents_clean,
+        "mods": mods_in,
+    }
+
+    space_opts: dict[str, tuple[str, dict[str, Any]]] = {}
+    for idx, sp in enumerate(spaces_clean[:max_options], start=1):
+        sp_id = str(sp.get("id") or "").strip()
+        sp_name = str(sp.get("name") or "").strip()
+        key = sp_id if (sp_id and sp_id not in space_opts) else f"space_{idx}"
+        desc = f"{sp_name or key} (index {sp.get('index', idx)}, id {sp_id or key})"
+        space_opts[key] = (desc, sp)
+
+    tab_opts: dict[str, tuple[str, dict[str, Any]]] = {}
+    for idx, tb in enumerate(tabs_clean[:max_options], start=1):
+        tb_id = str(tb.get("id") or "").strip()
+        tb_name = str(tb.get("name") or "").strip()
+        key = tb_id if (tb_id and tb_id not in tab_opts) else f"tab_{idx}"
+        desc = f"{tb_name or key} (index {tb.get('index', idx)}, id {tb_id or key})"
+        tab_opts[key] = (desc, tb)
+
+    agent_opts: dict[str, tuple[str, dict[str, Any]]] = {}
+    for idx, ag in enumerate(agents_clean[:max_options], start=1):
+        term = str(ag.get("terminal") or "").strip()
+        ag_name = str(ag.get("name") or "").strip()
+        ag_space = str(ag.get("space") or "").strip()
+        key = term if (term and term not in agent_opts) else f"agent_{idx}"
+        desc = f"{ag_name or key} in space {ag_space or 'unknown'} (terminal {term or key}, index {ag.get('index', idx)})"
+        agent_opts[key] = (desc, ag)
+
+    alias_by_mod: dict[str, list[str]] = {}
+    for alias, canonical in _MOD_ALIASES.items():
+        if alias != canonical:
+            alias_by_mod.setdefault(canonical, []).append(alias)
+    mod_opts: dict[str, str] = {}
+    for mod_name in mods_in[:max_options]:
+        if mod_name in mod_opts:
+            continue
+        aliases = alias_by_mod.get(mod_name, [])
+        mod_opts[mod_name] = f"{mod_name} (aliases: {', '.join(aliases)})" if aliases else mod_name
+
+    return state_obj, space_opts, tab_opts, agent_opts, mod_opts
+
+
+def _build_jev_meta(verdict: Any, jg: Any) -> dict[str, Any]:
+    probs: dict[str, Any] = {}
+    for qname, ans in verdict.answers.items():
+        if isinstance(ans, jg.Noul):
+            probs[qname] = round(ans.p, 4)
+        elif isinstance(ans, jg.Choice):
+            probs[qname] = {
+                "option": ans.option,
+                "p": round(ans.p, 4),
+                "confidence": round(ans.confidence, 4),
+            }
+        elif isinstance(ans, jg.Unsure):
+            probs[qname] = {"unsure": ans.reason}
+    return {
+        "model": verdict.meta.get("model"),
+        "model_version": verdict.meta.get("model_version"),
+        "latency_ms": verdict.meta.get("latency_ms"),
+        "input_tokens": verdict.meta.get("input_tokens"),
+        "cost_usd": verdict.meta.get("cost_usd"),
+        "unsure": verdict.meta.get("unsure"),
+        "probabilities": probs,
+    }
+
+
+def _resolve_matched_agent_terminal(verdict: Any, agent_opts: dict[str, tuple[str, dict[str, Any]]]) -> Optional[str]:
+    names_ag = verdict.answers.get("names_specific_agent")
+    target_ag = verdict.answers.get("target_agent")
+    if names_ag is None or target_ag is None or names_ag.at(0.70) is not True:
+        return None
+    ag_key = target_ag.at(0.70)
+    if ag_key and ag_key in agent_opts:
+        term = str(agent_opts[ag_key][1].get("terminal") or "").strip()
+        if term:
+            return term
+    return None
+
+
+def route_text_with_jev(
+    transcript: str,
+    context: Optional[dict[str, Any]],
+    *,
+    route_mode: str = "auto",
+    api_key: Optional[str] = None,
+    model: str = "jev-1.13.0",
+    intent_gate: float = 0.70,
+    destructive_gate: float = 0.85,
+    jev_client: Any = None,
+) -> Optional[dict[str, Any]]:
+    """Route an unmatched transcript via TypeSafe Jev Decision API (one parallel ask call)."""
+    raw = str(transcript or "").strip()
+    mode = str(route_mode or "auto").strip().lower()
+    if mode not in ALLOWED_ROUTE_MODES:
+        mode = "auto"
+    if not raw or mode == "dictate":
+        return None
+
+    jg = load_jevgate()
+    if jev_client is None:
+        resolved_key = api_key.strip() if isinstance(api_key, str) else resolve_typesafe_api_key()
+        if not resolved_key:
+            return None
+        try:
+            client = jg.Jev(
+                resolved_key,
+                model=model or jg.DEFAULT_MODEL,
+                post=_jev_post_adapter,
+                breaker=jg.shared_breaker("voice-control-jev"),
+            )
+        except jg.JevConfigError:
+            return None
+    else:
+        client = jev_client
+
+    ctx = context if isinstance(context, dict) else {}
+    state_obj, space_opts, tab_opts, agent_opts, mod_opts = _build_jev_state_and_maps(
+        raw,
+        ctx,
+        mode,
+        jg.MAX_CHOICE_OPTIONS,
+    )
+    rendered_state = json.dumps(state_obj, ensure_ascii=False, sort_keys=True)
+    rendered_state, _ = jg.trim(
+        rendered_state,
+        budget_tokens=jg.STATE_TOKEN_LIMIT,
+        reserve_tokens=jg.QUESTION_RESERVE_TOKENS,
+    )
+
+    cmd_criteria = {cmd: _HERDR_COMMAND_DESCRIPTIONS.get(cmd, cmd) for cmd in sorted(ALLOWED_HERDR_COMMANDS)}
+    questions: dict[str, Any] = {
+        "is_ui_command": jg.noul(
+            "Is `transcript` asking to control the Herdr terminal UI — such as switching, creating, renaming, "
+            "or closing workspaces/spaces, tabs, or panes, focusing agents, opening mods/overlays, toggling the "
+            "sidebar, zooming, palette, settings, or terminal tools like lazygit/k9s/factory-ctl/search/scroll — "
+            "even when phrased politely like 'can you ...' or 'please ...'?"
+        ),
+        "is_agent_interrupt": jg.noul(
+            "Is `transcript` asking to stop, cancel, abort, or interrupt a running coding agent rather than "
+            "closing a UI workspace/space/tab/pane or dictating a coding task?"
+        ),
+        "is_dictation_to_agent": jg.noul(
+            "Is `transcript` a coding task, technical question, or prose message meant to be typed to a coding "
+            "agent, rather than a request to stop/interrupt/abort an agent or switch/open/split/close/zoom Herdr "
+            "workspaces/spaces, tabs, panes, mods, or tools (even if phrased politely as 'can you ...')?"
+        ),
+        "ui_command": jg.choice(
+            "Which Herdr UI command does `transcript` request?",
+            cmd_criteria,
+        ),
+        "direction": jg.choice(
+            "Which cardinal direction does `transcript` specify for pane navigation or swap?",
+            {"left": "Left", "right": "Right", "up": "Up", "down": "Down"},
+        ),
+        "split_direction": jg.choice(
+            "Which pane split direction does `transcript` specify?",
+            {
+                "right": "Split right (side-by-side / vertical split)",
+                "down": "Split down (stacked / horizontal split)",
+            },
+        ),
+        "terminal_tool": jg.choice(
+            "Which allowed terminal tool does `transcript` ask to open?",
+            {
+                "factory-ctl": "Open factory-ctl / Agent Factory control",
+                "k9s": "Open k9s Kubernetes UI",
+                "lazygit": "Open lazygit Git TUI",
+            },
+        ),
+        "scroll_action": jg.choice(
+            "Which terminal scroll action does `transcript` request?",
+            {
+                "up": "Scroll up half a page",
+                "down": "Scroll down half a page",
+                "top": "Scroll to top of terminal buffer",
+                "bottom": "Scroll to bottom of terminal buffer",
+            },
+        ),
+        "is_explicit_destructive_intent": jg.noul(
+            "Does `transcript` explicitly and unambiguously ask to close a space, tab, or pane, or stop/interrupt/"
+            "abort a coding agent, with no ambiguity or indirect phrasing?"
+        ),
+    }
+
+    if space_opts:
+        questions["names_specific_space"] = jg.noul(
+            "Does `transcript` name or refer to a specific workspace/space in `spaces`?"
+        )
+        questions["target_space"] = jg.choice(
+            "Which space in `spaces` does `transcript` refer to?",
+            {k: desc for k, (desc, _) in space_opts.items()},
+        )
+    if tab_opts:
+        questions["names_specific_tab"] = jg.noul(
+            "Does `transcript` name or refer to a specific tab in `tabs`?"
+        )
+        questions["target_tab"] = jg.choice(
+            "Which tab in `tabs` does `transcript` refer to?",
+            {k: desc for k, (desc, _) in tab_opts.items()},
+        )
+    if agent_opts:
+        questions["names_specific_agent"] = jg.noul(
+            "Does `transcript` name or refer to a specific coding agent or terminal in `agents`?"
+        )
+        questions["target_agent"] = jg.choice(
+            "Which agent in `agents` does `transcript` refer to?",
+            {k: desc for k, (desc, _) in agent_opts.items()},
+        )
+    if mod_opts:
+        questions["names_specific_mod"] = jg.noul(
+            "Does `transcript` name or refer to a specific Herdr mod in `mods`?"
+        )
+        questions["target_mod"] = jg.choice(
+            "Which mod in `mods` does `transcript` refer to?",
+            mod_opts,
+        )
+
+    verdict = client.ask(rendered_state, questions, schema_version=1)
+    if not verdict.ok:
+        return None
+
+    jev_meta = _build_jev_meta(verdict, jg)
+    is_cmd = verdict["is_ui_command"].at(intent_gate)
+    is_int = verdict["is_agent_interrupt"].at(intent_gate)
+    is_dict = verdict["is_dictation_to_agent"].at(intent_gate)
+
+    true_intents = [
+        name
+        for name, flag in (("command", is_cmd), ("interrupt", is_int), ("dictate", is_dict))
+        if flag is True
+    ]
+    if len(true_intents) != 1:
+        return None
+    chosen = true_intents[0]
+
+    matched_terminal = _resolve_matched_agent_terminal(verdict, agent_opts)
+    explicit_destructive = verdict["is_explicit_destructive_intent"].at(destructive_gate) is True
+
+    if chosen == "interrupt":
+        dec = _decision(
+            "interrupt",
+            terminal=matched_terminal,
+            text="",
+            reason="jev interrupt",
+            transcript=raw,
+        )
+        dec["router"] = "jev"
+        dec["needs_confirm"] = not explicit_destructive
+        dec["jev_meta"] = jev_meta
+        return dec
+
+    if chosen == "dictate":
+        if mode == "commands":
+            return None
+        dec = _decision(
+            "dictate",
+            terminal=matched_terminal,
+            text=raw,
+            reason="jev dictate",
+            transcript=raw,
+        )
+        dec["router"] = "jev"
+        dec["needs_confirm"] = False
+        dec["jev_meta"] = jev_meta
+        return dec
+
+    cmd = verdict["ui_command"].at(intent_gate)
+    if cmd is None:
+        return None
+
+    args: dict[str, Any] = {}
+    if cmd == "pane.split":
+        split_dir = verdict["split_direction"].at(intent_gate)
+        if split_dir:
+            args["direction"] = split_dir
+    elif cmd in {"pane.go", "pane.swap"}:
+        dir_val = verdict["direction"].at(intent_gate)
+        if dir_val:
+            args["direction"] = dir_val
+    elif cmd == "terminal.open":
+        tool = verdict["terminal_tool"].at(intent_gate)
+        if tool:
+            args["argv"] = [tool]
+    elif cmd == "terminal.scroll":
+        scroll_act = verdict["scroll_action"].at(intent_gate)
+        if scroll_act == "up":
+            args["pages"] = -0.5
+        elif scroll_act == "down":
+            args["pages"] = 0.5
+        elif scroll_act == "top":
+            args["to"] = "top"
+        elif scroll_act == "bottom":
+            args["to"] = "bottom"
+        else:
+            return None
+    elif cmd == "layout.toggle":
+        args["id"] = "sidebar"
+    elif cmd == "mod.open":
+        names_mod = verdict.answers.get("names_specific_mod")
+        target_mod = verdict.answers.get("target_mod")
+        if names_mod is not None and target_mod is not None and names_mod.at(0.70) is True:
+            mod_opt = target_mod.at(0.70)
+            if mod_opt:
+                args["name"] = mod_opt
+        if not args.get("name"):
+            resolved_mod = _resolve_mod_name(raw, ctx)
+            if resolved_mod:
+                args["name"] = resolved_mod
+    elif cmd == "space.select":
+        names_sp = verdict.answers.get("names_specific_space")
+        target_sp = verdict.answers.get("target_space")
+        if names_sp is not None and target_sp is not None and names_sp.at(0.70) is True:
+            sp_key = target_sp.at(0.70)
+            if sp_key and sp_key in space_opts:
+                sp = space_opts[sp_key][1]
+                args = {"id": sp["id"]} if sp.get("id") else {"index": sp.get("index", 1)}
+        if not args:
+            idx = _extract_positive_int_from_text(raw)
+            if idx is not None:
+                args["index"] = idx
+    elif cmd == "tab.select":
+        names_tb = verdict.answers.get("names_specific_tab")
+        target_tb = verdict.answers.get("target_tab")
+        if names_tb is not None and target_tb is not None and names_tb.at(0.70) is True:
+            tb_key = target_tb.at(0.70)
+            if tb_key and tb_key in tab_opts:
+                tb = tab_opts[tb_key][1]
+                args = {"id": tb["id"]} if tb.get("id") else {"index": tb.get("index", 1)}
+        if not args:
+            idx = _extract_positive_int_from_text(raw)
+            if idx is not None:
+                args["index"] = idx
+    elif cmd == "agent.select":
+        names_ag = verdict.answers.get("names_specific_agent")
+        target_ag = verdict.answers.get("target_agent")
+        if names_ag is not None and target_ag is not None and names_ag.at(0.70) is True:
+            ag_key = target_ag.at(0.70)
+            if ag_key and ag_key in agent_opts:
+                ag_idx = agent_opts[ag_key][1].get("index")
+                if isinstance(ag_idx, int) and ag_idx >= 1:
+                    args["index"] = ag_idx
+        if not args:
+            idx = _extract_positive_int_from_text(raw)
+            if idx is not None:
+                args["index"] = idx
+    elif cmd == "agent.focus":
+        if matched_terminal:
+            args["terminal"] = matched_terminal
+    elif cmd in {"space.new", "tab.new", "space.rename", "tab.rename", "pane.rename"}:
+        named = _extract_named_arg_from_text(raw)
+        if named:
+            args["name"] = named
+
+    validated = _validate_command_and_args(cmd, args)
+    if validated is None:
+        return None
+    clean_cmd, clean_args = validated
+
+    needs_confirm = (not explicit_destructive) if clean_cmd in DESTRUCTIVE_HERDR_COMMANDS else False
+    dec = _decision(
+        "command",
+        command=clean_cmd,
+        args=clean_args,
+        terminal=None,
+        text="",
+        reason=f"jev {clean_cmd}",
+        transcript=raw,
+    )
+    dec["router"] = "jev"
+    dec["needs_confirm"] = needs_confirm
+    dec["jev_meta"] = jev_meta
+    return dec
+
+
+def classify_confirm_reply(
+    transcript: str,
+    *,
+    api_key: Optional[str] = None,
+    model: str = "jev-1.13.0",
+    jev_client: Any = None,
+) -> str:
+    """Classify a confirmation reply into 'confirm', 'cancel', or 'unclear'."""
+    raw = str(transcript or "").strip()
+    norm = _normalize_text(raw)
+    if not norm:
+        return "unclear"
+
+    if norm in _CONFIRM_PHRASES:
+        return "confirm"
+    if norm in _CANCEL_PHRASES:
+        return "cancel"
+
+    jg = load_jevgate()
+    if jev_client is None:
+        resolved_key = api_key.strip() if isinstance(api_key, str) else resolve_typesafe_api_key()
+        if not resolved_key:
+            return "unclear"
+        try:
+            client = jg.Jev(
+                resolved_key,
+                model=model or jg.DEFAULT_MODEL,
+                post=_jev_post_adapter,
+                breaker=jg.shared_breaker("voice-control-jev"),
+            )
+        except jg.JevConfigError:
+            return "unclear"
+    else:
+        client = jev_client
+
+    state_str = json.dumps({"reply": raw}, ensure_ascii=False, sort_keys=True)
+    questions = {
+        "is_confirming": jg.noul(
+            "Is `reply` a clear affirmative confirmation to proceed with a pending destructive action "
+            "(such as yes, go ahead, do it, confirmed)?"
+        ),
+        "is_canceling": jg.noul(
+            "Is `reply` a clear refusal or cancellation of a pending destructive action "
+            "(such as no, cancel, stop, abort, never mind, don't do it)?"
+        ),
+    }
+    verdict = client.ask(state_str, questions, schema_version=1)
+    if not verdict.ok:
+        return "unclear"
+
+    conf = verdict["is_confirming"].at(0.75)
+    canc = verdict["is_canceling"].at(0.75)
+    if conf is True and canc is False:
+        return "confirm"
+    if canc is True and conf is False:
+        return "cancel"
+    return "unclear"

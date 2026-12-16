@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import wave
 from pathlib import Path
 from typing import Any, Optional
@@ -40,6 +41,7 @@ CHUNK_SAMPLES = 800  # 50 ms at 16 kHz
 CHUNK_BYTES = CHUNK_SAMPLES * BYTES_PER_SAMPLE
 LOG_CAP = 40
 BEAT_INTERVAL_SEC = 1.0
+CONFIRM_TTL_SEC = 30.0
 ECHO_CANCEL_NODE = "herdr_echo_cancel_source"
 
 CONFIG_DIR = Path("~/.config/herdr-voice-control").expanduser()
@@ -67,6 +69,7 @@ VALID_PHASES: frozenset[str] = frozenset(
         "hearing",
         "transcribing",
         "routing",
+        "confirming",
         "executing",
         "speaking",
         "error",
@@ -86,6 +89,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "kokoro_speed": 1.0,
     "vad_pause_sec": 1.8,
     "ptt_auto_stop_sec": 2.2,
+    "jev_enabled": True,
+    "jev_model": "jev-1.13.0",
+    "jev_intent_gate": 0.70,
+    "jev_destructive_gate": 0.85,
+    "confirm_destructive": True,
 }
 
 
@@ -146,6 +154,10 @@ def normalize_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
     cfg["vad_pause_sec"] = max(0.4, min(10.0, float(cfg["vad_pause_sec"])))
     cfg["ptt_auto_stop_sec"] = max(0.0, min(15.0, float(cfg["ptt_auto_stop_sec"])))
     cfg["kokoro_speed"] = max(0.5, min(2.0, float(cfg["kokoro_speed"])))
+    cfg["jev_intent_gate"] = max(0.5, min(0.99, float(cfg["jev_intent_gate"])))
+    cfg["jev_destructive_gate"] = max(0.5, min(0.99, float(cfg["jev_destructive_gate"])))
+    if not cfg["jev_model"].strip() or cfg["jev_model"].strip().endswith("latest"):
+        cfg["jev_model"] = "jev-1.13.0"
     return cfg
 
 
@@ -214,6 +226,7 @@ def detect_capabilities() -> dict[str, Any]:
         "echo_cancel": bool(ec_source),
         "echo_cancel_source": ec_source or "",
         "gemini_key_present": bool(voice_router.resolve_gemini_api_key()),
+        "typesafe_key_present": bool(voice_router.resolve_typesafe_api_key()),
         "faster_whisper_installed": bool(fw_pkg),
         "whisper_cli_installed": bool(shutil.which("whisper-cli")),
         "kokoro_installed": bool(kokoro_pkg and kokoro_files),
@@ -227,7 +240,7 @@ def detect_capabilities() -> dict[str, Any]:
 def make_log_entry(who: str, text: str, meta: str = "", at: Optional[float] = None) -> dict[str, Any]:
     ts = float(at if at is not None else time.time())
     who_clean = who.upper()
-    if who_clean not in {"YOU", "CMD", "DICTATE", "TTS", "ERR", "INFO"}:
+    if who_clean not in {"YOU", "CMD", "DICTATE", "TTS", "ERR", "INFO", "CONFIRM"}:
         who_clean = "INFO"
     return {
         "who": who_clean,
@@ -240,6 +253,19 @@ def make_log_entry(who: str, text: str, meta: str = "", at: Optional[float] = No
     }
 
 
+def _sync_cfg_caps_to_state(state: dict[str, Any], cfg: dict[str, Any], caps: dict[str, Any]) -> None:
+    state["backend"] = cfg["backend"]
+    state["capture_mode"] = cfg["capture_mode"]
+    state["route_mode"] = cfg["route_mode"]
+    state["tts_enabled"] = cfg["tts_enabled"]
+    state["jev_enabled"] = bool(cfg.get("jev_enabled", True))
+    state["echo_cancel"] = bool(caps["echo_cancel"])
+    state["gemini_key_present"] = bool(caps["gemini_key_present"])
+    state["typesafe_key_present"] = bool(caps.get("typesafe_key_present", False))
+    state["faster_whisper_installed"] = bool(caps["faster_whisper_installed"])
+    state["kokoro_installed"] = bool(caps["kokoro_installed"])
+
+
 def default_state(cfg: Optional[dict[str, Any]] = None, caps: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     c = cfg or load_config()
     cap = caps or detect_capabilities()
@@ -249,15 +275,18 @@ def default_state(cfg: Optional[dict[str, Any]] = None, caps: Optional[dict[str,
         "capture_mode": c["capture_mode"],
         "route_mode": c["route_mode"],
         "tts_enabled": c["tts_enabled"],
+        "jev_enabled": bool(c.get("jev_enabled", True)),
         "level": 0,
         "partial": "",
         "last_transcript": "",
         "error": "",
         "echo_cancel": bool(cap["echo_cancel"]),
         "gemini_key_present": bool(cap["gemini_key_present"]),
+        "typesafe_key_present": bool(cap.get("typesafe_key_present", False)),
         "faster_whisper_installed": bool(cap["faster_whisper_installed"]),
         "kokoro_installed": bool(cap["kokoro_installed"]),
         "target": {"space": "", "terminal": "", "label": ""},
+        "pending_confirm": None,
         "log": [],
         "pid": os.getpid(),
         "beat": 0.0,
@@ -827,13 +856,127 @@ def execute_decision(
     return False, f"Unknown intent: {intent}", ""
 
 
+def _is_destructive_decision(decision: dict[str, Any]) -> bool:
+    return (
+        decision.get("intent") == "interrupt"
+        or decision.get("command") in voice_router.DESTRUCTIVE_HERDR_COMMANDS
+    )
+
+
+def _should_confirm_decision(decision: dict[str, Any], cfg: dict[str, Any]) -> bool:
+    return _is_destructive_decision(decision) and (
+        bool(decision.get("needs_confirm")) or bool(cfg.get("confirm_destructive", True))
+    )
+
+
+def _format_confirm_summary(decision: dict[str, Any], target_info: dict[str, str]) -> str:
+    if decision.get("intent") == "interrupt":
+        term = str(decision.get("terminal") or target_info.get("terminal") or "").strip()
+        return f"interrupt {term}" if term else "interrupt agent"
+    cmd = str(decision.get("command") or "").strip()
+    if cmd == "space.close":
+        return "close space"
+    if cmd == "tab.close":
+        return "close tab"
+    if cmd == "pane.close":
+        return "close pane"
+    return cmd or str(decision.get("reason") or "action")
+
+
+def _build_pending_confirm(
+    decision: dict[str, Any],
+    target_info: dict[str, str],
+    *,
+    transcript: str = "",
+    ttl_sec: float = CONFIRM_TTL_SEC,
+) -> dict[str, Any]:
+    now = time.time()
+    term = decision.get("terminal")
+    if term is None and decision.get("intent") == "interrupt":
+        t = str(target_info.get("terminal") or "").strip()
+        term = t or None
+    return {
+        "id": uuid.uuid4().hex[:12],
+        "intent": decision.get("intent"),
+        "command": decision.get("command"),
+        "args": dict(decision.get("args") or {}),
+        "terminal": term,
+        "transcript": str(transcript or decision.get("transcript") or ""),
+        "summary": _format_confirm_summary(decision, target_info),
+        "reason": str(decision.get("reason") or ""),
+        "created_at": now,
+        "expires_at": now + float(ttl_sec),
+    }
+
+
+def _is_pending_confirm_active(pending: Any, now: Optional[float] = None) -> bool:
+    if not isinstance(pending, dict):
+        return False
+    if pending.get("intent") not in {"command", "interrupt"}:
+        return False
+    try:
+        expires_at = float(pending.get("expires_at") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return expires_at > (time.time() if now is None else now)
+
+
+def _decision_from_pending(pending: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "intent": pending.get("intent", "noop"),
+        "command": pending.get("command"),
+        "args": dict(pending.get("args") or {}),
+        "terminal": pending.get("terminal"),
+        "text": "",
+        "reason": pending.get("reason") or f"confirmed {pending.get('summary') or ''}".strip(),
+        "transcript": pending.get("transcript") or "",
+    }
+
+
+def _speak_oneshot(text: str, cfg: dict[str, Any]) -> None:
+    if not text or not cfg.get("tts_enabled"):
+        return
+    tts = KokoroTtsEngine()
+    if not tts.available():
+        return
+    wav_path = tts.synthesize_wav(text, voice=cfg["kokoro_voice"], speed=cfg["kokoro_speed"])
+    if wav_path and shutil.which("pw-play"):
+        try:
+            subprocess.run(["pw-play", wav_path], timeout=15.0, check=False)
+        finally:
+            try:
+                os.unlink(wav_path)
+            except OSError:
+                pass
+
+
 def route_transcript(
     transcript: str,
     context: dict[str, Any],
     route_mode: str,
+    cfg: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Route transcript deterministically, optionally falling back to OpenCode Go Flash in auto mode."""
+    """Route transcript deterministically, then Jev, then OpenCode Go Flash fallback."""
+    c = cfg if cfg is not None else load_config()
     decision = voice_router.parse_deterministic_command(transcript, context, route_mode=route_mode)
+    unmatched = (
+        decision.get("intent") == "dictate"
+        and decision.get("reason") == "fallback dictate in auto mode"
+    ) or (
+        decision.get("intent") == "noop"
+        and decision.get("reason") == "unmatched in commands mode"
+    )
+    if unmatched and c.get("jev_enabled", True) and voice_router.resolve_typesafe_api_key():
+        jev_decision = voice_router.route_text_with_jev(
+            transcript,
+            context,
+            route_mode=route_mode,
+            model=str(c.get("jev_model") or "jev-1.13.0"),
+            intent_gate=float(c.get("jev_intent_gate", 0.70)),
+            destructive_gate=float(c.get("jev_destructive_gate", 0.85)),
+        )
+        if jev_decision is not None and jev_decision.get("intent") in {"command", "interrupt", "dictate"}:
+            return jev_decision
     if (
         route_mode == "auto"
         and decision.get("intent") == "dictate"
@@ -862,6 +1005,8 @@ class VoiceWorker:
                 self.state["log"] = prev["log"][-LOG_CAP:]
             if isinstance(prev.get("target"), dict):
                 self.state["target"] = prev["target"]
+            if _is_pending_confirm_active(prev.get("pending_confirm")):
+                self.state["pending_confirm"] = prev["pending_confirm"]
 
         self.whisper = LocalWhisperEngine()
         self.tts = KokoroTtsEngine()
@@ -892,15 +1037,18 @@ class VoiceWorker:
         self.state["log"] = log[-LOG_CAP:]
 
     def _sync_state_fields(self) -> None:
-        self.state["backend"] = self.cfg["backend"]
-        self.state["capture_mode"] = self.cfg["capture_mode"]
-        self.state["route_mode"] = self.cfg["route_mode"]
-        self.state["tts_enabled"] = self.cfg["tts_enabled"]
-        self.state["echo_cancel"] = bool(self.caps["echo_cancel"])
-        self.state["gemini_key_present"] = bool(self.caps["gemini_key_present"])
-        self.state["faster_whisper_installed"] = bool(self.caps["faster_whisper_installed"])
-        self.state["kokoro_installed"] = bool(self.caps["kokoro_installed"])
+        _sync_cfg_caps_to_state(self.state, self.cfg, self.caps)
         self.state["pid"] = os.getpid()
+
+    def _expire_pending_confirm_if_needed(self) -> None:
+        pending = self.state.get("pending_confirm")
+        if pending is not None and not _is_pending_confirm_active(pending):
+            self.state["pending_confirm"] = None
+            self._append_log("INFO", "Confirmation timed out")
+            if self.state.get("phase") == "confirming":
+                self.set_phase("listening" if self.capturer is not None else "off", level=0)
+            else:
+                self.write_state(force=True)
 
     def write_state(self, force: bool = True) -> None:
         now = time.time()
@@ -987,7 +1135,7 @@ class VoiceWorker:
         self._reset_utterance_buffers()
         if process_pending and len(pcm) >= SAMPLE_RATE * BYTES_PER_SAMPLE * 0.2 and (had_speech or len(pcm) >= SAMPLE_RATE):
             self._process_audio_utterance(pcm)
-        if self.state["phase"] != "error":
+        if self.state["phase"] not in {"error", "confirming"}:
             self.set_phase("off", level=0)
 
     def _process_audio_utterance(self, pcm_bytes: bytes) -> None:
@@ -1020,8 +1168,10 @@ class VoiceWorker:
                     return
                 self.state["last_transcript"] = transcript
                 self._append_log("YOU", transcript, meta=target_info.get("label", ""))
+                if self._handle_pending_confirm_utterance(transcript, ctx, target_info):
+                    return
                 self.set_phase("routing", level=0)
-                decision = route_transcript(transcript, ctx, self.cfg["route_mode"])
+                decision = route_transcript(transcript, ctx, self.cfg["route_mode"], cfg=self.cfg)
                 self._finish_decision(decision, ctx, target_info)
                 return
 
@@ -1032,13 +1182,15 @@ class VoiceWorker:
 
             self.state["last_transcript"] = transcript
             self._append_log("YOU", transcript, meta=target_info.get("label", ""))
+            if self._handle_pending_confirm_utterance(transcript, ctx, target_info):
+                return
             self._finish_decision(decision, ctx, target_info)
         except Exception as exc:
             msg = str(exc)
             self._append_log("ERR", msg)
             self.set_phase("error", level=0, error=msg)
 
-    def _finish_decision(
+    def _execute_decision_now(
         self,
         decision: dict[str, Any],
         ctx: dict[str, Any],
@@ -1063,6 +1215,64 @@ class VoiceWorker:
         if self.cfg["tts_enabled"] and tts_phrase and self.tts.available():
             self._speak(tts_phrase)
         return True
+
+    def _handle_pending_confirm_utterance(
+        self,
+        transcript: str,
+        ctx: dict[str, Any],
+        target_info: dict[str, str],
+    ) -> bool:
+        self._expire_pending_confirm_if_needed()
+        pending = self.state.get("pending_confirm")
+        if not _is_pending_confirm_active(pending):
+            return False
+        api_key_arg: Optional[str] = None if self.cfg.get("jev_enabled", True) else ""
+        reply = voice_router.classify_confirm_reply(
+            transcript,
+            api_key=api_key_arg,
+            model=str(self.cfg.get("jev_model") or "jev-1.13.0"),
+        )
+        if reply == "confirm":
+            self.state["pending_confirm"] = None
+            ok = self._execute_decision_now(_decision_from_pending(pending), ctx, target_info)
+            if ok and self.state["phase"] != "error":
+                self.set_phase("listening" if self.capturer is not None else "off", level=0)
+            return True
+        if reply == "cancel":
+            self.state["pending_confirm"] = None
+            self._append_log("INFO", "Cancelled", meta=str(pending.get("summary") or ""))
+            self.set_phase("listening" if self.capturer is not None else "off", level=0)
+            if self.cfg["tts_enabled"] and self.tts.available():
+                self._speak("Cancelled")
+                if self.state["phase"] != "error":
+                    self.set_phase("listening" if self.capturer is not None else "off", level=0)
+            return True
+        self._append_log("INFO", "Confirmation unclear; say yes to confirm or no to cancel")
+        self.set_phase("confirming", level=0)
+        return True
+
+    def _finish_decision(
+        self,
+        decision: dict[str, Any],
+        ctx: dict[str, Any],
+        target_info: dict[str, str],
+    ) -> bool:
+        if _should_confirm_decision(decision, self.cfg):
+            pending = _build_pending_confirm(
+                decision,
+                target_info,
+                transcript=str(self.state.get("last_transcript") or ""),
+            )
+            self.state["pending_confirm"] = pending
+            prompt = f"Confirm {pending['summary']}?"
+            self._append_log("CONFIRM", prompt, meta=target_info.get("label", ""))
+            self.set_phase("confirming", level=0)
+            if self.cfg["tts_enabled"] and self.tts.available():
+                self._speak(prompt)
+                if _is_pending_confirm_active(self.state.get("pending_confirm")):
+                    self.set_phase("confirming", level=0)
+            return True
+        return self._execute_decision_now(decision, ctx, target_info)
 
     def _clear_skip_file(self) -> None:
         try:
@@ -1200,11 +1410,40 @@ class VoiceWorker:
             self.state["last_transcript"] = phrase
             self._append_log("YOU", phrase, meta=target_info.get("label", ""))
             self.set_phase("routing", level=0)
-            decision = route_transcript(phrase, ctx, route_mode)
+            decision = route_transcript(phrase, ctx, route_mode, cfg=self.cfg)
             prev_phase = "listening" if self.capturer is not None else "off"
             self._finish_decision(decision, ctx, target_info)
-            if self.state["phase"] != "error":
+            if self.state["phase"] not in {"error", "confirming"}:
                 self.set_phase(prev_phase, level=0)
+        elif action == "confirm":
+            self._expire_pending_confirm_if_needed()
+            pending = self.state.get("pending_confirm")
+            req_id = payload.get("id")
+            if not isinstance(pending, dict):
+                self._append_log("INFO", "No pending action to confirm")
+                self.set_phase("listening" if self.capturer is not None else "off", level=0)
+                return
+            if req_id and pending.get("id") != req_id:
+                return
+            self.state["pending_confirm"] = None
+            ctx = collect_context()
+            target_info = resolve_target_info(self.pinned_target, self.cfg, ctx)
+            ok = self._execute_decision_now(_decision_from_pending(pending), ctx, target_info)
+            if ok and self.state["phase"] != "error":
+                self.set_phase("listening" if self.capturer is not None else "off", level=0)
+        elif action == "cancel":
+            pending = self.state.get("pending_confirm")
+            req_id = payload.get("id")
+            if req_id and isinstance(pending, dict) and pending.get("id") != req_id:
+                return
+            summary = pending.get("summary", "") if isinstance(pending, dict) else ""
+            self.state["pending_confirm"] = None
+            self._append_log("INFO", "Cancelled", meta=str(summary))
+            self.set_phase("listening" if self.capturer is not None else "off", level=0)
+            if self.cfg["tts_enabled"] and self.tts.available():
+                self._speak("Cancelled")
+                if self.state["phase"] != "error":
+                    self.set_phase("listening" if self.capturer is not None else "off", level=0)
         elif action == "quit":
             self._stop_capture(process_pending=False)
             self.running = False
@@ -1280,7 +1519,12 @@ class VoiceWorker:
                     pcm = bytes(self._pcm_buffer)
                     self._reset_utterance_buffers()
                     self._process_audio_utterance(pcm)
-                    if self.running and self.capturer is not None and self.cfg["capture_mode"] == "vad":
+                    if (
+                        self.running
+                        and self.capturer is not None
+                        and self.cfg["capture_mode"] == "vad"
+                        and self.state["phase"] not in {"error", "confirming"}
+                    ):
                         self.set_phase("listening", level=0)
 
     def run_forever(self) -> int:
@@ -1301,6 +1545,7 @@ class VoiceWorker:
             self.set_phase("off", level=0)
             while self.running:
                 self._refresh_caps_if_due()
+                self._expire_pending_confirm_if_needed()
                 for cmd_obj in self._drain_commands():
                     self._handle_command(cmd_obj)
                     if not self.running:
@@ -1325,18 +1570,7 @@ def handle_status() -> int:
     cfg = load_config()
     caps = detect_capabilities()
     st = _read_json_file(STATE_PATH) or default_state(cfg, caps)
-    st.update(
-        {
-            "backend": cfg["backend"],
-            "capture_mode": cfg["capture_mode"],
-            "route_mode": cfg["route_mode"],
-            "tts_enabled": cfg["tts_enabled"],
-            "echo_cancel": bool(caps["echo_cancel"]),
-            "gemini_key_present": bool(caps["gemini_key_present"]),
-            "faster_whisper_installed": bool(caps["faster_whisper_installed"]),
-            "kokoro_installed": bool(caps["kokoro_installed"]),
-        }
-    )
+    _sync_cfg_caps_to_state(st, cfg, caps)
     if not STATE_PATH.is_file():
         _atomic_write_json(STATE_PATH, st)
     out = {
@@ -1361,26 +1595,37 @@ def run_text_oneshot(
     ctx = collect_context()
     mode = str(route_mode or cfg["route_mode"])
     target_info = resolve_target_info(target, cfg, ctx)
-    decision = route_transcript(phrase, ctx, mode)
-    ok, summary, tts_phrase = execute_decision(decision, ctx, target_info)
+    decision = route_transcript(phrase, ctx, mode, cfg=cfg)
 
     st = _read_json_file(STATE_PATH) or default_state(cfg, caps)
-    st.update(
-        {
-            "backend": cfg["backend"],
-            "capture_mode": cfg["capture_mode"],
-            "route_mode": cfg["route_mode"],
-            "tts_enabled": cfg["tts_enabled"],
-            "echo_cancel": bool(caps["echo_cancel"]),
-            "gemini_key_present": bool(caps["gemini_key_present"]),
-            "faster_whisper_installed": bool(caps["faster_whisper_installed"]),
-            "kokoro_installed": bool(caps["kokoro_installed"]),
-            "last_transcript": phrase,
-            "target": target_info,
-        }
-    )
+    _sync_cfg_caps_to_state(st, cfg, caps)
+    st["last_transcript"] = phrase
+    st["target"] = target_info
+    if not _is_pending_confirm_active(st.get("pending_confirm")):
+        st["pending_confirm"] = None
     log = list(st.get("log") or [])
     log.append(make_log_entry("YOU", phrase, meta=target_info.get("label", "")))
+
+    if _should_confirm_decision(decision, cfg):
+        pending = _build_pending_confirm(decision, target_info, transcript=phrase)
+        prompt = f"Confirm {pending['summary']}?"
+        st["pending_confirm"] = pending
+        st["phase"] = "confirming"
+        st["error"] = ""
+        log.append(make_log_entry("CONFIRM", prompt, meta=target_info.get("label", "")))
+        st["log"] = log[-LOG_CAP:]
+        _atomic_write_json(STATE_PATH, st)
+        _speak_oneshot(prompt, cfg)
+        return {
+            "ok": True,
+            "needs_confirm": True,
+            "pending_confirm": pending,
+            "summary": prompt,
+            "decision": decision,
+            "target": target_info,
+        }
+
+    ok, summary, tts_phrase = execute_decision(decision, ctx, target_info)
     if not ok:
         st["phase"] = "error"
         st["error"] = summary
@@ -1394,18 +1639,8 @@ def run_text_oneshot(
     st["log"] = log[-LOG_CAP:]
     _atomic_write_json(STATE_PATH, st)
 
-    if ok and cfg["tts_enabled"] and tts_phrase:
-        tts = KokoroTtsEngine()
-        if tts.available():
-            wav_path = tts.synthesize_wav(tts_phrase, voice=cfg["kokoro_voice"], speed=cfg["kokoro_speed"])
-            if wav_path and shutil.which("pw-play"):
-                try:
-                    subprocess.run(["pw-play", wav_path], timeout=15.0, check=False)
-                finally:
-                    try:
-                        os.unlink(wav_path)
-                    except OSError:
-                        pass
+    if ok and tts_phrase:
+        _speak_oneshot(tts_phrase, cfg)
 
     return {"ok": ok, "summary": summary, "decision": decision, "target": target_info}
 
@@ -1429,18 +1664,7 @@ def handle_ctl(action: str, payload_raw: Optional[str]) -> int:
         saved = save_config(cfg)
         caps = detect_capabilities()
         st = _read_json_file(STATE_PATH) or default_state(saved, caps)
-        st.update(
-            {
-                "backend": saved["backend"],
-                "capture_mode": saved["capture_mode"],
-                "route_mode": saved["route_mode"],
-                "tts_enabled": saved["tts_enabled"],
-                "echo_cancel": bool(caps["echo_cancel"]),
-                "gemini_key_present": bool(caps["gemini_key_present"]),
-                "faster_whisper_installed": bool(caps["faster_whisper_installed"]),
-                "kokoro_installed": bool(caps["kokoro_installed"]),
-            }
-        )
+        _sync_cfg_caps_to_state(st, saved, caps)
         _atomic_write_json(STATE_PATH, st)
 
     if act in {"skip", "skip_tts"}:
@@ -1459,6 +1683,74 @@ def handle_ctl(action: str, payload_raw: Optional[str]) -> int:
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
 
+    if act == "confirm" and not is_worker_lock_held():
+        cfg = load_config()
+        caps = detect_capabilities()
+        st = _read_json_file(STATE_PATH) or default_state(cfg, caps)
+        _sync_cfg_caps_to_state(st, cfg, caps)
+        pending = st.get("pending_confirm")
+        req_id = payload.get("id")
+        log = list(st.get("log") or [])
+        if not isinstance(pending, dict) or (req_id and pending.get("id") != req_id):
+            st["pending_confirm"] = None
+            st["phase"] = "off"
+            log.append(make_log_entry("INFO", "No pending action to confirm"))
+            st["log"] = log[-LOG_CAP:]
+            _atomic_write_json(STATE_PATH, st)
+            print(json.dumps({"ok": False, "summary": "No pending action to confirm"}, indent=2))
+            return 1
+        if not _is_pending_confirm_active(pending):
+            st["pending_confirm"] = None
+            st["phase"] = "off"
+            st["error"] = "Confirmation timed out"
+            log.append(make_log_entry("INFO", "Confirmation timed out"))
+            st["log"] = log[-LOG_CAP:]
+            _atomic_write_json(STATE_PATH, st)
+            print(json.dumps({"ok": False, "summary": "Confirmation timed out"}, indent=2))
+            return 1
+
+        st["pending_confirm"] = None
+        ctx = collect_context()
+        target_info = resolve_target_info(None, cfg, ctx)
+        decision = _decision_from_pending(pending)
+        ok, summary, tts_phrase = execute_decision(decision, ctx, target_info)
+        if not ok:
+            st["phase"] = "error"
+            st["error"] = summary
+            log.append(make_log_entry("ERR", summary, meta=target_info.get("label", "")))
+        else:
+            st["phase"] = "off"
+            st["error"] = ""
+            log.append(make_log_entry("CMD", summary, meta=str(decision.get("terminal") or target_info.get("label") or "")))
+        st["log"] = log[-LOG_CAP:]
+        _atomic_write_json(STATE_PATH, st)
+        if ok and tts_phrase:
+            _speak_oneshot(tts_phrase, cfg)
+        print(json.dumps({"ok": ok, "summary": summary, "decision": decision}, indent=2))
+        return 0 if ok else 1
+
+    if act == "cancel" and not is_worker_lock_held():
+        cfg = load_config()
+        caps = detect_capabilities()
+        st = _read_json_file(STATE_PATH) or default_state(cfg, caps)
+        _sync_cfg_caps_to_state(st, cfg, caps)
+        pending = st.get("pending_confirm")
+        req_id = payload.get("id")
+        if req_id and isinstance(pending, dict) and pending.get("id") != req_id:
+            print(json.dumps({"ok": False, "summary": "Confirmation ID mismatch"}, indent=2))
+            return 1
+        summary = pending.get("summary", "") if isinstance(pending, dict) else ""
+        st["pending_confirm"] = None
+        st["phase"] = "off"
+        st["error"] = ""
+        log = list(st.get("log") or [])
+        log.append(make_log_entry("INFO", "Cancelled", meta=str(summary)))
+        st["log"] = log[-LOG_CAP:]
+        _atomic_write_json(STATE_PATH, st)
+        _speak_oneshot("Cancelled", cfg)
+        print(json.dumps({"ok": True, "summary": "Cancelled"}, indent=2))
+        return 0
+
     with open(COMMANDS_PATH, "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"action": act, "payload": payload, "at": time.time()}) + "\n")
     return 0
@@ -1467,7 +1759,7 @@ def handle_ctl(action: str, payload_raw: Optional[str]) -> int:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Herdr Voice Control background worker & CLI")
     parser.add_argument("--status", action="store_true", help="Print current state.json and capabilities JSON")
-    parser.add_argument("--ctl", metavar="ACTION", help="Send control command (start/ptt_start/stop/ptt_stop/toggle/skip/run_text/set_config/quit)")
+    parser.add_argument("--ctl", metavar="ACTION", help="Send control command (start/ptt_start/stop/ptt_stop/toggle/skip/run_text/set_config/confirm/cancel/quit)")
     parser.add_argument("--payload", metavar="JSON", help="Optional JSON payload for --ctl")
     parser.add_argument("--run-text", metavar="PHRASE", help="One-shot route and execute a typed phrase")
     parser.add_argument("--target", metavar="TERMINAL", help="Optional target terminal override for --run-text")

@@ -21,8 +21,11 @@ When the text command input is not focused:
 | `M` | Switch STT backend (`local` Whisper vs `gemini`) |
 | `V` | Switch capture mode (`ptt` vs `vad` open-mic) |
 | `T` | Toggle Kokoro TTS playback |
+| `J` | Toggle Jev Decision API routing (`jev_enabled`) |
 | `S` | Skip / interrupt active TTS playback |
-| `Esc` | Close the Voice Control overlay |
+| `Y` / `Enter` | Confirm pending destructive action (when confirmation banner is active) |
+| `N` / `Esc` | Cancel pending destructive action (when confirmation banner is active) |
+| `Esc` | Close the Voice Control overlay (when no confirmation is pending) |
 
 When the text command input is focused, `Enter` submits the phrase through the voice router and `Esc` blurs the input back to the HUD.
 
@@ -35,13 +38,23 @@ When the text command input is focused, `Enter` submits the phrase through the v
   - `PTT / Toggle`: manual start/stop capture.
   - `Open-Mic VAD`: continuous voice-activity-detected capture.
 - **Route Mode:** `Auto` | `Commands` | `Dictate`.
+- **Jev Decision API (`Jev: On` / `Jev: Off`):** routes ambiguous transcripts (`command` vs `dictate` vs `interrupt` / `noop`) and checks for destructive actions using TypeSafe (`TYPESAFE_API_KEY`). Shows a `no key` badge if `TYPESAFE_API_KEY` is missing and falls back to deterministic local routing.
+- **Destructive-Action Gating (`Safe: Confirm` / `Safe: Direct`):** when `confirm_destructive` is enabled, destructive commands pause in the `CONFIRMING` phase and show a confirmation banner with **`Confirm (Y)`** and **`Cancel (N)`** buttons (`Y`/`Enter` to confirm, `N`/`Esc` to cancel). Switching to `Safe: Direct` executes directly without prompting.
 - **Quick Toggles:** `TTS: On/Off` (Kokoro) and `Auto-listen: On/Off` (automatically starts listening when the HUD opens).
 - **Target Selector:** defaults to `Focused (auto)` or cycles across live `agents()` / `terminals()`.
+
+## Configuration Keys (`config.json`)
+
+- `jev_enabled` (default `true`): enable Jev Decision API routing (`J` shortcut).
+- `jev_model`: TypeSafe Jev model override used for intent and safety gates.
+- `jev_intent_gate`: enable/configure the intent classification gate.
+- `jev_destructive_gate`: enable/configure the destructive-action detection gate.
+- `confirm_destructive` (default `true`): require explicit `Confirm (Y)` / `Cancel (N)` approval before executing destructive commands.
 
 ## Setup & Runtime Paths
 
 - Installer: `~/.config/herdr-app/mods/voice-control/setup.sh`
-- Gemini API key env file: `~/.config/herdr-voice-control/.env`
+- API key env file: `~/.config/herdr-voice-control/.env` (`TYPESAFE_API_KEY`, `GEMINI_API_KEY`)
 - User config: `~/.config/herdr-voice-control/config.json`
 - Worker live state: `~/.local/state/herdr-voice-control/state.json`
 - Python venv: `~/.local/share/herdr-voice-control/venv/bin/python` (falls back to `python3`)
