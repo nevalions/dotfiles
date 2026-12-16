@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import array
 import collections
+import ctypes
 import fcntl
 import importlib.util
 import io
@@ -596,6 +597,31 @@ class LocalWhisperEngine:
         self._model_name: Optional[str] = None
         self._model: Any = None
         self._device: str = "cpu"
+        self._nvidia_preloaded: bool = False
+
+    def _preload_nvidia_libs(self) -> None:
+        """Preload pip-installed CUDA 12 / cuDNN 9 libs from the active venv into RTLD_GLOBAL."""
+        if self._nvidia_preloaded:
+            return
+        self._nvidia_preloaded = True
+        site_roots = [
+            Path(sys.prefix),
+            Path(voice_router.__file__).resolve().parent,
+        ]
+        seen: set[Path] = set()
+        # Load cuBLAS before cuDNN because cuDNN libs depend on cuBLAS symbols.
+        for root in site_roots:
+            for pkg in ("cublas", "cudnn"):
+                for so_path in sorted(root.glob(f"lib/python*/site-packages/nvidia/{pkg}/lib/*.so*")):
+                    if so_path in seen:
+                        continue
+                    if so_path.is_symlink() and not so_path.name.endswith((".so.12", ".so.9")):
+                        continue
+                    seen.add(so_path)
+                    try:
+                        ctypes.CDLL(str(so_path), mode=ctypes.RTLD_GLOBAL)
+                    except OSError:
+                        pass
 
     def _pick_device(self) -> tuple[str, str]:
         try:
@@ -607,12 +633,13 @@ class LocalWhisperEngine:
             pass
         return "cpu", "int8"
 
-    def _ensure_model(self, model_name: str) -> Any:
-        if self._model is not None and self._model_name == model_name:
+    def _ensure_model(self, model_name: str, *, force_cpu: bool = False) -> Any:
+        if not force_cpu and self._model is not None and self._model_name == model_name:
             return self._model
+        self._preload_nvidia_libs()
         from faster_whisper import WhisperModel  # type: ignore
 
-        device, compute_type = self._pick_device()
+        device, compute_type = ("cpu", "int8") if force_cpu else self._pick_device()
         try:
             self._model = WhisperModel(model_name, device=device, compute_type=compute_type)
             self._device = device
@@ -634,8 +661,16 @@ class LocalWhisperEngine:
             model = self._ensure_model(model_name)
             usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
             audio = np.frombuffer(pcm_bytes[:usable], dtype="<i2").astype(np.float32) / 32768.0
-            segments, _info = model.transcribe(audio, language="en", vad_filter=True)
-            return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+            try:
+                segments, _info = model.transcribe(audio, language="en", vad_filter=True)
+                return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+            except RuntimeError as exc:
+                msg = str(exc).lower()
+                if self._device == "cuda" and any(k in msg for k in ("cublas", "cudnn", "cuda")):
+                    model = self._ensure_model(model_name, force_cpu=True)
+                    segments, _info = model.transcribe(audio, language="en", vad_filter=True)
+                    return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+                raise
 
         if shutil.which("whisper-cli"):
             return self._transcribe_whisper_cli(pcm_bytes, model_name)
