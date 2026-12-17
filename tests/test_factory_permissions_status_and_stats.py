@@ -137,6 +137,67 @@ class PermissionPromptParserTests(unittest.TestCase):
         self.assertEqual(infer_resolution_outcome("Error: matches user-configured deny rule", next_status="idle"), "denied")
         self.assertEqual(infer_resolution_outcome("Container started", next_status="working"), "approved")
 
+    def test_parses_approve_edit_write_as_write_file_not_command(self) -> None:
+        raw = (
+            "Approve Edit: Write: /home/linroot/.herdr/worktrees/frontend-angular-signals-fas-8v6o/.npmrc\n"
+            "1. Allow once\n"
+            "↑/↓ Navigate · tab Amend · esc Cancel\n"
+        )
+        parsed = parse_permission_prompt(
+            raw,
+            status_kind="permission",
+            status_msg="Approve Edit: Write: /home/linroot/.herdr/worktrees/frontend-angular-signals-fas-8v6o/.npmrc",
+            role="build",
+        )
+        self.assertTrue(parsed["is_physical_permission"])
+        self.assertEqual(parsed["tool_kind"], "write_file")
+        self.assertTrue(parsed["normalized_pattern"].startswith("write_file("))
+        self.assertNotEqual(parsed["normalized_pattern"], "command(Approve)")
+
+    def test_reconstructs_wrapped_multiline_command_and_rejects_fragments(self) -> None:
+        wrapped = (
+            "curl -sSfL \"https://api.github.com/repos/goharbor/harbor/contents/make/migrations/postg\n"
+            "resql?ref=v2.16.0\" | jq -r '.[].name' | tail -n 15\n"
+            "Run this command?\n"
+            "1. Allow once\n"
+            "↑/↓ Navigate · tab Amend · esc Cancel\n"
+        )
+        parsed = parse_permission_prompt(wrapped, status_kind="permission", role="brain")
+        self.assertEqual(parsed["tool_kind"], "command")
+        self.assertEqual(parsed["normalized_pattern"], "command(curl)")
+        self.assertEqual(parsed["suggested_rule"], "", "bare command(curl) must never be proposed")
+
+        wrapped_pipe = (
+            "curl -sSfL https://example.com/Makefile |\n"
+            "grep -i VERSION\n"
+            "Run this command?\n"
+            "1. Allow once\n"
+            "↑/↓ Navigate · tab Amend · esc Cancel\n"
+        )
+        parsed_pipe = parse_permission_prompt(wrapped_pipe, status_kind="permission", role="brain")
+        self.assertEqual(parsed_pipe["normalized_pattern"], "command(curl)")
+        self.assertEqual(parsed_pipe["suggested_rule"], "")
+
+        for frag in (
+            '"TRIVY|PHOTON|VERSI',
+            'resql?ref=v2.16.0"',
+            "harbor-helm/",
+            "for:",
+            "commands.",
+            "127.0",
+            "1",
+            "./../../etc/evil",
+            "scripts/../../etc/evil",
+            "$HOME/bin/foo",
+        ):
+            parsed_frag = parse_permission_prompt(
+                f"{frag}\n1. Allow once\n↑/↓ Navigate · tab Amend · esc Cancel\n",
+                status_kind="permission",
+                role="brain",
+            )
+            self.assertEqual(parsed_frag["normalized_pattern"], "command(unknown)", f"fragment should not parse as command: {frag}")
+            self.assertEqual(parsed_frag["suggested_rule"], "", f"fragment must not suggest rule: {frag}")
+
 
 class PermissionLedgerStatsAndAdvisorTests(unittest.TestCase):
     def test_ledger_open_dedupe_resolve_and_candidates(self) -> None:

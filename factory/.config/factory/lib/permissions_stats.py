@@ -189,6 +189,8 @@ _UNSAFE_COMMANDS: frozenset[str] = frozenset(
         "eval",
         "exec",
         "xargs",
+        "curl",
+        "wget",
     }
 )
 
@@ -304,6 +306,180 @@ def _is_chrome_or_option_line(line: str) -> bool:
     return False
 
 
+_NON_COMMAND_TOKENS: frozenset[str] = frozenset(
+    {
+        "approve",
+        "allow",
+        "deny",
+        "cancel",
+        "cannot",
+        "for",
+        "requesting",
+        "permission",
+        "confirm",
+        "proceed",
+        "yes",
+        "no",
+        "edit",
+        "write",
+        "read",
+    }
+)
+_KNOWN_COMMAND_STARTS: frozenset[str] = _MULTI_WORD_CLIS | frozenset(
+    {
+        "curl",
+        "wget",
+        "python",
+        "python3",
+        "node",
+        "npx",
+        "pytest",
+        "bash",
+        "sh",
+        "env",
+        "mkdir",
+        "tar",
+        "diff",
+        "rg",
+        "fd",
+        "jq",
+        "grep",
+        "sed",
+        "awk",
+        "cat",
+        "ls",
+        "find",
+        "head",
+        "tail",
+        "sort",
+        "uniq",
+        "wc",
+        "cut",
+        "tr",
+        "cp",
+        "mv",
+        "rm",
+        "chmod",
+        "chown",
+        "ssh",
+        "scp",
+        "rsync",
+        "sudo",
+        "make",
+        "cmake",
+        "stylua",
+        "yamllint",
+        "shellcheck",
+        "kubeconform",
+        "gitleaks",
+        "semgrep",
+        "promtool",
+        "markdownlint-cli2",
+        "ansible",
+        "ansible-lint",
+        "ansible-inventory",
+        "pi-team-run",
+    }
+)
+_PLAUSIBLE_EXE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._+-]+$")
+_PLAUSIBLE_REL_SCRIPT_RE = re.compile(
+    r"^(?:\./|scripts/)(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*$"
+)
+
+
+def _strip_shell_prompt(line: str) -> str:
+    s = str(line or "").strip()
+    if s.startswith("$ "):
+        return s[2:].strip()
+    return s
+
+
+def _is_plausible_command_exe(exe: str) -> bool:
+    """Return True when exe looks like a real CLI binary/script rather than a wrapped arg/prose fragment."""
+    tok = str(exe or "").strip()
+    if not tok or tok.endswith(("/", ".", ",", ":", ";")):
+        return False
+    if any(ch in tok for ch in ("'", '"', "?", "|", ";", "&", "(", ")", "[", "]", "{", "}", "*", "…", "=", "!", "<", ">", ",", "$", "`", "\\")):
+        return False
+    if ".." in Path(tok).parts:
+        return False
+    if tok.startswith(("./", "scripts/")):
+        return bool(_PLAUSIBLE_REL_SCRIPT_RE.fullmatch(tok))
+    base = Path(tok).name if "/" in tok else tok
+    if not base or base.endswith((".", "-", "+")):
+        return False
+    if base.lower() in _NON_COMMAND_TOKENS:
+        return False
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", base):
+        return False
+    return bool(_PLAUSIBLE_EXE_RE.fullmatch(base))
+
+
+def _line_starts_command(line: str) -> tuple[bool, bool]:
+    """Return (is_plausible, is_known_cli) for a candidate command line."""
+    raw = _strip_shell_prompt(line)
+    if not raw:
+        return False, False
+    first = raw.split()[0]
+    while "=" in first and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", first):
+        parts = raw.split(None, 1)
+        if len(parts) < 2:
+            return False, False
+        raw = parts[1].strip()
+        first = raw.split()[0]
+    if not _is_plausible_command_exe(first):
+        return False, False
+    base = Path(first).name if ("/" in first and not first.startswith(("./", "scripts/"))) else first
+    is_known = (
+        line.strip().startswith("$ ")
+        or base in _KNOWN_COMMAND_STARTS
+        or first.startswith(("./", "scripts/", "/usr/", "/bin/", "/sbin/"))
+    )
+    return True, is_known
+
+
+def _line_continues_to_next(line: str) -> bool:
+    """Return True when a shell line clearly continues onto the next line (pipe, &&, \\, unclosed quote)."""
+    s = line.strip()
+    if not s:
+        return False
+    if s.endswith(("|", "||", "&&", "\\")):
+        return True
+    if s.count('"') % 2 == 1 or s.count("'") % 2 == 1:
+        return True
+    return False
+
+
+def _extract_wrapped_command(lines: Sequence[str]) -> str:
+    """Reconstruct a single or wrapped multi-line command from a contiguous non-chrome block."""
+    block = [ln.strip() for ln in lines if ln and ln.strip() and not _is_chrome_or_option_line(ln)]
+    if not block:
+        return ""
+    window = block[-6:]
+    known_idx: int | None = None
+    plausible_idx: int | None = None
+    for i in range(len(window) - 1, -1, -1):
+        plausible, known = _line_starts_command(window[i])
+        if known:
+            known_idx = i
+            if i > 0 and _line_continues_to_next(window[i - 1]):
+                continue
+            break
+        if plausible and plausible_idx is None:
+            plausible_idx = i
+    start = known_idx if known_idx is not None else plausible_idx
+    if start is None:
+        return _strip_shell_prompt(window[-1])
+    joined_parts = [_strip_shell_prompt(window[start])]
+    for cont in window[start + 1 :]:
+        prev = joined_parts[-1]
+        if prev.endswith(("/", "\\")):
+            joined_parts.append(cont)
+        else:
+            joined_parts.append(" " + cont)
+    return "".join(joined_parts).strip()
+
+
 def normalize_command_pattern(command: str) -> str:
     """Normalize a raw shell command into a compact, prefix-matchable command pattern."""
     raw = redact_secrets(command).strip()
@@ -326,11 +502,15 @@ def normalize_command_pattern(command: str) -> str:
         return ""
 
     exe = tokens[0]
+    if not _is_plausible_command_exe(exe):
+        return ""
     exe_base = Path(exe).name if ("/" in exe and not exe.startswith(("./", "scripts/"))) else exe
 
     # Local repo scripts keep their relative script path.
     if exe.startswith(("./", "scripts/")) or (exe_base in ("bash", "sh") and len(tokens) >= 2 and tokens[1].startswith(("./", "scripts/"))):
         script = tokens[1] if exe_base in ("bash", "sh") and len(tokens) >= 2 else exe
+        if not _is_plausible_command_exe(script):
+            return ""
         return f"command({script})"
 
     # python3 -m <module>
@@ -505,6 +685,24 @@ def parse_permission_prompt(
             elif idx + 1 < len(lines) and not _is_chrome_or_option_line(lines[idx + 1]):
                 requested_action = lines[idx + 1]
 
+        m_edit_approve = re.search(
+            r"approve\s+(?:edit|write)\s*:\s*(?:(?:write|edit|modify)\s*:\s*)?([^\s)]+)",
+            line,
+            re.IGNORECASE,
+        )
+        if m_edit_approve and not requested_action:
+            tool_kind = "write_file"
+            requested_action = m_edit_approve.group(1).strip().strip("'\"")
+
+        m_read_approve = re.search(
+            r"approve\s+(?:read|view)\s*:\s*(?:(?:read|view)\s*:\s*)?([^\s)]+)",
+            line,
+            re.IGNORECASE,
+        )
+        if m_read_approve and not requested_action:
+            tool_kind = "read_file"
+            requested_action = m_read_approve.group(1).strip().strip("'\"")
+
         m_bash = re.search(r"(?:approve bash|run command|run_command|execute command|command)\s*[:(]\s*(.+?)\)?$", line, re.IGNORECASE)
         if m_bash and not requested_action:
             val = m_bash.group(1).strip().strip("'\"")
@@ -532,22 +730,47 @@ def parse_permission_prompt(
             requested_action = line[2:].strip()
 
         if "run this command?" in low and not requested_action:
-            # Look backward or forward 1-3 lines for the command body
-            for probe_idx in (*range(max(0, idx - 3), idx), *range(idx + 1, min(len(lines), idx + 4))):
-                cand = lines[probe_idx]
-                if not _is_chrome_or_option_line(cand) and "run this command?" not in cand.lower():
-                    tool_kind = "command"
-                    requested_action = cand.lstrip("$ ").strip()
-                    break
+            before_lines = [
+                cand
+                for cand in lines[max(0, idx - 6) : idx]
+                if not _is_chrome_or_option_line(cand) and "run this command?" not in cand.lower()
+            ]
+            cand_cmd = _extract_wrapped_command(before_lines)
+            if not cand_cmd:
+                after_lines = [
+                    cand
+                    for cand in lines[idx + 1 : min(len(lines), idx + 4)]
+                    if not _is_chrome_or_option_line(cand) and "run this command?" not in cand.lower()
+                ]
+                cand_cmd = _extract_wrapped_command(after_lines)
+            if cand_cmd:
+                tool_kind = "command"
+                requested_action = cand_cmd
 
     # 2. Fall back to status_msg if pane scrollback had no explicit action line.
     if not requested_action and msg_clean:
+        m_msg_edit = re.match(
+            r"^approve\s+(?:edit|write)\s*:\s*(?:(?:write|edit|modify)\s*:\s*)?([^\s)]+)",
+            msg_clean,
+            re.IGNORECASE,
+        )
+        m_msg_read = re.match(
+            r"^approve\s+(?:read|view)\s*:\s*(?:(?:read|view)\s*:\s*)?([^\s)]+)",
+            msg_clean,
+            re.IGNORECASE,
+        )
         m_msg = re.match(
             r"^(?:requesting permission for|approve bash|run command|run_command|execute command|permission required)\s*:\s*(.+)$",
             msg_clean,
             re.IGNORECASE,
         )
-        if m_msg:
+        if m_msg_edit:
+            tool_kind = "write_file"
+            requested_action = m_msg_edit.group(1).strip().strip("'\"")
+        elif m_msg_read:
+            tool_kind = "read_file"
+            requested_action = m_msg_read.group(1).strip().strip("'\"")
+        elif m_msg:
             tool_kind = "command" if "bash" in msg_clean.lower() or "command" in msg_clean.lower() else tool_kind
             requested_action = m_msg.group(1).strip()
         else:
@@ -556,7 +779,17 @@ def parse_permission_prompt(
     # 3. Infer tool_kind from requested_action if still generic.
     if tool_kind == "other" and requested_action:
         low_act = requested_action.lower()
-        if low_act.startswith(("read_file(", "read file")):
+        if low_act.startswith(("approve edit:", "approve write:")):
+            m_ed = re.search(r"approve\s+(?:edit|write)\s*:\s*(?:(?:write|edit|modify)\s*:\s*)?([^\s)]+)", requested_action, re.IGNORECASE)
+            tool_kind = "write_file"
+            if m_ed:
+                requested_action = m_ed.group(1).strip().strip("'\"")
+        elif low_act.startswith(("approve read:", "approve view:")):
+            m_rd = re.search(r"approve\s+(?:read|view)\s*:\s*(?:(?:read|view)\s*:\s*)?([^\s)]+)", requested_action, re.IGNORECASE)
+            tool_kind = "read_file"
+            if m_rd:
+                requested_action = m_rd.group(1).strip().strip("'\"")
+        elif low_act.startswith(("read_file(", "read file")):
             tool_kind = "read_file"
             m = re.search(r"\(([^)]+)\)", requested_action)
             if m:
@@ -579,10 +812,10 @@ def parse_permission_prompt(
         elif prompt_kind == "permission":
             tool_kind = "command"
 
-    # 4. If still empty on a permission prompt, extract the most informative non-chrome line.
+    # 4. If still empty on a permission prompt, extract the most informative non-chrome command block.
     substantive = [ln for ln in lines if not _is_chrome_or_option_line(ln)]
     if not requested_action and substantive:
-        requested_action = substantive[-1]
+        requested_action = _extract_wrapped_command(substantive)
         if prompt_kind == "permission" and tool_kind == "other":
             tool_kind = "command"
 

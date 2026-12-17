@@ -301,14 +301,61 @@ _CURL_URL_RE = (
     r"""|'https?://[A-Za-z0-9._~:/?#\[\]@!&()*+,=%-]+')"""
 )
 
+_SAFE_PIPE_PATTERN_RE = r'''([A-Za-z0-9._:/@+=][A-Za-z0-9._:/@+=-]*|'[^-'\r\n][^'\r\n]*'|"[^-"$`\\\r\n][^"$`\\\r\n]*")'''
+_SAFE_PIPE_ANY_ARG_RE = r'''([A-Za-z0-9._:/@+=-]+|'[^'\r\n]+'|"[^"$`\\\r\n]+")'''
 _CURL_PIPE_JQ_FLAG_RE = (
     r"(-[rcSMsenCa]+|--(raw-output|compact-output|slurp|exit-status|sort-keys|monochrome-output|color-output|null-input|tab))"
 )
-_CURL_PIPE_JQ_FILTER_RE = r'''(\.[A-Za-z0-9_.\[\]]*|'[^'\r\n]+'|"[^"$`\\\r\n]+")'''
-_CURL_PIPE_JQ_RE = rf"( *\| *jq( +{_CURL_PIPE_JQ_FLAG_RE})*( +{_CURL_PIPE_JQ_FILTER_RE})?)"
+_CURL_PIPE_JQ_FILTER_RE = r'''(\.[A-Za-z0-9_.\[\]]*|'[^-'\r\n][^'\r\n]*'|"[^-"$`\\\r\n][^"$`\\\r\n]*")'''
+_CURL_PIPE_JQ_STAGE_RE = rf"jq( +{_CURL_PIPE_JQ_FLAG_RE})*( +{_CURL_PIPE_JQ_FILTER_RE})?"
+_CURL_PIPE_GREP_OPT_RE = (
+    r"(-[iEvFnoqchHlwxs]+"
+    r"|-(A|B|C|m)( +|=)?[0-9]+"
+    r"|--(ignore-case|extended-regexp|fixed-strings|invert-match|line-number|only-matching|count|quiet|silent|no-filename|with-filename|word-regexp|line-regexp)"
+    r"|--(max-count|after-context|before-context|context)( +|=)[0-9]+)"
+)
+_CURL_PIPE_RG_OPT_RE = (
+    r"(-[ivFnoqchHlwxs]+"
+    r"|-(A|B|C|m)( +|=)?[0-9]+"
+    r"|--(ignore-case|fixed-strings|invert-match|line-number|only-matching|count|quiet|no-filename|with-filename|word-regexp|line-regexp)"
+    r"|--(max-count|after-context|before-context|context)( +|=)[0-9]+)"
+)
+_CURL_PIPE_GREP_STAGE_RE = (
+    rf"(grep( +{_CURL_PIPE_GREP_OPT_RE})*"
+    rf"(( +-e +{_SAFE_PIPE_ANY_ARG_RE})+| +-- +{_SAFE_PIPE_ANY_ARG_RE}| +{_SAFE_PIPE_PATTERN_RE})"
+    rf"( +{_CURL_PIPE_GREP_OPT_RE})*"
+    rf"|rg( +{_CURL_PIPE_RG_OPT_RE})*"
+    rf"(( +-e +{_SAFE_PIPE_ANY_ARG_RE})+| +-- +{_SAFE_PIPE_ANY_ARG_RE}| +{_SAFE_PIPE_PATTERN_RE})"
+    rf"( +{_CURL_PIPE_RG_OPT_RE})*)"
+)
+_CURL_PIPE_HEAD_TAIL_STAGE_RE = r"(head|tail)( +(-[qv]+|-(n|c)( +|=)?[+-]?[0-9]+|-[0-9]+|--(lines|bytes)( +|=)[+-]?[0-9]+))*"
+_CURL_PIPE_SORT_STAGE_RE = (
+    r"sort( +(-[rufnVhbgMdi]+"
+    r"|--(reverse|unique|version-sort|numeric-sort|general-numeric-sort|human-numeric-sort|ignore-case)"
+    r"|-k( +|=)?[0-9.,A-Za-z]+"
+    r'''|-t( +|=)?([^;&|`$<>\s'"\\]|'[^'\r\n]+'|"[^"$`\\\r\n]+")))*'''
+)
+_CURL_PIPE_UNIQ_STAGE_RE = r"uniq( +(-[cduif]+|--(count|repeated|unique|ignore-case)))*"
+_CURL_PIPE_WC_STAGE_RE = r"wc( +-[lwcmL]+)*"
+_CURL_PIPE_CUT_STAGE_RE = (
+    r'''cut( +(-s|-(d|f|c|b)( +|=)?([A-Za-z0-9.,:_/-]+|'[^'\r\n]+'|"[^"$`\\\r\n]+")))+'''
+)
+_CURL_PIPE_TR_STAGE_RE = (
+    r'''tr( +-[dsct]+)*( +([A-Za-z0-9._:/@+\\-]+|'[^'\r\n]+'|"[^"$`\\\r\n]+")){1,2}'''
+)
+_CURL_PIPE_STAGE_RE = (
+    rf"( *\| *({_CURL_PIPE_JQ_STAGE_RE}"
+    rf"|{_CURL_PIPE_GREP_STAGE_RE}"
+    rf"|{_CURL_PIPE_HEAD_TAIL_STAGE_RE}"
+    rf"|{_CURL_PIPE_SORT_STAGE_RE}"
+    rf"|{_CURL_PIPE_UNIQ_STAGE_RE}"
+    rf"|{_CURL_PIPE_WC_STAGE_RE}"
+    rf"|{_CURL_PIPE_CUT_STAGE_RE}"
+    rf"|{_CURL_PIPE_TR_STAGE_RE}))"
+)
 
 LANE_CURL_READONLY_ALLOW_RULES: tuple[str, ...] = (
-    rf"command(regex:^curl( +{_CURL_OPT_RE})* +{_CURL_URL_RE}( +{_CURL_OPT_RE})*({_CURL_PIPE_JQ_RE})?$)",
+    rf"command(regex:^curl( +{_CURL_OPT_RE})* +{_CURL_URL_RE}( +{_CURL_OPT_RE})*({_CURL_PIPE_STAGE_RE})*( *\|\| *true)?$)",
 )
 
 _GIT_CLONE_OPT_RE = (
