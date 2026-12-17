@@ -1,9 +1,9 @@
 [Unit]
-Description=Prune week-old unused host Docker images and build cache
+Description=Prune unused host Docker images, build cache, and pressure-triggered user caches
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/bin/docker-host-prune --apply
+ExecStart=%h/.local/bin/docker-host-prune --apply --min-free-gb 20 --pressure-until 24h --prune-caches-on-pressure
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=15min

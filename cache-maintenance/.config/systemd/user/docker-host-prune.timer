@@ -1,8 +1,8 @@
 [Unit]
-Description=Weekly idle-only host Docker image and build cache maintenance
+Description=Daily idle-only host Docker image, build cache, and disk-pressure maintenance
 
 [Timer]
-OnCalendar=weekly
+OnCalendar=daily
 RandomizedDelaySec=1h
 Persistent=true
 

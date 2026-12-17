@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Prune week-old unused host Docker images and build cache; never prune volumes."""
+"""Prune unused host Docker images, build cache, and pressure-triggered user caches; never prune volumes."""
 import argparse
 import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -12,11 +13,75 @@ SOCK = "/var/run/docker.sock"
 HOST = ["/usr/bin/docker", f"--host=unix://{SOCK}"]
 RUNNER = "forgejo-runner-local-ci"
 STRIP_ENV = {"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_CONFIG"}
+BYTES_PER_GIB = 1024 ** 3
 
 
 def run(args, timeout=60):
     env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
+
+
+def free_gb(path):
+    stat = os.statvfs(str(path))
+    return (stat.f_bavail * stat.f_frsize) / BYTES_PER_GIB
+
+
+def disk_under_pressure(min_free_gb, paths=None):
+    if min_free_gb <= 0:
+        return False, None
+    candidates = paths if paths is not None else (Path("/var/lib/docker"), Path.home(), Path("/"))
+    seen_devs = set()
+    lowest = None
+    for candidate in candidates:
+        try:
+            st = Path(candidate).stat()
+            if st.st_dev in seen_devs:
+                continue
+            seen_devs.add(st.st_dev)
+            avail = free_gb(candidate)
+        except OSError:
+            continue
+        if lowest is None or avail < lowest:
+            lowest = avail
+    if lowest is None:
+        return False, None
+    return lowest < min_free_gb, lowest
+
+
+def resolve_prune_window(args):
+    under_pressure, lowest = disk_under_pressure(args.min_free_gb)
+    if under_pressure:
+        return args.pressure_until, True, lowest
+    return args.until, False, lowest
+
+
+def prune_user_caches(apply):
+    uv_bin = shutil.which("uv")
+    if not uv_bin:
+        candidate = Path.home() / ".local/bin/uv"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            uv_bin = str(candidate)
+    npm_bin = shutil.which("npm")
+    commands = []
+    if uv_bin:
+        commands.append([uv_bin, "cache", "prune"])
+    if npm_bin:
+        commands.append([npm_bin, "cache", "clean", "--force"])
+    if not commands:
+        return
+    if not apply:
+        names = ", ".join(Path(cmd[0]).name for cmd in commands)
+        print(f"Check only: would prune user caches under disk pressure ({names})", flush=True)
+        return
+    for cmd in commands:
+        result = run(cmd, timeout=300)
+        name = Path(cmd[0]).name
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip().splitlines()
+            msg = detail[-1] if detail else f"exit {result.returncode}"
+            print(f"Warning: {name} cache prune failed: {msg}", file=sys.stderr, flush=True)
+        else:
+            print(f"Pruned {name} cache under disk pressure", flush=True)
 
 
 def daemon_ready():
@@ -86,7 +151,14 @@ def main():
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--check", action="store_true")
     parser.add_argument("--until", default="168h", help="Prune unused images and build cache older than this duration")
+    parser.add_argument("--min-free-gb", type=float, default=0.0, help="Tighten pruning when free disk space drops below this GiB threshold")
+    parser.add_argument("--pressure-until", default="24h", help="Age filter used when free disk space is below --min-free-gb")
+    parser.add_argument("--prune-caches-on-pressure", action="store_true", help="Also prune uv and npm caches when disk is below --min-free-gb")
     args = parser.parse_args()
+
+    effective_until, under_pressure, lowest_free_gb = resolve_prune_window(args)
+    if under_pressure and lowest_free_gb is not None:
+        print(f"Disk pressure ({lowest_free_gb:.1f} GiB free < {args.min_free_gb:.1f} GiB): tightening prune window to {effective_until}", flush=True)
 
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
     runtime.mkdir(parents=True, exist_ok=True)
@@ -96,16 +168,15 @@ def main():
         except BlockingIOError:
             print("Skipped: existing Docker space maintenance is running", flush=True)
             return 0
-        if not daemon_ready():
-            return 0
-        if not runner_idle() or not host_builds_idle():
-            return 0
-        if not args.apply:
-            print(f"Check only: would prune unused host images and build cache older than {args.until}; volumes untouched", flush=True)
-            return 0
-        run_checked(HOST + ["image", "prune", "--all", "--force", "--filter", f"until={args.until}"])
-        run_checked(HOST + ["builder", "prune", "--all", "--force", "--filter", f"until={args.until}"])
-        print(f"Pruned unused host images and build cache older than {args.until}; volumes untouched", flush=True)
+        if daemon_ready() and runner_idle() and host_builds_idle():
+            if not args.apply:
+                print(f"Check only: would prune unused host images and build cache older than {effective_until}; volumes untouched", flush=True)
+            else:
+                run_checked(HOST + ["image", "prune", "--all", "--force", "--filter", f"until={effective_until}"])
+                run_checked(HOST + ["builder", "prune", "--all", "--force", "--filter", f"until={effective_until}"])
+                print(f"Pruned unused host images and build cache older than {effective_until}; volumes untouched", flush=True)
+        if under_pressure and args.prune_caches_on_pressure:
+            prune_user_caches(apply=args.apply)
     return 0
 
 

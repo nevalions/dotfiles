@@ -1,8 +1,8 @@
 [Unit]
-Description=Monthly uv cache maintenance
+Description=Weekly uv cache maintenance
 
 [Timer]
-OnCalendar=monthly
+OnCalendar=weekly
 RandomizedDelaySec=1h
 Persistent=true
 

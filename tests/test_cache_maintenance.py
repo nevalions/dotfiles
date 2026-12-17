@@ -92,6 +92,99 @@ class DockerHostPruneTests(unittest.TestCase):
             self.assertEqual(self.mod.main(), 0)
         mock_run.assert_not_called()
 
+    def test_disk_under_pressure_skips_unreadable_paths(self):
+        def fake_free_gb(path):
+            if str(path) == "/var/lib/docker":
+                raise PermissionError("denied")
+            return 12.5
+
+        fake_paths = (Path("/var/lib/docker"), Path("/"))
+        devs = {"/var/lib/docker": 1, "/": 2}
+        with mock.patch.object(Path, "stat", lambda p: mock.Mock(st_dev=devs[str(p)])), \
+             mock.patch.object(self.mod, "free_gb", side_effect=fake_free_gb):
+            under, lowest = self.mod.disk_under_pressure(20.0, paths=fake_paths)
+        self.assertTrue(under)
+        self.assertEqual(lowest, 12.5)
+
+    def test_apply_keeps_default_window_when_disk_is_healthy(self):
+        calls = []
+
+        def fake_run(args, timeout=60):
+            calls.append(args)
+            return cp(0, stdout="")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict("os.environ", {"XDG_RUNTIME_DIR": tmp}), \
+             mock.patch.object(self.mod, "disk_under_pressure", return_value=(False, 45.0)), \
+             mock.patch.object(self.mod, "daemon_ready", return_value=True), \
+             mock.patch.object(self.mod, "runner_idle", return_value=True), \
+             mock.patch.object(self.mod, "host_builds_idle", return_value=True), \
+             mock.patch.object(self.mod, "run", side_effect=fake_run), \
+             mock.patch("sys.argv", ["docker-host-prune", "--apply", "--min-free-gb", "20", "--prune-caches-on-pressure"]):
+            self.assertEqual(self.mod.main(), 0)
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn("until=168h", calls[0])
+        self.assertIn("until=168h", calls[1])
+
+    def test_apply_tightens_window_and_prunes_user_caches_under_pressure(self):
+        calls = []
+
+        def fake_run(args, timeout=60):
+            calls.append(args)
+            return cp(0, stdout="")
+
+        def fake_which(name):
+            return f"/usr/bin/{name}" if name in ("uv", "npm") else None
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict("os.environ", {"XDG_RUNTIME_DIR": tmp}), \
+             mock.patch.object(self.mod, "disk_under_pressure", return_value=(True, 8.2)), \
+             mock.patch.object(self.mod, "daemon_ready", return_value=True), \
+             mock.patch.object(self.mod, "runner_idle", return_value=True), \
+             mock.patch.object(self.mod, "host_builds_idle", return_value=True), \
+             mock.patch.object(self.mod.shutil, "which", side_effect=fake_which), \
+             mock.patch.object(self.mod, "run", side_effect=fake_run), \
+             mock.patch("sys.argv", ["docker-host-prune", "--apply", "--min-free-gb", "20", "--pressure-until", "24h", "--prune-caches-on-pressure"]):
+            self.assertEqual(self.mod.main(), 0)
+
+        self.assertEqual(len(calls), 4)
+        self.assertIn("until=24h", calls[0])
+        self.assertIn("until=24h", calls[1])
+        self.assertEqual(calls[2], ["/usr/bin/uv", "cache", "prune"])
+        self.assertEqual(calls[3], ["/usr/bin/npm", "cache", "clean", "--force"])
+
+    def test_pressure_caches_still_run_when_docker_unavailable(self):
+        calls = []
+
+        def fake_run(args, timeout=60):
+            calls.append(args)
+            return cp(0, stdout="")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict("os.environ", {"XDG_RUNTIME_DIR": tmp}), \
+             mock.patch.object(self.mod, "disk_under_pressure", return_value=(True, 7.5)), \
+             mock.patch.object(self.mod, "daemon_ready", return_value=False), \
+             mock.patch.object(self.mod.shutil, "which", side_effect=lambda n: "/usr/bin/uv" if n == "uv" else None), \
+             mock.patch.object(self.mod, "run", side_effect=fake_run), \
+             mock.patch("sys.argv", ["docker-host-prune", "--apply", "--min-free-gb", "20", "--prune-caches-on-pressure"]):
+            self.assertEqual(self.mod.main(), 0)
+
+        self.assertEqual(calls, [["/usr/bin/uv", "cache", "prune"]])
+
+    def test_check_mode_under_pressure_performs_no_prune(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict("os.environ", {"XDG_RUNTIME_DIR": tmp}), \
+             mock.patch.object(self.mod, "disk_under_pressure", return_value=(True, 7.5)), \
+             mock.patch.object(self.mod, "daemon_ready", return_value=True), \
+             mock.patch.object(self.mod, "runner_idle", return_value=True), \
+             mock.patch.object(self.mod, "host_builds_idle", return_value=True), \
+             mock.patch.object(self.mod.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("uv", "npm") else None), \
+             mock.patch.object(self.mod, "run") as mock_run, \
+             mock.patch("sys.argv", ["docker-host-prune", "--check", "--min-free-gb", "20", "--prune-caches-on-pressure"]):
+            self.assertEqual(self.mod.main(), 0)
+        mock_run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
