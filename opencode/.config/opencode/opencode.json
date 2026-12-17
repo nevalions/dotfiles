@@ -165,7 +165,11 @@
       },
       "models": {
         "qwen4-35b-a3b": {
-          "name": "Qwen4-35B-A3B (Colab L4)"
+          "name": "Qwen4-35B-A3B (Colab L4)",
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          }
         }
       }
     }
