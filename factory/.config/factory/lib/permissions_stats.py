@@ -57,6 +57,8 @@ _PERMISSION_MARKERS: tuple[str, ...] = (
     "approve tool",
     "permission required",
     "bypass sandbox",
+    "sandbox bypass",
+    "allow sandbox bypass",
     "outside the sandbox",
 )
 
@@ -307,7 +309,16 @@ def _is_chrome_or_option_line(line: str) -> bool:
             "● spawned ",
             "○ thought ",
             "… ",
+            "🔓",
+            "⚠️",
+            "⚠ ",
         )
+    ):
+        return True
+    if (
+        "allow sandbox bypass" in low
+        or "confirm the command is" in low
+        or "safe to run outside of the" in low
     ):
         return True
     if " | gemini " in low or low.rstrip().endswith((" | gem", " | gemi", " | gemin", " | gemini")):
@@ -645,6 +656,8 @@ def _is_permission_body_terminator(line: str) -> bool:
     low = line.lower().strip()
     if not low or set(low) <= _DIVIDER_CHARS:
         return True
+    if low.startswith(("🔓", "⚠️", "⚠ ")):
+        return True
     if any(
         m in low
         for m in (
@@ -652,6 +665,9 @@ def _is_permission_body_terminator(line: str) -> bool:
             "do you want to proceed?",
             "do you want to run",
             "allow this ",
+            "allow sandbox bypass",
+            "confirm the command is",
+            "safe to run outside of the",
             "bypasssandbox",
             "bypass_sandbox",
             "outside the sandbox",
@@ -1008,14 +1024,14 @@ def parse_permission_prompt(
             tool_kind = "command"
             requested_action = line[2:].strip()
 
-        if "run this command?" in low and not requested_action:
+        if ("run this command?" in low or "allow sandbox bypass" in low) and not requested_action:
             before_lines: list[str] = []
             for cand in reversed(lines[max(0, idx - 16) : idx]):
                 if set(cand.strip()) <= _DIVIDER_CHARS:
                     break
                 if cand.lower().startswith("requesting") or cand.lower() == "command":
                     break
-                if not _is_chrome_or_option_line(cand) and "run this command?" not in cand.lower():
+                if not _is_permission_body_terminator(cand):
                     before_lines.append(cand)
             before_lines.reverse()
             cand_cmd = _extract_wrapped_command(
@@ -1027,7 +1043,7 @@ def parse_permission_prompt(
                 after_lines = [
                     cand
                     for cand in lines[idx + 1 : min(len(lines), idx + 6)]
-                    if not _is_chrome_or_option_line(cand) and "run this command?" not in cand.lower()
+                    if not _is_permission_body_terminator(cand)
                 ]
                 cand_cmd = _extract_wrapped_command(
                     after_lines,

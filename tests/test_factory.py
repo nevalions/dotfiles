@@ -13458,6 +13458,78 @@ class TestSessionRestoreAndOsc7577(unittest.TestCase):
             master_res = ctl_master.restore_agents(include_hq=True)
             self.assertEqual([r["name"] for r in master_res["restored"]], ["ceo"])
 
+    def test_write_json_unique_temp_and_restore_agents_skips_healthy_lane_settings_rewrite(self):
+        import concurrent.futures
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / ".factory" / "pane-settings.json"
+
+            def _writer(idx: int) -> None:
+                write_json(target, {"iteration": idx, "permissions": {"allow": ["command(bd)"]}})
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(_writer, range(40)))
+
+            final_data = json.loads(target.read_text(encoding="utf-8"))
+            self.assertIn("iteration", final_data)
+            stray_tmps = [p for p in target.parent.iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(stray_tmps, [])
+
+            wt = Path(tmp) / "wt"
+            wt.mkdir()
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            lane = ledger.create_lane(
+                lane_id="repo-b1",
+                issue_id="b1",
+                repo_root=str(wt),
+                repo_name="repo",
+                worktree_path=str(wt),
+                branch="feat/b1",
+                base_branch="main",
+                base_sha="abc123",
+                delivery_mode="direct_main",
+                delivery_style="direct",
+                lane_count=2,
+                builder_model="gpt-5",
+            )
+            ledger.update_lane(lane.lane_id, brain_pane="p-brain", build_pane="p-build")
+
+            class _HealthyHerdr:
+                def __init__(self) -> None:
+                    self.live_agents = [
+                        {"pane_id": "p-brain", "name": "brain-repo-b1", "status": "idle"},
+                        {"pane_id": "p-build", "name": "build-repo-b1", "status": "idle"},
+                    ]
+                    self.started: list[tuple[str, str]] = []
+
+                def agent_list(self) -> list[dict]:
+                    return list(self.live_agents)
+
+                def pane_list(self) -> list[dict]:
+                    return [{"pane_id": "p-brain"}, {"pane_id": "p-build"}]
+
+                def pane_is_shell(self, pane_id: str) -> bool:
+                    return True
+
+                def agent_start(self, name: str, *, kind: str, pane_id: str, args=None) -> dict:
+                    self.started.append((name, pane_id))
+                    return {"type": "agent_started"}
+
+            herdr = _HealthyHerdr()
+            ctl = FactoryController(ledger=ledger, herdr=herdr)
+            settings_path = ctl._write_lane_settings(wt, repo_name="repo", repo_root=str(wt))
+            self.assertTrue(settings_path.exists())
+
+            with mock.patch.object(ctl, "_write_lane_settings", wraps=ctl._write_lane_settings) as spy_write:
+                res_healthy = ctl.restore_agents(include_hq=False)
+                self.assertEqual(res_healthy["restored"], [])
+                spy_write.assert_not_called()
+
+                herdr.live_agents = [{"pane_id": "p-brain", "name": "brain-repo-b1", "status": "idle"}]
+                res_dead = ctl.restore_agents(include_hq=False)
+                self.assertEqual([r["name"] for r in res_dead["restored"]], ["build-repo-b1"])
+                self.assertEqual(spy_write.call_count, 1)
+
     def test_factory_ctl_restore_cli(self):
         import importlib.machinery
         import importlib.util

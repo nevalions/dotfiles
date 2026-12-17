@@ -8600,6 +8600,24 @@ class FactoryController:
             wt_path = Path(lane.worktree_path)
             if not wt_path.exists():
                 continue
+            configured_roles = [
+                (role, pid)
+                for role, pid in (
+                    ("orch", lane.orch_pane),
+                    ("brain", lane.brain_pane),
+                    ("build", lane.build_pane),
+                )
+                if pid
+            ]
+            if not configured_roles:
+                continue
+            missing_any_pane = any(
+                pid not in live_panes and _agent_name(role, lane.lane_id) not in live_names
+                for role, pid in configured_roles
+            )
+            settings_path = wt_path / ".factory" / "pane-settings.json"
+            if not missing_any_pane and settings_path.exists():
+                continue
             lane_settings = self._write_lane_settings(wt_path, repo_name=lane.repo_name, repo_root=lane.repo_root)
             add_dir_args = _lane_add_dir_args(lane.repo_root)
             lane_brain_model = self._lane_brain_model(lane)

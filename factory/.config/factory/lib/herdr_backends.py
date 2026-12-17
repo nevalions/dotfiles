@@ -37,6 +37,52 @@ USER_LOCAL_PATH_EXPORT = 'export PATH="$HOME/.local/bin:$HOME/.gemini/antigravit
 SUBSCRIBE_TARGET_REFRESH_S = 5.0
 
 
+AGY_EXPERIMENTS_REFRESHED_MARKER = "Experiments refreshed after login"
+
+
+def _extract_agy_pid_from_hc_raw(raw: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(raw, Mapping):
+        return None
+    fg = raw.get("foreground")
+    if isinstance(fg, Mapping):
+        fg_pid = fg.get("pid")
+        if isinstance(fg_pid, int) and not isinstance(fg_pid, bool) and fg_pid > 0:
+            fg_name = Path(str(fg.get("name") or "").strip()).name.lower()
+            if fg_name in ("agy", "antigravity"):
+                return fg_pid
+            fg_argv = fg.get("argv")
+            if (
+                isinstance(fg_argv, list)
+                and fg_argv
+                and isinstance(fg_argv[0], str)
+                and Path(fg_argv[0]).name.lower() in ("agy", "antigravity")
+            ):
+                return fg_pid
+    return None
+
+
+def _resolve_agy_cli_log_path(pid: int) -> Path | None:
+    if pid <= 0:
+        return None
+    for fd in ("1", "2"):
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        p = Path(target)
+        if p.name.startswith("cli-") and p.name.endswith(".log") and p.is_file():
+            return p
+    return None
+
+
+def _agy_log_has_experiments_refreshed(log_path: Path) -> bool:
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return AGY_EXPERIMENTS_REFRESHED_MARKER in text
+
+
 def with_user_local_path(command: str) -> str:
     """Prepend an exported user-local PATH prefix if not already present."""
     if command.lstrip().startswith(USER_LOCAL_PATH_EXPORT):
@@ -2277,6 +2323,87 @@ class HerdrAppBackend(HerdrBackend):
         except (TypeError, ValueError):
             return default
 
+    def _wait_for_agy_experiments_ready(
+        self,
+        name: str,
+        term_id: str,
+        initial_raw: Mapping[str, Any] | None,
+        *,
+        deadline: float,
+        experiment_timeout_s: float | None = None,
+    ) -> None:
+        if not isinstance(initial_raw, Mapping):
+            return
+        if initial_raw.get("foreground") is None and initial_raw.get("pid") is None:
+            return
+        eff_timeout_s = self._resolve_grace_seconds(
+            experiment_timeout_s,
+            "FACTORY_AGY_EXPERIMENT_READY_TIMEOUT_SECONDS",
+            20.0,
+        )
+        if eff_timeout_s <= 0:
+            return
+        now = time.monotonic()
+        if self.machine:
+            remote_grace_s = self._resolve_grace_seconds(
+                experiment_timeout_s,
+                "FACTORY_AGY_REMOTE_EXPERIMENT_GRACE_SECONDS",
+                5.0,
+            )
+            if remote_grace_s <= 0:
+                return
+            remote_deadline = min(deadline, now + remote_grace_s)
+            while time.monotonic() < remote_deadline:
+                step = min(0.25, max(0.0, remote_deadline - time.monotonic()))
+                if step > 0:
+                    time.sleep(step)
+                try:
+                    raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
+                except HerdrError:
+                    return
+                if not isinstance(raw, Mapping) or raw.get("state") == "finished":
+                    return
+                status, kind, _msg = _extract_hc_status_details(raw.get("status"))
+                if status == "blocked" and str(kind or "").strip().lower() in ("permission", "trust"):
+                    raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+            return
+
+        exp_deadline = min(deadline, now + eff_timeout_s)
+        discovery_deadline = min(exp_deadline, now + 2.0)
+        raw: Mapping[str, Any] = initial_raw
+        agy_pid: int | None = None
+        log_path: Path | None = None
+
+        while time.monotonic() < exp_deadline:
+            if log_path is None:
+                cand_pid = _extract_agy_pid_from_hc_raw(raw)
+                if cand_pid is not None:
+                    agy_pid = cand_pid
+                    log_path = _resolve_agy_cli_log_path(agy_pid)
+                    if log_path is None and not os.path.exists(f"/proc/{agy_pid}"):
+                        return
+                if log_path is None and time.monotonic() >= discovery_deadline:
+                    return
+            if log_path is not None:
+                if _agy_log_has_experiments_refreshed(log_path):
+                    return
+                if agy_pid is not None and not os.path.exists(f"/proc/{agy_pid}"):
+                    return
+            step = min(0.25, max(0.0, exp_deadline - time.monotonic()))
+            if step <= 0:
+                return
+            time.sleep(step)
+            try:
+                polled = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
+            except HerdrError:
+                return
+            if not isinstance(polled, Mapping) or polled.get("state") == "finished":
+                return
+            raw = polled
+            status, kind, _msg = _extract_hc_status_details(raw.get("status"))
+            if status == "blocked" and str(kind or "").strip().lower() in ("permission", "trust"):
+                raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+
     def _wait_for_agent_ready(
         self,
         name: str,
@@ -2285,6 +2412,8 @@ class HerdrAppBackend(HerdrBackend):
         *,
         blocked_grace_s: float | None = None,
         non_genuine_blocked_grace_s: float | None = None,
+        agent_kind: str = "",
+        experiment_timeout_s: float | None = None,
     ) -> None:
         if timeout_ms <= 0:
             return
@@ -2328,6 +2457,14 @@ class HerdrAppBackend(HerdrBackend):
                     if now - blocked_since >= eff_non_genuine_grace_s:
                         raise HerdrError(f"agent_not_ready: {name} blocked during startup")
             elif status is not None:
+                if str(agent_kind or "").strip().lower() == "agy":
+                    self._wait_for_agy_experiments_ready(
+                        name,
+                        term_id,
+                        raw,
+                        deadline=deadline,
+                        experiment_timeout_s=experiment_timeout_s,
+                    )
                 return
             else:
                 blocked_since = None
@@ -2381,7 +2518,7 @@ class HerdrAppBackend(HerdrBackend):
             is_transient=_is_app_transient_error,
             exhaustion_msg=f"hc agent start {name} exhausted retries",
         )
-        self._wait_for_agent_ready(name, term_id, timeout_ms)
+        self._wait_for_agent_ready(name, term_id, timeout_ms, agent_kind=kind)
         return {
             "type": "agent_started",
             "agent": {

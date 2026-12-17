@@ -1247,6 +1247,100 @@ class TestHerdrAppBackend(unittest.TestCase):
             with self.assertRaisesRegex(HerdrError, "agent_not_ready.*blocked during startup"):
                 self.backend._wait_for_agent_ready("brain-1", "t4", 30000, blocked_grace_s=2.0, non_genuine_blocked_grace_s=10.0)
 
+    def test_wait_for_agent_ready_waits_for_agy_experiments_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "cli-20261217_170000.log"
+            log_path.write_text("I1217 17:00:00.100 1 common.go:151] Launching CLI mode\n", encoding="utf-8")
+            poll_count = 0
+
+            def fake_hc(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+                nonlocal poll_count
+                if argv == ["get", "--json", "t4"]:
+                    poll_count += 1
+                    if poll_count >= 3:
+                        log_path.write_text(
+                            "I1217 17:00:00.100 1 common.go:151] Launching CLI mode\n"
+                            "I1217 17:00:04.200 223 experiment_manager.go:93] Experiments refreshed after login\n",
+                            encoding="utf-8",
+                        )
+                    return {
+                        "ok": True,
+                        "result": {
+                            "address": "t4",
+                            "pid": 1000,
+                            "foreground": {"name": "agy", "pid": os.getpid(), "argv": ["agy", "--sandbox"]},
+                            "status": {"app": "antigravity", "state": "idle"},
+                            "state": "live",
+                        },
+                    }
+                return {"ok": True}
+
+            clock_vals = iter([0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.5, 1.5, 2.0, 2.0])
+            with (
+                mock.patch.object(self.backend, "_hc", side_effect=fake_hc),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+                mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(clock_vals, 2.0)),
+                mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+            ):
+                self.backend._wait_for_agent_ready("brain-1", "t4", 30000, agent_kind="agy", experiment_timeout_s=15.0)
+            self.assertGreaterEqual(poll_count, 3)
+
+    def test_wait_for_agy_experiments_ready_aborts_on_permission_block_or_remote_machine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "cli-20261217_170001.log"
+            log_path.write_text("I1217 17:00:00.100 1 common.go:151] Launching CLI mode\n", encoding="utf-8")
+            polls = iter(
+                [
+                    {
+                        "address": "t4",
+                        "pid": 1000,
+                        "foreground": {"name": "agy", "pid": os.getpid(), "argv": ["agy"]},
+                        "status": {"app": "antigravity", "state": "idle"},
+                        "state": "live",
+                    },
+                    {
+                        "address": "t4",
+                        "pid": 1000,
+                        "foreground": {"name": "agy", "pid": os.getpid(), "argv": ["agy"]},
+                        "status": {"app": "antigravity", "state": "blocked", "kind": "permission"},
+                        "state": "live",
+                    },
+                ]
+            )
+
+            def fake_hc(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+                if argv == ["get", "--json", "t4"]:
+                    return {"ok": True, "result": next(polls)}
+                return {"ok": True}
+
+            clock_vals = iter([0.0, 0.0, 0.5, 0.5, 1.0, 1.0])
+            with (
+                mock.patch.object(self.backend, "_hc", side_effect=fake_hc),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+                mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(clock_vals, 1.0)),
+                mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+            ):
+                with self.assertRaisesRegex(HerdrError, "agent_not_ready.*blocked during startup"):
+                    self.backend._wait_for_agent_ready("brain-1", "t4", 30000, agent_kind="agy", experiment_timeout_s=15.0)
+
+        remote_backend = HerdrAppBackend(machine="bay-claw")
+        remote_raw = {
+            "address": "t9",
+            "pid": 4242,
+            "foreground": {"name": "agy", "pid": 4243, "argv": ["agy"]},
+            "status": {"app": "antigravity", "state": "idle"},
+            "state": "live",
+        }
+        remote_clock = iter([0.0, 0.0, 0.0, 0.5, 1.0, 1.5])
+        with (
+            mock.patch.object(remote_backend, "_hc", return_value={"ok": True, "result": remote_raw}),
+            mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path") as mock_resolve,
+            mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(remote_clock, 1.5)),
+            mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+        ):
+            remote_backend._wait_for_agent_ready("brain-1", "t9", 30000, agent_kind="agy", experiment_timeout_s=1.0)
+            mock_resolve.assert_not_called()
+
 
 class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
     def test_dry_run_parity_between_app_and_tui_backends(self) -> None:

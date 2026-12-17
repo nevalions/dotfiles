@@ -758,6 +758,83 @@ class ControllerAndSnapshotPermissionSeparationTests(unittest.TestCase):
             ls_payload = json.loads(res_ls.stdout)
             self.assertEqual(len(ls_payload["permission_requests"]), 2)
 
+    def test_sandbox_bypass_banner_terminates_action_and_dedupes_across_widths(self) -> None:
+        narrow = (
+            "Requesting permission for:\n"
+            "kubectl --context bay get \n"
+            "pods,deploy -n news-writer\n"
+            " -o wide\n"
+            "🔓 Allow sandbox bypass fo\n"
+            "r command execution?\n"
+            "⚠️ Confirm the command is\n"
+            "safe to run outside of the\n"
+            " sandbox.\n"
+            "❯ 1. Yes\n"
+        )
+        wide = (
+            "Requesting permission for:\n"
+            "kubectl --context bay get pods,deploy -n news-writer -o wide\n"
+            "🔓 Allow sandbox bypass for command execution?\n"
+            "⚠️ Confirm the command is safe to run outside of the sandbox.\n"
+            "❯ 1. Yes\n"
+        )
+        parsed_narrow = parse_permission_prompt(narrow, status_kind="permission")
+        parsed_wide = parse_permission_prompt(wide, status_kind="permission")
+
+        self.assertTrue(parsed_narrow["is_physical_permission"])
+        self.assertTrue(parsed_narrow["bypass_sandbox"])
+        self.assertNotIn("🔓", parsed_narrow["requested_action"])
+        self.assertNotIn("Allow sandbox bypass", parsed_narrow["requested_action"])
+        self.assertNotIn("Confirm the command", parsed_narrow["requested_action"])
+        self.assertEqual(parsed_wide["requested_action"], "kubectl --context bay get pods,deploy -n news-writer -o wide")
+        self.assertEqual(parsed_narrow["normalized_pattern"], parsed_wide["normalized_pattern"])
+
+        scrolled_off_header = (
+            "docker buildx imagetools inspect docker.butakov.su/library/news-writer-ai:v0.2.133 --raw\n"
+            "🔓 Allow sandbox bypass for command execution?\n"
+            "⚠️ Confirm the command is safe to run outside of the sandbox.\n"
+            "❯ 1. Yes\n"
+        )
+        parsed_scrolled = parse_permission_prompt(scrolled_off_header)
+        self.assertTrue(parsed_scrolled["is_physical_permission"])
+        self.assertTrue(parsed_scrolled["bypass_sandbox"])
+        self.assertEqual(
+            parsed_scrolled["requested_action"],
+            "docker buildx imagetools inspect docker.butakov.su/library/news-writer-ai:v0.2.133 --raw",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            rec1, created1 = ledger.open_permission_request(
+                role="brain",
+                pane_id="t1m6",
+                lane_id="kube-lvl47-kube-fcz1y",
+                repo_name="kube-lvl47",
+                stage="plan",
+                tool_kind=parsed_narrow["tool_kind"],
+                requested_action=parsed_narrow["requested_action"],
+                normalized_pattern=parsed_narrow["normalized_pattern"],
+                suggested_rule=parsed_narrow["suggested_rule"],
+                bypass_sandbox=parsed_narrow["bypass_sandbox"],
+                excerpt=parsed_narrow["excerpt"],
+            )
+            rec2, created2 = ledger.open_permission_request(
+                role="brain",
+                pane_id="t1m6",
+                lane_id="kube-lvl47-kube-fcz1y",
+                repo_name="kube-lvl47",
+                stage="plan",
+                tool_kind=parsed_wide["tool_kind"],
+                requested_action=parsed_wide["requested_action"],
+                normalized_pattern=parsed_wide["normalized_pattern"],
+                suggested_rule=parsed_wide["suggested_rule"],
+                bypass_sandbox=parsed_wide["bypass_sandbox"],
+                excerpt=parsed_wide["excerpt"],
+            )
+            self.assertTrue(created1)
+            self.assertFalse(created2)
+            self.assertEqual(rec1.request_id, rec2.request_id)
+
 
 if __name__ == "__main__":
     unittest.main()
