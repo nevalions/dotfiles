@@ -1021,7 +1021,7 @@ def _build_agy_pane_args(
         "--effort",
         effort,
         "--mode",
-        "auto",
+        "accept-edits",
         "--sandbox",
         "--settings",
         str(settings_path),
@@ -1329,6 +1329,8 @@ class FactoryController:
         if ask_rules:
             perms["ask"] = ask_rules
         settings = {
+            "agentMode": "accept-edits",
+            "toolPermission": "proceed-in-sandbox",
             "trustedWorkspaces": [str(hq_dir), str(worktrees_dir), str(config_dir), str(wiki_dir)],
             "allowNonWorkspaceAccess": True,
             "permissions": perms,
@@ -1380,6 +1382,8 @@ class FactoryController:
         if ask_rules:
             perms["ask"] = ask_rules
         settings = {
+            "agentMode": "accept-edits",
+            "toolPermission": "proceed-in-sandbox",
             "trustedWorkspaces": [str(hq_dir), str(worktrees_dir), str(config_dir), str(wiki_dir)],
             "allowNonWorkspaceAccess": True,
             "permissions": perms,
@@ -1460,6 +1464,8 @@ class FactoryController:
             if entry and entry not in trusted:
                 trusted.append(entry)
         settings = {
+            "agentMode": "accept-edits",
+            "toolPermission": "proceed-in-sandbox",
             "trustedWorkspaces": trusted,
             "allowNonWorkspaceAccess": True,
             "permissions": perms,

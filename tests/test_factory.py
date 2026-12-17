@@ -1055,20 +1055,26 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertIn(("workspace_focus", (up_res["workspace_id"],), {}), herdr.calls)
             lane = ctl.spawn(repo, "in-1", title="temp title", lanes_opt="3", worktree_base_dir=wt_dir)
             starts = {c[1][0]: c[2]["args"] for c in herdr.calls if c[0] == "agent_start"}
-            self.assertIn("auto", starts["ceo"])
+            self.assertIn("accept-edits", starts["ceo"])
+            self.assertNotIn("auto", starts["ceo"])
             self.assertIn("--sandbox", starts["ceo"])
             self.assertIn("--settings", starts["ceo"])
             ceo_cfg = json.loads(Path(up_res["ceo_settings"]).read_text(encoding="utf-8"))
+            self.assertEqual(ceo_cfg.get("agentMode"), "accept-edits")
+            self.assertEqual(ceo_cfg.get("toolPermission"), "proceed-in-sandbox")
             self.assertIn("write_file(*)", ceo_cfg["permissions"]["deny"])
             self.assertIn("command(herdr agent prompt)", ceo_cfg["permissions"]["allow"])
             self.assertIn("command(herdr notification show)", ceo_cfg["permissions"]["allow"])
             self.assertIn(str((base / "hq").resolve()), ceo_cfg["trustedWorkspaces"])
             for role in ("orch", "brain", "build"):
                 key = f"{role}-{lane.lane_id}"
-                self.assertIn("auto", starts[key], f"{key} should launch in --mode auto")
+                self.assertIn("accept-edits", starts[key], f"{key} should launch in --mode accept-edits")
+                self.assertNotIn("auto", starts[key], f"{key} should not launch in --mode auto")
                 self.assertIn("--sandbox", starts[key], f"{key} should pass --sandbox")
                 self.assertIn("--settings", starts[key], f"{key} should pass --settings with trustedWorkspaces")
             lane_cfg = json.loads((factory_dir(lane.worktree_path) / "pane-settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(lane_cfg.get("agentMode"), "accept-edits")
+            self.assertEqual(lane_cfg.get("toolPermission"), "proceed-in-sandbox")
             self.assertIn(str(Path(lane.worktree_path).resolve()), lane_cfg["trustedWorkspaces"])
             prompts = [c[1] for c in herdr.calls if c[0] == "agent_prompt"]
             self.assertTrue(any("task.json intake" in text for _, text in prompts))
@@ -12222,6 +12228,8 @@ class TestIntakeAlerting(unittest.TestCase):
 
             for name, cfg in cfgs.items():
                 self.assertNotIn("sandbox", cfg, f"{name} must omit sandbox key")
+                self.assertEqual(cfg.get("agentMode"), "accept-edits", f"{name} must set agentMode=accept-edits")
+                self.assertEqual(cfg.get("toolPermission"), "proceed-in-sandbox", f"{name} must set toolPermission=proceed-in-sandbox")
                 self.assertTrue(cfg.get("allowNonWorkspaceAccess"), f"{name} must enable allowNonWorkspaceAccess")
                 self.assertTrue(cfg.get("trustedWorkspaces"), f"{name} must include trustedWorkspaces")
                 allow_rules = cfg["permissions"]["allow"]
@@ -12990,11 +12998,11 @@ class TestSessionRestoreAndOsc7577(unittest.TestCase):
             self.assertFalse(fac_osc.is_valid_agy_session_id("../bad"))
 
             args = fac_osc.build_agy_resume_args(
-                ["--model", "m1", "-c", "-i", "init", "--prompt-interactive=go", "--new-project", "--resume", "old-id", "--mode", "auto", "--sandbox"],
+                ["--model", "m1", "-c", "-i", "init", "--prompt-interactive=go", "--new-project", "--resume", "old-id", "--mode", "accept-edits", "--sandbox"],
                 "sess-valid-1",
                 agy_home=agy_home,
             )
-            self.assertEqual(args, ["--model", "m1", "--mode", "auto", "--sandbox", "--resume", "sess-valid-1"])
+            self.assertEqual(args, ["--model", "m1", "--mode", "accept-edits", "--sandbox", "--resume", "sess-valid-1"])
 
             cold_args = fac_osc.build_agy_resume_args(
                 ["--model", "m1", "--sandbox", "--resume", "old-id"],

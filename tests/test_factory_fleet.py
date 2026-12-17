@@ -748,6 +748,8 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
 
         for name, cfg in (("ceo", ceo_cfg), ("proactive", pro_cfg)):
             self.assertNotIn("sandbox", cfg, f"{name} must omit sandbox key")
+            self.assertEqual(cfg.get("agentMode"), "accept-edits", f"{name} must set agentMode=accept-edits")
+            self.assertEqual(cfg.get("toolPermission"), "proceed-in-sandbox", f"{name} must set toolPermission=proceed-in-sandbox")
             self.assertIn(str(hq_dir), cfg.get("trustedWorkspaces", []), f"{name} missing trustedWorkspaces")
             self.assertTrue(cfg.get("allowNonWorkspaceAccess"))
             allow = cfg["permissions"]["allow"]
@@ -792,7 +794,8 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
             agy_kwargs = start_mock.call_args.kwargs
             self.assertEqual(agy_kwargs["kind"], "agy")
             self.assertIn("--mode", agy_kwargs["args"])
-            self.assertIn("auto", agy_kwargs["args"])
+            self.assertIn("accept-edits", agy_kwargs["args"])
+            self.assertNotIn("auto", agy_kwargs["args"])
             self.assertIn("--sandbox", agy_kwargs["args"])
             self.assertIn("--settings", agy_kwargs["args"])
 
