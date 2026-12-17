@@ -412,7 +412,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         lanes_by_issue = {
             ln.issue_id: ln
             for ln in ctl.ledger.list_lanes(active_only=False)
-            if ln.status != "CLEANED" and ln.repo_root == str(repo_root)
+            if ctl.is_resumable_lane(ln) and ln.repo_root == str(repo_root)
         }
         items: list[tuple[str, str]] = [
             (NEW_BEAD_KEY, "[+] Create new bead in this repo"),
@@ -535,7 +535,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         lanes = [
             ln
             for ln in ctl.ledger.list_lanes(active_only=False)
-            if ln.status != "CLEANED" and (repo_root is None or ln.repo_root == str(repo_root))
+            if ctl.is_resumable_lane(ln) and (repo_root is None or ln.repo_root == str(repo_root))
         ]
         lanes.sort(key=lambda ln: ln.updated_at, reverse=True)
         seen_issues = {ln.issue_id for ln in lanes}

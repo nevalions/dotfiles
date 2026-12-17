@@ -805,6 +805,39 @@ def _make_lane_id(repo_name: str, issue_id: str) -> str:
     return f"{r}-{i}"
 
 
+def _is_resumable_lane(lane: LaneRecord) -> bool:
+    if lane.status == "CLEANED":
+        return False
+    if lane.status == "CANCELLED":
+        return bool(lane.worktree_path) and Path(lane.worktree_path).exists()
+    return True
+
+
+def _git_ref_exists(repo_root: Path, ref: str) -> bool:
+    if not repo_root.is_dir():
+        return False
+    proc = subprocess.run(
+        ["git", "show-ref", "--verify", "--quiet", ref],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _allocate_lane_branch(repo_root: Path, issue_id: str, *, attempt: int = 1) -> str:
+    base_branch = f"factory/{_slug(issue_id)}"
+    n = max(1, int(attempt))
+    while True:
+        candidate = base_branch if n == 1 else f"{base_branch}-{n}"
+        if not _git_ref_exists(repo_root, f"refs/heads/{candidate}") and not _git_ref_exists(
+            repo_root, f"refs/remotes/origin/{candidate}"
+        ):
+            return candidate
+        n += 1
+
+
 def _agent_name(prefix: str, lane_id: str) -> str:
     return format_agent_name(prefix, lane_id)
 
@@ -3373,13 +3406,11 @@ class FactoryController:
             "experiment_details": exp_res["details"],
         }
 
-        lane_id = _make_lane_id(policy.repo_name, issue_id)
-        if self.ledger.get_lane(lane_id) is not None:
-            raise RuntimeError(f"Lane {lane_id} already exists in factory ledger.")
-
-        branch = f"factory/{_slug(issue_id)}"
         wt_root = worktree_base_dir or (Path.home() / ".herdr/worktrees")
         wt_root.mkdir(parents=True, exist_ok=True)
+        base_lane_id = _make_lane_id(policy.repo_name, issue_id)
+        lane_id, lane_attempt = self._allocate_lane_id(base_lane_id, wt_root=wt_root)
+        branch = _allocate_lane_branch(repo_root, issue_id, attempt=lane_attempt)
         wt_path = (wt_root / lane_id).resolve()
 
         ws_id: str | None = None
@@ -3754,13 +3785,37 @@ class FactoryController:
         blocked = [name for _pane_id, name in blocked_entries]
         return orch_pane, brain_pane, build_pane, blocked
 
+    @staticmethod
+    def is_resumable_lane(lane: LaneRecord) -> bool:
+        return _is_resumable_lane(lane)
+
+    def _allocate_lane_id(
+        self,
+        base_lane_id: str,
+        *,
+        wt_root: Path | None = None,
+    ) -> tuple[str, int]:
+        attempt = 1
+        while True:
+            candidate = base_lane_id if attempt == 1 else f"{base_lane_id}-{attempt}"
+            existing = self.ledger.get_lane(candidate)
+            if existing is not None:
+                if existing.status not in {"CLEANED", "CANCELLED"}:
+                    raise RuntimeError(f"Lane {candidate} already exists in factory ledger.")
+                attempt += 1
+                continue
+            if wt_root is not None and (wt_root / candidate).exists():
+                attempt += 1
+                continue
+            return candidate, attempt
+
     def find_lane(self, target: str, *, repo_root: Path | None = None) -> LaneRecord | None:
         direct = self.ledger.get_lane(target)
-        if direct is not None and direct.status != "CLEANED":
+        if direct is not None and _is_resumable_lane(direct):
             return direct
         resolved_root = str(repo_root.resolve()) if repo_root else None
         for ln in reversed(self.ledger.list_lanes(active_only=False)):
-            if ln.status == "CLEANED":
+            if not _is_resumable_lane(ln):
                 continue
             if ln.issue_id == target and (resolved_root is None or ln.repo_root == resolved_root):
                 return ln
@@ -3775,7 +3830,7 @@ class FactoryController:
         except OSError:
             return None
         for ln in reversed(self.ledger.list_lanes(active_only=False)):
-            if ln.status == "CLEANED":
+            if not _is_resumable_lane(ln):
                 continue
             try:
                 wt_path = Path(ln.worktree_path).expanduser().resolve()
@@ -4097,7 +4152,7 @@ class FactoryController:
             base_sha = _git_output(repo_root, "rev-parse", "HEAD")
             lane_count = int(lanes_opt) if lanes_opt in ("2", "3") else 2
             builder_model = MODEL_BUILDER_DEFAULT
-            lane_id = _make_lane_id(policy.repo_name, target)
+            lane_id, _ = self._allocate_lane_id(_make_lane_id(policy.repo_name, target))
             fdir = factory_dir(wt_path)
             adopt_task_path = fdir / "task.json"
             if not adopt_task_path.exists():

@@ -15757,6 +15757,63 @@ class TestStartupBlockedRecovery(unittest.TestCase):
             self.assertEqual(build, "p-build")
             self.assertEqual(blocked, [])
 
+    def test_respawn_after_cancel_and_cleanup_allocates_suffixed_lane_and_branch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-respawn-") as td:
+            base = Path(td)
+            repo = base / "kube-lvl47"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, _herdr = self._make_ctl(base, dry_run=True)
+
+            first = ctl.spawn(repo, "kube-72rv1", title="First attempt", worktree_base_dir=wt_dir)
+            self.assertEqual(first.lane_id, "kube-lvl47-kube-72rv1")
+            self.assertEqual(first.branch, "factory/kube-72rv1")
+            self.assertTrue(Path(first.worktree_path).exists())
+
+            with self.assertRaises(RuntimeError):
+                ctl.spawn(repo, "kube-72rv1", title="Duplicate while active", worktree_base_dir=wt_dir)
+
+            cancelled = ctl.cancel_lane(first.lane_id, reason="restart with new settings")
+            self.assertEqual(cancelled.status, "CANCELLED")
+            self.assertFalse(Path(first.worktree_path).exists())
+            self.assertIsNone(ctl.find_lane("kube-72rv1", repo_root=repo))
+
+            second = ctl.spawn(repo, "kube-72rv1", title="Second attempt", worktree_base_dir=wt_dir)
+            self.assertEqual(second.lane_id, "kube-lvl47-kube-72rv1-2")
+            self.assertEqual(second.branch, "factory/kube-72rv1-2")
+            self.assertEqual(ledger.get_lane(first.lane_id).status, "CANCELLED")
+            self.assertEqual(ctl.find_lane("kube-72rv1", repo_root=repo).lane_id, second.lane_id)
+
+            with self.assertRaises(RuntimeError):
+                ctl.spawn(repo, "kube-72rv1", title="Duplicate while attempt 2 active", worktree_base_dir=wt_dir)
+
+            ctl.cleanup(second.lane_id)
+            self.assertEqual(ledger.get_lane(second.lane_id).status, "CLEANED")
+            self.assertIsNone(ctl.find_lane("kube-72rv1", repo_root=repo))
+
+            subprocess.run(["git", "branch", "factory/kube-72rv1-3"], cwd=str(repo), check=True, capture_output=True)
+            third = ctl.spawn(repo, "kube-72rv1", title="Third attempt", worktree_base_dir=wt_dir)
+            self.assertEqual(third.lane_id, "kube-lvl47-kube-72rv1-3")
+            self.assertEqual(third.branch, "factory/kube-72rv1-4")
+
+    def test_cancelled_dirty_worktree_remains_resumable_in_find_lane(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-respawn-dirty-") as td:
+            base = Path(td)
+            repo = base / "kube-lvl47"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, _ledger, _herdr = self._make_ctl(base, dry_run=True)
+
+            lane = ctl.spawn(repo, "kube-dirty1", title="Dirty lane", worktree_base_dir=wt_dir)
+            (Path(lane.worktree_path) / "uncommitted.txt").write_text("wip\n", encoding="utf-8")
+            cancelled = ctl.cancel_lane(lane.lane_id, reason="pause")
+            self.assertEqual(cancelled.status, "CANCELLED")
+            self.assertTrue(Path(lane.worktree_path).exists())
+
+            found = ctl.find_lane("kube-dirty1", repo_root=repo)
+            self.assertIsNotNone(found)
+            self.assertEqual(found.lane_id, lane.lane_id)
+
 
 if __name__ == "__main__":
     unittest.main()
