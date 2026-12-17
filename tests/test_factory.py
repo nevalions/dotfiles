@@ -12259,21 +12259,23 @@ class TestIntakeAlerting(unittest.TestCase):
                 self.assertTrue(pattern.startswith("^"), f"git regex must be start-anchored: {rule}")
                 self.assertTrue(pattern.endswith("$"), f"git regex must be end-anchored: {rule}")
 
-        def _matches_rule(rule: str, cmd: str, *, use_search: bool = False) -> bool:
+        def _matches_rule(rule: str, cmd: str, *, use_search: bool = False, is_deny: bool = False) -> bool:
             if rule.startswith("command(regex:") and rule.endswith(")"):
                 pattern = rule[len("command(regex:") : -1]
                 matcher = re.search if use_search else re.fullmatch
                 return matcher(pattern, cmd) is not None
             if rule.startswith("command(") and rule.endswith(")"):
                 prefix = rule[len("command(") : -1]
+                if not is_deny and any(ch in cmd for ch in (";", "&", "|", "`", "$", "<", ">", "\r", "\n")):
+                    return False
                 return cmd == prefix or cmd.startswith(prefix + " ")
             return False
 
         def _eval_cmd(cfg: dict, cmd: str, *, use_search: bool = False) -> str:
             perms_cfg = cfg["permissions"]
-            if any(_matches_rule(r, cmd, use_search=use_search) for r in perms_cfg.get("deny", [])):
+            if any(_matches_rule(r, cmd, use_search=use_search, is_deny=True) for r in perms_cfg.get("deny", [])):
                 return "deny"
-            if any(_matches_rule(r, cmd, use_search=use_search) for r in perms_cfg.get("allow", [])):
+            if any(_matches_rule(r, cmd, use_search=use_search, is_deny=False) for r in perms_cfg.get("allow", [])):
                 return "allow"
             return "ask"
 
@@ -12329,6 +12331,10 @@ class TestIntakeAlerting(unittest.TestCase):
                 "git -C /repo pull --ff-only",
                 "git -C /repo pull --ff-only origin main",
                 'git -C /repo log --grep="fix merge commit"',
+                "git -C /home/linroot/code/uploader status && git -C /home/linroot/code/uploader log -n 10 --oneline --decorate",
+                "git -C /home/linroot/code/uploader ls-remote --tags origin && git -C /home/linroot/code/uploader ls-remote --heads origin",
+                "git -C /home/linroot/code/uploader fetch origin --tags && git -C /home/linroot/code/uploader log -n 8 --oneline --decorate origin/master",
+                "git -C /home/linroot/code/uploader show --stat 8b9f71c 536952d e72f7de && git -C /home/linroot/code/uploader show origin/master:Dockerfile",
             ]
             for name, cfg in cfgs.items():
                 for cmd in shared_allowed:
@@ -12346,6 +12352,8 @@ class TestIntakeAlerting(unittest.TestCase):
                 "python3 -m compileall factory/",
                 "python3 -m pytest tests/",
                 "python3 -m py_compile factory/.config/factory/lib/controller.py",
+                "docker manifest inspect docker.butakov.su/library/portal-media-uploader:latest && docker manifest inspect docker.butakov.su/library/portal-media-uploader:v0.21.1-7-ge72f7de",
+                "docker inspect foo && docker inspect bar",
             ]
             for name in ("lane_dotfiles", "lane_kube", "fallback_lane"):
                 for cmd in lane_only_allowed:
@@ -12380,6 +12388,14 @@ class TestIntakeAlerting(unittest.TestCase):
                 "git --no-pager reset HEAD~1 --hard",
                 "git worktree remove /tmp/wt",
                 "git -C /repo worktree remove -f /tmp/wt",
+                "git ls-remote --upload-pack=/bin/sh /tmp/repo && git status",
+                "git fetch --upload-pack=/bin/sh /tmp/repo && git status",
+                "git status && git fetch --exec=/bin/sh /tmp/repo",
+                "git diff --ext-diff HEAD && git status",
+                "git diff --output=/home/linroot/.bashrc HEAD && git status",
+                "git show --output /tmp/x HEAD",
+                "git grep --open-files-in-pager=/bin/sh foo && git status",
+                "git grep -O/bin/sh foo && git status",
             ]
             for name in ("lane_dotfiles", "lane_kube", "fallback_lane"):
                 for cmd in lane_hard_denied:
@@ -12434,6 +12450,15 @@ class TestIntakeAlerting(unittest.TestCase):
                 "git -C /repo status\nid",
                 "true && git -C /repo status",
                 'git -C "$(id)" status',
+                "git -C /repo status && git -C /repo push origin main",
+                "git -C /repo status && git -C /repo commit -m x",
+                "git -C /repo status && git -C /repo checkout main",
+                "git -C /repo status && git -C /repo reset --hard HEAD~1",
+                "git -C /repo status && git -c core.sshCommand=evil log",
+                "docker manifest inspect foo && docker run alpine sh",
+                "docker manifest inspect foo && id",
+                "docker manifest inspect $(id) && docker inspect bar",
+                "docker manifest inspect foo; id",
             ]
             for name, cfg in cfgs.items():
                 for cmd in non_allowed:
@@ -12478,6 +12503,8 @@ class TestIntakeAlerting(unittest.TestCase):
                 self.assertIn("jq", prompt_text)
                 self.assertIn("python3 -c", prompt_text)
                 self.assertIn("factory-ctl ci-logs", prompt_text)
+                self.assertIn("&&", prompt_text)
+                self.assertIn("parallel", prompt_text)
             for prompt_name in ("brain.md", "builder.md"):
                 prompt_text = (PROMPTS_DIR / prompt_name).read_text(encoding="utf-8")
                 self.assertIn("sops", prompt_text)
@@ -12509,6 +12536,7 @@ class TestIntakeAlerting(unittest.TestCase):
             KUBECTL_READONLY_ALLOW_RULES,
             KUBECTL_SECRET_DENY_RULES,
             LANE_CURL_READONLY_ALLOW_RULES,
+            LANE_DOCKER_READONLY_ALLOW_RULES,
             LANE_GIT_CLONE_ALLOW_RULES,
             LANE_HARD_DENY,
             LANE_SCRIPTS_ALLOW_RULES,
@@ -12523,6 +12551,8 @@ class TestIntakeAlerting(unittest.TestCase):
         for rule in LANE_SCRIPTS_ALLOW_RULES:
             self.assertIn(rule, lane_allow)
         for rule in LANE_CURL_READONLY_ALLOW_RULES:
+            self.assertIn(rule, lane_allow)
+        for rule in LANE_DOCKER_READONLY_ALLOW_RULES:
             self.assertIn(rule, lane_allow)
         for rule in LANE_GIT_CLONE_ALLOW_RULES:
             self.assertIn(rule, lane_allow)
@@ -12565,6 +12595,7 @@ class TestIntakeAlerting(unittest.TestCase):
         for const_name, const_rules in (
             ("LANE_SCRIPTS_ALLOW_RULES", LANE_SCRIPTS_ALLOW_RULES),
             ("LANE_CURL_READONLY_ALLOW_RULES", LANE_CURL_READONLY_ALLOW_RULES),
+            ("LANE_DOCKER_READONLY_ALLOW_RULES", LANE_DOCKER_READONLY_ALLOW_RULES),
             ("LANE_GIT_CLONE_ALLOW_RULES", LANE_GIT_CLONE_ALLOW_RULES),
             ("GIT_LANE_ALLOW_RULES", GIT_LANE_ALLOW_RULES),
             ("GIT_CEO_ALLOW_RULES", GIT_CEO_ALLOW_RULES),
@@ -12598,6 +12629,7 @@ class TestIntakeAlerting(unittest.TestCase):
         for const_rules in (
             LANE_SCRIPTS_ALLOW_RULES,
             LANE_CURL_READONLY_ALLOW_RULES,
+            LANE_DOCKER_READONLY_ALLOW_RULES,
             LANE_GIT_CLONE_ALLOW_RULES,
             GIT_LANE_ALLOW_RULES,
             GIT_CEO_ALLOW_RULES,
@@ -12659,21 +12691,23 @@ class TestIntakeAlerting(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, f"Go RE2 compile failed: {res.stderr}")
 
-        def _matches_rule(rule: str, cmd: str, *, use_search: bool = False) -> bool:
+        def _matches_rule(rule: str, cmd: str, *, use_search: bool = False, is_deny: bool = False) -> bool:
             if rule.startswith("command(regex:") and rule.endswith(")"):
                 pattern = rule[len("command(regex:") : -1]
                 matcher = re.search if use_search else re.fullmatch
                 return matcher(pattern, cmd) is not None
             if rule.startswith("command(") and rule.endswith(")"):
                 prefix = rule[len("command(") : -1]
+                if not is_deny and any(ch in cmd for ch in (";", "&", "|", "`", "$", "<", ">", "\r", "\n")):
+                    return False
                 return cmd == prefix or cmd.startswith(prefix + " ")
             return False
 
         def _eval_cmd(cfg: dict, cmd: str, *, use_search: bool = False) -> str:
             perms_cfg = cfg["permissions"]
-            if any(_matches_rule(r, cmd, use_search=use_search) for r in perms_cfg.get("deny", [])):
+            if any(_matches_rule(r, cmd, use_search=use_search, is_deny=True) for r in perms_cfg.get("deny", [])):
                 return "deny"
-            if any(_matches_rule(r, cmd, use_search=use_search) for r in perms_cfg.get("allow", [])):
+            if any(_matches_rule(r, cmd, use_search=use_search, is_deny=False) for r in perms_cfg.get("allow", [])):
                 return "allow"
             return "ask"
 

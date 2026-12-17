@@ -31,4 +31,4 @@ When completing code, config, or docs tasks in a repository — unless the user 
 ## 4. Command & Sandbox Hygiene
 
 - Keep workspace reads, tests, and local `git` sandboxed (`BypassSandbox: false`); use `BypassSandbox: true` for host/network/fleet CLIs (`bd`, `factory-ctl`, `hc`, `stow`, remote `git push`, `kubectl`).
-- Keep commands simple and prefix-matchable; avoid unnecessary `$(...)`, `VAR=...`, or compound shell wrappers when single commands work.
+- Keep commands simple and prefix-matchable (1 command per `BypassSandbox: true` call); never chain `BypassSandbox: true` commands with `&&`, `||`, or `;` (e.g. `git ... && git ...`, `docker ... && docker ...`) or wrap them in `$(...)`, `VAR=...`, or `bash -c` — issue separate parallel `run_command` calls instead.

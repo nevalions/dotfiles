@@ -265,6 +265,14 @@ HERDR_APP_DENY_RULES: tuple[str, ...] = (
 
 _GIT_C_PATH_RE = r'''( +([A-Za-z0-9._/~@:+-]+|"[A-Za-z0-9._/~@:+ -]+"|'[A-Za-z0-9._/~@:+ -]+')|[A-Za-z0-9._/~@:+-]+)'''
 _GIT_SAFE_FLAGS_RE = rf"( +(-C{_GIT_C_PATH_RE}|--no-pager|-P))+"
+_GIT_SAFE_OPT_FLAGS_RE = rf"( +(-C{_GIT_C_PATH_RE}|--no-pager|-P))*"
+_GIT_READONLY_SUBCMD_RE = r"(status|diff|log|show|rev-parse|merge-tree|worktree +list|fetch|ls-files|ls-remote|rev-list|grep)"
+_GIT_READONLY_CMD_RE = rf"git{_GIT_SAFE_OPT_FLAGS_RE} +{_GIT_READONLY_SUBCMD_RE}( +[^;&|`$<>\r\n]+)?"
+_GIT_READONLY_CHAIN_ALLOW_RULE = rf"command(regex:^{_GIT_READONLY_CMD_RE}( +&& +{_GIT_READONLY_CMD_RE})+$)"
+_DOCKER_READONLY_INSPECT_CMD_RE = r"docker +(manifest +inspect|inspect)( +[^ ;&|`$<>\r\n]+)+"
+LANE_DOCKER_READONLY_ALLOW_RULES: tuple[str, ...] = (
+    rf"command(regex:^{_DOCKER_READONLY_INSPECT_CMD_RE}( +&& +{_DOCKER_READONLY_INSPECT_CMD_RE})+$)",
+)
 _GIT_GLOBAL_OPT_RE = (
     r'''( +('''
     r'''(-C|-c|--git-dir|--work-tree|--namespace|--exec-path|--super-prefix|--config-env|--attr-source)'''
@@ -288,6 +296,7 @@ GIT_CEO_ALLOW_RULES: tuple[str, ...] = (
     "command(git rev-list)",
     "command(git grep)",
     f"command(regex:^git{_GIT_SAFE_FLAGS_RE} +(status|diff|log|show|branch|rev-parse|merge-tree|worktree +list|fetch|pull +--ff-only|ls-files|rev-list|grep)( +[^;&|`$<>\\r\\n]+)?$)",
+    _GIT_READONLY_CHAIN_ALLOW_RULE,
 )
 
 _RELPATH_RE = r"([A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*"
@@ -411,7 +420,14 @@ GIT_LANE_ALLOW_RULES: tuple[str, ...] = (
     "command(git apply)",
     "command(git grep)",
     f"command(regex:^git{_GIT_SAFE_FLAGS_RE} +(status|diff|log|show|rev-parse|merge-tree|branch|fetch|worktree +list|pull +--ff-only|add|commit|rev-list|ls-files|ls-remote|check-ignore|merge|rebase|checkout|switch|stash|tag|remote|config +(--get|--list)|cherry-pick|mv|rm|restore|apply|grep)( +[^;&|`$<>\\r\\n]+)?$)",
+    _GIT_READONLY_CHAIN_ALLOW_RULE,
     *LANE_GIT_CLONE_ALLOW_RULES,
+)
+
+GIT_FLAG_INJECTION_HARD_DENY_RULES: tuple[str, ...] = (
+    rf"command(regex:^([^;&|`$<>\r\n]*&& +)?git{_GIT_GLOBAL_OPT_RE} +(fetch|ls-remote)( +[^ ;&|`$<>\r\n]+)* +(--upload-pack|--exec)(=[^ ;&|`$<>\r\n]*)?( +|$).*$)",
+    rf"command(regex:^([^;&|`$<>\r\n]*&& +)?git{_GIT_GLOBAL_OPT_RE} +(diff|log|show)( +[^ ;&|`$<>\r\n]+)* +(--ext-diff|--output(=[^ ;&|`$<>\r\n]*)?)( +|$).*$)",
+    rf"command(regex:^([^;&|`$<>\r\n]*&& +)?git{_GIT_GLOBAL_OPT_RE} +grep( +[^ ;&|`$<>\r\n]+)* +(-O[^ ;&|`$<>\r\n]*|--open-files-in-pager(=[^ ;&|`$<>\r\n]*)?)( +|$).*$)",
 )
 
 GIT_CEO_HARD_DENY_RULES: tuple[str, ...] = (
@@ -422,6 +438,7 @@ GIT_CEO_HARD_DENY_RULES: tuple[str, ...] = (
     "command(git rebase)",
     "command(git merge)",
     f"command(regex:^git{_GIT_GLOBAL_OPT_RE} +(commit|push|reset|checkout|rebase|merge)( .*)?$)",
+    *GIT_FLAG_INJECTION_HARD_DENY_RULES,
 )
 
 GIT_LANE_HARD_DENY_RULES: tuple[str, ...] = (
@@ -435,6 +452,7 @@ GIT_LANE_HARD_DENY_RULES: tuple[str, ...] = (
     f"command(regex:^git{_GIT_GLOBAL_OPT_RE} +worktree +remove( .*)?$)",
     rf'''command(regex:^git{_GIT_GLOBAL_OPT_RE} +clean$)''',
     rf'''command(regex:^git{_GIT_GLOBAL_OPT_RE} +clean( +(--force|--dry-run|--interactive|-[A-Za-z0-9]*[fdxXieqn][A-Za-z0-9]*))*( +(--force|--interactive|-[A-Za-z0-9]*[fdxXie][A-Za-z0-9]*))( .*)?$)''',
+    *GIT_FLAG_INJECTION_HARD_DENY_RULES,
 )
 
 KUBECTL_READONLY_ALLOW_RULES: tuple[str, ...] = (
@@ -1530,6 +1548,7 @@ class FactoryController:
             *GIT_LANE_ALLOW_RULES,
             *LANE_SCRIPTS_ALLOW_RULES,
             *LANE_CURL_READONLY_ALLOW_RULES,
+            *LANE_DOCKER_READONLY_ALLOW_RULES,
             "command(python3 -m compileall)",
             "command(python3 -m pytest)",
             "command(python3 -m py_compile)",
@@ -7934,8 +7953,10 @@ class FactoryController:
                     agent_name = agent_name or _agent_name(r, lane.lane_id)
                     break
 
+        perm_rec = None
+        perm_created = True
         try:
-            self.ledger.open_permission_request(
+            perm_rec, perm_created = self.ledger.open_permission_request(
                 role=role or "lane",
                 pane_id=pane_id,
                 agent_name=agent_name,
@@ -7959,7 +7980,10 @@ class FactoryController:
         was_same = (
             lane.status == "NEEDS_USER"
             and lane.failure_category == "permission_blocked"
-            and lane.blocker_summary == summary
+            and (
+                lane.blocker_summary == summary
+                or (perm_rec is not None and not perm_created)
+            )
         )
         if was_same:
             return lane

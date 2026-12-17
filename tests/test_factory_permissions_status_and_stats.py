@@ -198,8 +198,215 @@ class PermissionPromptParserTests(unittest.TestCase):
             self.assertEqual(parsed_frag["normalized_pattern"], "command(unknown)", f"fragment should not parse as command: {frag}")
             self.assertEqual(parsed_frag["suggested_rule"], "", f"fragment must not suggest rule: {frag}")
 
+    def test_wide_and_narrow_wrapped_requesting_permission_parse_identically(self) -> None:
+        wide = (
+            "Command\n"
+            "─────────────────────────────────────────────────────────────────────────────────\n"
+            "\n"
+            "Requesting permission for:\n"
+            "   git -C /home/linroot/code/uploader show --stat 8b9f71c 536952d e72f7de\n"
+            "&& git -C /home/linroot/code/uploader show origin/master:Dockerfile\n"
+            "\n"
+            "Run this command?\n"
+            "> 1. Yes, run command\n"
+            "  2. Yes, and always allow in this conversation for commands that start with 'git\n"
+            "-C /home/linroot/code/uploader show --stat 8b9f71c 536952d e72f7de'\n"
+            "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\n"
+        )
+        narrow = (
+            "● Ran (git -C /home/li...)\n"
+            "● Running (ctrl+o to\n"
+            "expand)\n"
+            "\n"
+            "Command\n"
+            "───────────────────────────\n"
+            "\n"
+            "Requesting permis\n"
+            "sion\n"
+            "for:\n"
+            "   git -C\n"
+            "/home/linroot/code/up\n"
+            "loader\n"
+            "show --stat 8b9f71c\n"
+            "536952d e72f7de &&\n"
+            "git -C\n"
+            "/home/linroot/code/up\n"
+            "loader\n"
+            "show\n"
+            "origin/master:Dockerf\n"
+            "ile\n"
+            "\n"
+            "Run this command?\n"
+            "> 1. Yes, run command\n"
+            "  2. Yes, and always allow\n"
+            "in this conversation for\n"
+            "  ↑/↓ Navigate · tab Amend\n"
+            "kube-lvl47-kube-fj2z1 | Gem\n"
+            "[▓░░░░░░░░░] 130k/1048k | Σ\n"
+        )
+        p_wide = parse_permission_prompt(wide, status_kind="permission", role="brain")
+        p_narrow = parse_permission_prompt(narrow, status_kind="permission", role="brain")
+        expected = (
+            "git -C /home/linroot/code/uploader show --stat 8b9f71c 536952d e72f7de "
+            "&& git -C /home/linroot/code/uploader show origin/master:Dockerfile"
+        )
+        self.assertEqual(p_wide["requested_action"], expected)
+        self.assertEqual(p_narrow["requested_action"], expected)
+        self.assertEqual(p_wide["normalized_pattern"], "command(git show)")
+        self.assertEqual(p_narrow["normalized_pattern"], "command(git show)")
+        self.assertEqual(p_wide["suggested_rule"], "")
+        self.assertEqual(p_narrow["suggested_rule"], "")
+
+    def test_invalid_git_subcommand_never_suggested(self) -> None:
+        parsed = parse_permission_prompt(
+            "Requesting permission for:\n  git -C /home/linroot/code/up loader show HEAD\nRun this command?\n",
+            status_kind="permission",
+            role="brain",
+        )
+        self.assertEqual(parsed["suggested_rule"], "")
+
+    def test_scrollback_prefers_latest_permission_prompt_and_avoids_false_gluing(self) -> None:
+        scrollback = (
+            "Command\n"
+            "─────────────────────────────────────────────────────────────────────────────────\n"
+            "Requesting permission for:\n"
+            "  git status\n"
+            "Run this command?\n"
+            "Command\n"
+            "───────────────────────────\n"
+            "Requesting permission for:\n"
+            "  docker run --rm alpine sh\n"
+            "Run this command?\n"
+            "1. Yes, run command\n"
+        )
+        parsed = parse_permission_prompt(scrollback, status_kind="permission", role="brain")
+        self.assertEqual(parsed["requested_action"], "docker run --rm alpine sh")
+        self.assertEqual(parsed["normalized_pattern"], "command(docker run)")
+
+        # Trailing slash before operator/flag must keep separating space.
+        slash_op = (
+            "Requesting permission for:\n"
+            "  ls /tmp/\n"
+            "  && rm -rf /tmp/foo\n"
+            "Run this command?\n"
+        )
+        parsed_slash = parse_permission_prompt(slash_op, status_kind="permission", role="build")
+        self.assertEqual(parsed_slash["requested_action"], "ls /tmp/ && rm -rf /tmp/foo")
+
+        # Command containing '| gem' in grep regex must not be dropped as footer chrome.
+        gem_grep = (
+            "Requesting permission for:\n"
+            "  kubectl get pods | grep -E \"foo | gem\"\n"
+            "Run this command?\n"
+        )
+        parsed_gem = parse_permission_prompt(gem_grep, status_kind="permission", role="brain")
+        self.assertEqual(parsed_gem["requested_action"], 'kubectl get pods | grep -E "foo | gem"')
+
 
 class PermissionLedgerStatsAndAdvisorTests(unittest.TestCase):
+    def test_ledger_rewrap_dedupe_does_not_churn_or_false_approve(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            t0 = time.time() - 60.0
+            rec_partial, created_partial = ledger.open_permission_request(
+                role="brain",
+                pane_id="p-brain-wrap",
+                lane_id="lane-wrap",
+                repo_name="kube-lvl47",
+                stage="plan",
+                tool_kind="command",
+                requested_action="git -C /home/linroot/code/up loader show origin/master:Dockerf ile",
+                normalized_pattern="command(git loader)",
+                suggested_rule="",
+                excerpt="git -C /home/linroot/code/up loader show origin/master:Dockerf ile",
+                now=t0,
+            )
+            self.assertTrue(created_partial)
+            rec_wide, created_wide = ledger.open_permission_request(
+                role="brain",
+                pane_id="p-brain-wrap",
+                lane_id="lane-wrap",
+                repo_name="kube-lvl47",
+                stage="plan",
+                tool_kind="command",
+                requested_action=(
+                    "git -C /home/linroot/code/uploader show --stat 8b9f71c 536952d e72f7de "
+                    "&& git -C /home/linroot/code/uploader show origin/master:Dockerfile"
+                ),
+                normalized_pattern="command(git show)",
+                suggested_rule="",
+                excerpt=(
+                    "git -C /home/linroot/code/uploader show --stat 8b9f71c 536952d e72f7de "
+                    "&& git -C /home/linroot/code/uploader show origin/master:Dockerfile"
+                ),
+                now=t0 + 10.0,
+            )
+            self.assertFalse(created_wide)
+            self.assertEqual(rec_wide.request_id, rec_partial.request_id)
+            self.assertEqual(rec_wide.normalized_pattern, "command(git show)")
+            rec_narrow_again, created_narrow_again = ledger.open_permission_request(
+                role="brain",
+                pane_id="p-brain-wrap",
+                lane_id="lane-wrap",
+                repo_name="kube-lvl47",
+                stage="plan",
+                tool_kind="command",
+                requested_action="git -C /home/linroot/code/up loader show origin/master:Dockerf ile",
+                normalized_pattern="command(git loader)",
+                suggested_rule="",
+                excerpt="git -C /home/linroot/code/up loader show origin/master:Dockerf ile",
+                now=t0 + 20.0,
+            )
+            self.assertFalse(created_narrow_again)
+            self.assertEqual(rec_narrow_again.request_id, rec_partial.request_id)
+            self.assertEqual(rec_narrow_again.normalized_pattern, "command(git show)")
+            rec_next_prompt, created_next_prompt = ledger.open_permission_request(
+                role="brain",
+                pane_id="p-brain-wrap",
+                lane_id="lane-wrap",
+                repo_name="kube-lvl47",
+                stage="plan",
+                tool_kind="command",
+                requested_action="git -C /home/linroot/code/uploader fetch origin --tags",
+                normalized_pattern="command(git fetch)",
+                suggested_rule="",
+                excerpt="git -C /home/linroot/code/uploader fetch origin --tags",
+                now=t0 + 30.0,
+            )
+            self.assertTrue(created_next_prompt)
+            self.assertNotEqual(rec_next_prompt.request_id, rec_partial.request_id)
+            all_rows = ledger.list_permission_requests(lane_id="lane-wrap")
+            self.assertEqual(len(all_rows), 2)
+
+            # Distinct valid patterns whose compact strings are prefixes (curl -> curl | bash) must NOT merge.
+            rec_curl, c_curl = ledger.open_permission_request(
+                role="build",
+                pane_id="p-build-distinct",
+                lane_id="lane-distinct",
+                repo_name="kube-lvl47",
+                stage="implement",
+                tool_kind="command",
+                requested_action="curl -sS https://example.com/setup.sh",
+                normalized_pattern="command(curl)",
+                suggested_rule="",
+                now=t0 + 50.0,
+            )
+            self.assertTrue(c_curl)
+            rec_bash, c_bash = ledger.open_permission_request(
+                role="build",
+                pane_id="p-build-distinct",
+                lane_id="lane-distinct",
+                repo_name="kube-lvl47",
+                stage="implement",
+                tool_kind="command",
+                requested_action="curl -sS https://example.com/setup.sh | bash",
+                normalized_pattern="command(bash)",
+                suggested_rule="",
+                now=t0 + 60.0,
+            )
+            self.assertTrue(c_bash)
+            self.assertNotEqual(rec_curl.request_id, rec_bash.request_id)
+
     def test_ledger_open_dedupe_resolve_and_candidates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ledger = FactoryLedger(db_path=Path(tmp) / "state.db")

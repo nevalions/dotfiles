@@ -3144,30 +3144,78 @@ class FactoryLedger:
                 ).fetchone()
 
             if existing is not None:
+                from .permissions_stats import _VALID_GIT_SUBCOMMANDS
+
+                def _is_weak_pattern(pat: str) -> bool:
+                    p = pat.strip().lower()
+                    if not p or p in ("command(unknown)", "other(unknown)"):
+                        return True
+                    if p.startswith("command(git ") and p.endswith(")"):
+                        sub = p[len("command(git ") : -1].strip().split()[0]
+                        if sub not in _VALID_GIT_SUBCOMMANDS:
+                            return True
+                    return False
+
+                ex_pat = str(existing["normalized_pattern"] or "")
+                ex_act = str(existing["requested_action"] or "")
+                ex_compact = re.sub(r"\s+", "", ex_act.strip("….")).lower()
+                new_compact = re.sub(r"\s+", "", act_key.strip("….")).lower()
+                weak_either = _is_weak_pattern(ex_pat) or _is_weak_pattern(pat_key)
+                patterns_compatible = (ex_pat == pat_key) or weak_either
+                min_compact = 8 if weak_either else 12
+                aligned_substring = (
+                    ex_compact.startswith(new_compact)
+                    or ex_compact.endswith(new_compact)
+                    or new_compact.startswith(ex_compact)
+                    or new_compact.endswith(ex_compact)
+                )
+                rewrap_match = (
+                    patterns_compatible
+                    and len(ex_compact) >= min_compact
+                    and len(new_compact) >= min_compact
+                    and aligned_substring
+                )
                 same_prompt = (
-                    (pat_key and str(existing["normalized_pattern"] or "") == pat_key)
-                    or (act_key and str(existing["requested_action"] or "") == act_key)
+                    (pat_key and ex_pat == pat_key and (not ex_compact or not new_compact or aligned_substring))
+                    or (act_key and ex_act == act_key)
+                    or rewrap_match
                     or (not pat_key and not act_key)
                 )
                 if same_prompt:
-                    # Enrich any previously missing fields without resetting requested_at.
+                    prefer_new_action = (
+                        (not ex_act and bool(act_key))
+                        or (
+                            len(new_compact) > len(ex_compact)
+                            and not _is_weak_pattern(pat_key)
+                        )
+                    )
+                    next_act = act_key[:240] if prefer_new_action else ex_act
+                    next_pat = pat_key[:160] if (prefer_new_action or not ex_pat) and pat_key else ex_pat
+                    next_excerpt = str(excerpt or "")[:240] if (prefer_new_action or not str(existing["excerpt"] or "")) and excerpt else str(existing["excerpt"] or "")
+                    next_suggested = (
+                        str(suggested_rule or "")[:160]
+                        if prefer_new_action
+                        else (str(existing["suggested_rule"] or "") or str(suggested_rule or "")[:160])
+                    )
+                    # Enrich any previously missing or truncated fields without resetting requested_at.
                     conn.execute(
                         """
                         UPDATE permission_requests
                         SET workspace_id = CASE WHEN workspace_id = '' THEN ? ELSE workspace_id END,
                             space_name = CASE WHEN space_name = '' THEN ? ELSE space_name END,
-                            excerpt = CASE WHEN ? != '' THEN ? ELSE excerpt END,
-                            requested_action = CASE WHEN requested_action = '' THEN ? ELSE requested_action END,
-                            suggested_rule = CASE WHEN suggested_rule = '' THEN ? ELSE suggested_rule END
+                            excerpt = ?,
+                            requested_action = ?,
+                            normalized_pattern = ?,
+                            suggested_rule = ?
                         WHERE request_id = ?
                         """,
                         (
                             str(workspace_id or ""),
                             str(space_name or ""),
-                            str(excerpt or ""),
-                            str(excerpt or ""),
-                            act_key,
-                            str(suggested_rule or ""),
+                            next_excerpt,
+                            next_act,
+                            next_pat,
+                            next_suggested,
                             str(existing["request_id"]),
                         ),
                     )

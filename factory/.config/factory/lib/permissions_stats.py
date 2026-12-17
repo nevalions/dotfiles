@@ -292,14 +292,55 @@ def _is_chrome_or_option_line(line: str) -> bool:
     low = line.lower().strip()
     if not low or set(low) <= _DIVIDER_CHARS:
         return True
-    if low.startswith(("↑/↓", "←/→", "factory | ", "ctrl+o", "[hc] ", "[░")):
+    if low.startswith(
+        (
+            "↑/↓",
+            "←/→",
+            "factory | ",
+            "ctrl+o",
+            "[hc] ",
+            "[░",
+            "[▓",
+            "● ran (",
+            "● running (",
+            "● explored ",
+            "● spawned ",
+            "○ thought ",
+            "… ",
+        )
+    ):
         return True
-    if " | gemini " in low:
+    if " | gemini " in low or low.rstrip().endswith((" | gem", " | gemi", " | gemin", " | gemini")):
         return True
     stripped_num = re.sub(r"^(?:[❯>●○•*-]\s*)?(?:\d+[.)]\s*)?", "", low).strip()
     if stripped_num in _NOISE_LINES:
         return True
-    if any(low.startswith(m) for m in ("↑", "↓", "❯ 1.", "1. yes", "2. yes", "2. always", "3. no", "3. persist", "4. no")):
+    if stripped_num in (
+        "expand)",
+        "in this conversation for",
+        "commands that start with",
+        "for commands that start",
+        "(persist",
+        "to settings.json)",
+        "(persist to settings.json)",
+    ):
+        return True
+    if any(
+        low.startswith(m)
+        for m in (
+            "↑",
+            "↓",
+            "❯ 1.",
+            "> 1.",
+            "1. yes",
+            "2. yes",
+            "2. always",
+            "3. yes",
+            "3. no",
+            "3. persist",
+            "4. no",
+        )
+    ):
         return True
     if "navigate" in low and ("tab amend" in low or "esc" in low or "enter" in low):
         return True
@@ -381,6 +422,72 @@ _KNOWN_COMMAND_STARTS: frozenset[str] = _MULTI_WORD_CLIS | frozenset(
         "pi-team-run",
     }
 )
+_VALID_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
+    {
+        "add",
+        "am",
+        "apply",
+        "archive",
+        "bisect",
+        "blame",
+        "branch",
+        "bundle",
+        "cat-file",
+        "check-ignore",
+        "checkout",
+        "cherry-pick",
+        "clean",
+        "clone",
+        "commit",
+        "config",
+        "describe",
+        "diff",
+        "fetch",
+        "for-each-ref",
+        "format-patch",
+        "fsck",
+        "gc",
+        "grep",
+        "init",
+        "lfs",
+        "log",
+        "ls-files",
+        "ls-remote",
+        "ls-tree",
+        "merge",
+        "merge-base",
+        "merge-tree",
+        "mv",
+        "name-rev",
+        "notes",
+        "pull",
+        "push",
+        "range-diff",
+        "rebase",
+        "reflog",
+        "remote",
+        "reset",
+        "restore",
+        "rev-list",
+        "rev-parse",
+        "revert",
+        "rm",
+        "shortlog",
+        "show",
+        "show-ref",
+        "sparse-checkout",
+        "stash",
+        "status",
+        "submodule",
+        "switch",
+        "symbolic-ref",
+        "tag",
+        "update-index",
+        "verify-commit",
+        "verify-tag",
+        "worktree",
+    }
+)
 _PLAUSIBLE_EXE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._+-]+$")
 _PLAUSIBLE_REL_SCRIPT_RE = re.compile(
     r"^(?:\./|scripts/)(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*$"
@@ -450,12 +557,168 @@ def _line_continues_to_next(line: str) -> bool:
     return False
 
 
-def _extract_wrapped_command(lines: Sequence[str]) -> str:
+def _infer_wrap_width(raw_lines: Sequence[str]) -> tuple[int | None, int | None]:
+    """Infer (inner_wrap_width, pane_width) from the latest AGY divider line when present."""
+    divider_lens = [
+        len(ln.strip())
+        for ln in raw_lines
+        if ln.strip() and len(ln.strip()) >= 15 and set(ln.strip()) <= _DIVIDER_CHARS
+    ]
+    if not divider_lens:
+        return None, None
+    pane_width = divider_lens[-1]
+    inner_width = pane_width - 6 if pane_width >= 20 else pane_width
+    return inner_width, pane_width
+
+
+def _should_join_without_space(
+    prev_clean: str,
+    next_clean: str,
+    *,
+    inner_wrap_width: int | None = None,
+    pane_width: int | None = None,
+) -> bool:
+    """Return True when next_clean continues a mid-token hard wrap from prev_clean."""
+    if not prev_clean or not next_clean:
+        return False
+    if prev_clean.endswith(("&&", "||", "|", ";")):
+        return False
+    if next_clean.startswith(("&&", "||", "|", ";", "-", ">", "<", "$ ")):
+        return False
+    last_tok = prev_clean.split()[-1]
+    next_tok = next_clean.split()[0]
+    if next_tok in ("&&", "||", "|", ";"):
+        return False
+    if prev_clean.endswith(("/", "\\")):
+        return True
+    at_wrap_margin = False
+    if inner_wrap_width is not None and len(prev_clean) >= max(12, inner_wrap_width - 1):
+        at_wrap_margin = True
+    elif pane_width is not None and len(prev_clean) >= max(12, pane_width - 1):
+        at_wrap_margin = True
+    elif len(prev_clean) >= 60 and ("://" in last_tok or "/" in last_tok):
+        at_wrap_margin = True
+    if not at_wrap_margin:
+        return False
+    if "/" in next_tok or ":" in next_tok:
+        return False
+    if re.search(r"\.(py|sh|js|ts|mjs|yaml|yml|json|toml|md|txt|go|rs)$", last_tok, re.IGNORECASE):
+        return False
+    if " " not in prev_clean and next_tok in _VALID_GIT_SUBCOMMANDS and prev_clean.startswith("/"):
+        return False
+    has_unclosed_quote = prev_clean.count('"') % 2 == 1 or prev_clean.count("'") % 2 == 1
+    if " " not in prev_clean or "/" in last_tok or ":" in last_tok:
+        if next_tok in _KNOWN_COMMAND_STARTS and not has_unclosed_quote and "/" not in last_tok and ":" not in last_tok:
+            return False
+        return True
+    return False
+
+
+def _join_wrapped_lines(
+    lines: Sequence[str],
+    *,
+    inner_wrap_width: int | None = None,
+    pane_width: int | None = None,
+) -> str:
+    """Join wrapped command lines while unwrapping mid-token terminal hard wraps."""
+    cleaned = [ln.strip() for ln in lines if ln and ln.strip()]
+    if not cleaned:
+        return ""
+    first = _strip_shell_prompt(cleaned[0])
+    joined_parts = [first]
+    prev_line = first
+    for cont in cleaned[1:]:
+        if _should_join_without_space(
+            prev_line,
+            cont,
+            inner_wrap_width=inner_wrap_width,
+            pane_width=pane_width,
+        ):
+            joined_parts.append(cont)
+        else:
+            joined_parts.append(" " + cont)
+        prev_line = cont
+    return "".join(joined_parts).strip()
+
+
+def _is_permission_body_terminator(line: str) -> bool:
+    low = line.lower().strip()
+    if not low or set(low) <= _DIVIDER_CHARS:
+        return True
+    if any(
+        m in low
+        for m in (
+            "run this command?",
+            "do you want to proceed?",
+            "do you want to run",
+            "allow this ",
+            "bypasssandbox",
+            "bypass_sandbox",
+            "outside the sandbox",
+        )
+    ):
+        return True
+    return _is_chrome_or_option_line(line)
+
+
+def _extract_requesting_permission_block(
+    lines: Sequence[str],
+    *,
+    inner_wrap_width: int | None = None,
+    pane_width: int | None = None,
+) -> str:
+    """Extract the latest single or multi-line command following a (possibly narrow-wrapped) 'Requesting permission for:' header."""
+    last_action = ""
+    for idx, line in enumerate(lines):
+        m_req = re.search(r"requesting permission for\s*:\s*(.*)$", line, re.IGNORECASE)
+        header_end = idx
+        inline_tail = ""
+        if m_req:
+            inline_tail = m_req.group(1).strip()
+        elif line.lower().startswith("requesting"):
+            combined = ""
+            matched = False
+            for j in range(idx, min(len(lines), idx + 4)):
+                combined += re.sub(r"\s+", "", lines[j]).lower()
+                if "requestingpermissionfor:" in combined:
+                    header_end = j
+                    after_colon = lines[j].split(":", 1)[1].strip() if ":" in lines[j] else ""
+                    inline_tail = after_colon
+                    matched = True
+                    break
+            if not matched:
+                continue
+        else:
+            continue
+
+        cmd_lines: list[str] = []
+        if inline_tail and not _is_permission_body_terminator(inline_tail):
+            cmd_lines.append(inline_tail)
+        for k in range(header_end + 1, min(len(lines), header_end + 20)):
+            cand = lines[k]
+            if _is_permission_body_terminator(cand):
+                break
+            cmd_lines.append(cand)
+        if cmd_lines:
+            last_action = _join_wrapped_lines(
+                cmd_lines,
+                inner_wrap_width=inner_wrap_width,
+                pane_width=pane_width,
+            )
+    return last_action
+
+
+def _extract_wrapped_command(
+    lines: Sequence[str],
+    *,
+    inner_wrap_width: int | None = None,
+    pane_width: int | None = None,
+) -> str:
     """Reconstruct a single or wrapped multi-line command from a contiguous non-chrome block."""
     block = [ln.strip() for ln in lines if ln and ln.strip() and not _is_chrome_or_option_line(ln)]
     if not block:
         return ""
-    window = block[-6:]
+    window = block[-16:]
     known_idx: int | None = None
     plausible_idx: int | None = None
     for i in range(len(window) - 1, -1, -1):
@@ -470,14 +733,11 @@ def _extract_wrapped_command(lines: Sequence[str]) -> str:
     start = known_idx if known_idx is not None else plausible_idx
     if start is None:
         return _strip_shell_prompt(window[-1])
-    joined_parts = [_strip_shell_prompt(window[start])]
-    for cont in window[start + 1 :]:
-        prev = joined_parts[-1]
-        if prev.endswith(("/", "\\")):
-            joined_parts.append(cont)
-        else:
-            joined_parts.append(" " + cont)
-    return "".join(joined_parts).strip()
+    return _join_wrapped_lines(
+        window[start:],
+        inner_wrap_width=inner_wrap_width,
+        pane_width=pane_width,
+    )
 
 
 def normalize_command_pattern(command: str) -> str:
@@ -530,7 +790,21 @@ def normalize_command_pattern(command: str) -> str:
             skip_next = False
             continue
         if tok.startswith("-"):
-            if tok in ("-C", "-n", "--namespace", "--context", "--kube-context", "--kubeconfig", "--on", "--db", "--max-lanes", "--backend"):
+            if tok in (
+                "-C",
+                "-c",
+                "--git-dir",
+                "--work-tree",
+                "-n",
+                "--namespace",
+                "--context",
+                "--kube-context",
+                "--kubeconfig",
+                "--on",
+                "--db",
+                "--max-lanes",
+                "--backend",
+            ):
                 skip_next = True
             continue
         sub_tokens.append(tok)
@@ -590,6 +864,9 @@ def _is_safe_suggested_rule(rule: str, *, raw_action: str = "", role: str = "") 
         raw_low = " ".join(raw_check.lower().split()) if raw_check else low
         first = low.split()[0]
         if first in _UNSAFE_COMMANDS:
+            return False
+        parts = low.split()
+        if first == "git" and len(parts) >= 2 and parts[1] not in _VALID_GIT_SUBCOMMANDS:
             return False
         for candidate_str in (low, raw_low):
             if any(candidate_str == p or candidate_str.startswith(p + " ") for p in _UNSAFE_COMMAND_PREFIXES):
@@ -667,23 +944,25 @@ def parse_permission_prompt(
         )
     )
 
-    lines = [_clean_line(ln) for ln in cleaned.splitlines()]
+    raw_lines = cleaned.splitlines()
+    inner_wrap_width, pane_width = _infer_wrap_width(raw_lines)
+    lines = [_clean_line(ln) for ln in raw_lines]
     lines = [ln for ln in lines if ln]
 
     tool_kind = "trust" if prompt_kind == "trust" else "other"
     requested_action = ""
 
     # 1. Look for explicit labeled prompt lines in AGY / Claude / Codex / Herdr prompts.
+    req_block_action = _extract_requesting_permission_block(
+        lines,
+        inner_wrap_width=inner_wrap_width,
+        pane_width=pane_width,
+    )
+    if req_block_action:
+        requested_action = req_block_action
+
     for idx, line in enumerate(lines):
         low = line.lower()
-
-        m_req = re.search(r"requesting permission for\s*:\s*(.*)$", line, re.IGNORECASE)
-        if m_req and not requested_action:
-            tail = m_req.group(1).strip()
-            if tail:
-                requested_action = tail
-            elif idx + 1 < len(lines) and not _is_chrome_or_option_line(lines[idx + 1]):
-                requested_action = lines[idx + 1]
 
         m_edit_approve = re.search(
             r"approve\s+(?:edit|write)\s*:\s*(?:(?:write|edit|modify)\s*:\s*)?([^\s)]+)",
@@ -711,17 +990,17 @@ def parse_permission_prompt(
                 requested_action = val
 
         m_write = re.search(r"(?:write_file|edit_file|write to|edit file|modify file)\s*[:(]\s*([^\s)]+)", line, re.IGNORECASE)
-        if m_write and tool_kind == "other":
+        if m_write and tool_kind == "other" and not requested_action:
             tool_kind = "write_file"
             requested_action = m_write.group(1).strip().strip("'\"")
 
         m_read = re.search(r"(?:read_file|view_file|read file)\s*[:(]\s*([^\s)]+)", line, re.IGNORECASE)
-        if m_read and tool_kind == "other":
+        if m_read and tool_kind == "other" and not requested_action:
             tool_kind = "read_file"
             requested_action = m_read.group(1).strip().strip("'\"")
 
         m_mcp = re.search(r"\bmcp[:(\s]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", line, re.IGNORECASE)
-        if m_mcp and tool_kind == "other":
+        if m_mcp and tool_kind == "other" and not requested_action:
             tool_kind = "mcp"
             requested_action = m_mcp.group(1).strip()
 
@@ -730,19 +1009,31 @@ def parse_permission_prompt(
             requested_action = line[2:].strip()
 
         if "run this command?" in low and not requested_action:
-            before_lines = [
-                cand
-                for cand in lines[max(0, idx - 6) : idx]
-                if not _is_chrome_or_option_line(cand) and "run this command?" not in cand.lower()
-            ]
-            cand_cmd = _extract_wrapped_command(before_lines)
+            before_lines: list[str] = []
+            for cand in reversed(lines[max(0, idx - 16) : idx]):
+                if set(cand.strip()) <= _DIVIDER_CHARS:
+                    break
+                if cand.lower().startswith("requesting") or cand.lower() == "command":
+                    break
+                if not _is_chrome_or_option_line(cand) and "run this command?" not in cand.lower():
+                    before_lines.append(cand)
+            before_lines.reverse()
+            cand_cmd = _extract_wrapped_command(
+                before_lines,
+                inner_wrap_width=inner_wrap_width,
+                pane_width=pane_width,
+            )
             if not cand_cmd:
                 after_lines = [
                     cand
-                    for cand in lines[idx + 1 : min(len(lines), idx + 4)]
+                    for cand in lines[idx + 1 : min(len(lines), idx + 6)]
                     if not _is_chrome_or_option_line(cand) and "run this command?" not in cand.lower()
                 ]
-                cand_cmd = _extract_wrapped_command(after_lines)
+                cand_cmd = _extract_wrapped_command(
+                    after_lines,
+                    inner_wrap_width=inner_wrap_width,
+                    pane_width=pane_width,
+                )
             if cand_cmd:
                 tool_kind = "command"
                 requested_action = cand_cmd
@@ -815,7 +1106,11 @@ def parse_permission_prompt(
     # 4. If still empty on a permission prompt, extract the most informative non-chrome command block.
     substantive = [ln for ln in lines if not _is_chrome_or_option_line(ln)]
     if not requested_action and substantive:
-        requested_action = _extract_wrapped_command(substantive)
+        requested_action = _extract_wrapped_command(
+            substantive,
+            inner_wrap_width=inner_wrap_width,
+            pane_width=pane_width,
+        )
         if prompt_kind == "permission" and tool_kind == "other":
             tool_kind = "command"
 
