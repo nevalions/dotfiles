@@ -6103,6 +6103,189 @@ class TestFleetSyncDotfiles(unittest.TestCase):
         self.assertEqual(args.package, ["agy"])
         self.assertTrue(args.json)
 
+    def test_relay_ceo_packet_to_master_skips_busy_and_rejects_not_started(self) -> None:
+        pkt = {"event": "BLOCKED", "lane_id": "lane-1", "stage": "plan"}
+        for busy_status in ("working", "blocked"):
+            calls: list[list[str]] = []
+
+            def fake_run_busy(argv: list[str], _timeout: float | None = None, st: str = busy_status) -> dict[str, Any]:
+                calls.append(argv)
+                return {
+                    "terminals": [
+                        {
+                            "address": "bay-claw/t37",
+                            "state": "live",
+                            "status": st,
+                            "labels": {"factory.agent": "ceo"},
+                        }
+                    ]
+                }
+
+            ok, detail = relay_ceo_packet_to_master("bay-claw", pkt, host_name="worker-a", run_fn=fake_run_busy)
+            self.assertFalse(ok)
+            self.assertIn(f"master ceo busy ({busy_status})", detail)
+            self.assertFalse(any("send" in c for c in calls))
+
+        def fake_run_not_started(argv: list[str], _timeout: float | None = None) -> dict[str, Any]:
+            if argv[1] == "ls":
+                return {
+                    "terminals": [
+                        {
+                            "address": "bay-claw/t37",
+                            "state": "live",
+                            "status": "done",
+                            "labels": {"factory.agent": "ceo"},
+                        }
+                    ]
+                }
+            return {"started": False}
+
+        ok_ns, detail_ns = relay_ceo_packet_to_master("bay-claw", pkt, host_name="worker-a", run_fn=fake_run_not_started)
+        self.assertFalse(ok_ns)
+        self.assertIn("not started", detail_ns)
+
+    def test_worker_wake_ceo_busy_master_defers_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            repo = td / "demo"
+            wt_dir = td / "worktrees"
+            self._init_git_repo(repo)
+            ledger = FactoryLedger(db_path=td / "state.db")
+            herdr = HerdrClient(dry_run=False)
+            worker_cfg = FleetConfig(role="worker", host_name="worker-a", master="bay-claw")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=FACTORY_CFG_DIR / "prompts",
+                fleet_config=worker_cfg,
+                dry_run=False,
+            )
+            with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
+                lane = ctl.spawn(repo, "wk-1", title="Worker lane", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+            lane = ledger.update_lane(lane.lane_id, status="NEEDS_CEO")
+            pkt = {"event": "BLOCKED", "lane_id": lane.lane_id, "stage": "plan", "failure": "blocked"}
+
+            with (
+                mock.patch("lib.controller.relay_ceo_packet_to_master", return_value=(False, "master ceo busy (working) at bay-claw/t37")),
+                mock.patch.object(herdr, "notification_show") as notif_mock,
+            ):
+                woke = ctl._wake_ceo(lane, "block:plan:wk1", pkt)
+            self.assertTrue(woke)
+            notif_mock.assert_not_called()
+            self.assertEqual(ledger.list_alerts(open_only=True, lane_id=lane.lane_id), [])
+            updated = ledger.get_lane(lane.lane_id)
+            assert updated is not None
+            self.assertEqual(updated.ceo_wake_pending, 1)
+
+            pending_pkts = ctl._collect_pending_ceo_packets()
+            self.assertEqual(len(pending_pkts), 1)
+            self.assertNotIn("relayed_to_master", pending_pkts[0])
+
+            # Worker pending retry clears ceo_wake_pending=0 once Master CEO is idle.
+            ledger.update_lane(lane.lane_id, last_ceo_wake_at=time.time() - 60.0)
+            with mock.patch("lib.controller.relay_ceo_packet_to_master", return_value=(True, "bay-claw/t37")) as relay_mock:
+                ctl._rehydrate_pending_ceo_wakes()
+            relay_mock.assert_called_once()
+            self.assertEqual(ledger.get_lane(lane.lane_id).ceo_wake_pending, 0)
+
+    def test_worker_stale_needs_ceo_retry_propagates_retry_key_and_respects_busy_master(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            repo = td / "demo-ws"
+            wt_dir = td / "worktrees"
+            self._init_git_repo(repo)
+            ledger = FactoryLedger(db_path=td / "state.db")
+            herdr = HerdrClient(dry_run=False)
+            worker_cfg = FleetConfig(role="worker", host_name="worker-a", master="bay-claw")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=FACTORY_CFG_DIR / "prompts",
+                fleet_config=worker_cfg,
+                dry_run=False,
+            )
+            with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
+                lane = ctl.spawn(repo, "ws-1", title="Worker stale", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+            lane = ledger.update_lane(
+                lane.lane_id,
+                status="NEEDS_CEO",
+                last_ceo_wake_key="block:plan:ws1",
+                last_ceo_wake_at=time.time() - 30.0,
+                ceo_wakes=1,
+                ceo_wake_retries=0,
+                ceo_wake_pending=0,
+            )
+            ledger.record_event(
+                "ceo_wake",
+                {"wake_key": "block:plan:ws1", "relayed_to_master": "bay-claw", "packet": {"event": "BLOCKED", "lane_id": lane.lane_id, "stage": "plan"}},
+                lane_id=lane.lane_id,
+            )
+
+            with mock.patch.dict(os.environ, {"FACTORY_NEEDS_CEO_RETRY_SECONDS": "10", "FACTORY_NEEDS_CEO_MAX_RETRIES": "2", "FACTORY_CEO_WAKE_PENDING_RETRY_SECONDS": "0"}):
+                with mock.patch("lib.controller.relay_ceo_packet_to_master", return_value=(False, "master ceo busy (working) at bay-claw/t37")):
+                    res_busy = ctl._maybe_retry_stale_needs_ceo(lane)
+                self.assertEqual(res_busy.ceo_wake_retries, 0)
+
+                with mock.patch("lib.controller.relay_ceo_packet_to_master", return_value=(True, "bay-claw/t37")):
+                    res_ok = ctl._maybe_retry_stale_needs_ceo(res_busy)
+                self.assertEqual(res_ok.ceo_wake_retries, 1)
+                self.assertEqual(res_ok.ceo_wakes, 2)
+
+            pkts = ctl._collect_pending_ceo_packets()
+            self.assertEqual(len(pkts), 1)
+            self.assertEqual(pkts[0].get("wake_retry"), 1)
+            wkey = FactoryController._fleet_wake_key("worker-a", pkts[0])
+            self.assertTrue(wkey.endswith(":retry:1"), wkey)
+
+    def test_worker_offline_master_non_busy_failure_still_escalates_at_max_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            repo = td / "demo-wo"
+            wt_dir = td / "worktrees"
+            self._init_git_repo(repo)
+            ledger = FactoryLedger(db_path=td / "state.db")
+            herdr = HerdrClient(dry_run=False)
+            worker_cfg = FleetConfig(role="worker", host_name="worker-a", master="bay-claw")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=FACTORY_CFG_DIR / "prompts",
+                fleet_config=worker_cfg,
+                dry_run=False,
+            )
+            with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
+                lane = ctl.spawn(repo, "wo-1", title="Worker offline", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+            lane = ledger.update_lane(
+                lane.lane_id,
+                status="NEEDS_CEO",
+                last_ceo_wake_key="block:plan:wo1",
+                last_ceo_wake_at=time.time() - 30.0,
+                ceo_wakes=1,
+                ceo_wake_retries=0,
+                ceo_wake_pending=0,
+            )
+            ledger.record_event(
+                "ceo_wake",
+                {"wake_key": "block:plan:wo1", "packet": {"event": "BLOCKED", "lane_id": lane.lane_id, "stage": "plan"}},
+                lane_id=lane.lane_id,
+            )
+
+            with mock.patch.dict(os.environ, {"FACTORY_NEEDS_CEO_RETRY_SECONDS": "10", "FACTORY_NEEDS_CEO_MAX_RETRIES": "1", "FACTORY_CEO_WAKE_PENDING_RETRY_SECONDS": "0"}):
+                with mock.patch("lib.controller.relay_ceo_packet_to_master", return_value=(False, "master ceo discovery failed: unreachable")):
+                    after_retry = ctl._maybe_retry_stale_needs_ceo(lane)
+                self.assertEqual(after_retry.ceo_wake_retries, 1)
+                self.assertEqual(after_retry.ceo_wake_pending, 0)
+
+                after_retry = ledger.update_lane(lane.lane_id, last_ceo_wake_at=time.time() - 30.0)
+                with mock.patch.object(herdr, "notification_show") as notif_mock:
+                    escalated = ctl._maybe_retry_stale_needs_ceo(after_retry)
+                notif_mock.assert_called_once()
+                self.assertEqual(escalated.status, "NEEDS_USER")
+                self.assertEqual(escalated.human_escalations, 1)
+                alerts = ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+                self.assertEqual(len(alerts), 1)
+                self.assertEqual(alerts[0].source, "blocker")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -691,6 +691,9 @@ def _lane_from_dict(raw: Mapping[str, Any], *, machine: str) -> LaneRecord:
         first_pass_accept=raw.get("first_pass_accept"),
         last_candidate_sha=raw.get("last_candidate_sha"),
         last_ceo_wake_key=raw.get("last_ceo_wake_key"),
+        last_ceo_wake_at=float(raw["last_ceo_wake_at"]) if raw.get("last_ceo_wake_at") is not None else None,
+        ceo_wake_retries=int(raw.get("ceo_wake_retries") or 0),
+        ceo_wake_pending=int(raw.get("ceo_wake_pending") or 0),
         blocker_summary=raw.get("blocker_summary"),
         created_at=float(raw.get("created_at") or 0.0),
         updated_at=float(raw.get("updated_at") or 0.0),
@@ -1771,12 +1774,13 @@ def relay_ceo_packet_to_master(
         return run_cli(argv, timeout=timeout, parse_json=True)
 
     target_addr: str | None = None
+    target_status = ""
     _SHELL_AGENTS = frozenset({"", "shell", "zsh", "bash", "sh", "fish"})
 
-    def _find_ceo_in_terminals(terminals: Any, *, trust_label_filter: bool = False) -> str | None:
+    def _find_ceo_in_terminals(terminals: Any, *, trust_label_filter: bool = False) -> tuple[str, str] | None:
         if not isinstance(terminals, list):
             return None
-        fallback_hq_addr: str | None = None
+        fallback_hq: tuple[str, str] | None = None
         for term in terminals:
             if not isinstance(term, dict):
                 continue
@@ -1786,36 +1790,43 @@ def relay_ceo_packet_to_master(
             state = str(term.get("state") or "").strip().lower()
             if state in ("finished", "exited", "dead"):
                 continue
+            term_status = str(term.get("agent_status") or term.get("status") or "").strip().lower()
             if trust_label_filter:
-                return addr
+                return (addr, term_status)
             labels = term.get("labels") if isinstance(term.get("labels"), dict) else {}
             name = str(labels.get("factory.agent") or term.get("name") or "").strip().lower()
             if name == "ceo":
-                return addr
+                return (addr, term_status)
             where = str(term.get("where") or "").strip().lower()
             agent_kind = str(term.get("agent") or "").strip().lower()
-            if fallback_hq_addr is None and where.startswith("factory-hq") and agent_kind not in _SHELL_AGENTS:
-                fallback_hq_addr = addr
-        return fallback_hq_addr
+            if fallback_hq is None and where.startswith("factory-hq") and agent_kind not in _SHELL_AGENTS:
+                fallback_hq = (addr, term_status)
+        return fallback_hq
 
     bin_name = hc_binary if run_fn is not None else resolve_hc_binary(hc_binary)
     try:
         ls_labeled = _call([bin_name, "ls", "--json", "--label", "factory.agent=ceo"], 5.0)
         labeled_terms = ls_labeled.get("terminals") if isinstance(ls_labeled, dict) else None
-        target_addr = _find_ceo_in_terminals(labeled_terms, trust_label_filter=True)
-        if not target_addr:
+        found = _find_ceo_in_terminals(labeled_terms, trust_label_filter=True)
+        if not found:
             ls_res = _call([bin_name, "ls", "--json"], 5.0)
             terminals = ls_res.get("terminals") if isinstance(ls_res, dict) else None
-            target_addr = _find_ceo_in_terminals(terminals, trust_label_filter=False)
+            found = _find_ceo_in_terminals(terminals, trust_label_filter=False)
+        if found:
+            target_addr, target_status = found
     except Exception as exc:
         return (False, f"master ceo discovery failed: {exc}")
 
     if not target_addr:
         return (False, f"no live ceo terminal found on master {master_machine!r}")
+    if target_status in ("working", "blocked"):
+        return (False, f"master ceo busy ({target_status}) at {target_addr}")
 
     msg = f"FACTORY_EVENT {json.dumps(enriched, ensure_ascii=False, sort_keys=True)}"
     try:
-        _call([bin_name, "send", "--json", target_addr, msg], 15.0)
+        send_res = _call([bin_name, "send", "--json", target_addr, msg], 15.0)
+        if isinstance(send_res, dict) and (send_res.get("started") is False or send_res.get("ok") is False):
+            return (False, f"master ceo send not started at {target_addr}")
         return (True, target_addr)
     except Exception as exc:
         return (False, f"hc send to {target_addr} failed: {exc}")

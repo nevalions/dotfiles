@@ -260,7 +260,13 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         _init_git_repo(repo)
         ledger = FactoryLedger(db_path=self.tmp_path / "state.db")
         herdr = HerdrClient(dry_run=False)
-        ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=False)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            fleet_config=FleetConfig(role="master"),
+            dry_run=False,
+        )
 
         with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
             lane1 = ctl.spawn(repo, "blk-1", title="Blocked lane", worktree_base_dir=wt_dir, use_herdr_worktree=False)
@@ -506,7 +512,13 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         _init_git_repo(repo)
         ledger = FactoryLedger(db_path=self.tmp_path / "dec.db")
         herdr = HerdrClient(dry_run=False)
-        ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=False)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            fleet_config=FleetConfig(role="master"),
+            dry_run=False,
+        )
 
         with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
             lane = ctl.spawn(repo, "kube-qwzly", title="Semgrep fix", worktree_base_dir=wt_dir, use_herdr_worktree=False)
@@ -2498,6 +2510,438 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
                 fctl._run_deployments_watch(mock.Mock(local=True, interval=1.0, db=None))
             self.assertEqual(ctx.exception.code, 99)
             exec_reload_mock.assert_called_once()
+
+    def test_advance_lane_queues_durably_when_ceo_working_and_fresh_controller_delivers(self) -> None:
+        repo = self.tmp_path / "demo-adv"
+        wt_dir = self.tmp_path / "worktrees"
+        _init_git_repo(repo)
+        db_path = self.tmp_path / "state.db"
+        ledger = FactoryLedger(db_path=db_path)
+        herdr = HerdrClient(dry_run=False)
+        ctl_cli = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            fleet_config=FleetConfig(role="standalone"),
+            proactive_config=ProactiveConfig(enabled=False),
+            dry_run=False,
+        )
+
+        with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
+            lane = ctl_cli.spawn(repo, "adv-1", title="Advance while CEO working", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        write_json(
+            Path(lane.worktree_path) / ".factory" / "blocker.json",
+            {"stage": "plan", "summary": "Need CEO decision", "needs_human": False},
+        )
+        agents_working = [{"name": "ceo", "pane_id": "t37", "status": "working"}]
+        with (
+            mock.patch.object(herdr, "agent_list", return_value=agents_working),
+            mock.patch.object(herdr, "agent_prompt") as prompt_mock,
+            mock.patch.object(ctl_cli, "_publish_sidebar_stats"),
+        ):
+            updated = ctl_cli.advance_lane(lane.worktree_path)
+        assert updated is not None
+        self.assertEqual(updated.status, "NEEDS_CEO")
+        self.assertEqual(updated.ceo_wake_pending, 1)
+        self.assertIsNotNone(updated.last_ceo_wake_at)
+        self.assertTrue(updated.last_ceo_wake_key)
+        prompt_mock.assert_not_called()
+
+        # Simulate a fresh FactoryController (watch process) rehydrating from SQLite once CEO is done.
+        ledger2 = FactoryLedger(db_path=db_path)
+        herdr2 = HerdrClient(dry_run=False)
+        ctl_watch = FactoryController(
+            ledger=ledger2,
+            herdr=herdr2,
+            prompts_dir=PROMPTS_DIR,
+            fleet_config=FleetConfig(role="standalone"),
+            proactive_config=ProactiveConfig(enabled=False),
+            dry_run=False,
+        )
+        sent_prompts: list[str] = []
+        agents_done = [{"name": "ceo", "pane_id": "t37", "status": "done"}]
+        with (
+            mock.patch.object(herdr2, "agent_list", return_value=agents_done),
+            mock.patch.object(herdr2, "agent_prompt", side_effect=lambda _t, msg, **_kw: sent_prompts.append(msg) or {"started": True}),
+            mock.patch.object(ctl_watch, "_publish_sidebar_stats"),
+            mock.patch.object(ctl_watch, "tick_wiki_hub"),
+            mock.patch.object(ctl_watch, "tick_kube_watch"),
+            mock.patch.object(ctl_watch, "tick_proactive", return_value={"skipped": True}),
+            mock.patch.object(ctl_watch.releases, "tick_all"),
+        ):
+            ctl_watch.process_all()
+        self.assertEqual(len(sent_prompts), 1)
+        self.assertIn(lane.lane_id, sent_prompts[0])
+        reloaded = ledger2.get_lane(lane.lane_id)
+        assert reloaded is not None
+        self.assertEqual(reloaded.ceo_wake_pending, 0)
+        delivered_events = ledger2.list_events(lane_id=lane.lane_id, kind="ceo_wake_delivered")
+        self.assertEqual(len(delivered_events), 1)
+
+    def test_dispatch_and_flush_queue_when_agent_prompt_returns_not_started(self) -> None:
+        repo = self.tmp_path / "demo-ns"
+        wt_dir = self.tmp_path / "worktrees"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "state.db")
+        herdr = HerdrClient(dry_run=False)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            fleet_config=FleetConfig(role="master"),
+            dry_run=False,
+        )
+
+        with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
+            lane = ctl.spawn(repo, "ns-1", title="Not started lane", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        lane = ledger.update_lane(lane.lane_id, status="NEEDS_CEO")
+        pkt = {"event": "BLOCKED", "lane_id": lane.lane_id, "stage": "plan", "failure": "blocked"}
+        with mock.patch.object(herdr, "agent_prompt", return_value={"started": False}):
+            woke = ctl._wake_ceo(lane, "block:plan:ns1", pkt)
+        self.assertTrue(woke)
+        self.assertIn(lane.lane_id, ctl._ceo_inbox)
+        self.assertEqual(ledger.get_lane(lane.lane_id).ceo_wake_pending, 1)
+
+        with mock.patch.object(herdr, "agent_prompt", return_value={"started": False}):
+            flushed = ctl._flush_ceo_inbox("done")
+        self.assertEqual(flushed, 0)
+        self.assertIn(lane.lane_id, ctl._ceo_inbox)
+        self.assertEqual(ledger.get_lane(lane.lane_id).ceo_wake_pending, 1)
+
+        with mock.patch.object(herdr, "agent_prompt", return_value={"started": True}):
+            flushed = ctl._flush_ceo_inbox("done")
+        self.assertEqual(flushed, 1)
+        self.assertNotIn(lane.lane_id, ctl._ceo_inbox)
+        self.assertEqual(ledger.get_lane(lane.lane_id).ceo_wake_pending, 0)
+
+    def test_process_all_serializes_multiple_ceo_wakes_in_single_tick(self) -> None:
+        repo = self.tmp_path / "demo-ser"
+        wt_dir = self.tmp_path / "worktrees"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "state.db")
+        herdr = HerdrClient(dry_run=False)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            fleet_config=FleetConfig(role="master"),
+            dry_run=False,
+        )
+
+        with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
+            lane1 = ctl.spawn(repo, "ser-1", title="Lane 1", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+            lane2 = ctl.spawn(repo, "ser-2", title="Lane 2", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        write_json(Path(lane1.worktree_path) / ".factory" / "blocker.json", {"stage": "plan", "summary": "b1", "needs_human": False})
+        write_json(Path(lane2.worktree_path) / ".factory" / "blocker.json", {"stage": "plan", "summary": "b2", "needs_human": False})
+
+        sent: list[str] = []
+        agents_done = [{"name": "ceo", "pane_id": "t37", "status": "done"}]
+        with (
+            mock.patch.object(herdr, "agent_list", return_value=agents_done),
+            mock.patch.object(herdr, "agent_prompt", side_effect=lambda _t, msg, **_kw: sent.append(msg) or {"started": True}),
+            mock.patch.object(ctl, "_publish_sidebar_stats"),
+            mock.patch.object(ctl, "tick_wiki_hub"),
+            mock.patch.object(ctl, "tick_kube_watch"),
+            mock.patch.object(ctl, "tick_proactive", return_value={"skipped": True}),
+            mock.patch.object(ctl.releases, "tick_all"),
+        ):
+            ctl.process_all()
+        self.assertEqual(len(sent), 1)
+        l1 = ledger.get_lane(lane1.lane_id)
+        l2 = ledger.get_lane(lane2.lane_id)
+        assert l1 is not None and l2 is not None
+        self.assertEqual(l1.ceo_wake_pending + l2.ceo_wake_pending, 1)
+
+        with (
+            mock.patch.object(herdr, "agent_list", return_value=agents_done),
+            mock.patch.object(herdr, "agent_prompt", side_effect=lambda _t, msg, **_kw: sent.append(msg) or {"started": True}),
+            mock.patch.object(ctl, "_publish_sidebar_stats"),
+            mock.patch.object(ctl, "tick_wiki_hub"),
+            mock.patch.object(ctl, "tick_kube_watch"),
+            mock.patch.object(ctl, "tick_proactive", return_value={"skipped": True}),
+            mock.patch.object(ctl.releases, "tick_all"),
+        ):
+            ctl.process_all()
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(ledger.get_lane(lane1.lane_id).ceo_wake_pending, 0)
+        self.assertEqual(ledger.get_lane(lane2.lane_id).ceo_wake_pending, 0)
+
+    def test_flush_pending_ceo_session_replay_defers_on_working_and_requeues_on_not_started(self) -> None:
+        repo = self.tmp_path / "demo-rep"
+        wt_dir = self.tmp_path / "worktrees"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "state.db")
+        herdr = HerdrClient(dry_run=False)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            fleet_config=FleetConfig(role="master"),
+            dry_run=False,
+        )
+
+        with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
+            lane = ctl.spawn(repo, "rep-1", title="Replay lane", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        ledger.update_lane(lane.lane_id, status="NEEDS_CEO", last_ceo_wake_key="block:plan:rep")
+        ctl._pending_ceo_session_replay = ("new-sid", "old-sid")
+        from lib.fleet import RemoteHostSnapshot
+        ctl._fleet_snapshots = [
+            RemoteHostSnapshot(
+                machine="worker-a",
+                state="connected",
+                ok=True,
+                pending_ceo_packets=[{"event": "BLOCKED", "lane_id": "remote-1", "stage": "plan", "wake_key": "block:r1"}],
+            )
+        ]
+
+        self.assertEqual(ctl._flush_pending_ceo_session_replay("working"), [])
+        self.assertEqual(ctl._pending_ceo_session_replay, ("new-sid", "old-sid"))
+
+        with mock.patch.object(herdr, "agent_prompt", return_value={"started": False}):
+            self.assertEqual(ctl._flush_pending_ceo_session_replay("done"), [])
+        self.assertEqual(ledger.list_events(kind="fleet_ceo_wake"), [])
+        self.assertIn(lane.lane_id, ctl._ceo_inbox)
+        self.assertIn("worker-a:remote-1", ctl._ceo_inbox)
+        self.assertEqual(ledger.get_lane(lane.lane_id).ceo_wake_pending, 1)
+
+    def test_stale_needs_ceo_retry_backoff_reset_and_escalation(self) -> None:
+        repo = self.tmp_path / "demo-stale"
+        wt_dir = self.tmp_path / "worktrees"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "state.db")
+        herdr = HerdrClient(dry_run=False)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            fleet_config=FleetConfig(role="master"),
+            dry_run=False,
+        )
+
+        with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
+            lane = ctl.spawn(repo, "st-1", title="Stale NEEDS_CEO", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        now = time.time()
+        lane = ledger.update_lane(
+            lane.lane_id,
+            status="NEEDS_CEO",
+            last_ceo_wake_key="block:plan:st1",
+            last_ceo_wake_at=now - 20.0,
+            ceo_wakes=1,
+            ceo_wake_retries=0,
+            ceo_wake_pending=0,
+            blocker_summary="waiting on ceo",
+        )
+        ledger.record_event(
+            "ceo_wake",
+            {"wake_key": "block:plan:st1", "packet": {"event": "BLOCKED", "lane_id": lane.lane_id, "stage": "plan"}},
+            lane_id=lane.lane_id,
+        )
+
+        with mock.patch.dict(os.environ, {"FACTORY_NEEDS_CEO_RETRY_SECONDS": "10", "FACTORY_NEEDS_CEO_MAX_RETRIES": "2"}):
+            # Skips when CEO is working or blocked.
+            with mock.patch.object(herdr, "agent_prompt") as p_mock:
+                res = ctl._maybe_retry_stale_needs_ceo(lane, ceo_status="working")
+            p_mock.assert_not_called()
+            self.assertEqual(res.ceo_wake_retries, 0)
+
+            # Skips when ceo_wake_pending == 1.
+            pending_lane = ledger.update_lane(lane.lane_id, ceo_wake_pending=1)
+            with mock.patch.object(herdr, "agent_prompt") as p_mock:
+                res = ctl._maybe_retry_stale_needs_ceo(pending_lane, ceo_status="done")
+            p_mock.assert_not_called()
+            lane = ledger.update_lane(lane.lane_id, ceo_wake_pending=0)
+
+            # Skips when an open non-intake alert exists.
+            alert, _ = ledger.open_alert("existing", body="b", lane_id=lane.lane_id, source="blocker")
+            with mock.patch.object(herdr, "agent_prompt") as p_mock:
+                res = ctl._maybe_retry_stale_needs_ceo(lane, ceo_status="done")
+            p_mock.assert_not_called()
+            ledger.resolve_alerts(alert_id=alert.alert_id, resolved_by="test")
+
+            # Retry 1 succeeds.
+            sent: list[str] = []
+            with mock.patch.object(herdr, "agent_prompt", side_effect=lambda _t, msg, **_kw: sent.append(msg) or {"started": True}):
+                lane = ctl._maybe_retry_stale_needs_ceo(lane, ceo_status="done")
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(lane.ceo_wake_retries, 1)
+            self.assertEqual(lane.ceo_wakes, 2)
+            self.assertIn('"wake_retry": 1', sent[0])
+
+            # Backoff window (20s for retry=1) blocks immediate retry 2.
+            with mock.patch.object(herdr, "agent_prompt") as p_mock:
+                res = ctl._maybe_retry_stale_needs_ceo(lane, ceo_status="done")
+            p_mock.assert_not_called()
+
+            # After backoff elapses, retry 2 succeeds.
+            lane = ledger.update_lane(lane.lane_id, last_ceo_wake_at=time.time() - 25.0)
+            with mock.patch.object(herdr, "agent_prompt", side_effect=lambda _t, msg, **_kw: sent.append(msg) or {"started": True}):
+                lane = ctl._maybe_retry_stale_needs_ceo(lane, ceo_status="done")
+            self.assertEqual(lane.ceo_wake_retries, 2)
+            self.assertEqual(lane.ceo_wakes, 3)
+
+            # Cap exhausted after final backoff -> escalate to NEEDS_USER + blocker alert + notification_show.
+            lane = ledger.update_lane(lane.lane_id, last_ceo_wake_at=time.time() - 45.0)
+            with (
+                mock.patch.object(herdr, "agent_prompt") as p_mock,
+                mock.patch.object(herdr, "notification_show") as notif_mock,
+            ):
+                lane = ctl._maybe_retry_stale_needs_ceo(lane, ceo_status="done")
+            p_mock.assert_not_called()
+            notif_mock.assert_called_once()
+            self.assertEqual(lane.status, "NEEDS_USER")
+            self.assertEqual(lane.human_escalations, 1)
+            open_alerts = ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+            self.assertEqual(len(open_alerts), 1)
+            self.assertEqual(open_alerts[0].source, "blocker")
+
+            # Resume resets retry counters.
+            with (
+                mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+                mock.patch.object(herdr, "agent_prompt", return_value={"started": True}),
+            ):
+                ctl.resume(lane.lane_id)
+            resumed = ledger.get_lane(lane.lane_id)
+            assert resumed is not None
+            self.assertEqual(resumed.ceo_wake_retries, 0)
+            self.assertEqual(resumed.ceo_wake_pending, 0)
+
+    def test_legacy_sqlite_migration_adds_ceo_wake_columns_and_falls_back_to_event_ts(self) -> None:
+        import sqlite3
+        db_path = self.tmp_path / "legacy.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(
+            """
+            CREATE TABLE lanes (
+                lane_id TEXT PRIMARY KEY,
+                issue_id TEXT NOT NULL,
+                repo_root TEXT NOT NULL,
+                repo_name TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                base_branch TEXT NOT NULL,
+                base_sha TEXT NOT NULL,
+                delivery_mode TEXT NOT NULL,
+                delivery_style TEXT NOT NULL,
+                lane_count INTEGER NOT NULL,
+                builder_model TEXT NOT NULL,
+                workspace_id TEXT,
+                orch_pane TEXT,
+                brain_pane TEXT,
+                build_pane TEXT,
+                pi_run_id TEXT,
+                stage TEXT NOT NULL,
+                status TEXT NOT NULL,
+                repair_rounds INTEGER NOT NULL DEFAULT 0,
+                finding_counts_json TEXT NOT NULL DEFAULT '{}',
+                ceo_wakes INTEGER NOT NULL DEFAULT 0,
+                human_escalations INTEGER NOT NULL DEFAULT 0,
+                jev_overrides INTEGER NOT NULL DEFAULT 0,
+                first_pass_accept INTEGER,
+                last_candidate_sha TEXT,
+                last_ceo_wake_key TEXT,
+                blocker_summary TEXT,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                completed_at REAL
+            );
+            """
+        )
+        now = time.time()
+        conn.execute(
+            "INSERT INTO lanes (lane_id, issue_id, repo_root, repo_name, worktree_path, branch, base_branch, base_sha, delivery_mode, delivery_style, lane_count, builder_model, stage, status, ceo_wakes, last_ceo_wake_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("leg-1", "leg-1", str(self.tmp_path), "demo", str(self.tmp_path), "factory/leg-1", "main", "abc", "deliver", "direct_squash", 2, "m", "plan", "NEEDS_CEO", 1, "block:plan:leg1", now - 600.0, now - 600.0),
+        )
+        conn.commit()
+        conn.close()
+
+        ledger = FactoryLedger(db_path=db_path)
+        lane = ledger.get_lane("leg-1")
+        assert lane is not None
+        self.assertIsNone(lane.last_ceo_wake_at)
+        self.assertEqual(lane.ceo_wake_retries, 0)
+        self.assertEqual(lane.ceo_wake_pending, 0)
+        ledger.record_event(
+            "ceo_wake",
+            {"wake_key": "block:plan:leg1", "packet": {"event": "BLOCKED", "lane_id": "leg-1", "stage": "plan"}},
+            lane_id="leg-1",
+        )
+        with sqlite3.connect(str(db_path)) as c2:
+            c2.execute("UPDATE events SET created_at = ? WHERE lane_id = 'leg-1'", (now - 30.0,))
+            c2.commit()
+
+        herdr = HerdrClient(dry_run=False)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            fleet_config=FleetConfig(role="standalone"),
+            dry_run=False,
+        )
+        with mock.patch.dict(os.environ, {"FACTORY_NEEDS_CEO_RETRY_SECONDS": "10", "FACTORY_NEEDS_CEO_MAX_RETRIES": "2"}):
+            with mock.patch.object(herdr, "agent_prompt", return_value={"started": True}) as p_mock:
+                retried = ctl._maybe_retry_stale_needs_ceo(lane, ceo_status="done")
+        p_mock.assert_called_once()
+        self.assertEqual(retried.ceo_wake_retries, 1)
+
+    def test_deferred_stale_retry_survives_restart_and_advances_retry_counter_on_flush(self) -> None:
+        repo = self.tmp_path / "demo-def-retry"
+        wt_dir = self.tmp_path / "worktrees"
+        _init_git_repo(repo)
+        db_path = self.tmp_path / "state.db"
+        ledger = FactoryLedger(db_path=db_path)
+        herdr = HerdrClient(dry_run=False)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            fleet_config=FleetConfig(role="standalone"),
+            dry_run=False,
+        )
+
+        with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
+            lane = ctl.spawn(repo, "dr-1", title="Deferred stale retry", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        lane = ledger.update_lane(
+            lane.lane_id,
+            status="NEEDS_CEO",
+            last_ceo_wake_key="block:plan:dr1",
+            last_ceo_wake_at=time.time() - 25.0,
+            ceo_wakes=1,
+            ceo_wake_retries=0,
+            ceo_wake_pending=0,
+        )
+        ledger.record_event(
+            "ceo_wake",
+            {"wake_key": "block:plan:dr1", "packet": {"event": "BLOCKED", "lane_id": lane.lane_id, "stage": "plan"}},
+            lane_id=lane.lane_id,
+        )
+
+        with mock.patch.dict(os.environ, {"FACTORY_NEEDS_CEO_RETRY_SECONDS": "10", "FACTORY_NEEDS_CEO_MAX_RETRIES": "2"}):
+            with mock.patch.object(herdr, "agent_prompt", return_value={"started": False}):
+                deferred = ctl._maybe_retry_stale_needs_ceo(lane, ceo_status="done")
+        self.assertEqual(deferred.ceo_wake_pending, 1)
+        self.assertEqual(deferred.ceo_wake_retries, 0)
+
+        # Fresh controller rehydrates deferred retry_pkt (including wake_retry=1) and flushes it.
+        ledger2 = FactoryLedger(db_path=db_path)
+        herdr2 = HerdrClient(dry_run=False)
+        ctl2 = FactoryController(
+            ledger=ledger2,
+            herdr=herdr2,
+            prompts_dir=PROMPTS_DIR,
+            fleet_config=FleetConfig(role="standalone"),
+            dry_run=False,
+        )
+        ctl2._rehydrate_pending_ceo_wakes()
+        self.assertIn(lane.lane_id, ctl2._ceo_inbox)
+        self.assertEqual(ctl2._ceo_inbox[lane.lane_id]["packet"].get("wake_retry"), 1)
+        with mock.patch.object(herdr2, "agent_prompt", return_value={"started": True}):
+            flushed = ctl2._flush_ceo_inbox("done")
+        self.assertEqual(flushed, 1)
+        after = ledger2.get_lane(lane.lane_id)
+        assert after is not None
+        self.assertEqual(after.ceo_wake_pending, 0)
+        self.assertEqual(after.ceo_wake_retries, 1)
+        self.assertEqual(after.ceo_wakes, 2)
 
 
 if __name__ == "__main__":

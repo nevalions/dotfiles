@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS lanes (
     first_pass_accept INTEGER,
     last_candidate_sha TEXT,
     last_ceo_wake_key TEXT,
+    last_ceo_wake_at REAL,
+    ceo_wake_retries INTEGER NOT NULL DEFAULT 0,
+    ceo_wake_pending INTEGER NOT NULL DEFAULT 0,
     blocker_summary TEXT,
     pipeline_version TEXT,
     pipeline_meta_json TEXT NOT NULL DEFAULT '{}',
@@ -419,6 +422,9 @@ _LANE_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("failure_category", "TEXT"),
     ("experiment_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("prompt_variant", "TEXT"),
+    ("last_ceo_wake_at", "REAL"),
+    ("ceo_wake_retries", "INTEGER NOT NULL DEFAULT 0"),
+    ("ceo_wake_pending", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _ALERT_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -600,6 +606,9 @@ class LaneRecord:
     failure_category: str | None = None
     experiments: dict[str, str] = field(default_factory=dict)
     prompt_variant: str | None = None
+    last_ceo_wake_at: float | None = None
+    ceo_wake_retries: int = 0
+    ceo_wake_pending: int = 0
     machine: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -631,6 +640,9 @@ class LaneRecord:
             "first_pass_accept": self.first_pass_accept,
             "last_candidate_sha": self.last_candidate_sha,
             "last_ceo_wake_key": self.last_ceo_wake_key,
+            "last_ceo_wake_at": self.last_ceo_wake_at,
+            "ceo_wake_retries": self.ceo_wake_retries,
+            "ceo_wake_pending": self.ceo_wake_pending,
             "blocker_summary": self.blocker_summary,
             "pipeline_version": self.pipeline_version,
             "pipeline_meta": self.pipeline_meta,
@@ -1450,6 +1462,9 @@ class FactoryLedger:
             failure_category=row["failure_category"] if "failure_category" in keys else None,
             experiments=FactoryLedger._parse_json(row["experiment_json"], {}) if "experiment_json" in keys else {},
             prompt_variant=row["prompt_variant"] if "prompt_variant" in keys else None,
+            last_ceo_wake_at=row["last_ceo_wake_at"] if "last_ceo_wake_at" in keys else None,
+            ceo_wake_retries=int(row["ceo_wake_retries"] or 0) if "ceo_wake_retries" in keys else 0,
+            ceo_wake_pending=int(row["ceo_wake_pending"] or 0) if "ceo_wake_pending" in keys else 0,
         )
 
     def create_lane(
@@ -1535,7 +1550,8 @@ class FactoryLedger:
             "workspace_id", "orch_pane", "brain_pane", "build_pane", "pi_run_id",
             "stage", "status", "repair_rounds", "finding_counts", "ceo_wakes",
             "human_escalations", "jev_overrides", "first_pass_accept",
-            "last_candidate_sha", "last_ceo_wake_key", "blocker_summary",
+            "last_candidate_sha", "last_ceo_wake_key", "last_ceo_wake_at",
+            "ceo_wake_retries", "ceo_wake_pending", "blocker_summary",
             "builder_model", "completed_at", "pipeline_version", "pipeline_meta",
             "failure_category", "experiments", "prompt_variant",
         }
