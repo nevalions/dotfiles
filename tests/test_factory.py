@@ -11280,6 +11280,83 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
                 self.assertEqual(res_os["verdict"], "HOLD")
                 self.assertTrue(res_os["transient"])
 
+    def test_gate6_transient_outage_retries_and_done_idle_escalates(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-g6-trans-") as td:
+            base = Path(td)
+            repo = self._init_repo_with_origin(base)
+            wt_dir = base / "worktrees"
+
+            jev_outage, sink_outage = _make_stub_jev({})
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev_outage, sink=sink_outage, active_gates={"cleanup_ready": True}),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+                cleanup_auditor=lambda *_a, **_kw: {
+                    "model": "gemini-4-hydrogen-high",
+                    "verdict": "APPROVE",
+                    "reason": "ok",
+                    "transient": False,
+                },
+            )
+            lane, wt, fdir, _sha = self._prepare_done_lane(ctl, ledger, repo, wt_dir, "g6-tr")
+
+            # Jev transport outage yields transient cleanup_retry instead of permanent non-transient hold.
+            ctl.process_all()
+            cur = ledger.get_lane(lane.lane_id)
+            self.assertEqual(cur.status, "DONE")
+            self.assertTrue((cur.blocker_summary or "").startswith("cleanup_retry (1/2): jev_unavailable:"))
+            audit_doc = json.loads((fdir / "cleanup_audit.json").read_text(encoding="utf-8"))
+            self.assertTrue(audit_doc["transient"])
+            self.assertEqual(cur.ceo_wakes, 0)
+
+            # Once Jev recovers and cooldown elapses, lane auto-cleans.
+            jev_ok, sink_ok = _make_stub_jev({
+                "is_delivery_verified_on_remote": 0.95,
+                "is_closeout_and_bead_complete": 0.94,
+                "has_uncommitted_or_unmerged_work_at_risk": 0.03,
+            })
+            ctl.jev = FactoryJevRouter(jev_client=jev_ok, sink=sink_ok, active_gates={"cleanup_ready": True})
+            audit_doc["audited_at"] -= 65.0
+            write_json(fdir / "cleanup_audit.json", audit_doc)
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane.lane_id).status, "CLEANED")
+            self.assertFalse(wt.exists())
+
+            # DONE lane idle watchdog wakes CEO once with STALE stage="done" when bead_closed.json stays missing.
+            lane2 = ctl.spawn(repo, "g6-idle", title="Done idle watchdog", worktree_base_dir=wt_dir)
+            wt2 = Path(lane2.worktree_path)
+            fdir2 = factory_dir(wt2)
+            head2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(wt2), text=True).strip()
+            write_json(fdir2 / "delivery.json", {"status": "delivered", "remote_verified": True, "commit_sha": head2})
+            write_json(fdir2 / "closeout.json", {"status": "done"})
+            write_json(fdir2 / "hq_approved.json", {"approved": True})
+            ledger.update_lane(lane2.lane_id, stage="done", status="DONE", completed_at=1000.0)
+            herdr.calls.clear()
+
+            with mock.patch.object(ctl, "_stale_idle_threshold", return_value=10.0):
+                ctl.process_all()
+                self.assertEqual(ledger.get_lane(lane2.lane_id).ceo_wakes, 0)
+                key, _since = ctl._done_idle_since[lane2.lane_id]
+                ctl._done_idle_since[lane2.lane_id] = (key, time.monotonic() - 15.0)
+                ctl.process_all()
+                cur2 = ledger.get_lane(lane2.lane_id)
+                self.assertEqual(cur2.ceo_wakes, 1)
+                wakes = [args[1] for op, args, _kw in herdr.calls if op == "agent_prompt" and args[0] == "ceo"]
+                self.assertEqual(len(wakes), 1)
+                pkt = json.loads(wakes[0].split("FACTORY_EVENT ", 1)[1])
+                self.assertEqual(pkt["event"], "STALE")
+                self.assertEqual(pkt["stage"], "done")
+                self.assertEqual(pkt["reason"], "bead_not_closed")
+                ctl.process_all()
+                self.assertEqual(ledger.get_lane(lane2.lane_id).ceo_wakes, 1)
+                ctl._done_idle_since[lane2.lane_id] = (key, time.monotonic() - 15.0)
+                ctl.process_all()
+                self.assertEqual(ledger.get_lane(lane2.lane_id).ceo_wakes, 1)
+
 
 class TestIntakeAlerting(unittest.TestCase):
     def _init_disposable_repo(self, root: Path) -> None:

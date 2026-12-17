@@ -773,6 +773,7 @@ class FactoryJevRouter:
         *,
         lane_id: str,
         delivery_mode: str,
+        delivery_style: str = "",
         hq_approved: bool,
         bead_closed: bool,
         delivery: Mapping[str, Any],
@@ -787,12 +788,16 @@ class FactoryJevRouter:
             if delivery_mode == "local-only" or not hq_approved or not bead_closed or dirty_files or wiki_lock_held_by_lane:
                 return {"action": "hold", "reason": "deterministic_precheck_failed"}, (), {}
             qs = _questions_cleanup_ready(self.jg)
+            delivery_dict = dict(delivery)
+            if delivery_style and not delivery_dict.get("delivery_style"):
+                delivery_dict["delivery_style"] = delivery_style
             state = {
                 "lane_id": lane_id,
                 "delivery_mode": delivery_mode,
+                "delivery_style": delivery_style or str(delivery_dict.get("delivery_style") or ""),
                 "hq_approved": hq_approved,
                 "bead_closed": bead_closed,
-                "delivery": dict(delivery),
+                "delivery": delivery_dict,
                 "closeout": dict(closeout),
                 "dirty_files": list(dirty_files),
                 "wiki_lock_held_by_lane": wiki_lock_held_by_lane,
@@ -805,9 +810,21 @@ class FactoryJevRouter:
             at_risk = v["has_uncommitted_or_unmerged_work_at_risk"].at(0.75)
 
             if delivered is True and closed is True and at_risk is False:
-                cand = {"action": "approve", "reason": "jev_cleanup_verified"}
+                cand: dict[str, Any] = {"action": "approve", "reason": "jev_cleanup_verified"}
             else:
-                cand = {"action": "hold", "reason": "jev_hold_or_unsure"}
+                unsure_reason = str(v.meta.get("unsure") or "")
+                any_contract = any(
+                    isinstance(v[k], self.jg.Unsure) and v[k].is_contract
+                    for k in keys
+                )
+                if unsure_reason and not any_contract:
+                    cand = {
+                        "action": "hold",
+                        "reason": f"jev_unavailable:{unsure_reason}",
+                        "transient": True,
+                    }
+                else:
+                    cand = {"action": "hold", "reason": "jev_hold_or_unsure"}
             return cand, unsure, probs
 
         return self._apply_mode(

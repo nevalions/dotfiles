@@ -512,6 +512,121 @@ class TestDf1CleanupSquashAndHardGate(unittest.TestCase):
             self.assertTrue(audit_doc["reason"].startswith("git_fetch_failed"))
             self.assertIn("cleanup_retry (1/", result.blocker_summary or "")
 
+    def test_cleanup_allows_minimal_delivery_json_on_server_pr_ship_lane(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-df1-server-ship-") as td:
+            base = Path(td)
+            _origin, repo, wt_dir = _init_repo_with_origin(base)
+            (repo / "scripts").mkdir(parents=True, exist_ok=True)
+            (repo / "scripts" / "ship.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            _git(repo, "add", "scripts/ship.sh")
+            _git(repo, "commit", "-m", "chore: add ship.sh")
+            _git(repo, "push", "origin", "main")
+            ctl, ledger = _make_controller(base / "state.db")
+            lane = ctl.spawn(repo, "df1-ss", title="Server PR ship", worktree_base_dir=wt_dir)
+            self.assertEqual(lane.delivery_style, "server_pr_ship")
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+
+            (wt / "app.py").write_text("x = 42\n", encoding="utf-8")
+            _git(wt, "add", "app.py")
+            _git(wt, "commit", "-m", "feat: squash on server")
+            head_sha = _git(wt, "rev-parse", "HEAD")
+
+            # Simulate Forgejo server squash-merge onto origin/main while worktree HEAD stays unmerged.
+            _git(repo, "merge", "--squash", head_sha)
+            _git(repo, "commit", "-m", "feat: squash on server (#1)")
+            squash_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "push", "origin", "main")
+
+            # Minimal delivery.json without squash/delivery_style/source_sha (matches legacy builder output).
+            write_json(
+                fdir / "delivery.json",
+                {"status": "delivered", "commit_sha": squash_sha, "remote_verified": True},
+            )
+            write_json(fdir / "closeout.json", {"status": "done"})
+            write_json(fdir / "hq_approved.json", {"approved": True})
+            write_json(fdir / "bead_closed.json", {"status": "closed"})
+            ledger.update_lane(lane.lane_id, stage="done", status="DONE", completed_at=1000.0)
+
+            audits: list[dict[str, Any]] = []
+
+            def approve_auditor(_wt: Path, *, summary: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+                audits.append(summary)
+                return {"model": "gemini-4-hydrogen-high", "verdict": "APPROVE", "reason": "ok", "transient": False}
+
+            ctl.cleanup_auditor = approve_auditor
+            result = ctl._process_done_cleanup(ledger.get_lane(lane.lane_id))
+
+            self.assertEqual(len(audits), 1)
+            self.assertEqual(audits[0]["delivery_style"], "server_pr_ship")
+            self.assertTrue(audits[0]["squash_delivered"])
+            self.assertTrue(audits[0]["head_contained_on_remote"])
+            self.assertFalse(audits[0]["worktree_head_ancestor_of_origin_base"])
+            self.assertEqual(result.status, "CLEANED")
+            self.assertFalse(wt.exists())
+
+    def test_cleanup_hard_gate_auto_invalidates_when_delivery_or_origin_updates(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-df1-autoinval-") as td:
+            base = Path(td)
+            _origin, repo, wt_dir = _init_repo_with_origin(base)
+            (repo / "scripts").mkdir(parents=True, exist_ok=True)
+            (repo / "scripts" / "ship.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            _git(repo, "add", "scripts/ship.sh")
+            _git(repo, "commit", "-m", "chore: add ship.sh")
+            _git(repo, "push", "origin", "main")
+            ctl, ledger = _make_controller(base / "state.db")
+            lane = ctl.spawn(repo, "df1-inv", title="Auto invalidate", worktree_base_dir=wt_dir)
+            self.assertEqual(lane.delivery_style, "server_pr_ship")
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+
+            (wt / "app.py").write_text("x = 9\n", encoding="utf-8")
+            _git(wt, "add", "app.py")
+            _git(wt, "commit", "-m", "feat: pending remote merge")
+            head_sha = _git(wt, "rev-parse", "HEAD")
+
+            # Initial delivery.json points to unpushed branch SHA -> hard_gate HOLD.
+            write_json(
+                fdir / "delivery.json",
+                {"status": "delivered", "commit_sha": head_sha, "remote_verified": True},
+            )
+            write_json(fdir / "closeout.json", {"status": "done"})
+            write_json(fdir / "hq_approved.json", {"approved": True})
+            write_json(fdir / "bead_closed.json", {"status": "closed"})
+            ledger.update_lane(lane.lane_id, stage="done", status="DONE", completed_at=1000.0)
+
+            auditor_calls = 0
+
+            def approve_auditor(*_a: Any, **_kw: Any) -> dict[str, Any]:
+                nonlocal auditor_calls
+                auditor_calls += 1
+                return {"model": "gemini-4-hydrogen-high", "verdict": "APPROVE", "reason": "ok", "transient": False}
+
+            ctl.cleanup_auditor = approve_auditor
+            r1 = ctl._process_done_cleanup(ledger.get_lane(lane.lane_id))
+            self.assertEqual(r1.status, "DONE")
+            self.assertEqual(auditor_calls, 0)
+            self.assertTrue((r1.blocker_summary or "").startswith("cleanup_hold:"))
+
+            # Without input changes, hold stays latched.
+            r2 = ctl._process_done_cleanup(ledger.get_lane(lane.lane_id))
+            self.assertEqual(r2.status, "DONE")
+            self.assertEqual(auditor_calls, 0)
+
+            # Now squash-merge onto origin/main and update delivery.json commit_sha -> auto-invalidates and cleans.
+            _git(repo, "merge", "--squash", head_sha)
+            _git(repo, "commit", "-m", "feat: merged (#2)")
+            squash_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "push", "origin", "main")
+            write_json(
+                fdir / "delivery.json",
+                {"status": "delivered", "commit_sha": squash_sha, "remote_verified": True},
+            )
+            r3 = ctl._process_done_cleanup(ledger.get_lane(lane.lane_id))
+            self.assertEqual(auditor_calls, 1)
+            self.assertEqual(r3.status, "CLEANED")
+            self.assertFalse(wt.exists())
+
 
 class TestDf2QuotedAndCleanDenyRules(unittest.TestCase):
     def test_quoted_plus_refspec_and_clean_long_flags_denied(self) -> None:
