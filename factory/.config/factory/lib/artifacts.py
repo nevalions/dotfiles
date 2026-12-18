@@ -520,6 +520,7 @@ def run_adversarial_review(
             [
                 "agy",
                 *agy_model_args(model, effort),
+                "--no-server",
                 "--settings",
                 _readonly_print_settings(wt),
                 "--disable-slash-commands",
@@ -765,6 +766,7 @@ def run_cleanup_audit(
             [
                 "agy",
                 *agy_model_args(model, effort),
+                "--no-server",
                 "--settings",
                 _readonly_print_settings(wt),
                 "--disable-slash-commands",

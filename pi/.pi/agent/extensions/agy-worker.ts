@@ -448,7 +448,7 @@ export default function (pi: ExtensionAPI, stream = runAgyStream) {
       const writerArgs = restricted
         ? [join(homedir(), ".pi/agent/bin/pi.managed"), "--mode", "text", "-p", "--no-approve", "--no-session", "--no-extensions",
           "--no-mcp", "--no-skills", "--tools", "read,grep,find,ls,edit,write", "--model", model, "--thinking", effort, prompt]
-        : ["agy", "--model", model, ...(effort && !agyModelEmbedsEffort(model) ? ["--effort", effort] : []), "--mode", "accept-edits",
+        : ["agy", "--model", model, ...(effort && !agyModelEmbedsEffort(model) ? ["--effort", effort] : []), "--no-server", "--mode", "accept-edits",
           "--disable-slash-commands", "--output-format", "stream-json", "--print", prompt];
       const result = await (async () => {
         try {

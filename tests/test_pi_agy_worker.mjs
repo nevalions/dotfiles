@@ -79,7 +79,7 @@ test('plain Pi does not touch Beads and removes its write probe', async t => {
   assert.equal(heartbeatCalls(calls).length, 0);
   assert.equal(calls.filter(([command]) => command === 'bd').length, 0);
   assert.deepEqual(await readdir(cwd), []);
-  assert(calls.some(([command, args]) => command === 'flock' && args.includes('--unshare-pid') && args.includes('accept-edits')));
+  assert(calls.some(([command, args]) => command === 'flock' && args.includes('--unshare-pid') && args.includes('--no-server') && args.includes('accept-edits')));
 });
 
 test('plain Pi passes --effort only for base AGY models without embedded effort suffix', async t => {

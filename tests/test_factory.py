@@ -13159,18 +13159,47 @@ class TestSessionRestoreAndOsc7577(unittest.TestCase):
             self.assertFalse(fac_osc.is_valid_agy_session_id("../bad"))
 
             args = fac_osc.build_agy_resume_args(
-                ["--model", "m1", "-c", "-i", "init", "--prompt-interactive=go", "--new-project", "--resume", "old-id", "--mode", "accept-edits", "--sandbox"],
+                [
+                    "--model",
+                    "m1",
+                    "-c",
+                    "-i",
+                    "init",
+                    "--prompt-interactive=go",
+                    "--new-project",
+                    "--server",
+                    "--hub",
+                    "--hub-port",
+                    "4400",
+                    "--agent",
+                    "reviewer",
+                    "--resume",
+                    "old-id",
+                    "--mode",
+                    "accept-edits",
+                    "--sandbox",
+                    "--no-server",
+                ],
                 "sess-valid-1",
                 agy_home=agy_home,
             )
-            self.assertEqual(args, ["--model", "m1", "--mode", "accept-edits", "--sandbox", "--resume", "sess-valid-1"])
+            self.assertEqual(
+                args,
+                ["--model", "m1", "--mode", "accept-edits", "--sandbox", "--no-server", "--resume", "sess-valid-1"],
+            )
 
             cold_args = fac_osc.build_agy_resume_args(
-                ["--model", "m1", "--sandbox", "--resume", "old-id"],
+                ["--model", "m1", "--agent", "reviewer", "--sandbox", "--no-server", "--resume", "old-id"],
                 "sess-missing",
                 agy_home=agy_home,
             )
-            self.assertEqual(cold_args, ["--model", "m1", "--sandbox"])
+            self.assertEqual(cold_args, ["--model", "m1", "--agent", "reviewer", "--sandbox", "--no-server"])
+            dangling_args = fac_osc.build_agy_resume_args(
+                ["--hub-port", "--no-server", "--agent=reviewer", "--hub-port=4400", "--server=true"],
+                "sess-valid-1",
+                agy_home=agy_home,
+            )
+            self.assertEqual(dangling_args, ["--no-server", "--resume", "sess-valid-1"])
 
             non_tty = io.StringIO()
             with mock.patch("sys.stdout", new=non_tty):
@@ -15053,6 +15082,7 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
                 mock_run.return_value = subprocess.CompletedProcess(["agy"], 0, stdout=stream_adv, stderr="")
                 adv_path = artifacts_mod.run_adversarial_review(wt, model="gemini-4-neon-high", effort="high", dry_run=False)
                 cmd = mock_run.call_args[0][0]
+                self.assertIn("--no-server", cmd)
                 self.assertIn("--output-format", cmd)
                 self.assertIn("stream-json", cmd)
                 self.assertNotIn("--effort", cmd)
@@ -15080,6 +15110,7 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
             with mock.patch("lib.artifacts.subprocess.run") as mock_run:
                 mock_run.return_value = subprocess.CompletedProcess(["agy"], 0, stdout=stream_cleanup, stderr="")
                 audit = artifacts_mod.run_cleanup_audit(wt, summary={"lane_id": "l1"}, dry_run=False)
+                self.assertIn("--no-server", mock_run.call_args[0][0])
                 self.assertNotIn("--effort", mock_run.call_args[0][0])
             self.assertEqual(audit["verdict"], "APPROVE")
             self.assertEqual(audit["conversation_id"], "clean-conv-1")
@@ -15115,12 +15146,14 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
             effort="high",
             settings_path="/tmp/pane.json",
         )
+        self.assertIn("--no-server", pane_suffixed)
         self.assertNotIn("--effort", pane_suffixed)
         pane_base = ctl_mod._build_agy_pane_args(
             model="gemini-4-hydrogen",
             effort="medium",
             settings_path="/tmp/pane.json",
         )
+        self.assertIn("--no-server", pane_base)
         self.assertIn("--effort", pane_base)
         self.assertEqual(pane_base[pane_base.index("--effort") + 1], "medium")
 
@@ -15172,7 +15205,9 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
                 workspace_dir=ws_dir,
                 skill_index_by_realpath={},
             )
+            self.assertIn("--no-server", recorded_cmds[0])
             self.assertNotIn("--effort", recorded_cmds[0])
+            self.assertIn("--no-server", recorded_cmds[1])
             self.assertIn("--effort", recorded_cmds[1])
             self.assertEqual(recorded_cmds[1][recorded_cmds[1].index("--effort") + 1], "medium")
 

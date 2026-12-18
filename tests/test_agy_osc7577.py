@@ -144,10 +144,17 @@ class AgyOsc7577Tests(unittest.TestCase):
             ["agy", "--print", "hello"],
             ["agy", "--print=json"],
             ["agy", "--prompt=hello"],
+            ["agy", "--hub"],
+            ["agy", "--hub", "--hub-port", "4400"],
+            ["agy", "--hub-port=4400"],
             ["agy", "conversations", "list"],
             ["agy", "--model", "gemini-4-neon-high", "conversations", "list"],
             ["agy", "mcp", "status"],
             ["agy", "plugins", "list"],
+            ["agy", "server", "status"],
+            ["agy", "login", "--status"],
+            ["agy", "logout"],
+            ["agy", "agentview", "--needs-you"],
             ["agy", "help"],
             [],
         ):
@@ -155,7 +162,44 @@ class AgyOsc7577Tests(unittest.TestCase):
 
         self.assertEqual(
             osc7577.sanitize_agy_resume_argv(["agy", "--project", "help", "--agent", "models"], "sess-2"),
-            ["agy", "--project", "help", "--agent", "models", "--resume", "sess-2"],
+            ["agy", "--project", "help", "--resume", "sess-2"],
+        )
+        self.assertEqual(
+            osc7577.sanitize_agy_resume_argv(["agy", "--project", "help", "--agent", "models"], None),
+            ["agy", "--project", "help", "--agent", "models"],
+        )
+        self.assertEqual(
+            osc7577.sanitize_agy_resume_argv(
+                [
+                    "agy",
+                    "--server",
+                    "--no-server",
+                    "--agent=custom",
+                    "--remote-control-name",
+                    "models",
+                    "--model",
+                    "gemini-4-neon-high",
+                ],
+                "sess-4",
+            ),
+            [
+                "agy",
+                "--no-server",
+                "--remote-control-name",
+                "models",
+                "--model",
+                "gemini-4-neon-high",
+                "--resume",
+                "sess-4",
+            ],
+        )
+        self.assertEqual(
+            osc7577.sanitize_agy_resume_argv(["agy", "--agent", "--no-server", "--", "--hub"], "sess-5"),
+            ["agy", "--no-server", "--", "--hub", "--resume", "sess-5"],
+        )
+        self.assertEqual(
+            osc7577.sanitize_agy_resume_argv(["agy", "--agent=custom", "--model", "gemini-4-neon-high"], None),
+            ["agy", "--agent=custom", "--model", "gemini-4-neon-high"],
         )
         self.assertEqual(
             osc7577.sanitize_agy_resume_argv(["/home/linroot/.local/bin/agy", "--model", "gemini-4-neon-high"], "sess-3"),

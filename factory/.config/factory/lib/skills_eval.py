@@ -250,6 +250,7 @@ class AgyHeadlessEvalAdapter:
         cmd = [
             self.agy_bin,
             *agy_model_args(model, effort),
+            "--no-server",
             "--output-format",
             "stream-json",
             "--settings",

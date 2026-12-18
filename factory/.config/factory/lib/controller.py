@@ -1137,6 +1137,7 @@ def _build_agy_pane_args(
         "--mode",
         "auto",
         "--sandbox",
+        "--no-server",
         "--settings",
         str(settings_path),
         *add_dir_args,

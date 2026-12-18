@@ -14,8 +14,9 @@ _PRESENCE_LOCK_RE = re.compile(r"/presence/([^/]+)\.lock$")
 _CONV_DB_RE = re.compile(r"/conversations/([^/]+)\.db$")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$")
 _SESSION_FLAGS = ("--resume", "-r", "--conversation")
-_STRIP_BOOL_FLAGS = frozenset({"-c", "--continue", "--new-project"})
-_STRIP_VALUE_FLAGS = frozenset({"-r", "--resume", "--conversation", "-i", "--prompt-interactive"})
+_STRIP_BOOL_FLAGS = frozenset({"-c", "--continue", "--new-project", "--server", "--hub"})
+_STRIP_VALUE_FLAGS = frozenset({"-r", "--resume", "--conversation", "--hub-port"})
+_STRIP_PROMPT_VALUE_FLAGS = frozenset({"-i", "--prompt-interactive"})
 _MODEL_EFFORT_SUFFIXES = ("-none", "-low", "-medium", "-high", "-xhigh", "-max")
 _FIXED_EFFORT_MODELS = frozenset({"gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"})
 
@@ -236,6 +237,7 @@ def build_agy_resume_args(
     """Strip stale resume flags from base_args and append --resume <id> if valid and present."""
     cleaned: list[str] = []
     args = list(base_args)
+    resuming = is_valid_agy_session_id(session_id) and agy_conversation_exists(str(session_id), agy_home=agy_home)
     strip_redundant_effort = _model_embeds_effort(_extract_model_from_args(args))
     idx = 0
     while idx < len(args):
@@ -246,10 +248,22 @@ def build_agy_resume_args(
         if arg in _STRIP_BOOL_FLAGS or any(arg.startswith(f"{flag}=") for flag in _STRIP_BOOL_FLAGS):
             idx += 1
             continue
-        if arg in _STRIP_VALUE_FLAGS:
+        if arg in _STRIP_PROMPT_VALUE_FLAGS:
             idx += 2 if idx + 1 < len(args) else 1
             continue
+        if any(arg.startswith(f"{flag}=") for flag in _STRIP_PROMPT_VALUE_FLAGS):
+            idx += 1
+            continue
+        if arg in _STRIP_VALUE_FLAGS:
+            idx += 2 if idx + 1 < len(args) and not str(args[idx + 1]).startswith("-") else 1
+            continue
         if any(arg.startswith(f"{flag}=") for flag in _STRIP_VALUE_FLAGS):
+            idx += 1
+            continue
+        if resuming and arg == "--agent":
+            idx += 2 if idx + 1 < len(args) and not str(args[idx + 1]).startswith("-") else 1
+            continue
+        if resuming and arg.startswith("--agent="):
             idx += 1
             continue
         if strip_redundant_effort and arg == "--effort":
@@ -261,6 +275,6 @@ def build_agy_resume_args(
         cleaned.append(arg)
         idx += 1
 
-    if is_valid_agy_session_id(session_id) and agy_conversation_exists(str(session_id), agy_home=agy_home):
+    if resuming:
         cleaned.extend(["--resume", str(session_id).strip()])
     return cleaned

@@ -30,12 +30,18 @@ _NON_INTERACTIVE_SUBCOMMANDS = frozenset(
         "changelog",
         "agent",
         "agents",
+        "agentview",
+        "login",
+        "logout",
+        "server",
         "remote-control",
         "mic-serve",
     }
 )
-_NON_INTERACTIVE_FLAGS = frozenset({"-p", "--print", "--prompt", "-h", "--help", "-v", "--version"})
-_NON_INTERACTIVE_PREFIXES = ("--prompt=", "--print=", "-p=")
+_NON_INTERACTIVE_FLAGS = frozenset(
+    {"-p", "--print", "--prompt", "-h", "--help", "-v", "--version", "--hub", "--hub-port"}
+)
+_NON_INTERACTIVE_PREFIXES = ("--prompt=", "--print=", "-p=", "--hub=", "--hub-port=")
 _PRESERVE_VALUE_FLAGS = frozenset(
     {
         "--model",
@@ -50,10 +56,12 @@ _PRESERVE_VALUE_FLAGS = frozenset(
         "--output-format",
         "--json-schema",
         "--print-timeout",
+        "--remote-control-name",
     }
 )
-_STRIP_BOOL_FLAGS = frozenset({"-c", "--continue", "--new-project"})
-_STRIP_VALUE_FLAGS = frozenset({"-r", "--resume", "--conversation", "-i", "--prompt-interactive"})
+_STRIP_BOOL_FLAGS = frozenset({"-c", "--continue", "--new-project", "--server"})
+_STRIP_VALUE_FLAGS = frozenset({"-r", "--resume", "--conversation"})
+_STRIP_PROMPT_VALUE_FLAGS = frozenset({"-i", "--prompt-interactive"})
 _SESSION_FLAGS = ("--resume", "-r", "--conversation")
 _MODEL_EFFORT_SUFFIXES = ("-none", "-low", "-medium", "-high", "-xhigh", "-max")
 _FIXED_EFFORT_MODELS = frozenset({"gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"})
@@ -203,9 +211,12 @@ def sanitize_agy_resume_argv(cmdline: Sequence[str], session_id: str | None) -> 
 
     args = list(cmdline[1:])
     for arg in args:
+        if arg == "--":
+            break
         if arg in _NON_INTERACTIVE_FLAGS or arg.startswith(_NON_INTERACTIVE_PREFIXES):
             return []
 
+    resuming = _is_valid_session_id(session_id)
     strip_redundant_effort = _model_embeds_effort(_extract_model_from_args(args))
     filtered: list[str] = []
     idx = 0
@@ -218,10 +229,22 @@ def sanitize_agy_resume_argv(cmdline: Sequence[str], session_id: str | None) -> 
         if arg in _STRIP_BOOL_FLAGS or any(arg.startswith(f"{flag}=") for flag in _STRIP_BOOL_FLAGS):
             idx += 1
             continue
-        if arg in _STRIP_VALUE_FLAGS:
+        if arg in _STRIP_PROMPT_VALUE_FLAGS:
             idx += 2 if idx + 1 < len(args) else 1
             continue
+        if any(arg.startswith(f"{flag}=") for flag in _STRIP_PROMPT_VALUE_FLAGS):
+            idx += 1
+            continue
+        if arg in _STRIP_VALUE_FLAGS:
+            idx += 2 if idx + 1 < len(args) and not str(args[idx + 1]).startswith("-") else 1
+            continue
         if any(arg.startswith(f"{flag}=") for flag in _STRIP_VALUE_FLAGS):
+            idx += 1
+            continue
+        if resuming and arg == "--agent":
+            idx += 2 if idx + 1 < len(args) and not str(args[idx + 1]).startswith("-") else 1
+            continue
+        if resuming and arg.startswith("--agent="):
             idx += 1
             continue
         if strip_redundant_effort and arg == "--effort":
@@ -246,7 +269,7 @@ def sanitize_agy_resume_argv(cmdline: Sequence[str], session_id: str | None) -> 
         idx += 1
 
     result = [exe, *filtered]
-    if _is_valid_session_id(session_id):
+    if resuming:
         result.extend(["--resume", str(session_id).strip()])
     return result
 
