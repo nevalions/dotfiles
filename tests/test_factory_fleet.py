@@ -748,7 +748,7 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
 
         for name, cfg in (("ceo", ceo_cfg), ("proactive", pro_cfg)):
             self.assertNotIn("sandbox", cfg, f"{name} must omit sandbox key")
-            self.assertEqual(cfg.get("agentMode"), "accept-edits", f"{name} must set agentMode=accept-edits")
+            self.assertEqual(cfg.get("agentMode"), "auto", f"{name} must set agentMode=auto")
             self.assertEqual(cfg.get("toolPermission"), "proceed-in-sandbox", f"{name} must set toolPermission=proceed-in-sandbox")
             self.assertIn(str(hq_dir), cfg.get("trustedWorkspaces", []), f"{name} missing trustedWorkspaces")
             self.assertTrue(cfg.get("allowNonWorkspaceAccess"))
@@ -759,6 +759,8 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
                 "command(factory-ctl beads-watch)",
                 "command(factory-ctl advise)",
                 "command(factory-ctl release)",
+                "command(factory-ctl decide)",
+                "command(herdr space list)",
                 "command(hc file read)",
                 "command(git fetch)",
                 "command(git pull --ff-only)",
@@ -766,6 +768,14 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
                 "command(rg)",
             ):
                 self.assertIn(expected_allow, allow, f"{name} missing allow rule {expected_allow}")
+            self.assertTrue(
+                any(r.startswith("command(regex:^bd(") and "--repo" in r for r in allow),
+                f"{name} missing --cwd/--repo bd allow regex",
+            )
+            self.assertTrue(
+                any("kubectl --context" in r and "get|" in r for r in allow),
+                f"{name} missing read-only kubectl allow regex",
+            )
             self.assertNotIn("command(git pull)", allow, f"{name} must not allow bare git pull")
             self.assertTrue(
                 any(r.startswith("command(regex:") and "ls-files" in r and "--no-pager" in r for r in allow),
@@ -794,8 +804,8 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
             agy_kwargs = start_mock.call_args.kwargs
             self.assertEqual(agy_kwargs["kind"], "agy")
             self.assertIn("--mode", agy_kwargs["args"])
-            self.assertIn("accept-edits", agy_kwargs["args"])
-            self.assertNotIn("auto", agy_kwargs["args"])
+            self.assertIn("auto", agy_kwargs["args"])
+            self.assertNotIn("accept-edits", agy_kwargs["args"])
             self.assertIn("--sandbox", agy_kwargs["args"])
             self.assertIn("--settings", agy_kwargs["args"])
 

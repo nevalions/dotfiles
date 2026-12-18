@@ -309,6 +309,7 @@ _CURL_OPT_RE = (
     r"(-[sSLfiI]+"
     r"|--(head|silent|show-error|fail|location|include)"
     r"|(-m|--max-time|--connect-timeout)( +|=)[0-9]+(\.[0-9]+)?"
+    r'''|(-x|--proxy)( +|=)(http://(127\.0\.0\.1|localhost)(:[0-9]+)?|"http://(127\.0\.0\.1|localhost)(:[0-9]+)?"|'http://(127\.0\.0\.1|localhost)(:[0-9]+)?')'''
     r'''|((-H|-A) +|(--header|--user-agent)( +|=))([A-Za-z0-9][A-Za-z0-9._/:,=+-]*|"[A-Za-z0-9][A-Za-z0-9._/:@,=;+ ()*-]*"|'[A-Za-z0-9][A-Za-z0-9._/:@,=;+ ()*-]*')'''
     rf'''|(-o +|--output( +|=))(/dev/null|/tmp/{_RELPATH_RE}|"/tmp/{_RELPATH_RE}"|'/tmp/{_RELPATH_RE}'))'''
 )
@@ -455,6 +456,9 @@ GIT_LANE_HARD_DENY_RULES: tuple[str, ...] = (
     *GIT_FLAG_INJECTION_HARD_DENY_RULES,
 )
 
+CEO_BD_ALLOW_RULE = r"command(regex:^bd( +(--cwd|--repo)( +|=)[^;&|`$<>\r\n ]+)+ +(show|list|ready|count|search|create|comments)( +[^;&|`$<>\r\n]+)?$)"
+PROACTIVE_BD_ALLOW_RULE = r"command(regex:^bd( +(--cwd|--repo)( +|=)[^;&|`$<>\r\n ]+)+ +(show|list|ready|count|search|create|update|close|label|comments|dolt +(pull|push))( +[^;&|`$<>\r\n]+)?$)"
+
 KUBECTL_READONLY_ALLOW_RULES: tuple[str, ...] = (
     "command(kubectl kustomize)",
     "command(kubectl get)",
@@ -471,18 +475,18 @@ KUBECTL_READONLY_ALLOW_RULES: tuple[str, ...] = (
     "command(kubectl config current-context)",
     "command(kubectl rollout status)",
     "command(kubectl rollout history)",
-    "command(regex:kubectl --context [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events|rollout (status|history)))",
-    "command(regex:kubectl --context [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events|rollout (status|history)) .*)",
-    "command(regex:kubectl --context=[A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events|rollout (status|history)))",
-    "command(regex:kubectl --context=[A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events|rollout (status|history)) .*)",
-    "command(regex:kubectl --context [A-Za-z0-9._-]+ ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)))",
-    "command(regex:kubectl --context [A-Za-z0-9._-]+ ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)) .*)",
-    "command(regex:kubectl --context=[A-Za-z0-9._-]+ ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)))",
-    "command(regex:kubectl --context=[A-Za-z0-9._-]+ ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)) .*)",
-    "command(regex:kubectl ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (--context [A-Za-z0-9._-]+|--context=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)))",
-    "command(regex:kubectl ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (--context [A-Za-z0-9._-]+|--context=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)) .*)",
-    "command(regex:kubectl ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)))",
-    "command(regex:kubectl ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)) .*)",
+    r"command(regex:^kubectl --context [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events|rollout (status|history))$)",
+    r"command(regex:^kubectl --context [A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events|rollout (status|history)) [^;&|`$<>\r\n]+$)",
+    r"command(regex:^kubectl --context=[A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events|rollout (status|history))$)",
+    r"command(regex:^kubectl --context=[A-Za-z0-9._-]+ (kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events|rollout (status|history)) [^;&|`$<>\r\n]+$)",
+    r"command(regex:^kubectl --context [A-Za-z0-9._-]+ ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history))$)",
+    r"command(regex:^kubectl --context [A-Za-z0-9._-]+ ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)) [^;&|`$<>\r\n]+$)",
+    r"command(regex:^kubectl --context=[A-Za-z0-9._-]+ ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history))$)",
+    r"command(regex:^kubectl --context=[A-Za-z0-9._-]+ ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)) [^;&|`$<>\r\n]+$)",
+    r"command(regex:^kubectl ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (--context [A-Za-z0-9._-]+|--context=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history))$)",
+    r"command(regex:^kubectl ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (--context [A-Za-z0-9._-]+|--context=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)) [^;&|`$<>\r\n]+$)",
+    r"command(regex:^kubectl ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history))$)",
+    r"command(regex:^kubectl ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)) [^;&|`$<>\r\n]+$)",
 )
 
 KUBECTL_MUTATING_DENY_RULES: tuple[str, ...] = (
@@ -521,8 +525,8 @@ KUBECTL_SECRET_DENY_RULES: tuple[str, ...] = (
     "command(kubectl get secrets)",
     "command(kubectl describe secret)",
     "command(kubectl describe secrets)",
-    "command(regex:^kubectl( +(?:--context(?:=[^ ]+| +[^ ]+)|-n +[^ ]+|--namespace(?:=[^ ]+| +[^ ]+)|--request-timeout(?:=[^ ]+| +[^ ]+)|--kubeconfig(?:=[^ ]+| +[^ ]+)|--all-namespaces|-A))* +(get|describe)( +(?:--context(?:=[^ ]+| +[^ ]+)|-n +[^ ]+|--namespace(?:=[^ ]+| +[^ ]+)|--request-timeout(?:=[^ ]+| +[^ ]+)|--kubeconfig(?:=[^ ]+| +[^ ]+)|--all-namespaces|-A))* +([^ ]*,)?secrets?(?:\\.[A-Za-z0-9._-]+)?([,/ ].*)?$)",
-    "command(regex:^kubectl( +(?:--context(?:=[^ ]+| +[^ ]+)|-n +[^ ]+|--namespace(?:=[^ ]+| +[^ ]+)|--request-timeout(?:=[^ ]+| +[^ ]+)|--kubeconfig(?:=[^ ]+| +[^ ]+)|--all-namespaces|-A))* +get( +(?:--context(?:=[^ ]+| +[^ ]+)|-n +[^ ]+|--namespace(?:=[^ ]+| +[^ ]+)|--request-timeout(?:=[^ ]+| +[^ ]+)|--kubeconfig(?:=[^ ]+| +[^ ]+)|--all-namespaces|-A))* +--raw(?:=| +)[^ ]*/secrets([/?].*)?$)",
+    "command(regex:^kubectl( +[^ ]+)* +(get|describe)( +[^ ]+)* +([^ ]*,)?secrets?(?:\\.[A-Za-z0-9._-]+)?([,/ ].*)?$)",
+    "command(regex:^kubectl( +[^ ]+)* +get( +[^ ]+)* +--raw(?:=| +)[^ ]*/secrets([/?].*)?$)",
 )
 
 CEO_HARD_DENY: tuple[str, ...] = (
@@ -1127,7 +1131,7 @@ def _build_agy_pane_args(
         "--effort",
         effort,
         "--mode",
-        "accept-edits",
+        "auto",
         "--sandbox",
         "--settings",
         str(settings_path),
@@ -1394,6 +1398,8 @@ class FactoryController:
             "command(herdr agent prompt)",
             "command(herdr workspace list)",
             "command(herdr workspace get)",
+            "command(herdr space list)",
+            "command(herdr space get)",
             "command(herdr worktree list)",
             "command(herdr notification show)",
             *HERDR_APP_ALLOW_RULES,
@@ -1423,9 +1429,11 @@ class FactoryController:
             "command(factory-ctl agent prompt)",
             "command(factory-ctl notify)",
             "command(factory-ctl alert)",
+            "command(factory-ctl decide)",
             "command(bd show)",
             "command(bd list)",
             "command(bd ready)",
+            CEO_BD_ALLOW_RULE,
             *GIT_CEO_ALLOW_RULES,
             "mcp(honcho_honcho/honcho_profile)",
             "mcp(honcho_honcho/honcho_context)",
@@ -1434,13 +1442,13 @@ class FactoryController:
         ]
         perms: dict[str, list[str]] = {
             "deny": _expand_rules([*tpl["deny"], *CEO_HARD_DENY], mapping),
-            "allow": _expand_rules(allow_rules, mapping),
+            "allow": _expand_rules([*allow_rules, *KUBECTL_READONLY_ALLOW_RULES], mapping),
         }
         ask_rules = _expand_rules(tpl["ask"], mapping)
         if ask_rules:
             perms["ask"] = ask_rules
         settings = {
-            "agentMode": "accept-edits",
+            "agentMode": "auto",
             "toolPermission": "proceed-in-sandbox",
             "trustedWorkspaces": [str(hq_dir), str(worktrees_dir), str(config_dir), str(wiki_dir)],
             "allowNonWorkspaceAccess": True,
@@ -1474,7 +1482,10 @@ class FactoryController:
             "command(factory-ctl ci-logs)",
             "command(factory-ctl release)",
             "command(factory-ctl kube-watch)",
+            "command(factory-ctl decide)",
             "command(factory-ctl --help)",
+            "command(herdr space list)",
+            "command(herdr space get)",
             "command(bd create)",
             "command(bd update)",
             "command(bd close)",
@@ -1482,6 +1493,7 @@ class FactoryController:
             "command(bd comments)",
             "command(bd dolt pull)",
             "command(bd dolt push)",
+            PROACTIVE_BD_ALLOW_RULE,
             *GIT_CEO_ALLOW_RULES,
             *KUBECTL_READONLY_ALLOW_RULES,
         ]
@@ -1493,7 +1505,7 @@ class FactoryController:
         if ask_rules:
             perms["ask"] = ask_rules
         settings = {
-            "agentMode": "accept-edits",
+            "agentMode": "auto",
             "toolPermission": "proceed-in-sandbox",
             "trustedWorkspaces": [str(hq_dir), str(worktrees_dir), str(config_dir), str(wiki_dir)],
             "allowNonWorkspaceAccess": True,
@@ -1576,7 +1588,7 @@ class FactoryController:
             if entry and entry not in trusted:
                 trusted.append(entry)
         settings = {
-            "agentMode": "accept-edits",
+            "agentMode": "auto",
             "toolPermission": "proceed-in-sandbox",
             "trustedWorkspaces": trusted,
             "allowNonWorkspaceAccess": True,

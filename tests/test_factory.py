@@ -1055,12 +1055,12 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertIn(("workspace_focus", (up_res["workspace_id"],), {}), herdr.calls)
             lane = ctl.spawn(repo, "in-1", title="temp title", lanes_opt="3", worktree_base_dir=wt_dir)
             starts = {c[1][0]: c[2]["args"] for c in herdr.calls if c[0] == "agent_start"}
-            self.assertIn("accept-edits", starts["ceo"])
-            self.assertNotIn("auto", starts["ceo"])
+            self.assertIn("auto", starts["ceo"])
+            self.assertNotIn("accept-edits", starts["ceo"])
             self.assertIn("--sandbox", starts["ceo"])
             self.assertIn("--settings", starts["ceo"])
             ceo_cfg = json.loads(Path(up_res["ceo_settings"]).read_text(encoding="utf-8"))
-            self.assertEqual(ceo_cfg.get("agentMode"), "accept-edits")
+            self.assertEqual(ceo_cfg.get("agentMode"), "auto")
             self.assertEqual(ceo_cfg.get("toolPermission"), "proceed-in-sandbox")
             self.assertIn("write_file(*)", ceo_cfg["permissions"]["deny"])
             self.assertIn("command(herdr agent prompt)", ceo_cfg["permissions"]["allow"])
@@ -1068,12 +1068,12 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertIn(str((base / "hq").resolve()), ceo_cfg["trustedWorkspaces"])
             for role in ("orch", "brain", "build"):
                 key = f"{role}-{lane.lane_id}"
-                self.assertIn("accept-edits", starts[key], f"{key} should launch in --mode accept-edits")
-                self.assertNotIn("auto", starts[key], f"{key} should not launch in --mode auto")
+                self.assertIn("auto", starts[key], f"{key} should launch in --mode auto")
+                self.assertNotIn("accept-edits", starts[key], f"{key} should not launch in --mode accept-edits")
                 self.assertIn("--sandbox", starts[key], f"{key} should pass --sandbox")
                 self.assertIn("--settings", starts[key], f"{key} should pass --settings with trustedWorkspaces")
             lane_cfg = json.loads((factory_dir(lane.worktree_path) / "pane-settings.json").read_text(encoding="utf-8"))
-            self.assertEqual(lane_cfg.get("agentMode"), "accept-edits")
+            self.assertEqual(lane_cfg.get("agentMode"), "auto")
             self.assertEqual(lane_cfg.get("toolPermission"), "proceed-in-sandbox")
             self.assertIn(str(Path(lane.worktree_path).resolve()), lane_cfg["trustedWorkspaces"])
             prompts = [c[1] for c in herdr.calls if c[0] == "agent_prompt"]
@@ -12307,7 +12307,7 @@ class TestIntakeAlerting(unittest.TestCase):
 
             for name, cfg in cfgs.items():
                 self.assertNotIn("sandbox", cfg, f"{name} must omit sandbox key")
-                self.assertEqual(cfg.get("agentMode"), "accept-edits", f"{name} must set agentMode=accept-edits")
+                self.assertEqual(cfg.get("agentMode"), "auto", f"{name} must set agentMode=auto")
                 self.assertEqual(cfg.get("toolPermission"), "proceed-in-sandbox", f"{name} must set toolPermission=proceed-in-sandbox")
                 self.assertTrue(cfg.get("allowNonWorkspaceAccess"), f"{name} must enable allowNonWorkspaceAccess")
                 self.assertTrue(cfg.get("trustedWorkspaces"), f"{name} must include trustedWorkspaces")
@@ -12526,6 +12526,7 @@ class TestIntakeAlerting(unittest.TestCase):
         import re
 
         from lib.controller import (
+            CEO_BD_ALLOW_RULE,
             CEO_HARD_DENY,
             FactoryController,
             GIT_CEO_ALLOW_RULES,
@@ -12540,6 +12541,7 @@ class TestIntakeAlerting(unittest.TestCase):
             LANE_GIT_CLONE_ALLOW_RULES,
             LANE_HARD_DENY,
             LANE_SCRIPTS_ALLOW_RULES,
+            PROACTIVE_BD_ALLOW_RULE,
         )
 
         perms = json.loads((PROMPTS_DIR.parent / "permissions.json").read_text(encoding="utf-8"))
@@ -12604,6 +12606,8 @@ class TestIntakeAlerting(unittest.TestCase):
             ("KUBECTL_READONLY_ALLOW_RULES", KUBECTL_READONLY_ALLOW_RULES),
             ("KUBECTL_MUTATING_DENY_RULES", KUBECTL_MUTATING_DENY_RULES),
             ("KUBECTL_SECRET_DENY_RULES", KUBECTL_SECRET_DENY_RULES),
+            ("CEO_BD_ALLOW_RULE", (CEO_BD_ALLOW_RULE,)),
+            ("PROACTIVE_BD_ALLOW_RULE", (PROACTIVE_BD_ALLOW_RULE,)),
             ("CEO_HARD_DENY", CEO_HARD_DENY),
             ("LANE_HARD_DENY", LANE_HARD_DENY),
         ):
@@ -12637,6 +12641,7 @@ class TestIntakeAlerting(unittest.TestCase):
             GIT_CEO_HARD_DENY_RULES,
             KUBECTL_READONLY_ALLOW_RULES,
             KUBECTL_MUTATING_DENY_RULES,
+            (CEO_BD_ALLOW_RULE, PROACTIVE_BD_ALLOW_RULE),
             CEO_HARD_DENY,
             LANE_HARD_DENY,
         ):
@@ -12761,6 +12766,8 @@ class TestIntakeAlerting(unittest.TestCase):
                 "curl -sSfL https://example.com/raw | grep -i harbor || true",
                 "curl -sSfL https://example.com/raw | rg -n -i harbor | sort -u | uniq -c | wc -l",
                 "curl -sSfL https://example.com/raw | cut -d: -f1 | tr A-Z a-z | head -20",
+                "curl -sSI -x http://127.0.0.1:3128 https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz | head -n 5",
+                "curl -sSI --proxy=http://localhost:3128 https://example.com | head -n 1",
                 "git clone --depth 1 --branch v13.2.2 https://code.forgejo.org/forgejo/runner.git /tmp/forgejo-runner-v13.2.2",
                 "git clone --depth=1 -b main --single-branch https://github.com/org/repo.git /tmp/repo",
                 "git clone https://github.com/org/repo.git",
@@ -12784,6 +12791,8 @@ class TestIntakeAlerting(unittest.TestCase):
 
             kube_only_allowed = [
                 "python3 scripts/check-mirror-parity.py",
+                'python3 scripts/cve-triage.py overview --no-cluster --project library | grep -E "portal-contact|ochistka-musor"',
+                "python3 scripts/cve-triage.py overview --no-cluster --project library --json | jq '.images[]' | head -n 10",
                 "python3 .forgejo/check.py",
                 "bash captcha/image/build.sh",
                 "./captcha/image/build.sh",
@@ -12888,7 +12897,14 @@ class TestIntakeAlerting(unittest.TestCase):
                 "curl -sSfL https://example.com/raw | sort -o /tmp/out",
                 "curl -sSfL https://example.com/raw | head -n 10 /etc/passwd",
                 "curl -sSfL https://example.com/raw | tail -n 10 > /tmp/out",
+                "kubectl --context bay get pods; rm -rf /",
+                "kubectl --context bay get pods && ssh evil",
+                "kubectl --context bay get pods $(id)",
                 "curl -sSfL https://example.com/raw | grep foo || id",
+                "curl -sSI -x http://evil.example:3128 https://example.com | head -n 5",
+                "curl -sSI --proxy=socks5://127.0.0.1:1080 https://example.com",
+                "python3 scripts/cve-triage.py overview | bash",
+                "python3 scripts/cve-triage.py overview | jq -f /etc/passwd",
                 "git clone -c core.sshCommand=evil https://github.com/org/repo.git /tmp/r",
                 "git clone --upload-pack=evil https://github.com/org/repo.git /tmp/r",
                 "git clone --template=/tmp/t https://github.com/org/repo.git /tmp/r",
@@ -12918,6 +12934,17 @@ class TestIntakeAlerting(unittest.TestCase):
                             _eval_cmd(cfg, cmd, use_search=use_search),
                             "allow",
                             f"expected non-allow in {name} (search={use_search}): {cmd}",
+                        )
+            for name in ("ceo", "proactive", "fallback_ceo", "fallback_proactive"):
+                for cmd in (
+                    "kubectl --context bay get -o json secrets",
+                    "kubectl --context bay get --show-labels secret/db-pass",
+                ):
+                    for use_search in (False, True):
+                        self.assertEqual(
+                            _eval_cmd(cfgs[name], cmd, use_search=use_search),
+                            "deny",
+                            f"expected deny in {name} (search={use_search}): {cmd}",
                         )
 
     def test_ceo_cleanup_permission_and_hard_denies(self) -> None:
