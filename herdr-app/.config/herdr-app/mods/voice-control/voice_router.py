@@ -62,8 +62,8 @@ ALLOWED_TERMINAL_OPEN_ARGVS: frozenset[str] = frozenset({"lazygit", "k9s", "fact
 DESTRUCTIVE_HERDR_COMMANDS: frozenset[str] = frozenset({"space.close", "tab.close", "pane.close"})
 ALLOWED_DIRECTIONS: frozenset[str] = frozenset({"left", "right", "up", "down"})
 ALLOWED_SPLIT_DIRECTIONS: frozenset[str] = frozenset({"right", "down"})
-ALLOWED_INTENTS: frozenset[str] = frozenset({"command", "dictate", "interrupt", "noop"})
-ALLOWED_ROUTE_MODES: frozenset[str] = frozenset({"auto", "commands", "dictate"})
+ALLOWED_INTENTS: frozenset[str] = frozenset({"command", "dictate", "interrupt", "workflow", "noop"})
+ALLOWED_ROUTE_MODES: frozenset[str] = frozenset({"auto", "commands", "dictate", "workflow"})
 
 ENV_CANDIDATE_PATHS: tuple[Path, ...] = (
     Path("~/.config/herdr-voice-control/.env"),
@@ -677,12 +677,62 @@ def _match_ui_command(norm: str, raw_text: str, context: dict[str, Any]) -> Opti
     return None
 
 
+_WORKFLOW_PREFIX_RE = re.compile(
+    r"^(?:(?:run\s+)?(?:agent\s+)?workflow|computer\s+use|herdr\s+agent)\s*[:,-]?\s+(.+)$",
+    flags=re.IGNORECASE,
+)
+_COMPOUND_SPLIT_RE = re.compile(r"\s+(?:and\s+then|then)\s+", flags=re.IGNORECASE)
+_WORKFLOW_GOAL_RE = re.compile(
+    r"^(?:"
+    r"(?:spawn|start|launch|create)\s+(?:a\s+)?(?:new\s+)?(?:factory|factories|lane|bead)\b"
+    r"|(?:deploy|recheck|skip|fix)\s+(?:the\s+)?(?:release|deployment)\b"
+    r"|(?:approve|decide|resolve)\s+(?:the\s+)?(?:decision|alert)\b"
+    r"|sync\s+dotfiles\b"
+    r"|(?:run|tick|pause|resume)\s+proactive\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_compound_herdr_workflow(norm: str, raw_text: str, ctx: dict[str, Any]) -> bool:
+    parts = _COMPOUND_SPLIT_RE.split(norm, maxsplit=1)
+    if len(parts) != 2:
+        return False
+    first_clause = re.sub(r"^first\s+", "", parts[0].strip())
+    second_clause = parts[1].strip()
+    if not first_clause or not second_clause:
+        return False
+    return (
+        _match_ui_command(first_clause, first_clause, ctx) is not None
+        or _WORKFLOW_GOAL_RE.search(first_clause) is not None
+        or _match_ui_command(second_clause, second_clause, ctx) is not None
+        or _WORKFLOW_GOAL_RE.search(second_clause) is not None
+    )
+
+
+def _match_workflow_prefix(raw_text: str) -> Optional[dict[str, Any]]:
+    m = _WORKFLOW_PREFIX_RE.match(raw_text.strip())
+    if m:
+        body = m.group(1).strip()
+        if body:
+            return _decision("workflow", text=body, reason="explicit workflow prefix")
+    return None
+
+
+def _match_workflow_goal(norm: str, raw_text: str, ctx: dict[str, Any]) -> Optional[dict[str, Any]]:
+    if _is_compound_herdr_workflow(norm, raw_text, ctx):
+        return _decision("workflow", text=raw_text.strip(), reason="compound multi-stage workflow")
+    if _WORKFLOW_GOAL_RE.search(norm):
+        return _decision("workflow", text=raw_text.strip(), reason="factory workflow goal")
+    return None
+
+
 def parse_deterministic_command(
     transcript: str,
     context: Optional[dict[str, Any]] = None,
     route_mode: str = "auto",
 ) -> dict[str, Any]:
-    """Deterministically route a transcript into command, dictate, interrupt, or noop."""
+    """Deterministically route a transcript into command, workflow, dictate, interrupt, or noop."""
     ctx = context if isinstance(context, dict) else {}
     mode = str(route_mode or "auto").strip().lower()
     if mode not in ALLOWED_ROUTE_MODES:
@@ -696,10 +746,21 @@ def parse_deterministic_command(
     if mode == "dictate":
         return _decision("dictate", text=raw, reason="route_mode=dictate")
 
+    if mode == "workflow":
+        pref = _match_workflow_prefix(raw)
+        if pref is not None:
+            return pref
+        return _decision("workflow", text=raw, reason="route_mode=workflow")
+
     if mode == "auto":
         explicit = _match_explicit_dictation(raw, ctx)
         if explicit is not None:
             return explicit
+        pref = _match_workflow_prefix(raw)
+        if pref is not None:
+            return pref
+        if _is_compound_herdr_workflow(norm, raw, ctx):
+            return _decision("workflow", text=raw, reason="compound multi-stage workflow")
 
     matched = _match_ui_command(norm, raw, ctx)
     if matched is not None:
@@ -709,6 +770,11 @@ def parse_deterministic_command(
                 return _decision("noop", reason="rejected by command allowlist")
             matched["command"], matched["args"] = validated
         return matched
+
+    if mode == "auto":
+        wf = _match_workflow_goal(norm, raw, ctx)
+        if wf is not None:
+            return wf
 
     if mode == "commands":
         return _decision("noop", reason="unmatched in commands mode")
@@ -850,6 +916,10 @@ def _apply_llm_decision(
         out_text = str(raw_obj.get("text") or transcript).strip()
         return _decision("dictate", text=out_text, reason=f"{source_label} dictate mode", transcript=transcript)
 
+    if mode == "workflow":
+        out_text = str(raw_obj.get("text") or transcript).strip()
+        return _decision("workflow", text=out_text, reason=f"{source_label} workflow mode", transcript=transcript)
+
     intent = str(raw_obj.get("intent") or "").strip().lower()
     terminal = raw_obj.get("terminal")
     terminal_str = str(terminal).strip() if isinstance(terminal, str) and terminal.strip() else None
@@ -858,6 +928,9 @@ def _apply_llm_decision(
 
     if intent == "interrupt":
         return _decision("interrupt", terminal=terminal_str, text="", reason=reason, transcript=transcript)
+
+    if intent == "workflow" and mode == "auto":
+        return _decision("workflow", terminal=terminal_str, text=text or transcript, reason=reason, transcript=transcript)
 
     if intent == "command":
         cmd_name = raw_obj.get("command")
@@ -885,7 +958,7 @@ def _apply_llm_decision(
 
     if intent == "dictate" and mode == "auto":
         det = parse_deterministic_command(transcript, context, route_mode=mode)
-        if det["intent"] in {"command", "interrupt"}:
+        if det["intent"] in {"command", "interrupt", "workflow"}:
             det["transcript"] = transcript
             return det
         out_text = text or transcript
@@ -1020,8 +1093,10 @@ def route_text_with_flash(
                 "role": "system",
                 "content": (
                     "Route Herdr voice transcript to JSON: "
-                    '{"intent":"command"|"dictate"|"interrupt"|"noop","command":string|null,'
+                    '{"intent":"command"|"dictate"|"interrupt"|"workflow"|"noop","command":string|null,'
                     '"args":object,"terminal":string|null,"text":string,"reason":string}. '
+                    "Use intent='workflow' for multi-stage goals, building features, fixing bugs/releases, "
+                    "spawning factories, or inspecting+acting across Herdr and Factory. "
                     f"Context: {json.dumps(summary)}"
                 ),
             },
@@ -1031,6 +1106,8 @@ def route_text_with_flash(
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key}",
+        "User-Agent": "opencode/1.0",
+        "x-opencode-session": "herdr-voice-router",
     }
     poster = http_post or _default_http_post
     try:
@@ -1399,9 +1476,15 @@ def route_text_with_jev(
             "closing a UI workspace/space/tab/pane or dictating a coding task?"
         ),
         "is_dictation_to_agent": jg.noul(
-            "Is `transcript` a coding task, technical question, or prose message meant to be typed to a coding "
-            "agent, rather than a request to stop/interrupt/abort an agent or switch/open/split/close/zoom Herdr "
-            "workspaces/spaces, tabs, panes, mods, or tools (even if phrased politely as 'can you ...')?"
+            "Is `transcript` a simple single-pane message or prose prompt meant to be typed directly into the "
+            "focused coding agent terminal, rather than a UI command, an interrupt, or a multi-stage workflow/"
+            "factory orchestration request?"
+        ),
+        "is_multi_step_workflow": jg.noul(
+            "Is `transcript` a multi-stage agentic workflow, factory orchestration, or goal-oriented job for "
+            "Herdr-App + Agent Factory — such as spawning a new factory, delegating a feature or bugfix, "
+            "checking deployments/decisions/terminals and acting on them, or chaining multiple Herdr steps — "
+            "rather than a single 1-step UI command or simple single-pane dictation?"
         ),
         "ui_command": jg.choice(
             "Which Herdr UI command does `transcript` request?",
@@ -1482,10 +1565,17 @@ def route_text_with_jev(
     is_cmd = verdict["is_ui_command"].at(intent_gate)
     is_int = verdict["is_agent_interrupt"].at(intent_gate)
     is_dict = verdict["is_dictation_to_agent"].at(intent_gate)
+    wf_ans = verdict.answers.get("is_multi_step_workflow") if hasattr(verdict, "answers") else None
+    is_wf = wf_ans.at(intent_gate) if wf_ans is not None else None
 
     true_intents = [
         name
-        for name, flag in (("command", is_cmd), ("interrupt", is_int), ("dictate", is_dict))
+        for name, flag in (
+            ("command", is_cmd),
+            ("interrupt", is_int),
+            ("dictate", is_dict),
+            ("workflow", is_wf),
+        )
         if flag is True
     ]
     if len(true_intents) != 1:
@@ -1494,6 +1584,21 @@ def route_text_with_jev(
 
     matched_terminal = _resolve_matched_agent_terminal(verdict, agent_opts)
     explicit_destructive = verdict["is_explicit_destructive_intent"].at(destructive_gate) is True
+
+    if chosen == "workflow":
+        if mode == "commands":
+            return None
+        dec = _decision(
+            "workflow",
+            terminal=matched_terminal,
+            text=raw,
+            reason="jev multi-step workflow",
+            transcript=raw,
+        )
+        dec["router"] = "jev"
+        dec["needs_confirm"] = False
+        dec["jev_meta"] = jev_meta
+        return dec
 
     if chosen == "interrupt":
         dec = _decision(

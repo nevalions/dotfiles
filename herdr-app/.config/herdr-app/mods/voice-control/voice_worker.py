@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import array
 import collections
+import copy
 import ctypes
 import fcntl
 import importlib.util
@@ -33,6 +34,7 @@ if str(_MOD_DIR) not in sys.path:
     sys.path.insert(0, str(_MOD_DIR))
 
 import voice_router  # noqa: E402
+import voice_workflow  # noqa: E402
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
@@ -69,7 +71,9 @@ VALID_PHASES: frozenset[str] = frozenset(
         "hearing",
         "transcribing",
         "routing",
+        "planning",
         "confirming",
+        "awaiting_answer",
         "executing",
         "speaking",
         "error",
@@ -94,6 +98,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "jev_intent_gate": 0.70,
     "jev_destructive_gate": 0.85,
     "confirm_destructive": True,
+    "workflow_enabled": True,
+    "workflow_max_steps": voice_workflow.DEFAULT_MAX_STEPS,
+    "workflow_step_timeout_sec": voice_workflow.DEFAULT_STEP_TIMEOUT_SEC,
 }
 
 
@@ -138,6 +145,11 @@ def normalize_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
             val = raw[k]
             if isinstance(default_val, bool):
                 cfg[k] = bool(val)
+            elif isinstance(default_val, int):
+                try:
+                    cfg[k] = int(val)
+                except (TypeError, ValueError):
+                    pass
             elif isinstance(default_val, float):
                 try:
                     cfg[k] = float(val)
@@ -149,13 +161,18 @@ def normalize_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
         cfg["backend"] = "local"
     if cfg["capture_mode"] not in {"ptt", "vad"}:
         cfg["capture_mode"] = "ptt"
-    if cfg["route_mode"] not in {"auto", "commands", "dictate"}:
+    if cfg["route_mode"] not in {"auto", "commands", "dictate", "workflow"}:
         cfg["route_mode"] = "auto"
     cfg["vad_pause_sec"] = max(0.4, min(10.0, float(cfg["vad_pause_sec"])))
     cfg["ptt_auto_stop_sec"] = max(0.0, min(15.0, float(cfg["ptt_auto_stop_sec"])))
     cfg["kokoro_speed"] = max(0.5, min(2.0, float(cfg["kokoro_speed"])))
     cfg["jev_intent_gate"] = max(0.5, min(0.99, float(cfg["jev_intent_gate"])))
     cfg["jev_destructive_gate"] = max(0.5, min(0.99, float(cfg["jev_destructive_gate"])))
+    cfg["workflow_max_steps"] = max(
+        voice_workflow.MIN_MAX_STEPS,
+        min(voice_workflow.MAX_MAX_STEPS, int(cfg["workflow_max_steps"])),
+    )
+    cfg["workflow_step_timeout_sec"] = max(5.0, min(120.0, float(cfg["workflow_step_timeout_sec"])))
     if not cfg["jev_model"].strip() or cfg["jev_model"].strip().endswith("latest"):
         cfg["jev_model"] = "jev-1.13.0"
     return cfg
@@ -227,6 +244,7 @@ def detect_capabilities() -> dict[str, Any]:
         "echo_cancel_source": ec_source or "",
         "gemini_key_present": bool(voice_router.resolve_gemini_api_key()),
         "typesafe_key_present": bool(voice_router.resolve_typesafe_api_key()),
+        "flash_key_present": bool(voice_workflow.has_flash_provider_key()),
         "faster_whisper_installed": bool(fw_pkg),
         "whisper_cli_installed": bool(shutil.which("whisper-cli")),
         "kokoro_installed": bool(kokoro_pkg and kokoro_files),
@@ -240,7 +258,7 @@ def detect_capabilities() -> dict[str, Any]:
 def make_log_entry(who: str, text: str, meta: str = "", at: Optional[float] = None) -> dict[str, Any]:
     ts = float(at if at is not None else time.time())
     who_clean = who.upper()
-    if who_clean not in {"YOU", "CMD", "DICTATE", "TTS", "ERR", "INFO", "CONFIRM"}:
+    if who_clean not in {"YOU", "CMD", "DICTATE", "WORKFLOW", "TTS", "ERR", "INFO", "CONFIRM"}:
         who_clean = "INFO"
     return {
         "who": who_clean,
@@ -262,6 +280,7 @@ def _sync_cfg_caps_to_state(state: dict[str, Any], cfg: dict[str, Any], caps: di
     state["echo_cancel"] = bool(caps["echo_cancel"])
     state["gemini_key_present"] = bool(caps["gemini_key_present"])
     state["typesafe_key_present"] = bool(caps.get("typesafe_key_present", False))
+    state["flash_key_present"] = bool(caps.get("flash_key_present", False))
     state["faster_whisper_installed"] = bool(caps["faster_whisper_installed"])
     state["kokoro_installed"] = bool(caps["kokoro_installed"])
 
@@ -283,10 +302,12 @@ def default_state(cfg: Optional[dict[str, Any]] = None, caps: Optional[dict[str,
         "echo_cancel": bool(cap["echo_cancel"]),
         "gemini_key_present": bool(cap["gemini_key_present"]),
         "typesafe_key_present": bool(cap.get("typesafe_key_present", False)),
+        "flash_key_present": bool(cap.get("flash_key_present", False)),
         "faster_whisper_installed": bool(cap["faster_whisper_installed"]),
         "kokoro_installed": bool(cap["kokoro_installed"]),
         "target": {"space": "", "terminal": "", "label": ""},
         "pending_confirm": None,
+        "workflow": None,
         "log": [],
         "pid": os.getpid(),
         "beat": 0.0,
@@ -909,10 +930,38 @@ def _build_pending_confirm(
     }
 
 
+def _build_workflow_pending_confirm(
+    wf: dict[str, Any],
+    *,
+    ttl_sec: float = voice_workflow.WORKFLOW_CONFIRM_TTL_SEC,
+) -> dict[str, Any]:
+    now = time.time()
+    step = wf.get("pending_step") if isinstance(wf.get("pending_step"), dict) else {}
+    summary = voice_workflow.format_step_summary(step)
+    steps = wf.get("steps") or []
+    jev_info = steps[-1].get("jev") if steps and isinstance(steps[-1], dict) else {}
+    return {
+        "id": uuid.uuid4().hex[:12],
+        "intent": "workflow_step",
+        "workflow_id": str(wf.get("id") or ""),
+        "step_index": int(wf.get("step_index") or len(steps)),
+        "action": str(step.get("action") or ""),
+        "command": str(step.get("action") or ""),
+        "args": dict(step.get("args") or {}),
+        "terminal": None,
+        "transcript": str(wf.get("goal") or ""),
+        "summary": summary,
+        "reason": str(step.get("reason") or (jev_info or {}).get("reason") or ""),
+        "jev": dict(jev_info) if isinstance(jev_info, dict) else {},
+        "created_at": now,
+        "expires_at": now + float(ttl_sec),
+    }
+
+
 def _is_pending_confirm_active(pending: Any, now: Optional[float] = None) -> bool:
     if not isinstance(pending, dict):
         return False
-    if pending.get("intent") not in {"command", "interrupt"}:
+    if pending.get("intent") not in {"command", "interrupt", "workflow_step"}:
         return False
     try:
         expires_at = float(pending.get("expires_at") or 0.0)
@@ -958,6 +1007,7 @@ def route_transcript(
 ) -> dict[str, Any]:
     """Route transcript deterministically, then Jev, then OpenCode Go Flash fallback."""
     c = cfg if cfg is not None else load_config()
+    wf_enabled = bool(c.get("workflow_enabled", True))
     decision = voice_router.parse_deterministic_command(transcript, context, route_mode=route_mode)
     unmatched = (
         decision.get("intent") == "dictate"
@@ -975,16 +1025,22 @@ def route_transcript(
             intent_gate=float(c.get("jev_intent_gate", 0.70)),
             destructive_gate=float(c.get("jev_destructive_gate", 0.85)),
         )
-        if jev_decision is not None and jev_decision.get("intent") in {"command", "interrupt", "dictate"}:
-            return jev_decision
+        if jev_decision is not None and jev_decision.get("intent") in {"command", "interrupt", "dictate", "workflow"}:
+            decision = jev_decision
+            unmatched = False
     if (
-        route_mode == "auto"
+        unmatched
+        and route_mode == "auto"
         and decision.get("intent") == "dictate"
         and decision.get("reason") == "fallback dictate in auto mode"
     ):
         flash_decision = voice_router.route_text_with_flash(transcript, context, route_mode=route_mode)
-        if flash_decision is not None and flash_decision.get("intent") in {"command", "interrupt", "dictate"}:
-            return flash_decision
+        if flash_decision is not None and flash_decision.get("intent") in {"command", "interrupt", "dictate", "workflow"}:
+            decision = flash_decision
+    if decision.get("intent") == "workflow" and not wf_enabled and route_mode != "workflow":
+        if route_mode == "commands":
+            return voice_router._decision("noop", reason="workflow disabled")
+        return voice_router._decision("dictate", text=str(transcript or "").strip(), reason="workflow disabled fallback")
     return decision
 
 
@@ -1007,7 +1063,29 @@ class VoiceWorker:
                 self.state["target"] = prev["target"]
             if _is_pending_confirm_active(prev.get("pending_confirm")):
                 self.state["pending_confirm"] = prev["pending_confirm"]
+            if isinstance(prev.get("workflow"), dict):
+                prev_wf = copy.deepcopy(prev["workflow"])
+                if prev_wf.get("status") in {"planning", "running"}:
+                    prev_wf["status"] = "failed"
+                    prev_wf["error"] = "Interrupted by worker restart"
+                elif prev_wf.get("status") == "confirming" and self.state.get("pending_confirm") is None:
+                    prev_wf["status"] = "cancelled"
+                    prev_wf["pending_step"] = None
+                    prev_wf["summary"] = "Confirmation expired"
+                elif prev_wf.get("status") == "awaiting_answer":
+                    age = time.time() - float(prev_wf.get("updated_at") or 0.0)
+                    if age > 300.0:
+                        prev_wf["status"] = "cancelled"
+                        prev_wf["question"] = ""
+                        prev_wf["question_options"] = []
+                        prev_wf["summary"] = "Question timed out"
+                self.state["workflow"] = prev_wf
 
+        self._state_lock = threading.RLock()
+        self._workflow_thread: Optional[threading.Thread] = None
+        self._workflow_cancel = threading.Event()
+        self._workflow_gen = 0
+        self._tts_queue: queue.Queue[str] = queue.Queue()
         self.whisper = LocalWhisperEngine()
         self.tts = KokoroTtsEngine()
         self.capturer: Optional[AudioCapturer] = None
@@ -1031,43 +1109,54 @@ class VoiceWorker:
                 self.cmd_offset = 0
 
     def _append_log(self, who: str, text: str, meta: str = "") -> None:
-        entry = make_log_entry(who, text, meta=meta)
-        log = list(self.state.get("log") or [])
-        log.append(entry)
-        self.state["log"] = log[-LOG_CAP:]
+        with self._state_lock:
+            entry = make_log_entry(who, text, meta=meta)
+            log = list(self.state.get("log") or [])
+            log.append(entry)
+            self.state["log"] = log[-LOG_CAP:]
 
     def _sync_state_fields(self) -> None:
         _sync_cfg_caps_to_state(self.state, self.cfg, self.caps)
         self.state["pid"] = os.getpid()
 
     def _expire_pending_confirm_if_needed(self) -> None:
-        pending = self.state.get("pending_confirm")
-        if pending is not None and not _is_pending_confirm_active(pending):
-            self.state["pending_confirm"] = None
-            self._append_log("INFO", "Confirmation timed out")
-            if self.state.get("phase") == "confirming":
-                self.set_phase("listening" if self.capturer is not None else "off", level=0)
-            else:
-                self.write_state(force=True)
+        with self._state_lock:
+            pending = self.state.get("pending_confirm")
+            if pending is not None and not _is_pending_confirm_active(pending):
+                was_wf = pending.get("intent") == "workflow_step"
+                self.state["pending_confirm"] = None
+                if was_wf and isinstance(self.state.get("workflow"), dict):
+                    wf = self.state["workflow"]
+                    if wf.get("status") == "confirming":
+                        wf["status"] = "cancelled"
+                        wf["pending_step"] = None
+                        wf["summary"] = "Confirmation timed out"
+                self._append_log("INFO", "Confirmation timed out")
+                if self.state.get("phase") == "confirming":
+                    self.set_phase("listening" if self.capturer is not None else "off", level=0)
+                else:
+                    self.write_state(force=True)
 
     def write_state(self, force: bool = True) -> None:
-        now = time.time()
-        if not force and (now - self._last_beat_write) < BEAT_INTERVAL_SEC:
-            return
-        self._sync_state_fields()
-        self.state["beat"] = now
-        _atomic_write_json(STATE_PATH, self.state)
-        self._last_beat_write = now
+        with self._state_lock:
+            now = time.time()
+            if not force and (now - self._last_beat_write) < BEAT_INTERVAL_SEC:
+                return
+            self._sync_state_fields()
+            self.state["beat"] = now
+            _atomic_write_json(STATE_PATH, self.state)
+            self._last_beat_write = now
 
     def set_phase(self, phase: str, *, level: Optional[int] = None, error: Optional[str] = None) -> None:
-        self.state["phase"] = phase if phase in VALID_PHASES else "off"
-        if level is not None:
-            self.state["level"] = max(0, min(100, int(level)))
-        if error is not None:
-            self.state["error"] = error
-        elif phase != "error":
-            self.state["error"] = ""
-        self.write_state(force=True)
+        with self._state_lock:
+            self.state["phase"] = phase if phase in VALID_PHASES else "off"
+            if level is not None:
+                self.state["level"] = max(0, min(100, int(level)))
+            if error is not None:
+                self.state["error"] = error
+            elif phase != "error":
+                self.state["error"] = ""
+            self.write_state(force=True)
 
     def _refresh_caps_if_due(self) -> None:
         now = time.time()
@@ -1135,7 +1224,7 @@ class VoiceWorker:
         self._reset_utterance_buffers()
         if process_pending and len(pcm) >= SAMPLE_RATE * BYTES_PER_SAMPLE * 0.2 and (had_speech or len(pcm) >= SAMPLE_RATE):
             self._process_audio_utterance(pcm)
-        if self.state["phase"] not in {"error", "confirming"}:
+        if self.state["phase"] not in {"error", "confirming", "planning", "executing", "awaiting_answer"}:
             self.set_phase("off", level=0)
 
     def _process_audio_utterance(self, pcm_bytes: bytes) -> None:
@@ -1170,6 +1259,8 @@ class VoiceWorker:
                 self._append_log("YOU", transcript, meta=target_info.get("label", ""))
                 if self._handle_pending_confirm_utterance(transcript, ctx, target_info):
                     return
+                if self._handle_awaiting_workflow_answer(transcript, ctx, target_info):
+                    return
                 self.set_phase("routing", level=0)
                 decision = route_transcript(transcript, ctx, self.cfg["route_mode"], cfg=self.cfg)
                 self._finish_decision(decision, ctx, target_info)
@@ -1183,6 +1274,8 @@ class VoiceWorker:
             self.state["last_transcript"] = transcript
             self._append_log("YOU", transcript, meta=target_info.get("label", ""))
             if self._handle_pending_confirm_utterance(transcript, ctx, target_info):
+                return
+            if self._handle_awaiting_workflow_answer(transcript, ctx, target_info):
                 return
             self._finish_decision(decision, ctx, target_info)
         except Exception as exc:
@@ -1234,12 +1327,24 @@ class VoiceWorker:
         )
         if reply == "confirm":
             self.state["pending_confirm"] = None
+            if pending.get("intent") == "workflow_step":
+                wf = self.state.get("workflow")
+                if isinstance(wf, dict) and wf.get("status") == "confirming":
+                    self._start_workflow_thread(wf, ctx, target_info, approved_pending_step=True)
+                else:
+                    self.set_phase("listening" if self.capturer is not None else "off", level=0)
+                return True
             ok = self._execute_decision_now(_decision_from_pending(pending), ctx, target_info)
             if ok and self.state["phase"] != "error":
                 self.set_phase("listening" if self.capturer is not None else "off", level=0)
             return True
         if reply == "cancel":
             self.state["pending_confirm"] = None
+            if pending.get("intent") == "workflow_step" and isinstance(self.state.get("workflow"), dict):
+                wf = self.state["workflow"]
+                wf["status"] = "cancelled"
+                wf["pending_step"] = None
+                wf["summary"] = f"Cancelled {pending.get('summary') or 'workflow step'}"
             self._append_log("INFO", "Cancelled", meta=str(pending.get("summary") or ""))
             self.set_phase("listening" if self.capturer is not None else "off", level=0)
             if self.cfg["tts_enabled"] and self.tts.available():
@@ -1251,12 +1356,202 @@ class VoiceWorker:
         self.set_phase("confirming", level=0)
         return True
 
+    def _abort_workflow(self, reason: str = "Workflow cancelled") -> None:
+        self._workflow_cancel.set()
+        with self._state_lock:
+            self._workflow_gen += 1
+            wf = self.state.get("workflow")
+            if isinstance(wf, dict) and voice_workflow.is_workflow_active(wf):
+                wf = copy.deepcopy(wf)
+                wf["status"] = "cancelled"
+                wf["pending_step"] = None
+                wf["question"] = ""
+                wf["question_options"] = []
+                wf["summary"] = reason
+                wf["updated_at"] = time.time()
+                self.state["workflow"] = wf
+            pending = self.state.get("pending_confirm")
+            if isinstance(pending, dict) and pending.get("intent") == "workflow_step":
+                self.state["pending_confirm"] = None
+            self._append_log("INFO", reason)
+            if self.state.get("phase") in {"planning", "executing", "confirming", "awaiting_answer"}:
+                self.set_phase("listening" if self.capturer is not None else "off", level=0)
+            else:
+                self.write_state(force=True)
+
+    def _drain_tts_queue(self) -> None:
+        while True:
+            try:
+                phrase = self._tts_queue.get_nowait()
+            except queue.Empty:
+                break
+            if not phrase or not self.cfg.get("tts_enabled") or not self.tts.available():
+                continue
+            self._speak(phrase)
+            with self._state_lock:
+                cur_wf = self.state.get("workflow")
+                cur_st = str(cur_wf.get("status") or "") if isinstance(cur_wf, dict) else ""
+                if cur_st == "confirming" and _is_pending_confirm_active(self.state.get("pending_confirm")):
+                    self.set_phase("confirming", level=0)
+                elif cur_st == "awaiting_answer":
+                    self.set_phase("awaiting_answer", level=0)
+                elif self.state.get("phase") == "speaking":
+                    self.set_phase("listening" if self.capturer is not None else "off", level=0)
+
+    def _handle_awaiting_workflow_answer(
+        self,
+        transcript: str,
+        ctx: dict[str, Any],
+        target_info: dict[str, str],
+    ) -> bool:
+        wf = self.state.get("workflow")
+        if not isinstance(wf, dict) or wf.get("status") != "awaiting_answer":
+            return False
+        norm = voice_router._normalize_text(transcript)
+        if norm in {"cancel", "abort", "stop", "cancel workflow", "abort workflow", "stop workflow", "never mind"}:
+            self._abort_workflow("Workflow cancelled")
+            return True
+        wf_copy = copy.deepcopy(wf)
+        answers = list(wf_copy.get("user_answers") or [])
+        answers.append({"question": str(wf_copy.get("question") or ""), "answer": transcript.strip()})
+        wf_copy["user_answers"] = answers
+        wf_copy["question"] = ""
+        wf_copy["question_options"] = []
+        self._start_workflow_thread(wf_copy, ctx, target_info, approved_pending_step=False)
+        return True
+
+    def _on_workflow_update(self, gen: int, wf_state: dict[str, Any]) -> None:
+        with self._state_lock:
+            if gen != self._workflow_gen:
+                return
+            self.state["workflow"] = copy.deepcopy(wf_state)
+            st = str(wf_state.get("status") or "")
+            if st == "planning":
+                self.state["phase"] = "planning"
+                self.state["error"] = ""
+            elif st == "running":
+                self.state["phase"] = "executing"
+                self.state["error"] = ""
+            elif st == "confirming":
+                self.state["phase"] = "confirming"
+                self.state["error"] = ""
+            elif st == "awaiting_answer":
+                self.state["phase"] = "awaiting_answer"
+                self.state["error"] = ""
+            self.write_state(force=True)
+
+    def _start_workflow_thread(
+        self,
+        wf: dict[str, Any],
+        ctx: dict[str, Any],
+        target_info: dict[str, str],
+        *,
+        approved_pending_step: bool = False,
+    ) -> None:
+        if self._workflow_thread is not None and self._workflow_thread.is_alive():
+            self._workflow_cancel.set()
+            if threading.current_thread() is not self._workflow_thread:
+                self._workflow_thread.join(timeout=1.5)
+        cancel_ev = threading.Event()
+        self._workflow_cancel = cancel_ev
+        cfg_snapshot = dict(self.cfg)
+        wf_local = copy.deepcopy(wf)
+        with self._state_lock:
+            self._workflow_gen += 1
+            gen = self._workflow_gen
+            self.state["pending_confirm"] = None
+            self.state["workflow"] = copy.deepcopy(wf_local)
+            self.state["phase"] = "executing" if approved_pending_step else "planning"
+            self.state["error"] = ""
+            self.write_state(force=True)
+
+        def _worker() -> None:
+            try:
+                result_wf = voice_workflow.run_workflow_loop(
+                    wf_local,
+                    cfg=cfg_snapshot,
+                    initial_context=ctx,
+                    target_info=target_info,
+                    collect_context_fn=collect_context,
+                    on_update=lambda cur: self._on_workflow_update(gen, cur),
+                    cancel_event=cancel_ev,
+                    approved_pending_step=approved_pending_step,
+                )
+            except Exception as exc:
+                wf_local["status"] = "failed"
+                wf_local["error"] = str(exc)
+                wf_local["summary"] = str(exc)
+                result_wf = wf_local
+
+            if cancel_ev.is_set() and result_wf.get("status") != "cancelled":
+                result_wf["status"] = "cancelled"
+                result_wf["summary"] = "Workflow cancelled"
+
+            tts_to_speak = ""
+            with self._state_lock:
+                if gen != self._workflow_gen:
+                    return
+                snap = copy.deepcopy(result_wf)
+                self.state["workflow"] = snap
+                st = str(snap.get("status") or "")
+                meta = str(snap.get("provider") or target_info.get("label") or "")
+                if st == "confirming":
+                    pending = _build_workflow_pending_confirm(snap)
+                    self.state["pending_confirm"] = pending
+                    prompt = f"Confirm {pending['summary']}?"
+                    self._append_log("CONFIRM", prompt, meta=meta)
+                    self.set_phase("confirming", level=0)
+                    tts_to_speak = prompt
+                elif st == "awaiting_answer":
+                    q = str(snap.get("question") or "Clarification needed")
+                    self._append_log("WORKFLOW", f"Question: {q}", meta=meta)
+                    self.set_phase("awaiting_answer", level=0)
+                    tts_to_speak = str(snap.get("tts") or q)
+                elif st == "completed":
+                    if isinstance(self.state.get("pending_confirm"), dict) and self.state["pending_confirm"].get("intent") == "workflow_step":
+                        self.state["pending_confirm"] = None
+                    summary = str(snap.get("summary") or "Workflow completed")
+                    self._append_log("WORKFLOW", summary, meta=meta)
+                    self.set_phase("listening" if self.capturer is not None else "off", level=0)
+                    tts_to_speak = str(snap.get("tts") or summary)
+                elif st == "cancelled":
+                    if isinstance(self.state.get("pending_confirm"), dict) and self.state["pending_confirm"].get("intent") == "workflow_step":
+                        self.state["pending_confirm"] = None
+                    self._append_log("INFO", str(snap.get("summary") or "Workflow cancelled"), meta=meta)
+                    self.set_phase("listening" if self.capturer is not None else "off", level=0)
+                else:
+                    if isinstance(self.state.get("pending_confirm"), dict) and self.state["pending_confirm"].get("intent") == "workflow_step":
+                        self.state["pending_confirm"] = None
+                    err = str(snap.get("error") or snap.get("summary") or "Workflow failed")
+                    self._append_log("ERR", err, meta=meta)
+                    self.set_phase("error", level=0, error=err)
+
+            if tts_to_speak:
+                self._tts_queue.put(tts_to_speak)
+
+        t = threading.Thread(target=_worker, name="herdr-voice-workflow", daemon=True)
+        self._workflow_thread = t
+        t.start()
+
     def _finish_decision(
         self,
         decision: dict[str, Any],
         ctx: dict[str, Any],
         target_info: dict[str, str],
     ) -> bool:
+        if decision.get("intent") == "workflow":
+            goal = str(decision.get("text") or self.state.get("last_transcript") or "").strip()
+            if not goal:
+                self._append_log("INFO", "Empty workflow goal skipped")
+                return True
+            wf = voice_workflow.create_workflow_state(
+                goal,
+                target_info=target_info,
+                max_steps=int(self.cfg.get("workflow_max_steps", voice_workflow.DEFAULT_MAX_STEPS)),
+            )
+            self._append_log("WORKFLOW", f"Starting workflow: {goal}", meta=target_info.get("label", ""))
+            self._start_workflow_thread(wf, ctx, target_info, approved_pending_step=False)
+            return True
         if _should_confirm_decision(decision, self.cfg):
             pending = _build_pending_confirm(
                 decision,
@@ -1409,12 +1704,36 @@ class VoiceWorker:
             self.state["target"] = target_info
             self.state["last_transcript"] = phrase
             self._append_log("YOU", phrase, meta=target_info.get("label", ""))
+            if self._handle_awaiting_workflow_answer(phrase, ctx, target_info):
+                return
+            with self._state_lock:
+                if self.state.get("pending_confirm") is not None:
+                    self.state["pending_confirm"] = None
             self.set_phase("routing", level=0)
             decision = route_transcript(phrase, ctx, route_mode, cfg=self.cfg)
             prev_phase = "listening" if self.capturer is not None else "off"
             self._finish_decision(decision, ctx, target_info)
-            if self.state["phase"] not in {"error", "confirming"}:
+            if self.state["phase"] not in {"error", "confirming", "planning", "executing", "awaiting_answer"}:
                 self.set_phase(prev_phase, level=0)
+        elif action == "answer_workflow":
+            ans = str(payload.get("answer") or payload.get("text") or "").strip()
+            if not ans:
+                return
+            ctx = collect_context()
+            target_info = resolve_target_info(self.pinned_target, self.cfg, ctx)
+            self.state["target"] = target_info
+            self.state["last_transcript"] = ans
+            self._append_log("YOU", ans, meta="workflow answer")
+            self._handle_awaiting_workflow_answer(ans, ctx, target_info)
+        elif action == "abort_workflow":
+            self._abort_workflow("Workflow cancelled")
+        elif action == "clear_workflow":
+            with self._state_lock:
+                wf = self.state.get("workflow")
+                if isinstance(wf, dict) and not voice_workflow.is_workflow_active(wf):
+                    self._workflow_gen += 1
+                    self.state["workflow"] = None
+                    self.write_state(force=True)
         elif action == "confirm":
             self._expire_pending_confirm_if_needed()
             pending = self.state.get("pending_confirm")
@@ -1428,6 +1747,13 @@ class VoiceWorker:
             self.state["pending_confirm"] = None
             ctx = collect_context()
             target_info = resolve_target_info(self.pinned_target, self.cfg, ctx)
+            if pending.get("intent") == "workflow_step":
+                wf = self.state.get("workflow")
+                if isinstance(wf, dict) and wf.get("status") == "confirming":
+                    self._start_workflow_thread(wf, ctx, target_info, approved_pending_step=True)
+                else:
+                    self.set_phase("listening" if self.capturer is not None else "off", level=0)
+                return
             ok = self._execute_decision_now(_decision_from_pending(pending), ctx, target_info)
             if ok and self.state["phase"] != "error":
                 self.set_phase("listening" if self.capturer is not None else "off", level=0)
@@ -1437,7 +1763,14 @@ class VoiceWorker:
             if req_id and isinstance(pending, dict) and pending.get("id") != req_id:
                 return
             summary = pending.get("summary", "") if isinstance(pending, dict) else ""
+            was_wf = isinstance(pending, dict) and pending.get("intent") == "workflow_step"
             self.state["pending_confirm"] = None
+            if was_wf and isinstance(self.state.get("workflow"), dict):
+                wf = self.state["workflow"]
+                wf["status"] = "cancelled"
+                wf["pending_step"] = None
+                wf["summary"] = f"Cancelled {summary or 'workflow step'}"
+                wf["updated_at"] = time.time()
             self._append_log("INFO", "Cancelled", meta=str(summary))
             self.set_phase("listening" if self.capturer is not None else "off", level=0)
             if self.cfg["tts_enabled"] and self.tts.available():
@@ -1445,6 +1778,7 @@ class VoiceWorker:
                 if self.state["phase"] != "error":
                     self.set_phase("listening" if self.capturer is not None else "off", level=0)
         elif action == "quit":
+            self._workflow_cancel.set()
             self._stop_capture(process_pending=False)
             self.running = False
 
@@ -1523,7 +1857,7 @@ class VoiceWorker:
                         self.running
                         and self.capturer is not None
                         and self.cfg["capture_mode"] == "vad"
-                        and self.state["phase"] not in {"error", "confirming"}
+                        and self.state["phase"] not in {"error", "confirming", "planning", "executing", "awaiting_answer"}
                     ):
                         self.set_phase("listening", level=0)
 
@@ -1542,7 +1876,9 @@ class VoiceWorker:
             signal.signal(signal.SIGINT, _handle_sig)
             signal.signal(signal.SIGTERM, _handle_sig)
 
-            self.set_phase("off", level=0)
+            init_wf = self.state.get("workflow")
+            init_phase = "awaiting_answer" if isinstance(init_wf, dict) and init_wf.get("status") == "awaiting_answer" else "off"
+            self.set_phase(init_phase, level=0)
             while self.running:
                 self._refresh_caps_if_due()
                 self._expire_pending_confirm_if_needed()
@@ -1552,6 +1888,7 @@ class VoiceWorker:
                         break
                 if not self.running:
                     break
+                self._drain_tts_queue()
                 self._step_audio()
                 self.write_state(force=False)
             return 0
@@ -1583,6 +1920,112 @@ def handle_status() -> int:
     return 0
 
 
+def _run_workflow_oneshot(
+    wf: dict[str, Any],
+    *,
+    st: dict[str, Any],
+    cfg: dict[str, Any],
+    ctx: dict[str, Any],
+    target_info: dict[str, str],
+    approved_pending_step: bool = False,
+) -> dict[str, Any]:
+    log = list(st.get("log") or [])
+
+    def _persist(cur_wf: dict[str, Any]) -> None:
+        st["workflow"] = cur_wf
+        wf_st = str(cur_wf.get("status") or "")
+        if wf_st == "planning":
+            st["phase"] = "planning"
+        elif wf_st == "running":
+            st["phase"] = "executing"
+        elif wf_st == "confirming":
+            st["phase"] = "confirming"
+        elif wf_st == "awaiting_answer":
+            st["phase"] = "awaiting_answer"
+        st["log"] = log[-LOG_CAP:]
+        _atomic_write_json(STATE_PATH, st)
+
+    result_wf = voice_workflow.run_workflow_loop(
+        wf,
+        cfg=cfg,
+        initial_context=ctx,
+        target_info=target_info,
+        collect_context_fn=collect_context,
+        on_update=_persist,
+        approved_pending_step=approved_pending_step,
+    )
+    st["workflow"] = result_wf
+    wf_st = str(result_wf.get("status") or "")
+    meta = str(result_wf.get("provider") or target_info.get("label") or "")
+
+    if wf_st == "confirming":
+        pending = _build_workflow_pending_confirm(result_wf)
+        prompt = f"Confirm {pending['summary']}?"
+        st["pending_confirm"] = pending
+        st["phase"] = "confirming"
+        st["error"] = ""
+        log.append(make_log_entry("CONFIRM", prompt, meta=meta))
+        st["log"] = log[-LOG_CAP:]
+        _atomic_write_json(STATE_PATH, st)
+        _speak_oneshot(prompt, cfg)
+        return {
+            "ok": True,
+            "needs_confirm": True,
+            "pending_confirm": pending,
+            "workflow": result_wf,
+            "summary": prompt,
+            "target": target_info,
+        }
+
+    if wf_st == "awaiting_answer":
+        question = str(result_wf.get("question") or "Clarification needed")
+        st["pending_confirm"] = None
+        st["phase"] = "awaiting_answer"
+        st["error"] = ""
+        log.append(make_log_entry("WORKFLOW", f"Question: {question}", meta=meta))
+        st["log"] = log[-LOG_CAP:]
+        _atomic_write_json(STATE_PATH, st)
+        _speak_oneshot(str(result_wf.get("tts") or question), cfg)
+        return {
+            "ok": True,
+            "awaiting_answer": True,
+            "question": question,
+            "workflow": result_wf,
+            "summary": question,
+            "target": target_info,
+        }
+
+    if wf_st == "completed":
+        summary = str(result_wf.get("summary") or "Workflow completed")
+        st["pending_confirm"] = None
+        st["phase"] = "off"
+        st["error"] = ""
+        log.append(make_log_entry("WORKFLOW", summary, meta=meta))
+        st["log"] = log[-LOG_CAP:]
+        _atomic_write_json(STATE_PATH, st)
+        _speak_oneshot(str(result_wf.get("tts") or summary), cfg)
+        return {
+            "ok": True,
+            "workflow": result_wf,
+            "summary": summary,
+            "target": target_info,
+        }
+
+    err = str(result_wf.get("error") or result_wf.get("summary") or "Workflow failed")
+    st["pending_confirm"] = None
+    st["phase"] = "error" if wf_st == "failed" else "off"
+    st["error"] = err if wf_st == "failed" else ""
+    log.append(make_log_entry("ERR" if wf_st == "failed" else "INFO", err, meta=meta))
+    st["log"] = log[-LOG_CAP:]
+    _atomic_write_json(STATE_PATH, st)
+    return {
+        "ok": wf_st != "failed",
+        "workflow": result_wf,
+        "summary": err,
+        "target": target_info,
+    }
+
+
 def run_text_oneshot(
     phrase: str,
     *,
@@ -1595,7 +2038,6 @@ def run_text_oneshot(
     ctx = collect_context()
     mode = str(route_mode or cfg["route_mode"])
     target_info = resolve_target_info(target, cfg, ctx)
-    decision = route_transcript(phrase, ctx, mode, cfg=cfg)
 
     st = _read_json_file(STATE_PATH) or default_state(cfg, caps)
     _sync_cfg_caps_to_state(st, cfg, caps)
@@ -1605,6 +2047,44 @@ def run_text_oneshot(
         st["pending_confirm"] = None
     log = list(st.get("log") or [])
     log.append(make_log_entry("YOU", phrase, meta=target_info.get("label", "")))
+    st["log"] = log[-LOG_CAP:]
+
+    existing_wf = st.get("workflow")
+    if isinstance(existing_wf, dict) and existing_wf.get("status") == "awaiting_answer":
+        norm = voice_router._normalize_text(phrase)
+        if norm in {"cancel", "abort", "stop", "cancel workflow", "abort workflow", "stop workflow", "never mind"}:
+            existing_wf["status"] = "cancelled"
+            existing_wf["question"] = ""
+            existing_wf["question_options"] = []
+            existing_wf["summary"] = "Workflow cancelled"
+            st["phase"] = "off"
+            st["error"] = ""
+            log.append(make_log_entry("INFO", "Workflow cancelled"))
+            st["log"] = log[-LOG_CAP:]
+            _atomic_write_json(STATE_PATH, st)
+            return {"ok": True, "workflow": existing_wf, "summary": "Workflow cancelled", "target": target_info}
+        answers = list(existing_wf.get("user_answers") or [])
+        answers.append({"question": str(existing_wf.get("question") or ""), "answer": phrase.strip()})
+        existing_wf["user_answers"] = answers
+        existing_wf["question"] = ""
+        existing_wf["question_options"] = []
+        return _run_workflow_oneshot(existing_wf, st=st, cfg=cfg, ctx=ctx, target_info=target_info)
+
+    decision = route_transcript(phrase, ctx, mode, cfg=cfg)
+    st["pending_confirm"] = None
+
+    if decision.get("intent") == "workflow":
+        goal = str(decision.get("text") or phrase).strip()
+        wf = voice_workflow.create_workflow_state(
+            goal,
+            target_info=target_info,
+            max_steps=int(cfg.get("workflow_max_steps", voice_workflow.DEFAULT_MAX_STEPS)),
+        )
+        log.append(make_log_entry("WORKFLOW", f"Starting workflow: {goal}", meta=target_info.get("label", "")))
+        st["log"] = log[-LOG_CAP:]
+        res = _run_workflow_oneshot(wf, st=st, cfg=cfg, ctx=ctx, target_info=target_info)
+        res["decision"] = decision
+        return res
 
     if _should_confirm_decision(decision, cfg):
         pending = _build_pending_confirm(decision, target_info, transcript=phrase)
@@ -1712,6 +2192,23 @@ def handle_ctl(action: str, payload_raw: Optional[str]) -> int:
         st["pending_confirm"] = None
         ctx = collect_context()
         target_info = resolve_target_info(None, cfg, ctx)
+        if pending.get("intent") == "workflow_step":
+            wf = st.get("workflow")
+            if not isinstance(wf, dict) or wf.get("status") != "confirming":
+                st["phase"] = "off"
+                _atomic_write_json(STATE_PATH, st)
+                print(json.dumps({"ok": False, "summary": "No paused workflow step"}, indent=2))
+                return 1
+            res = _run_workflow_oneshot(
+                wf,
+                st=st,
+                cfg=cfg,
+                ctx=ctx,
+                target_info=target_info,
+                approved_pending_step=True,
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
         decision = _decision_from_pending(pending)
         ok, summary, tts_phrase = execute_decision(decision, ctx, target_info)
         if not ok:
@@ -1740,7 +2237,14 @@ def handle_ctl(action: str, payload_raw: Optional[str]) -> int:
             print(json.dumps({"ok": False, "summary": "Confirmation ID mismatch"}, indent=2))
             return 1
         summary = pending.get("summary", "") if isinstance(pending, dict) else ""
+        was_wf = isinstance(pending, dict) and pending.get("intent") == "workflow_step"
         st["pending_confirm"] = None
+        if was_wf and isinstance(st.get("workflow"), dict):
+            wf = st["workflow"]
+            wf["status"] = "cancelled"
+            wf["pending_step"] = None
+            wf["summary"] = f"Cancelled {summary or 'workflow step'}"
+            wf["updated_at"] = time.time()
         st["phase"] = "off"
         st["error"] = ""
         log = list(st.get("log") or [])
@@ -1751,6 +2255,56 @@ def handle_ctl(action: str, payload_raw: Optional[str]) -> int:
         print(json.dumps({"ok": True, "summary": "Cancelled"}, indent=2))
         return 0
 
+    if act == "answer_workflow" and not is_worker_lock_held():
+        ans = str(payload.get("answer") or payload.get("text") or "").strip()
+        if not ans:
+            print("Missing answer in answer_workflow payload", file=sys.stderr)
+            return 2
+        st = _read_json_file(STATE_PATH) or {}
+        existing_wf = st.get("workflow")
+        if not isinstance(existing_wf, dict) or existing_wf.get("status") != "awaiting_answer":
+            print(json.dumps({"ok": False, "summary": "No workflow awaiting answer"}, indent=2))
+            return 1
+        res = run_text_oneshot(ans)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if act == "abort_workflow" and not is_worker_lock_held():
+        cfg = load_config()
+        caps = detect_capabilities()
+        st = _read_json_file(STATE_PATH) or default_state(cfg, caps)
+        _sync_cfg_caps_to_state(st, cfg, caps)
+        wf = st.get("workflow")
+        if isinstance(wf, dict) and voice_workflow.is_workflow_active(wf):
+            wf["status"] = "cancelled"
+            wf["pending_step"] = None
+            wf["question"] = ""
+            wf["question_options"] = []
+            wf["summary"] = "Workflow cancelled"
+            wf["updated_at"] = time.time()
+        if isinstance(st.get("pending_confirm"), dict) and st["pending_confirm"].get("intent") == "workflow_step":
+            st["pending_confirm"] = None
+        st["phase"] = "off"
+        st["error"] = ""
+        log = list(st.get("log") or [])
+        log.append(make_log_entry("INFO", "Workflow cancelled"))
+        st["log"] = log[-LOG_CAP:]
+        _atomic_write_json(STATE_PATH, st)
+        print(json.dumps({"ok": True, "summary": "Workflow cancelled"}, indent=2))
+        return 0
+
+    if act == "clear_workflow" and not is_worker_lock_held():
+        cfg = load_config()
+        caps = detect_capabilities()
+        st = _read_json_file(STATE_PATH) or default_state(cfg, caps)
+        _sync_cfg_caps_to_state(st, cfg, caps)
+        wf = st.get("workflow")
+        if isinstance(wf, dict) and not voice_workflow.is_workflow_active(wf):
+            st["workflow"] = None
+            _atomic_write_json(STATE_PATH, st)
+        print(json.dumps({"ok": True, "summary": "Cleared"}, indent=2))
+        return 0
+
     with open(COMMANDS_PATH, "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"action": act, "payload": payload, "at": time.time()}) + "\n")
     return 0
@@ -1759,11 +2313,15 @@ def handle_ctl(action: str, payload_raw: Optional[str]) -> int:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Herdr Voice Control background worker & CLI")
     parser.add_argument("--status", action="store_true", help="Print current state.json and capabilities JSON")
-    parser.add_argument("--ctl", metavar="ACTION", help="Send control command (start/ptt_start/stop/ptt_stop/toggle/skip/run_text/set_config/confirm/cancel/quit)")
+    parser.add_argument(
+        "--ctl",
+        metavar="ACTION",
+        help="Send control command (start/ptt_start/stop/ptt_stop/toggle/skip/run_text/set_config/confirm/cancel/answer_workflow/abort_workflow/clear_workflow/quit)",
+    )
     parser.add_argument("--payload", metavar="JSON", help="Optional JSON payload for --ctl")
     parser.add_argument("--run-text", metavar="PHRASE", help="One-shot route and execute a typed phrase")
     parser.add_argument("--target", metavar="TERMINAL", help="Optional target terminal override for --run-text")
-    parser.add_argument("--route-mode", metavar="MODE", choices=["auto", "commands", "dictate"], help="Optional route mode override for --run-text")
+    parser.add_argument("--route-mode", metavar="MODE", choices=["auto", "commands", "dictate", "workflow"], help="Optional route mode override for --run-text")
     return parser
 
 

@@ -752,3 +752,121 @@ test("keyboard shortcuts handle j toggle and y/enter/n/escape while pending_conf
   view.onKey({ key: "Escape" }, cx);
   assert.deepEqual(sink.closeOverlays, ["ov-voice"]);
 });
+
+test("renders Workflow route mode, live stepper, question options, workflow confirm, and abort controls", async () => {
+  const nowSec = Date.now() / 1000;
+  const { view, cx, sink, settle } = await boot({
+    config: {
+      backend: "local",
+      capture_mode: "ptt",
+      route_mode: "workflow",
+      tts_enabled: false,
+      jev_enabled: true,
+      confirm_destructive: true,
+    },
+    state: {
+      phase: "AWAITING_ANSWER",
+      beat: nowSec,
+      typesafe_key_present: true,
+      flash_key_present: true,
+      pending_confirm: null,
+      workflow: {
+        id: "wf_abc123",
+        goal: "fix failing CI and spawn a factory",
+        status: "awaiting_answer",
+        step_index: 1,
+        max_steps: 8,
+        provider: "opencode-go/deepseek-v4.1-flash",
+        question: "Which repository should I spawn the factory in?",
+        question_options: ["dotfiles", "kube-lvl47"],
+        steps: [
+          {
+            index: 1,
+            action: "observe.factory",
+            summary: "observe factory",
+            status: "done",
+            jev: { gate: "auto_safe" },
+            output: "2 active lanes, 1 failing release",
+          },
+        ],
+      },
+      log: [],
+    },
+    onExec: async (_cmd, args, _opts, f) => {
+      if (args[1] === "--ctl" && args[2] === "set_config") {
+        const patch = JSON.parse(args[4]);
+        const cur = JSON.parse(f[CONFIG_PATH]);
+        f[CONFIG_PATH] = JSON.stringify({ ...cur, ...patch });
+      }
+      return { code: 0, stdout: "ok", stderr: "" };
+    },
+  });
+
+  let root = view.render(cx)[ELEMENT];
+  assert.ok(findById(root, "vc-route-workflow"));
+  assert.ok(findById(root, "vc-workflow-panel"));
+  assert.ok(findById(root, "vc-workflow-step-1"));
+  assert.ok(findById(root, "vc-workflow-question"));
+  assert.ok(findById(root, "vc-workflow-abort"));
+
+  const renderedText = text(root);
+  assert.match(renderedText, /fix failing CI and spawn a factory/);
+  assert.match(renderedText, /opencode-go\/deepseek-v4\.1-flash/);
+  assert.match(renderedText, /Which repository should I spawn the factory in\?/);
+
+  // Clicking quick option dispatches answer_workflow
+  findById(root, "vc-workflow-opt-0").handlers.on_click({}, cx);
+  await settle();
+  assert.ok(
+    sink.execs.some(
+      (e) => e.args[1] === "--ctl" && e.args[2] === "answer_workflow" && e.args[4] === '{"answer":"dotfiles"}',
+    ),
+  );
+
+  // Typing into input while awaiting_answer also dispatches answer_workflow
+  view.inputState.set_value("kube-lvl47");
+  view.submitTypedCommand(cx);
+  await settle();
+  assert.ok(
+    sink.execs.some(
+      (e) => e.args[1] === "--ctl" && e.args[2] === "answer_workflow" && e.args[4] === '{"answer":"kube-lvl47"}',
+    ),
+  );
+
+  // 'a' shortcut aborts active workflow
+  view.onKey({ key: "a" }, cx);
+  await settle();
+  assert.ok(sink.execs.some((e) => e.args[1] === "--ctl" && e.args[2] === "abort_workflow"));
+
+  // 'w' shortcut toggles workflow <-> auto route mode
+  view.onKey({ key: "w" }, cx);
+  await settle();
+  assert.equal(view.routeMode(), "auto");
+  assert.ok(sink.execs.some((e) => e.args[2] === "set_config" && e.args[4] === '{"route_mode":"auto"}'));
+
+  // Workflow step confirmation banner shows workflow-specific label
+  view.state = {
+    ...view.state,
+    phase: "CONFIRMING",
+    pending_confirm: {
+      id: "pc-wf-1",
+      intent: "workflow_step",
+      summary: "decide alert-9 option 1",
+      transcript: "approve alert-9",
+      reason: "requires operator confirmation",
+    },
+    workflow: {
+      ...view.state.workflow,
+      status: "completed",
+      question: "",
+      question_options: [],
+      summary: "Completed all stages",
+    },
+  };
+  root = view.render(cx)[ELEMENT];
+  assert.match(text(findById(root, "vc-confirm-banner")), /Confirm workflow step: decide alert-9 option 1/);
+  assert.ok(findById(root, "vc-workflow-clear"));
+  findById(root, "vc-workflow-clear").handlers.on_click({}, cx);
+  await settle();
+  assert.ok(sink.execs.some((e) => e.args[1] === "--ctl" && e.args[2] === "clear_workflow"));
+});

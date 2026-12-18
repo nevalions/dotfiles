@@ -23,8 +23,30 @@ const BEAT_STALE_MS = 5000;
 const FLASH_MS = 8000;
 const LOG_LIMIT = 120;
 
-const PHASES = new Set(["OFF", "LISTENING", "HEARING", "TRANSCRIBING", "ROUTING", "CONFIRMING", "EXECUTING", "SPEAKING", "ERROR"]);
-const ACTIVE_PHASES = new Set(["LISTENING", "HEARING", "TRANSCRIBING", "ROUTING", "CONFIRMING", "EXECUTING", "SPEAKING"]);
+const PHASES = new Set([
+  "OFF",
+  "LISTENING",
+  "HEARING",
+  "TRANSCRIBING",
+  "ROUTING",
+  "PLANNING",
+  "CONFIRMING",
+  "AWAITING_ANSWER",
+  "EXECUTING",
+  "SPEAKING",
+  "ERROR",
+]);
+const ACTIVE_PHASES = new Set([
+  "LISTENING",
+  "HEARING",
+  "TRANSCRIBING",
+  "ROUTING",
+  "PLANNING",
+  "CONFIRMING",
+  "AWAITING_ANSWER",
+  "EXECUTING",
+  "SPEAKING",
+]);
 
 const KEY_HINTS = [
   ["Space", "Start/Stop"],
@@ -129,8 +151,10 @@ export function phaseTone(phase, c, t) {
     case "TRANSCRIBING":
       return c.warn;
     case "ROUTING":
+    case "PLANNING":
       return c.violet;
     case "CONFIRMING":
+    case "AWAITING_ANSWER":
       return c.warn;
     case "EXECUTING":
       return c.perm;
@@ -148,6 +172,7 @@ export function logKindTone(kind, c, t) {
   if (k === "YOU") return c.info;
   if (k === "CMD") return c.ok;
   if (k === "DICTATE") return c.violet;
+  if (k === "WORKFLOW") return c.perm;
   if (k === "TTS") return c.teal;
   if (k === "JEV") return c.teal;
   if (k === "CONFIRM") return c.warn;
@@ -431,7 +456,7 @@ export default class VoiceControl extends View {
 
   routeMode() {
     const v = String(this.effectiveSetting("route_mode", "auto")).toLowerCase();
-    if (v === "commands" || v === "dictate") return v;
+    if (v === "commands" || v === "dictate" || v === "workflow") return v;
     return "auto";
   }
 
@@ -455,6 +480,22 @@ export default class VoiceControl extends View {
     if (this.state && typeof this.state.typesafe_key_present === "boolean") return this.state.typesafe_key_present;
     if (this.config && typeof this.config.typesafe_key_present === "boolean") return this.config.typesafe_key_present;
     return null;
+  }
+
+  flashKeyPresent() {
+    if (this.state && typeof this.state.flash_key_present === "boolean") return this.state.flash_key_present;
+    if (this.config && typeof this.config.flash_key_present === "boolean") return this.config.flash_key_present;
+    return null;
+  }
+
+  workflow() {
+    const wf = this.state?.workflow;
+    return wf && typeof wf === "object" && !Array.isArray(wf) ? wf : null;
+  }
+
+  workflowActive() {
+    const st = String(this.workflow()?.status ?? "").toLowerCase();
+    return st === "planning" || st === "running" || st === "confirming" || st === "awaiting_answer";
   }
 
   pendingConfirm() {
@@ -767,12 +808,71 @@ export default class VoiceControl extends View {
     });
   }
 
+  abortWorkflow(cx) {
+    if (this.busy) return;
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.runCtl("abort_workflow", {}, cx);
+        if (res.ok) {
+          this.setFlash(true, "Aborted workflow");
+        }
+      } finally {
+        this.busy = false;
+        this.pollState(cx);
+        cx.notify();
+      }
+    });
+  }
+
+  clearWorkflow(cx) {
+    if (this.busy) return;
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.runCtl("clear_workflow", {}, cx);
+        if (res.ok && this.state && typeof this.state === "object") {
+          this.state = { ...this.state, workflow: null };
+        }
+      } finally {
+        this.busy = false;
+        this.pollState(cx);
+        cx.notify();
+      }
+    });
+  }
+
+  answerWorkflow(answer, cx) {
+    const text = String(answer ?? "").trim();
+    if (!text || this.busy) return;
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.runCtl("answer_workflow", { answer: text }, cx);
+        if (res.ok) {
+          this.setFlash(true, `Answered: ${clip(text, 48)}`);
+        }
+      } finally {
+        this.busy = false;
+        this.pollState(cx);
+        cx.notify();
+      }
+    });
+  }
+
   submitTypedCommand(cx) {
     const raw = this.inputState ? this.inputState.value() : this.inputText;
     const text = String(raw ?? "").trim();
     if (!text || this.busy) return;
     this.inputText = "";
     this.inputState?.set_value("");
+    if (String(this.workflow()?.status ?? "").toLowerCase() === "awaiting_answer") {
+      this.answerWorkflow(text, cx);
+      return;
+    }
     this.busy = true;
     cx.notify();
 
@@ -781,16 +881,23 @@ export default class VoiceControl extends View {
         const py = await this.resolvePython();
         const st = parseJsonSafe(await readTextFile(this.statePath()).catch(() => null)) ?? this.state;
         const alive = isWorkerAlive(st);
-        const args = alive
-          ? [
-              this.workerPath(),
-              "--ctl",
-              "run_text",
-              "--payload",
-              JSON.stringify({ text, target: this.targetPayload(), route_mode: this.routeMode() }),
-            ]
-          : [this.workerPath(), "--run-text", text];
-        const r = await exec(py, args, { cwd: home(), timeout: 30000 });
+        const route = this.routeMode();
+        const tgt = this.targetPayload();
+        let args;
+        if (alive) {
+          args = [
+            this.workerPath(),
+            "--ctl",
+            "run_text",
+            "--payload",
+            JSON.stringify({ text, target: tgt, route_mode: route }),
+          ];
+        } else {
+          args = [this.workerPath(), "--run-text", text];
+          if (route && route !== "auto") args.push("--route-mode", route);
+          if (tgt && tgt.terminal) args.push("--target", String(tgt.terminal));
+        }
+        const r = await exec(py, args, { cwd: home(), timeout: 45000 });
         if (r.code !== 0) {
           const msg = String(r.stderr || r.stdout || `run_text exited ${r.code}`).trim();
           this.error = msg;
@@ -857,6 +964,8 @@ export default class VoiceControl extends View {
     else if (key === "v") this.toggleCaptureMode(cx);
     else if (key === "t") this.toggleTts(cx);
     else if (key === "j") this.toggleJev(cx);
+    else if (key === "w") this.setRouteMode(this.routeMode() === "workflow" ? "auto" : "workflow", cx);
+    else if (key === "a" && this.workflowActive()) this.abortWorkflow(cx);
     else if (key === "s") this.skipTts(cx);
     else if (key === "escape") this.closeSelf();
     else return;
@@ -1047,6 +1156,15 @@ export default class VoiceControl extends View {
                   active: route === "dictate",
                   tone: c.violet,
                   onClick: (_e, cx2) => this.setRouteMode("dictate", cx2),
+                }),
+              )
+              .child(
+                segmentPill(t, "vc-route-workflow", "Workflow", {
+                  active: route === "workflow",
+                  tone: c.perm,
+                  badge: this.flashKeyPresent() === false ? "no key" : null,
+                  badgeTone: c.warn,
+                  onClick: (_e, cx2) => this.setRouteMode("workflow", cx2),
                 }),
               ),
           )
@@ -1296,13 +1414,225 @@ export default class VoiceControl extends View {
       );
   }
 
+  renderWorkflowPanel(t, c) {
+    const wf = this.workflow();
+    if (!wf) return null;
+    const status = String(wf.status ?? "planning").toLowerCase();
+    const active = this.workflowActive();
+    const statusTone =
+      status === "completed"
+        ? c.ok
+        : status === "failed"
+          ? c.alert
+          : status === "confirming" || status === "awaiting_answer"
+            ? c.warn
+            : status === "cancelled"
+              ? t.dim
+              : c.perm;
+    const steps = Array.isArray(wf.steps) ? wf.steps : [];
+    const maxSteps = Number(wf.max_steps) || 8;
+    const stepBadge =
+      status === "running" || status === "planning"
+        ? `${status.toUpperCase()} ${Math.max(1, Number(wf.step_index) || steps.length || 1)}/${maxSteps}`
+        : status.toUpperCase();
+    const visibleSteps = steps.slice(-6);
+    const question = String(wf.question ?? "").trim();
+    const options = Array.isArray(wf.question_options) ? wf.question_options : [];
+
+    return v_flex()
+      .id("vc-workflow-panel")
+      .flex_none()
+      .mx(16)
+      .mt(10)
+      .px(12)
+      .py(10)
+      .gap(8)
+      .rounded(9)
+      .bg(alpha(statusTone, 0.08))
+      .border_1()
+      .border_color(alpha(statusTone, 0.45))
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(pill(stepBadge, statusTone, { size: 10 }))
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .text_size(12)
+              .font_semibold()
+              .text_color(t.foreground)
+              .truncate()
+              .child(clip(wf.goal || "Herdr Workflow", 88)),
+          )
+          .when(Boolean(wf.provider), (el) =>
+            el.child(pill(clip(wf.provider, 36), c.info, { size: 9 })),
+          )
+          .when(active, (el) =>
+            el.child(
+              h_flex()
+                .id("vc-workflow-abort")
+                .h(24)
+                .px(8)
+                .items_center()
+                .rounded(5)
+                .bg(alpha(c.alert, 0.16))
+                .border_1()
+                .border_color(alpha(c.alert, 0.5))
+                .text_size(10)
+                .font_semibold()
+                .text_color(c.alert)
+                .cursor_pointer()
+                .hover((s) => s.bg(alpha(c.alert, 0.28)))
+                .on_click((_e, cx2) => this.abortWorkflow(cx2))
+                .child("Abort (A)"),
+            ),
+          )
+          .when(!active, (el) =>
+            el.child(
+              h_flex()
+                .id("vc-workflow-clear")
+                .h(24)
+                .px(8)
+                .items_center()
+                .rounded(5)
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .text_size(10)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .hover((s) => s.text_color(t.foreground))
+                .on_click((_e, cx2) => this.clearWorkflow(cx2))
+                .child("Dismiss"),
+            ),
+          ),
+      )
+      .when(visibleSteps.length > 0, (el) =>
+        el.child(
+          v_flex()
+            .gap(4)
+            .children(
+              visibleSteps.map((st, idx) => {
+                const stStatus = String(st?.status ?? "pending").toLowerCase();
+                const glyph =
+                  stStatus === "done"
+                    ? "✓"
+                    : stStatus === "running"
+                      ? "▶"
+                      : stStatus === "confirming"
+                        ? "⏸"
+                        : stStatus === "error"
+                          ? "✗"
+                          : "•";
+                const tone =
+                  stStatus === "done"
+                    ? c.ok
+                    : stStatus === "running"
+                      ? c.perm
+                      : stStatus === "confirming"
+                        ? c.warn
+                        : stStatus === "error"
+                          ? c.alert
+                          : t.dim;
+                const gateLabel = st?.jev?.gate ? String(st.jev.gate) : "";
+                const outPreview = st?.output ? clip(st.output, 96) : "";
+                return v_flex()
+                  .id(`vc-workflow-step-${st?.index ?? idx}`)
+                  .px(8)
+                  .py(5)
+                  .gap(2)
+                  .rounded(6)
+                  .bg(t.raised)
+                  .child(
+                    h_flex()
+                      .gap(6)
+                      .items_center()
+                      .child(div().w(14).flex_none().text_size(11).font_semibold().text_color(tone).child(glyph))
+                      .child(
+                        div()
+                          .flex_1()
+                          .min_w(0)
+                          .text_size(11)
+                          .text_color(t.foreground)
+                          .truncate()
+                          .child(`${st?.index ?? idx + 1}. ${clip(st?.summary || st?.action || "step", 80)}`),
+                      )
+                      .when(Boolean(gateLabel) && gateLabel !== "auto_safe", (el2) =>
+                        el2.child(pill(gateLabel, gateLabel.includes("confirm") ? c.warn : c.teal, { size: 9 })),
+                      ),
+                  )
+                  .when(Boolean(outPreview), (el2) =>
+                    el2.child(div().pl(20).text_size(10).text_color(t.dim).truncate().child(outPreview)),
+                  );
+              }),
+            ),
+        ),
+      )
+      .when(status === "awaiting_answer" && Boolean(question), (el) =>
+        el.child(
+          v_flex()
+            .id("vc-workflow-question")
+            .px(10)
+            .py(8)
+            .gap(6)
+            .rounded(7)
+            .bg(alpha(c.warn, 0.14))
+            .border_1()
+            .border_color(alpha(c.warn, 0.55))
+            .child(div().text_size(11).font_semibold().text_color(c.warn).child(`Question: ${question}`))
+            .when(options.length > 0, (el2) =>
+              el2.child(
+                h_flex()
+                  .flex_wrap()
+                  .gap(6)
+                  .children(
+                    options.map((opt, idx) =>
+                      h_flex()
+                        .id(`vc-workflow-opt-${idx}`)
+                        .h(24)
+                        .px(9)
+                        .items_center()
+                        .rounded(5)
+                        .bg(alpha(c.info, 0.18))
+                        .border_1()
+                        .border_color(alpha(c.info, 0.55))
+                        .text_size(10)
+                        .font_semibold()
+                        .text_color(c.info)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(alpha(c.info, 0.3)))
+                        .on_click((_e, cx2) => this.answerWorkflow(opt, cx2))
+                        .child(clip(opt, 40)),
+                    ),
+                  ),
+              ),
+            )
+            .child(div().text_size(10).text_color(t.muted).child("Speak or type your answer in the box above to resume.")),
+        ),
+      )
+      .when(!active && Boolean(wf.summary || wf.error), (el) =>
+        el.child(
+          div()
+            .text_size(11)
+            .text_color(status === "failed" ? c.alert : t.muted)
+            .child(clip(wf.summary || wf.error, 160)),
+        ),
+      );
+  }
+
   renderBanners(t, c) {
     const out = [];
+    const wfPanel = this.renderWorkflowPanel(t, c);
+    if (wfPanel) out.push(wfPanel);
     const pc = this.pendingConfirm();
     if (pc) {
       const summary = clip(pendingConfirmSummary(pc), 96);
       const transcript = clip(pc.transcript ?? pc.text ?? "", 96);
       const reason = clip(pc.reason ?? "", 80);
+      const isWfStep = String(pc.intent ?? "") === "workflow_step";
+      const confirmTitle = isWfStep ? `Confirm workflow step: ${summary}` : `Confirm destructive action: ${summary}`;
       out.push(
         v_flex()
           .id("vc-confirm-banner")
@@ -1332,7 +1662,7 @@ export default class VoiceControl extends View {
                       .font_semibold()
                       .text_color(c.warn)
                       .truncate()
-                      .child(`Confirm destructive action: ${summary}`),
+                      .child(confirmTitle),
                   )
                   .when(Boolean(transcript), (el) =>
                     el.child(div().text_size(11).text_color(t.foreground).truncate().child(`"${transcript}"`)),
@@ -1520,7 +1850,11 @@ export default class VoiceControl extends View {
   }
 
   renderFooter(t) {
-    const hints = this.pendingConfirm() ? [["Y/N", "Confirm"], ...KEY_HINTS] : KEY_HINTS;
+    const hints = this.pendingConfirm()
+      ? [["Y/N", "Confirm"], ...KEY_HINTS]
+      : this.workflowActive()
+        ? [["A", "Abort"], ...KEY_HINTS]
+        : KEY_HINTS;
     return h_flex()
       .id("vc-footer")
       .flex_none()
