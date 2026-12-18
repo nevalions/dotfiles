@@ -1340,6 +1340,98 @@ class TestHerdrAppBackend(unittest.TestCase):
         ):
             remote_backend._wait_for_agent_ready("brain-1", "t9", 30000, agent_kind="agy", experiment_timeout_s=1.0)
             mock_resolve.assert_not_called()
+            self.assertTrue(remote_backend.is_agy_bootstrap_ready("t9"))
+
+    def test_wait_for_agent_ready_requires_model_propagation_and_raises_on_bootstrap_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "cli-20261218_180923.log"
+            log_path.write_text("I1218 18:09:23.900 1 common.go:151] Launching CLI mode\n", encoding="utf-8")
+            poll_count = 0
+
+            def fake_hc(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+                nonlocal poll_count
+                if argv == ["get", "--json", "t4"]:
+                    poll_count += 1
+                    if poll_count == 2:
+                        log_path.write_text(
+                            "I1218 18:09:23.900 1 common.go:151] Launching CLI mode\n"
+                            "I1218 18:09:26.000 223 experiment_manager.go:94] Experiments refreshed after login\n",
+                            encoding="utf-8",
+                        )
+                    elif poll_count >= 4:
+                        log_path.write_text(
+                            "I1218 18:09:23.900 1 common.go:151] Launching CLI mode\n"
+                            "I1218 18:09:26.000 223 experiment_manager.go:94] Experiments refreshed after login\n"
+                            'I1218 18:09:27.000 4089 model_config_manager.go:410] Propagating selected model override to backend: label="Gemini 4 Hydrogen (High)"\n',
+                            encoding="utf-8",
+                        )
+                    return {
+                        "ok": True,
+                        "result": {
+                            "address": "t4",
+                            "pid": 1000,
+                            "foreground": {"name": "agy", "pid": os.getpid(), "argv": ["agy", "--model", "gemini-4-hydrogen-high"]},
+                            "status": {"app": "antigravity", "state": "idle"},
+                            "state": "live",
+                        },
+                    }
+                return {"ok": True}
+
+            clock_vals = iter([0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.5, 1.5, 2.0, 2.0, 2.5, 2.5])
+            with (
+                mock.patch.object(self.backend, "_hc", side_effect=fake_hc),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+                mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(clock_vals, 2.5)),
+                mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+            ):
+                self.backend._wait_for_agent_ready(
+                    "brain-1",
+                    "t4",
+                    30000,
+                    agent_kind="agy",
+                    experiment_timeout_s=15.0,
+                    require_model=True,
+                )
+            self.assertGreaterEqual(poll_count, 4)
+
+            log_path.write_text("I1218 18:09:23.900 1 common.go:151] Launching CLI mode\n", encoding="utf-8")
+            raw_idle = {
+                "address": "t4",
+                "pid": 1000,
+                "foreground": {"name": "agy", "pid": os.getpid(), "argv": ["agy", "--model", "gemini-4-hydrogen-high"]},
+                "status": {"app": "antigravity", "state": "idle"},
+                "state": "live",
+            }
+            timeout_clock = iter([0.0, 0.0, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5])
+            with (
+                mock.patch.object(self.backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(self.backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+                mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(timeout_clock, 2.5)),
+                mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+            ):
+                self.assertFalse(self.backend.is_agy_bootstrap_ready("t4", require_model=True))
+                with self.assertRaisesRegex(HerdrError, "agent_not_ready.*agy bootstrap incomplete"):
+                    self.backend._wait_for_agent_ready(
+                        "brain-1",
+                        "t4",
+                        30000,
+                        agent_kind="agy",
+                        experiment_timeout_s=1.0,
+                        require_model=True,
+                    )
+
+            log_path.write_text(
+                "I1218 18:14:08.681 4089 model_config_manager.go:410] Propagating selected model override to backend: label=\"Gemini 4 Hydrogen (High)\"\n"
+                "I1218 18:14:09.543 233 experiment_manager.go:94] Experiments refreshed after login\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(self.backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(self.backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+            ):
+                self.assertTrue(self.backend.is_agy_bootstrap_ready("t4", require_model=True))
 
 
 class TestHerdrClientFacadeAndIntegration(unittest.TestCase):

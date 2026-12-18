@@ -16140,6 +16140,100 @@ class TestStartupBlockedRecovery(unittest.TestCase):
             self.assertIsNotNone(found)
             self.assertEqual(found.lane_id, lane.lane_id)
 
+    def test_spawn_defers_intake_while_agy_bootstrap_incomplete_and_recovers_on_watch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-bootstrap-defer-") as td:
+            base = Path(td)
+            repo = base / "ansible"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=False)
+            bootstrap_ready = {"value": False}
+
+            def fake_start(name: str, kind: str, pane_id: str, args: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+                if name.startswith("brain-"):
+                    raise HerdrError(f"agent_not_ready: {name} agy bootstrap incomplete (model/experiments not ready)")
+                return {"ok": True}
+
+            with (
+                mock.patch.object(ctl, "_herdr_ready_for_worktree", return_value=True),
+                mock.patch.object(herdr, "is_inside_herdr", return_value=True),
+                mock.patch.object(herdr, "worktree_open", return_value={"workspace": {"workspace_id": "w-bs"}, "root_pane": {"pane_id": "p-brain"}}),
+                mock.patch.object(herdr, "agent_list", return_value=[]),
+                mock.patch.object(herdr, "pane_list", return_value=[]),
+                mock.patch.object(herdr, "pane_split", return_value={"pane_id": "p-build"}),
+                mock.patch.object(herdr, "agent_start", side_effect=fake_start),
+                mock.patch.object(herdr, "is_agy_bootstrap_ready", side_effect=lambda *a, **k: bootstrap_ready["value"]),
+                mock.patch.object(ctl, "_pane_agent_status", return_value="idle"),
+                mock.patch.object(ctl, "ensure_watch_running_best_effort", return_value=None),
+            ):
+                lane = ctl.spawn(repo, "ansible-iutf", title="Fix relay", lanes_opt="2", worktree_base_dir=wt_dir)
+
+                self.assertEqual(lane.status, "RUN")
+                self.assertIsNone(lane.failure_category)
+                self.assertTrue(lane.pipeline_meta.get("startup_intake_pending"))
+                self.assertTrue(lane.pipeline_meta.get("startup_bootstrap_pending"))
+                prompts_before = [c for c in herdr.calls if c[0] == "agent_prompt"]
+                self.assertEqual(prompts_before, [])
+
+                still_waiting = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+                self.assertTrue(still_waiting.pipeline_meta.get("startup_intake_pending"))
+                self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+
+                bootstrap_ready["value"] = True
+                recovered = ctl.process_lane(still_waiting, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+                self.assertEqual(recovered.status, "RUN")
+                self.assertIsNone(recovered.blocker_summary)
+                self.assertFalse(recovered.pipeline_meta.get("startup_intake_pending"))
+                self.assertFalse(recovered.pipeline_meta.get("startup_bootstrap_pending"))
+                prompts_after = [c for c in herdr.calls if c[0] == "agent_prompt"]
+                self.assertEqual(len(prompts_after), 1)
+                self.assertIn("task.json intake", prompts_after[0][1][1])
+                self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="startup_blocked_recovered")), 1)
+
+    def test_process_lane_recovers_startup_plan_model_not_specified_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-model-err-") as td:
+            base = Path(td)
+            repo = base / "ansible"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=True)
+
+            lane = ctl.spawn(repo, "ansible-iutf", title="Fix relay", lanes_opt="2", worktree_base_dir=wt_dir)
+            herdr.calls.clear()
+            ctl.dry_run = False
+            screen_err = (
+                "⚠ failed to construct executor: plan model not specified; you must specify a valid model\n"
+                "Error ID: e7432c6e-44b7-4f5a-a4c8-8361c07d049e-1\n"
+                "⚠ Warning\n"
+                "  ⎿  model gemini-4-hydrogen-high is not recognized as a known model or custom model in settings.\n"
+            )
+            bootstrap_ready = {"value": False}
+            with (
+                mock.patch.object(herdr, "agent_read", return_value=screen_err),
+                mock.patch.object(herdr, "is_agy_bootstrap_ready", side_effect=lambda *a, **k: bootstrap_ready["value"]),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                held = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "error", lane.build_pane: "idle"})
+                self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+                self.assertEqual(held.pipeline_meta.get("startup_model_error_retries"), None)
+
+                bootstrap_ready["value"] = True
+                lane_await = ledger.update_lane(lane.lane_id, status="AWAIT_INTAKE", blocker_summary="Waiting for user intake answers in task pane")
+                recovered = ctl.process_lane(lane_await, agent_statuses={lane.brain_pane: "error", lane.build_pane: "idle"})
+                self.assertEqual(recovered.status, "RUN")
+                self.assertIsNone(recovered.blocker_summary)
+                self.assertEqual(recovered.pipeline_meta.get("startup_model_error_retries"), 1)
+                self.assertEqual(recovered.pipeline_meta.get("startup_model_error_last_sig"), "e7432c6e-44b7-4f5a-a4c8-8361c07d049e-1")
+                prompts = [c for c in herdr.calls if c[0] == "agent_prompt"]
+                self.assertEqual(len(prompts), 1)
+                self.assertIn("task.json intake", prompts[0][1][1])
+                self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="startup_model_error_recovered")), 1)
+
+                with mock.patch.dict(os.environ, {"FACTORY_STARTUP_RECOVERY_COOLDOWN_SECONDS": "0"}):
+                    deduped = ctl.process_lane(recovered, agent_statuses={lane.brain_pane: "error", lane.build_pane: "idle"})
+                self.assertEqual(deduped.pipeline_meta.get("startup_model_error_retries"), 1)
+                self.assertEqual(len([c for c in herdr.calls if c[0] == "agent_prompt"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

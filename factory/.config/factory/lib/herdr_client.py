@@ -604,6 +604,15 @@ class HerdrClient:
             return True
         return self._backend.stop_pane_agent(pane_id, timeout_s=timeout_s)
 
+    def is_agy_bootstrap_ready(self, target: str, *, require_model: bool = True) -> bool:
+        """Return True if an AGY pane's startup model and experiment bootstrap is complete."""
+        if self.dry_run:
+            return True
+        fn = getattr(self._backend, "is_agy_bootstrap_ready", None)
+        if not callable(fn):
+            return True
+        return bool(fn(target, require_model=require_model))
+
     def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
         """List Herdr panes, optionally filtered by workspace ID."""
         if self.dry_run:

@@ -38,6 +38,7 @@ SUBSCRIBE_TARGET_REFRESH_S = 5.0
 
 
 AGY_EXPERIMENTS_REFRESHED_MARKER = "Experiments refreshed after login"
+AGY_MODEL_PROPAGATED_MARKER = "Propagating selected model override to backend:"
 
 
 def _extract_agy_pid_from_hc_raw(raw: Mapping[str, Any] | None) -> int | None:
@@ -75,12 +76,20 @@ def _resolve_agy_cli_log_path(pid: int) -> Path | None:
     return None
 
 
-def _agy_log_has_experiments_refreshed(log_path: Path) -> bool:
+def _agy_log_is_bootstrap_ready(log_path: Path, *, require_model: bool = False) -> bool:
     try:
         text = log_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return False
-    return AGY_EXPERIMENTS_REFRESHED_MARKER in text
+    if AGY_EXPERIMENTS_REFRESHED_MARKER not in text:
+        return False
+    if require_model and AGY_MODEL_PROPAGATED_MARKER not in text:
+        return False
+    return True
+
+
+def _agy_log_has_experiments_refreshed(log_path: Path) -> bool:
+    return _agy_log_is_bootstrap_ready(log_path, require_model=False)
 
 
 def with_user_local_path(command: str) -> str:
@@ -639,6 +648,10 @@ class HerdrBackend(ABC):
     def stop_pane_agent(self, pane_id: str, timeout_s: float = 5.0) -> bool:
         """Stop an active foreground agent inside a pane without closing its shell."""
         return False
+
+    def is_agy_bootstrap_ready(self, target: str, *, require_model: bool = True) -> bool:
+        """Return True if an AGY pane's startup model and experiment bootstrap is complete (or uninspectable)."""
+        return True
 
     @abstractmethod
     def agent_list(self) -> list[dict[str, Any]]:
@@ -2323,6 +2336,25 @@ class HerdrAppBackend(HerdrBackend):
         except (TypeError, ValueError):
             return default
 
+    def is_agy_bootstrap_ready(self, target: str, *, require_model: bool = True) -> bool:
+        """Return True if a local AGY pane's cli-*.log shows model propagation and experiment refresh."""
+        if self.machine:
+            return True
+        try:
+            term_id = self._resolve_terminal(target)
+            raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
+        except HerdrError:
+            return True
+        if not isinstance(raw, Mapping) or raw.get("state") == "finished":
+            return True
+        agy_pid = _extract_agy_pid_from_hc_raw(raw)
+        if agy_pid is None or not os.path.exists(f"/proc/{agy_pid}"):
+            return True
+        log_path = _resolve_agy_cli_log_path(agy_pid)
+        if log_path is None:
+            return True
+        return _agy_log_is_bootstrap_ready(log_path, require_model=require_model)
+
     def _wait_for_agy_experiments_ready(
         self,
         name: str,
@@ -2331,6 +2363,7 @@ class HerdrAppBackend(HerdrBackend):
         *,
         deadline: float,
         experiment_timeout_s: float | None = None,
+        require_model: bool = False,
     ) -> None:
         if not isinstance(initial_raw, Mapping):
             return
@@ -2385,13 +2418,13 @@ class HerdrAppBackend(HerdrBackend):
                 if log_path is None and time.monotonic() >= discovery_deadline:
                     return
             if log_path is not None:
-                if _agy_log_has_experiments_refreshed(log_path):
+                if _agy_log_is_bootstrap_ready(log_path, require_model=require_model):
                     return
                 if agy_pid is not None and not os.path.exists(f"/proc/{agy_pid}"):
                     return
             step = min(0.25, max(0.0, exp_deadline - time.monotonic()))
             if step <= 0:
-                return
+                break
             time.sleep(step)
             try:
                 polled = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
@@ -2404,6 +2437,18 @@ class HerdrAppBackend(HerdrBackend):
             if status == "blocked" and str(kind or "").strip().lower() in ("permission", "trust"):
                 raise HerdrError(f"agent_not_ready: {name} blocked during startup")
 
+        if log_path is None:
+            cand_pid = _extract_agy_pid_from_hc_raw(raw)
+            if cand_pid is not None:
+                agy_pid = cand_pid
+                log_path = _resolve_agy_cli_log_path(agy_pid)
+        if (
+            log_path is not None
+            and (agy_pid is None or os.path.exists(f"/proc/{agy_pid}"))
+            and not _agy_log_is_bootstrap_ready(log_path, require_model=require_model)
+        ):
+            raise HerdrError(f"agent_not_ready: {name} agy bootstrap incomplete (model/experiments not ready)")
+
     def _wait_for_agent_ready(
         self,
         name: str,
@@ -2414,6 +2459,7 @@ class HerdrAppBackend(HerdrBackend):
         non_genuine_blocked_grace_s: float | None = None,
         agent_kind: str = "",
         experiment_timeout_s: float | None = None,
+        require_model: bool = False,
     ) -> None:
         if timeout_ms <= 0:
             return
@@ -2464,6 +2510,7 @@ class HerdrAppBackend(HerdrBackend):
                         raw,
                         deadline=deadline,
                         experiment_timeout_s=experiment_timeout_s,
+                        require_model=require_model,
                     )
                 return
             else:
@@ -2518,7 +2565,10 @@ class HerdrAppBackend(HerdrBackend):
             is_transient=_is_app_transient_error,
             exhaustion_msg=f"hc agent start {name} exhausted retries",
         )
-        self._wait_for_agent_ready(name, term_id, timeout_ms, agent_kind=kind)
+        require_model = str(kind or "").strip().lower() == "agy" and any(
+            str(a) == "--model" or str(a).startswith("--model=") for a in (args or ())
+        )
+        self._wait_for_agent_ready(name, term_id, timeout_ms, agent_kind=kind, require_model=require_model)
         return {
             "type": "agent_started",
             "agent": {
