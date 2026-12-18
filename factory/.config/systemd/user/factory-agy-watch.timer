@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic AGY CLI version-bump and compatibility smoke watch
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+RandomizedDelaySec=120
+Persistent=false
+
+[Install]
+WantedBy=timers.target

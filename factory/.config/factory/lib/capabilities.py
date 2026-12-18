@@ -94,6 +94,7 @@ class HostCapabilities:
     honcho_plugin_present: bool = True
     semgrep_socks_ok: bool = True
     sops_age_key_present: bool = False
+    agy_version: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -761,6 +762,43 @@ def probe_semgrep_socks_support(
         return False
 
 
+def probe_agy_version(
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    timeout_s: float = 3.0,
+) -> str:
+    """Return the installed `agy --version` string (e.g. '1.6.0'), or '' if unavailable."""
+    finder = which_fn or shutil.which
+    agy_bin = finder("agy")
+    if not agy_bin:
+        return ""
+    runner = run_fn or subprocess.run
+    try:
+        proc = runner(
+            [agy_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    first_non_empty = ""
+    for line in (proc.stdout or "").splitlines():
+        cleaned = line.strip()
+        if not cleaned:
+            continue
+        if not first_non_empty:
+            first_non_empty = cleaned
+        m = re.search(r"\b(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\b", cleaned)
+        if m:
+            return m.group(1)
+    return first_non_empty
+
+
 def probe_host_capabilities(
     *,
     host_name: str = "",
@@ -788,6 +826,7 @@ def probe_host_capabilities(
     semgrep_socks_probe_fn: Callable[[], bool] | None = None,
     sops_age_key_file: Path | None = None,
     sops_age_key_fn: Callable[[], bool] | None = None,
+    agy_version_fn: Callable[[], str] | None = None,
 ) -> HostCapabilities:
     """Probe local host runtime, tools, resources, and credentials for Master fallback."""
     active_env = os.environ if env is None else env
@@ -828,6 +867,17 @@ def probe_host_capabilities(
         if sops_age_key_fn is not None
         else has_sops_age_key(key_file=sops_age_key_file, env=active_env)
     )
+    if agy_version_fn is not None:
+        agy_ver = str(agy_version_fn() or "").strip()
+    elif tools.get("agy"):
+        resolved_agy = finder("agy")
+        agy_ver = (
+            probe_agy_version(which_fn=lambda _name: resolved_agy)
+            if (resolved_agy and (which_fn is None or Path(resolved_agy).is_file()))
+            else ""
+        )
+    else:
+        agy_ver = ""
     cpu_count = os.cpu_count() or 1
 
     reasons: list[str] = []
@@ -879,6 +929,7 @@ def probe_host_capabilities(
         honcho_plugin_present=honcho_plugin_ok,
         semgrep_socks_ok=semgrep_socks_ok,
         sops_age_key_present=sops_age_key_ok,
+        agy_version=agy_ver,
     )
 
 
@@ -1074,10 +1125,11 @@ def format_capabilities_text(
     kw = host_caps.kube_watch_ready
     kw_str = ", ".join(f"{k}:{'ok' if v else 'no'}" for k, v in sorted(kw.items()))
 
+    agy_str = f", agy={host_caps.agy_version}" if host_caps.agy_version else ""
     lines = [
         f"Host: {host_caps.host_name}  |  Status: {status}",
         f"Resources: {host_caps.cpu_count} vCPU, RAM avail {ram_str} (min {host_caps.min_free_ram_gb:.1f}), Disk free {disk_str} (min {host_caps.min_free_disk_gb:.1f})",
-        f"Runtime: hc={'ok' if host_caps.hc_reachable else 'unreachable'}, docker_daemon={'ok' if host_caps.docker_daemon_ok else 'no'}, harbor_auth={'yes' if host_caps.docker_registry_auth else 'no'}, forgejo_token={'yes' if host_caps.forgejo_token_present else 'no'}, honcho_plugin={'yes' if host_caps.honcho_plugin_present else 'no'}, honcho_key={'yes' if host_caps.honcho_key_present else 'no'}, semgrep_socks={'ok' if host_caps.semgrep_socks_ok else 'missing_pysocks'}, sops_age_key={'yes' if host_caps.sops_age_key_present else 'no'}, kube_contexts={','.join(host_caps.kube_contexts) or 'none'}",
+        f"Runtime: hc={'ok' if host_caps.hc_reachable else 'unreachable'}{agy_str}, docker_daemon={'ok' if host_caps.docker_daemon_ok else 'no'}, harbor_auth={'yes' if host_caps.docker_registry_auth else 'no'}, forgejo_token={'yes' if host_caps.forgejo_token_present else 'no'}, honcho_plugin={'yes' if host_caps.honcho_plugin_present else 'no'}, honcho_key={'yes' if host_caps.honcho_key_present else 'no'}, semgrep_socks={'ok' if host_caps.semgrep_socks_ok else 'missing_pysocks'}, sops_age_key={'yes' if host_caps.sops_age_key_present else 'no'}, kube_contexts={','.join(host_caps.kube_contexts) or 'none'}",
         f"Kube-Watch readiness: {kw_str}",
         f"Tools present: {', '.join(present_tools) or 'none'}",
         f"Tools missing: {', '.join(missing_tools) or 'none'}",

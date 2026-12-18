@@ -1,0 +1,9 @@
+[Unit]
+Description=Check AGY CLI version bumps and run compatibility smoke suite
+
+[Service]
+Type=oneshot
+WorkingDirectory=-%h/.local/state/factory
+Environment=PATH=%h/.local/bin:%h/.gemini/antigravity-cli/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=%h/.local/bin/factory-ctl agy-watch tick
+TimeoutStartSec=3min

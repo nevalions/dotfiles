@@ -208,6 +208,7 @@ class RemoteHostSnapshot:
     skill_attempt_totals: list[SkillAttemptTotalRecord] = field(default_factory=list)
     skill_evaluations: list[SkillEvaluationRecord] = field(default_factory=list)
     permission_requests: list[PermissionRequestRecord] = field(default_factory=list)
+    agy_version: str = ""
 
     def summary_dict(self) -> dict[str, Any]:
         active_lanes = sum(1 for ln in self.lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED", "HELD"))
@@ -1100,11 +1101,19 @@ def build_local_snapshot(
             "closed_issues": dict(snap.get("closed_issues") or {}),
         }
 
+    try:
+        from .capabilities import probe_agy_version
+
+        local_agy_version = probe_agy_version()
+    except Exception:
+        local_agy_version = ""
+
     return {
         "version": 1,
         "host": active_cfg.resolved_host_name(),
         "role": active_cfg.role,
         "ts": ref_now,
+        "agy_version": local_agy_version,
         "lanes": [ln.to_dict() for ln in lanes],
         "releases": [rel.to_dict() for rel in releases],
         "open_alerts": [a.to_dict() for a in open_alerts],
@@ -1273,6 +1282,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         skill_attempt_totals=skill_attempt_totals,
         skill_evaluations=skill_evaluations,
         permission_requests=permission_requests,
+        agy_version=str(payload.get("agy_version") or "").strip(),
     )
 
 

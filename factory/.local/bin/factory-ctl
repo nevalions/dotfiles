@@ -38,6 +38,14 @@ def _bootstrap_lib() -> None:
 _bootstrap_lib()
 
 from lib.advisor import render_advisor_report, run_advisor  # noqa: E402
+from lib.agy_watch import (  # noqa: E402
+    AgyWatchConfig,
+    VALID_AGY_WATCH_MODES,
+    load_agy_watch_config,
+    run_agy_smoke,
+    save_agy_watch_config,
+    validate_releases_url,
+)
 from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate, read_json  # noqa: E402
 from lib.osc7577 import clear_self_resume, emit_self_resume  # noqa: E402
 from lib.permissions_stats import compute_permission_stats, render_permission_stats  # noqa: E402
@@ -3879,6 +3887,123 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unknown kube-watch subcommand: {action}")
 
 
+def cmd_agy_smoke(args: argparse.Namespace) -> int:
+    cfg = load_agy_watch_config()
+    model = (args.model or cfg.smoke_model).strip()
+    timeout_s = float(args.timeout) if args.timeout is not None else cfg.smoke_timeout_s
+    res = run_agy_smoke(
+        agy_bin=args.agy_bin or "agy",
+        model=model,
+        timeout_s=timeout_s,
+        skip_network=bool(args.skip_network),
+        dotfiles_repo=Path(args.dotfiles_repo).expanduser() if getattr(args, "dotfiles_repo", None) else cfg.resolved_dotfiles_repo(),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"[{str(res.get('status') or 'fail').upper()}] {res.get('summary')}")
+        for name, check in (res.get("checks") or {}).items():
+            st = str(check.get("status") or "fail").upper()
+            detail = {k: v for k, v in check.items() if k != "status"}
+            print(f"  - {name}: {st} {json.dumps(detail, sort_keys=True)}")
+    return 0 if res.get("status") != "fail" else 1
+
+
+def cmd_agy_watch(args: argparse.Namespace) -> int:
+    action = args.agy_watch_cmd
+    cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
+    if action == "init":
+        existing = load_agy_watch_config(config_path=cfg_path)
+        mode = args.mode or existing.mode
+        if mode not in VALID_AGY_WATCH_MODES:
+            raise ValueError(f"Unsupported agy-watch mode: {mode!r}")
+        releases_url = validate_releases_url(args.releases_url) if args.releases_url else existing.releases_url
+        cfg = AgyWatchConfig(
+            enabled=not bool(args.disabled),
+            paused=bool(args.paused),
+            mode=mode,
+            auto_spawn_label=(args.label or existing.auto_spawn_label).strip(),
+            auto_spawn_on_warn=(
+                bool(args.auto_spawn_on_warn)
+                if getattr(args, "auto_spawn_on_warn", None) is not None
+                else existing.auto_spawn_on_warn
+            ),
+            auto_close_resolved=(
+                bool(args.auto_close_resolved)
+                if getattr(args, "auto_close_resolved", None) is not None
+                else existing.auto_close_resolved
+            ),
+            dotfiles_repo=(args.dotfiles_repo or existing.dotfiles_repo).strip(),
+            releases_url=releases_url,
+            check_upstream=(
+                bool(args.check_upstream)
+                if getattr(args, "check_upstream", None) is not None
+                else existing.check_upstream
+            ),
+            check_fleet=(
+                bool(args.check_fleet)
+                if getattr(args, "check_fleet", None) is not None
+                else existing.check_fleet
+            ),
+            local_poll_interval_s=(
+                float(args.local_interval) if args.local_interval is not None else existing.local_poll_interval_s
+            ),
+            upstream_poll_interval_s=(
+                float(args.upstream_interval)
+                if args.upstream_interval is not None
+                else existing.upstream_poll_interval_s
+            ),
+            smoke_max_age_s=float(args.smoke_max_age) if args.smoke_max_age is not None else existing.smoke_max_age_s,
+            smoke_model=(args.smoke_model or existing.smoke_model).strip(),
+            smoke_timeout_s=float(args.smoke_timeout) if args.smoke_timeout is not None else existing.smoke_timeout_s,
+            sync_dolt=(
+                bool(args.sync_dolt)
+                if getattr(args, "sync_dolt", None) is not None
+                else existing.sync_dolt
+            ),
+        )
+        saved = save_agy_watch_config(cfg, config_path=cfg_path)
+        print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
+        return 0
+
+    if action in ("pause", "resume"):
+        existing = load_agy_watch_config(config_path=cfg_path)
+        cfg = replace(existing, paused=(action == "pause"))
+        saved = save_agy_watch_config(cfg, config_path=cfg_path)
+        print(json.dumps({"saved": str(saved), "paused": cfg.paused, "config": cfg.to_dict()}, indent=2))
+        return 0
+
+    if action == "status":
+        cfg = load_agy_watch_config(config_path=cfg_path)
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        items = ledger.list_agy_watch_items(status=None if getattr(args, "all", False) else "open")
+        states = ledger.list_agy_watch_items(source_type="agy_host_state")
+        payload = {
+            "config": cfg.to_dict(),
+            "host_states": [item.to_dict() for item in states],
+            "tracked_items": [item.to_dict() for item in items if item.source_type != "agy_host_state"],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if action == "tick":
+        cfg = load_agy_watch_config(config_path=cfg_path)
+        ctl = _make_controller(args)
+        ctl._explicit_agy_watch_config = cfg
+        ctl.agy_watch_config = cfg
+        res = ctl.tick_agy_watch(
+            force=bool(args.force),
+            dry_run=bool(args.dry_run),
+            check_upstream=False if args.no_upstream else None,
+            run_smoke_now=bool(args.smoke_now),
+            skip_network=bool(args.skip_network),
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    raise RuntimeError(f"Unknown agy-watch subcommand: {action}")
+
+
 def _parse_interactive_decision_input(raw: str, options: list[dict[str, str]]) -> tuple[str | None, str]:
     text = raw.strip()
     if not text:
@@ -5788,6 +5913,69 @@ def build_parser() -> argparse.ArgumentParser:
     p_kw_vf.add_argument("--json", action="store_true", help="Output JSON (always JSON; accepted for CLI consistency)")
     p_kw_vf.add_argument("--config", default=None, help="Override path to kube-watch.json")
     p_kw_vf.set_defaults(func=cmd_kube_watch)
+
+    p_as = sub.add_parser("agy-smoke", help="Run deterministic AGY CLI compatibility smoke checks")
+    p_as.add_argument("--agy-bin", default="agy", help="AGY CLI binary name or path")
+    p_as.add_argument("--model", default=None, help="Cheap AGY model ID for headless print smoke check")
+    p_as.add_argument("--timeout", type=float, default=None, help="Per-check timeout in seconds")
+    p_as.add_argument("--skip-network", action="store_true", help="Skip live models/print/log checks (offline version + --help only)")
+    p_as.add_argument("--dotfiles-repo", default=None, help="Path to dotfiles checkout for osc7577 contract comparison")
+    p_as.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_as.set_defaults(func=cmd_agy_smoke)
+
+    p_aw = sub.add_parser("agy-watch", help="Watch AGY CLI version bumps, run smoke checks, and file deduped dotfiles beads")
+    aw_sub = p_aw.add_subparsers(dest="agy_watch_cmd", required=True)
+    p_aw_init = aw_sub.add_parser("init", help="Configure ~/.config/factory/agy-watch.json")
+    p_aw_init.add_argument("--mode", choices=VALID_AGY_WATCH_MODES, default=None, help="propose (triage beads) or auto_fix (label failures for proactive auto-spawn)")
+    p_aw_init.add_argument("--label", default=None, help="Auto-spawn bead label (default: auto-factory)")
+    aw_warn_grp = p_aw_init.add_mutually_exclusive_group()
+    aw_warn_grp.add_argument("--auto-spawn-on-warn", action="store_true", dest="auto_spawn_on_warn", default=None, help="Also attach auto-spawn label on smoke warnings (e.g. new unknown flags)")
+    aw_warn_grp.add_argument("--no-auto-spawn-on-warn", action="store_false", dest="auto_spawn_on_warn", help="Only attach auto-spawn label on hard smoke failures")
+    aw_ac_grp = p_aw_init.add_mutually_exclusive_group()
+    aw_ac_grp.add_argument("--auto-close-resolved", action="store_true", dest="auto_close_resolved", default=None, help="Auto-close open agy-watch beads once host smoke passes")
+    aw_ac_grp.add_argument("--no-auto-close-resolved", action="store_false", dest="auto_close_resolved", help="Keep agy-watch beads open when smoke passes")
+    p_aw_init.add_argument("--dotfiles-repo", default=None, help="Path to dotfiles checkout")
+    p_aw_init.add_argument("--releases-url", default=None, help="Upstream releases.json URL")
+    p_aw_init.add_argument("--local-interval", type=float, default=None, help="Local/fleet agy --version poll interval seconds")
+    p_aw_init.add_argument("--upstream-interval", type=float, default=None, help="Upstream releases.json poll interval seconds")
+    p_aw_init.add_argument("--smoke-max-age", type=float, default=None, help="Max age seconds before re-running smoke for unchanged agy version")
+    p_aw_init.add_argument("--smoke-model", default=None, help="Model ID for headless smoke test")
+    p_aw_init.add_argument("--smoke-timeout", type=float, default=None, help="Timeout seconds for smoke test")
+    aw_up_grp = p_aw_init.add_mutually_exclusive_group()
+    aw_up_grp.add_argument("--upstream", action="store_true", dest="check_upstream", default=None, help="Enable upstream releases.json polling")
+    aw_up_grp.add_argument("--no-upstream", action="store_false", dest="check_upstream", help="Disable upstream releases.json polling")
+    aw_fl_grp = p_aw_init.add_mutually_exclusive_group()
+    aw_fl_grp.add_argument("--fleet", action="store_true", dest="check_fleet", default=None, help="Enable remote hc fleet host version checks")
+    aw_fl_grp.add_argument("--no-fleet", action="store_false", dest="check_fleet", help="Disable remote hc fleet host version checks")
+    aw_dl_grp = p_aw_init.add_mutually_exclusive_group()
+    aw_dl_grp.add_argument("--dolt-sync", action="store_true", dest="sync_dolt", default=None, help="Enable best-effort bd dolt push")
+    aw_dl_grp.add_argument("--no-dolt-sync", action="store_false", dest="sync_dolt", help="Disable best-effort bd dolt push")
+    p_aw_init.add_argument("--paused", action="store_true", help="Initialize paused")
+    p_aw_init.add_argument("--disabled", action="store_true", help="Initialize disabled")
+    p_aw_init.add_argument("--config", default=None, help="Override path to agy-watch.json")
+    p_aw_init.set_defaults(func=cmd_agy_watch)
+
+    p_aw_st = aw_sub.add_parser("status", help="Show agy-watch policy, host AGY versions, and tracked beads")
+    p_aw_st.add_argument("--all", action="store_true", help="Include resolved items")
+    p_aw_st.add_argument("--config", default=None, help="Override path to agy-watch.json")
+    p_aw_st.set_defaults(func=cmd_agy_watch)
+
+    p_aw_tk = aw_sub.add_parser("tick", help="Run one AGY version-bump & compatibility smoke watch tick now")
+    p_aw_tk.add_argument("--force", action="store_true", default=False, help="Ignore poll intervals and enabled/paused gates")
+    p_aw_tk.add_argument("--smoke-now", action="store_true", help="Force immediate smoke execution even if version is unchanged")
+    p_aw_tk.add_argument("--skip-network", action="store_true", help="Run offline checks only (skip releases.json, agy models, and print run)")
+    p_aw_tk.add_argument("--no-upstream", action="store_true", help="Skip upstream releases.json check on this tick")
+    p_aw_tk.add_argument("--dry-run", action="store_true", help="Evaluate without creating beads or mutating SQLite")
+    p_aw_tk.add_argument("--config", default=None, help="Override path to agy-watch.json")
+    p_aw_tk.set_defaults(func=cmd_agy_watch)
+
+    p_aw_pa = aw_sub.add_parser("pause", help="Immediately pause agy-watch ticks (kill switch)")
+    p_aw_pa.add_argument("--config", default=None, help="Override path to agy-watch.json")
+    p_aw_pa.set_defaults(func=cmd_agy_watch)
+
+    p_aw_rs = aw_sub.add_parser("resume", help="Resume paused agy-watch ticks")
+    p_aw_rs.add_argument("--config", default=None, help="Override path to agy-watch.json")
+    p_aw_rs.set_defaults(func=cmd_agy_watch)
 
     p_decide = sub.add_parser("decide", help="Interactive, persistent watch TUI, or CLI operator decision UI for pending alerts and NEEDS_USER lanes")
     p_decide.add_argument("target", nargs="?", default=None, help="Optional alert ID or lane ID (omit for interactive picker)")

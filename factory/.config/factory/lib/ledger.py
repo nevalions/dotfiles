@@ -310,6 +310,22 @@ CREATE TABLE IF NOT EXISTS kube_watch_items (
     meta_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS agy_watch_items (
+    fingerprint TEXT PRIMARY KEY,
+    source_type TEXT NOT NULL,
+    host TEXT NOT NULL DEFAULT '',
+    version TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    bead_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    first_seen_at REAL NOT NULL,
+    last_seen_at REAL NOT NULL,
+    resolved_at REAL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE TABLE IF NOT EXISTS proactive_triage (
     dedupe_key TEXT PRIMARY KEY,
     issue_id TEXT NOT NULL,
@@ -407,6 +423,8 @@ CREATE INDEX IF NOT EXISTS idx_alerts_status_created ON alerts (status, created_
 CREATE INDEX IF NOT EXISTS idx_alerts_lane_status ON alerts (lane_id, status);
 CREATE INDEX IF NOT EXISTS idx_kube_watch_status ON kube_watch_items (status, source_type, last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_kube_watch_bead ON kube_watch_items (bead_id);
+CREATE INDEX IF NOT EXISTS idx_agy_watch_status ON agy_watch_items (status, source_type, last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_agy_watch_host ON agy_watch_items (host, source_type);
 CREATE INDEX IF NOT EXISTS idx_wiki_queue_status ON wiki_queue (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_wiki_queue_lane ON wiki_queue (lane_id);
 CREATE INDEX IF NOT EXISTS idx_proactive_proposals_status ON proactive_proposals (status, proposed_at);
@@ -715,6 +733,40 @@ class KubeWatchItem:
             "head_sha": self.head_sha,
             "triage_action": self.triage_action,
             "status": self.status,
+            "first_seen_at": self.first_seen_at,
+            "last_seen_at": self.last_seen_at,
+            "resolved_at": self.resolved_at,
+            "meta": self.meta,
+        }
+
+
+@dataclass(frozen=True)
+class AgyWatchItem:
+    fingerprint: str
+    source_type: str
+    host: str
+    version: str
+    status: str
+    bead_id: str
+    repo_root: str
+    title: str
+    summary: str
+    first_seen_at: float
+    last_seen_at: float
+    resolved_at: float | None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "fingerprint": self.fingerprint,
+            "source_type": self.source_type,
+            "host": self.host,
+            "version": self.version,
+            "status": self.status,
+            "bead_id": self.bead_id,
+            "repo_root": self.repo_root,
+            "title": self.title,
+            "summary": self.summary,
             "first_seen_at": self.first_seen_at,
             "last_seen_at": self.last_seen_at,
             "resolved_at": self.resolved_at,
@@ -3681,6 +3733,188 @@ class FactoryLedger:
                 params,
             ).fetchall()
         return [self._row_to_kube_watch_item(r) for r in rows]
+
+    def _row_to_agy_watch_item(self, row: sqlite3.Row) -> AgyWatchItem:
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except (TypeError, ValueError):
+            meta = {}
+        return AgyWatchItem(
+            fingerprint=str(row["fingerprint"]),
+            source_type=str(row["source_type"]),
+            host=str(row["host"] or ""),
+            version=str(row["version"] or ""),
+            status=str(row["status"] or "open"),
+            bead_id=str(row["bead_id"] or ""),
+            repo_root=str(row["repo_root"] or ""),
+            title=str(row["title"] or ""),
+            summary=str(row["summary"] or ""),
+            first_seen_at=float(row["first_seen_at"]),
+            last_seen_at=float(row["last_seen_at"]),
+            resolved_at=float(row["resolved_at"]) if row["resolved_at"] is not None else None,
+            meta=meta,
+        )
+
+    def get_agy_watch_item(self, fingerprint: str) -> AgyWatchItem | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agy_watch_items WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+        return self._row_to_agy_watch_item(row) if row is not None else None
+
+    def upsert_agy_watch_item(
+        self,
+        fingerprint: str,
+        *,
+        source_type: str,
+        host: str = "",
+        version: str = "",
+        status: str = "open",
+        bead_id: str = "",
+        repo_root: str = "",
+        title: str = "",
+        summary: str = "",
+        now: float | None = None,
+        meta: Mapping[str, Any] | None = None,
+    ) -> AgyWatchItem:
+        ts = time.time() if now is None else float(now)
+        meta_json = json.dumps(dict(meta or {}), sort_keys=True, ensure_ascii=False)
+        resolved_at = ts if status == "resolved" else None
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agy_watch_items (
+                    fingerprint, source_type, host, version, status,
+                    bead_id, repo_root, title, summary,
+                    first_seen_at, last_seen_at, resolved_at, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(fingerprint) DO UPDATE SET
+                    source_type = excluded.source_type,
+                    host = excluded.host,
+                    version = excluded.version,
+                    status = excluded.status,
+                    bead_id = CASE
+                        WHEN excluded.bead_id != '' THEN excluded.bead_id
+                        ELSE agy_watch_items.bead_id
+                    END,
+                    repo_root = CASE
+                        WHEN excluded.repo_root != '' THEN excluded.repo_root
+                        ELSE agy_watch_items.repo_root
+                    END,
+                    title = CASE
+                        WHEN excluded.title != '' THEN excluded.title
+                        ELSE agy_watch_items.title
+                    END,
+                    summary = excluded.summary,
+                    last_seen_at = excluded.last_seen_at,
+                    resolved_at = CASE
+                        WHEN excluded.status = 'resolved' THEN COALESCE(agy_watch_items.resolved_at, excluded.last_seen_at)
+                        ELSE NULL
+                    END,
+                    meta_json = excluded.meta_json
+                """,
+                (
+                    fingerprint,
+                    source_type,
+                    host,
+                    version,
+                    status,
+                    bead_id,
+                    repo_root,
+                    title,
+                    summary,
+                    ts,
+                    ts,
+                    resolved_at,
+                    meta_json,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM agy_watch_items WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_agy_watch_item(row)
+
+    def mark_agy_watch_resolved(
+        self,
+        fingerprint: str,
+        *,
+        now: float | None = None,
+        meta_update: Mapping[str, Any] | None = None,
+    ) -> AgyWatchItem | None:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            if meta_update:
+                existing = conn.execute(
+                    "SELECT meta_json FROM agy_watch_items WHERE fingerprint = ? AND status != 'resolved'",
+                    (fingerprint,),
+                ).fetchone()
+                if existing is None:
+                    return None
+                try:
+                    merged_meta = json.loads(existing["meta_json"] or "{}")
+                    if not isinstance(merged_meta, dict):
+                        merged_meta = {}
+                except (TypeError, ValueError):
+                    merged_meta = {}
+                merged_meta.update(dict(meta_update))
+                meta_json = json.dumps(merged_meta, sort_keys=True, ensure_ascii=False)
+                cur = conn.execute(
+                    """
+                    UPDATE agy_watch_items
+                    SET status = 'resolved', resolved_at = ?, last_seen_at = ?, meta_json = ?
+                    WHERE fingerprint = ? AND status != 'resolved'
+                    """,
+                    (ts, ts, meta_json, fingerprint),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE agy_watch_items
+                    SET status = 'resolved', resolved_at = ?, last_seen_at = ?
+                    WHERE fingerprint = ? AND status != 'resolved'
+                    """,
+                    (ts, ts, fingerprint),
+                )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM agy_watch_items WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+        return self._row_to_agy_watch_item(row) if row is not None else None
+
+    def list_agy_watch_items(
+        self,
+        *,
+        status: str | None = None,
+        source_type: str | None = None,
+        host: str | None = None,
+        limit: int = 200,
+    ) -> list[AgyWatchItem]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if source_type is not None:
+            clauses.append("source_type = ?")
+            params.append(source_type)
+        if host is not None:
+            clauses.append("host = ?")
+            params.append(host)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM agy_watch_items {where} ORDER BY last_seen_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_agy_watch_item(r) for r in rows]
 
     def _row_to_proactive_triage(self, row: sqlite3.Row) -> ProactiveTriageRecord:
         try:

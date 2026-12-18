@@ -17,6 +17,11 @@ from datetime import tzinfo
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from .agy_watch import (
+    AgyWatchConfig,
+    AgyWatcher,
+    load_agy_watch_config,
+)
 from .artifacts import (
     FACTORY_DIR_NAME,
     assess_honcho_closeout,
@@ -1217,6 +1222,8 @@ class FactoryController:
         proactive_config: ProactiveConfig | None = None,
         kube_watch_config: KubeWatchConfig | None = None,
         kube_watcher: KubeWatcher | None = None,
+        agy_watch_config: AgyWatchConfig | None = None,
+        agy_watcher: AgyWatcher | None = None,
         flash_router: FlashRouter | None = None,
     ) -> None:
         self.ledger = ledger or FactoryLedger()
@@ -1251,6 +1258,15 @@ class FactoryController:
             flash_router=flash_router,
             notify_human_fn=self._notify_kube_escalation,
         )
+        self._explicit_agy_watch_config = agy_watch_config
+        self.agy_watch_config = agy_watch_config or load_agy_watch_config()
+        self.agy_watcher = agy_watcher or AgyWatcher(
+            self.ledger,
+            host_name=self.fleet_config.resolved_host_name(),
+            remote_hosts_fn=self._agy_watch_remote_hosts,
+            remote_smoke_fn=self._agy_watch_remote_smoke,
+        )
+        self._agy_watch_thread: threading.Thread | None = None
         self.releases = release_watcher or ReleaseWatcher(
             self.ledger,
             herdr=self.herdr,
@@ -2844,6 +2860,72 @@ class FactoryController:
             except Exception:
                 pass
             self.record_escalation(title, body=body, sound="request", source="kube_watch")
+
+    def _agy_watch_remote_hosts(self) -> list[tuple[str, str]]:
+        snaps = list(self._fleet_snapshots)
+        if not snaps:
+            fleet_cfg = self._explicit_fleet_config or load_fleet_config()
+            if fleet_cfg.role == "master" or fleet_cfg.machines:
+                try:
+                    snaps = collect_fleet_snapshots(fleet_config=fleet_cfg)
+                except Exception:
+                    snaps = []
+        return [(snap.machine, snap.agy_version) for snap in snaps if snap.ok and snap.agy_version]
+
+    def _agy_watch_remote_smoke(self, machine: str) -> dict[str, Any]:
+        cfg = self._explicit_agy_watch_config or load_agy_watch_config()
+        payload = run_remote_factory_json(
+            machine,
+            ["agy-smoke", "--model", cfg.smoke_model, "--timeout", str(int(cfg.smoke_timeout_s)), "--json"],
+            timeout_s=max(30.0, cfg.smoke_timeout_s + 20.0),
+        )
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Unexpected remote agy-smoke response from {machine}")
+        return payload
+
+    def _maybe_kick_agy_watch_async(self) -> bool:
+        cfg = self._explicit_agy_watch_config or load_agy_watch_config()
+        if not cfg.enabled or cfg.paused:
+            return False
+        if self._agy_watch_thread is not None and self._agy_watch_thread.is_alive():
+            return False
+        now = float(self.agy_watcher.now_fn())
+        local_due = (now - self.agy_watcher._last_local_poll_at) >= cfg.local_poll_interval_s
+        upstream_due = cfg.check_upstream and (now - self.agy_watcher._last_upstream_poll_at) >= cfg.upstream_poll_interval_s
+        if not local_due and not upstream_due:
+            return False
+
+        def _runner() -> None:
+            try:
+                self.tick_agy_watch()
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_runner, name="factory-agy-watch", daemon=True)
+        self._agy_watch_thread = t
+        t.start()
+        return True
+
+    def tick_agy_watch(
+        self,
+        *,
+        force: bool = False,
+        dry_run: bool = False,
+        check_upstream: bool | None = None,
+        run_smoke_now: bool = False,
+        skip_network: bool = False,
+    ) -> dict[str, Any]:
+        """Run one bounded AGY version-bump & compatibility smoke watch tick."""
+        cfg = self._explicit_agy_watch_config or load_agy_watch_config()
+        self.agy_watch_config = cfg
+        return self.agy_watcher.tick(
+            cfg_override=cfg,
+            force=force,
+            dry_run=dry_run or self.dry_run,
+            check_upstream=check_upstream,
+            run_smoke_now=run_smoke_now,
+            skip_network=skip_network,
+        )
 
     def tick_kube_watch(
         self,
@@ -10559,6 +10641,11 @@ class FactoryController:
             if not self.dry_run and (self._explicit_kube_watch_config or load_kube_watch_config()).enabled:
                 try:
                     self.tick_kube_watch()
+                except Exception:
+                    pass
+            if not self.dry_run and (self._explicit_agy_watch_config or load_agy_watch_config()).enabled:
+                try:
+                    self._maybe_kick_agy_watch_async()
                 except Exception:
                     pass
             proactive_tick_ran = False
