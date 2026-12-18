@@ -16219,7 +16219,7 @@ class TestStartupBlockedRecovery(unittest.TestCase):
 
                 bootstrap_ready["value"] = True
                 lane_await = ledger.update_lane(lane.lane_id, status="AWAIT_INTAKE", blocker_summary="Waiting for user intake answers in task pane")
-                recovered = ctl.process_lane(lane_await, agent_statuses={lane.brain_pane: "error", lane.build_pane: "idle"})
+                recovered = ctl.process_lane(lane_await, agent_statuses={lane.brain_pane: "blocked", lane.build_pane: "idle"})
                 self.assertEqual(recovered.status, "RUN")
                 self.assertIsNone(recovered.blocker_summary)
                 self.assertEqual(recovered.pipeline_meta.get("startup_model_error_retries"), 1)

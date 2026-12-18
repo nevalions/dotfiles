@@ -5402,6 +5402,18 @@ class FactoryController:
                         statuses=statuses,
                         perm_info=perm_info,
                     )
+            model_err_lane = self._maybe_recover_startup_model_error_lane(
+                lane,
+                fdir=fdir,
+                statuses=statuses,
+                intake_pane=intake_pane,
+                intake_status=intake_status,
+                blocked_pane=blocked_pane,
+                any_working_pane=any_working_pane,
+            )
+            if model_err_lane is not None:
+                return model_err_lane
+            if blocked_pane:
                 plan_genuine_block = self.dry_run
                 if not self.dry_run:
                     for _pid in (lane.orch_pane, lane.brain_pane, lane.build_pane):
@@ -5432,17 +5444,6 @@ class FactoryController:
             )
             if recovered_lane is not None:
                 return recovered_lane
-            model_err_lane = self._maybe_recover_startup_model_error_lane(
-                lane,
-                fdir=fdir,
-                statuses=statuses,
-                intake_pane=intake_pane,
-                intake_status=intake_status,
-                blocked_pane=blocked_pane,
-                any_working_pane=any_working_pane,
-            )
-            if model_err_lane is not None:
-                return model_err_lane
             if intake_questions is not None and intake_status != "working" and not any_working_pane:
                 self._lane_intake_idle_since.pop(lane.lane_id, None)
                 return self._enter_await_intake(lane, summary=intake_summary, statuses=statuses)
@@ -7894,7 +7895,13 @@ class FactoryController:
             return None
         if lane.lane_id in self._lane_plan_brain_seen_working:
             return None
-        if blocked_pane or any_working_pane or not intake_pane or intake_status != "error":
+        if any_working_pane or not intake_pane or intake_status not in ("error", "blocked"):
+            return None
+        if blocked_pane and any(
+            statuses.get(pid) == "blocked"
+            for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
+            if pid and pid != intake_pane
+        ):
             return None
         if read_json(fdir / "blocker.json") is not None or self._read_intake_questions(fdir)[0] is not None:
             return None
