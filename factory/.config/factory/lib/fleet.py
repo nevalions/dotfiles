@@ -1017,9 +1017,15 @@ def build_local_snapshot(
     """Serialize this machine's Factory state into a compact JSON snapshot for Master HQ."""
     active_cfg = cfg or load_fleet_config()
     ref_now = time.time() if now is None else float(now)
-    lanes = ledger.list_lanes(active_only=False)
-    if active_only_lanes:
-        lanes = [ln for ln in lanes if ln.status not in ("CLEANED", "CANCELLED")]
+    all_lanes = ledger.list_lanes(active_only=False)
+    closed_lane_ids = {
+        ln.lane_id for ln in all_lanes if ln.status in ("CLEANED", "CANCELLED")
+    }
+    lanes = (
+        [ln for ln in all_lanes if ln.status not in ("CLEANED", "CANCELLED")]
+        if active_only_lanes
+        else all_lanes
+    )
     releases = ledger.list_releases(active_only=False)
     open_alerts = ledger.list_alerts(open_only=True)
     recent_events = ledger.list_events(since=ref_now - 7 * 86400, limit=40)
@@ -1032,7 +1038,11 @@ def build_local_snapshot(
     skill_observations = [r.to_dict() for r in ledger.list_skill_observations()[-1500:]] if include_skills else []
     skill_attempt_totals = [r.to_dict() for r in ledger.list_skill_attempt_totals()] if include_skills else []
     skill_evaluations = [r.to_dict() for r in ledger.list_skill_evaluations()] if include_skills else []
-    permission_requests = [r.to_dict() for r in ledger.list_permission_requests(limit=500)]
+    permission_requests = [
+        r.to_dict()
+        for r in ledger.list_permission_requests(limit=500)
+        if not (r.status == "open" and r.lane_id and r.lane_id in closed_lane_ids)
+    ]
 
     progress_out: dict[str, dict[str, Any]] = {}
     for ln in lanes:

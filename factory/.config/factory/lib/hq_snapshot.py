@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .artifacts import FACTORY_DIR_NAME
 from .beads import (
@@ -1028,6 +1028,7 @@ def build_hq_snapshot(
     now: float | None = None,
     decision_events: Sequence[EventRecord] | None = None,
     release_events: Sequence[EventRecord] | None = None,
+    closed_lane_ids: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Assemble a pure JSON-serializable snapshot of Dash, Beads, Stats, Lanes, Graphs, Releases and Skills."""
     ref_now = time.time() if now is None else now
@@ -1152,10 +1153,18 @@ def build_hq_snapshot(
     )
     recent_decisions_rows = build_recent_decisions(dec_events)
 
+    closed_perm_lane_ids: set[str] = {
+        ln.lane_id for ln in lanes if ln.status in ("CLEANED", "CANCELLED")
+    }
+    if closed_lane_ids is not None:
+        closed_perm_lane_ids.update(str(lid) for lid in closed_lane_ids if lid)
+
     open_perm_rows: list[dict[str, Any]] = []
     seen_perm_ids: set[str] = set()
     for req in permission_requests or ():
         if req.status != "open":
+            continue
+        if req.lane_id and req.lane_id in closed_perm_lane_ids:
             continue
         if req.request_id in seen_perm_ids:
             continue
@@ -1290,9 +1299,15 @@ def collect_hq_snapshot(
             async_results[name] = _try(name, fn, None)
 
     beads_snapshot = async_results.get("beads") if isinstance(async_results.get("beads"), Mapping) else {}
-    lanes = list(_try("lanes", lambda: ledger.list_lanes(active_only=False), []))
-    if active_only_lanes:
-        lanes = [ln for ln in lanes if ln.status not in ("CLEANED", "CANCELLED")]
+    all_local_lanes = list(_try("lanes", lambda: ledger.list_lanes(active_only=False), []))
+    closed_lane_ids: set[str] = {
+        ln.lane_id for ln in all_local_lanes if ln.status in ("CLEANED", "CANCELLED")
+    }
+    lanes = (
+        [ln for ln in all_local_lanes if ln.status not in ("CLEANED", "CANCELLED")]
+        if active_only_lanes
+        else all_local_lanes
+    )
     releases = list(_try("releases", lambda: ledger.list_releases(active_only=False), []))
     events = list(_try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS, limit=EVENT_FEED_LIMIT), []))
     decision_events = list(_try("decision_events", lambda: load_decision_events(ledger), []))
@@ -1345,6 +1360,9 @@ def collect_hq_snapshot(
                 remote_skill_attempt_totals.extend(rsnap.skill_attempt_totals)
                 remote_skill_evaluations.extend(rsnap.skill_evaluations)
                 remote_permission_requests.extend(rsnap.permission_requests)
+                closed_lane_ids.update(
+                    ln.lane_id for ln in rsnap.lanes if ln.status in ("CLEANED", "CANCELLED")
+                )
                 lanes.extend(rsnap.lanes)
                 releases.extend(rsnap.releases)
                 alerts.extend(rsnap.open_alerts)
@@ -1418,4 +1436,5 @@ def collect_hq_snapshot(
         errors=errors,
         decision_events=decision_events,
         release_events=release_events,
+        closed_lane_ids=closed_lane_ids,
     )

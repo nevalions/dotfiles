@@ -8101,7 +8101,15 @@ class FactoryController:
         perm_lane_ids: set[str] = set()
         remote_lanes: list[LaneRecord] = []
         remote_tokens: list[TokenUsageRecord] = []
-        open_perm_reqs = self.ledger.list_permission_requests(open_only=True)
+        all_local_lanes = self.ledger.list_lanes(active_only=False)
+        local_closed_lane_ids = {
+            ln.lane_id for ln in all_local_lanes if ln.status in ("CLEANED", "CANCELLED")
+        }
+        open_perm_reqs = [
+            req
+            for req in self.ledger.list_permission_requests(open_only=True)
+            if not (req.lane_id and req.lane_id in local_closed_lane_ids)
+        ]
         open_perm_by_lane: dict[str, list[str]] = {}
         for req in open_perm_reqs:
             if req.lane_id:
@@ -8130,7 +8138,7 @@ class FactoryController:
                         + int(row.output_tokens or 0)
                     )
             active_ids: set[str] = set()
-            for lane in self.ledger.list_lanes(active_only=False):
+            for lane in all_local_lanes:
                 if lane.status in ("CLEANED", "CANCELLED") or not lane.workspace_id:
                     continue
                 active_ids.add(lane.lane_id)
@@ -8198,8 +8206,13 @@ class FactoryController:
                 remote_perm_lane_ids: set[str] = set()
                 remote_ceo_lane_ids: set[str] = set()
                 remote_open_perm_lanes: set[str] = set()
+                remote_closed_lane_ids = {
+                    rlane.lane_id for rlane in snap.lanes if rlane.status in ("CLEANED", "CANCELLED")
+                }
                 for rreq in snap.permission_requests:
                     if rreq.status != "open":
+                        continue
+                    if rreq.lane_id and rreq.lane_id in remote_closed_lane_ids:
                         continue
                     if rreq.lane_id:
                         remote_open_perm_lanes.add(rreq.lane_id)
@@ -10336,11 +10349,48 @@ class FactoryController:
                 self._maybe_auto_rotate_singletons(self._last_collected_agents)
             except Exception:
                 pass
+            if not self.dry_run:
+                try:
+                    self.reconcile_stale_permission_requests()
+                except Exception:
+                    pass
             self._publish_sidebar_stats(agent_statuses=statuses, ceo_blocked=ceo_blocked)
             return updated
         finally:
             self._in_process_all = False
             self._ceo_dispatched_this_tick = False
+
+    def reconcile_stale_permission_requests(
+        self,
+        *,
+        lanes: Sequence[LaneRecord] | None = None,
+    ) -> int:
+        """Resolve open permission requests whose lane is already CLEANED or CANCELLED."""
+        if getattr(self.ledger, "read_only", False):
+            return 0
+        open_reqs = self.ledger.list_permission_requests(open_only=True)
+        if not open_reqs:
+            return 0
+        lane_rows = list(lanes) if lanes is not None else self.ledger.list_lanes(active_only=False)
+        closed_status_by_lane = {
+            ln.lane_id: ln.status
+            for ln in lane_rows
+            if ln.status in ("CLEANED", "CANCELLED")
+        }
+        matched_lane_ids = sorted(
+            {
+                req.lane_id
+                for req in open_reqs
+                if req.lane_id and req.lane_id in closed_status_by_lane
+            }
+        )
+        resolved_count = 0
+        for lid in matched_lane_ids:
+            outcome = "cancelled" if closed_status_by_lane[lid] == "CANCELLED" else "unknown"
+            resolved_count += len(
+                self.ledger.resolve_permission_requests(lane_id=lid, outcome=outcome)
+            )
+        return resolved_count
 
     def _teardown_lane_workspace_and_worktree(
         self,
@@ -10493,6 +10543,7 @@ class FactoryController:
             ceo_wake_retries=0,
         )
         self._resolve_lane_alerts(lane.lane_id, resolved_by="lane_cleaned")
+        self.ledger.resolve_permission_requests(lane_id=lane.lane_id, outcome="unknown")
         self._drop_ceo_inbox_lane(lane.lane_id)
         try:
             self._publish_sidebar_stats()
@@ -10548,6 +10599,7 @@ class FactoryController:
             lane_id=lane.lane_id,
         )
         self._resolve_lane_alerts(updated.lane_id, resolved_by="lane_cancelled")
+        self.ledger.resolve_permission_requests(lane_id=updated.lane_id, outcome="cancelled")
         self._drop_ceo_inbox_lane(updated.lane_id)
         try:
             self._publish_sidebar_stats()

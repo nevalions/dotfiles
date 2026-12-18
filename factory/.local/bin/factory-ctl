@@ -2434,16 +2434,26 @@ def cmd_stats(args: argparse.Namespace) -> int:
     )
 
 
-def _collect_remote_permission_requests(fleet_cfg: Any) -> list[Any]:
+def _collect_remote_permission_state(fleet_cfg: Any) -> tuple[list[Any], set[str]]:
     extra: list[Any] = []
+    closed_lane_ids: set[str] = set()
     if fleet_cfg.is_master():
         try:
             for snap in collect_fleet_snapshots(fleet_cfg, include_beads=False):
                 if snap.ok:
                     extra.extend(snap.permission_requests)
+                    closed_lane_ids.update(
+                        ln.lane_id
+                        for ln in snap.lanes
+                        if ln.status in ("CLEANED", "CANCELLED")
+                    )
         except Exception:
-            return []
-    return extra
+            return [], set()
+    return extra, closed_lane_ids
+
+
+def _collect_remote_permission_requests(fleet_cfg: Any) -> list[Any]:
+    return _collect_remote_permission_state(fleet_cfg)[0]
 
 
 def cmd_permissions(args: argparse.Namespace) -> int:
@@ -2454,17 +2464,31 @@ def cmd_permissions(args: argparse.Namespace) -> int:
     role_f = getattr(args, "role", None)
     fleet_cfg = load_fleet_config()
     use_fleet = fleet_cfg.is_master() and not bool(getattr(args, "local", False))
+    closed_lane_ids: set[str] = set()
     try:
         ledger = FactoryLedger(db_path=db_path, read_only=True)
         local_rows = ledger.list_permission_requests(
             open_only=bool(getattr(args, "open", False)) if sub == "list" else False,
             since=since_ts,
         )
+        closed_lane_ids.update(
+            ln.lane_id
+            for ln in ledger.list_lanes(active_only=False)
+            if ln.status in ("CLEANED", "CANCELLED")
+        )
     except FileNotFoundError:
         local_rows = []
-    extra_rows = _collect_remote_permission_requests(fleet_cfg) if use_fleet else []
+    if use_fleet:
+        extra_rows, remote_closed_lane_ids = _collect_remote_permission_state(fleet_cfg)
+        closed_lane_ids.update(remote_closed_lane_ids)
+    else:
+        extra_rows = []
     if sub == "list":
-        combined = [*local_rows, *extra_rows]
+        combined = [
+            r
+            for r in (*local_rows, *extra_rows)
+            if not (r.status == "open" and r.lane_id and r.lane_id in closed_lane_ids)
+        ]
         if getattr(args, "open", False):
             combined = [r for r in combined if r.status == "open"]
         if repo_f:
