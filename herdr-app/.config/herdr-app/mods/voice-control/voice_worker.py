@@ -1277,6 +1277,35 @@ class VoiceWorker:
                 return
             if self._handle_awaiting_workflow_answer(transcript, ctx, target_info):
                 return
+            if (
+                self.cfg["route_mode"] == "auto"
+                and decision.get("intent") == "dictate"
+                and voice_router._match_explicit_dictation(transcript, ctx) is None
+                and self.cfg.get("jev_enabled", True)
+                and voice_router.resolve_typesafe_api_key()
+            ):
+                self.set_phase("routing", level=0)
+                jev_dec = voice_router.route_text_with_jev(
+                    transcript,
+                    ctx,
+                    route_mode=self.cfg["route_mode"],
+                    model=str(self.cfg.get("jev_model") or "jev-1.13.0"),
+                    intent_gate=float(self.cfg.get("jev_intent_gate", 0.70)),
+                    destructive_gate=float(self.cfg.get("jev_destructive_gate", 0.85)),
+                )
+                if jev_dec is not None and jev_dec.get("intent") in {"command", "interrupt", "dictate", "workflow"}:
+                    decision = jev_dec
+            if (
+                decision.get("intent") == "workflow"
+                and not self.cfg.get("workflow_enabled", True)
+                and self.cfg["route_mode"] != "workflow"
+            ):
+                decision = voice_router._decision(
+                    "dictate",
+                    text=transcript,
+                    reason="workflow disabled fallback",
+                    transcript=transcript,
+                )
             self._finish_decision(decision, ctx, target_info)
         except Exception as exc:
             msg = str(exc)

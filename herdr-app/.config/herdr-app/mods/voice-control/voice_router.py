@@ -998,13 +998,16 @@ def transcribe_and_route_gemini(
         "You are a voice-command router for Herdr terminal multiplexer.\n"
         f"Current route_mode={mode}. Live context:\n{json.dumps(summary)}\n\n"
         "Listen to the audio. Return ONLY a JSON object with keys:\n"
-        '{"transcript": string, "intent": "command"|"dictate"|"interrupt"|"noop", '
+        '{"transcript": string, "intent": "command"|"dictate"|"interrupt"|"workflow"|"noop", '
         '"command": string|null, "args": object, "terminal": string|null, "text": string, "reason": string}.\n'
         "Rules:\n"
         "- command MUST be in allowed_commands or null.\n"
         "- For terminal.open, argv[0] MUST be in allowed_terminal_open_argv0.\n"
         "- If route_mode=='dictate', always use intent='dictate' with full text.\n"
+        "- If route_mode=='workflow', always use intent='workflow' with full text.\n"
         "- If route_mode=='commands' and audio is not a UI command/interrupt, use intent='noop'.\n"
+        "- In route_mode=='auto', use intent='workflow' for multi-stage goals, spawning factories, "
+        "fixing releases/decisions, or chaining multiple Herdr/Factory steps.\n"
         "- If user says dictate/say/ask/tell/send to <agent>, use intent='dictate' and set terminal when matched."
     )
 

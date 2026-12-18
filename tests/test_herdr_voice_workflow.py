@@ -140,6 +140,46 @@ class TestWorkflowRouting(unittest.TestCase):
         self.assertEqual(dec["intent"], "workflow")
         self.assertEqual(dec["router"], "jev")
 
+    def test_gemini_transcribe_supports_workflow_intent_and_mode(self) -> None:
+        seen_prompts: list[str] = []
+
+        def _fake_post(_url, payload, _headers):
+            seen_prompts.append(payload["contents"][0]["parts"][0]["text"])
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "transcript": "spawn a new factory in dotfiles for dark mode",
+                                            "intent": "workflow",
+                                            "command": None,
+                                            "args": {},
+                                            "terminal": None,
+                                            "text": "spawn a new factory in dotfiles for dark mode",
+                                            "reason": "multi-stage factory spawn",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+        dec = voice_router.transcribe_and_route_gemini(
+            b"RIFF\x00\x00\x00\x00WAVE",
+            SAMPLE_CONTEXT,
+            api_key="test-gem-key",
+            route_mode="auto",
+            http_post=_fake_post,
+        )
+        self.assertEqual(dec["intent"], "workflow")
+        self.assertIn('"workflow"', seen_prompts[0])
+        self.assertIn("route_mode=='workflow'", seen_prompts[0])
+
 
 class TestWorkflowValidationAndJevGating(unittest.TestCase):
     def setUp(self) -> None:
