@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .jev_questions import read_secure_env_key
+from .jev_questions import agy_model_args, model_effort_for, read_secure_env_key
 from .telemetry import parse_agy_stream_json
 
 FACTORY_DIR_NAME = ".factory"
@@ -519,10 +519,7 @@ def run_adversarial_review(
         proc = subprocess.run(
             [
                 "agy",
-                "--model",
-                model,
-                "--effort",
-                effort,
+                *agy_model_args(model, effort),
                 "--settings",
                 _readonly_print_settings(wt),
                 "--disable-slash-commands",
@@ -576,7 +573,7 @@ def run_adversarial_review(
     usage_doc: dict[str, Any] = {
         "model": resolved_model,
         "requested_model": model,
-        "effort": effort,
+        "effort": model_effort_for(model, default=effort),
         "conversation_id": str(parsed.get("conversation_id") or ""),
         "api_calls": int(parsed.get("api_calls") or (1 if parsed.get("usage") else 0)),
         "elapsed_ms": parsed.get("elapsed_ms") if isinstance(parsed.get("elapsed_ms"), int) else wall_elapsed_ms,
@@ -767,10 +764,7 @@ def run_cleanup_audit(
         proc = subprocess.run(
             [
                 "agy",
-                "--model",
-                model,
-                "--effort",
-                effort,
+                *agy_model_args(model, effort),
                 "--settings",
                 _readonly_print_settings(wt),
                 "--disable-slash-commands",

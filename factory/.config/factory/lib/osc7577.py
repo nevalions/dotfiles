@@ -16,6 +16,8 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$")
 _SESSION_FLAGS = ("--resume", "-r", "--conversation")
 _STRIP_BOOL_FLAGS = frozenset({"-c", "--continue", "--new-project"})
 _STRIP_VALUE_FLAGS = frozenset({"-r", "--resume", "--conversation", "-i", "--prompt-interactive"})
+_MODEL_EFFORT_SUFFIXES = ("-none", "-low", "-medium", "-high", "-xhigh", "-max")
+_FIXED_EFFORT_MODELS = frozenset({"gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"})
 
 
 def _sha256_hex(text: str) -> str:
@@ -201,6 +203,30 @@ def agy_conversation_exists(session_id: str, *, agy_home: Path | None = None) ->
     )
 
 
+def _model_embeds_effort(model: str | None) -> bool:
+    m = (model or "").strip().lower()
+    if not m:
+        return False
+    return m.endswith(_MODEL_EFFORT_SUFFIXES) or m in _FIXED_EFFORT_MODELS or m.startswith("gemini-pro-orchestrator-")
+
+
+def _extract_model_from_args(args: Sequence[str]) -> str | None:
+    selected: str | None = None
+    idx = 0
+    while idx < len(args):
+        arg = str(args[idx])
+        if arg == "--":
+            break
+        if arg == "--model" and idx + 1 < len(args):
+            selected = str(args[idx + 1]).strip()
+            idx += 2
+            continue
+        if arg.startswith("--model="):
+            selected = arg[len("--model=") :].strip()
+        idx += 1
+    return selected
+
+
 def build_agy_resume_args(
     base_args: Sequence[str],
     session_id: str | None,
@@ -210,9 +236,13 @@ def build_agy_resume_args(
     """Strip stale resume flags from base_args and append --resume <id> if valid and present."""
     cleaned: list[str] = []
     args = list(base_args)
+    strip_redundant_effort = _model_embeds_effort(_extract_model_from_args(args))
     idx = 0
     while idx < len(args):
         arg = str(args[idx])
+        if arg == "--":
+            cleaned.extend(str(item) for item in args[idx:])
+            break
         if arg in _STRIP_BOOL_FLAGS or any(arg.startswith(f"{flag}=") for flag in _STRIP_BOOL_FLAGS):
             idx += 1
             continue
@@ -220,6 +250,12 @@ def build_agy_resume_args(
             idx += 2 if idx + 1 < len(args) else 1
             continue
         if any(arg.startswith(f"{flag}=") for flag in _STRIP_VALUE_FLAGS):
+            idx += 1
+            continue
+        if strip_redundant_effort and arg == "--effort":
+            idx += 2 if idx + 1 < len(args) and not str(args[idx + 1]).startswith("-") else 1
+            continue
+        if strip_redundant_effort and arg.startswith("--effort="):
             idx += 1
             continue
         cleaned.append(arg)

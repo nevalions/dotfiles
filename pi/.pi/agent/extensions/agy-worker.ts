@@ -11,6 +11,8 @@ import { worktreeSampler } from "../team/worktree-activity.mjs";
 import { Type } from "typebox";
 
 const efforts = ["low", "medium", "high", "xhigh", "max"];
+const agyModelEmbedsEffort = (id: string) =>
+  /(?:-(?:none|low|medium|high|xhigh|max))$|^gemini-pro-orchestrator(?:$|-)/i.test(id.trim());
 const runIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function writerFenceDiagnostic(stderr: string): string {
@@ -446,7 +448,7 @@ export default function (pi: ExtensionAPI, stream = runAgyStream) {
       const writerArgs = restricted
         ? [join(homedir(), ".pi/agent/bin/pi.managed"), "--mode", "text", "-p", "--no-approve", "--no-session", "--no-extensions",
           "--no-mcp", "--no-skills", "--tools", "read,grep,find,ls,edit,write", "--model", model, "--thinking", effort, prompt]
-        : ["agy", "--model", model, "--effort", effort, "--mode", "accept-edits",
+        : ["agy", "--model", model, ...(effort && !agyModelEmbedsEffort(model) ? ["--effort", effort] : []), "--mode", "accept-edits",
           "--disable-slash-commands", "--output-format", "stream-json", "--print", prompt];
       const result = await (async () => {
         try {

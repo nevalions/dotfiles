@@ -23,7 +23,7 @@ const { default: extension, denialSummary, namespaceArgs } = await import(`data:
 const ok = { code: 0, stdout: '', stderr: '' };
 const success = { ...ok, stdout: JSON.stringify({ status: 'SUCCESS', response: 'edited' }) };
 
-async function fixture(t, { team = true, heartbeat = async () => ok, idle = ok, launch = async () => success } = {}) {
+async function fixture(t, { team = true, heartbeat = async () => ok, idle = ok, launch = async () => success, flagOverrides = {} } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), 'pi-agy-test-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const flags = new Map();
@@ -33,7 +33,10 @@ async function fixture(t, { team = true, heartbeat = async () => ok, idle = ok, 
   extension({
     on(name, callback) { hooks[name] = callback; },
     registerFlag(name, options) { flags.set(name, options.default); },
-    getFlag(name) { return name === 'agy-team' ? team : flags.get(name); },
+    getFlag(name) {
+      if (name === 'agy-team') return team;
+      return Object.prototype.hasOwnProperty.call(flagOverrides, name) ? flagOverrides[name] : flags.get(name);
+    },
     registerTool(value) { tool = value; },
     async exec(command, args, options) {
       calls.push([command, args, options.cwd]);
@@ -77,6 +80,26 @@ test('plain Pi does not touch Beads and removes its write probe', async t => {
   assert.equal(calls.filter(([command]) => command === 'bd').length, 0);
   assert.deepEqual(await readdir(cwd), []);
   assert(calls.some(([command, args]) => command === 'flock' && args.includes('--unshare-pid') && args.includes('accept-edits')));
+});
+
+test('plain Pi passes --effort only for base AGY models without embedded effort suffix', async t => {
+  const baseRun = await fixture(t, {
+    team: false,
+    flagOverrides: { 'agy-model': 'gemini-4-hydrogen', 'agy-effort': 'medium' },
+  });
+  await baseRun.execute();
+  const baseArgs = baseRun.calls.find(([, args]) => args.includes('--print'))[1];
+  assert.equal(baseArgs[baseArgs.indexOf('--model') + 1], 'gemini-4-hydrogen');
+  assert.equal(baseArgs[baseArgs.indexOf('--effort') + 1], 'medium');
+
+  const suffixedRun = await fixture(t, {
+    team: false,
+    flagOverrides: { 'agy-model': 'gemini-4-neon-high', 'agy-effort': 'high' },
+  });
+  await suffixedRun.execute();
+  const suffixedArgs = suffixedRun.calls.find(([, args]) => args.includes('--print'))[1];
+  assert.equal(suffixedArgs[suffixedArgs.indexOf('--model') + 1], 'gemini-4-neon-high');
+  assert.equal(suffixedArgs.includes('--effort'), false);
 });
 
 test('agy_worker injects resolved proxy env into stream without mutating parent process.env', async t => {
@@ -329,7 +352,7 @@ test('team falls back AGY -> Flash writer (high) -> Sol writer (medium) without 
   assert.equal(count, 1);
   const agyArgs = calls.find(([, args]) => args.includes('--print'))[1];
   assert.equal(agyArgs[agyArgs.indexOf('--model') + 1], 'gemini-4-hydrogen-high');
-  assert.equal(agyArgs[agyArgs.indexOf('--effort') + 1], 'high');
+  assert.equal(agyArgs.includes('--effort'), false);
 
   await assertOffer(execute(undefined, true, modelRegistry), /rate or quota limit.*resumeWithFallback for openai-codex\/gpt-6\.1-sol \(medium\)/);
   assert.equal(count, 2);

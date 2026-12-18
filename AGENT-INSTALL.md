@@ -47,7 +47,7 @@ The Pi usage extension keeps the native session usage display for all providers.
 
 The installed AGY extension is auto-loaded by plain `pi`. Launch Pi from a disposable project or task worktree and explicitly ask it to use `agy_worker`. The default is AGY `gemini-4-hydrogen-high` at `high` effort. For a different plain-Pi worker, list IDs with `agy models` and launch, for example, `pi --agy-model gemini-4-neon-high --agy-effort high`.
 
-Ask Pi: “Use `agy_worker` to create `hello.txt` with `hello` and a trailing newline. Tell AGY to use its file-write tool, not Bash, and to report back without running checks. Then verify the file yourself.” The worker model and effort are separate from Pi's own `--model` and `--thinking` options. Use a matching effort for model IDs that already include it.
+Ask Pi: “Use `agy_worker` to create `hello.txt` with `hello` and a trailing newline. Tell AGY to use its file-write tool, not Bash, and to report back without running checks. Then verify the file yourself.” The worker model and effort are separate from Pi's own `--model` and `--thinking` options. For AGY model IDs that already include an effort suffix (such as `gemini-4-hydrogen-high`), `agy_worker` omits `--effort` automatically.
 
 The worker runs in Pi's current directory with AGY's `accept-edits` mode, a 10-minute deadline, and no permission bypass. AGY cannot prompt for shell permissions in print mode; if it denies a tool, inspect for partial edits and run the required checks separately in Pi. A worktree is not a permission sandbox. Use only projects you are authorized to share with AGY's model provider. `pi-team` pins its implementation worker to Hydrogen High regardless of plain-Pi flag settings and requires a linked Git worktree for delegation.
 

@@ -63,7 +63,7 @@ class AgyOsc7577Tests(unittest.TestCase):
                 [
                     "agy",
                     "--model",
-                    "gemini-4-hydrogen-medium",
+                    "gemini-4-hydrogen",
                     "--effort",
                     "high",
                     "-c",
@@ -81,13 +81,60 @@ class AgyOsc7577Tests(unittest.TestCase):
             [
                 "agy",
                 "--model",
-                "gemini-4-hydrogen-medium",
+                "gemini-4-hydrogen",
                 "--effort",
                 "high",
                 "--add-dir",
                 "/tmp/extra",
                 "--resume",
                 "new-session-99",
+            ],
+        )
+
+        self.assertEqual(
+            osc7577.sanitize_agy_resume_argv(
+                [
+                    "agy",
+                    "--model",
+                    "gemini-4-hydrogen-medium",
+                    "--effort",
+                    "medium",
+                    "--add-dir",
+                    "/tmp/extra",
+                ],
+                "new-session-100",
+            ),
+            [
+                "agy",
+                "--model",
+                "gemini-4-hydrogen-medium",
+                "--add-dir",
+                "/tmp/extra",
+                "--resume",
+                "new-session-100",
+            ],
+        )
+
+        self.assertEqual(
+            osc7577.sanitize_agy_resume_argv(
+                [
+                    "agy",
+                    "--effort=high",
+                    "--model=gemini-pro-orchestrator-neon",
+                    "--",
+                    "--effort",
+                    "literal",
+                ],
+                "new-session-101",
+            ),
+            [
+                "agy",
+                "--model=gemini-pro-orchestrator-neon",
+                "--",
+                "--effort",
+                "literal",
+                "--resume",
+                "new-session-101",
             ],
         )
 

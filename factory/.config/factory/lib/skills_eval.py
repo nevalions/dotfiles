@@ -25,6 +25,7 @@ from .jev_questions import (
     MODEL_BUILDER_FAST,
     MODEL_CEO,
     MODEL_ORCHESTRATOR,
+    agy_model_args,
 )
 from .ledger import FactoryLedger
 from .telemetry import parse_agy_stream_json, record_opencode_usage
@@ -248,10 +249,7 @@ class AgyHeadlessEvalAdapter:
 
         cmd = [
             self.agy_bin,
-            "--model",
-            model,
-            "--effort",
-            effort,
+            *agy_model_args(model, effort),
             "--output-format",
             "stream-json",
             "--settings",

@@ -50,17 +50,43 @@ BRAIN_TIER_LADDER: tuple[str, ...] = (MODEL_BRAIN_FAST, MODEL_BRAIN_STANDARD, MO
 BUILDER_TIER_LADDER: tuple[str, ...] = (MODEL_BUILDER_FAST, MODEL_BUILDER_DEFAULT, MODEL_ORCHESTRATOR)
 
 
+_MODEL_EFFORT_SUFFIXES: tuple[str, ...] = ("-none", "-low", "-medium", "-high", "-xhigh", "-max")
+_FIXED_EFFORT_MODELS: frozenset[str] = frozenset({"gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"})
+
+
 def model_effort_for(model: str, *, default: str = "medium") -> str:
     m = (model or "").strip().lower()
+    if m.endswith("-none"):
+        return "none"
     if m.endswith("-low"):
         return "low"
     if m.endswith("-medium"):
         return "medium"
     if m.endswith("-xhigh"):
         return "xhigh"
+    if m.endswith("-max"):
+        return "max"
     if m.endswith("-high"):
         return "high"
     return default
+
+
+def agy_model_embeds_effort(model: str | None) -> bool:
+    m = (model or "").strip().lower()
+    if not m:
+        return False
+    return m.endswith(_MODEL_EFFORT_SUFFIXES) or m in _FIXED_EFFORT_MODELS or m.startswith("gemini-pro-orchestrator-")
+
+
+def agy_model_args(model: str | None, effort: str | None = None) -> list[str]:
+    m = (model or "").strip()
+    args: list[str] = []
+    if m:
+        args.extend(["--model", m])
+    eff = (effort or "").strip().lower()
+    if eff and m and not agy_model_embeds_effort(m):
+        args.extend(["--effort", eff])
+    return args
 
 
 def promote_model_tier(model: str, *, role: str) -> str:

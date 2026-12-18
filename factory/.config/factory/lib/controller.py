@@ -165,6 +165,7 @@ from .jev_questions import (
     MODEL_CEO,
     MODEL_ORCHESTRATOR,
     FactoryJevRouter,
+    agy_model_args,
     model_effort_for,
     promote_model_tier,
 )
@@ -1126,10 +1127,7 @@ def _build_agy_pane_args(
     add_dir_args: Sequence[str] = (),
 ) -> list[str]:
     return [
-        "--model",
-        model,
-        "--effort",
-        effort,
+        *agy_model_args(model, effort),
         "--mode",
         "auto",
         "--sandbox",
@@ -2620,7 +2618,7 @@ class FactoryController:
         cfg = self._explicit_proactive_config or load_proactive_config()
         prompt_path = self.prompts_dir / "proactive.md"
         kind = os.environ.get("FACTORY_PROACTIVE_KIND", "").strip() or "agy"
-        effort = "low" if cfg.model.endswith("-low") else ("medium" if cfg.model.endswith("-medium") else "high")
+        effort = model_effort_for(cfg.model, default="high")
         if kind == "agy":
             args = _build_agy_pane_args(
                 model=cfg.model,

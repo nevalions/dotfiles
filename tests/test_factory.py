@@ -1057,6 +1057,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             starts = {c[1][0]: c[2]["args"] for c in herdr.calls if c[0] == "agent_start"}
             self.assertIn("auto", starts["ceo"])
             self.assertNotIn("accept-edits", starts["ceo"])
+            self.assertNotIn("--effort", starts["ceo"])
             self.assertIn("--sandbox", starts["ceo"])
             self.assertIn("--settings", starts["ceo"])
             ceo_cfg = json.loads(Path(up_res["ceo_settings"]).read_text(encoding="utf-8"))
@@ -1070,6 +1071,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
                 key = f"{role}-{lane.lane_id}"
                 self.assertIn("auto", starts[key], f"{key} should launch in --mode auto")
                 self.assertNotIn("accept-edits", starts[key], f"{key} should not launch in --mode accept-edits")
+                self.assertNotIn("--effort", starts[key], f"{key} should omit redundant --effort for suffixed models")
                 self.assertIn("--sandbox", starts[key], f"{key} should pass --sandbox")
                 self.assertIn("--settings", starts[key], f"{key} should pass --settings with trustedWorkspaces")
             lane_cfg = json.loads((factory_dir(lane.worktree_path) / "pane-settings.json").read_text(encoding="utf-8"))
@@ -11780,9 +11782,9 @@ class TestIntakeAlerting(unittest.TestCase):
             brain_args = start_calls[f"brain-{lane.lane_id}"]
             build_args = start_calls[f"build-{lane.lane_id}"]
             self.assertIn(MODEL_BRAIN_FAST, brain_args)
-            self.assertIn("medium", brain_args)
+            self.assertNotIn("--effort", brain_args)
             self.assertIn(MODEL_BUILDER_FAST, build_args)
-            self.assertIn("low", build_args)
+            self.assertNotIn("--effort", build_args)
 
             # Simulate review VERDICT: FIX -> auto-upgrades Builder to medium & rotates build pane, queues Brain upgrade to high
             fdir = factory_dir(lane.worktree_path)
@@ -11804,7 +11806,7 @@ class TestIntakeAlerting(unittest.TestCase):
             rotated_starts = [c for c in herdr.calls if c[0] == "agent_start" and c[1][0] == f"build-{lane.lane_id}"]
             self.assertEqual(len(rotated_starts), 1)
             self.assertIn(MODEL_BUILDER_DEFAULT, rotated_starts[0][2]["args"])
-            self.assertIn("medium", rotated_starts[0][2]["args"])
+            self.assertNotIn("--effort", rotated_starts[0][2]["args"])
 
             upgrade_events = ledger.list_events(lane_id=lane.lane_id, kind="model_tier_upgrade")
             self.assertEqual(len(upgrade_events), 1)
@@ -15053,6 +15055,7 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
                 cmd = mock_run.call_args[0][0]
                 self.assertIn("--output-format", cmd)
                 self.assertIn("stream-json", cmd)
+                self.assertNotIn("--effort", cmd)
             self.assertIn("NO BLOCKING DEFECTS FOUND", adv_path.read_text(encoding="utf-8"))
             usage_doc = json.loads((wt / ".factory" / "adversarial.usage.json").read_text(encoding="utf-8"))
             self.assertEqual(usage_doc["conversation_id"], "adv-conv-1")
@@ -15077,9 +15080,101 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
             with mock.patch("lib.artifacts.subprocess.run") as mock_run:
                 mock_run.return_value = subprocess.CompletedProcess(["agy"], 0, stdout=stream_cleanup, stderr="")
                 audit = artifacts_mod.run_cleanup_audit(wt, summary={"lane_id": "l1"}, dry_run=False)
+                self.assertNotIn("--effort", mock_run.call_args[0][0])
             self.assertEqual(audit["verdict"], "APPROVE")
             self.assertEqual(audit["conversation_id"], "clean-conv-1")
             self.assertEqual(audit["usage"]["input_tokens"], 80)
+
+    def test_agy_model_args_omits_effort_for_suffixed_and_fixed_models(self) -> None:
+        from lib import controller as ctl_mod
+        from lib import jev_questions as jq_mod
+        from lib import osc7577 as fac_osc
+        from lib import skills_eval as se_mod
+
+        for model in (
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-neon-xhigh",
+            "claude-opus-5-5-high",
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-neon",
+        ):
+            self.assertTrue(jq_mod.agy_model_embeds_effort(model), model)
+            self.assertEqual(jq_mod.agy_model_args(model, "high"), ["--model", model])
+
+        for base_model in ("gemini-4-hydrogen", "claude-opus-5-5", "gemini-api://gemini-2.5-pro"):
+            self.assertFalse(jq_mod.agy_model_embeds_effort(base_model), base_model)
+            self.assertEqual(jq_mod.agy_model_args(base_model, "high"), ["--model", base_model, "--effort", "high"])
+            self.assertEqual(jq_mod.agy_model_args(base_model, ""), ["--model", base_model])
+
+        self.assertEqual(jq_mod.agy_model_args("", "high"), [])
+
+        pane_suffixed = ctl_mod._build_agy_pane_args(
+            model="gemini-4-hydrogen-high",
+            effort="high",
+            settings_path="/tmp/pane.json",
+        )
+        self.assertNotIn("--effort", pane_suffixed)
+        pane_base = ctl_mod._build_agy_pane_args(
+            model="gemini-4-hydrogen",
+            effort="medium",
+            settings_path="/tmp/pane.json",
+        )
+        self.assertIn("--effort", pane_base)
+        self.assertEqual(pane_base[pane_base.index("--effort") + 1], "medium")
+
+        self.assertEqual(
+            fac_osc.build_agy_resume_args(
+                ["--model", "gemini-4-neon-high", "--effort", "high", "--mode", "auto"],
+                None,
+            ),
+            ["--model", "gemini-4-neon-high", "--mode", "auto"],
+        )
+        self.assertEqual(
+            fac_osc.build_agy_resume_args(
+                ["--model", "gemini-4-neon", "--effort", "high", "--mode", "auto"],
+                None,
+            ),
+            ["--model", "gemini-4-neon", "--effort", "high", "--mode", "auto"],
+        )
+
+        with tempfile.TemporaryDirectory(prefix="eval-effort-") as td:
+            root = Path(td)
+            home_dir = root / "home"
+            ws_dir = root / "ws"
+            ws_dir.mkdir()
+            recorded_cmds: list[list[str]] = []
+
+            def fake_runner(cmd, **kwargs):
+                recorded_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"event": "result", "result": {"response": "ok"}}) + "\n",
+                    stderr="",
+                )
+
+            adapter = se_mod.AgyHeadlessEvalAdapter(runner=fake_runner)
+            adapter.run_prompt(
+                prompt="hi",
+                model="gemini-4-hydrogen-medium",
+                effort="medium",
+                home_dir=home_dir,
+                workspace_dir=ws_dir,
+                skill_index_by_realpath={},
+            )
+            adapter.run_prompt(
+                prompt="hi",
+                model="gemini-4-hydrogen",
+                effort="medium",
+                home_dir=home_dir,
+                workspace_dir=ws_dir,
+                skill_index_by_realpath={},
+            )
+            self.assertNotIn("--effort", recorded_cmds[0])
+            self.assertIn("--effort", recorded_cmds[1])
+            self.assertEqual(recorded_cmds[1][recorded_cmds[1].index("--effort") + 1], "medium")
 
     def test_stats_and_stats_view_all_gates_and_token_scopes(self) -> None:
         from lib import stats as stats_mod
