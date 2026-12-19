@@ -100,6 +100,8 @@ DEFAULT_NEEDS_CEO_RETRY_MAX_BACKOFF_SECONDS = 1800.0
 DEFAULT_CEO_WAKE_PENDING_RETRY_SECONDS = 30.0
 STARTUP_RECOVERY_MAX_ATTEMPTS = 3
 STARTUP_RECOVERY_COOLDOWN_SECONDS = 30.0
+STARTUP_AUTO_MODE_GRACE_SECONDS = 10.0
+STARTUP_AUTO_MODE_MAX_RESTARTS = 2
 
 
 def _prompt_result_not_started(res: Any) -> bool:
@@ -110,6 +112,8 @@ _STARTUP_PENDING_META_KEYS = (
     "startup_blocked_panes",
     "startup_recovery_attempts",
     "startup_recovery_last_at",
+    "startup_auto_mode_restarts",
+    "startup_auto_mode_last_at",
 )
 _AGY_STARTUP_MODEL_ERROR_RE = re.compile(
     r"plan\s+model\s+not\s+specified;\s*you\s+must\s+specify\s+a\s+valid\s+model",
@@ -1292,6 +1296,7 @@ class FactoryController:
         self._proactive_live_status: str | None = None
         self._last_ceo_status: str | None = None
         self._last_startup_bootstrap_pending: set[str] = set()
+        self._startup_auto_mode_missing_since: dict[tuple[str, str], float] = {}
         self._ceo_settled_at: float | None = None
         self._ignore_next_ceo_reply_clear: bool = False
         self._last_consumed_ceo_prompt_id: int = self._load_latest_ceo_prompt_event_id()
@@ -4748,13 +4753,19 @@ class FactoryController:
         )
         return res
 
-    def _rotate_pane(self, lane: LaneRecord, role: str) -> tuple[LaneRecord, bool]:
-        """Rotate a build or brain pane into a fresh Herdr pane + cold AGY session."""
-        if role not in ("build", "brain"):
+    def _rotate_pane(
+        self,
+        lane: LaneRecord,
+        role: str,
+        *,
+        allow_bootstrap_incomplete: bool = False,
+    ) -> tuple[LaneRecord, bool]:
+        """Rotate an orch, build, or brain pane into a fresh Herdr pane + cold AGY session."""
+        if role not in ("orch", "build", "brain"):
             return lane, False
         if not self.dry_run and not self.herdr.is_inside_herdr():
             return lane, False
-        old_pane = lane.build_pane if role == "build" else lane.brain_pane
+        old_pane = lane.build_pane if role == "build" else (lane.brain_pane if role == "brain" else lane.orch_pane)
         if not old_pane:
             return lane, False
         direction = "down" if (lane.lane_count == 3 and role == "build") else "right"
@@ -4778,6 +4789,13 @@ class FactoryController:
                     settings_path=lane_settings,
                     add_dir_args=add_dir_args,
                 )
+            elif role == "orch":
+                args = _build_agy_pane_args(
+                    model=MODEL_ORCHESTRATOR,
+                    effort=model_effort_for(MODEL_ORCHESTRATOR, default="xhigh"),
+                    settings_path=lane_settings,
+                    add_dir_args=add_dir_args,
+                )
             else:
                 lane_brain_model = self._lane_brain_model(lane)
                 args = _build_agy_pane_args(
@@ -4786,14 +4804,28 @@ class FactoryController:
                     settings_path=lane_settings,
                     add_dir_args=add_dir_args,
                 )
-            self.herdr.agent_start(_agent_name(role, lane.lane_id), kind="agy", pane_id=new_pane, args=args)
-            self._wait_for_pane_ready(new_pane, _agent_name(role, lane.lane_id))
+            bootstrap_incomplete = False
+            try:
+                self.herdr.agent_start(_agent_name(role, lane.lane_id), kind="agy", pane_id=new_pane, args=args)
+            except HerdrError as exc:
+                if allow_bootstrap_incomplete and "agy bootstrap incomplete" in f"{exc} {exc.stderr}".lower():
+                    bootstrap_incomplete = True
+                else:
+                    raise
+            if not bootstrap_incomplete:
+                self._wait_for_pane_ready(new_pane, _agent_name(role, lane.lane_id))
             self.ledger.finish_open_agent_tasks(lane.lane_id, role=role, status="rotated", outcome="pane_rotated")
-            field = "build_pane" if role == "build" else "brain_pane"
+            field = "build_pane" if role == "build" else ("brain_pane" if role == "brain" else "orch_pane")
             lane = self.ledger.update_lane(lane.lane_id, **{field: new_pane})
             self.ledger.record_event(
                 "pane_rotated",
-                {"role": role, "old_pane": old_pane, "new_pane": new_pane, "repair_rounds": lane.repair_rounds},
+                {
+                    "role": role,
+                    "old_pane": old_pane,
+                    "new_pane": new_pane,
+                    "repair_rounds": lane.repair_rounds,
+                    **({"bootstrap_incomplete": True} if bootstrap_incomplete else {}),
+                },
                 lane_id=lane.lane_id,
             )
             return lane, True
@@ -7790,6 +7822,28 @@ class FactoryController:
         self._lane_intake_idle_since.pop(lane_id, None)
         self._lane_last_intake_status.pop(lane_id, None)
 
+    def _pane_agy_bootstrap_status(self, pane_id: str | None) -> dict[str, Any]:
+        default_ready = {
+            "ready": True,
+            "experiments_refreshed": True,
+            "model_propagated": True,
+            "auto_mode": "not_requested",
+            "ccpa_fallback": False,
+            "log_readable": False,
+        }
+        if not pane_id or self.dry_run:
+            return default_ready
+        fn = getattr(self.herdr, "agy_bootstrap_status", None)
+        if callable(fn):
+            try:
+                res = fn(pane_id, require_model=True)
+                if isinstance(res, dict):
+                    return res
+            except Exception:
+                return default_ready
+        ready = self._is_pane_agy_bootstrap_ready(pane_id)
+        return {**default_ready, "ready": ready}
+
     def _is_pane_agy_bootstrap_ready(self, pane_id: str | None) -> bool:
         if not pane_id or self.dry_run:
             return True
@@ -7800,6 +7854,129 @@ class FactoryController:
             return bool(fn(pane_id, require_model=True))
         except Exception:
             return True
+
+    def _handle_startup_auto_mode_missing(
+        self,
+        lane: LaneRecord,
+        *,
+        role: str,
+        pane_id: str,
+        meta: dict[str, Any],
+        statuses: dict[str, str],
+    ) -> LaneRecord | None:
+        st = self._pane_agy_bootstrap_status(pane_id)
+        key = (lane.lane_id, pane_id)
+        if not (st.get("experiments_refreshed") and st.get("auto_mode") == "missing"):
+            self._startup_auto_mode_missing_since.pop(key, None)
+            return None
+        grace_s = self._env_float("FACTORY_AGY_AUTO_MODE_GRACE_SECONDS", STARTUP_AUTO_MODE_GRACE_SECONDS, minimum=0.0)
+        first_seen = self._startup_auto_mode_missing_since.setdefault(key, time.monotonic())
+        if (time.monotonic() - first_seen) < grace_s:
+            return None
+        self._startup_auto_mode_missing_since.pop(key, None)
+        target_name = _agent_name(role, lane.lane_id)
+        max_restarts = self._env_int("FACTORY_STARTUP_AUTO_MODE_MAX_RESTARTS", STARTUP_AUTO_MODE_MAX_RESTARTS, minimum=1)
+        restarts = int(meta.get("startup_auto_mode_restarts") or 0)
+        if restarts >= max_restarts:
+            msg = (
+                f"AGY --mode auto did not activate on {target_name} "
+                f"(SetCycleMode called: auto missing) after {restarts} restart(s)"
+            )[:240]
+            meta.pop("startup_bootstrap_pending", None)
+            meta.pop("startup_intake_pending", None)
+            updated = self.ledger.update_lane(
+                lane.lane_id,
+                status="NEEDS_USER",
+                blocker_summary=msg,
+                failure_category="startup_blocked",
+                pipeline_meta=meta,
+            )
+            self.ledger.record_event(
+                "startup_auto_mode_failed",
+                {
+                    "role": role,
+                    "pane_id": pane_id,
+                    "target": target_name,
+                    "restarts": restarts,
+                    "ccpa_fallback": bool(st.get("ccpa_fallback")),
+                },
+                lane_id=lane.lane_id,
+            )
+            self.ledger.open_alert(
+                f"AGY auto mode inactive: {lane.lane_id}",
+                body=msg,
+                lane_id=lane.lane_id,
+                source="startup_blocked",
+                sound="error",
+            )
+            self._wake_ceo(
+                updated,
+                f"startup_auto_mode:{lane.lane_id}:{restarts}",
+                {
+                    "event": "BLOCKED",
+                    "lane_id": lane.lane_id,
+                    "stage": updated.stage,
+                    "reason": msg,
+                },
+            )
+            try:
+                self._publish_sidebar_stats(agent_statuses=statuses)
+            except Exception:
+                pass
+            return updated
+        rotated_lane, ok = self._rotate_pane(lane, role, allow_bootstrap_incomplete=True)
+        meta["startup_auto_mode_restarts"] = restarts + 1
+        meta["startup_auto_mode_last_at"] = time.time()
+        meta["startup_intake_pending"] = True
+        meta["startup_bootstrap_pending"] = True
+        blocked_panes = [str(n) for n in (meta.get("startup_blocked_panes") or []) if n]
+        if target_name not in blocked_panes:
+            blocked_panes.append(target_name)
+        meta["startup_blocked_panes"] = blocked_panes
+        if not ok:
+            updated = self.ledger.update_lane(rotated_lane.lane_id, pipeline_meta=meta)
+            self.ledger.record_event(
+                "startup_auto_mode_restart_failed",
+                {
+                    "role": role,
+                    "pane_id": pane_id,
+                    "target": target_name,
+                    "attempt": restarts + 1,
+                    "ccpa_fallback": bool(st.get("ccpa_fallback")),
+                },
+                lane_id=lane.lane_id,
+            )
+            return updated
+        new_pane = (
+            rotated_lane.build_pane
+            if role == "build"
+            else (rotated_lane.brain_pane if role == "brain" else rotated_lane.orch_pane)
+        )
+        msg = f"Restarted {target_name} because AGY --mode auto did not activate; waiting for bootstrap"[:240]
+        updated = self.ledger.update_lane(
+            rotated_lane.lane_id,
+            status="RUN",
+            blocker_summary=msg,
+            failure_category=None,
+            pipeline_meta=meta,
+        )
+        self.ledger.record_event(
+            "startup_auto_mode_restart",
+            {
+                "role": role,
+                "old_pane": pane_id,
+                "new_pane": new_pane,
+                "target": target_name,
+                "attempt": restarts + 1,
+                "ccpa_fallback": bool(st.get("ccpa_fallback")),
+            },
+            lane_id=lane.lane_id,
+        )
+        try:
+            self._publish_sidebar_stats(agent_statuses=statuses)
+        except Exception:
+            pass
+        return updated
 
     def _is_startup_blocked_pending_intake(self, lane: LaneRecord, fdir: Path) -> bool:
         if lane.stage != "plan" or (fdir / "plan.md").exists():
@@ -7839,15 +8016,32 @@ class FactoryController:
             return None
         if blocked_pane or any_working_pane or not intake_pane or intake_status not in ("idle", "done"):
             return None
-        if not self._is_pane_agy_bootstrap_ready(intake_pane):
-            return None
         meta = dict(lane.pipeline_meta or {})
+        intake_role = "orch" if intake_pane == lane.orch_pane else ("brain" if intake_pane == lane.brain_pane else "build")
+        if not self._is_pane_agy_bootstrap_ready(intake_pane):
+            restarted = self._handle_startup_auto_mode_missing(
+                lane,
+                role=intake_role,
+                pane_id=intake_pane,
+                meta=meta,
+                statuses=statuses,
+            )
+            return restarted
+        self._startup_auto_mode_missing_since.pop((lane.lane_id, intake_pane), None)
         if meta.get("startup_bootstrap_pending"):
             pending_names = {str(n) for n in (meta.get("startup_blocked_panes") or []) if n}
             for role_prefix, pid in (("orch", lane.orch_pane), ("brain", lane.brain_pane), ("build", lane.build_pane)):
                 if pid and pid != intake_pane and _agent_name(role_prefix, lane.lane_id) in pending_names:
                     if not self._is_pane_agy_bootstrap_ready(pid):
-                        return None
+                        restarted = self._handle_startup_auto_mode_missing(
+                            lane,
+                            role=role_prefix,
+                            pane_id=pid,
+                            meta=meta,
+                            statuses=statuses,
+                        )
+                        return restarted
+                    self._startup_auto_mode_missing_since.pop((lane.lane_id, pid), None)
         max_attempts = self._env_int("FACTORY_STARTUP_RECOVERY_MAX_ATTEMPTS", STARTUP_RECOVERY_MAX_ATTEMPTS, minimum=1)
         cooldown_s = self._env_float("FACTORY_STARTUP_RECOVERY_COOLDOWN_SECONDS", STARTUP_RECOVERY_COOLDOWN_SECONDS, minimum=0.0)
         attempts = int(meta.get("startup_recovery_attempts") or 0)
@@ -8270,6 +8464,19 @@ class FactoryController:
                     role = role or r
                     agent_name = agent_name or _agent_name(r, lane.lane_id)
                     break
+
+        auto_mode_missing = False
+        if pane_id and not self.dry_run:
+            st_fn = getattr(self.herdr, "agy_bootstrap_status", None)
+            if callable(st_fn):
+                try:
+                    st = st_fn(pane_id, require_model=False)
+                    auto_mode_missing = isinstance(st, dict) and st.get("auto_mode") == "missing"
+                except Exception:
+                    auto_mode_missing = False
+        if auto_mode_missing and "auto mode inactive" not in summary.lower():
+            suffix = " (AGY --mode auto inactive)"
+            summary = f"{summary[: 240 - len(suffix)]}{suffix}"
 
         perm_rec = None
         perm_created = True

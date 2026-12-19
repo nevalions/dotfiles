@@ -16228,6 +16228,141 @@ class TestStartupBlockedRecovery(unittest.TestCase):
                 self.assertIn("task.json intake", prompts_after[0][1][1])
                 self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="startup_blocked_recovered")), 1)
 
+    def test_startup_recovery_restarts_pane_when_auto_mode_missing_and_escalates_after_cap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-auto-mode-restart-") as td:
+            base = Path(td)
+            repo = base / "portals"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=False)
+            build_panes = {"seq": 0}
+            pane_states: dict[str, dict[str, Any]] = {}
+
+            def fake_start(name: str, kind: str, pane_id: str, args: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+                if name.startswith("build-"):
+                    build_panes["seq"] += 1
+                    raise HerdrError(
+                        f"agent_not_ready: {name} agy bootstrap incomplete (auto mode not active after experiment refresh)"
+                    )
+                pane_states[pane_id] = {
+                    "ready": True,
+                    "experiments_refreshed": True,
+                    "model_propagated": True,
+                    "auto_mode": "active",
+                    "ccpa_fallback": False,
+                }
+                return {"ok": True}
+
+            def fake_status(pane_id: str, *, require_model: bool = True) -> dict[str, Any]:
+                return dict(
+                    pane_states.get(
+                        pane_id,
+                        {
+                            "ready": False,
+                            "experiments_refreshed": True,
+                            "model_propagated": True,
+                            "auto_mode": "missing",
+                            "ccpa_fallback": True,
+                        },
+                    )
+                )
+
+            split_counter = {"n": 0}
+
+            def fake_split(*args: Any, **kwargs: Any) -> dict[str, str]:
+                split_counter["n"] += 1
+                return {"pane_id": f"p-build-{split_counter['n']}"}
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "FACTORY_AGY_AUTO_MODE_GRACE_SECONDS": "0",
+                        "FACTORY_STARTUP_AUTO_MODE_MAX_RESTARTS": "1",
+                    },
+                ),
+                mock.patch.object(ctl, "_herdr_ready_for_worktree", return_value=True),
+                mock.patch.object(herdr, "is_inside_herdr", return_value=True),
+                mock.patch.object(
+                    herdr,
+                    "worktree_open",
+                    return_value={"workspace": {"workspace_id": "w-am"}, "root_pane": {"pane_id": "p-brain"}},
+                ),
+                mock.patch.object(herdr, "agent_list", return_value=[]),
+                mock.patch.object(herdr, "pane_list", return_value=[]),
+                mock.patch.object(herdr, "pane_split", side_effect=fake_split),
+                mock.patch.object(herdr, "pane_close", return_value={"ok": True}),
+                mock.patch.object(herdr, "agent_start", side_effect=fake_start),
+                mock.patch.object(herdr, "is_agy_bootstrap_ready", create=True, side_effect=lambda p, **k: fake_status(p)["ready"]),
+                mock.patch.object(herdr, "agy_bootstrap_status", create=True, side_effect=fake_status),
+                mock.patch.object(ctl, "_pane_agent_status", return_value="idle"),
+                mock.patch.object(ctl, "ensure_watch_running_best_effort", return_value=None),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                lane = ctl.spawn(repo, "portal-evq", title="Fix encode.sh bitrate", lanes_opt="2", worktree_base_dir=wt_dir)
+                self.assertEqual(lane.status, "RUN")
+                self.assertEqual(lane.build_pane, "p-build-1")
+                self.assertTrue(lane.pipeline_meta.get("startup_bootstrap_pending"))
+
+                restarted = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+                self.assertEqual(restarted.status, "RUN")
+                self.assertEqual(restarted.build_pane, "p-build-2")
+                self.assertEqual(restarted.pipeline_meta.get("startup_auto_mode_restarts"), 1)
+                self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="startup_auto_mode_restart")), 1)
+                self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+
+                escalated = ctl.process_lane(restarted, agent_statuses={restarted.brain_pane: "idle", restarted.build_pane: "idle"})
+                self.assertEqual(escalated.status, "NEEDS_USER")
+                self.assertEqual(escalated.failure_category, "startup_blocked")
+                self.assertIn("SetCycleMode called: auto missing", escalated.blocker_summary or "")
+                self.assertFalse(escalated.pipeline_meta.get("startup_intake_pending"))
+                self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="startup_auto_mode_failed")), 1)
+
+                pane_states["p-build-2"] = {
+                    "ready": True,
+                    "experiments_refreshed": True,
+                    "model_propagated": True,
+                    "auto_mode": "active",
+                    "ccpa_fallback": False,
+                }
+                retry_meta = dict(restarted.pipeline_meta or {})
+                retry_meta["startup_intake_pending"] = True
+                retry_meta["startup_bootstrap_pending"] = True
+                requeued = ledger.update_lane(restarted.lane_id, status="RUN", failure_category=None, pipeline_meta=retry_meta)
+                recovered = ctl.process_lane(requeued, agent_statuses={requeued.brain_pane: "idle", requeued.build_pane: "idle"})
+                self.assertEqual(recovered.status, "RUN")
+                self.assertFalse(recovered.pipeline_meta.get("startup_bootstrap_pending"))
+                self.assertIsNone(recovered.pipeline_meta.get("startup_auto_mode_restarts"))
+                intake_prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and "task.json intake" in c[1][1]]
+                self.assertEqual(len(intake_prompts), 1)
+
+    def test_enter_permission_blocked_notes_inactive_auto_mode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-perm-auto-inactive-") as td:
+            base = Path(td)
+            repo = base / "portals"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, _ledger, herdr = self._make_ctl(base, dry_run=True)
+            lane = ctl.spawn(repo, "portal-evq", title="Fix encode.sh bitrate", lanes_opt="2", worktree_base_dir=wt_dir)
+            ctl.dry_run = False
+            with (
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    return_value={"ready": False, "auto_mode": "missing"},
+                ),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                blocked = ctl._enter_permission_blocked(
+                    lane,
+                    detail="Approve Edit: Write: /tmp/wt/scripts/tests/test-encode.sh",
+                    statuses={lane.build_pane: "blocked"},
+                    perm_info={"pane_id": lane.build_pane, "role": "build", "agent_name": f"build-{lane.lane_id}"},
+                )
+            self.assertEqual(blocked.status, "NEEDS_USER")
+            self.assertIn("(AGY --mode auto inactive)", blocked.blocker_summary or "")
+
     def test_process_lane_recovers_startup_plan_model_not_specified_error(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-model-err-") as td:
             base = Path(td)

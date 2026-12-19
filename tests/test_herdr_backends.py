@@ -1433,6 +1433,78 @@ class TestHerdrAppBackend(unittest.TestCase):
             ):
                 self.assertTrue(self.backend.is_agy_bootstrap_ready("t4", require_model=True))
 
+    def test_agy_bootstrap_requires_set_cycle_mode_auto_when_auto_mode_requested(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "cli-20261219_102521.log"
+            raw_idle = {
+                "address": "t4",
+                "pid": 1000,
+                "foreground": {"name": "agy", "pid": os.getpid(), "argv": ["agy", "--mode", "auto"]},
+                "status": {"app": "antigravity", "state": "idle"},
+                "state": "live",
+            }
+            ccpa_fallback_log = (
+                "I1219 10:25:21.719 1 overrides.go:82] --mode: overriding agent mode to auto\n"
+                "I1219 10:25:21.719 1 manager.go:2163] SetCycleMode called: \n"
+                'I1219 10:25:24.562 364 model_config_manager.go:410] Propagating selected model override to backend: label="Gemini Helium (High)"\n'
+                'W1219 10:29:27.711 857 aicode_fallback.go:117] AICode request for fetch_config failed; falling back to CCPA\n'
+                "I1219 10:29:28.298 175 experiment_manager.go:118] Experiments refreshed after login\n"
+            )
+            log_path.write_text(ccpa_fallback_log, encoding="utf-8")
+            timeout_clock = iter([0.0, 0.0, 0.0, 0.5, 1.0, 1.5])
+            with (
+                mock.patch.object(self.backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(self.backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+                mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(timeout_clock, 2.0)),
+                mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+            ):
+                st = self.backend.agy_bootstrap_status("t4", require_model=True)
+                self.assertFalse(st["ready"])
+                self.assertTrue(st["experiments_refreshed"])
+                self.assertTrue(st["model_propagated"])
+                self.assertEqual(st["auto_mode"], "missing")
+                self.assertTrue(st["ccpa_fallback"])
+                self.assertFalse(self.backend.is_agy_bootstrap_ready("t4", require_model=True))
+                with self.assertRaisesRegex(HerdrError, "agent_not_ready.*agy bootstrap incomplete.*auto mode not active"):
+                    self.backend._wait_for_agent_ready(
+                        "build-1",
+                        "t4",
+                        30000,
+                        agent_kind="agy",
+                        experiment_timeout_s=1.0,
+                        require_model=True,
+                    )
+
+            log_path.write_text(
+                ccpa_fallback_log + "I1219 10:29:28.305 175 admin_controls_manager.go:145] SetCycleMode called: auto\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(self.backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(self.backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+            ):
+                st_ok = self.backend.agy_bootstrap_status("t4", require_model=True)
+                self.assertTrue(st_ok["ready"])
+                self.assertEqual(st_ok["auto_mode"], "active")
+                self.assertTrue(self.backend.is_agy_bootstrap_ready("t4", require_model=True))
+
+            log_path.write_text(
+                "I1219 10:25:21.719 1 overrides.go:82] --mode: overriding agent mode to accept-edits\n"
+                'I1219 10:25:24.562 364 model_config_manager.go:410] Propagating selected model override to backend: label="Gemini Helium (High)"\n'
+                "I1219 10:25:25.000 175 experiment_manager.go:118] Experiments refreshed after login\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(self.backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(self.backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+            ):
+                st_other = self.backend.agy_bootstrap_status("t4", require_model=True)
+                self.assertTrue(st_other["ready"])
+                self.assertEqual(st_other["auto_mode"], "not_requested")
+
 
 class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
     def test_dry_run_parity_between_app_and_tui_backends(self) -> None:

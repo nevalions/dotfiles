@@ -39,6 +39,9 @@ SUBSCRIBE_TARGET_REFRESH_S = 5.0
 
 AGY_EXPERIMENTS_REFRESHED_MARKER = "Experiments refreshed after login"
 AGY_MODEL_PROPAGATED_MARKER = "Propagating selected model override to backend:"
+AGY_AUTO_MODE_OVERRIDE_MARKER = "--mode: overriding agent mode to auto"
+AGY_AUTO_MODE_ACTIVE_MARKER = "SetCycleMode called: auto"
+AGY_CCPA_FALLBACK_MARKER = "falling back to CCPA"
 
 
 def _extract_agy_pid_from_hc_raw(raw: Mapping[str, Any] | None) -> int | None:
@@ -76,16 +79,60 @@ def _resolve_agy_cli_log_path(pid: int) -> Path | None:
     return None
 
 
-def _agy_log_is_bootstrap_ready(log_path: Path, *, require_model: bool = False) -> bool:
+def _agy_log_bootstrap_status(
+    log_path: Path,
+    *,
+    require_model: bool = False,
+    require_auto_mode: bool | None = None,
+) -> dict[str, Any]:
     try:
         text = log_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return False
-    if AGY_EXPERIMENTS_REFRESHED_MARKER not in text:
-        return False
-    if require_model and AGY_MODEL_PROPAGATED_MARKER not in text:
-        return False
-    return True
+        return {
+            "ready": False,
+            "experiments_refreshed": False,
+            "model_propagated": False,
+            "auto_mode": "unknown",
+            "ccpa_fallback": False,
+            "log_readable": False,
+        }
+    exp_ok = AGY_EXPERIMENTS_REFRESHED_MARKER in text
+    model_ok = AGY_MODEL_PROPAGATED_MARKER in text
+    if AGY_AUTO_MODE_ACTIVE_MARKER in text:
+        auto_mode = "active"
+    elif AGY_AUTO_MODE_OVERRIDE_MARKER in text:
+        auto_mode = "missing"
+    else:
+        auto_mode = "not_requested"
+    if require_auto_mode is True:
+        auto_ok = auto_mode == "active"
+    elif require_auto_mode is False:
+        auto_ok = True
+    else:
+        auto_ok = auto_mode != "missing"
+    return {
+        "ready": exp_ok and (not require_model or model_ok) and auto_ok,
+        "experiments_refreshed": exp_ok,
+        "model_propagated": model_ok,
+        "auto_mode": auto_mode,
+        "ccpa_fallback": AGY_CCPA_FALLBACK_MARKER in text,
+        "log_readable": True,
+    }
+
+
+def _agy_log_is_bootstrap_ready(
+    log_path: Path,
+    *,
+    require_model: bool = False,
+    require_auto_mode: bool | None = None,
+) -> bool:
+    return bool(
+        _agy_log_bootstrap_status(
+            log_path,
+            require_model=require_model,
+            require_auto_mode=require_auto_mode,
+        )["ready"]
+    )
 
 
 def _agy_log_has_experiments_refreshed(log_path: Path) -> bool:
@@ -2336,24 +2383,46 @@ class HerdrAppBackend(HerdrBackend):
         except (TypeError, ValueError):
             return default
 
-    def is_agy_bootstrap_ready(self, target: str, *, require_model: bool = True) -> bool:
-        """Return True if a local AGY pane's cli-*.log shows model propagation and experiment refresh."""
+    def agy_bootstrap_status(
+        self,
+        target: str,
+        *,
+        require_model: bool = True,
+        require_auto_mode: bool | None = None,
+    ) -> dict[str, Any]:
+        """Return AGY cli-*.log bootstrap markers (experiments, model, and --mode auto activation)."""
+        default_ready = {
+            "ready": True,
+            "experiments_refreshed": True,
+            "model_propagated": True,
+            "auto_mode": "not_requested",
+            "ccpa_fallback": False,
+            "log_readable": False,
+        }
         if self.machine:
-            return True
+            return default_ready
         try:
             term_id = self._resolve_terminal(target)
             raw = unwrap_result(self._hc(["get", "--json", term_id], timeout=5.0))
         except HerdrError:
-            return True
+            return default_ready
         if not isinstance(raw, Mapping) or raw.get("state") == "finished":
-            return True
+            return default_ready
         agy_pid = _extract_agy_pid_from_hc_raw(raw)
         if agy_pid is None or not os.path.exists(f"/proc/{agy_pid}"):
-            return True
+            return default_ready
         log_path = _resolve_agy_cli_log_path(agy_pid)
         if log_path is None:
-            return True
-        return _agy_log_is_bootstrap_ready(log_path, require_model=require_model)
+            return default_ready
+        return _agy_log_bootstrap_status(
+            log_path,
+            require_model=require_model,
+            require_auto_mode=require_auto_mode,
+        )
+
+    def is_agy_bootstrap_ready(self, target: str, *, require_model: bool = True) -> bool:
+        """Return True if a local AGY pane's cli-*.log shows model propagation, experiment refresh, and active auto mode."""
+        return bool(self.agy_bootstrap_status(target, require_model=require_model)["ready"])
 
     def _wait_for_agy_experiments_ready(
         self,
@@ -2442,12 +2511,15 @@ class HerdrAppBackend(HerdrBackend):
             if cand_pid is not None:
                 agy_pid = cand_pid
                 log_path = _resolve_agy_cli_log_path(agy_pid)
-        if (
-            log_path is not None
-            and (agy_pid is None or os.path.exists(f"/proc/{agy_pid}"))
-            and not _agy_log_is_bootstrap_ready(log_path, require_model=require_model)
-        ):
-            raise HerdrError(f"agent_not_ready: {name} agy bootstrap incomplete (model/experiments not ready)")
+        if log_path is not None and (agy_pid is None or os.path.exists(f"/proc/{agy_pid}")):
+            st = _agy_log_bootstrap_status(log_path, require_model=require_model)
+            if not st["ready"]:
+                reason = (
+                    "auto mode not active after experiment refresh"
+                    if st["experiments_refreshed"] and st["auto_mode"] == "missing"
+                    else "model/experiments not ready"
+                )
+                raise HerdrError(f"agent_not_ready: {name} agy bootstrap incomplete ({reason})")
 
     def _wait_for_agent_ready(
         self,
