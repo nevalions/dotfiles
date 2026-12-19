@@ -2752,14 +2752,14 @@ def cmd_skills(args: argparse.Namespace) -> int:
                     t3_adapter = AgyHeadlessEvalAdapter(
                         timeout_s=max(60.0, min(180.0, float(args.max_seconds)))
                     )
-                    t3_model = args.model or "gemini-4-hydrogen-medium"
+                    t3_model = args.model or "gemini-helium-high"
                 results["tier3"] = run_tier3_paired_eval(
                     skill_entry=skill_entry,
                     cases=cases,
                     adapter=t3_adapter,
                     runtime="opencode_go" if runtime == "opencode_go" else "agy",
                     model=t3_model,
-                    effort=args.effort or "medium",
+                    effort=args.effort or "high",
                     reps=args.reps,
                     max_calls=args.max_calls,
                     max_tokens=args.max_tokens,
@@ -5539,7 +5539,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk_eval.add_argument("--peer-skill", help="Peer skill ID for Tier 2 overlap")
     p_sk_eval.add_argument("--runtime", choices=("offline", "agy", "opencode_go"), default="offline")
     p_sk_eval.add_argument("--model", help="Explicit evaluator model")
-    p_sk_eval.add_argument("--effort", default="medium", help="Explicit evaluator effort")
+    p_sk_eval.add_argument("--effort", default="high", help="Explicit evaluator effort")
     p_sk_eval.add_argument("--pilot", action="store_true", help="Use check-agents pilot suite")
     p_sk_eval.add_argument("--method", help="Tier 2 method override")
     p_sk_eval.add_argument("--reps", type=int, default=1)

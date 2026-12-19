@@ -91,7 +91,7 @@ class ProactiveConfig:
     cooldown_seconds: float = DEFAULT_COOLDOWN_S
     preferred_worker: str = ""
     quiet_hours: tuple[int, int] | None = None
-    model: str = "gemini-4-hydrogen-medium"
+    model: str = "gemini-helium-high"
     master_spawn_policy: str = "when_no_workers"
     master_max_auto_lanes: int = 1
     master_max_work_lanes: int | None = None
@@ -420,7 +420,7 @@ def load_proactive_config(
 
     preferred_worker = str(data.get("preferred_worker") or "").strip()
     quiet_hours = _parse_quiet_hours(data.get("quiet_hours"))
-    model = str(data.get("model") or "gemini-4-hydrogen-medium").strip() or "gemini-4-hydrogen-medium"
+    model = str(data.get("model") or "gemini-helium-high").strip() or "gemini-helium-high"
 
     raw_master_policy = (
         active_env.get("FACTORY_PROACTIVE_MASTER_SPAWN", "").strip().lower()

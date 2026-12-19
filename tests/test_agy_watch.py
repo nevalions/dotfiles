@@ -85,6 +85,7 @@ SAMPLE_MODELS_STDOUT = (
     "gemini-4-hydrogen-medium      Gemini 4 Hydrogen (Medium)\n"
     "gemini-4-hydrogen-low         Gemini 4 Hydrogen (Low)\n"
     "gemini-helium-high            Gemini Helium (High)\n"
+    "gemini-helium-xhigh           Gemini Helium (XHigh)\n"
     "gemini-pro-orchestrator-neon  Orchestrator (Neon)\n"
 )
 

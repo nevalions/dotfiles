@@ -1221,7 +1221,18 @@ def build_hq_snapshot(
         "events": [_event_dict(ev) for ev in reversed(list(events))],
         "alerts": [a.to_dict() for a in alerts],
         "proactive_proposals": [p.to_dict() for p in active_proposals],
-        "stats": {k: _jsonable(stats_report.get(k)) for k in STATS_KEYS} if stats_report else None,
+        "stats": (
+            {
+                **{k: _jsonable(stats_report.get(k)) for k in STATS_KEYS},
+                "model_breakdown": _jsonable(
+                    stats_report["breakdowns"].get("model", [])
+                    if isinstance(stats_report.get("breakdowns"), Mapping)
+                    else []
+                ),
+            }
+            if stats_report
+            else None
+        ),
         "skills": _jsonable(skills_report) if skills_report is not None else None,
         "wiki_lock": _jsonable(wiki_lock) if wiki_lock else None,
         "wiki_queue": _jsonable(wiki_queue) if wiki_queue is not None else None,

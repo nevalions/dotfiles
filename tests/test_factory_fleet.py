@@ -1738,7 +1738,7 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
         self.assertIn("write_file(*)", pro_cfg["permissions"]["deny"])
         self.assertIn("command(hc exec)", pro_cfg["permissions"]["deny"])
         self.assertIn("command(hc run)", pro_cfg["permissions"]["deny"])
-        self.assertEqual(ProactiveConfig().model, "gemini-4-hydrogen-medium")
+        self.assertEqual(ProactiveConfig().model, "gemini-helium-high")
 
     def test_proactive_triage_verdicts_control_autospawn_and_snooze(self) -> None:
         from lib.ledger import ProactiveTriageRecord

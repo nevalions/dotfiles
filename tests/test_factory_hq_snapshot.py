@@ -140,7 +140,7 @@ class BuildHqSnapshotTests(unittest.TestCase):
                 "summary": {"total_lanes": 2, "completed_lanes": 1, "completion_rate": 0.5, "first_pass": {"rate": 0.5}, "escalations": {"ceo_wakes": 3, "human_escalations": 1}},
                 "timeseries": {"tokens_over_time": [{"total_tokens": 100, "cost_usd": 0.5}, {"total_tokens": 50, "cost_usd": None}]},
                 "failures": {"failure_rate": 0.0},
-                "breakdowns": {"huge": True},
+                "breakdowns": {"huge": True, "model": [{"key": "gemini-helium-high", "total_lanes": 2}]},
             },
             progress={"demo-1": ProgressSnapshot(source="file", kind="ansible", updated_at=NOW, completed=2, total=4)},
             agent_statuses={"p3": "working"},
@@ -158,6 +158,7 @@ class BuildHqSnapshotTests(unittest.TestCase):
             self.assertIn(key, snap)
         self.assertEqual(snap["schema"], 1)
         self.assertNotIn("breakdowns", snap["stats"])
+        self.assertEqual(snap["stats"]["model_breakdown"], [{"key": "gemini-helium-high", "total_lanes": 2}])
         self.assertIn("autospawn_repos", snap)
 
     def test_autospawn_repos_reflects_proactive_toggles_priority_and_counts(self) -> None:

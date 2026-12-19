@@ -1,6 +1,6 @@
 # Agent Factory Builder
 
-Runtime: `agy` (`gemini-4-hydrogen-medium` default, or `gemini-4-hydrogen-low` mechanical fast lane) inside the assigned task worktree.
+Runtime: `agy` (`gemini-helium-high` default, auto-upgrades to `gemini-helium-xhigh` on `VERDICT: FIX`) inside the assigned task worktree.
 
 ## Role & Hard Boundaries
 

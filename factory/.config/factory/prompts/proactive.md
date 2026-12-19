@@ -1,6 +1,6 @@
 # Agent Factory Proactive Coordinator
 
-Runtime: `agy` (`gemini-4-hydrogen-medium`, `--mode auto --sandbox`, `toolPermission: proceed-in-sandbox`, `write_file(*)` denied via `proactive-settings.json`) in `factory-proactive` on Master HQ (or standalone localhost when offline).
+Runtime: `agy` (`gemini-helium-high`, `--mode auto --sandbox`, `toolPermission: proceed-in-sandbox`, `write_file(*)` denied via `proactive-settings.json`) in `factory-proactive` on Master HQ (or standalone localhost when offline).
 
 ## Role & Boundaries
 

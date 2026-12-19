@@ -30,12 +30,16 @@ from .jev_questions import (
 from .ledger import FactoryLedger
 from .telemetry import parse_agy_stream_json, record_opencode_usage
 
-FACTORY_AGY_MODELS: tuple[str, ...] = (
-    MODEL_BUILDER_FAST,
-    MODEL_BUILDER_DEFAULT,
-    MODEL_ORCHESTRATOR,
-    MODEL_BRAIN,
-    MODEL_CEO,
+FACTORY_AGY_MODELS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            MODEL_BUILDER_FAST,
+            MODEL_BUILDER_DEFAULT,
+            MODEL_ORCHESTRATOR,
+            MODEL_BRAIN,
+            MODEL_CEO,
+        )
+    )
 )
 
 OPENCODE_SKILL_EVAL_MODEL = f"opencode-go/{DEFAULT_OPENCODE_MODEL}"

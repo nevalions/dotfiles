@@ -78,6 +78,7 @@ from lib.hq_tui import GROUP_BY_OPTIONS, HqTuiState, TABS, VALID_STYLES, _sync_t
 from lib.jev_questions import (  # noqa: E402
     MODEL_BUILDER_DEFAULT,
     MODEL_BUILDER_FAST,
+    MODEL_ORCHESTRATOR,
     FactoryJevRouter,
     load_jevgate,
     load_typesafe_api_key,
@@ -421,7 +422,7 @@ class TestJevFiveGates(unittest.TestCase):
         self.assertEqual(r1.decision["lanes"], 2)
         self.assertEqual(r1.decision["builder_model"], MODEL_BUILDER_FAST)
         self.assertEqual(r1.decision["brain_model"], MODEL_BRAIN_FAST)
-        self.assertEqual(r1.decision["brain_effort"], "medium")
+        self.assertEqual(r1.decision["brain_effort"], "high")
 
         jev_std, sink_std = _make_stub_jev({
             "is_mechanical_edit": 0.15,
@@ -1161,7 +1162,9 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             self.assertIn(orig_build, closed_panes)
             self.assertIn(orig_brain, closed_panes)
             rot_split_targets = [c[1][0] for c in herdr.calls if c[0] == "pane_split"][splits_before_rot:]
-            self.assertEqual(rot_split_targets, [orig_brain, orig_build])
+            self.assertEqual(len(rot_split_targets), 3)
+            self.assertEqual(rot_split_targets[:2], [orig_build, orig_brain])
+            self.assertEqual(after_rot.builder_model, MODEL_ORCHESTRATOR)
             rot_starts = [c for c in herdr.calls if c[0] == "agent_start"][-2:]
             for _, _, kwargs in rot_starts:
                 self.assertIn("--sandbox", kwargs["args"])
@@ -11786,7 +11789,7 @@ class TestIntakeAlerting(unittest.TestCase):
             self.assertIn(MODEL_BUILDER_FAST, build_args)
             self.assertNotIn("--effort", build_args)
 
-            # Simulate review VERDICT: FIX -> auto-upgrades Builder to medium & rotates build pane, queues Brain upgrade to high
+            # Simulate review VERDICT: FIX -> auto-upgrades Builder to xhigh & rotates build pane, queues Brain upgrade to xhigh
             fdir = factory_dir(lane.worktree_path)
             sha = "a" * 64
             ledger.update_lane(lane.lane_id, stage="review", status="RUN", last_candidate_sha=sha)
@@ -11799,13 +11802,13 @@ class TestIntakeAlerting(unittest.TestCase):
             assert cur is not None
             repaired = ctl.process_lane(cur, agent_statuses={cur.brain_pane: "idle"})
             self.assertEqual(repaired.stage, "implement")
-            self.assertEqual(repaired.builder_model, MODEL_BUILDER_DEFAULT)
+            self.assertEqual(repaired.builder_model, MODEL_ORCHESTRATOR)
             self.assertEqual(ctl._lane_brain_model(repaired), MODEL_BRAIN_STANDARD)
             self.assertTrue(repaired.pipeline_meta.get("brain_upgrade_pending"))
 
             rotated_starts = [c for c in herdr.calls if c[0] == "agent_start" and c[1][0] == f"build-{lane.lane_id}"]
             self.assertEqual(len(rotated_starts), 1)
-            self.assertIn(MODEL_BUILDER_DEFAULT, rotated_starts[0][2]["args"])
+            self.assertIn(MODEL_ORCHESTRATOR, rotated_starts[0][2]["args"])
             self.assertNotIn("--effort", rotated_starts[0][2]["args"])
 
             upgrade_events = ledger.list_events(lane_id=lane.lane_id, kind="model_tier_upgrade")
@@ -11814,7 +11817,7 @@ class TestIntakeAlerting(unittest.TestCase):
             self.assertTrue(upgrade_events[0].payload["brain_upgraded"])
 
             task_doc = json.loads((fdir / "task.json").read_text(encoding="utf-8"))
-            self.assertEqual(task_doc["builder_model"], MODEL_BUILDER_DEFAULT)
+            self.assertEqual(task_doc["builder_model"], MODEL_ORCHESTRATOR)
             self.assertEqual(task_doc["brain_model"], MODEL_BRAIN_STANDARD)
 
     def test_three_pane_spawn_and_resume_ignore_bare_zsh_and_reuse_live_panes(self) -> None:

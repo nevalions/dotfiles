@@ -3397,7 +3397,84 @@ export default class FactoryHq extends View {
             : emptyState(t, "No token data", "run factory-ctl stats --sync-tokens to import usage"),
         }),
       )
+      .child(this.modelPerfCard(t, c, s))
       .child(this.permissionsStatsCard(t, c, s.permissions));
+  }
+
+  modelPerfCard(t, c, s) {
+    const laneModels = Array.isArray(s?.model_breakdown)
+      ? s.model_breakdown
+      : Array.isArray(s?.breakdowns?.model)
+        ? s.breakdowns.model
+        : [];
+    const roleModels = Object.entries(s?.agent_tasks?.by_role_model ?? {}).map(([key, v]) => ({ key, ...(v ?? {}) }));
+    roleModels.sort((a, b) => num(b.total) - num(a.total));
+    const maxLanes = Math.max(1, ...laneModels.map((m) => num(m.total_lanes)));
+    const maxTasks = Math.max(1, ...roleModels.map((m) => num(m.total)));
+    return card(t, {
+      title: "Model performance (retries & time)",
+      accent: c.info,
+      right: cardRight(t, `${laneModels.length} lane models · ${roleModels.length} role:model groups`),
+      body:
+        laneModels.length || roleModels.length
+          ? v_flex()
+              .gap(10)
+              .when(laneModels.length > 0, (el) =>
+                el.child(
+                  v_flex()
+                    .gap(4)
+                    .child(
+                      tableHeader(t, [
+                        { label: "Builder model", w: 230 },
+                        { label: "Lanes", w: 50, right: true },
+                        { label: "Share", flex: true },
+                        { label: "1st-pass", w: 62, right: true },
+                        { label: "Avg retries", w: 72, right: true },
+                        { label: "Lead med", w: 68, right: true },
+                      ]),
+                    )
+                    .children(
+                      laneModels.slice(0, 12).map((m, i) =>
+                        rowShell(t, { id: `mperf-${i}`, compact: true })
+                          .child(div().w(230).flex_none().text_size(11).truncate().child(m.key ?? "?"))
+                          .child(div().w(50).flex_none().text_size(11).text_right().child(String(num(m.total_lanes))))
+                          .child(div().flex_1().min_w(40).child(meter(t, num(m.total_lanes), maxLanes, [c.info, c.teal, c.violet, c.ok][i % 4], { height: 6 })))
+                          .child(div().w(62).flex_none().text_size(11).text_right().child(m.first_pass_rate == null ? "—" : pct(m.first_pass_rate)))
+                          .child(div().w(72).flex_none().text_size(11).text_right().text_color(num(m.avg_repair_rounds) > 0.2 ? c.warn : t.fg).child(m.avg_repair_rounds == null ? "—" : Number(m.avg_repair_rounds).toFixed(2)))
+                          .child(div().w(68).flex_none().text_size(11).text_right().text_color(t.muted).child(fmtDur(m.median_lead_time_seconds))),
+                      ),
+                    ),
+                ),
+              )
+              .when(roleModels.length > 0, (el) =>
+                el.child(
+                  v_flex()
+                    .gap(4)
+                    .child(
+                      tableHeader(t, [
+                        { label: "Role : Model", w: 280 },
+                        { label: "Tasks", w: 50, right: true },
+                        { label: "Share", flex: true },
+                        { label: "Done%", w: 62, right: true },
+                        { label: "Blocked", w: 62, right: true },
+                        { label: "Med dur", w: 68, right: true },
+                      ]),
+                    )
+                    .children(
+                      roleModels.slice(0, 12).map((m, i) =>
+                        rowShell(t, { id: `mtask-${i}`, compact: true })
+                          .child(div().w(280).flex_none().text_size(11).truncate().child(m.key ?? "?"))
+                          .child(div().w(50).flex_none().text_size(11).text_right().child(String(num(m.total))))
+                          .child(div().flex_1().min_w(40).child(meter(t, num(m.total), maxTasks, [c.teal, c.info, c.violet, c.ok][i % 4], { height: 6 })))
+                          .child(div().w(62).flex_none().text_size(11).text_right().child(m.completion_rate == null ? "—" : pct(m.completion_rate)))
+                          .child(div().w(62).flex_none().text_size(11).text_right().text_color(num(m.blocked) > 0 ? c.warn : t.dim).child(String(num(m.blocked))))
+                          .child(div().w(68).flex_none().text_size(11).text_right().text_color(t.muted).child(fmtDur(m.median_duration_seconds))),
+                      ),
+                    ),
+                ),
+              )
+          : emptyState(t, "No per-model timing data", "complete lanes to compare retries and duration"),
+    });
   }
 
   permissionsStatsCard(t, c, perms) {

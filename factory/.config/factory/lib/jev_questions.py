@@ -39,12 +39,12 @@ DEFAULT_ACTIVE_GATES: dict[str, bool] = {
 }
 
 MODEL_CEO = "gemini-4-neon-high"
-MODEL_ORCHESTRATOR = "gemini-4-hydrogen-high"
+MODEL_ORCHESTRATOR = "gemini-helium-xhigh"
 MODEL_BRAIN = "gemini-4-neon-high"
-MODEL_BRAIN_STANDARD = "gemini-4-hydrogen-high"
-MODEL_BRAIN_FAST = "gemini-4-hydrogen-medium"
-MODEL_BUILDER_DEFAULT = "gemini-4-hydrogen-medium"
-MODEL_BUILDER_FAST = "gemini-4-hydrogen-low"
+MODEL_BRAIN_STANDARD = "gemini-helium-xhigh"
+MODEL_BRAIN_FAST = "gemini-helium-high"
+MODEL_BUILDER_DEFAULT = "gemini-helium-high"
+MODEL_BUILDER_FAST = "gemini-helium-high"
 
 BRAIN_TIER_LADDER: tuple[str, ...] = (MODEL_BRAIN_FAST, MODEL_BRAIN_STANDARD, MODEL_BRAIN)
 BUILDER_TIER_LADDER: tuple[str, ...] = (MODEL_BUILDER_FAST, MODEL_BUILDER_DEFAULT, MODEL_ORCHESTRATOR)
@@ -92,9 +92,9 @@ def agy_model_args(model: str | None, effort: str | None = None) -> list[str]:
 def promote_model_tier(model: str, *, role: str) -> str:
     ladder = BRAIN_TIER_LADDER if role == "brain" else BUILDER_TIER_LADDER
     if model in ladder:
-        idx = ladder.index(model)
-        if idx + 1 < len(ladder):
-            return ladder[idx + 1]
+        for candidate in ladder[ladder.index(model) + 1 :]:
+            if candidate != model:
+                return candidate
     return model
 
 
@@ -516,9 +516,9 @@ class FactoryJevRouter:
         incumbent = lambda: {
             "lanes": 2,
             "brain_model": MODEL_BRAIN,
-            "brain_effort": "high",
+            "brain_effort": model_effort_for(MODEL_BRAIN, default="high"),
             "builder_model": MODEL_BUILDER_DEFAULT,
-            "builder_effort": "medium",
+            "builder_effort": model_effort_for(MODEL_BUILDER_DEFAULT, default="high"),
             "reason": "incumbent_default",
         }
 
@@ -551,7 +551,7 @@ class FactoryJevRouter:
                     "brain_model": brain_model,
                     "brain_effort": model_effort_for(brain_model, default="high"),
                     "builder_model": builder_model,
-                    "builder_effort": model_effort_for(builder_model, default="medium"),
+                    "builder_effort": model_effort_for(builder_model, default="high"),
                     "reason": reason,
                 }
 

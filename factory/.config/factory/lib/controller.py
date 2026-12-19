@@ -4034,7 +4034,7 @@ class FactoryController:
                 build_agy_resume_args(
                     _build_agy_pane_args(
                         model=MODEL_ORCHESTRATOR,
-                        effort="high",
+                        effort=model_effort_for(MODEL_ORCHESTRATOR, default="xhigh"),
                         settings_path=lane_settings,
                         add_dir_args=add_dir_args,
                     ),
@@ -4518,7 +4518,7 @@ class FactoryController:
                     "repo_policy": policy.to_dict(),
                     "lanes": lane_count,
                     "builder_model": builder_model,
-                    "builder_effort": "medium",
+                    "builder_effort": model_effort_for(builder_model, default="high"),
                     "budgets": {
                         "max_repairs_per_finding": MAX_REPAIRS_PER_FINDING,
                         "max_total_rounds": MAX_TOTAL_ROUNDS,
@@ -4554,7 +4554,7 @@ class FactoryController:
                         root_pane=root_pane,
                         lane_count=lane_count,
                         builder_model=builder_model,
-                        builder_effort="medium",
+                        builder_effort=model_effort_for(builder_model, default="high"),
                         repo_name=policy.repo_name,
                         repo_root=repo_root,
                     )
@@ -7158,7 +7158,7 @@ class FactoryController:
         cleanup_kwargs: dict[str, Any] = {
             "summary": cleanup_summary,
             "model": MODEL_ORCHESTRATOR,
-            "effort": "high",
+            "effort": model_effort_for(MODEL_ORCHESTRATOR, default="xhigh"),
             "dry_run": self.dry_run,
         }
         if self.cleanup_auditor is run_cleanup_audit and self._cleanup_use_flash_enabled():
