@@ -1,6 +1,6 @@
 ---
 name: repo-init
-description: Initialize a new Git + Forgejo repository with Dolt-native 4-point Beads (bd) sync, standard CI/Wolfi conventions, and Factory Honcho peer provisioning. Use when bootstrapping a new repo, adding Forgejo remote creation, wiring or auditing beads-sync.sh hooks, or setting up per-clone bd sync.
+description: Use when bootstrapping a new repo, adding Forgejo remote creation, wiring or auditing Beads sync hooks, or setting up per-clone bd sync. Initializes a new Git + Forgejo repository with Dolt-native 4-point Beads (bd) sync, standard CI/Wolfi conventions, and Factory Honcho peer provisioning.
 ---
 
 # Initialize a Git + Forgejo repository (`repo-init`)
@@ -17,7 +17,7 @@ This skill is a checklist, not authorization. Confirm the user asked to create t
    ```
    Defaults: `--ssh-base ssh://git@git.butakov.su:2222`, `--api-base https://git.butakov.su/api/v1`, `--default-branch main`, `--private`, `--token-file ~/.config/forgejo/token`. Pass `--no-private` only when requested.
 
-2. **Bootstrap repo + 4-point Beads Dolt sync.** Run the deterministic script (idempotent; preserves any existing `.githooks/*` that already invokes `scripts/beads-sync.sh` and leaves unrelated `.beads/config.yaml`, `.claude/settings.json`, and `CLAUDE.md` content intact):
+2. **Bootstrap repo + 4-point Beads Dolt sync.** Run the deterministic script (idempotent; preserves any existing `.githooks/*` that already invokes `./scripts/beads-sync.sh` and leaves unrelated `.beads/config.yaml`, `.claude/settings.json`, and `CLAUDE.md` content intact):
    ```bash
    python3 ~/.agents/skills/repo-init/scripts/repo-init.py <repo_dir> \
      --name <repo> --owner nevalions \
@@ -28,9 +28,9 @@ This skill is a checklist, not authorization. Confirm the user asked to create t
    - `.beads/config.yaml`: `export.auto: false` and `sync.remote: "git+ssh://..."`
    - `.beads/.gitignore`: `issues.jsonl`
    - `.gitignore`: `.dolt/`, `*.db`, `.beads-credential-key`, `.beads/proxieddb/`, `*.gate.lock*`
-   - `scripts/beads-sync.sh` (`0755`, byte-identical across fleet repos)
+   - `./scripts/beads-sync.sh` (`0755`, byte-identical across fleet repos)
    - `.githooks/{pre-push,post-merge,post-rewrite}` (`0755`)
-   - `.claude/settings.json` `SessionStart` -> `scripts/beads-sync.sh pull --quiet`
+   - `.claude/settings.json` `SessionStart` -> `./scripts/beads-sync.sh pull --quiet`
    - `CLAUDE.md` `## Beads sync` section strictly outside `BEGIN/END BEADS INTEGRATION` markers
    - Local git config: `core.hooksPath=.githooks`, `beads.role=maintainer`, and removes legacy `merge.beads.driver`
 
@@ -61,7 +61,7 @@ This skill is a checklist, not authorization. Confirm the user asked to create t
 
 7. **Forgejo CI bootstrap & container contract.** Forgejo Actions variables and secrets are **strictly repo-level (zero org-level)** and provisioned via 2 SSOTs (never ad-hoc UI edits):
    - **SSOT 1 — `~/code/ci-images`** (`HARBOR_JOB_IMAGE`, `HARBOR_FALLBACK_IMAGE`): add the repo to `init/repos.conf`, run `./init/render-repo-variables.sh`, commit and push, then apply (when authorized) via `./init/env-setup.sh repo-variables --dry-run`, `./init/env-setup.sh repo-variables`, and `./init/env-setup.sh repo-variables --verify`. Note: `ci/python-uv` already bundles `uv`, Python 3.14, `node`, `gitleaks`, `docker`, and `trivy`, but installs **only `/usr/local/bin/uv` (NOT `/uvx`)**.
-   - **SSOT 2 — `~/code/kube-lvl47` `harbor-rotator`** (`HARBOR_HOST`, `HARBOR_USERNAME`, `HARBOR_PASSWORD`, plus `HARBOR_TRIVY_IMAGE`, `HARBOR_TRIVY_DB_REPOSITORY`): add `nevalions/<repo>` to **both** `harbor/rotator/manifests/01-configmap.yaml` (`harbor-rotator-repos`) and `harbor/init/forgejo-repos.txt`, validate `python3 -m unittest -v scripts/tests/pullsecret-refs-test.py`, ship via `scripts/ship.sh`, reconcile Flux `harbor-extras`, and run a one-shot `SYNC_MODE=secrets-only` Job from `cronjob/harbor-rotator` (seeds secrets and shared Trivy vars without rotating Harbor robots).
+   - **SSOT 2 — `~/code/kube-lvl47` `harbor-rotator`** (`HARBOR_HOST`, `HARBOR_USERNAME`, `HARBOR_PASSWORD`, plus `HARBOR_TRIVY_IMAGE`, `HARBOR_TRIVY_DB_REPOSITORY`): add `nevalions/<repo>` to **both** `harbor/rotator/manifests/01-configmap.yaml` (`harbor-rotator-repos`) and `harbor/init/forgejo-repos.txt`, validate `python3 -m unittest -v kube-lvl47/scripts/tests/pullsecret-refs-test.py`, ship via `kube-lvl47/scripts/ship.sh`, reconcile Flux `harbor-extras`, and run a one-shot `SYNC_MODE=secrets-only` Job from `cronjob/harbor-rotator` (seeds secrets and shared Trivy vars without rotating Harbor robots).
    - **Mandatory `.forgejo/workflows/ci.yml` invariants (`forgejo-runner v13.2.2+`):**
      - Declare explicit `container.credentials` (`username: ${{ secrets.HARBOR_USERNAME }}`, `password: ${{ secrets.HARBOR_PASSWORD }}`) on **every** job pulling `docker.butakov.su/ci/*`.
      - Never invoke `uvx` in `ci/python-uv` — use `uv tool install "ruff==X.Y.Z"` + `echo "$HOME/.local/bin" >> "$GITHUB_PATH"` (or `uv sync --frozen && uv run ...`).
