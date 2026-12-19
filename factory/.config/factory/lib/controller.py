@@ -22,6 +22,11 @@ from .agy_watch import (
     AgyWatcher,
     load_agy_watch_config,
 )
+from .thinker_watch import (
+    ThinkerWatchConfig,
+    ThinkerWatcher,
+    load_thinker_watch_config,
+)
 from .artifacts import (
     FACTORY_DIR_NAME,
     assess_honcho_closeout,
@@ -1230,6 +1235,8 @@ class FactoryController:
         kube_watcher: KubeWatcher | None = None,
         agy_watch_config: AgyWatchConfig | None = None,
         agy_watcher: AgyWatcher | None = None,
+        thinker_watch_config: ThinkerWatchConfig | None = None,
+        thinker_watcher: ThinkerWatcher | None = None,
         flash_router: FlashRouter | None = None,
     ) -> None:
         self.ledger = ledger or FactoryLedger()
@@ -1273,6 +1280,14 @@ class FactoryController:
             remote_smoke_fn=self._agy_watch_remote_smoke,
         )
         self._agy_watch_thread: threading.Thread | None = None
+        self._explicit_thinker_watch_config = thinker_watch_config
+        self.thinker_watch_config = thinker_watch_config or load_thinker_watch_config()
+        self.thinker_watcher = thinker_watcher or ThinkerWatcher(
+            self.ledger,
+            jev_router=self.jev,
+            flash_router=flash_router,
+        )
+        self._thinker_watch_thread: threading.Thread | None = None
         self.releases = release_watcher or ReleaseWatcher(
             self.ledger,
             herdr=self.herdr,
@@ -1511,6 +1526,7 @@ class FactoryController:
             "command(factory-ctl ci-logs)",
             "command(factory-ctl release)",
             "command(factory-ctl kube-watch)",
+            "command(factory-ctl thinker-watch)",
             "command(factory-ctl decide)",
             "command(factory-ctl --help)",
             "command(herdr space list)",
@@ -2932,6 +2948,42 @@ class FactoryController:
             check_upstream=check_upstream,
             run_smoke_now=run_smoke_now,
             skip_network=skip_network,
+        )
+
+    def _maybe_kick_thinker_watch_async(self) -> bool:
+        cfg = self._explicit_thinker_watch_config or load_thinker_watch_config()
+        if not cfg.enabled or cfg.paused:
+            return False
+        if self._thinker_watch_thread is not None and self._thinker_watch_thread.is_alive():
+            return False
+        now = float(self.thinker_watcher.now_fn())
+        if self.thinker_watcher._last_poll_at > 0 and (now - self.thinker_watcher._last_poll_at) < cfg.poll_interval_s:
+            return False
+
+        def _runner() -> None:
+            try:
+                self.tick_thinker_watch()
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_runner, name="factory-thinker-watch", daemon=True)
+        self._thinker_watch_thread = t
+        t.start()
+        return True
+
+    def tick_thinker_watch(
+        self,
+        *,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Run one bounded Thinker M2M poll, organize, analyze, and bead-execution tick."""
+        cfg = self._explicit_thinker_watch_config or load_thinker_watch_config()
+        self.thinker_watch_config = cfg
+        return self.thinker_watcher.tick(
+            cfg_override=cfg,
+            force=force,
+            dry_run=dry_run or self.dry_run,
         )
 
     def tick_kube_watch(
@@ -10855,6 +10907,11 @@ class FactoryController:
             if not self.dry_run and (self._explicit_agy_watch_config or load_agy_watch_config()).enabled:
                 try:
                     self._maybe_kick_agy_watch_async()
+                except Exception:
+                    pass
+            if not self.dry_run and (self._explicit_thinker_watch_config or load_thinker_watch_config()).enabled:
+                try:
+                    self._maybe_kick_thinker_watch_async()
                 except Exception:
                     pass
             proactive_tick_ran = False

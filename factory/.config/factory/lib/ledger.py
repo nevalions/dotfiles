@@ -326,6 +326,28 @@ CREATE TABLE IF NOT EXISTS agy_watch_items (
     meta_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS thinker_watch_items (
+    item_key TEXT PRIMARY KEY,
+    item_type TEXT NOT NULL DEFAULT 'thought',
+    thought_id TEXT NOT NULL DEFAULT '',
+    action_id TEXT NOT NULL DEFAULT '',
+    stage TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    entry_kind TEXT NOT NULL DEFAULT '',
+    work_mode TEXT NOT NULL DEFAULT '',
+    stage2_model_tier TEXT NOT NULL DEFAULT '',
+    outcome_status TEXT NOT NULL DEFAULT '',
+    resolved_repo TEXT NOT NULL DEFAULT '',
+    matched_candidate_key TEXT NOT NULL DEFAULT '',
+    bead_id TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    first_seen_at REAL NOT NULL,
+    last_seen_at REAL NOT NULL,
+    completed_at REAL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE TABLE IF NOT EXISTS proactive_triage (
     dedupe_key TEXT PRIMARY KEY,
     issue_id TEXT NOT NULL,
@@ -425,6 +447,7 @@ CREATE INDEX IF NOT EXISTS idx_kube_watch_status ON kube_watch_items (status, so
 CREATE INDEX IF NOT EXISTS idx_kube_watch_bead ON kube_watch_items (bead_id);
 CREATE INDEX IF NOT EXISTS idx_agy_watch_status ON agy_watch_items (status, source_type, last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_agy_watch_host ON agy_watch_items (host, source_type);
+CREATE INDEX IF NOT EXISTS idx_thinker_watch_items_status ON thinker_watch_items(status, item_type, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_wiki_queue_status ON wiki_queue (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_wiki_queue_lane ON wiki_queue (lane_id);
 CREATE INDEX IF NOT EXISTS idx_proactive_proposals_status ON proactive_proposals (status, proposed_at);
@@ -771,6 +794,58 @@ class AgyWatchItem:
             "last_seen_at": self.last_seen_at,
             "resolved_at": self.resolved_at,
             "meta": self.meta,
+        }
+
+
+@dataclass(frozen=True)
+class ThinkerWatchItem:
+    item_key: str
+    item_type: str
+    thought_id: str
+    action_id: str
+    stage: str
+    status: str
+    entry_kind: str
+    work_mode: str
+    stage2_model_tier: str
+    outcome_status: str
+    resolved_repo: str
+    matched_candidate_key: str
+    bead_id: str
+    last_error: str
+    attempts: int
+    first_seen_at: float
+    last_seen_at: float
+    completed_at: float | None = None
+    meta_json: str = "{}"
+
+    def to_dict(self) -> dict[str, Any]:
+        try:
+            meta = json.loads(self.meta_json or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except (TypeError, ValueError):
+            meta = {}
+        return {
+            "item_key": self.item_key,
+            "item_type": self.item_type,
+            "thought_id": self.thought_id,
+            "action_id": self.action_id,
+            "stage": self.stage,
+            "status": self.status,
+            "entry_kind": self.entry_kind,
+            "work_mode": self.work_mode,
+            "stage2_model_tier": self.stage2_model_tier,
+            "outcome_status": self.outcome_status,
+            "resolved_repo": self.resolved_repo,
+            "matched_candidate_key": self.matched_candidate_key,
+            "bead_id": self.bead_id,
+            "last_error": self.last_error,
+            "attempts": self.attempts,
+            "first_seen_at": self.first_seen_at,
+            "last_seen_at": self.last_seen_at,
+            "completed_at": self.completed_at,
+            "meta": meta,
         }
 
 
@@ -3915,6 +3990,328 @@ class FactoryLedger:
                 params,
             ).fetchall()
         return [self._row_to_agy_watch_item(r) for r in rows]
+
+    @staticmethod
+    def _row_to_thinker_watch_item(row: sqlite3.Row) -> ThinkerWatchItem:
+        return ThinkerWatchItem(
+            item_key=str(row["item_key"]),
+            item_type=str(row["item_type"] or "thought"),
+            thought_id=str(row["thought_id"] or ""),
+            action_id=str(row["action_id"] or ""),
+            stage=str(row["stage"] or ""),
+            status=str(row["status"] or "pending"),
+            entry_kind=str(row["entry_kind"] or ""),
+            work_mode=str(row["work_mode"] or ""),
+            stage2_model_tier=str(row["stage2_model_tier"] or ""),
+            outcome_status=str(row["outcome_status"] or ""),
+            resolved_repo=str(row["resolved_repo"] or ""),
+            matched_candidate_key=str(row["matched_candidate_key"] or ""),
+            bead_id=str(row["bead_id"] or ""),
+            last_error=str(row["last_error"] or ""),
+            attempts=int(row["attempts"] or 0),
+            first_seen_at=float(row["first_seen_at"]),
+            last_seen_at=float(row["last_seen_at"]),
+            completed_at=float(row["completed_at"]) if row["completed_at"] is not None else None,
+            meta_json=str(row["meta_json"] or "{}"),
+        )
+
+    def get_thinker_watch_item(self, item_key: str) -> ThinkerWatchItem | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM thinker_watch_items WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+        return self._row_to_thinker_watch_item(row) if row is not None else None
+
+    def upsert_thinker_watch_item(
+        self,
+        item_key: str,
+        *,
+        item_type: str = "thought",
+        thought_id: str = "",
+        action_id: str = "",
+        stage: str = "",
+        status: str = "pending",
+        entry_kind: str = "",
+        work_mode: str = "",
+        stage2_model_tier: str = "",
+        outcome_status: str = "",
+        resolved_repo: str = "",
+        matched_candidate_key: str = "",
+        bead_id: str = "",
+        last_error: str = "",
+        increment_attempts: bool = False,
+        now: float | None = None,
+        meta: Mapping[str, Any] | None = None,
+    ) -> ThinkerWatchItem:
+        ts = time.time() if now is None else float(now)
+        err_val = str(last_error)[:4000] if last_error else ""
+        attempt_delta = 1 if increment_attempts else 0
+        completed_at = ts if status == "completed" else None
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT meta_json FROM thinker_watch_items WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+            merged_meta: dict[str, Any] = {}
+            if existing is not None:
+                try:
+                    parsed = json.loads(existing["meta_json"] or "{}")
+                    if isinstance(parsed, dict):
+                        merged_meta = parsed
+                except (TypeError, ValueError):
+                    merged_meta = {}
+            if meta:
+                merged_meta.update(dict(meta))
+            meta_json = json.dumps(merged_meta, sort_keys=True, ensure_ascii=False)
+            conn.execute(
+                """
+                INSERT INTO thinker_watch_items (
+                    item_key, item_type, thought_id, action_id, stage, status,
+                    entry_kind, work_mode, stage2_model_tier, outcome_status,
+                    resolved_repo, matched_candidate_key, bead_id, last_error,
+                    attempts, first_seen_at, last_seen_at, completed_at, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(item_key) DO UPDATE SET
+                    item_type = CASE
+                        WHEN excluded.item_type != '' THEN excluded.item_type
+                        ELSE thinker_watch_items.item_type
+                    END,
+                    thought_id = CASE
+                        WHEN excluded.thought_id != '' THEN excluded.thought_id
+                        ELSE thinker_watch_items.thought_id
+                    END,
+                    action_id = CASE
+                        WHEN excluded.action_id != '' THEN excluded.action_id
+                        ELSE thinker_watch_items.action_id
+                    END,
+                    stage = CASE
+                        WHEN excluded.stage != '' THEN excluded.stage
+                        ELSE thinker_watch_items.stage
+                    END,
+                    status = CASE
+                        WHEN excluded.status != '' THEN excluded.status
+                        ELSE thinker_watch_items.status
+                    END,
+                    entry_kind = CASE
+                        WHEN excluded.entry_kind != '' THEN excluded.entry_kind
+                        ELSE thinker_watch_items.entry_kind
+                    END,
+                    work_mode = CASE
+                        WHEN excluded.work_mode != '' THEN excluded.work_mode
+                        ELSE thinker_watch_items.work_mode
+                    END,
+                    stage2_model_tier = CASE
+                        WHEN excluded.stage2_model_tier != '' THEN excluded.stage2_model_tier
+                        ELSE thinker_watch_items.stage2_model_tier
+                    END,
+                    outcome_status = CASE
+                        WHEN excluded.outcome_status != '' THEN excluded.outcome_status
+                        ELSE thinker_watch_items.outcome_status
+                    END,
+                    resolved_repo = CASE
+                        WHEN excluded.resolved_repo != '' THEN excluded.resolved_repo
+                        ELSE thinker_watch_items.resolved_repo
+                    END,
+                    matched_candidate_key = CASE
+                        WHEN excluded.matched_candidate_key != '' THEN excluded.matched_candidate_key
+                        ELSE thinker_watch_items.matched_candidate_key
+                    END,
+                    bead_id = CASE
+                        WHEN excluded.bead_id != '' THEN excluded.bead_id
+                        ELSE thinker_watch_items.bead_id
+                    END,
+                    last_error = CASE
+                        WHEN excluded.last_error != '' THEN excluded.last_error
+                        ELSE thinker_watch_items.last_error
+                    END,
+                    attempts = thinker_watch_items.attempts + ?,
+                    last_seen_at = excluded.last_seen_at,
+                    completed_at = CASE
+                        WHEN excluded.status = 'completed' THEN COALESCE(thinker_watch_items.completed_at, excluded.last_seen_at)
+                        ELSE thinker_watch_items.completed_at
+                    END,
+                    meta_json = excluded.meta_json
+                """,
+                (
+                    item_key,
+                    item_type,
+                    thought_id,
+                    action_id,
+                    stage,
+                    status,
+                    entry_kind,
+                    work_mode,
+                    stage2_model_tier,
+                    outcome_status,
+                    resolved_repo,
+                    matched_candidate_key,
+                    bead_id,
+                    err_val,
+                    attempt_delta,
+                    ts,
+                    ts,
+                    completed_at,
+                    meta_json,
+                    attempt_delta,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM thinker_watch_items WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_thinker_watch_item(row)
+
+    def mark_thinker_watch_completed(
+        self,
+        item_key: str,
+        *,
+        stage: str = "completed",
+        outcome_status: str = "",
+        resolved_repo: str = "",
+        bead_id: str = "",
+        now: float | None = None,
+        meta_update: Mapping[str, Any] | None = None,
+    ) -> ThinkerWatchItem | None:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT meta_json FROM thinker_watch_items WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+            if existing is None:
+                return None
+            try:
+                merged_meta = json.loads(existing["meta_json"] or "{}")
+                if not isinstance(merged_meta, dict):
+                    merged_meta = {}
+            except (TypeError, ValueError):
+                merged_meta = {}
+            if meta_update:
+                merged_meta.update(dict(meta_update))
+            meta_json = json.dumps(merged_meta, sort_keys=True, ensure_ascii=False)
+            conn.execute(
+                """
+                UPDATE thinker_watch_items
+                SET status = 'completed',
+                    completed_at = ?,
+                    last_seen_at = ?,
+                    last_error = '',
+                    stage = CASE WHEN ? != '' THEN ? ELSE stage END,
+                    outcome_status = CASE WHEN ? != '' THEN ? ELSE outcome_status END,
+                    resolved_repo = CASE WHEN ? != '' THEN ? ELSE resolved_repo END,
+                    bead_id = CASE WHEN ? != '' THEN ? ELSE bead_id END,
+                    meta_json = ?
+                WHERE item_key = ?
+                """,
+                (
+                    ts,
+                    ts,
+                    stage,
+                    stage,
+                    outcome_status,
+                    outcome_status,
+                    resolved_repo,
+                    resolved_repo,
+                    bead_id,
+                    bead_id,
+                    meta_json,
+                    item_key,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM thinker_watch_items WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+        return self._row_to_thinker_watch_item(row) if row is not None else None
+
+    def mark_thinker_watch_failed(
+        self,
+        item_key: str,
+        *,
+        error: str,
+        stage: str = "",
+        increment_attempts: bool = True,
+        now: float | None = None,
+        meta_update: Mapping[str, Any] | None = None,
+    ) -> ThinkerWatchItem | None:
+        ts = time.time() if now is None else float(now)
+        attempt_delta = 1 if increment_attempts else 0
+        err_val = str(error)[:4000]
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT meta_json FROM thinker_watch_items WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+            if existing is None:
+                return None
+            try:
+                merged_meta = json.loads(existing["meta_json"] or "{}")
+                if not isinstance(merged_meta, dict):
+                    merged_meta = {}
+            except (TypeError, ValueError):
+                merged_meta = {}
+            if meta_update:
+                merged_meta.update(dict(meta_update))
+            meta_json = json.dumps(merged_meta, sort_keys=True, ensure_ascii=False)
+            conn.execute(
+                """
+                UPDATE thinker_watch_items
+                SET status = 'failed',
+                    last_error = ?,
+                    last_seen_at = ?,
+                    stage = CASE WHEN ? != '' THEN ? ELSE stage END,
+                    attempts = attempts + ?,
+                    meta_json = ?
+                WHERE item_key = ?
+                """,
+                (
+                    err_val,
+                    ts,
+                    stage,
+                    stage,
+                    attempt_delta,
+                    meta_json,
+                    item_key,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM thinker_watch_items WHERE item_key = ?",
+                (item_key,),
+            ).fetchone()
+        return self._row_to_thinker_watch_item(row) if row is not None else None
+
+    def list_thinker_watch_items(
+        self,
+        *,
+        status: str | None = None,
+        item_type: str | None = None,
+        thought_id: str | None = None,
+        limit: int = 200,
+    ) -> list[ThinkerWatchItem]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if item_type is not None:
+            clauses.append("item_type = ?")
+            params.append(item_type)
+        if thought_id is not None:
+            clauses.append("thought_id = ?")
+            params.append(thought_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM thinker_watch_items {where} ORDER BY last_seen_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_thinker_watch_item(r) for r in rows]
 
     def _row_to_proactive_triage(self, row: sqlite3.Row) -> ProactiveTriageRecord:
         try:

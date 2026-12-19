@@ -13,6 +13,7 @@ import os
 import stat
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -36,6 +37,8 @@ DEFAULT_ACTIVE_GATES: dict[str, bool] = {
     "subagent_tier": False,
     "semantic_dedupe": True,
     "decision_readiness": True,
+    "thinker_stage1": True,
+    "thinker_stage2": True,
 }
 
 MODEL_CEO = "gemini-4-neon-high"
@@ -352,6 +355,122 @@ def _questions_decision_readiness(jg: Any) -> dict[str, Any]:
         ),
         "is_raw_unverified_backlog": jg.noul(
             "Is `alert` just a raw unverified backlog bead, timeout reminder, or generic automated alert dumped without investigation or decision choices?"
+        ),
+    }
+
+
+THINKER_ENTRY_KINDS: tuple[str, ...] = ("thought", "dream", "note", "idea", "decision")
+THINKER_STAGE2_VERDICTS: tuple[str, ...] = (
+    "already_decided",
+    "needs_decision",
+    "ready_for_action",
+    "organized_insight",
+)
+THINKER_GATE_THRESHOLD: float = 0.7
+
+
+def _serialize_jev_gate_record(
+    jg: Any,
+    *,
+    gate_name: str,
+    model: str,
+    threshold: float,
+    verdict: Any,
+    decisions: Mapping[str, Any],
+    configured: bool = True,
+    fallback_reason: str | None = None,
+) -> dict[str, Any]:
+    answers: dict[str, dict[str, Any]] = {}
+    for key, ans in (getattr(verdict, "answers", None) or {}).items():
+        if isinstance(ans, jg.Noul):
+            answers[str(key)] = {
+                "type": "noul",
+                "p": round(float(ans.p), 6),
+                "margin": round(float(ans.margin), 6),
+                "at_gate": ans.at(threshold),
+            }
+        elif isinstance(ans, jg.Choice):
+            probs = {str(k): round(float(val), 6) for k, val in (ans.probabilities or {}).items()}
+            answers[str(key)] = {
+                "type": "choice",
+                "option": str(ans.option),
+                "p": round(float(ans.p), 6),
+                "confidence": round(float(ans.confidence), 6),
+                "margin": round(float(ans.margin), 6),
+                "probabilities": probs,
+                "at_gate": ans.at(threshold),
+            }
+        elif isinstance(ans, jg.Unsure):
+            answers[str(key)] = {
+                "type": "unsure",
+                "reason": str(ans.reason),
+                "margin": 0.0,
+                "at_gate": None,
+            }
+    return {
+        "gate_name": gate_name,
+        "model": str(model or jg.DEFAULT_MODEL),
+        "threshold": float(threshold),
+        "configured": bool(configured),
+        "fallback_reason": fallback_reason,
+        "answers": answers,
+        "decisions": dict(decisions),
+        "evaluated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
+def _questions_thinker_stage1(
+    jg: Any,
+    *,
+    candidate_criteria: Mapping[str, str] | None = None,
+    repo_criteria: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    qs: dict[str, Any] = {
+        "is_dream_or_personal_reflection": jg.noul(
+            "Is `entry` primarily a dream log, sleep memory, or personal reflection rather than a technical note, engineering idea, or operational decision?"
+        ),
+        "states_already_made_decision": jg.noul(
+            "Does `entry` state a decision, policy, or architectural choice that the author believes was already made or settled?"
+        ),
+        "asks_for_solution_or_design": jg.noul(
+            "Does `entry` propose an idea, problem, or question asking for a concrete solution, design, implementation plan, or next action?"
+        ),
+        "needs_deep_architecture_reasoning": jg.noul(
+            "Does evaluating `entry` require deep multi-system architecture reasoning, subtle tradeoff analysis, security/data-migration impact, or non-trivial design synthesis?"
+        ),
+    }
+    if candidate_criteria:
+        qs["matches_existing_candidate"] = jg.noul(
+            "Does `entry` refer to the same underlying topic, decision, wiki page, or open bead as one of the items in `candidates`?"
+        )
+        qs["closest_existing_item"] = jg.choice(
+            "Which item in `candidates` is the closest match to `entry`?",
+            dict(candidate_criteria),
+        )
+    if repo_criteria:
+        qs["targets_known_repo"] = jg.noul(
+            "Does `entry` specifically concern one of the repositories listed in `known_repos`?"
+        )
+        qs["target_repo"] = jg.choice(
+            "Which repository in `known_repos` is `entry` primarily targeting?",
+            dict(repo_criteria),
+        )
+    return qs
+
+
+def _questions_thinker_stage2(jg: Any) -> dict[str, Any]:
+    return {
+        "confirmed_already_decided": jg.noul(
+            "Does `stage2` verify with concrete citations that the question or idea in `entry` is already decided or implemented without an unresolved conflict?"
+        ),
+        "conflicts_with_prior_decision": jg.noul(
+            "Does `stage2` find a conflict, contradiction, or tension between `entry` and an existing decision, wiki entry, or open bead?"
+        ),
+        "has_concrete_actionable_task": jg.noul(
+            "Does `stage2` recommend a concrete, scoped, actionable engineering task or bead that can be executed without further product ambiguity?"
+        ),
+        "requires_user_choice_first": jg.noul(
+            "Does `stage2` present unresolved alternatives or open questions requiring a human operator choice before acting?"
         ),
     }
 
@@ -1235,5 +1354,240 @@ class FactoryJevRouter:
             incumbent,
             evaluate,
             {"alert_id": alert_id, "source": src, "repo": repo},
+            active_override=active_override,
+        )
+
+    def gate13_thinker_stage1(
+        self,
+        *,
+        thought_id: str,
+        title: str,
+        clean_markdown: str,
+        raw_text: str = "",
+        summary: str = "",
+        tags: list[str] | tuple[str, ...] = (),
+        user_kind_hint: str = "auto",
+        pinned_repo: str | None = None,
+        candidates: Mapping[str, Mapping[str, Any]] | None = None,
+        known_repos: list[str] | tuple[str, ...] = (),
+        active_override: bool | None = None,
+    ) -> GateResult:
+        hint = str(user_kind_hint or "auto").strip().lower()
+        pinned = str(pinned_repo or "").strip() or None
+        cand_map = {str(k): dict(v) for k, v in (candidates or {}).items() if str(k).strip()}
+        repo_list = [str(r).strip() for r in known_repos if str(r).strip()]
+        repo_set = set(repo_list)
+        threshold = THINKER_GATE_THRESHOLD
+        model_name = str(getattr(self.jev, "model", None) or self.jg.DEFAULT_MODEL)
+
+        def _fallback_entry_kind() -> str:
+            return hint if hint in THINKER_ENTRY_KINDS else "thought"
+
+        def _incumbent() -> dict[str, Any]:
+            decisions = {
+                "entry_kind": _fallback_entry_kind(),
+                "resolved_repo": pinned,
+                "work_mode": "idea_and_solution",
+                "stage2_model_tier": MODEL_BRAIN_STANDARD,
+                "matched_item_key": None,
+            }
+            return {**decisions, "jev_record": None}
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            cand_criteria = {
+                cid: (
+                    f"{str(info.get('title') or cid)[:140]}"
+                    + (f" — {str(info.get('summary') or '')[:160]}" if info.get("summary") else "")
+                )
+                for cid, info in cand_map.items()
+            }
+            repo_criteria = {r: f"Repository `{r}`" for r in repo_list}
+            qs = _questions_thinker_stage1(
+                self.jg,
+                candidate_criteria=cand_criteria or None,
+                repo_criteria=repo_criteria or None,
+            )
+            state: dict[str, Any] = {
+                "entry": {
+                    "id": thought_id,
+                    "title": title[:240],
+                    "summary": summary[:600],
+                    "clean_markdown": clean_markdown[:5000],
+                    "raw_text": raw_text[:2000],
+                    "tags": list(tags),
+                    "user_kind_hint": hint,
+                    "pinned_repo": pinned,
+                },
+            }
+            if cand_map:
+                state["candidates"] = cand_map
+            if repo_list:
+                state["known_repos"] = repo_list
+            v = self._ask(state, qs, context={"gate": "thinker_stage1", "thought_id": thought_id})
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, threshold)
+
+            is_dream = v["is_dream_or_personal_reflection"].at(threshold)
+            states_decision = v["states_already_made_decision"].at(threshold)
+            asks_solution = v["asks_for_solution_or_design"].at(threshold)
+            needs_deep = v["needs_deep_architecture_reasoning"].at(threshold)
+
+            matches_candidate: bool | None = None
+            matched_item_key: str | None = None
+            if cand_criteria:
+                matches_candidate = v["matches_existing_candidate"].at(threshold)
+                picked_item = v["closest_existing_item"].at(threshold)
+                if matches_candidate is True and isinstance(picked_item, str) and picked_item in cand_map:
+                    matched_item_key = picked_item
+
+            resolved_repo: str | None = pinned
+            if resolved_repo is None and repo_criteria:
+                targets_repo = v["targets_known_repo"].at(threshold)
+                picked_repo = v["target_repo"].at(threshold)
+                if targets_repo is True and isinstance(picked_repo, str) and picked_repo in repo_set:
+                    resolved_repo = picked_repo
+
+            if hint in THINKER_ENTRY_KINDS:
+                entry_kind = hint
+            elif states_decision is True:
+                entry_kind = "decision"
+            elif is_dream is True and asks_solution is False:
+                entry_kind = "dream"
+            elif asks_solution is True or needs_deep is True:
+                entry_kind = "idea"
+            elif is_dream is False and states_decision is False and asks_solution is False:
+                entry_kind = "note"
+            else:
+                entry_kind = "thought"
+
+            if matches_candidate is True or states_decision is True:
+                work_mode = "verify_existing_decision"
+                stage2_model_tier = MODEL_BRAIN if needs_deep is True else MODEL_BRAIN_STANDARD
+            elif needs_deep is True:
+                work_mode = "deep_architecture_solution"
+                stage2_model_tier = MODEL_BRAIN
+            elif is_dream is True and asks_solution is False:
+                work_mode = "gentle_reflection_and_connections"
+                stage2_model_tier = MODEL_BRAIN_FAST
+            else:
+                work_mode = "idea_and_solution"
+                stage2_model_tier = MODEL_BRAIN_STANDARD
+
+            decisions = {
+                "entry_kind": entry_kind,
+                "resolved_repo": resolved_repo,
+                "work_mode": work_mode,
+                "stage2_model_tier": stage2_model_tier,
+                "matched_item_key": matched_item_key,
+            }
+            all_unsure = bool(keys) and all(isinstance(v[k], self.jg.Unsure) for k in keys)
+            unsure_reasons = [str(v[k].reason) for k in keys if isinstance(v[k], self.jg.Unsure) and v[k].reason]
+            fallback_reason = unsure_reasons[0] if unsure_reasons else (str(v.meta.get("unsure") or "") or None)
+            configured = not (
+                all_unsure and fallback_reason in ("no_key", "missing_key", "unconfigured", "not_configured")
+            )
+            jev_record = _serialize_jev_gate_record(
+                self.jg,
+                gate_name="thinker_stage1",
+                model=model_name,
+                threshold=threshold,
+                verdict=v,
+                decisions=decisions,
+                configured=configured,
+                fallback_reason=fallback_reason if not v.ok else None,
+            )
+            return {**decisions, "jev_record": jev_record}, unsure, probs
+
+        return self._apply_mode(
+            "thinker_stage1",
+            _incumbent,
+            evaluate,
+            {"thought_id": thought_id},
+            active_override=active_override,
+        )
+
+    def gate14_thinker_stage2(
+        self,
+        *,
+        thought_id: str,
+        title: str,
+        clean_markdown: str,
+        stage2: Mapping[str, Any],
+        active_override: bool | None = None,
+    ) -> GateResult:
+        raw_verdict = str(stage2.get("verdict_type") or "").strip()
+        fallback_outcome = raw_verdict if raw_verdict in THINKER_STAGE2_VERDICTS else "organized_insight"
+        threshold = THINKER_GATE_THRESHOLD
+        model_name = str(getattr(self.jev, "model", None) or self.jg.DEFAULT_MODEL)
+
+        def _incumbent() -> dict[str, Any]:
+            decisions = {"outcome_status": fallback_outcome, "used_fallback": True}
+            return {**decisions, "jev_record": None}
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            qs = _questions_thinker_stage2(self.jg)
+            state = {
+                "entry": {
+                    "id": thought_id,
+                    "title": title[:240],
+                    "clean_markdown": clean_markdown[:3000],
+                },
+                "stage2": {
+                    "verdict_type": fallback_outcome,
+                    "summary": str(stage2.get("summary") or "")[:800],
+                    "analysis_markdown": str(stage2.get("analysis_markdown") or "")[:5000],
+                    "options": list(stage2.get("options") or [])[:6],
+                    "existing_matches": list(stage2.get("existing_matches") or [])[:8],
+                    "recommended_bead": stage2.get("recommended_bead"),
+                    "decision_statement": stage2.get("decision_statement"),
+                },
+            }
+            v = self._ask(state, qs, context={"gate": "thinker_stage2", "thought_id": thought_id})
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, threshold)
+
+            all_unsure = (not keys) or all(isinstance(v[k], self.jg.Unsure) for k in keys)
+            if all_unsure:
+                outcome_status = fallback_outcome
+                used_fallback = True
+            else:
+                used_fallback = False
+                confirmed = v["confirmed_already_decided"].at(threshold)
+                conflicts = v["conflicts_with_prior_decision"].at(threshold)
+                actionable = v["has_concrete_actionable_task"].at(threshold)
+                needs_choice = v["requires_user_choice_first"].at(threshold)
+
+                if confirmed is True and conflicts is False:
+                    outcome_status = "already_decided"
+                elif conflicts is True or needs_choice is True:
+                    outcome_status = "needs_decision"
+                elif actionable is True and needs_choice is False:
+                    outcome_status = "ready_for_action"
+                else:
+                    outcome_status = "organized_insight"
+
+            decisions = {"outcome_status": outcome_status, "used_fallback": used_fallback}
+            unsure_reasons = [str(v[k].reason) for k in keys if isinstance(v[k], self.jg.Unsure) and v[k].reason]
+            fallback_reason = unsure_reasons[0] if unsure_reasons else (str(v.meta.get("unsure") or "") or None)
+            configured = not (
+                all_unsure and fallback_reason in ("no_key", "missing_key", "unconfigured", "not_configured")
+            )
+            jev_record = _serialize_jev_gate_record(
+                self.jg,
+                gate_name="thinker_stage2",
+                model=model_name,
+                threshold=threshold,
+                verdict=v,
+                decisions=decisions,
+                configured=configured,
+                fallback_reason=fallback_reason if not v.ok else None,
+            )
+            return {**decisions, "jev_record": jev_record}, unsure, probs
+
+        return self._apply_mode(
+            "thinker_stage2",
+            _incumbent,
+            evaluate,
+            {"thought_id": thought_id},
             active_override=active_override,
         )

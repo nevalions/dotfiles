@@ -148,6 +148,16 @@ from lib.kube_watch import (  # noqa: E402
     save_kube_watch_config,
     verify_kube_alert,
 )
+from lib.thinker_watch import (  # noqa: E402
+    DEFAULT_THINKER_BASE_URL,
+    ThinkerWatchConfig,
+    ThinkerWatcher,
+    default_thinker_watch_config_path,
+    load_thinker_factory_token,
+    load_thinker_watch_config,
+    save_thinker_watch_config,
+    tick_thinker_watch,
+)
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.decisions_tui import run_decisions_tui  # noqa: E402
@@ -4102,6 +4112,108 @@ def cmd_agy_watch(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unknown agy-watch subcommand: {action}")
 
 
+def cmd_thinker_watch(args: argparse.Namespace) -> int:
+    action = args.thinker_watch_cmd
+    cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
+    if action == "init":
+        existing = load_thinker_watch_config(config_path=cfg_path)
+        updates: dict[str, object] = {}
+        if getattr(args, "disabled", False):
+            updates["enabled"] = False
+        elif getattr(args, "enable", False):
+            updates["enabled"] = True
+        else:
+            b_enabled = _parse_cli_bool_str(getattr(args, "enabled", None))
+            updates["enabled"] = True if b_enabled is None else b_enabled
+        if getattr(args, "paused", None):
+            updates["paused"] = True
+        if getattr(args, "base_url", None) is not None:
+            updates["base_url"] = str(args.base_url).strip() or DEFAULT_THINKER_BASE_URL
+        if getattr(args, "worker_id", None) is not None:
+            updates["worker_id"] = str(args.worker_id).strip()
+        if getattr(args, "poll_interval", None) is not None:
+            updates["poll_interval_s"] = float(args.poll_interval)
+        if getattr(args, "lease_seconds", None) is not None:
+            updates["lease_seconds"] = int(args.lease_seconds)
+        if getattr(args, "max_organize", None) is not None:
+            updates["max_organize"] = int(args.max_organize)
+        if getattr(args, "max_analyze", None) is not None:
+            updates["max_analyze"] = int(args.max_analyze)
+        if getattr(args, "max_bead_actions", None) is not None:
+            updates["max_bead_actions"] = int(args.max_bead_actions)
+        if getattr(args, "retry_delay", None) is not None:
+            updates["retry_delay_seconds"] = int(args.retry_delay)
+        if getattr(args, "no_flash", False):
+            updates["use_flash"] = False
+        if getattr(args, "no_jev", False):
+            updates["use_jev"] = False
+        if getattr(args, "stage1_model", None) is not None:
+            updates["stage1_agy_model"] = str(args.stage1_model).strip()
+        if getattr(args, "auto_spawn_label", None) is not None:
+            updates["auto_spawn_label"] = str(args.auto_spawn_label).strip()
+        if getattr(args, "no_sync_dolt", False):
+            updates["sync_dolt"] = False
+        if getattr(args, "wiki_dir", None) is not None:
+            updates["wiki_dir"] = str(args.wiki_dir).strip()
+        cfg = replace(existing, **updates)
+        saved = save_thinker_watch_config(cfg, config_path=cfg_path)
+        resolved_path = str(saved or cfg_path or default_thinker_watch_config_path())
+        print(
+            json.dumps(
+                {
+                    "config_path": resolved_path,
+                    "config": cfg.to_dict(),
+                    "token_configured": bool(load_thinker_factory_token()),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if action in ("pause", "resume"):
+        existing = load_thinker_watch_config(config_path=cfg_path)
+        cfg = replace(existing, paused=(action == "pause"))
+        saved = save_thinker_watch_config(cfg, config_path=cfg_path)
+        resolved_path = str(saved or cfg_path or default_thinker_watch_config_path())
+        print(
+            json.dumps(
+                {
+                    "config_path": resolved_path,
+                    "paused": cfg.paused,
+                    "config": cfg.to_dict(),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if action == "status":
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        watcher = ThinkerWatcher(ledger, config_path=cfg_path)
+        payload = watcher.status(check_remote=bool(getattr(args, "remote", False)))
+        limit = getattr(args, "limit", None)
+        if limit is not None and isinstance(payload, dict):
+            lim = max(0, int(limit))
+            for key in ("items", "recent_items", "tracked_items", "runs", "jobs"):
+                if isinstance(payload.get(key), list):
+                    payload[key] = payload[key][:lim]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if action == "tick":
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        res = tick_thinker_watch(
+            ledger,
+            config_path=cfg_path,
+            force=bool(getattr(args, "force", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    raise RuntimeError(f"Unknown thinker-watch subcommand: {action}")
+
+
 def _parse_interactive_decision_input(raw: str, options: list[dict[str, str]]) -> tuple[str | None, str]:
     text = raw.strip()
     if not text:
@@ -4422,6 +4534,11 @@ def cmd_config(args: argparse.Namespace) -> int:
     proactive_path = Path(args.proactive_config).expanduser() if getattr(args, "proactive_config", None) else None
     fleet_path = Path(args.fleet_config).expanduser() if getattr(args, "fleet_config", None) else None
     kube_path = Path(args.kube_config).expanduser() if getattr(args, "kube_config", None) else None
+    thinker_path = (
+        Path(args.thinker_config).expanduser()
+        if getattr(args, "thinker_config", None)
+        else (Path(args.config).expanduser() if getattr(args, "config", None) else None)
+    )
     releases_path = Path(args.releases_config).expanduser() if getattr(args, "releases_config", None) else None
     gates_path = Path(args.gates_config).expanduser() if getattr(args, "gates_config", None) else None
 
@@ -4429,6 +4546,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         fleet_cfg = load_fleet_config(config_path=fleet_path)
         pcfg = load_proactive_config(config_path=proactive_path)
         kw_cfg = load_kube_watch_config(config_path=kube_path)
+        tw_cfg = load_thinker_watch_config(config_path=thinker_path)
         rel_cfg = load_releases_config(config_path=releases_path)
         gates = load_gate_modes(config_path=gates_path)
         db_path = Path(args.db) if getattr(args, "db", None) else None
@@ -4455,6 +4573,7 @@ def cmd_config(args: argparse.Namespace) -> int:
             proactive_cfg=pcfg,
             fleet_cfg=fleet_cfg,
             kube_watch_cfg=kw_cfg,
+            thinker_watch_cfg=tw_cfg,
             releases_cfg=rel_cfg,
             gates=gates,
             fleet_hosts=fleet_hosts,
@@ -4718,6 +4837,57 @@ def cmd_config(args: argparse.Namespace) -> int:
             print(json.dumps({"saved": str(saved), "config": updated.to_dict()}, indent=2))
         else:
             print(f"updated kube-watch ({', '.join(sorted(updates.keys())) or 'unchanged'})")
+        return 0
+
+    if action == "thinker-watch":
+        cur = load_thinker_watch_config(config_path=thinker_path)
+        updates = {}
+        for attr, field_name in (
+            ("enabled", "enabled"),
+            ("paused", "paused"),
+            ("use_flash", "use_flash"),
+            ("use_jev", "use_jev"),
+            ("sync_dolt", "sync_dolt"),
+        ):
+            bval = _parse_cli_bool_str(getattr(args, attr, None))
+            if bval is not None:
+                updates[field_name] = bval
+        for attr, field_name in (
+            ("base_url", "base_url"),
+            ("worker_id", "worker_id"),
+            ("stage1_model", "stage1_agy_model"),
+            ("auto_spawn_label", "auto_spawn_label"),
+            ("wiki_dir", "wiki_dir"),
+        ):
+            sval = getattr(args, attr, None)
+            if sval is not None:
+                updates[field_name] = str(sval).strip()
+        for attr, field_name in (
+            ("poll_interval", "poll_interval_s"),
+            ("stage1_timeout", "stage1_timeout_s"),
+            ("stage2_timeout", "stage2_timeout_s"),
+        ):
+            fval = getattr(args, attr, None)
+            if fval is not None:
+                updates[field_name] = float(fval)
+        for attr, field_name in (
+            ("lease_seconds", "lease_seconds"),
+            ("max_organize", "max_organize"),
+            ("max_analyze", "max_analyze"),
+            ("max_bead_actions", "max_bead_actions"),
+            ("retry_delay", "retry_delay_seconds"),
+            ("max_local_candidates", "max_local_candidates"),
+            ("max_thinker_candidates", "max_thinker_candidates"),
+        ):
+            ival = getattr(args, attr, None)
+            if ival is not None:
+                updates[field_name] = int(ival)
+        updated = replace(cur, **updates) if updates else cur
+        saved = save_thinker_watch_config(updated, config_path=thinker_path)
+        if getattr(args, "json", False):
+            print(json.dumps({"saved": str(saved), "config": updated.to_dict()}, indent=2))
+        else:
+            print(f"updated thinker-watch ({', '.join(sorted(updates.keys())) or 'unchanged'})")
         return 0
 
     if action == "releases":
@@ -6083,6 +6253,56 @@ def build_parser() -> argparse.ArgumentParser:
     p_aw_rs.add_argument("--config", default=None, help="Override path to agy-watch.json")
     p_aw_rs.set_defaults(func=cmd_agy_watch)
 
+    p_tw = sub.add_parser("thinker-watch", help="Watch Thinker queue items, organize/analyze, and propose or act on beads")
+    tw_sub = p_tw.add_subparsers(dest="thinker_watch_cmd", required=True)
+    p_tw_init = tw_sub.add_parser("init", help="Configure ~/.config/factory/thinker-watch.json")
+    p_tw_init.add_argument("--base-url", default=None, help=f"Thinker API base URL (default: {DEFAULT_THINKER_BASE_URL})")
+    p_tw_init.add_argument("--worker-id", default=None, help="Worker identifier for Thinker leases")
+    p_tw_init.add_argument("--poll-interval", type=float, default=None, help="Poll interval seconds")
+    p_tw_init.add_argument("--lease-seconds", type=int, default=None, help="Lease duration seconds")
+    p_tw_init.add_argument("--max-organize", type=int, default=None, help="Max organize items per tick")
+    p_tw_init.add_argument("--max-analyze", type=int, default=None, help="Max analyze items per tick")
+    p_tw_init.add_argument("--max-bead-actions", type=int, default=None, help="Max bead actions per tick")
+    p_tw_init.add_argument("--retry-delay", type=float, default=None, help="Retry delay seconds")
+    p_tw_init.add_argument("--no-flash", action="store_true", help="Disable Flash enrichment")
+    p_tw_init.add_argument("--no-jev", action="store_true", help="Disable Jev evaluation")
+    p_tw_init.add_argument("--stage1-model", default=None, help="Stage 1 model override")
+    p_tw_init.add_argument("--auto-spawn-label", default=None, help="Auto-spawn bead label")
+    p_tw_init.add_argument("--no-sync-dolt", action="store_true", help="Disable best-effort bd dolt sync")
+    p_tw_init.add_argument("--wiki-dir", default=None, help="Wiki directory path")
+    tw_en_grp = p_tw_init.add_mutually_exclusive_group()
+    tw_en_grp.add_argument("--enable", action="store_true", default=False, help="Enable thinker-watch (default)")
+    tw_en_grp.add_argument("--enabled", default=None, help="true/false")
+    tw_en_grp.add_argument("--disabled", action="store_true", default=False, help="Initialize disabled")
+    p_tw_init.add_argument("--paused", action="store_true", help="Initialize paused")
+    p_tw_init.add_argument("--json", action="store_true", help="Output JSON (always JSON; accepted for CLI consistency)")
+    p_tw_init.add_argument("--config", default=None, help="Override path to thinker-watch.json")
+    p_tw_init.set_defaults(func=cmd_thinker_watch)
+
+    p_tw_pa = tw_sub.add_parser("pause", help="Immediately pause thinker-watch ticks (kill switch)")
+    p_tw_pa.add_argument("--json", action="store_true", help="Output JSON (always JSON; accepted for CLI consistency)")
+    p_tw_pa.add_argument("--config", default=None, help="Override path to thinker-watch.json")
+    p_tw_pa.set_defaults(func=cmd_thinker_watch)
+
+    p_tw_rs = tw_sub.add_parser("resume", help="Resume paused thinker-watch ticks")
+    p_tw_rs.add_argument("--json", action="store_true", help="Output JSON (always JSON; accepted for CLI consistency)")
+    p_tw_rs.add_argument("--config", default=None, help="Override path to thinker-watch.json")
+    p_tw_rs.set_defaults(func=cmd_thinker_watch)
+
+    p_tw_st = tw_sub.add_parser("status", help="Show thinker-watch policy, token configuration state, and tracked items")
+    p_tw_st.add_argument("--remote", action="store_true", help="Check remote Thinker endpoint reachability")
+    p_tw_st.add_argument("--limit", type=int, default=None, help="Limit returned item lists")
+    p_tw_st.add_argument("--json", action="store_true", help="Output JSON (always JSON; accepted for CLI consistency)")
+    p_tw_st.add_argument("--config", default=None, help="Override path to thinker-watch.json")
+    p_tw_st.set_defaults(func=cmd_thinker_watch)
+
+    p_tw_tk = tw_sub.add_parser("tick", help="Run one thinker-watch tick now")
+    p_tw_tk.add_argument("--force", action="store_true", default=False, help="Ignore poll interval and enabled/paused gates")
+    p_tw_tk.add_argument("--dry-run", action="store_true", help="Evaluate without mutating remote or local state")
+    p_tw_tk.add_argument("--json", action="store_true", help="Output JSON (always JSON; accepted for CLI consistency)")
+    p_tw_tk.add_argument("--config", default=None, help="Override path to thinker-watch.json")
+    p_tw_tk.set_defaults(func=cmd_thinker_watch)
+
     p_decide = sub.add_parser("decide", help="Interactive, persistent watch TUI, or CLI operator decision UI for pending alerts and NEEDS_USER lanes")
     p_decide.add_argument("target", nargs="?", default=None, help="Optional alert ID or lane ID (omit for interactive picker)")
     p_decide.add_argument("decision", nargs="*", help="Decision text or note (omit for interactive prompt)")
@@ -6119,6 +6339,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_show.add_argument("--proactive-config", default=None)
     p_cfg_show.add_argument("--fleet-config", default=None)
     p_cfg_show.add_argument("--kube-config", default=None)
+    p_cfg_show.add_argument("--thinker-config", default=None)
     p_cfg_show.add_argument("--releases-config", default=None)
     p_cfg_show.add_argument("--gates-config", default=None)
     p_cfg_show.set_defaults(func=cmd_config)
@@ -6194,6 +6415,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_kw.add_argument("--json", action="store_true")
     p_cfg_kw.add_argument("--kube-config", default=None)
     p_cfg_kw.set_defaults(func=cmd_config)
+
+    p_cfg_tw = cfg_sub.add_parser("thinker-watch", help="Update thinker-watch.json settings (partial patch)")
+    p_cfg_tw.add_argument("--config", default=None)
+    p_cfg_tw.add_argument("--base-url", default=None)
+    p_cfg_tw.add_argument("--worker-id", default=None)
+    p_cfg_tw.add_argument("--enabled", default=None)
+    p_cfg_tw.add_argument("--paused", default=None)
+    p_cfg_tw.add_argument("--poll-interval", type=float, default=None)
+    p_cfg_tw.add_argument("--lease-seconds", type=int, default=None)
+    p_cfg_tw.add_argument("--max-organize", type=int, default=None)
+    p_cfg_tw.add_argument("--max-analyze", type=int, default=None)
+    p_cfg_tw.add_argument("--max-bead-actions", type=int, default=None)
+    p_cfg_tw.add_argument("--retry-delay", type=float, default=None)
+    p_cfg_tw.add_argument("--use-flash", default=None)
+    p_cfg_tw.add_argument("--use-jev", default=None)
+    p_cfg_tw.add_argument("--stage1-model", default=None)
+    p_cfg_tw.add_argument("--stage1-timeout", type=float, default=None)
+    p_cfg_tw.add_argument("--stage2-timeout", type=float, default=None)
+    p_cfg_tw.add_argument("--auto-spawn-label", default=None)
+    p_cfg_tw.add_argument("--sync-dolt", default=None)
+    p_cfg_tw.add_argument("--wiki-dir", default=None)
+    p_cfg_tw.add_argument("--max-local-candidates", type=int, default=None)
+    p_cfg_tw.add_argument("--max-thinker-candidates", type=int, default=None)
+    p_cfg_tw.add_argument("--json", action="store_true")
+    p_cfg_tw.set_defaults(func=cmd_config)
 
     p_cfg_rel = cfg_sub.add_parser("releases", help="Update releases.json auto-deploy settings (partial patch)")
     p_cfg_rel.add_argument("--dev", default=None, help="true/false — auto-deploy dev/staging overlays")

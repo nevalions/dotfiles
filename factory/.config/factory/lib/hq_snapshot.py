@@ -875,6 +875,7 @@ def build_config_snapshot(
     proactive_cfg: ProactiveConfig,
     fleet_cfg: FleetConfig,
     kube_watch_cfg: KubeWatchConfig | None = None,
+    thinker_watch_cfg: Any = None,
     releases_cfg: ReleasesConfig | None = None,
     gates: Mapping[str, bool] | None = None,
     fleet_hosts: Sequence[Mapping[str, Any]] = (),
@@ -997,7 +998,7 @@ def build_config_snapshot(
 
     rel_out = (releases_cfg or ReleasesConfig()).to_dict()
 
-    return {
+    out: dict[str, Any] = {
         "proactive": proactive_cfg.to_dict(),
         "fleet": fleet_out,
         "kube_watch": kube_out,
@@ -1005,6 +1006,12 @@ def build_config_snapshot(
         "gates": dict(gates or {}),
         "hosts": hosts,
     }
+    if thinker_watch_cfg is not None:
+        tw_out = thinker_watch_cfg.to_dict() if hasattr(thinker_watch_cfg, "to_dict") else dict(thinker_watch_cfg)
+        if isinstance(tw_out, dict):
+            tw_out = {k: v for k, v in tw_out.items() if "token" not in str(k).lower() or k == "token_configured"}
+        out["thinker_watch"] = tw_out
+    return out
 
 
 def build_hq_snapshot(

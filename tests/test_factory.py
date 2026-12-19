@@ -120,6 +120,7 @@ def setUpModule() -> None:
         "FACTORY_FLEET_CONFIG": str(base / "fleet.json"),
         "FACTORY_PROACTIVE_CONFIG": str(base / "proactive.json"),
         "FACTORY_KUBE_WATCH_CONFIG": str(base / "kube-watch.json"),
+        "FACTORY_THINKER_WATCH_CONFIG": str(base / "thinker-watch.json"),
         "FACTORY_WIKI_CONFIG": str(base / "wiki.json"),
         "FACTORY_EXPERIMENTS_CONFIG": str(base / "experiments.json"),
         "FACTORY_JEV_ACTIVE_GATES": "none",
@@ -133,6 +134,9 @@ def setUpModule() -> None:
         "FACTORY_MASTER",
         "FACTORY_PROACTIVE_ENABLED",
         "FACTORY_KUBE_WATCH_ENABLED",
+        "FACTORY_THINKER_WATCH_PAUSED",
+        "FACTORY_THINKER_URL",
+        "THINKER_FACTORY_TOKEN",
     ):
         os.environ.pop(key, None)
 
