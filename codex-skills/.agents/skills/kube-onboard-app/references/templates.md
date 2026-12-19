@@ -1,55 +1,150 @@
 # kube-onboard-app Reference Templates
 
-Copy-ready minimal templates derived from `kube-lvl47/government-tenders/` and `scenario-writer/Dockerfile`. Replace `<app>`, `<namespace>`, `<host>` (e.g., `gov` → `gov.butakov.su`), and `<host-slug>` (e.g., `gov-butakov-su`). Never commit real secrets or hand-edit SOPS-encrypted files.
+Copy-ready minimal templates derived from `kube-lvl47/government-tenders/` and `thinker/` (`Dockerfile` & `.forgejo/workflows/ci.yml`). Replace `<app>`, `<namespace>`, `<host>` (e.g., `gov` → `gov.butakov.su`), and `<host-slug>` (e.g., `gov-butakov-su`). Never commit real secrets or hand-edit SOPS-encrypted files.
 
-## 1. Wolfi Non-Root `Dockerfile` (`uv` + Python)
+## 1. Pre-Baked Wolfi Non-Root `Dockerfile` (`ci/wolfi-python314` + Harbor `ci/python-uv` Donor)
+
+Never run live `apk update && apk upgrade` against `packages.wolfi.dev` (returns HTTP 403 from CI runner egress), and never pull unpinned external `ghcr.io/astral-sh/uv:latest`.
 
 ```dockerfile
 # syntax=docker/dockerfile:1.7
-ARG WOLFI_BASE=docker.butakov.su/ci/wolfi-base:<date>@sha256:<digest>
+# Pre-baked Wolfi CPython 3.14 foundation (ci-images/wolfi-python314 or ci/wolfi-runtime).
+ARG WOLFI_PYTHON_IMAGE=docker.butakov.su/ci/wolfi-python314:py3.14-wolfi20261211@sha256:7241f9eaca001dcb18cfe9b3eae4ddf1ed4380bd7e81e75a979e9be6c6510106
+# Harbor-hosted uv donor (builder stage only; only /usr/local/bin/uv is present, not /uvx).
+ARG UV_DONOR_IMAGE=docker.butakov.su/ci/python-uv:py3.14.10-expat2.10.0-uv0.12.3-pg17-sid-20261218@sha256:dab4c8377336df9da4a0d5a401299e2ba72bd21fe589ac06d67917278b30a27a
 
-FROM ${WOLFI_BASE} AS base
-RUN echo "https://packages.wolfi.dev/os" > /etc/apk/repositories \
-    && apk update
-# Strip "=version" pins in /etc/apk/world so apk upgrade actually moves packages.
-# Interpolate APK_PATCH_EPOCH inside RUN so BuildKit invalidates this layer.
-ARG APK_PATCH_EPOCH=2026-09-09
-RUN echo "apk patch epoch: ${APK_PATCH_EPOCH}" \
-    && sed -i 's/=.*//' /etc/apk/world \
-    && apk upgrade --no-cache
-# Optional if SQLAlchemy async / greenlet is used:
-RUN apk add --no-cache libstdc++
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
-ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+FROM ${UV_DONOR_IMAGE} AS uv-donor
+
+FROM ${WOLFI_PYTHON_IMAGE} AS builder
+USER root
+COPY --from=uv-donor /usr/local/bin/uv /usr/local/bin/uv
+ENV UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON=/usr/bin/python3.14 \
     UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=1
+
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+    uv sync --frozen --no-dev --no-install-project
+
+COPY src ./src
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
+    uv sync --frozen --no-dev --no-editable \
+    && rm -rf /app/.venv/lib/python3.*/site-packages/pip* \
+    && if find /app/.venv -path '*/pip/_vendor/vendor.txt' | grep -q .; then \
+         echo "ERROR: pip survived inside /app/.venv" >&2; exit 1; \
+       fi
+
+FROM ${WOLFI_PYTHON_IMAGE} AS runtime
+USER root
 RUN adduser -D -u 1000 app
 WORKDIR /app
 
-FROM base AS backend
-COPY pyproject.toml uv.lock ./
-RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
-    uv python install 3.13 && uv sync --frozen --no-dev
+COPY --from=builder --chown=app:app /app/.venv /app/.venv
+ENV PATH="/app/.venv/bin:${PATH}"
 
-# Remove pip from the managed interpreter so Trivy does not flag pip/_vendor.
-# Assert both before and after so a silent glob miss fails the build.
 RUN set -eux; \
-    found="$(find /opt/uv-python -maxdepth 6 -type d -path '*/site-packages/pip' | wc -l)"; \
-    [ "$found" -gt 0 ] || { echo "ERROR: no pip under /opt/uv-python; purge is a no-op" >&2; exit 1; }; \
-    rm -rf /opt/uv-python/*/lib/python3.*/site-packages/pip \
-           /opt/uv-python/*/lib/python3.*/site-packages/pip-*.dist-info; \
-    if find /opt/uv-python -path '*/pip/_vendor/vendor.txt' | grep -q .; then \
-      echo "ERROR: pip survived the purge" >&2; exit 1; \
+    if find /usr /app -path '*/pip/_vendor/vendor.txt' 2>/dev/null | grep -q .; then \
+      echo "ERROR: pip/_vendor/vendor.txt present in runtime image" >&2; exit 1; \
     fi; \
-    uv run --no-sync python -V
+    /app/.venv/bin/python -c "import <app>.main, uvicorn"
 
-COPY app ./app
-RUN chown -R app:app /app /opt/uv-python
+# Keep APP_VERSION last to preserve Docker layer caching across releases.
 ARG APP_VERSION=dev
 ENV APP_VERSION=${APP_VERSION}
+
 USER app
 EXPOSE 8000
-CMD ["uv", "run", "--no-sync", "uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["/app/.venv/bin/uvicorn", "<app>.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+## 1b. Forgejo CI Snippets (`forgejo-runner v13.2.2+`) & `harbor-rotator` One-Shot Seed
+
+Every job pulling `docker.butakov.su/ci/*` must set `container.credentials`. Never call `uvx` inside `ci/python-uv`, and never put literal `Authorization: Bearer <dev-placeholder>` strings in `README.md` `curl` examples (use `Bearer $TOKEN_VAR` to avoid `curl-auth-header` false positives).
+
+```yaml
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.HARBOR_JOB_IMAGE || vars.HARBOR_FALLBACK_IMAGE || 'catthehacker/ubuntu:act-24.04' }}
+      credentials:
+        username: ${{ secrets.HARBOR_USERNAME }}
+        password: ${{ secrets.HARBOR_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: gitleaks detect --source . --no-banner --redact --verbose
+
+  semgrep:
+    runs-on: ubuntu-latest
+    container:
+      image: docker.butakov.su/ci/ubuntu-ci@sha256:7bed1c708c896ef0706b1bb517fb98c04ab72cbf9f68b8a5b80427a0ea7bd496
+      credentials:
+        username: ${{ secrets.HARBOR_USERNAME }}
+        password: ${{ secrets.HARBOR_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: semgrep scan --config .semgrep/rules.yml --error --jobs 1 --metrics=off src
+
+  lint:
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.HARBOR_JOB_IMAGE || vars.HARBOR_FALLBACK_IMAGE || 'catthehacker/ubuntu:act-24.04' }}
+      credentials:
+        username: ${{ secrets.HARBOR_USERNAME }}
+        password: ${{ secrets.HARBOR_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -euo pipefail
+          RUFF_SPEC="$(grep -oE 'ruff==[0-9]+\.[0-9]+\.[0-9]+' pyproject.toml | head -n 1)"
+          uv tool install "${RUFF_SPEC}"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: ruff check .
+      - run: ruff format --check .
+
+  publish:
+    runs-on:
+      - ubuntu-latest
+      - docker
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    container:
+      image: ${{ vars.HARBOR_JOB_IMAGE || vars.HARBOR_FALLBACK_IMAGE || 'catthehacker/ubuntu:act-24.04' }}
+      credentials:
+        username: ${{ secrets.HARBOR_USERNAME }}
+        password: ${{ secrets.HARBOR_PASSWORD }}
+    env:
+      DOCKER_HOST: tcp://host.docker.internal:2376
+      DOCKER_BUILDKIT: "1"
+
+  tag-release:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: tag-release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    container:
+      image: ${{ vars.HARBOR_JOB_IMAGE || vars.HARBOR_FALLBACK_IMAGE || 'catthehacker/ubuntu:act-24.04' }}
+      credentials:
+        username: ${{ secrets.HARBOR_USERNAME }}
+        password: ${{ secrets.HARBOR_PASSWORD }}
+```
+
+One-shot `SYNC_MODE=secrets-only` Job after `harbor-extras` reconciles `cm/harbor-rotator-repos` (seeds `HARBOR_HOST`/`HARBOR_USERNAME`/`HARBOR_PASSWORD` + `HARBOR_TRIVY_IMAGE`/`HARBOR_TRIVY_DB_REPOSITORY` without rotating Harbor robots):
+
+```bash
+JOB="secrets-only-<app>-$(date +%s)"
+kubectl --context bay -n harbor create job --from=cronjob/harbor-rotator "$JOB" --dry-run=client -o yaml \
+  | python3 -c "import sys,yaml; d=yaml.safe_load(sys.stdin); d['spec']['template']['spec']['containers'][0].setdefault('env', []).append({'name':'SYNC_MODE','value':'secrets-only'}); print(yaml.safe_dump(d))" \
+  | kubectl --context bay -n harbor create -f -
+kubectl --context bay -n harbor wait --for=condition=complete "job/$JOB" --timeout=120s
+kubectl --context bay -n harbor logs "job/$JOB"
 ```
 
 ## 2. `httproute.yaml` (HTTP → HTTPS 301 on shared `web` listener)

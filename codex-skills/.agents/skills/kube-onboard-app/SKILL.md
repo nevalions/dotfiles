@@ -7,29 +7,35 @@ description: Onboard a new application across ci-images, Harbor rotator/pull-sec
 
 This skill is a checklist, not authorization. Follow active repository instructions, task scope, and operator approvals before mutating secrets, Forgejo variables, DNS, or cluster state. Never edit local `master` in `kube-lvl47`; work in an isolated task worktree from refreshed `origin/master` and ship via `kube-lvl47/scripts/ship.sh`.
 
-Use `references/templates.md` for copy-ready snippets and `kube-lvl47/government-tenders/` (plus `scenario-writer/Dockerfile`) as the live reference implementation.
+Use `references/templates.md` for copy-ready snippets and `kube-lvl47/government-tenders/` (plus `thinker/Dockerfile` and `thinker/.forgejo/workflows/ci.yml`) as the live reference implementation.
 
 ## 1. Container & Forgejo CI Contract (App Repo + `~/code/ci-images`)
 
-- Build from `docker.butakov.su/ci/wolfi-base` (see `references/templates.md`):
-  - Interpolate `ARG APK_PATCH_EPOCH` inside the `RUN` step (so BuildKit invalidates the layer), strip `=version` pins in `/etc/apk/world` (`sed -i 's/=.*//' /etc/apk/world`), and run `apk upgrade --no-cache`.
-  - Purge `/opt/uv-python/*/lib/python3.*/site-packages/pip` and `pip-*.dist-info` (asserting both before and after) so Trivy does not flag `pip/_vendor`, and run as non-root `UID 1000`.
-- In `.forgejo/workflows/ci.yml`:
-  - Use the 3-tier runner fallback: `vars.HARBOR_JOB_IMAGE || vars.HARBOR_FALLBACK_IMAGE || 'catthehacker/ubuntu:act-24.04'`.
-  - Pin exact `"ruff==X.Y.Z"` in `pyproject.toml`, run `gitleaks`, `semgrep`, `mypy`, `pytest`, and auto-tag `vX.Y.Z` pushing `docker.butakov.su/library/<app>` (zero cluster credentials in CI).
-- Register the repo in `~/code/ci-images/init/repos.conf` (6 columns: `repo|image_type|fallback_type|display_name|image_tag|node_base_image`), then run:
-  - `./init/render-repo-variables.sh`
-  - `./init/env-setup.sh repo-variables --dry-run` (apply only when authorized).
+- **Wolfi Python `Dockerfile` (CI runner egress, see `references/templates.md`):**
+  - `packages.wolfi.dev` returns **HTTP 403** from CI runner egress — **never** run live `apk update && apk upgrade` against `packages.wolfi.dev` in app Dockerfiles.
+  - Build multi-stage from Harbor pre-baked `docker.butakov.su/ci/wolfi-python314` (or `ci/wolfi-runtime`) and copy `/usr/local/bin/uv` in a `builder` stage from a pinned Harbor `docker.butakov.su/ci/python-uv` digest (never unpinned external `ghcr.io/astral-sh/uv:latest`). Omit `uv` from the final runtime stage.
+  - Install with `UV_PYTHON_DOWNLOADS=never`, `UV_PYTHON=/usr/bin/python3.14`, and `uv sync --frozen --no-dev --no-editable`, assert zero `pip/_vendor/vendor.txt` across `/usr` and `/app` so Trivy does not flag vendored `pip`, keep `ARG APP_VERSION=dev` / `ENV APP_VERSION` last for layer caching, and run as non-root `UID 1000`.
+- **Mandatory `.forgejo/workflows/ci.yml` invariants (`forgejo-runner v13.2.2+`):**
+  - Use the 3-tier runner fallback (`vars.HARBOR_JOB_IMAGE || vars.HARBOR_FALLBACK_IMAGE || 'catthehacker/ubuntu:act-24.04'`) **and** declare explicit `container.credentials` (`username: ${{ secrets.HARBOR_USERNAME }}`, `password: ${{ secrets.HARBOR_PASSWORD }}`) on **every** job pulling `docker.butakov.su/ci/*` (`forgejo-runner v13.2.2+` dropped implicit Docker auth for `container:` pulls).
+  - Never invoke `uvx` in `ci/python-uv` (only `/usr/local/bin/uv` is installed, NOT `/uvx`). Pin exact `"ruff==X.Y.Z"` in `pyproject.toml` and run `uv tool install "ruff==..."` + `echo "$HOME/.local/bin" >> "$GITHUB_PATH"` (or `uv sync --frozen && uv run ...`).
+  - `semgrep`: pin `docker.butakov.su/ci/ubuntu-ci@sha256:7bed1c708c896ef0706b1bb517fb98c04ab72cbf9f68b8a5b80427a0ea7bd496` (with `container.credentials`) and pass `--jobs 1` to stay within runner RAM.
+  - `gitleaks`: run `gitleaks detect --source . --no-banner --redact --verbose` (`fetch-depth: 0`), and never put literal `Authorization: Bearer <dev-placeholder>` strings in `README.md` `curl` examples (use `$TOKEN_VAR` to avoid `curl-auth-header` false positives).
+  - `publish` / `version` / `tag-release`: run `publish` on `runs-on: [ubuntu-latest, docker]` with `DOCKER_HOST: tcp://host.docker.internal:2376`; add `concurrency: { group: ..., cancel-in-progress: false }` on `version`, `publish`, and `tag-release`; add `permissions: { contents: write }` on `tag-release`; auto-tag `vX.Y.Z` pushing `docker.butakov.su/library/<app>` (zero cluster credentials in CI).
+- **Forgejo vars & secrets are strictly repo-level (zero org-level) via 2 SSOTs — SSOT #1 (`~/code/ci-images`):**
+  - Register the repo in `~/code/ci-images/init/repos.conf` (6 columns: `repo|image_type|fallback_type|display_name|image_tag|node_base_image`; note `ci/python-uv` already bundles `uv`, Python 3.14, `node`, `gitleaks`, `docker`, and `trivy` — only `/usr/local/bin/uv`, NOT `/uvx`), run `./init/render-repo-variables.sh`, commit and push, then apply (only when authorized) via:
+    - `./init/env-setup.sh repo-variables --dry-run`
+    - `./init/env-setup.sh repo-variables`
+    - `./init/env-setup.sh repo-variables --verify` (`HARBOR_JOB_IMAGE`, `HARBOR_FALLBACK_IMAGE`).
 
-## 2. Harbor Pull Secret & Rotator (`~/code/kube-lvl47/harbor/`)
+## 2. Harbor Pull Secret & Rotator — Forgejo SSOT #2 (`~/code/kube-lvl47/harbor/`)
 
 - Append `<namespace>` via `sops set` (never hand-edit; SOPS MAC covers metadata!) to both:
   - `reflector.v1.k8s.emberstack.com/reflection-allowed-namespaces`
   - `reflector.v1.k8s.emberstack.com/reflection-auto-namespaces`
-  in `harbor/secrets/harbor-pull-secret.enc.yaml`.
-- Append `<namespace>` in the **exact same order** to `PULL_ALLOWED_NAMESPACES` in `harbor/rotator/manifests/01-configmap.yaml`, and add `nevalions/<repo>` to `forgejo-repos.txt` in both `harbor/rotator/manifests/01-configmap.yaml` and `harbor/init/forgejo-repos.txt`.
-- Gate: `python3 -m unittest -v scripts/tests/pullsecret-refs-test.py`.
-- After merge and `harbor-extras` reconcile, seed Forgejo Harbor secrets via a one-shot `SYNC_MODE=secrets-only` Job created from `cronjob/harbor-rotator` (when operator-authorized).
+  in `harbor/secrets/harbor-pull-secret.enc.yaml` (skip only if onboarding CI before a Kubernetes namespace exists).
+- Append `<namespace>` in the **exact same order** to `PULL_ALLOWED_NAMESPACES` in `harbor/rotator/manifests/01-configmap.yaml`, and add `nevalions/<repo>` to **both** `harbor/rotator/manifests/01-configmap.yaml` (`harbor-rotator-repos` `forgejo-repos.txt`) AND `harbor/init/forgejo-repos.txt`.
+- Gate: `python3 -m unittest -v scripts/tests/pullsecret-refs-test.py`, then ship via `scripts/ship.sh`.
+- After merge, reconcile Flux `harbor-extras` (`flux --context bay reconcile kustomization harbor-extras --with-source`) and run a one-shot `SYNC_MODE=secrets-only` Job created from `cronjob/harbor-rotator` (when operator-authorized): this seeds `HARBOR_HOST`/`HARBOR_USERNAME`/`HARBOR_PASSWORD` + `HARBOR_TRIVY_IMAGE`/`HARBOR_TRIVY_DB_REPOSITORY` without rotating Harbor robot credentials.
 
 ## 3. Ingress & Bay 64/64 Gateway Listener Cap (`~/code/kube-lvl47/<app>/`)
 
@@ -72,4 +78,4 @@ Use `references/templates.md` for copy-ready snippets and `kube-lvl47/government
 - `python3 validate.py` and `python3 scripts/tests/auto-deploy-allowlist-test.py` (Flux/auto-deploy/schema)
 - `python3 scripts/gcore_dns.py verify --server ns1.gcorelabs.net` (authoritative DNS after apply)
 
-Live reference: `kube-lvl47/government-tenders/` (IngressRoute, Authelia + M2M `strip-remote-headers`, `nfs-csi` SQLite, Xray sidecar SSOT) and `scenario-writer/Dockerfile` (Wolfi + `uv` `pip` purge). For routine chart or image bumps after onboarding, use `kube-bump-and-deploy`.
+Live reference: `kube-lvl47/government-tenders/` (IngressRoute, Authelia + M2M `strip-remote-headers`, `nfs-csi` SQLite, Xray sidecar SSOT) and `thinker/` (`Dockerfile` pre-baked `ci/wolfi-python314` + Harbor `ci/python-uv` donor; `.forgejo/workflows/ci.yml` `forgejo-runner v13.2.2+` contract). For routine chart or image bumps after onboarding, use `kube-bump-and-deploy`.

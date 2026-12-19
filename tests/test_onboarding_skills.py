@@ -265,10 +265,57 @@ class TestOnboardingSkillPackaging(unittest.TestCase):
             "auto-deploy.yaml",
             "flux-notifications/alerts.yaml",
             "gcore_dns.py",
+            "container.credentials",
+            "uv tool install",
+            "ubuntu-ci@sha256:7bed1c708c896ef0706b1bb517fb98c04ab72cbf9f68b8a5b80427a0ea7bd496",
+            "--jobs 1",
+            "tcp://host.docker.internal:2376",
+            "cancel-in-progress: false",
+            "contents: write",
+            "--redact --verbose",
+            "curl-auth-header",
+            "packages.wolfi.dev",
+            "wolfi-python314",
+            "SYNC_MODE=secrets-only",
+            "HARBOR_TRIVY_IMAGE",
+            "env-setup.sh repo-variables",
         )
         for token in required_tokens:
             with self.subTest(contract_token=token):
                 self.assertIn(token, combined)
+
+        templates_text = KUBE_ONBOARD_TEMPLATES.read_text(encoding="utf-8")
+        self.assertNotIn("COPY --from=ghcr.io/astral-sh/uv:latest", templates_text)
+        self.assertNotIn("apk upgrade --no-cache", templates_text)
+
+    def test_repo_init_covers_forgejo_ci_and_wolfi_invariants(self) -> None:
+        self.assertTrue(REPO_INIT_SKILL_MD.is_file())
+        text = REPO_INIT_SKILL_MD.read_text(encoding="utf-8")
+        required_tokens = (
+            "strictly repo-level (zero org-level)",
+            "init/repos.conf",
+            "render-repo-variables.sh",
+            "env-setup.sh repo-variables",
+            "harbor-rotator-repos",
+            "harbor/init/forgejo-repos.txt",
+            "pullsecret-refs-test.py",
+            "SYNC_MODE=secrets-only",
+            "HARBOR_TRIVY_IMAGE",
+            "container.credentials",
+            "uv tool install",
+            "ubuntu-ci@sha256:7bed1c708c896ef0706b1bb517fb98c04ab72cbf9f68b8a5b80427a0ea7bd496",
+            "--jobs 1",
+            "tcp://host.docker.internal:2376",
+            "cancel-in-progress: false",
+            "contents: write",
+            "--redact --verbose",
+            "curl-auth-header",
+            "packages.wolfi.dev",
+            "wolfi-python314",
+        )
+        for token in required_tokens:
+            with self.subTest(repo_init_token=token):
+                self.assertIn(token, text)
 
 
 class TestRepoInitBeadsWiring(unittest.TestCase):
