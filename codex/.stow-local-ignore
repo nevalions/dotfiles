@@ -1,5 +1,6 @@
 ^/README\.md$
 ^/config\.base\.toml$
 ^/install\.py$
-^/__pycache__
+__pycache__
+.*\.pyc$
 ^/plugin-marketplace

@@ -327,7 +327,7 @@ def tracked_profile_files(profile: Path) -> list[tuple[Path, Path]]:
 
 def link_profile_path(
     profile_home: Path, rel: Path, tracked: Path, *, force: bool, check: bool, backup_dir: Path
-) -> None:
+) -> str | None:
     """Link one tracked profile file/dir into the profile home.
 
     Profiles are excluded from stow (.stow-local-ignore), so the installer owns
@@ -337,7 +337,7 @@ def link_profile_path(
     dest = profile_home / rel
     if dest.is_symlink() and dest.resolve() == tracked.resolve():
         print(f"  link  {dest} already points at {tracked}")
-        return
+        return None
     if dest.is_symlink():
         old_target = os.readlink(dest)
         if not force:
@@ -365,10 +365,14 @@ def link_profile_path(
     elif dest.exists():
         if dest.is_dir():
             if not force:
-                raise InstallError(
+                msg = (
                     f"{dest} is a real directory that would be replaced; re-run with --force "
                     "after checking its contents (it is backed up first)"
                 )
+                if check:
+                    print(f"  warn  {msg}")
+                    return msg
+                raise InstallError(msg)
         elif dest.read_bytes() != tracked.read_bytes() and not force:
             if check:
                 print(
@@ -391,11 +395,13 @@ def link_profile_path(
     if not check:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.symlink_to(tracked)
+    return None
 
 
-def install_profiles(home: Path, *, only: set[str] | None, force: bool, check: bool) -> None:
+def install_profiles(home: Path, *, only: set[str] | None, force: bool, check: bool) -> list[str]:
+    conflicts: list[str] = []
     if not PROFILES_DIR.is_dir():
-        return
+        return conflicts
     profiles = sorted(p for p in PROFILES_DIR.iterdir() if p.is_dir())
     if only is not None:
         unknown = only - {p.name for p in profiles}
@@ -426,7 +432,11 @@ def install_profiles(home: Path, *, only: set[str] | None, force: bool, check: b
         backup_dir = profile_home / "backups" / "dotfiles"
         files = tracked_profile_files(profile)
         for rel, tracked in files:
-            link_profile_path(profile_home, rel, tracked, force=force, check=check, backup_dir=backup_dir)
+            conflict = link_profile_path(
+                profile_home, rel, tracked, force=force, check=check, backup_dir=backup_dir
+            )
+            if conflict is not None:
+                conflicts.append(conflict)
         apply_settings(profile_home, settings, force=force, check=check)
         if check:
             continue
@@ -441,6 +451,7 @@ def install_profiles(home: Path, *, only: set[str] | None, force: bool, check: b
             )
             if proc.returncode != 0 or not proc.stdout.strip():
                 raise InstallError(f"{name}: {key} does not resolve in {profile_home}/config.yaml")
+    return conflicts
 
 
 def verify(home: Path, settings: list[tuple[str, str]]) -> list[str]:
@@ -503,12 +514,16 @@ def main(argv: list[str] | None = None) -> int:
         print("plugins")
         enable_plugins(home, check=args.check)
 
+    conflicts: list[str] = []
     if not args.skip_profiles:
         print("profiles")
         only = set(args.profiles.split(",")) if args.profiles else None
-        install_profiles(home, only=only, force=args.force, check=args.check)
+        conflicts.extend(install_profiles(home, only=only, force=args.force, check=args.check))
 
     if args.check:
+        if conflicts:
+            print(f"dry run: {len(conflicts)} conflict(s) found; nothing written")
+            return 1
         print("dry run: nothing written")
         return 0
 

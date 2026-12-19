@@ -46,6 +46,17 @@ def merge(defaults, current):
     return result
 
 
+def independent_honcho(current, target):
+    servers = current.get("mcp_servers")
+    if not isinstance(servers, dict):
+        return False
+    old = servers.get("honcho")
+    if not isinstance(old, dict) or not old:
+        return False
+    launcher = target / ".local/bin/codex-honcho-mcp"
+    return old.get("command") not in ("codex-honcho-mcp", str(launcher))
+
+
 def backup_config(path, directory, name):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -107,7 +118,11 @@ def main():
         {"path": str(target / ".agents/skills/beads/SKILL.md"), "enabled": True},
     ]
     current = tomllib.loads(live.read_text()) if live.exists() else {}
-    output = serialize(merge(defaults, current))
+    merged = merge(defaults, current)
+    skip_honcho = independent_honcho(current, target)
+    if skip_honcho:
+        merged["mcp_servers"]["honcho"] = current["mcp_servers"]["honcho"]
+    output = serialize(merged)
     tomllib.loads(output)
     stow_base = ["stow", "--dir", str(repo), "--target", str(target)]
     stow = [*stow_base, "--no-folding", "codex"]
@@ -126,7 +141,10 @@ def main():
             if not live.is_file() or live.is_symlink():
                 parser.error("--recover-generated-config requires an existing regular live config.toml; preserved the generated config.")
             recover_generated = True
-    subprocess.run([os.sys.executable, str(package / 'honcho/install.py'), '--target', str(target), '--check'], check=True)
+    if skip_honcho:
+        print("honcho: independently managed server preserved (skipping stdio shim)")
+    else:
+        subprocess.run([os.sys.executable, str(package / 'honcho/install.py'), '--target', str(target), '--check'], check=True)
     if args.check:
         result = subprocess.run([*stow_check, "--simulate"], capture_output=True, text=True)
         skills_result = subprocess.run([*skills_stow, "--simulate"], capture_output=True, text=True)
@@ -168,7 +186,8 @@ def main():
         if backup and not live.exists():
             shutil.copy2(backup, live)
         raise
-    subprocess.run([os.sys.executable, str(package / 'honcho/install.py'), '--target', str(target)], check=True)
+    if not skip_honcho:
+        subprocess.run([os.sys.executable, str(package / 'honcho/install.py'), '--target', str(target)], check=True)
     print("Installed Codex config, agents and skills. Restart Codex to load MCP connections.")
     if backup:
         print("Previous config: " + str(backup))
