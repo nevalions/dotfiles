@@ -62,10 +62,13 @@ from .fleet import (
     _lane_from_dict,
     _progress_from_dict,
     _release_from_dict,
+    enrich_fleet_agents,
+    format_agent_summary_line,
     load_fleet_config,
     merge_beads_snapshots,
     resolve_fleet_max_lanes,
     split_machine_key,
+    summarize_fleet_agents,
 )
 from .kube_watch import load_kube_watch_config
 from .graphs import render_graphs_segments
@@ -98,7 +101,7 @@ from .stats_view import render_stats_segments
 from .telemetry import DEFAULT_AGY_BRAIN_DIR
 from .tui_kit import empty_state, fact_grid, grid, page_header, summary_segments, toolbar
 
-TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config")
+TABS: tuple[str, ...] = ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config", "agents")
 TAB_KEYS: dict[str, str] = {
     "0": "dash",
     "1": "beads",
@@ -110,7 +113,9 @@ TAB_KEYS: dict[str, str] = {
     "7": "decisions",
     "8": "repos",
     "9": "config",
+    "A": "agents",
 }
+TAB_KEY_BY_ID: dict[str, str] = {tab_id: key for key, tab_id in TAB_KEYS.items()}
 TAB_LABELS: dict[str, tuple[str, str, str]] = {
     "dash": ("Dash", "Dash", "D"),
     "beads": ("Beads", "Bds", "B"),
@@ -122,7 +127,9 @@ TAB_LABELS: dict[str, tuple[str, str, str]] = {
     "decisions": ("Decisions", "Dec", "X"),
     "repos": ("Repos", "Rps", "P"),
     "config": ("Config", "Cfg", "C"),
+    "agents": ("Agents", "Agnt", "A"),
 }
+AGENTS_FILTER_MODES: tuple[str, ...] = ("all", "working", "factory", "personal", "blocked")
 REPO_FILTER_MODES: tuple[str, ...] = ("all", "enabled", "prioritized", "disabled")
 EVENT_FEED_WINDOW_SECONDS = 7 * 86400
 EVENT_FEED_LIMIT = 40
@@ -266,6 +273,11 @@ class HqTuiState:
     proactive_proposals: list[ProactiveProposalRecord] = field(default_factory=list)
     fleet_hosts: list[dict[str, Any]] = field(default_factory=list)
     agent_statuses: dict[str, str] = field(default_factory=dict)
+    live_agents: list[dict[str, Any]] = field(default_factory=list)
+    agent_summary: dict[str, Any] = field(default_factory=dict)
+    agents_filter: str = "all"
+    agents_cursor: int = 0
+    agents_scroll: int = 0
     ceo_blocked: bool = False
     ceo_permission: bool = False
     ceo_detail: str = ""
@@ -545,7 +557,7 @@ def _render_tab_bar(state: HqTuiState, width: int, *, tz: tzinfo | None = None) 
     def build(label_tier: int, sep: str, gap: str) -> list[tuple[str, str]]:
         segs: list[tuple[str, str]] = []
         for idx, tab_id in enumerate(TABS):
-            key = str(idx)
+            key = TAB_KEY_BY_ID.get(tab_id, str(idx))
             badge, badge_style = badges.get(tab_id, ("", "normal"))
             if idx and sep:
                 segs.append((sep, "divider"))
@@ -686,11 +698,18 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
             hint = "j/k Space u/d T x f r 0-9 q"
     elif state.active_tab == "config":
         if width >= 100:
-            hint = "j/k:nav  Space/t:toggle/cycle  +/-:adjust  x:reset  r:refresh  0-9/Tab:view  q:quit"
+            hint = "j/k:nav  Space/t:toggle/cycle  +/-:adjust  x:reset  r:refresh  0-9,A/Tab:view  q:quit"
         elif width >= 58:
-            hint = "j/k Space:toggle +/-:adj x:rst r:ref 0-9 q"
+            hint = "j/k Space:toggle +/-:adj x:rst r:ref 0-9,A q"
         else:
-            hint = "j/k Space +/- x r 0-9 q"
+            hint = "j/k Space +/- x r 0-9,A q"
+    elif state.active_tab == "agents":
+        if width >= 96:
+            hint = "j/k:nav  f:filter  PgUp/PgDn:page  r:refresh  0-9,A/Tab:view  q:quit"
+        elif width >= 54:
+            hint = "j/k:nav f:filter r:ref 0-9,A:tab q:quit"
+        else:
+            hint = "j/k f r 0-9,A q"
     else:
         if width >= 100:
             hint = "j/k:nav  d:decide  Enter/Space:details  s:sort  f:filter  R:repo  /:search  c:clear  r:refresh  0-7/Tab:view  q:quit"
@@ -698,7 +717,7 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
             hint = "j/k:nav d:decide Enter:detail s:sort f:flt R:repo /:find r:ref 0-7:tab q:quit"
         else:
             hint = "j/k d Enter s f R / r 0-7 q"
-    hint = re.sub(r"\b0-[678]\b", "0-9", hint)
+    hint = re.sub(r"\b0-[6789]\b(?!,A)", "0-9,A", hint)
     return _hint_segments(hint, width)
 
 
@@ -1476,12 +1495,34 @@ def render_dash_view(
         RenderedLine("".join(t for t, _ in ln), "normal", tuple(ln)) if ln else RenderedLine("", "normal")
         for ln in frame.lines
     ]
+    ag_summary = state.agent_summary if state.agent_summary else summarize_fleet_agents(state.live_agents)
+    if int(ag_summary.get("online") or 0) > 0 and body:
+        ag_line = format_agent_summary_line(ag_summary)
+        working_names: list[str] = []
+        for ag in state.live_agents:
+            if str(ag.get("status") or "").strip().lower() == "working":
+                lbl = str(ag.get("name") or ag.get("address") or "").strip()
+                mach = str(ag.get("machine") or "local").strip()
+                if lbl:
+                    working_names.append(f"{lbl}@{mach}" if mach != "local" else lbl)
+                if len(working_names) >= 4:
+                    break
+        if working_names:
+            ag_line += " [" + ", ".join(working_names) + "]"
+        ag_style = "error" if int(ag_summary.get("blocked") or 0) > 0 else ("accent" if int(ag_summary.get("working") or 0) > 0 else "muted")
+        body.insert(1, RenderedLine(clamp_text(ag_line, w), ag_style))
+        if frame.selected_line is not None and frame.selected_line >= 1:
+            sel_line = frame.selected_line + 1
+        else:
+            sel_line = frame.selected_line
+    else:
+        sel_line = frame.selected_line
     max_scroll = max(0, len(body) - h)
     scroll = max(0, min(state.dash_scroll, max_scroll))
-    if frame.selected_line is not None and frame.selected_line < scroll:
-        scroll = frame.selected_line
-    elif frame.selected_line is not None and frame.selected_line >= scroll + h:
-        scroll = min(max_scroll, frame.selected_line - h + 1)
+    if sel_line is not None and sel_line < scroll:
+        scroll = sel_line
+    elif sel_line is not None and sel_line >= scroll + h:
+        scroll = min(max_scroll, sel_line - h + 1)
     state.dash_scroll = scroll
     return body[scroll : scroll + h]
 
@@ -2579,6 +2620,157 @@ def render_config_view(state: HqTuiState, width: int, height: int) -> list[Rende
     return lines[:h]
 
 
+def _agent_urgency_rank(ag: Mapping[str, Any]) -> int:
+    st = str(ag.get("status") or "").strip().lower()
+    sk = str(ag.get("status_kind") or "").strip().lower()
+    if st in ("blocked", "error"):
+        return 5 if sk == "permission" else 4
+    if st == "working":
+        return 3
+    if st == "done":
+        return 2
+    return 1
+
+
+def filtered_sorted_agents(state: HqTuiState) -> list[dict[str, Any]]:
+    flt = state.agents_filter if state.agents_filter in AGENTS_FILTER_MODES else "all"
+    items: list[dict[str, Any]] = []
+    for ag in state.live_agents:
+        if not isinstance(ag, dict):
+            continue
+        st = str(ag.get("status") or "").strip().lower()
+        orig = str(ag.get("origin") or "personal").strip().lower()
+        if flt == "working" and st != "working":
+            continue
+        if flt == "blocked" and st not in ("blocked", "error"):
+            continue
+        if flt in ("factory", "personal") and orig != flt:
+            continue
+        items.append(ag)
+    items.sort(
+        key=lambda a: (
+            -_agent_urgency_rank(a),
+            "" if str(a.get("machine") or "local") == "local" else str(a.get("machine") or ""),
+            str(a.get("name") or ""),
+            str(a.get("address") or ""),
+        )
+    )
+    return items
+
+
+def render_agents_view(
+    state: HqTuiState,
+    width: int,
+    height: int,
+) -> list[RenderedLine]:
+    """Render the `Agents` tab listing live online/working agents across localhost and fleet."""
+    w = max(1, width)
+    h = max(1, height)
+    summary = state.agent_summary if state.agent_summary else summarize_fleet_agents(state.live_agents)
+    working_n = int(summary.get("working") or 0)
+    online_n = int(summary.get("online") or 0)
+    blocked_n = int(summary.get("blocked") or 0)
+    hosts_n = int(summary.get("hosts_online") or 0)
+    hdr_items: list[tuple[str, str]] = [
+        (f"{working_n} working", "accent" if working_n else "muted"),
+        (f"{online_n} online", "normal"),
+        (f"{hosts_n} host" if hosts_n == 1 else f"{hosts_n} hosts", "muted"),
+    ]
+    if blocked_n:
+        hdr_items.append((f"{blocked_n} blocked", "error"))
+    hdr_segs = summary_segments(hdr_items)
+    lines: list[RenderedLine] = [
+        _seg_line(page_header("AGENTS", w, hdr_segs), w, "header"),
+    ]
+    if h >= 2:
+        lines.append(RenderedLine(clamp_text(format_agent_summary_line(summary), w), "muted"))
+    if h >= 3:
+        flt = state.agents_filter if state.agents_filter in AGENTS_FILTER_MODES else "all"
+        tb_segs = toolbar((("f", "filter", flt, flt != "all"), ("", "sort", "urgency", False)), w)
+        lines.append(_seg_line(tb_segs, w, "normal"))
+
+    items = filtered_sorted_agents(state)
+    if items:
+        state.agents_cursor = max(0, min(state.agents_cursor, len(items) - 1))
+    else:
+        state.agents_cursor = 0
+
+    body_h = max(0, h - len(lines))
+    if body_h <= 0:
+        return lines[:h]
+    if not items:
+        empty_msg = "No matching agents" if online_n > 0 else "No live agents online"
+        lines.append(_seg_line(empty_state(f"{empty_msg} — f: filter · r: refresh", w, "muted"), w, "muted"))
+        while len(lines) < h:
+            lines.append(RenderedLine("", "normal"))
+        return lines[:h]
+
+    display_rows: list[RenderedLine] = []
+    for idx, ag in enumerate(items):
+        selected = idx == state.agents_cursor
+        st_raw = str(ag.get("status") or "live").strip().lower()
+        sk_raw = str(ag.get("status_kind") or "").strip().lower()
+        if st_raw in ("blocked", "error"):
+            st_lbl = "PERM" if sk_raw == "permission" else "BLOCK"
+            st_style = "error"
+        elif st_raw == "working":
+            st_lbl = "WORK"
+            st_style = "accent"
+        elif st_raw == "done":
+            st_lbl = "DONE"
+            st_style = "ok"
+        else:
+            st_lbl = "IDLE"
+            st_style = "muted"
+        origin = "fac" if str(ag.get("origin") or "").lower() == "factory" else "usr"
+        mach = str(ag.get("machine") or "local")
+        name = str(ag.get("name") or ag.get("address") or "")
+        if ag.get("parent"):
+            name = f"└ {name}"
+        kind = str(ag.get("kind") or "")
+        ctx = str(ag.get("lane_id") or "")
+        if ctx and ag.get("stage"):
+            ctx = f"{ctx} ({ag.get('stage')})"
+        elif not ctx:
+            ctx = str(ag.get("space") or ag.get("cwd") or "")
+        if w >= 88:
+            segs: tuple[tuple[str, str], ...] = (
+                ("› " if selected else "  ", "header"),
+                (f"{st_lbl:<5} ", st_style),
+                (f"{origin:<3} ", "accent" if origin == "fac" else "muted"),
+                (f"{kind[:8]:<8} ", "muted"),
+                (f"{mach[:12]:<12} ", "normal"),
+                (f"{name[:20]:<20} ", "normal"),
+                (ctx, "detail"),
+            )
+        elif w >= 50:
+            segs = (
+                ("› " if selected else "  ", "header"),
+                (f"{st_lbl:<5} ", st_style),
+                (f"{origin:<3} ", "accent" if origin == "fac" else "muted"),
+                (f"{name[:16]:<16} ", "normal"),
+                (mach, "muted"),
+            )
+        else:
+            segs = (
+                ("›" if selected else " ", "header"),
+                (f"{st_lbl[:4]} ", st_style),
+                (name, "normal"),
+            )
+        display_rows.append(_seg_line(segs, w, "selected" if selected else "normal"))
+
+    scroll = max(0, min(state.agents_scroll, max(0, len(display_rows) - body_h)))
+    if state.agents_cursor < scroll:
+        scroll = state.agents_cursor
+    elif state.agents_cursor >= scroll + body_h:
+        scroll = state.agents_cursor - body_h + 1
+    state.agents_scroll = scroll
+    lines.extend(display_rows[scroll : scroll + body_h])
+    while len(lines) < h:
+        lines.append(RenderedLine("", "normal"))
+    return lines[:h]
+
+
 def render_hq_tui_frame(
     state: HqTuiState,
     width: int,
@@ -2623,6 +2815,8 @@ def render_hq_tui_frame(
         body = render_repos_view(state, w, body_height)
     elif state.active_tab == "config":
         body = render_config_view(state, w, body_height)
+    elif state.active_tab == "agents":
+        body = render_agents_view(state, w, body_height)
     else:
         body = render_beads_view(state, w, body_height, tz=tz)
 
@@ -3805,6 +3999,32 @@ def handle_key(
                 actions.add("config_action")
         return (False, actions)
 
+    if state.active_tab == "agents":
+        items = filtered_sorted_agents(state)
+        if items:
+            state.agents_cursor = max(0, min(state.agents_cursor, len(items) - 1))
+        else:
+            state.agents_cursor = 0
+        if k in ("j", "KEY_DOWN") and items:
+            state.agents_cursor = min(len(items) - 1, state.agents_cursor + 1)
+        elif k in ("k", "KEY_UP") and items:
+            state.agents_cursor = max(0, state.agents_cursor - 1)
+        elif k in ("g", "KEY_HOME"):
+            state.agents_cursor = 0
+            state.agents_scroll = 0
+        elif k in ("G", "KEY_END") and items:
+            state.agents_cursor = len(items) - 1
+        elif k in ("KEY_NPAGE", "pgdn") and items:
+            state.agents_cursor = min(len(items) - 1, state.agents_cursor + max(1, page_size))
+        elif k in ("KEY_PPAGE", "pgup") and items:
+            state.agents_cursor = max(0, state.agents_cursor - max(1, page_size))
+        elif k == "f":
+            idx = AGENTS_FILTER_MODES.index(state.agents_filter) if state.agents_filter in AGENTS_FILTER_MODES else 0
+            state.agents_filter = AGENTS_FILTER_MODES[(idx + 1) % len(AGENTS_FILTER_MODES)]
+            state.agents_cursor = 0
+            state.agents_scroll = 0
+        return (False, actions)
+
     return (False, actions)
 
 
@@ -4036,6 +4256,12 @@ def hydrate_state_from_hq_snapshot(state: HqTuiState, payload: dict[str, Any], *
         state.remote_autospawn_repos = list(payload["autospawn_repos"])
     if isinstance(payload.get("config"), dict):
         state.config_snapshot = dict(payload["config"])
+    if isinstance(payload.get("agents"), list):
+        state.live_agents = [dict(a) for a in payload["agents"] if isinstance(a, dict)]
+    if isinstance(payload.get("agent_summary"), dict):
+        state.agent_summary = dict(payload["agent_summary"])
+    elif state.live_agents:
+        state.agent_summary = summarize_fleet_agents(state.live_agents)
 
 
 def run_hq_tui(
@@ -4057,6 +4283,7 @@ def run_hq_tui(
     agy_brain_dir: Path | None = None,
     sync_tokens: bool | str = False,
     agent_statuses_fn: Callable[[], dict[str, str]] | None = None,
+    live_agents_fn: Callable[[], list[dict[str, Any]]] | None = None,
     ceo_status_fn: Callable[[], tuple[bool, str]] | None = None,
     fleet_snapshots_fn: Callable[[], list[RemoteHostSnapshot]] | None = None,
     fleet_snapshots_for_tab_fn: Callable[[str, bool], Sequence[RemoteHostSnapshot]] | None = None,
@@ -4248,6 +4475,14 @@ def run_hq_tui(
                 return None
             try:
                 return dict(agent_statuses_fn())
+            except Exception:
+                return None
+
+        def _load_live_agents() -> list[dict[str, Any]] | None:
+            if live_agents_fn is None:
+                return None
+            try:
+                return [dict(a) for a in (live_agents_fn() or []) if isinstance(a, Mapping)]
             except Exception:
                 return None
 
@@ -4589,6 +4824,7 @@ def run_hq_tui(
                         statuses = dict(watch_ctx["agent_statuses"])
                     else:
                         statuses = _load_agent_statuses()
+                    fetched_live_agents = _load_live_agents()
                     if "ceo_status" in watch_ctx and watch_ctx["ceo_status"] is not None:
                         ceo_status = (bool(watch_ctx["ceo_status"][0]), str(watch_ctx["ceo_status"][1] or ""))
                     else:
@@ -4678,6 +4914,10 @@ def run_hq_tui(
                             state.agent_statuses = statuses
                         if ceo_status is not None:
                             state.ceo_blocked, state.ceo_detail = ceo_status
+                        if fetched_live_agents is not None:
+                            enriched_ag = enrich_fleet_agents(fetched_live_agents, state.lanes)
+                            state.live_agents = enriched_ag
+                            state.agent_summary = summarize_fleet_agents(enriched_ag)
                         state.last_refreshed_at = datetime.now()
                         state.refresh_in_flight = False
                         sync_beads_selection(state)

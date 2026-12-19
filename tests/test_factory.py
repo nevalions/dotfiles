@@ -3020,18 +3020,20 @@ class TestHqTui(unittest.TestCase):
 
     def test_graphs_tab_navigation_window_and_scroll(self) -> None:
         state = self._sample_state()
-        self.assertEqual(TABS, ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config"))
+        self.assertEqual(TABS, ("dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config", "agents"))
 
         visited = [state.active_tab]
-        for _ in range(10):
+        for _ in range(11):
             _quit, actions = handle_key(state, "\t")
             visited.append(state.active_tab)
             if state.active_tab in ("stats", "graphs", "skills"):
                 self.assertIn("reload_stats", actions)
-        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config", "dash", "beads"])
+        self.assertEqual(visited, ["beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config", "agents", "dash", "beads"])
 
         _quit, actions = handle_key(state, "h")
         self.assertEqual(state.active_tab, "dash")
+        _quit, actions = handle_key(state, "h")
+        self.assertEqual(state.active_tab, "agents")
         _quit, actions = handle_key(state, "h")
         self.assertEqual(state.active_tab, "config")
         _quit, actions = handle_key(state, "h")
@@ -3832,6 +3834,54 @@ class TestHqDashboard(unittest.TestCase):
         footer = frame[-1]
         self.assertIn("key", {s for _, s in footer.segments})
         self.assertNotIn("0-6", footer.text)
+
+    def test_agents_tab_uppercase_A_filter_and_dash_summary(self) -> None:
+        from lib.hq_tui import hydrate_state_from_hq_snapshot
+        state = HqTuiState(active_tab="dash")
+        hydrate_state_from_hq_snapshot(
+            state,
+            {
+                "agents": [
+                    {"address": "t1", "machine": "local", "name": "build-demo-1", "kind": "agy", "status": "working", "status_kind": "", "origin": "factory", "lane_id": "demo-1", "stage": "implement", "space": "demo-1", "cwd": "/tmp/demo"},
+                    {"address": "archlinux/t9", "machine": "archlinux", "name": "claude", "kind": "claude", "status": "idle", "status_kind": "", "origin": "personal", "lane_id": "", "stage": "", "space": "notes", "cwd": "/home/linroot/notes"},
+                ],
+                "agent_summary": {"online": 2, "working": 1, "blocked": 0, "permission": 0, "idle": 1, "done": 0, "factory": 1, "factory_working": 1, "personal": 1, "personal_working": 0, "hosts_online": 2},
+            },
+        )
+        dash_frame = render_hq_tui_frame(state, 100, 20, tz=timezone.utc)
+        self.assertTrue(dash_frame[1].text.startswith("── "))
+        self.assertIn("Agents: 1 working · 2 online · 2 hosts", "\n".join(ln.text for ln in dash_frame))
+
+        handle_key(state, "A")
+        self.assertEqual(state.active_tab, "agents")
+        ag_frame = render_hq_tui_frame(state, 100, 20, tz=timezone.utc)
+        self.assertTrue(ag_frame[1].text.startswith("── AGENTS"))
+        self.assertIn("build-demo-1", "\n".join(ln.text for ln in ag_frame))
+        self.assertIn("claude", "\n".join(ln.text for ln in ag_frame))
+        self.assertIn(" A Agents ", ag_frame[0].text)
+
+        handle_key(state, "f")
+        self.assertEqual(state.agents_filter, "working")
+        flt_text = "\n".join(ln.text for ln in render_hq_tui_frame(state, 100, 20, tz=timezone.utc))
+        self.assertIn("build-demo-1", flt_text)
+        self.assertNotIn("claude", flt_text)
+
+        state.active_tab = "dash"
+        from lib.ledger import AlertRecord
+        state.open_alerts = [
+            AlertRecord(alert_id="a1", lane_id=None, source="ceo_notify", title="Need input", body="pick", sound=None, status="open", created_at=100.0, updated_at=100.0, resolved_at=None, resolved_by=None)
+        ]
+        _q, acts = handle_key(state, "a")
+        self.assertEqual(state.active_tab, "dash")
+        self.assertIn("alert_action", acts)
+
+        state.status_message = ""
+        for tab in TABS:
+            state.active_tab = tab
+            for width in (40, 64, 120):
+                footer_text = render_hq_tui_frame(state, width, 20, tz=timezone.utc)[-1].text
+                self.assertNotIn("0-9,A,A", footer_text, f"{tab}@{width}: {footer_text!r}")
+                self.assertIn("0-9,A", footer_text, f"{tab}@{width}: {footer_text!r}")
 
 
 class TestResponsiveBoard(unittest.TestCase):

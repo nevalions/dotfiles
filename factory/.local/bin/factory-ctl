@@ -103,7 +103,9 @@ from lib.fleet import (  # noqa: E402
     build_local_snapshot,
     collect_fleet_snapshots,
     default_fleet_config_path,
+    enrich_fleet_agents,
     fetch_remote_bead_detail,
+    format_agent_summary_line,
     format_fleet_agents_text,
     format_fleet_status_text,
     format_fleet_sync_beads_text,
@@ -118,6 +120,7 @@ from lib.fleet import (  # noqa: E402
     run_remote_factory_json,
     save_fleet_config,
     split_machine_key,
+    summarize_fleet_agents,
     sync_fleet_beads,
     sync_fleet_dotfiles,
 )
@@ -617,6 +620,15 @@ def cmd_status(args: argparse.Namespace) -> int:
         awaiting_n = sum(1 for r in all_releases if r.status == "await_deploy_approval")
         active_n = sum(1 for r in all_releases if r.status not in RELEASE_SETTLED_STATUSES)
         live_n = max(0, active_n - failed_n - awaiting_n)
+        try:
+            raw_live_agents = _collect_raw_live_agents(
+                backend=getattr(args, "backend", None),
+                local_only=bool(getattr(args, "local", False)),
+            )
+            enriched_agents = enrich_fleet_agents(raw_live_agents, all_lanes)
+        except Exception:
+            enriched_agents = []
+        agent_summary = summarize_fleet_agents(enriched_agents)
         payload: dict[str, object] = {
             "lanes": [ln.to_dict() for ln in all_lanes],
             "wiki_lock": ctl.ledger.lock_status("wiki"),
@@ -629,16 +641,33 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "awaiting": awaiting_n,
                 "live": live_n,
             },
+            "agents": enriched_agents,
+            "agent_summary": agent_summary,
         }
         if ctl._fleet_snapshots:
             payload["fleet"] = [snap.summary_dict() for snap in ctl._fleet_snapshots]
         print(json.dumps(payload, indent=2))
     else:
+        all_lanes_for_agents = list(ctl.ledger.list_lanes(active_only=False))
+        for snap in ctl._fleet_snapshots:
+            if snap.ok:
+                all_lanes_for_agents.extend(snap.lanes)
+        try:
+            raw_live_agents = _collect_raw_live_agents(
+                backend=getattr(args, "backend", None),
+                local_only=bool(getattr(args, "local", False)),
+            )
+            enriched_agents = enrich_fleet_agents(raw_live_agents, all_lanes_for_agents)
+        except Exception:
+            enriched_agents = []
+        agent_summary = summarize_fleet_agents(enriched_agents)
         print(
             ctl.render_board(
                 sort_by=getattr(args, "sort", "urgency"),
                 filter_mode=getattr(args, "filter", "all"),
                 agent_statuses=_herdr_agent_statuses(backend=getattr(args, "backend", None)),
+                live_agents=enriched_agents,
+                agent_summary=agent_summary,
             )
         )
     return 0
@@ -870,6 +899,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 initial_lanes_filter=filter_mode,
                 initial_lanes_sort=sort_by,
                 agent_statuses_fn=hooks["agent_statuses_fn"],
+                live_agents_fn=hooks.get("live_agents_fn"),
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
                 fleet_snapshots_for_tab_fn=hooks.get("fleet_snapshots_for_tab_fn"),
@@ -1158,6 +1188,7 @@ def _make_hq_tui_hooks(
         "collect_beads_fn": _collect_beads,
         "fetch_bead_detail_fn": _fetch_bead_detail,
         "agent_statuses_fn": _poll_agent_statuses,
+        "live_agents_fn": lambda: _collect_raw_live_agents(backend=backend),
         "ceo_status_fn": lambda: last_ceo_status["val"],
         "fleet_snapshots_fn": _poll_fleet if fleet_cfg.is_master() else None,
         "fleet_snapshots_for_tab_fn": _poll_fleet_for_tab if fleet_cfg.is_master() else None,
@@ -1172,13 +1203,40 @@ def _make_hq_tui_hooks(
     }
 
 
+def _collect_raw_live_agents(
+    *,
+    backend: str | None = None,
+    include_shells: bool = False,
+    local_only: bool = False,
+) -> list[dict]:
+    def _local_fallback() -> list[dict]:
+        herdr = _make_herdr_client(backend=backend)
+        if not herdr.can_read_agents():
+            return []
+        try:
+            items = herdr.agent_list()
+        except (HerdrError, OSError):
+            return []
+        return [item for item in items if isinstance(item, dict)]
+
+    return list_fleet_agents(
+        include_shells=include_shells,
+        local_only=local_only,
+        local_fallback_fn=_local_fallback,
+    )
+
+
 def _herdr_agent_snapshot(backend: str | None = None) -> tuple[dict[str, str], bool, str]:
     herdr = _make_herdr_client(backend=backend)
-    if not herdr.is_inside_herdr():
+    if not herdr.can_read_agents():
+        return ({}, False, "")
+    try:
+        agent_items = herdr.agent_list()
+    except (HerdrError, OSError):
         return ({}, False, "")
     statuses: dict[str, str] = {}
     ceo_blocked = False
-    for agent in herdr.agent_list():
+    for agent in agent_items:
         if not isinstance(agent, dict):
             continue
         st = agent.get("agent_status") or agent.get("status")
@@ -1196,6 +1254,43 @@ def _herdr_agent_snapshot(backend: str | None = None) -> tuple[dict[str, str], b
             raw_output = ""
         ceo_detail = summarize_blocked_pane_output(raw_output)
     return (statuses, ceo_blocked, ceo_detail)
+
+
+def cmd_agents(args: argparse.Namespace) -> int:
+    backend = getattr(args, "backend", None)
+    local_only = bool(getattr(args, "local", False))
+    include_shells = bool(getattr(args, "all", False))
+    working_only = bool(getattr(args, "working", False))
+    origin_filter = str(getattr(args, "origin", "all") or "all").strip().lower()
+    raw_agents = _collect_raw_live_agents(
+        backend=backend,
+        include_shells=include_shells,
+        local_only=local_only,
+    )
+    lanes: list[LaneRecord] = []
+    try:
+        ctl = _make_controller(args)
+        lanes.extend(ctl.ledger.list_lanes(active_only=False))
+        if not local_only and ctl.fleet_config.is_master():
+            cached = _load_cached_fleet_snapshots()
+            if cached:
+                for snap in cached:
+                    if snap.ok:
+                        lanes.extend(snap.lanes)
+    except Exception:
+        pass
+    enriched = enrich_fleet_agents(raw_agents, lanes)
+    summary = summarize_fleet_agents(enriched)
+    filtered = enriched
+    if origin_filter in ("factory", "personal"):
+        filtered = [ag for ag in filtered if str(ag.get("origin") or "personal").lower() == origin_filter]
+    if working_only:
+        filtered = [ag for ag in filtered if str(ag.get("status") or "").strip().lower() == "working"]
+    if args.json:
+        print(json.dumps({"summary": summary, "agents": filtered}, indent=2))
+    else:
+        print(format_fleet_agents_text(filtered, summary=summary))
+    return 0
 
 
 def _herdr_agent_statuses(backend: str | None = None) -> dict[str, str]:
@@ -1260,6 +1355,7 @@ def cmd_beads_watch(args: argparse.Namespace) -> int:
                 initial_tab=getattr(args, "tab", "dash"),
                 sync_tokens=False,
                 agent_statuses_fn=hooks["agent_statuses_fn"],
+                live_agents_fn=hooks.get("live_agents_fn"),
                 ceo_status_fn=hooks["ceo_status_fn"],
                 fleet_snapshots_fn=hooks["fleet_snapshots_fn"],
                 fleet_snapshots_for_tab_fn=hooks.get("fleet_snapshots_for_tab_fn"),
@@ -1504,6 +1600,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         skills_with_fleet_fn=None if args.no_skills else _skills_with_fleet,
         gates_fn=load_gate_modes,
         agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend)),
+        live_agents_fn=None if args.no_agents else (lambda: _collect_raw_live_agents(backend=backend, local_only=bool(args.local))),
         fleet_snapshots_fn=fleet_snaps_fn,
         proactive_fn=_proactive_summary,
         config_fn=_config_summary,
@@ -3106,10 +3203,10 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         ctl = _make_controller(args)
         herdr_agents: list[dict] | None = None
         statuses: dict[str, str] = {}
-        if ctl.herdr.is_inside_herdr():
+        if ctl.herdr.can_read_agents():
             try:
                 herdr_agents = ctl.herdr.agent_list()
-            except Exception:
+            except (HerdrError, OSError):
                 herdr_agents = None
             for agent in herdr_agents or ():
                 if not isinstance(agent, dict):
@@ -3198,10 +3295,11 @@ def cmd_fleet(args: argparse.Namespace) -> int:
 
     if action == "agents":
         agents = list_fleet_agents(include_shells=bool(getattr(args, "all", False)))
+        summary = summarize_fleet_agents(agents)
         if args.json:
-            print(json.dumps({"agents": agents}, indent=2))
+            print(json.dumps({"summary": summary, "agents": agents}, indent=2))
         else:
-            print(format_fleet_agents_text(agents))
+            print(format_fleet_agents_text(agents, summary=summary))
         return 0
 
     if action == "sync-beads":
@@ -5017,6 +5115,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--sort", choices=LANE_SORT_MODES, default="urgency", help="Sort order for lanes")
     p_st.add_argument("--filter", choices=LANE_FILTER_MODES, default="all", help="Filter lanes by status bucket")
     p_st.set_defaults(func=cmd_status)
+
+    p_ag = sub.add_parser("agents", help="Show live online and working agents across local and connected hc hosts")
+    p_ag.add_argument("--working", action="store_true", help="Show only currently working agents")
+    p_ag.add_argument("--all", action="store_true", help="Include plain shells as well as coding agents")
+    p_ag.add_argument("--local", action="store_true", help="Only show local host agents")
+    p_ag.add_argument("--origin", choices=("all", "factory", "personal"), default="all", help="Filter by agent origin")
+    p_ag.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_ag.set_defaults(func=cmd_agents)
 
     p_prog = sub.add_parser(
         "progress",

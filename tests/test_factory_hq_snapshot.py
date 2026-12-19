@@ -295,6 +295,39 @@ class BuildHqSnapshotTests(unittest.TestCase):
         self.assertIsNone(snap["skills"])
         self.assertEqual(snap["kpis"]["tokens_total"], 0)
 
+    def test_live_agents_enriched_and_summarized_in_snapshot_and_kpis(self) -> None:
+        raw_agents = [
+            {"address": "p-b", "local_address": "p-b", "machine": "local", "pane_id": "p-b", "name": "build-demo-1", "role": "build-demo-1", "kind": "agy", "status": "working", "status_kind": "", "origin": "factory", "space": "demo-1", "cwd": "/w/demo-1", "parent": ""},
+            {"address": "bay-claw/t9", "local_address": "t9", "machine": "bay-claw", "pane_id": "t9", "name": "claude", "role": "", "kind": "claude", "status": "idle", "status_kind": "", "origin": "personal", "space": "docs", "cwd": "/home/linroot", "parent": ""},
+        ]
+        snap = self._build(live_agents=raw_agents)
+        self.assertEqual(snap["schema"], 1)
+        self.assertEqual(len(snap["agents"]), 2)
+        self.assertEqual(snap["agents"][0]["lane_id"], "demo-1")
+        self.assertEqual(snap["agent_summary"]["online"], 2)
+        self.assertEqual(snap["agent_summary"]["working"], 1)
+        self.assertEqual(snap["agent_summary"]["hosts_online"], 2)
+        self.assertEqual(snap["kpis"]["agents_working"], 1)
+        self.assertEqual(snap["kpis"]["agents_online"], 2)
+        self.assertEqual(snap["kpis"]["agents_hosts_online"], 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "s.db")
+            collected = collect_hq_snapshot(
+                beads_fn=lambda: {"issues": [], "status_counts": {}},
+                ledger=ledger,
+                live_agents_fn=lambda: raw_agents,
+            )
+            self.assertEqual(collected["agent_summary"]["online"], 2)
+            self.assertEqual(collected["kpis"]["agents_working"], 1)
+            errored = collect_hq_snapshot(
+                beads_fn=lambda: {"issues": [], "status_counts": {}},
+                ledger=ledger,
+                live_agents_fn=lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+            )
+            self.assertIn("live_agents", errored["errors"])
+            self.assertEqual(errored["agents"], [])
+
 
 class CollectHqSnapshotTests(unittest.TestCase):
     def test_source_failures_are_recorded_not_raised(self) -> None:

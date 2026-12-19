@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, home, props, theme, run, spaces, panes, agents, checking, window, nextCommand, notify } from "herdr";
+import { exec, home, props, theme, run, spaces, panes, agents, terminals, checking, window, nextCommand, notify } from "herdr";
 
 const TABS = [
   { id: "dash", label: "Dash", key: "0" },
@@ -13,7 +13,11 @@ const TABS = [
   { id: "decisions", label: "Decisions", key: "7" },
   { id: "repos", label: "Repos", key: "8" },
   { id: "config", label: "Config", key: "9" },
+  { id: "agents", label: "Agents", key: "a" },
 ];
+const AGENT_FILTERS = ["all", "working", "factory", "personal", "blocked"];
+const FACTORY_AGENT_NAME_RE = /^(?:brain|build|orch)-|^(?:ceo|proactive)$/i;
+const FACTORY_SPACE_NAMES = new Set(["factory-hq", "factory-proactive", "factory-worker", "factory-decisions", "factory-deployments"]);
 const TAB_IDS = TABS.map((t) => t.id);
 const SINCE = ["all", "30d", "7d", "24h", "today"];
 const STAGES = ["plan", "implement", "review", "deliver", "closeout"];
@@ -727,6 +731,8 @@ export default class FactoryHq extends View {
     this.beadStatus = "open";
     this.beadRepo = null;
     this.repoFilter = "all";
+    this.agentsFilter = "all";
+    this.agentsHost = "all";
     this.lanesFilter = "active";
     this.lanesSort = "urgency";
     this.lanesRepo = null;
@@ -1064,6 +1070,208 @@ export default class FactoryHq extends View {
     return Array.isArray(this.data?.permission_blocks) ? this.data.permission_blocks : [];
   }
 
+  onlineAgents() {
+    const snapAgents = Array.isArray(this.data?.agents) ? this.data.agents : [];
+    const liveList = Array.isArray(agents()) ? agents() : [];
+    const termList = Array.isArray(terminals()) ? terminals() : [];
+    const termMap = new Map(termList.map((tm) => [tm.address, tm]));
+    const isFacTerm = (addr, spaceName, paneName) => {
+      let cur = addr ? termMap.get(addr) : null;
+      const seen = new Set();
+      while (cur && !seen.has(cur.address)) {
+        seen.add(cur.address);
+        if (cur.labels && (cur.labels["factory.agent"] || cur.labels["factory.pipeline"])) return true;
+        if (FACTORY_AGENT_NAME_RE.test(String(cur.name ?? ""))) return true;
+        if (!cur.parent) break;
+        cur = termMap.get(cur.parent);
+      }
+      if (paneName && FACTORY_AGENT_NAME_RE.test(String(paneName))) return true;
+      const baseSp = String(spaceName ?? "").split(" / ", 1)[0].trim().toLowerCase();
+      return Boolean(baseSp && FACTORY_SPACE_NAMES.has(baseSp));
+    };
+    const byAddr = new Map();
+    for (const s of snapAgents) {
+      if (!s || !s.address) continue;
+      byAddr.set(String(s.address), { ...s });
+    }
+    for (const a of liveList) {
+      if (!a || !a.address) continue;
+      const addr = String(a.address);
+      const prev = byAddr.get(addr) ?? {};
+      const tm = termMap.get(addr);
+      const mach = addr.includes("/") ? addr.split("/", 1)[0] : "local";
+      const localAddr = addr.includes("/") ? addr.slice(mach.length + 1) : addr;
+      const statusRaw = typeof a.status === "object" && a.status ? String(a.status.state ?? "") : String(a.status ?? prev.status ?? "idle");
+      const statusKind = typeof a.status === "object" && a.status ? String(a.status.kind ?? "") : String(a.status_kind ?? prev.status_kind ?? "");
+      const spName = String(a.space_name ?? prev.space ?? "");
+      const pName = String(a.pane_name ?? tm?.name ?? "");
+      const origin = prev.origin || (isFacTerm(addr, spName, pName) ? "factory" : "personal");
+      byAddr.set(addr, {
+        ...prev,
+        address: addr,
+        local_address: prev.local_address || localAddr,
+        machine: prev.machine || mach,
+        pane_id: a.pane ?? prev.pane_id ?? "",
+        name: pName || prev.name || a.title || localAddr,
+        role: prev.role || (tm?.labels?.["factory.agent"] ?? ""),
+        kind: prev.kind || a.program?.key || a.program?.name || tm?.labels?.["factory.kind"] || "agent",
+        status: statusRaw || "idle",
+        status_kind: statusKind,
+        origin,
+        space: spName || prev.space || "",
+        cwd: prev.cwd || tm?.cwd || "",
+        parent: String(tm?.parent ?? prev.parent ?? ""),
+      });
+    }
+    for (const tm of termList) {
+      if (!tm || !tm.address || !tm.parent || tm.state !== "live") continue;
+      const addr = String(tm.address);
+      if (byAddr.has(addr)) continue;
+      const st = typeof tm.status === "object" && tm.status ? String(tm.status.state ?? "") : String(tm.status ?? "");
+      if (!["working", "idle", "done", "blocked", "error"].includes(st.toLowerCase())) continue;
+      const mach = addr.includes("/") ? addr.split("/", 1)[0] : "local";
+      const localAddr = addr.includes("/") ? addr.slice(mach.length + 1) : addr;
+      byAddr.set(addr, {
+        address: addr,
+        local_address: localAddr,
+        machine: mach,
+        pane_id: "",
+        name: String(tm.name || tm.template || localAddr),
+        role: String(tm.labels?.["factory.agent"] ?? ""),
+        kind: String(tm.labels?.["factory.kind"] || tm.program?.key || tm.program?.name || "subagent"),
+        status: st,
+        status_kind: typeof tm.status === "object" && tm.status ? String(tm.status.kind ?? "") : "",
+        origin: isFacTerm(addr, tm.labels?.["herdr.space"], tm.name) ? "factory" : "personal",
+        space: String(tm.labels?.["herdr.space"] ?? ""),
+        cwd: String(tm.cwd ?? ""),
+        parent: String(tm.parent ?? ""),
+      });
+    }
+    const rank = (ag) => {
+      const st = String(ag.status ?? "").toLowerCase();
+      const sk = String(ag.status_kind ?? "").toLowerCase();
+      if (st === "blocked" || st === "error") return sk === "permission" ? 5 : 4;
+      if (st === "working") return 3;
+      if (st === "done") return 2;
+      return 1;
+    };
+    return [...byAddr.values()].sort(
+      (x, y) =>
+        rank(y) - rank(x) ||
+        (x.machine === "local" ? "" : x.machine).localeCompare(y.machine === "local" ? "" : y.machine) ||
+        String(x.name ?? "").localeCompare(String(y.name ?? "")),
+    );
+  }
+
+  agentSummary(list = null) {
+    const items = list ?? this.onlineAgents();
+    if (!items.length && this.data?.agent_summary && num(this.data.agent_summary.online) > 0) {
+      return this.data.agent_summary;
+    }
+    const byHostMap = new Map();
+    let working = 0;
+    let blocked = 0;
+    let permission = 0;
+    let idle = 0;
+    let done = 0;
+    let factory = 0;
+    let factory_working = 0;
+    let personal = 0;
+    let personal_working = 0;
+    for (const ag of items) {
+      const st = String(ag.status ?? "").toLowerCase();
+      const sk = String(ag.status_kind ?? "").toLowerCase();
+      const isPerm = (st === "blocked" || st === "error") && sk === "permission";
+      const bucket = st === "working" ? "working" : st === "blocked" || st === "error" ? "blocked" : st === "done" ? "done" : "idle";
+      if (bucket === "working") working += 1;
+      else if (bucket === "blocked") {
+        blocked += 1;
+        if (isPerm) permission += 1;
+      } else if (bucket === "done") done += 1;
+      else idle += 1;
+      const orig = String(ag.origin ?? "").toLowerCase() === "factory" ? "factory" : "personal";
+      if (orig === "factory") {
+        factory += 1;
+        if (bucket === "working") factory_working += 1;
+      } else {
+        personal += 1;
+        if (bucket === "working") personal_working += 1;
+      }
+      const mach = String(ag.machine || "local");
+      let h = byHostMap.get(mach);
+      if (!h) {
+        h = { machine: mach, online: 0, working: 0, blocked: 0, factory: 0, personal: 0 };
+        byHostMap.set(mach, h);
+      }
+      h.online += 1;
+      if (bucket === "working") h.working += 1;
+      if (bucket === "blocked") h.blocked += 1;
+      if (orig === "factory") h.factory += 1;
+      else h.personal += 1;
+    }
+    const by_host = [...byHostMap.values()].sort((a, b) => (a.machine === "local" ? "" : a.machine).localeCompare(b.machine === "local" ? "" : b.machine));
+    return {
+      online: items.length,
+      working,
+      blocked,
+      permission,
+      idle,
+      done,
+      factory,
+      factory_working,
+      personal,
+      personal_working,
+      hosts_online: by_host.length,
+      by_host,
+    };
+  }
+
+  focusAgent(ag) {
+    if (!ag) return;
+    const rawAddr = String(ag.address ?? "").trim();
+    const rawPane = String(ag.pane_id ?? "").trim();
+    const addrMach = rawAddr.includes("/") ? rawAddr.split("/", 1)[0].trim() : "";
+    const mach = String(ag.machine ?? "").trim() || addrMach;
+    const isRemote = Boolean(mach && mach !== "local");
+    const barePane = rawPane.includes(":") ? rawPane.split(":").slice(1).join(":") : rawPane;
+    const slashPane = isRemote && barePane && !barePane.startsWith(`${mach}/`) ? `${mach}/${barePane}` : barePane;
+    const qualifiedPane = isRemote && rawPane.startsWith(`${mach}/`) ? rawPane : "";
+    const qualifiedAddr = isRemote ? (rawAddr.startsWith(`${mach}/`) ? rawAddr : "") : rawAddr;
+    const paneIds = new Set(
+      (isRemote ? [slashPane, qualifiedPane] : [rawPane, barePane, slashPane]).filter(Boolean),
+    );
+    const rawPanes = panes();
+    const rawAgents = agents();
+    const allPanes = Array.isArray(rawPanes) ? rawPanes : [];
+    const allAgents = Array.isArray(rawAgents) ? rawAgents : [];
+    const pMatch = allPanes.find(
+      (p) => (p.pane && paneIds.has(p.pane)) || (p.terminal && paneIds.has(p.terminal)) || (qualifiedAddr && p.terminal === qualifiedAddr),
+    );
+    if (pMatch?.pane) {
+      run("pane.focus", { pane: pMatch.pane });
+      return;
+    }
+    const aMatch = allAgents.find(
+      (a) => (qualifiedAddr && a.address === qualifiedAddr) || (a.pane && paneIds.has(a.pane)) || (a.address && paneIds.has(a.address)),
+    );
+    if (aMatch?.pane) {
+      run("pane.focus", { pane: aMatch.pane });
+      return;
+    }
+    if (aMatch?.address) {
+      run("agent.focus", { terminal: aMatch.address });
+      return;
+    }
+    if (qualifiedAddr) {
+      run("agent.focus", { terminal: qualifiedAddr });
+      return;
+    }
+    const spName = String(ag.space || ag.lane_id || "").split(" / ", 1)[0].trim();
+    const rawSpaces = spaces();
+    const sp = (Array.isArray(rawSpaces) ? rawSpaces : []).find((s) => spName && s.name === spName);
+    if (sp?.id) run("space.select", { id: sp.id });
+  }
+
   focusPermissionBlock(pb) {
     if (!pb) return;
     const rawPane = String(pb.pane_id ?? "").trim();
@@ -1273,7 +1481,7 @@ export default class FactoryHq extends View {
       cx.notify();
       return;
     }
-    const tab = TABS.find((x) => x.key === key);
+    const tab = TABS.find((x) => x.key === key.toLowerCase());
     if (tab) this.setTab(tab.id, cx);
     else if (key === "r") this.refresh(cx, { fresh: true });
     else if (this.tab === "lanes" && key === "f") {
@@ -1282,6 +1490,9 @@ export default class FactoryHq extends View {
     } else if (this.tab === "repos" && key === "f") {
       const idx = REPO_FILTERS.indexOf(this.repoFilter);
       this.repoFilter = REPO_FILTERS[(idx + 1) % REPO_FILTERS.length];
+    } else if (this.tab === "agents" && key === "f") {
+      const idx = AGENT_FILTERS.indexOf(this.agentsFilter);
+      this.agentsFilter = AGENT_FILTERS[(idx + 1) % AGENT_FILTERS.length];
     } else if (this.tab === "lanes" && key === "s") {
       const idx = LANE_SORTS.indexOf(this.lanesSort);
       this.lanesSort = LANE_SORTS[(idx + 1) % LANE_SORTS.length];
@@ -1411,6 +1622,7 @@ export default class FactoryHq extends View {
     const pendingDecisionsCount = this.pendingDecisions().length;
     const reposList = this.autospawnRepos();
     const enabledReposCount = reposList.filter((r) => r.enabled).length;
+    const agSum = this.agentSummary();
     const counts = {
       dash: d?.attention?.length ?? 0,
       beads: num(d?.kpis?.open_beads),
@@ -1418,6 +1630,7 @@ export default class FactoryHq extends View {
       releases: (d?.releases ?? []).filter((r) => !RELEASE_SETTLED.has(r.status)).length,
       decisions: pendingDecisionsCount,
       repos: reposList.length ? (enabledReposCount < reposList.length ? `${enabledReposCount}/${reposList.length}` : reposList.length) : 0,
+      agents: num(agSum.online) ? (num(agSum.working) > 0 ? `${num(agSum.working)}/${num(agSum.online)}` : num(agSum.online)) : 0,
     };
     const releaseFailed = (d?.releases ?? []).some((r) => RELEASE_FAILED.has(r.status));
     const toneFor = (id, n) => {
@@ -1426,6 +1639,7 @@ export default class FactoryHq extends View {
       if (id === "dash") return c.warn;
       if (id === "releases") return releaseFailed ? c.alert : c.info;
       if (id === "lanes") return c.working;
+      if (id === "agents") return num(agSum.working) > 0 ? c.working : t.muted;
       return t.muted;
     };
     return h_flex()
@@ -1447,8 +1661,8 @@ export default class FactoryHq extends View {
             .id(`tab-${tb.id}`)
             .flex_none()
             .h(30)
-            .px(10)
-            .gap(7)
+            .px(8)
+            .gap(5)
             .items_center()
             .rounded(8)
             .whitespace_nowrap()
@@ -1487,9 +1701,10 @@ export default class FactoryHq extends View {
   }
 
   footer(t) {
-    const hints = [["0-9", "tabs"], ["←/→", "prev/next"], ["r", "refresh"]];
+    const hints = [["0-9, a", "tabs"], ["←/→", "prev/next"], ["r", "refresh"]];
     if (this.tab === "lanes") hints.push(["f", `filter: ${this.lanesFilter}`], ["s", `sort: ${this.lanesSort}`]);
     if (this.tab === "repos") hints.push(["f", `filter: ${this.repoFilter}`]);
+    if (this.tab === "agents") hints.push(["f", `filter: ${this.agentsFilter}`]);
     const active = TABS.find((tb) => tb.id === this.tab);
     return h_flex()
       .flex_none()
@@ -1552,6 +1767,9 @@ export default class FactoryHq extends View {
       case "config":
         tabBody = this.configView(t, c);
         break;
+      case "agents":
+        tabBody = this.agentsView(t, c);
+        break;
       default:
         tabBody = this.dashView(t, c);
         break;
@@ -1562,12 +1780,15 @@ export default class FactoryHq extends View {
 
   kpiTiles(t, c) {
     const k = this.data.kpis ?? {};
+    const agSum = this.agentSummary();
     const fp = k.first_pass_rate;
     const fpTone = fp === null || fp === undefined ? undefined : fp >= 0.7 ? c.ok : fp >= 0.4 ? c.warn : c.alert;
+    const hostWord = num(agSum.hosts_online) === 1 ? "host" : "hosts";
     return h_flex()
       .flex_wrap()
       .gap(8)
       .child(tile(t, "Active", `${num(k.active_lanes)}/${num(k.max_lanes, 4)}`, { tone: k.active_lanes ? c.working : undefined, sub: num(k.held_lanes) > 0 ? `${num(k.held_lanes)} held` : "lanes running" }))
+      .child(tile(t, "Agents", `${num(agSum.working)} working`, { tone: num(agSum.blocked) > 0 ? c.alert : num(agSum.working) > 0 ? c.working : undefined, sub: `${num(agSum.online)} online · ${num(agSum.hosts_online)} ${hostWord}` }))
       .child(tile(t, "Beads", num(k.open_beads), { sub: `${num(k.in_progress_beads)} wip · ${num(k.blocked_beads)} blocked` }))
       .child(tile(t, "Done", `${num(k.completed_lanes)}/${num(k.total_lanes)}`, { sub: pct(k.completion_rate) }))
       .child(tile(t, "1st pass", pct(fp), { tone: fpTone, sub: `avg repairs ${k.avg_repair_rounds === null || k.avg_repair_rounds === undefined ? "n/a" : num(k.avg_repair_rounds).toFixed(1)}` }))
@@ -2886,6 +3107,11 @@ export default class FactoryHq extends View {
     const heldN = lanes.filter(isHeld).length;
     const fleet = this.fleetStrip(t, c);
     const autospawn = this.autospawnStrip(t, c);
+    const agList = this.onlineAgents();
+    const agSum = this.agentSummary(agList);
+    const agPreview = agList.slice(0, 6);
+    const agTone = num(agSum.blocked) > 0 ? c.alert : num(agSum.working) > 0 ? c.working : t.dim;
+    const hostWord = num(agSum.hosts_online) === 1 ? "host" : "hosts";
     return v_flex()
       .gap(14)
       .child(
@@ -2895,6 +3121,7 @@ export default class FactoryHq extends View {
           summary: [
             permN ? [`🔑 ${permN} perm`, c.perm] : null,
             att.length ? [`▲ ${att.length} need you`, alertN ? c.alert : c.warn] : !permN ? ["✓ all clear", c.ok] : null,
+            num(agSum.online) > 0 ? [`${num(agSum.working)} working / ${num(agSum.online)} online`, agTone] : null,
             `${activeN}/${num(k.max_lanes, 4)} lanes`,
             heldN ? [`⏸ ${heldN} held`, c.warn] : null,
             `${num(k.open_beads)} open beads`,
@@ -2971,6 +3198,50 @@ export default class FactoryHq extends View {
       )
       .child(this.kpiTiles(t, c))
       .child(
+        card(t, {
+          title: "Online Agents",
+          accent: agTone,
+          right: h_flex()
+            .gap(8)
+            .items_center()
+            .child(cardRight(t, `${num(agSum.working)} working · ${num(agSum.online)} online · ${num(agSum.hosts_online)} ${hostWord} (factory ${num(agSum.factory_working)}/${num(agSum.factory)}, personal ${num(agSum.personal_working)}/${num(agSum.personal)})`))
+            .child(
+              this.button(t, "dash-all-agents", "All agents →", {
+                onClick: (_e, cx) => {
+                  this.setTab("agents", cx);
+                  cx.notify();
+                },
+              }),
+            ),
+          body: agPreview.length
+            ? v_flex().gap(4).children(
+                agPreview.map((ag, idx) => {
+                  const st = String(ag.status ?? "idle").toLowerCase();
+                  const isPerm = (st === "blocked" || st === "error") && String(ag.status_kind ?? "").toLowerCase() === "permission";
+                  const stTone = isPerm ? c.perm : st === "blocked" || st === "error" ? c.alert : st === "working" ? c.working : st === "done" ? c.ok : t.dim;
+                  const orig = String(ag.origin ?? "").toLowerCase() === "factory" ? "factory" : "personal";
+                  const ctx = ag.lane_id ? `${ag.lane_id}${ag.stage ? ` (${ag.stage})` : ""}` : (ag.space || ag.cwd || "");
+                  return h_flex()
+                    .id(`dash-agent-${idx}`)
+                    .px(8)
+                    .py(5)
+                    .rounded(6)
+                    .gap(8)
+                    .items_center()
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.raised ?? alpha(t.accent, 0.08)))
+                    .on_click(() => this.focusAgent(ag))
+                    .child(pill(isPerm ? "PERM" : st.toUpperCase(), stTone, { size: 9.5 }))
+                    .child(pill(orig, orig === "factory" ? c.teal : t.muted, { size: 9.5 }))
+                    .child(div().flex_none().text_size(11.5).font_semibold().text_color(t.foreground).child(ag.parent ? `└ ${ag.name}` : ag.name))
+                    .child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${ag.kind || "agent"} @ ${ag.machine || "local"}`))
+                    .child(div().flex_1().min_w(0).text_size(10.5).text_color(t.muted).truncate().child(ctx));
+                }),
+              )
+            : emptyState(t, "No agents online", "press a to open Agents"),
+        }),
+      )
+      .child(
         h_flex()
           .gap(14)
           .items_start()
@@ -2997,6 +3268,129 @@ export default class FactoryHq extends View {
               )
               .child(card(t, { title: "Activity", accent: t.accent, right: cardRight(t, "last 7 days"), body: this.activity(t, c, 18) })),
           ),
+      );
+  }
+
+  agentsView(t, c) {
+    const all = this.onlineAgents();
+    const summary = this.agentSummary(all);
+    const hosts = (summary.by_host ?? []).map((h) => h.machine);
+    const activeHost = hosts.includes(this.agentsHost) ? this.agentsHost : "all";
+    const filterCounts = {
+      all: all.length,
+      working: all.filter((a) => String(a.status ?? "").toLowerCase() === "working").length,
+      factory: all.filter((a) => String(a.origin ?? "").toLowerCase() === "factory").length,
+      personal: all.filter((a) => String(a.origin ?? "").toLowerCase() !== "factory").length,
+      blocked: all.filter((a) => ["blocked", "error"].includes(String(a.status ?? "").toLowerCase())).length,
+    };
+    const shown = all.filter((a) => {
+      if (activeHost !== "all" && String(a.machine || "local") !== activeHost) return false;
+      const st = String(a.status ?? "").toLowerCase();
+      const orig = String(a.origin ?? "").toLowerCase() === "factory" ? "factory" : "personal";
+      if (this.agentsFilter === "working") return st === "working";
+      if (this.agentsFilter === "blocked") return st === "blocked" || st === "error";
+      if (this.agentsFilter === "factory" || this.agentsFilter === "personal") return orig === this.agentsFilter;
+      return true;
+    });
+    const hostWord = num(summary.hosts_online) === 1 ? "host" : "hosts";
+    const agTone = num(summary.blocked) > 0 ? c.alert : num(summary.working) > 0 ? c.working : t.dim;
+    const tbGroups = [
+      {
+        label: "filter",
+        key: "f",
+        chips: AGENT_FILTERS.map((f) =>
+          this.chip(t, `agents-filter-${f}`, `${f} ${filterCounts[f] ?? 0}`, this.agentsFilter === f, () => (this.agentsFilter = f), f === "blocked" ? c.alert : undefined),
+        ),
+      },
+    ];
+    if (hosts.length > 1) {
+      tbGroups.push({
+        label: "host",
+        chips: ["all", ...hosts].map((h) => this.chip(t, `agents-host-${h}`, h, activeHost === h, () => (this.agentsHost = h))),
+      });
+    }
+    return v_flex()
+      .gap(14)
+      .child(
+        pageHeader(t, {
+          title: "Agents",
+          tone: agTone,
+          summary: [
+            [`${num(summary.working)} working`, num(summary.working) > 0 ? c.working : t.muted],
+            `${num(summary.online)} online`,
+            `${num(summary.hosts_online)} ${hostWord}`,
+            num(summary.blocked) > 0 ? [`${num(summary.blocked)} blocked`, c.alert] : null,
+            `factory ${num(summary.factory_working)}/${num(summary.factory)}`,
+            `personal ${num(summary.personal_working)}/${num(summary.personal)}`,
+          ],
+        }),
+      )
+      .child(toolbar(t, tbGroups))
+      .when((summary.by_host ?? []).length > 0, (el) =>
+        el.child(
+          h_flex()
+            .flex_wrap()
+            .gap(8)
+            .children(
+              (summary.by_host ?? []).map((h) =>
+                div()
+                  .px(10)
+                  .py(6)
+                  .rounded(8)
+                  .bg(t.chrome ?? t.surface)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .child(`${h.machine} · ${num(h.working)} working / ${num(h.online)} online · ${num(h.factory)} fac / ${num(h.personal)} usr`),
+              ),
+            ),
+        ),
+      )
+      .child(
+        card(t, {
+          title: "Online & Working Agents",
+          accent: agTone,
+          right: cardRight(t, `${shown.length} shown`),
+          body: shown.length
+            ? v_flex().gap(4).children(
+                shown.map((ag, idx) => {
+                  const st = String(ag.status ?? "idle").toLowerCase();
+                  const isPerm = (st === "blocked" || st === "error") && String(ag.status_kind ?? "").toLowerCase() === "permission";
+                  const stTone = isPerm ? c.perm : st === "blocked" || st === "error" ? c.alert : st === "working" ? c.working : st === "done" ? c.ok : t.dim;
+                  const orig = String(ag.origin ?? "").toLowerCase() === "factory" ? "factory" : "personal";
+                  const ctx = ag.lane_id
+                    ? `${ag.lane_id}${ag.repo_name ? ` · ${ag.repo_name}` : ""}${ag.stage ? ` (${ag.stage})` : ""}`
+                    : (ag.space || ag.cwd || "");
+                  return h_flex()
+                    .id(`agent-row-${idx}`)
+                    .px(10)
+                    .py(7)
+                    .rounded(8)
+                    .gap(8)
+                    .items_center()
+                    .bg(alpha(stTone, st === "working" || st === "blocked" || st === "error" ? 0.08 : 0.03))
+                    .border_1()
+                    .border_color(alpha(stTone, st === "blocked" || st === "error" ? 0.35 : 0.16))
+                    .child(pill(isPerm ? "PERM" : st.toUpperCase(), stTone, { size: 10 }))
+                    .child(pill(orig, orig === "factory" ? c.teal : t.muted, { size: 10 }))
+                    .child(div().flex_none().w(160).text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(ag.parent ? `└ ${ag.name}` : ag.name))
+                    .child(div().flex_none().w(80).text_size(10.5).text_color(t.muted).truncate().child(ag.kind || "agent"))
+                    .child(div().flex_none().w(96).text_size(10.5).text_color(t.dim).truncate().child(ag.machine || "local"))
+                    .child(div().flex_1().min_w(0).text_size(10.5).text_color(t.muted).truncate().child(ctx))
+                    .child(
+                      this.button(t, `focus-agent-${idx}`, "Focus", {
+                        tone: stTone,
+                        onClick: (_e, cx) => {
+                          cx.stop_propagation();
+                          this.focusAgent(ag);
+                        },
+                      }),
+                    );
+                }),
+              )
+            : emptyState(t, "No agents online", "press f to cycle filters"),
+        }),
       );
   }
 

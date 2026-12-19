@@ -71,6 +71,7 @@ from .fleet import (
     FleetConfig,
     RemoteHostSnapshot,
     collect_fleet_snapshots,
+    format_agent_summary_line,
     load_fleet_config,
     qualify_machine_key,
     relay_ceo_packet_to_master,
@@ -81,6 +82,7 @@ from .fleet import (
     run_remote_factory_ctl,
     run_remote_factory_json,
     split_machine_key,
+    summarize_fleet_agents,
     sync_master_fleet_config,
 )
 from .wiki_hub import (
@@ -12320,6 +12322,8 @@ class FactoryController:
         filter_mode: str = "all",
         offset: int = 0,
         agent_statuses: Mapping[str, str] | None = None,
+        live_agents: Sequence[Mapping[str, Any]] | None = None,
+        agent_summary: Mapping[str, Any] | None = None,
     ) -> str:
         now = time.time()
         remote_lanes: list[LaneRecord] = []
@@ -12415,6 +12419,26 @@ class FactoryController:
             col_header = f"{'LANE':<16} {'STAGE':<9} {'STATUS':<14} {'REP':<3} ELAPSED"
             divider = "-" * max(1, width)
 
+        agents_line: str | None = None
+        eff_agent_summary = agent_summary
+        if eff_agent_summary is None and live_agents is not None:
+            eff_agent_summary = summarize_fleet_agents(live_agents)
+        if eff_agent_summary is not None and int(eff_agent_summary.get("online") or 0) > 0:
+            agents_line = format_agent_summary_line(eff_agent_summary)
+            if live_agents and int(eff_agent_summary.get("working") or 0) > 0:
+                working_labels: list[str] = []
+                for ag in live_agents:
+                    if str(ag.get("status") or "").strip().lower() != "working":
+                        continue
+                    label = str(ag.get("name") or ag.get("address") or "").strip()
+                    mach = str(ag.get("machine") or "local").strip()
+                    if label:
+                        working_labels.append(f"{label}@{mach}" if mach != "local" else label)
+                    if len(working_labels) >= 6:
+                        break
+                if working_labels:
+                    agents_line += " [" + ", ".join(working_labels) + "]"
+
         lines = [
             self._clamp_board_line(header_title, width),
             self._clamp_board_line(lock_line, width),
@@ -12422,6 +12446,8 @@ class FactoryController:
         ]
         if fleet_line is not None:
             lines.append(self._clamp_board_line(fleet_line, width))
+        if agents_line is not None:
+            lines.append(self._clamp_board_line(agents_line, width))
         lines.extend(
             [
                 "",

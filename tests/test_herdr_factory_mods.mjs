@@ -148,7 +148,7 @@ function setupEnv(overrides = {}) {
   return { sink, cx, sharedState, timers };
 }
 
-const { default: AgentsPlus, isFactoryTerminal, displayStatus } = await import("../herdr-app/.config/herdr-app/mods/agents-plus/main.js");
+const { default: AgentsPlus, isFactoryTerminal, displayStatus, summarizeAgents } = await import("../herdr-app/.config/herdr-app/mods/agents-plus/main.js");
 const { default: ToastPlus, classifyAgentDoneToast, classifyPermissionToast } = await import("../herdr-app/.config/herdr-app/mods/toast-plus/main.js");
 const { default: SpacesPlus, aggregateAgents } = await import("../herdr-app/.config/herdr-app/mods/spaces-plus/main.js");
 
@@ -180,8 +180,9 @@ test("agents-plus puts factory working/done/idle under Factory work and keeps no
   const termMap = new Map(globalThis.__modTest.herdr.terminals().map((t) => [t.address, t]));
   assert.equal(isFactoryTerminal("t4w-sub", termMap), true);
   assert.equal(isFactoryTerminal("t99", termMap), false);
-  assert.equal(displayStatus("working", true), "factory");
-  assert.equal(displayStatus("done", true), "factory");
+  assert.equal(displayStatus("working", true), "factory_working");
+  assert.equal(displayStatus("done", true), "factory_idle");
+  assert.equal(displayStatus("idle", true), "factory_idle");
   assert.equal(displayStatus("blocked", true), "blocked");
   assert.equal(displayStatus("working", false), "working");
   assert.equal(displayStatus("done", false), "done");
@@ -189,21 +190,40 @@ test("agents-plus puts factory working/done/idle under Factory work and keeps no
   const view = new AgentsPlus();
   view.init({}, cx);
   const tree = view.render(cx)[ELEMENT];
-  const secDone = findNodes(tree, (n) => n.id === "sec-4");
-  const secWorking = findNodes(tree, (n) => n.id === "sec-3");
-  const secFactory = findNodes(tree, (n) => n.id === "sec-2");
+  const secDone = findNodes(tree, (n) => n.id === "sec-5");
+  const secWorking = findNodes(tree, (n) => n.id === "sec-4");
+  const secFactoryWorking = findNodes(tree, (n) => n.id === "sec-3");
+  const secFactoryIdle = findNodes(tree, (n) => n.id === "sec-2");
   const secIdle = findNodes(tree, (n) => n.id === "sec-1");
+  const summaryNode = findNodes(tree, (n) => n.id === "ag-summary");
 
   assert.equal(secDone.length, 1);
   assert.match(flattenText(secDone[0]), /Done 1/);
   assert.equal(secWorking.length, 1);
   assert.match(flattenText(secWorking[0]), /Working 1/);
-  assert.equal(secFactory.length, 1);
-  assert.match(flattenText(secFactory[0]), /Factory work 3/);
+  assert.equal(secFactoryWorking.length, 1);
+  assert.match(flattenText(secFactoryWorking[0]), /Factory working 1/);
+  assert.equal(secFactoryIdle.length, 1);
+  assert.match(flattenText(secFactoryIdle[0]), /Factory idle 2/);
   assert.equal(secIdle.length, 0);
+  assert.equal(summaryNode.length, 1);
+  assert.match(flattenText(summaryNode[0]), /2 working · 5 online · 2 hosts/);
 
-  // Order must place personal Done (t99) -> personal Working (t98) -> Factory work (t4v working, bay-claw/t7 done, t4w idle)
+  // Order must place personal Done (t99) -> personal Working (t98) -> Factory working (t4v) -> Factory idle (bay-claw/t7 done, t4w idle)
   assert.deepEqual(sink.agentOrders.at(-1), ["t99", "t98", "t4v", "bay-claw/t7", "t4w"]);
+
+  const rawAgents = globalThis.__modTest.herdr.agents();
+  const s = summarizeAgents(rawAgents, termMap);
+  assert.deepEqual(s, {
+    online: 5,
+    working: 2,
+    blocked: 0,
+    factory: 3,
+    factoryWorking: 1,
+    personal: 2,
+    personalWorking: 1,
+    hosts: 2,
+  });
 });
 
 test("agents-plus grouped view renders Factory pill instead of done dot for factory agents", () => {
@@ -391,7 +411,7 @@ test("agents-plus lists separate factory-decisions session in Needs you when ale
   const clearView = new AgentsPlus();
   clearView.init({}, clearEnv.cx);
   const clearText = flattenText(clearView.render(clearEnv.cx)[ELEMENT]);
-  assert.match(clearText, /Factory work/);
+  assert.match(clearText, /Factory idle/);
   assert.match(clearText, /factory-decisions/);
   assert.match(clearText, /✓ clear/);
 });
@@ -423,8 +443,8 @@ test("agents-plus puts physical permission factory panes in Needs permission abo
   const view = new AgentsPlus();
   view.init({}, cx);
   const tree = view.render(cx)[ELEMENT];
-  const secPerm = findNodes(tree, (n) => n.id === "sec-6");
-  const secNeedsYou = findNodes(tree, (n) => n.id === "sec-5");
+  const secPerm = findNodes(tree, (n) => n.id === "sec-7");
+  const secNeedsYou = findNodes(tree, (n) => n.id === "sec-6");
   assert.equal(secPerm.length, 1);
   assert.match(flattenText(secPerm[0]), /Needs permission 1/);
   assert.equal(secNeedsYou.length, 1);
@@ -490,7 +510,7 @@ test("agents-plus lists separate factory-deployments session in Needs you on fai
   const warnView = new AgentsPlus();
   warnView.init({}, warnEnv.cx);
   const warnText = flattenText(warnView.render(warnEnv.cx)[ELEMENT]);
-  assert.match(warnText, /Factory work/);
+  assert.match(warnText, /Factory idle/);
   assert.match(warnText, /factory-deployments/);
   assert.match(warnText, /◌2 APPROVE/);
 });

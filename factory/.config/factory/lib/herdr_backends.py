@@ -600,6 +600,10 @@ class HerdrBackend(ABC):
     def is_inside_herdr(self) -> bool:
         ...
 
+    def can_read_agents(self) -> bool:
+        """Return True if this backend can reach a local Herdr server to list agents."""
+        return self.is_inside_herdr()
+
     @abstractmethod
     def workspace_list(self) -> list[dict[str, Any]]:
         ...
@@ -804,6 +808,9 @@ class HerdrTuiBackend(HerdrBackend):
 
     def is_inside_herdr(self) -> bool:
         return os.environ.get("HERDR_ENV") == "1"
+
+    def can_read_agents(self) -> bool:
+        return self.is_inside_herdr() or bool(find_tui_socket(socket_path=self.socket_path))
 
     def workspace_list(self) -> list[dict[str, Any]]:
         result = unwrap_result(self._run(["workspace", "list"]))
@@ -1553,6 +1560,9 @@ class HerdrAppBackend(HerdrBackend):
         if os.environ.get("HC_TERMINAL_ID", "").strip():
             return True
         return os.environ.get("FACTORY_HERDR_ATTACH", "").strip() == "1"
+
+    def can_read_agents(self) -> bool:
+        return self.is_inside_herdr() or _probe_herdr_app(self.app_binary) or _probe_hc(self.hc_binary)
 
     def workspace_list(self) -> list[dict[str, Any]]:
         workspaces: list[dict[str, Any]] = []

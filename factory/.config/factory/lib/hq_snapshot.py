@@ -38,9 +38,11 @@ from .fleet import (
     FleetConfig,
     RemoteHostSnapshot,
     _normalize_closed_map,
+    enrich_fleet_agents,
     merge_beads_snapshots,
     resolve_fleet_max_lanes,
     split_machine_key,
+    summarize_fleet_agents,
 )
 from .kube_watch import KubeWatchConfig
 from .ledger import (
@@ -835,12 +837,14 @@ def _kpis(
     max_lanes: int,
     status_counts: Mapping[str, int],
     open_alerts: int,
+    agent_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     summary = (stats_report or {}).get("summary") or {}
     ts = (stats_report or {}).get("timeseries") or {}
     tok_buckets = ts.get("tokens_over_time") or []
     known_costs = [float(b["cost_usd"]) for b in tok_buckets if b.get("cost_usd") is not None]
     esc = summary.get("escalations") or {}
+    ag_sum = agent_summary or {}
     return {
         "active_lanes": active_lanes,
         "held_lanes": held_lanes,
@@ -860,6 +864,9 @@ def _kpis(
         "tokens_total": sum(int(b.get("total_tokens") or 0) for b in tok_buckets),
         "cost_usd": sum(known_costs) if known_costs else None,
         "failure_rate": ((stats_report or {}).get("failures") or {}).get("failure_rate"),
+        "agents_working": int(ag_sum.get("working") or 0),
+        "agents_online": int(ag_sum.get("online") or 0),
+        "agents_hosts_online": int(ag_sum.get("hosts_online") or 0),
     }
 
 
@@ -1029,6 +1036,7 @@ def build_hq_snapshot(
     decision_events: Sequence[EventRecord] | None = None,
     release_events: Sequence[EventRecord] | None = None,
     closed_lane_ids: Iterable[str] | None = None,
+    live_agents: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble a pure JSON-serializable snapshot of Dash, Beads, Stats, Lanes, Graphs, Releases and Skills."""
     ref_now = time.time() if now is None else now
@@ -1187,6 +1195,9 @@ def build_hq_snapshot(
     if isinstance(proactive_out, dict):
         proactive_out["permission_blocked"] = bool(proactive_permission)
 
+    enriched_agents = enrich_fleet_agents(live_agents or (), lanes)
+    agent_summary = summarize_fleet_agents(enriched_agents)
+
     return {
         "schema": SCHEMA_VERSION,
         "generated_at": ref_now,
@@ -1194,6 +1205,8 @@ def build_hq_snapshot(
         "max_lanes": max_lanes,
         "ceo": {"blocked": bool(ceo_blocked), "permission": bool(ceo_permission), "detail": ceo_detail or ""},
         "permission_blocks": open_perm_rows,
+        "agents": enriched_agents,
+        "agent_summary": agent_summary,
         "kpis": _kpis(
             stats_report,
             active_lanes=active_count,
@@ -1201,6 +1214,7 @@ def build_hq_snapshot(
             max_lanes=max_lanes,
             status_counts=status_counts,
             open_alerts=len(alerts),
+            agent_summary=agent_summary,
         ),
         "attention": [_jsonable(a) for a in attention],
         "decisions": decisions_rows,
@@ -1267,6 +1281,7 @@ def collect_hq_snapshot(
     | None = None,
     gates_fn: Callable[[], Mapping[str, bool]] | None = None,
     agents_fn: Callable[[], tuple[Mapping[str, str], bool, str]] | None = None,
+    live_agents_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
     fleet_snapshots_fn: Callable[[], Sequence[RemoteHostSnapshot]] | None = None,
     proactive_fn: Callable[[Sequence[RemoteHostSnapshot]], Mapping[str, Any] | None] | None = None,
     config_fn: Callable[[Sequence[RemoteHostSnapshot], Sequence[LaneRecord], Mapping[str, bool]], Mapping[str, Any] | None] | None = None,
@@ -1296,12 +1311,14 @@ def collect_hq_snapshot(
         async_tasks["fleet"] = lambda: list(fleet_snapshots_fn() or [])
     if agents_fn is not None:
         async_tasks["agents"] = agents_fn
+    if live_agents_fn is not None:
+        async_tasks["live_agents"] = lambda: list(live_agents_fn() or [])
     if wiki_hub_fn is not None:
         async_tasks["wiki_hub"] = wiki_hub_fn
 
     async_results: dict[str, Any] = {}
     if len(async_tasks) > 1:
-        with ThreadPoolExecutor(max_workers=min(4, len(async_tasks))) as pool:
+        with ThreadPoolExecutor(max_workers=min(5, len(async_tasks))) as pool:
             futs = {name: pool.submit(_try, name, fn, None) for name, fn in async_tasks.items()}
             for name, fut in futs.items():
                 async_results[name] = fut.result()
@@ -1448,4 +1465,5 @@ def collect_hq_snapshot(
         decision_events=decision_events,
         release_events=release_events,
         closed_lane_ids=closed_lane_ids,
+        live_agents=async_results.get("live_agents") if isinstance(async_results.get("live_agents"), list) else None,
     )

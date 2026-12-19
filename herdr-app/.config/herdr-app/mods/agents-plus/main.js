@@ -67,14 +67,67 @@ const PERM_COLOR = "#fab387";
 export function displayStatus(rawStatus, isFactory, isPermission = false) {
   if (!isFactory) return rawStatus;
   if (rawStatus === "blocked" || rawStatus === "error") return isPermission ? "permission" : "blocked";
-  if (rawStatus === "working" || rawStatus === "done" || rawStatus === "idle") return "factory";
+  if (rawStatus === "working") return "factory_working";
+  if (rawStatus === "done" || rawStatus === "idle") return "factory_idle";
   return rawStatus;
 }
 
 function statusTone(t, st) {
   if (st === "permission") return PERM_COLOR;
-  if (st === "factory") return t.ansi6 ?? "#94e2d5";
+  if (st === "factory_working" || st === "factory") return t.ansi6 ?? "#94e2d5";
+  if (st === "factory_idle") return t.dim;
   return t[st] ?? t.dim;
+}
+
+export function summarizeAgents(rawAgents, termMap = new Map()) {
+  const seen = new Set();
+  const hosts = new Set();
+  let working = 0;
+  let blocked = 0;
+  let factory = 0;
+  let factoryWorking = 0;
+  let personal = 0;
+  let personalWorking = 0;
+  const record = (addr, rawStatus, isFactory) => {
+    if (!addr || seen.has(addr)) return;
+    seen.add(addr);
+    hosts.add(addr.includes("/") ? addr.split("/", 1)[0] : "local");
+    const st = String(rawStatus ?? "").toLowerCase();
+    const isWork = st === "working";
+    const isBlk = st === "blocked" || st === "error";
+    if (isWork) working += 1;
+    if (isBlk) blocked += 1;
+    if (isFactory) {
+      factory += 1;
+      if (isWork) factoryWorking += 1;
+    } else {
+      personal += 1;
+      if (isWork) personalWorking += 1;
+    }
+  };
+  for (const a of rawAgents ?? []) {
+    if (!a || a.isFactoryConsole) continue;
+    const isFac = Boolean(a.isFactory ?? isFactoryTerminal(a.address, termMap, a.space_name, a.pane_name));
+    record(a.address, a.status, isFac);
+  }
+  const vals = termMap instanceof Map ? termMap.values() : [];
+  for (const k of vals) {
+    if (!k || !k.parent || k.state !== "live") continue;
+    const st = String(k.status ?? "").toLowerCase();
+    if (!["working", "idle", "done", "blocked", "error"].includes(st)) continue;
+    const isFac = isFactoryTerminal(k.address, termMap, null, k.name);
+    record(k.address, st, isFac);
+  }
+  return {
+    online: seen.size,
+    working,
+    blocked,
+    factory,
+    factoryWorking,
+    personal,
+    personalWorking,
+    hosts: hosts.size,
+  };
 }
 
 function leadPanes(all) {
@@ -95,15 +148,15 @@ function title(tab, l) {
   return (tab.name === prog || !tab.named) && telling ? live : tab.name;
 }
 
-const RANK = { permission: 6, blocked: 5, done: 4, working: 3, factory: 2, idle: 1 };
+const RANK = { permission: 7, blocked: 6, done: 5, working: 4, factory_working: 3, factory_idle: 2, idle: 1 };
 const SUB_RANK = { working: 3, done: 2, idle: 1 };
 const SORTS = [
   { id: "priority", label: "Priority", icon: "clock" },
   { id: "grouped", label: "Grouped by space", icon: "layers" },
 ];
 const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
-const SECTION = { 6: "Needs permission", 5: "Needs you", 4: "Done", 3: "Working", 2: "Factory work", 1: "Idle" };
-const SECTION_STATUS = { 6: "permission", 5: "blocked", 4: "done", 3: "working", 2: "factory" };
+const SECTION = { 7: "Needs permission", 6: "Needs you", 5: "Done", 4: "Working", 3: "Factory working", 2: "Factory idle", 1: "Idle" };
+const SECTION_STATUS = { 7: "permission", 6: "blocked", 5: "done", 4: "working", 3: "factory_working", 2: "factory_idle" };
 
 const kidStatus = (k, listedEff, termMap) => {
   if (listedEff.has(k.address)) return listedEff.get(k.address);
@@ -257,13 +310,13 @@ export default class AgentsPlus extends View {
     if (eff === "blocked" && a.isFactoryConsole && !compact) return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child(a.consoleBadge || "ALERT");
     if (eff === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
     if (eff === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child(a.consoleBadge || "Needs you");
-    if (eff === "factory") {
+    if (eff === "factory_working" || eff === "factory_idle" || eff === "factory") {
       if (a.isFactoryConsole) {
-        if (compact) return div().size(7).mx(3).flex_none().rounded(4).bg(a.consoleWarn ? (t.ansi3 ?? "#f9e2af") : color);
-        const pillColor = a.consoleWarn ? (t.ansi3 ?? "#f9e2af") : color;
-        return div().flex_none().px(6).h(18).rounded(5).bg(pillColor + "20").text_size(10.5).font_medium().text_color(pillColor).flex().items_center().child(a.consoleBadge || "CLI");
+        const conColor = a.consoleWarn ? (t.ansi3 ?? "#f9e2af") : (t.ansi6 ?? "#94e2d5");
+        if (compact) return div().size(7).mx(3).flex_none().rounded(4).bg(conColor);
+        return div().flex_none().px(6).h(18).rounded(5).bg(conColor + "20").text_size(10.5).font_medium().text_color(conColor).flex().items_center().child(a.consoleBadge || "CLI");
       }
-      if (a.status === "working") {
+      if (eff === "factory_working" || a.status === "working") {
         const spin = svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
         if (compact) return spin;
         return h_flex().flex_none().px(6).h(18).rounded(5).gap(4).bg(color + "20").text_size(10.5).font_medium().text_color(color).items_center()
@@ -271,10 +324,10 @@ export default class AgentsPlus extends View {
           .child("Factory");
       }
       if (!compact) {
-        return div().flex_none().px(6).h(18).rounded(5).bg(color + "20").text_size(10.5).font_medium().text_color(color).flex().items_center().child("Factory");
+        return div().flex_none().px(6).h(18).rounded(5).bg((t.dim) + "20").text_size(10.5).font_medium().text_color(t.dim).flex().items_center().child("Factory");
       }
-      if (a.status === "done") return div().size(7).mx(3).flex_none().rounded(4).bg(color);
-      return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(color);
+      if (a.status === "done") return div().size(7).mx(3).flex_none().rounded(4).bg(t.dim);
+      return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.dim);
     }
     if (eff === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
     return div().size(7).mx(3).flex_none().rounded(4).bg(eff === "done" ? color : t.dim + "00");
@@ -324,7 +377,7 @@ export default class AgentsPlus extends View {
         pane_name: spec.paneName,
         title: spec.title,
         status: isAlert ? "blocked" : "idle",
-        effectiveStatus: isAlert ? "blocked" : "factory",
+        effectiveStatus: isAlert ? "blocked" : "factory_idle",
         focused: Boolean(sp.active || conPane?.focused),
         pinned: false,
         seq: 0,
@@ -339,6 +392,11 @@ export default class AgentsPlus extends View {
       });
     }
     this.listedEff = new Map(list.map((a) => [a.address, a.effectiveStatus]));
+    const summary = summarizeAgents(list, this.termMap);
+    const summaryText = summary.online
+      ? `${summary.working} working · ${summary.online} online · ${summary.hosts} ${summary.hosts === 1 ? "host" : "hosts"}`
+      : "0 online";
+    const summaryTip = `Factory ${summary.factoryWorking}/${summary.factory} · Personal ${summary.personalWorking}/${summary.personal}${summary.blocked ? ` · ${summary.blocked} blocked` : ""}`;
     this.migratePins(all);
     const shown = focused()?.agent;
     const now = Date.now();
@@ -429,7 +487,7 @@ export default class AgentsPlus extends View {
           .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
       }
       const when = this.since(a);
-      const mutedRow = (a.effectiveStatus === "idle" || (a.effectiveStatus === "factory" && a.status === "idle")) && !a.focused;
+      const mutedRow = (a.effectiveStatus === "idle" || (a.effectiveStatus === "factory_idle" && a.status === "idle")) && !a.focused;
       const isPinned = a.pinned;
       const pin = div()
         .id(`pin-${a.address}`)
@@ -553,7 +611,7 @@ export default class AgentsPlus extends View {
         .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(g.members.length))))
         .child(div().flex_1())
         .when(!open, (el) => el
-          .when(!byPriority && top && top !== "idle", (el) => el.child(this.status(t, { status: top === "factory" ? topRaw : top, effectiveStatus: top }, true)))
+          .when(!byPriority && top && top !== "idle", (el) => el.child(this.status(t, { status: top === "factory_idle" || top === "factory_working" ? topRaw : top, effectiveStatus: top }, true)))
           .child(svg("mods/workspace-chrome/chevron-right.svg").size(11).flex_none().text_color(t.dim)));
     };
     const rows = collapsed
@@ -569,24 +627,38 @@ export default class AgentsPlus extends View {
       .text_size(13)
       .when(!collapsed, (el) =>
         el.child(
-          h_flex()
-            .px(16)
-            .h(41)
-            .pt(14)
-            .pb(5)
+          v_flex()
             .flex_none()
-            .items_center()
-            .justify_between()
-            .child(div().text_size(11.5).font_medium().text_color(t.dim).child("Agents"))
+            .px(16)
+            .pt(14)
+            .pb(6)
+            .gap(3)
+            .child(
+              h_flex()
+                .h(22)
+                .items_center()
+                .justify_between()
+                .child(div().text_size(11.5).font_medium().text_color(t.dim).child("Agents"))
+                .child(
+                  div()
+                    .id("ag-sort")
+                    .text_size(11)
+                    .text_color(t.dim)
+                    .hover((s) => s.text_color(t.foreground))
+                    .on_click(() => openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
+                    .tooltip(`Sort agents: ${sort.label}`)
+                    .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(14)),
+                ),
+            )
             .child(
               div()
-                .id("ag-sort")
-                .text_size(11)
-                .text_color(t.dim)
-                .hover((s) => s.text_color(t.foreground))
-                .on_click(() => openOverlay({ mod: "agents-plus", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
-                .tooltip(`Sort agents: ${sort.label}`)
-                .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(14)),
+                .id("ag-summary")
+                .min_w(0)
+                .truncate()
+                .text_size(10.5)
+                .text_color(summary.blocked ? t.blocked : summary.working ? t.working : t.dim)
+                .tooltip(summaryTip)
+                .child(summaryText),
             ),
         ),
       )

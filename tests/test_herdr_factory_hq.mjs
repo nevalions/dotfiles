@@ -13,7 +13,7 @@ const STUBS = {
     "export const Input = { new: () => globalThis.__hq.el('input') };",
   ].join("\n"),
   herdr: [
-    "exec", "home", "props", "theme", "run", "spaces", "panes", "agents", "checking", "window", "nextCommand", "notify",
+    "exec", "home", "props", "theme", "run", "spaces", "panes", "agents", "terminals", "checking", "window", "nextCommand", "notify",
   ].map((n) => `export const ${n} = (...a) => globalThis.__hq.herdr.${n}(...a);`).join("\n"),
 };
 
@@ -102,6 +102,7 @@ function harness(snapshot, overrides = {}) {
       spaces: () => overrides.spaces ?? [],
       panes: () => overrides.panes ?? [],
       agents: () => overrides.agents ?? [],
+      terminals: () => overrides.terminals ?? [],
       checking: () => Boolean(overrides.checking),
       window: () => ({ visible: true }),
       nextCommand: () => Promise.reject(new Error("harness: no commands")),
@@ -179,7 +180,7 @@ const SNAPSHOT = {
   errors: {},
 };
 
-const TABS = ["dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config"];
+const TABS = ["dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config", "agents"];
 const snapshotFile = process.env.HQ_SNAPSHOT;
 const snapshots = { synthetic: SNAPSHOT, ...(snapshotFile ? { live: JSON.parse(readFileSync(snapshotFile, "utf8")) } : {}), empty: { schema: 1 } };
 const { default: FactoryHq } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
@@ -221,7 +222,7 @@ for (const [name, snap] of Object.entries(snapshots)) {
   });
 }
 
-const PAGE_TITLES = { dash: "Dash", beads: "Beads", stats: "Stats", lanes: "Lanes", graphs: "Graphs", releases: "Releases", skills: "Skills", decisions: "Decisions", repos: "Repos", config: "Config" };
+const PAGE_TITLES = { dash: "Dash", beads: "Beads", stats: "Stats", lanes: "Lanes", graphs: "Graphs", releases: "Releases", skills: "Skills", decisions: "Decisions", repos: "Repos", config: "Config", agents: "Agents" };
 
 test("every tab renders a page header with its title and consistent empty states, with and without data", async () => {
   const { palette } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
@@ -253,6 +254,88 @@ test("dash shows attention, KPIs and the blocked CEO", async () => {
   const out = text(view.render(cx)[ELEMENT]);
   for (const needle of ["CEO blocked", "Human alert", "3 need you", "Pipeline", "Next up", "Ready work", "plan→impl", "1/4".replace("1/4", "2/4")]) assert.ok(out.includes(needle), `missing ${needle}`);
   assert.ok(!out.includes("Busy work"), "in-progress bead is not in Next up");
+});
+
+test("agents tab, dash online agents card, key 'a', filtering, and local/remote focus work", async () => {
+  const snapWithAgents = {
+    ...SNAPSHOT,
+    agents: [
+      { address: "t1", local_address: "t1", machine: "local", pane_id: "p1", name: "build-demo-1", role: "build-demo-1", kind: "agy", status: "working", status_kind: "", origin: "factory", lane_id: "demo-1", repo_name: "demo", stage: "implement", space: "demo-1", cwd: "/w/demo-1", parent: "" },
+      { address: "archlinux/t7", local_address: "t7", machine: "archlinux", pane_id: "t7", name: "claude", role: "", kind: "claude", status: "idle", status_kind: "", origin: "personal", lane_id: "", repo_name: "", stage: "", space: "notes", cwd: "/home/linroot/notes", parent: "" },
+    ],
+    agent_summary: { online: 2, working: 1, blocked: 0, permission: 0, idle: 1, done: 0, factory: 1, factory_working: 1, personal: 1, personal_working: 0, hosts_online: 2 },
+  };
+  const { view, cx, sink } = await boot(snapWithAgents, {
+    panes: [{ pane: "p1", tab: "tb1", terminal: "t1" }],
+    agents: [{ address: "t1", pane: "p1", status: "working", space_name: "demo-1", pane_name: "build-demo-1" }],
+  });
+  const dashText = text(view.render(cx)[ELEMENT]);
+  assert.ok(dashText.includes("Online Agents"), "dash shows Online Agents panel");
+  assert.ok(dashText.includes("1 working"), "dash KPI shows working count");
+
+  view.onKey({ key: "a" }, cx);
+  assert.equal(view.tab, "agents");
+  const agText = text(view.render(cx)[ELEMENT]);
+  assert.ok(agText.includes("build-demo-1"));
+  assert.ok(agText.includes("claude"));
+  assert.ok(agText.includes("archlinux"));
+
+  view.agentsFilter = "working";
+  const fltText = text(view.render(cx)[ELEMENT]);
+  assert.ok(fltText.includes("build-demo-1"));
+  assert.ok(!fltText.includes("claude"));
+
+  view.focusAgent(snapWithAgents.agents[0]);
+  assert.deepEqual(sink.runs.at(-1), { name: "pane.focus", args: { pane: "p1" } });
+
+  view.focusAgent(snapWithAgents.agents[1]);
+  assert.deepEqual(sink.runs.at(-1), { name: "agent.focus", args: { terminal: "archlinux/t7" } });
+});
+
+test("focusAgent never focuses colliding local panes/agents for remote hosts", async () => {
+  const remoteUnlisted = {
+    address: "archlinux/t7",
+    local_address: "t7",
+    machine: "archlinux",
+    pane_id: "t7",
+    name: "claude",
+    role: "",
+    kind: "claude",
+    status: "working",
+    status_kind: "",
+    origin: "personal",
+    space: "notes",
+    cwd: "/home/linroot/notes",
+    parent: "",
+  };
+  const remoteColonPane = { ...remoteUnlisted, pane_id: "archlinux:p7" };
+  const remoteInferredMach = { ...remoteUnlisted, machine: "", pane_id: "t7" };
+  const localAndRemote = await boot(SNAPSHOT, {
+    panes: [
+      { pane: "p7", tab: "tb7", terminal: "t7" },
+      { pane: "archlinux/p7", tab: "archlinux/tb7", terminal: "archlinux/t7" },
+    ],
+    agents: [
+      { address: "t7", pane: "p7", status: "idle", space_name: "local-notes", pane_name: "local-claude" },
+      { address: "archlinux/t7", pane: "archlinux/p7", status: "working", space_name: "notes", pane_name: "claude" },
+    ],
+  });
+  localAndRemote.view.focusAgent(remoteColonPane);
+  assert.deepEqual(localAndRemote.sink.runs.at(-1), { name: "pane.focus", args: { pane: "archlinux/p7" } });
+
+  const localOnly = await boot(SNAPSHOT, {
+    panes: [{ pane: "p7", tab: "tb7", terminal: "t7" }],
+    agents: [{ address: "t7", pane: "p7", status: "idle", space_name: "local-notes", pane_name: "local-claude" }],
+  });
+  localOnly.view.focusAgent(remoteUnlisted);
+  assert.deepEqual(localOnly.sink.runs.at(-1), { name: "agent.focus", args: { terminal: "archlinux/t7" } });
+  localOnly.view.focusAgent(remoteColonPane);
+  assert.deepEqual(localOnly.sink.runs.at(-1), { name: "agent.focus", args: { terminal: "archlinux/t7" } });
+  localOnly.view.focusAgent(remoteInferredMach);
+  assert.deepEqual(localOnly.sink.runs.at(-1), { name: "agent.focus", args: { terminal: "archlinux/t7" } });
+  const runsBeforeMalformed = localOnly.sink.runs.length;
+  localOnly.view.focusAgent({ ...remoteUnlisted, address: "t7", pane_id: "p7" });
+  assert.equal(localOnly.sink.runs.length, runsBeforeMalformed);
 });
 
 test("destructive actions need a second click and call factory-ctl", async () => {

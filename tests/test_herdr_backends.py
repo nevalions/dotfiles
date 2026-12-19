@@ -222,6 +222,32 @@ class TestHerdrAppBackend(unittest.TestCase):
         with mock.patch.dict(os.environ, env_without, clear=True):
             self.assertFalse(self.backend.is_inside_herdr())
 
+    def test_can_read_agents_probes_without_changing_is_inside_herdr(self) -> None:
+        env_without = {k: v for k, v in os.environ.items() if k not in ("HC_TERMINAL_ID", "FACTORY_HERDR_ATTACH")}
+        with mock.patch.dict(os.environ, env_without, clear=True):
+            self.assertFalse(self.backend.is_inside_herdr())
+            with mock.patch.object(herdr_backends, "_probe_herdr_app", return_value=True), mock.patch.object(
+                herdr_backends, "_probe_hc", return_value=False
+            ):
+                self.assertTrue(self.backend.can_read_agents())
+            with mock.patch.object(herdr_backends, "_probe_herdr_app", return_value=False), mock.patch.object(
+                herdr_backends, "_probe_hc", return_value=True
+            ):
+                self.assertTrue(self.backend.can_read_agents())
+            with mock.patch.object(herdr_backends, "_probe_herdr_app", return_value=False), mock.patch.object(
+                herdr_backends, "_probe_hc", return_value=False
+            ):
+                self.assertFalse(self.backend.can_read_agents())
+            self.assertFalse(self.backend.is_inside_herdr())
+
+        tui = herdr_backends.HerdrTuiBackend(socket_path=str(self.metadata_path))
+        with mock.patch.dict(os.environ, {"HERDR_ENV": "0"}, clear=True):
+            self.assertFalse(tui.is_inside_herdr())
+            with mock.patch.object(herdr_backends, "find_tui_socket", return_value=Path("/tmp/fake.sock")):
+                self.assertTrue(tui.can_read_agents())
+            with mock.patch.object(herdr_backends, "find_tui_socket", return_value=None):
+                self.assertFalse(tui.can_read_agents())
+
     def test_workspace_list_flattens_spaces(self) -> None:
         with mock.patch.object(herdr_backends, "run_cli", return_value={"spaces": _sample_spaces()}) as run_mock:
             workspaces = self.backend.workspace_list()

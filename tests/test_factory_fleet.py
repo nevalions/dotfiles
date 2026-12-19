@@ -52,6 +52,8 @@ from lib.fleet import (  # noqa: E402
     compute_beads_drift_report,
     deserialize_remote_snapshot,
     discover_hc_machines,
+    enrich_fleet_agents,
+    format_agent_summary_line,
     format_fleet_agents_text,
     format_fleet_status_text,
     list_fleet_agents,
@@ -62,6 +64,7 @@ from lib.fleet import (  # noqa: E402
     resolve_hc_binary,
     resolve_max_lanes,
     save_fleet_config,
+    summarize_fleet_agents,
     sync_fleet_beads,
     sync_master_fleet_config,
 )
@@ -714,6 +717,135 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
         text = format_fleet_agents_text(agents)
         self.assertIn("archlinux/t7", text)
         self.assertIn("build-1", text)
+        self.assertIn("Agents: 1 working · 2 online · 2 hosts (factory 1/2, personal 0/0)", text)
+
+        local_only = list_fleet_agents(local_only=True, run_fn=lambda _argv, _t: fake_ls)
+        self.assertEqual([a["address"] for a in local_only], ["t1"])
+
+    def test_list_fleet_agents_filters_finished_classifies_origin_and_falls_back(self) -> None:
+        fake_ls = {
+            "terminals": [
+                {"address": "t1", "name": "build-demo-1", "state": "live", "labels": {"factory.agent": "build-demo-1", "factory.kind": "agy"}, "status": {"state": "blocked", "kind": "permission"}, "cwd": "/tmp/demo", "parent": "t0"},
+                {"address": "t2", "name": "claude-dev", "state": "live", "agent": "claude", "labels": {}, "status": {"state": "working"}, "where": "dotfiles / 1", "cwd": "/home/linroot/dotfiles"},
+                {"address": "t3", "name": "dead-agent", "state": "finished", "agent": "agy", "labels": {}, "status": {"state": "done"}, "cwd": "/tmp"},
+                {"address": "t4", "name": "exited-agent", "state": "exited", "agent": "codex", "labels": {}, "status": {"state": "idle"}, "cwd": "/tmp"},
+            ]
+        }
+        agents = list_fleet_agents(run_fn=lambda _argv, _t: fake_ls)
+        self.assertEqual([a["address"] for a in agents], ["t1", "t2"])
+        by_addr = {a["address"]: a for a in agents}
+        self.assertEqual(by_addr["t1"]["origin"], "factory")
+        self.assertEqual(by_addr["t1"]["status_kind"], "permission")
+        self.assertEqual(by_addr["t1"]["parent"], "t0")
+        self.assertEqual(by_addr["t2"]["origin"], "personal")
+
+        lane = LaneRecord(
+            lane_id="demo-1",
+            issue_id="d1",
+            repo_root="/tmp/demo",
+            repo_name="demo",
+            worktree_path="/tmp/wt-d1",
+            branch="factory/demo-1",
+            base_branch="main",
+            base_sha="abc",
+            delivery_mode="deliver",
+            delivery_style="local_squash_no_ci",
+            lane_count=2,
+            builder_model="agy",
+            workspace_id="sp1",
+            orch_pane=None,
+            brain_pane=None,
+            build_pane="t1",
+            pi_run_id=None,
+            stage="implement",
+            status="RUNNING",
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha=None,
+            last_ceo_wake_key=None,
+            last_ceo_wake_at=None,
+            ceo_wake_retries=0,
+            ceo_wake_pending=0,
+            blocker_summary=None,
+            created_at=1.0,
+            updated_at=2.0,
+            completed_at=None,
+        )
+        enriched = enrich_fleet_agents(agents, [lane])
+        self.assertEqual(enriched[0]["lane_id"], "demo-1")
+        self.assertEqual(enriched[0]["repo_name"], "demo")
+        self.assertEqual(enriched[0]["stage"], "implement")
+        self.assertEqual(enriched[1]["lane_id"], "")
+
+        summary = summarize_fleet_agents(enriched)
+        self.assertEqual(summary["online"], 2)
+        self.assertEqual(summary["working"], 1)
+        self.assertEqual(summary["blocked"], 1)
+        self.assertEqual(summary["permission"], 1)
+        self.assertEqual(summary["factory"], 1)
+        self.assertEqual(summary["personal"], 1)
+        self.assertEqual(summary["personal_working"], 1)
+        self.assertEqual(summary["hosts_online"], 1)
+        self.assertIn("1 blocked", format_agent_summary_line(summary))
+
+        self.assertEqual(format_fleet_agents_text([]), "(no live agents found)")
+        filtered_empty = format_fleet_agents_text([], summary=summary)
+        self.assertIn("Agents: 1 working · 2 online", filtered_empty)
+        self.assertIn("(no matching agents)", filtered_empty)
+
+        def _raise(_argv: list[str], _t: float | None) -> dict:
+            raise OSError("hc missing")
+
+        fb = list_fleet_agents(
+            run_fn=_raise,
+            local_fallback_fn=lambda: [
+                {"pane_id": "p9", "name": "agy", "agent_kind": "agy", "agent_status": "working", "workspace": "dotfiles", "cwd": "/home/linroot/dotfiles"}
+            ],
+        )
+        self.assertEqual(len(fb), 1)
+        self.assertEqual(fb[0]["machine"], "local")
+        self.assertEqual(fb[0]["address"], "p9")
+        self.assertEqual(fb[0]["status"], "working")
+
+    def test_cli_agents_and_fleet_agents_and_status_summary(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        ctl_mod = _load_factory_ctl_module()
+        fake_agents = [
+            {"address": "t1", "local_address": "t1", "machine": "local", "pane_id": "t1", "name": "ceo", "role": "ceo", "kind": "agy", "status": "idle", "status_kind": "", "origin": "factory", "space": "factory-hq", "cwd": "/home/linroot", "parent": ""},
+            {"address": "archlinux/t7", "local_address": "t7", "machine": "archlinux", "pane_id": "t7", "name": "build-1", "role": "build-1", "kind": "agy", "status": "working", "status_kind": "", "origin": "factory", "space": "sp9", "cwd": "/home/linroot/dotfiles", "parent": ""},
+            {"address": "t2", "local_address": "t2", "machine": "local", "pane_id": "t2", "name": "claude", "role": "", "kind": "claude", "status": "working", "status_kind": "", "origin": "personal", "space": "notes", "cwd": "/home/linroot/notes", "parent": ""},
+        ]
+        db_path = self.tmp_path / "agents-cli.db"
+        with mock.patch.object(ctl_mod, "list_fleet_agents", return_value=fake_agents):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ctl_mod.main(["--db", str(db_path), "agents", "--working", "--origin", "factory", "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["summary"]["online"], 3)
+            self.assertEqual(payload["summary"]["working"], 2)
+            self.assertEqual([a["address"] for a in payload["agents"]], ["archlinux/t7"])
+
+            buf_fl = io.StringIO()
+            with redirect_stdout(buf_fl):
+                rc = ctl_mod.main(["fleet", "agents", "--json"])
+            self.assertEqual(rc, 0)
+            fl_payload = json.loads(buf_fl.getvalue())
+            self.assertEqual(fl_payload["summary"]["online"], 3)
+            self.assertEqual(fl_payload["summary"]["hosts_online"], 2)
+
+            buf_st = io.StringIO()
+            with redirect_stdout(buf_st):
+                rc = ctl_mod.main(["--db", str(db_path), "status", "--local", "--json"])
+            self.assertEqual(rc, 0)
+            st_payload = json.loads(buf_st.getvalue())
+            self.assertEqual(st_payload["agent_summary"]["working"], 2)
+            self.assertEqual(len(st_payload["agents"]), 3)
 
     def test_proactive_cli_init_pause_resume_and_spawn_new_flag(self) -> None:
         ctl_mod = _load_factory_ctl_module()

@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -1880,89 +1881,388 @@ def relay_wiki_delta_to_master(
         return False, str(exc)
 
 
+_FACTORY_AGENT_NAME_RE = re.compile(r"^(?:brain|build|orch)-|^(?:ceo|proactive)$", re.IGNORECASE)
+_FACTORY_SPACE_NAMES = frozenset(
+    {"factory-hq", "factory-proactive", "factory-worker", "factory-decisions", "factory-deployments"}
+)
+_NON_LIVE_TERMINAL_STATES = frozenset({"finished", "exited", "dead"})
+_SHELL_KINDS = frozenset({"", "shell", "zsh", "bash", "sh", "fish"})
+
+
+def _is_factory_agent_record(
+    *,
+    role: str,
+    labels: Mapping[str, Any],
+    name: str,
+    space: str,
+) -> bool:
+    if role:
+        return True
+    if labels.get("factory.agent") or labels.get("factory.pipeline"):
+        return True
+    if name and _FACTORY_AGENT_NAME_RE.match(name):
+        return True
+    base_space = space.split(" / ", 1)[0].strip().lower() if space else ""
+    if base_space in _FACTORY_SPACE_NAMES:
+        return True
+    return False
+
+
+def _normalize_agent_record(
+    item: Mapping[str, Any],
+    *,
+    include_shells: bool = False,
+    local_only: bool = False,
+    from_local_fallback: bool = False,
+) -> dict[str, Any] | None:
+    top_state = str(item.get("state") or "").strip().lower()
+    if top_state in _NON_LIVE_TERMINAL_STATES:
+        return None
+    pane_id = str(item.get("pane_id") or "").strip()
+    addr = str(item.get("address") or "").strip()
+    if not addr and from_local_fallback:
+        addr = pane_id
+    if not addr:
+        return None
+    if "/" in addr:
+        machine, local_addr = addr.split("/", 1)
+    else:
+        machine, local_addr = ("local", addr)
+    if local_only and machine != "local":
+        return None
+
+    labels = item.get("labels") if isinstance(item.get("labels"), dict) else {}
+    role = str(labels.get("factory.agent") or "").strip()
+    raw_kind = (
+        labels.get("factory.kind")
+        or item.get("agent")
+        or item.get("kind")
+        or item.get("agent_kind")
+        or ""
+    )
+    kind = str(raw_kind).strip()
+    where = str(item.get("where") or item.get("space") or item.get("workspace") or "").strip()
+    if not role and kind.lower() not in _SHELL_KINDS:
+        where_l = where.lower()
+        if where_l.startswith("factory-hq"):
+            role = "ceo"
+        elif where_l.startswith("factory-proactive"):
+            role = "proactive"
+    raw_status = item.get("status")
+    status_kind = ""
+    if isinstance(raw_status, dict):
+        status = str(raw_status.get("state") or "").strip()
+        status_kind = str(raw_status.get("kind") or "").strip()
+    else:
+        status = str(item.get("agent_status") or raw_status or "").strip()
+        status_kind = str(item.get("status_kind") or "").strip()
+    raw_name = str(item.get("name") or "").strip()
+    name = role or raw_name
+    if not include_shells and not (role or status or (kind and kind.lower() not in _SHELL_KINDS)):
+        return None
+    space = str(labels.get("herdr.space") or where)
+    origin = "factory" if _is_factory_agent_record(role=role, labels=labels, name=name or raw_name, space=space) else "personal"
+    return {
+        "address": addr,
+        "local_address": local_addr,
+        "machine": machine,
+        "pane_id": pane_id,
+        "name": name or local_addr,
+        "role": role,
+        "kind": kind or "shell",
+        "status": status or str(item.get("state") or "live"),
+        "status_kind": status_kind,
+        "origin": origin,
+        "space": space,
+        "cwd": str(item.get("cwd") or ""),
+        "parent": str(item.get("parent") or ""),
+    }
+
+
 def list_fleet_agents(
     *,
     hc_binary: str = "hc",
     include_shells: bool = False,
+    local_only: bool = False,
     run_fn: Callable[[list[str], float | None], Any] | None = None,
+    local_fallback_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """List live agents (and optionally all terminals) across local and connected `hc` machines."""
+    terminals: list[Any] | None = None
     try:
         if run_fn is not None:
             raw = run_fn([hc_binary, "ls", "--json"], 5.0)
         else:
             raw = run_cli([resolve_hc_binary(hc_binary), "ls", "--json"], timeout=5.0, parse_json=True)
+        raw_terms = raw.get("terminals") if isinstance(raw, dict) else None
+        if isinstance(raw_terms, list):
+            terminals = raw_terms
     except (HerdrError, OSError):
-        return []
+        terminals = None
 
-    terminals = raw.get("terminals") if isinstance(raw, dict) else None
-    if not isinstance(terminals, list):
+    from_fallback = False
+    if (terminals is None or not terminals) and local_fallback_fn is not None:
+        try:
+            fb_items = list(local_fallback_fn() or ())
+        except (HerdrError, OSError):
+            fb_items = []
+        if fb_items:
+            terminals = fb_items
+            from_fallback = True
+
+    if not terminals:
         return []
 
     out: list[dict[str, Any]] = []
-    _SHELL_KINDS = frozenset({"", "shell", "zsh", "bash", "sh", "fish"})
     for item in terminals:
-        if not isinstance(item, dict):
+        if not isinstance(item, Mapping):
             continue
-        addr = str(item.get("address") or "").strip()
-        if not addr:
-            continue
-        labels = item.get("labels") if isinstance(item.get("labels"), dict) else {}
-        role = str(labels.get("factory.agent") or "").strip()
-        kind = str(labels.get("factory.kind") or item.get("agent") or "").strip()
-        where = str(item.get("where") or "").strip()
-        if not role and kind.lower() not in _SHELL_KINDS:
-            where_l = where.lower()
-            if where_l.startswith("factory-hq"):
-                role = "ceo"
-            elif where_l.startswith("factory-proactive"):
-                role = "proactive"
-        raw_status = item.get("status")
-        status = (
-            str(raw_status.get("state") or "")
-            if isinstance(raw_status, dict)
-            else (str(raw_status) if raw_status else "")
+        rec = _normalize_agent_record(
+            item,
+            include_shells=include_shells,
+            local_only=local_only,
+            from_local_fallback=from_fallback,
         )
-        name = role or str(item.get("name") or "").strip()
-        if not include_shells and not (role or status or (kind and kind.lower() not in _SHELL_KINDS)):
-            continue
-        if "/" in addr:
-            machine, local_addr = addr.split("/", 1)
-        else:
-            machine, local_addr = ("local", addr)
-        out.append(
-            {
-                "address": addr,
-                "local_address": local_addr,
-                "machine": machine,
-                "name": name or local_addr,
-                "role": role,
-                "kind": kind or "shell",
-                "status": status or str(item.get("state") or "live"),
-                "space": str(labels.get("herdr.space") or where),
-                "cwd": str(item.get("cwd") or ""),
-            }
-        )
+        if rec is not None:
+            out.append(rec)
     out.sort(key=lambda a: ("" if a["machine"] == "local" else a["machine"], a["name"], a["address"]))
     return out
 
 
-def format_fleet_agents_text(agents: Sequence[Mapping[str, Any]]) -> str:
+def _strip_machine_for_match(value: str | None) -> tuple[str, str]:
+    raw = str(value or "").strip()
+    if not raw:
+        return ("", "")
+    if ":" in raw:
+        head, tail = raw.split(":", 1)
+        if head and tail and not tail.startswith("/"):
+            return (head, tail)
+    if "/" in raw:
+        head, tail = raw.split("/", 1)
+        if head and tail:
+            return (head, tail)
+    return ("", raw)
+
+
+def enrich_fleet_agents(
+    agents: Sequence[Mapping[str, Any]],
+    lanes: Sequence[LaneRecord],
+    *,
+    local_host: str | None = None,
+) -> list[dict[str, Any]]:
+    """Attach matching lane metadata (`lane_id`, `issue_id`, `repo_name`, `stage`, `lane_status`)."""
+    local_names = {"", "local"}
+    if local_host:
+        local_names.add(str(local_host).strip())
+
+    def _norm_host(machine: str) -> str:
+        m = str(machine or "").strip()
+        return "local" if m in local_names else m
+
+    by_role_name: dict[tuple[str, str], LaneRecord] = {}
+    by_pane: dict[tuple[str, str], LaneRecord] = {}
+    by_space: dict[tuple[str, str], LaneRecord] = {}
+    for ln in lanes:
+        m_key = _norm_host(ln.machine or "")
+        _, bare_lane_id = split_machine_key(ln.lane_id)
+        if bare_lane_id:
+            for prefix in ("orch", "brain", "build"):
+                by_role_name.setdefault((m_key, f"{prefix}-{bare_lane_id}".lower()), ln)
+            by_space.setdefault((m_key, bare_lane_id.lower()), ln)
+        for p_attr in (ln.orch_pane, ln.brain_pane, ln.build_pane):
+            if p_attr:
+                pm, bare_p = _strip_machine_for_match(p_attr)
+                if bare_p:
+                    by_pane.setdefault((_norm_host(pm or ln.machine or ""), bare_p), ln)
+        if ln.workspace_id:
+            wm, bare_ws = _strip_machine_for_match(ln.workspace_id)
+            if bare_ws:
+                by_space.setdefault((_norm_host(wm or ln.machine or ""), bare_ws.lower()), ln)
+
+    out: list[dict[str, Any]] = []
+    for ag in agents:
+        rec = dict(ag)
+        ag_host = _norm_host(str(rec.get("machine") or "local"))
+        matched: LaneRecord | None = None
+        for cand in (str(rec.get("role") or ""), str(rec.get("name") or "")):
+            c_low = cand.strip().lower()
+            if c_low and (ag_host, c_low) in by_role_name:
+                matched = by_role_name[(ag_host, c_low)]
+                break
+        if matched is None:
+            for p_cand in (str(rec.get("pane_id") or ""), str(rec.get("local_address") or ""), str(rec.get("address") or "")):
+                _, bare_p = _strip_machine_for_match(p_cand)
+                if bare_p and (ag_host, bare_p) in by_pane:
+                    matched = by_pane[(ag_host, bare_p)]
+                    break
+        if matched is None:
+            sp_raw = str(rec.get("space") or "").strip()
+            base_sp = sp_raw.split(" / ", 1)[0].strip().lower() if sp_raw else ""
+            if base_sp and (ag_host, base_sp) in by_space:
+                matched = by_space[(ag_host, base_sp)]
+        if matched is not None:
+            rec["lane_id"] = matched.lane_id
+            rec["issue_id"] = matched.issue_id
+            rec["repo_name"] = matched.repo_name
+            rec["stage"] = matched.stage
+            rec["lane_status"] = matched.status
+        else:
+            rec.setdefault("lane_id", "")
+            rec.setdefault("issue_id", "")
+            rec.setdefault("repo_name", "")
+            rec.setdefault("stage", "")
+            rec.setdefault("lane_status", "")
+        out.append(rec)
+    return out
+
+
+def _classify_agent_status(status: str, status_kind: str = "") -> tuple[str, bool]:
+    st_l = str(status or "").strip().lower()
+    sk_l = str(status_kind or "").strip().lower()
+    if st_l == "working":
+        return ("working", False)
+    if st_l in ("blocked", "error"):
+        return ("blocked", sk_l == "permission")
+    if st_l == "done":
+        return ("done", False)
+    return ("idle", False)
+
+
+def summarize_fleet_agents(agents: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute counts by status, origin, and host for live agent records."""
+    counts = {
+        "working": 0,
+        "blocked": 0,
+        "permission": 0,
+        "idle": 0,
+        "done": 0,
+    }
+    origin_counts = {"factory": 0, "personal": 0}
+    factory_working = 0
+    personal_working = 0
+    hosts_map: dict[str, dict[str, Any]] = {}
+
+    for ag in agents:
+        raw_status = str(ag.get("status") or "")
+        raw_sk = str(ag.get("status_kind") or "")
+        bucket, is_perm = _classify_agent_status(raw_status, raw_sk)
+        counts[bucket] += 1
+        if is_perm:
+            counts["permission"] += 1
+
+        origin = "factory" if str(ag.get("origin") or "").strip().lower() == "factory" else "personal"
+        origin_counts[origin] += 1
+        if bucket == "working":
+            if origin == "factory":
+                factory_working += 1
+            else:
+                personal_working += 1
+
+        machine = str(ag.get("machine") or "local").strip() or "local"
+        host_entry = hosts_map.get(machine)
+        if host_entry is None:
+            host_entry = {
+                "machine": machine,
+                "online": 0,
+                "working": 0,
+                "blocked": 0,
+                "permission": 0,
+                "idle": 0,
+                "done": 0,
+                "factory": 0,
+                "factory_working": 0,
+                "personal": 0,
+                "personal_working": 0,
+            }
+            hosts_map[machine] = host_entry
+        host_entry["online"] += 1
+        host_entry[bucket] += 1
+        if is_perm:
+            host_entry["permission"] += 1
+        host_entry[origin] += 1
+        if bucket == "working":
+            host_entry[f"{origin}_working"] += 1
+
+    by_host = sorted(
+        hosts_map.values(),
+        key=lambda h: ("" if h["machine"] == "local" else h["machine"],),
+    )
+    return {
+        "online": len(agents),
+        "working": counts["working"],
+        "blocked": counts["blocked"],
+        "permission": counts["permission"],
+        "idle": counts["idle"],
+        "done": counts["done"],
+        "factory": origin_counts["factory"],
+        "factory_working": factory_working,
+        "personal": origin_counts["personal"],
+        "personal_working": personal_working,
+        "hosts_online": len(by_host),
+        "by_status": {
+            "working": counts["working"],
+            "blocked": counts["blocked"],
+            "permission": counts["permission"],
+            "idle": counts["idle"],
+            "done": counts["done"],
+        },
+        "by_origin": {
+            "factory": origin_counts["factory"],
+            "personal": origin_counts["personal"],
+        },
+        "by_host": by_host,
+    }
+
+
+def format_agent_summary_line(summary: Mapping[str, Any]) -> str:
+    """Format a compact single-line summary of online and working agents."""
+    online = int(summary.get("online") or 0)
+    working = int(summary.get("working") or 0)
+    blocked = int(summary.get("blocked") or 0)
+    hosts = int(summary.get("hosts_online") or 0)
+    fac = int(summary.get("factory") or 0)
+    fac_w = int(summary.get("factory_working") or 0)
+    per = int(summary.get("personal") or 0)
+    per_w = int(summary.get("personal_working") or 0)
+    host_word = "host" if hosts == 1 else "hosts"
+    line = f"Agents: {working} working · {online} online · {hosts} {host_word} (factory {fac_w}/{fac}, personal {per_w}/{per})"
+    if blocked > 0:
+        line += f" · {blocked} blocked"
+    return line
+
+
+def format_fleet_agents_text(
+    agents: Sequence[Mapping[str, Any]],
+    *,
+    summary: Mapping[str, Any] | None = None,
+    empty_message: str = "(no live agents found)",
+) -> str:
     """Render a compact table of addressable agents across local and connected nodes."""
     if not agents:
-        return "(no live agents found)"
+        if summary is not None and int(summary.get("online") or 0) > 0:
+            return f"{format_agent_summary_line(summary)}\n(no matching agents)"
+        return empty_message
+    eff_summary = summary if summary is not None else summarize_fleet_agents(agents)
     rows = [
-        f"MACHINE          ADDRESS              NAME                   KIND        STATUS     CWD",
-        f"{'-' * 98}",
+        format_agent_summary_line(eff_summary),
+        "MACHINE          ORIGIN   ADDRESS              NAME                   KIND        STATUS     LANE/SPACE           CWD",
+        f"{'-' * 124}",
     ]
     for ag in agents:
+        lane_or_space = str(ag.get("lane_id") or "")
+        if lane_or_space and ag.get("stage"):
+            lane_or_space = f"{lane_or_space} ({ag.get('stage')})"
+        if not lane_or_space:
+            lane_or_space = str(ag.get("space") or "")
         rows.append(
             f"{str(ag.get('machine') or 'local')[:16]:<16} "
+            f"{str(ag.get('origin') or 'personal')[:8]:<8} "
             f"{str(ag.get('address') or '')[:20]:<20} "
             f"{str(ag.get('name') or '')[:22]:<22} "
             f"{str(ag.get('kind') or '')[:11]:<11} "
             f"{str(ag.get('status') or '')[:10]:<10} "
-            f"{str(ag.get('cwd') or '')[:32]}"
+            f"{lane_or_space[:20]:<20} "
+            f"{str(ag.get('cwd') or '')[:28]}"
         )
     return "\n".join(rows)
 

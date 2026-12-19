@@ -4,13 +4,14 @@
   "focusable": true,
   "overlay": { "kind": "dialog", "width": 0.9, "height": 0.88 },
   "palette": [
-    { "title": "Factory HQ", "command": "mod.open", "args": { "name": "factory-hq" }, "words": "factory hq dashboard beads lanes releases stats skills decisions repos config settings autospawn priority" },
+    { "title": "Factory HQ", "command": "mod.open", "args": { "name": "factory-hq" }, "words": "factory hq dashboard beads lanes releases stats skills decisions repos config settings agents autospawn priority" },
     { "title": "Factory HQ in a new tab", "command": "tab.new", "args": { "name": "factory-hq", "mod": "factory-hq" }, "words": "factory hq dashboard tab" },
     { "title": "Factory HQ: Decisions (GUI tab)", "command": "tab.new", "args": { "name": "Factory Decisions", "mod": "factory-hq", "props": { "tab": "decisions" } }, "words": "factory hq decide decisions alerts approval" },
     { "title": "Factory Decisions (CLI session)", "command": "terminal.open", "args": { "argv": ["factory-ctl", "decide", "--watch"], "place": "tab", "name": "Factory Decisions CLI" }, "words": "factory decide cli watch terminal decisions" },
     { "title": "Factory HQ: switch to Decisions", "command": "factory-hq.decisions", "words": "factory hq decide decisions" },
     { "title": "Factory HQ: switch to Repos", "command": "factory-hq.repos", "words": "factory hq repos autospawn priority toggle" },
     { "title": "Factory HQ: switch to Config", "command": "factory-hq.config", "words": "factory hq config settings autospawn work lanes workers proactive gates kube-watch" },
+    { "title": "Factory HQ: switch to Agents", "command": "factory-hq.agents", "words": "factory hq agents online working fleet personal" },
     { "title": "Factory HQ: refresh", "command": "factory-hq.refresh", "words": "factory hq reload" }
   ]
 }
