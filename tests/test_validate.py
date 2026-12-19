@@ -154,9 +154,39 @@ class MainTests(unittest.TestCase):
 
     def test_main_runs_all_checks_in_order(self):
         with patch.object(sys, 'argv', ['validate.py']), \
+                patch.object(self.validate.shutil, 'which', return_value='/usr/bin/tool'), \
                 patch.object(self.validate, 'validate', return_value=True) as validate:
             self.assertEqual(self.validate.main(), 0)
         self.assertEqual([c.args[0] for c in validate.call_args_list], list(self.validate.CHECKS))
+
+    def test_main_skips_missing_binaries_on_default_run(self):
+        present = {'stow': '/usr/bin/stow', 'stylua': '/usr/bin/stylua'}
+        stdout = io.StringIO()
+        with patch.object(sys, 'argv', ['validate.py']), \
+                patch.object(self.validate.shutil, 'which', side_effect=present.get), \
+                patch.object(self.validate, 'validate', return_value=True) as validate, \
+                patch('sys.stdout', stdout):
+            self.assertEqual(self.validate.main(), 0)
+        self.assertEqual([c.args[0] for c in validate.call_args_list], ['stow', 'lua'])
+        self.assertIn('SKIP: claude', stdout.getvalue())
+        self.assertIn('SKIP: herdr', stdout.getvalue())
+
+    def test_main_fails_when_explicit_check_binary_is_missing(self):
+        with patch.object(sys, 'argv', ['validate.py', 'claude']), \
+                patch.object(self.validate.shutil, 'which', return_value=None), \
+                patch.object(self.validate, 'validate', return_value=False) as validate, \
+                patch('sys.stderr', io.StringIO()):
+            self.assertEqual(self.validate.main(), 1)
+        validate.assert_called_once_with('claude')
+
+    def test_main_fails_when_all_default_checks_are_skipped(self):
+        with patch.object(sys, 'argv', ['validate.py']), \
+                patch.object(self.validate.shutil, 'which', return_value=None), \
+                patch.object(self.validate, 'validate') as validate, \
+                patch('sys.stdout', io.StringIO()), \
+                patch('sys.stderr', io.StringIO()):
+            self.assertEqual(self.validate.main(), 1)
+        validate.assert_not_called()
 
     def test_main_dedupes_duplicate_checks(self):
         with patch.object(sys, 'argv', ['validate.py', 'stow', 'stow', 'lua']), \

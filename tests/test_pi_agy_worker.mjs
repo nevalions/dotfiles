@@ -85,11 +85,11 @@ test('plain Pi does not touch Beads and removes its write probe', async t => {
 test('plain Pi passes --effort only for base AGY models without embedded effort suffix', async t => {
   const baseRun = await fixture(t, {
     team: false,
-    flagOverrides: { 'agy-model': 'gemini-4-hydrogen', 'agy-effort': 'medium' },
+    flagOverrides: { 'agy-model': 'gemini-helium', 'agy-effort': 'medium' },
   });
   await baseRun.execute();
   const baseArgs = baseRun.calls.find(([, args]) => args.includes('--print'))[1];
-  assert.equal(baseArgs[baseArgs.indexOf('--model') + 1], 'gemini-4-hydrogen');
+  assert.equal(baseArgs[baseArgs.indexOf('--model') + 1], 'gemini-helium');
   assert.equal(baseArgs[baseArgs.indexOf('--effort') + 1], 'medium');
 
   const suffixedRun = await fixture(t, {
@@ -290,7 +290,7 @@ test('Flash-first fails before launch without team mode or claim', async t => {
 test('Flash-first uses the ordinary AGY path when Flash is not configured, before any edits', async t => {
   const {calls, execute} = await fixture(t);
   const result = await execute(undefined, undefined, {getAvailable: () => []}, undefined, {flashFirst:true});
-  assert.equal(result.details.model, 'gemini-4-hydrogen-high');
+  assert.equal(result.details.model, 'gemini-helium-high');
   assert.equal(calls.filter(([,args]) => args.includes('--no-fork')).length, 1);
   assert.equal(heartbeatCalls(calls).length, 1);
 });
@@ -351,7 +351,7 @@ test('team falls back AGY -> Flash writer (high) -> Sol writer (medium) without 
     input:{...offer.details.scope,resumeWithFallback:true}}).block,true);
   assert.equal(count, 1);
   const agyArgs = calls.find(([, args]) => args.includes('--print'))[1];
-  assert.equal(agyArgs[agyArgs.indexOf('--model') + 1], 'gemini-4-hydrogen-high');
+  assert.equal(agyArgs[agyArgs.indexOf('--model') + 1], 'gemini-helium-high');
   assert.equal(agyArgs.includes('--effort'), false);
 
   await assertOffer(execute(undefined, true, modelRegistry), /rate or quota limit.*resumeWithFallback for openai-codex\/gpt-6\.1-sol \(medium\)/);

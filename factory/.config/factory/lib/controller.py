@@ -7183,7 +7183,7 @@ class FactoryController:
                 source=audit_source,
             )
         verdict = str(audit.get("verdict") or "HOLD").upper()
-        reason = str(audit.get("reason") or "hydrogen_cleanup_hold")
+        reason = str(audit.get("reason") or "cleanup_audit_hold")
         transient = bool(audit.get("transient"))
         if verdict != "APPROVE":
             return self._record_cleanup_hold_outcome(
@@ -7194,11 +7194,11 @@ class FactoryController:
                 origin_base_sha=origin_base_sha,
                 prev_retries=prev_retries,
                 gate6=gate6,
-                source="hydrogen_high",
+                source="cleanup_audit",
                 audit_reason=reason,
                 transient=transient,
                 wake_key=f"cleanup_hold:{head_sha}:{CLEANUP_AUDIT_VERSION}",
-                extra_audit={"hydrogen_audit": audit},
+                extra_audit={"cleanup_audit": audit},
             )
 
         write_json(
@@ -7214,7 +7214,7 @@ class FactoryController:
                 "transient": transient,
                 "retries": prev_retries,
                 "jev_gate6": gate6.to_dict(),
-                "hydrogen_audit": audit,
+                "cleanup_audit": audit,
             },
         )
         self.cleanup(lane.lane_id, expected_source_sha=head_sha)

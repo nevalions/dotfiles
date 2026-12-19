@@ -275,7 +275,7 @@ export async function denialSummary(actions: unknown[], cwd?: string): Promise<s
   if (counts.size > maxUniqueDescriptors) parts.push(`+${counts.size - maxUniqueDescriptors} more`);
   return `${actions.length} denied (${parts.join("; ")})`;
 }
-const defaultModel = "gemini-4-hydrogen-high";
+const defaultModel = "gemini-helium-high";
 const defaultEffort = "high";
 
 export default function (pi: ExtensionAPI, stream = runAgyStream) {

@@ -43,7 +43,7 @@ Single line when `terminal_width` fits, splitting cleanly onto two lines in
 narrow panes:
 
 ```text
-dotfiles (main*) | Gemini 4 Hydrogen (High) | [▓▓░░░░░░░░] 149k/1048k | Σ 210k $0.42 | 5h [▓▓░░░] 43% ↻2h10m | 7d [░░░░░] 12% ↻3d3h
+dotfiles (main*) | Gemini Helium (High) | [▓▓░░░░░░░░] 149k/1048k | Σ 210k $0.42 | 5h [▓▓░░░] 43% ↻2h10m | 7d [░░░░░] 12% ↻3d3h
 ```
 
 - **Directory & branch**: current folder basename, plus VCS branch and `*` when dirty.

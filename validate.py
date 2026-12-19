@@ -2,12 +2,19 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
 CHECKS = ("stow", "lua", "claude", "herdr")
+REQUIRED_BINARIES = {
+    "stow": "stow",
+    "lua": "stylua",
+    "claude": "claude",
+    "herdr": "herdr",
+}
 
 
 def run(command, *, cwd=ROOT, env=None):
@@ -60,11 +67,30 @@ def main():
     for check in args.checks:
         if check not in CHECKS:
             parser.error(f"unknown check: {check}")
-    failed = [check for check in dict.fromkeys(args.checks or CHECKS) if not validate(check)]
+    selected = list(dict.fromkeys(args.checks or CHECKS))
+    explicit = bool(args.checks)
+    failed = []
+    skipped = []
+    ran = 0
+    for check in selected:
+        binary = REQUIRED_BINARIES[check]
+        if not explicit and shutil.which(binary) is None:
+            print(f"SKIP: {check} ({binary} not found on PATH)", flush=True)
+            skipped.append(check)
+            continue
+        ran += 1
+        if not validate(check):
+            failed.append(check)
     if failed:
         print(f"Failed checks: {', '.join(failed)}", file=sys.stderr)
         return 1
-    print("All requested checks passed.")
+    if ran == 0:
+        print(f"No checks ran (skipped: {', '.join(skipped)}).", file=sys.stderr)
+        return 1
+    if skipped:
+        print(f"Passed available checks (skipped: {', '.join(skipped)}).")
+    else:
+        print("All requested checks passed.")
     return 0
 
 
