@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""Unit tests for repo-init and kube-onboard-app skills and repo-init.py CLI."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+from types import ModuleType
+import unittest
+import urllib.error
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+
+EXPECTED_BEADS_SYNC_SHA256 = (
+    "15e7a3ffd5555f9d3d115c2ba078626671155a2e7cfe23a70aec288112e2d7b1"
+)
+SYNC_REMOTE_DEMO = "ssh://git@git.butakov.su:2222/nevalions/demo.git"
+EXPECTED_CONFIG_REMOTE = "git+" + SYNC_REMOTE_DEMO
+
+REPO_INIT_SKILL_DIR = ROOT / "codex-skills/.agents/skills/repo-init"
+REPO_INIT_SKILL_MD = REPO_INIT_SKILL_DIR / "SKILL.md"
+REPO_INIT_BEADS_SYNC = REPO_INIT_SKILL_DIR / "assets/beads-sync.sh"
+REPO_INIT_SCRIPT = REPO_INIT_SKILL_DIR / "scripts/repo-init.py"
+REPO_INIT_CLAUDE_LINK = ROOT / "claude-skills/.claude/skills/repo-init"
+
+KUBE_ONBOARD_SKILL_DIR = ROOT / "codex-skills/.agents/skills/kube-onboard-app"
+KUBE_ONBOARD_SKILL_MD = KUBE_ONBOARD_SKILL_DIR / "SKILL.md"
+KUBE_ONBOARD_TEMPLATES = KUBE_ONBOARD_SKILL_DIR / "references/templates.md"
+KUBE_ONBOARD_CLAUDE_LINK = ROOT / "claude-skills/.claude/skills/kube-onboard-app"
+
+_REPO_INIT_MODULE: ModuleType | None = None
+
+
+def _load_repo_init() -> ModuleType:
+    """Dynamically load repo-init.py once via spec_from_file_location."""
+    global _REPO_INIT_MODULE
+    if _REPO_INIT_MODULE is not None:
+        return _REPO_INIT_MODULE
+    if not REPO_INIT_SCRIPT.is_file():
+        raise FileNotFoundError(f"Missing repo-init.py: {REPO_INIT_SCRIPT}")
+    mod_name = "repo_init_cli_under_test"
+    spec = importlib.util.spec_from_file_location(mod_name, REPO_INIT_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    _REPO_INIT_MODULE = module
+    return module
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _is_executable(path: Path) -> bool:
+    return path.is_file() and bool(path.stat().st_mode & stat.S_IXUSR)
+
+
+def _parse_frontmatter(path: Path) -> dict[str, str]:
+    """Parse minimal top-level YAML frontmatter without third-party packages."""
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise AssertionError(f"{path} does not start with YAML frontmatter delimiter '---'")
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        raise AssertionError(f"{path} is missing closing YAML frontmatter delimiter '---'")
+
+    result: dict[str, str] = {}
+    block_key: str | None = None
+    block_lines: list[str] = []
+
+    def _flush_block() -> None:
+        nonlocal block_key, block_lines
+        if block_key is not None:
+            result[block_key] = " ".join(s.strip() for s in block_lines if s.strip())
+            block_key = None
+            block_lines = []
+
+    for line in lines[1:end_idx]:
+        if block_key is not None:
+            if line.startswith((" ", "\t")) or not line.strip():
+                block_lines.append(line)
+                continue
+            _flush_block()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if ":" not in line:
+            continue
+        key, raw_val = line.split(":", 1)
+        key = key.strip()
+        val = raw_val.strip()
+        if val in {">", "|", ">-", "|-", ">+", "|+"}:
+            block_key = key
+            block_lines = []
+        else:
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+                val = val[1:-1]
+            result[key] = val
+
+    _flush_block()
+    return result
+
+
+def _git(repo_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _write_fake_bd(bin_dir: Path) -> Path:
+    """Create a fake bd executable that simulates `bd init` output."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    bd_path = bin_dir / "bd"
+    bd_path.write_text(
+        """#!/usr/bin/env python3
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+if "init" in args:
+    beads = Path(".beads")
+    beads.mkdir(parents=True, exist_ok=True)
+    config = beads / "config.yaml"
+    if not config.exists():
+        config.write_text(
+            "# Beads configuration\\n"
+            "# export.auto: true\\n"
+            "# sync.remote: \\"\\"\\n"
+            "# issue-prefix: \\"demo\\"\\n",
+            encoding="utf-8",
+        )
+    gitignore = beads / ".gitignore"
+    if not gitignore.exists():
+        gitignore.write_text("dolt/\\n*.lock\\n", encoding="utf-8")
+    claude_md = Path("CLAUDE.md")
+    if not claude_md.exists():
+        claude_md.write_text(
+            "# Demo Repo\\n\\n"
+            "<!-- BEGIN BEADS INTEGRATION -->\\n"
+            "Use bd for issue tracking.\\n"
+            "<!-- END BEADS INTEGRATION -->\\n",
+            encoding="utf-8",
+        )
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    bd_path.chmod(0o755)
+    return bd_path
+
+
+def _extract_hook_commands(entries: list[object]) -> list[str]:
+    """Extract command strings from flat or matcher-grouped Claude hook entries."""
+    commands: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        cmd = entry.get("command")
+        if isinstance(cmd, str):
+            commands.append(cmd)
+        nested = entry.get("hooks")
+        if isinstance(nested, list):
+            commands.extend(_extract_hook_commands(nested))
+    return commands
+
+
+class _FakeHTTPResponse:
+    def __init__(self, status: int, payload: dict[str, object]) -> None:
+        self.status = status
+        self.code = status
+        self._body = json.dumps(payload).encode("utf-8")
+        self.headers: dict[str, str] = {"Content-Type": "application/json"}
+
+    def read(self) -> bytes:
+        return self._body
+
+    def getcode(self) -> int:
+        return self.status
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        return False
+
+
+def _make_http_error(url: str, status: int, body: str) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        url=url,
+        code=status,
+        msg=f"HTTP {status}",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=io.BytesIO(body.encode("utf-8")),
+    )
+
+
+class TestOnboardingSkillPackaging(unittest.TestCase):
+    """Verify SKILL.md frontmatter, symlink parity, asset hash, and template coverage."""
+
+    def test_skill_frontmatter_valid(self) -> None:
+        for expected_name, skill_md in (
+            ("repo-init", REPO_INIT_SKILL_MD),
+            ("kube-onboard-app", KUBE_ONBOARD_SKILL_MD),
+        ):
+            with self.subTest(skill=expected_name):
+                self.assertTrue(skill_md.is_file(), f"Missing {skill_md}")
+                fm = _parse_frontmatter(skill_md)
+                self.assertEqual(fm.get("name"), expected_name)
+                self.assertTrue(fm.get("description", "").strip())
+
+    def test_claude_skill_symlinks_relative_and_resolved(self) -> None:
+        for name, link, canonical in (
+            ("repo-init", REPO_INIT_CLAUDE_LINK, REPO_INIT_SKILL_DIR),
+            ("kube-onboard-app", KUBE_ONBOARD_CLAUDE_LINK, KUBE_ONBOARD_SKILL_DIR),
+        ):
+            with self.subTest(skill=name):
+                expected_target = f"../../../codex-skills/.agents/skills/{name}"
+                self.assertTrue(link.is_symlink(), f"{link} must be a symlink")
+                self.assertEqual(os.readlink(link), expected_target)
+                self.assertEqual(link.resolve(), canonical.resolve())
+                self.assertTrue((link / "SKILL.md").is_file())
+
+    def test_beads_sync_asset_executable_and_sha256(self) -> None:
+        self.assertTrue(REPO_INIT_BEADS_SYNC.is_file())
+        self.assertTrue(_is_executable(REPO_INIT_BEADS_SYNC))
+        self.assertEqual(_sha256(REPO_INIT_BEADS_SYNC), EXPECTED_BEADS_SYNC_SHA256)
+        repo_init = _load_repo_init()
+        self.assertEqual(repo_init.BEADS_SYNC_SHA256, EXPECTED_BEADS_SYNC_SHA256)
+
+    def test_kube_onboard_app_covers_seven_critical_contracts(self) -> None:
+        self.assertTrue(KUBE_ONBOARD_SKILL_MD.is_file())
+        self.assertTrue(KUBE_ONBOARD_TEMPLATES.is_file())
+        combined = (
+            KUBE_ONBOARD_SKILL_MD.read_text(encoding="utf-8")
+            + "\n"
+            + KUBE_ONBOARD_TEMPLATES.read_text(encoding="utf-8")
+        )
+        required_tokens = (
+            "ci-images",
+            "sops set",
+            "harbor-pull-secret",
+            "64",
+            "IngressRoute",
+            "authelia-forwardauth",
+            "strip-remote-headers",
+            "nfs-csi",
+            "xray/sidecars.yaml",
+            "auto-deploy.yaml",
+            "flux-notifications/alerts.yaml",
+            "gcore_dns.py",
+        )
+        for token in required_tokens:
+            with self.subTest(contract_token=token):
+                self.assertIn(token, combined)
+
+
+class TestRepoInitBeadsWiring(unittest.TestCase):
+    """Verify git init, 4-point Dolt Beads wiring, idempotency, dry-run, and drift detection."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.tmp_path = Path(self.tmp.name)
+        self.fake_bd = _write_fake_bd(self.tmp_path / "bin")
+        self.repo_init = _load_repo_init()
+
+    def _init_repo(self, name: str = "demo") -> Path:
+        repo_dir = self.tmp_path / name
+        self.repo_init.ensure_git_repo(
+            repo_dir,
+            default_branch="main",
+            remote_url=SYNC_REMOTE_DEMO,
+        )
+        return repo_dir
+
+    def test_fresh_repo_wiring_and_idempotency(self) -> None:
+        repo_dir = self._init_repo()
+        _git(repo_dir, "config", "merge.beads.driver", "bd merge")
+
+        claude_dir = repo_dir / ".claude"
+        claude_dir.mkdir(parents=True, exist_ok=True)
+        (claude_dir / "settings.json").write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "PreToolUse": [
+                            {
+                                "matcher": "Bash",
+                                "hooks": [
+                                    {
+                                        "type": "command",
+                                        "command": "echo existing-pretool",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        self.repo_init.wire_beads_dolt_sync(
+            repo_dir,
+            sync_remote=SYNC_REMOTE_DEMO,
+            bd_bin=str(self.fake_bd),
+        )
+
+        config_text = (repo_dir / ".beads/config.yaml").read_text(encoding="utf-8")
+        self.assertIn("export.auto: false", config_text)
+        self.assertIn(EXPECTED_CONFIG_REMOTE, config_text)
+
+        gitignore_text = (repo_dir / ".beads/.gitignore").read_text(encoding="utf-8")
+        self.assertIn("issues.jsonl", gitignore_text)
+
+        beads_sync = repo_dir / "scripts/beads-sync.sh"
+        self.assertTrue(_is_executable(beads_sync))
+        self.assertEqual(_sha256(beads_sync), self.repo_init.BEADS_SYNC_SHA256)
+
+        for hook_name in ("pre-push", "post-merge", "post-rewrite"):
+            hook_path = repo_dir / ".githooks" / hook_name
+            self.assertTrue(_is_executable(hook_path), f"Hook not executable: {hook_path}")
+        post_rewrite = (repo_dir / ".githooks/post-rewrite").read_text(encoding="utf-8")
+        self.assertIn("cat > /dev/null", post_rewrite)
+
+        settings = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8"))
+        hooks = settings["hooks"]
+        pre_tool_cmds = _extract_hook_commands(hooks["PreToolUse"])
+        self.assertIn("echo existing-pretool", pre_tool_cmds)
+
+        session_start_cmds = _extract_hook_commands(hooks["SessionStart"])
+        matching_session_cmds = [
+            cmd for cmd in session_start_cmds if "scripts/beads-sync.sh" in cmd and "pull --quiet" in cmd
+        ]
+        self.assertEqual(len(matching_session_cmds), 1)
+
+        claude_md = (repo_dir / "CLAUDE.md").read_text(encoding="utf-8")
+        end_marker = "<!-- END BEADS INTEGRATION -->"
+        self.assertIn(end_marker, claude_md)
+        self.assertIn("## Beads sync", claude_md)
+        self.assertGreater(claude_md.index("## Beads sync"), claude_md.index(end_marker))
+
+        self.assertEqual(_git(repo_dir, "config", "--get", "core.hooksPath").stdout.strip(), ".githooks")
+        self.assertEqual(_git(repo_dir, "config", "--get", "beads.role").stdout.strip(), "maintainer")
+        merge_driver = _git(repo_dir, "config", "--get", "merge.beads.driver", check=False)
+        self.assertNotEqual(merge_driver.returncode, 0)
+
+        self.assertTrue(self.repo_init.check_repo_beads_wiring(repo_dir)["ok"])
+
+        # Second invocation must be idempotent.
+        self.repo_init.wire_beads_dolt_sync(
+            repo_dir,
+            sync_remote=SYNC_REMOTE_DEMO,
+            bd_bin=str(self.fake_bd),
+        )
+
+        settings_after = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8"))
+        pre_tool_after = _extract_hook_commands(settings_after["hooks"]["PreToolUse"])
+        self.assertIn("echo existing-pretool", pre_tool_after)
+        session_start_after = _extract_hook_commands(settings_after["hooks"]["SessionStart"])
+        matching_after = [
+            cmd for cmd in session_start_after if "scripts/beads-sync.sh" in cmd and "pull --quiet" in cmd
+        ]
+        self.assertEqual(len(matching_after), 1)
+
+        claude_md_after = (repo_dir / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertEqual(claude_md_after.count("## Beads sync"), 1)
+        self.assertTrue(self.repo_init.check_repo_beads_wiring(repo_dir)["ok"])
+
+    def test_dry_run_makes_zero_filesystem_mutations(self) -> None:
+        dry_dir = self.tmp_path / "dry"
+        dry_dir.mkdir()
+
+        self.repo_init.ensure_git_repo(
+            dry_dir,
+            default_branch="main",
+            remote_url=SYNC_REMOTE_DEMO,
+            dry_run=True,
+        )
+        self.repo_init.wire_beads_dolt_sync(
+            dry_dir,
+            sync_remote=SYNC_REMOTE_DEMO,
+            bd_bin=str(self.fake_bd),
+            dry_run=True,
+        )
+
+        self.assertEqual(list(dry_dir.iterdir()), [])
+
+    def test_custom_pre_push_preserved_verbatim(self) -> None:
+        repo_dir = self._init_repo("custom-hook")
+        hooks_dir = repo_dir / ".githooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        pre_push = hooks_dir / "pre-push"
+        custom_content = (
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "# Custom security scan before push\n"
+            "gitleaks protect --staged\n"
+            "if [ -x ./scripts/beads-sync.sh ]; then\n"
+            "  ./scripts/beads-sync.sh push \"$@\" || true\n"
+            "fi\n"
+        )
+        pre_push.write_text(custom_content, encoding="utf-8")
+        pre_push.chmod(0o755)
+
+        self.repo_init.wire_beads_dolt_sync(
+            repo_dir,
+            sync_remote=SYNC_REMOTE_DEMO,
+            bd_bin=str(self.fake_bd),
+        )
+
+        self.assertEqual(pre_push.read_text(encoding="utf-8"), custom_content)
+        self.assertTrue(_is_executable(pre_push))
+        self.assertTrue(self.repo_init.check_repo_beads_wiring(repo_dir)["ok"])
+
+    def test_drift_detection_and_check_cli(self) -> None:
+        repo_dir = self._init_repo("drift")
+        self.repo_init.wire_beads_dolt_sync(
+            repo_dir,
+            sync_remote=SYNC_REMOTE_DEMO,
+            bd_bin=str(self.fake_bd),
+        )
+        self.assertTrue(self.repo_init.check_repo_beads_wiring(repo_dir)["ok"])
+        self.assertEqual(self.repo_init.main([str(repo_dir), "--check"]), 0)
+
+        _git(repo_dir, "config", "core.hooksPath", ".git/hooks")
+        self.assertFalse(self.repo_init.check_repo_beads_wiring(repo_dir)["ok"])
+        self.assertEqual(self.repo_init.main([str(repo_dir), "--check"]), 1)
+
+
+class TestCreateForgejoRepo(unittest.TestCase):
+    """Verify create_forgejo_repo with mocked HTTP openers."""
+
+    def setUp(self) -> None:
+        self.repo_init = _load_repo_init()
+
+    def test_existing_repo_returns_not_created(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def opener(req: urllib.request.Request, timeout: float | None = None) -> _FakeHTTPResponse:
+            calls.append((req.get_method(), req.full_url))
+            return _FakeHTTPResponse(200, {"full_name": "nevalions/demo"})
+
+        result = self.repo_init.create_forgejo_repo(
+            "demo",
+            owner="nevalions",
+            token="tok-existing",
+            opener=opener,
+        )
+
+        self.assertFalse(result["created"])
+        self.assertTrue(result["exists"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], ("GET", "https://git.butakov.su/api/v1/repos/nevalions/demo"))
+
+    def test_missing_personal_repo_posts_to_user_repos(self) -> None:
+        calls: list[tuple[str, str, dict[str, object] | None]] = []
+
+        def opener(req: urllib.request.Request, timeout: float | None = None) -> _FakeHTTPResponse:
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            calls.append((req.get_method(), req.full_url, body))
+            if req.get_method() == "GET" and req.full_url.endswith("/repos/nevalions/demo"):
+                raise _make_http_error(req.full_url, 404, '{"message":"not found"}')
+            if req.get_method() == "GET" and req.full_url.endswith("/user"):
+                return _FakeHTTPResponse(200, {"login": "nevalions"})
+            if req.get_method() == "POST" and req.full_url.endswith("/user/repos"):
+                return _FakeHTTPResponse(201, {"full_name": "nevalions/demo"})
+            raise AssertionError(f"Unexpected request: {req.get_method()} {req.full_url}")
+
+        result = self.repo_init.create_forgejo_repo(
+            "demo",
+            owner="nevalions",
+            token="tok-personal",
+            private=True,
+            default_branch="main",
+            opener=opener,
+        )
+
+        self.assertTrue(result["created"])
+        self.assertEqual(calls[-1][0], "POST")
+        self.assertEqual(calls[-1][1], "https://git.butakov.su/api/v1/user/repos")
+        assert calls[-1][2] is not None
+        self.assertEqual(calls[-1][2].get("name"), "demo")
+        self.assertTrue(calls[-1][2].get("private"))
+        self.assertEqual(calls[-1][2].get("default_branch"), "main")
+
+    def test_missing_org_repo_posts_to_org_repos(self) -> None:
+        calls: list[tuple[str, str, dict[str, object] | None]] = []
+
+        def opener(req: urllib.request.Request, timeout: float | None = None) -> _FakeHTTPResponse:
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            calls.append((req.get_method(), req.full_url, body))
+            if req.get_method() == "GET" and req.full_url.endswith("/repos/myorg/demo"):
+                raise _make_http_error(req.full_url, 404, '{"message":"not found"}')
+            if req.get_method() == "GET" and req.full_url.endswith("/user"):
+                return _FakeHTTPResponse(200, {"login": "nevalions"})
+            if req.get_method() == "POST" and req.full_url.endswith("/orgs/myorg/repos"):
+                return _FakeHTTPResponse(201, {"full_name": "myorg/demo"})
+            raise AssertionError(f"Unexpected request: {req.get_method()} {req.full_url}")
+
+        result = self.repo_init.create_forgejo_repo(
+            "demo",
+            owner="myorg",
+            token="tok-org",
+            opener=opener,
+        )
+
+        self.assertTrue(result["created"])
+        self.assertEqual(calls[-1][0], "POST")
+        self.assertEqual(calls[-1][1], "https://git.butakov.su/api/v1/orgs/myorg/repos")
+
+    def test_http_403_error_never_leaks_token(self) -> None:
+        secret_token = "super-secret-forgejo-tok-987654"
+
+        def opener(req: urllib.request.Request, timeout: float | None = None) -> _FakeHTTPResponse:
+            raise _make_http_error(
+                req.full_url,
+                403,
+                f'{{"message":"forbidden for token {secret_token}"}}',
+            )
+
+        with self.assertRaises(Exception) as ctx:
+            self.repo_init.create_forgejo_repo(
+                "demo",
+                owner="nevalions",
+                token=secret_token,
+                opener=opener,
+            )
+
+        self.assertNotIn(secret_token, str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
