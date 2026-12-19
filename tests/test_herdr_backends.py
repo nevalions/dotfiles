@@ -1505,6 +1505,19 @@ class TestHerdrAppBackend(unittest.TestCase):
                 self.assertTrue(st_other["ready"])
                 self.assertEqual(st_other["auto_mode"], "not_requested")
 
+            client = HerdrClient(dry_run=False, backend="app")
+            expected = {
+                "ready": False,
+                "experiments_refreshed": True,
+                "model_propagated": True,
+                "auto_mode": "missing",
+                "ccpa_fallback": True,
+                "log_readable": True,
+            }
+            with mock.patch.object(client.backend, "agy_bootstrap_status", return_value=expected) as mock_st:
+                self.assertEqual(client.agy_bootstrap_status("t4", require_model=True), expected)
+                mock_st.assert_called_once_with("t4", require_model=True, require_auto_mode=None)
+
 
 class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
     def test_dry_run_parity_between_app_and_tui_backends(self) -> None:

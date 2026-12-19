@@ -604,6 +604,31 @@ class HerdrClient:
             return True
         return self._backend.stop_pane_agent(pane_id, timeout_s=timeout_s)
 
+    def agy_bootstrap_status(
+        self,
+        target: str,
+        *,
+        require_model: bool = True,
+        require_auto_mode: bool | None = None,
+    ) -> dict[str, Any]:
+        """Return AGY cli-*.log bootstrap markers from the active backend."""
+        default_ready = {
+            "ready": True,
+            "experiments_refreshed": True,
+            "model_propagated": True,
+            "auto_mode": "not_requested",
+            "ccpa_fallback": False,
+            "log_readable": False,
+        }
+        if self.dry_run:
+            return default_ready
+        fn = getattr(self._backend, "agy_bootstrap_status", None)
+        if not callable(fn):
+            ready = self.is_agy_bootstrap_ready(target, require_model=require_model)
+            return {**default_ready, "ready": ready}
+        res = fn(target, require_model=require_model, require_auto_mode=require_auto_mode)
+        return dict(res) if isinstance(res, dict) else default_ready
+
     def is_agy_bootstrap_ready(self, target: str, *, require_model: bool = True) -> bool:
         """Return True if an AGY pane's startup model and experiment bootstrap is complete."""
         if self.dry_run:

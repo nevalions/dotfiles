@@ -696,6 +696,23 @@ class HerdrBackend(ABC):
         """Stop an active foreground agent inside a pane without closing its shell."""
         return False
 
+    def agy_bootstrap_status(
+        self,
+        target: str,
+        *,
+        require_model: bool = True,
+        require_auto_mode: bool | None = None,
+    ) -> dict[str, Any]:
+        """Return AGY cli-*.log bootstrap markers (defaults to ready when uninspectable)."""
+        return {
+            "ready": True,
+            "experiments_refreshed": True,
+            "model_propagated": True,
+            "auto_mode": "not_requested",
+            "ccpa_fallback": False,
+            "log_readable": False,
+        }
+
     def is_agy_bootstrap_ready(self, target: str, *, require_model: bool = True) -> bool:
         """Return True if an AGY pane's startup model and experiment bootstrap is complete (or uninspectable)."""
         return True
