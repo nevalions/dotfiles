@@ -330,17 +330,21 @@ def _prompt_new_bead(repo_root: Path) -> BeadIssue | None:
 
 def cmd_up(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
-    honcho_status = ctl.check_honcho_readiness(open_alert=not args.dry_run)
-    if not honcho_status["ok"]:
-        print(f"[factory] WARNING: {honcho_status['detail']}", file=sys.stderr)
     res = ctl.up(
         hq_cwd=args.cwd,
         worker=bool(getattr(args, "worker", False)),
         with_proactive=bool(getattr(args, "with_proactive", False)),
         with_decisions=bool(getattr(args, "with_decisions", False)),
         with_deployments=bool(getattr(args, "with_deployments", False)),
+        focus=not bool(getattr(args, "no_focus", False)),
+        ensure_pane=bool(getattr(args, "ensure_pane", False)),
+        if_worker=bool(getattr(args, "if_worker", False)),
     )
-    res["honcho"] = honcho_status
+    if res.get("action") != "skipped_not_worker":
+        honcho_status = ctl.check_honcho_readiness(open_alert=not args.dry_run)
+        if not honcho_status["ok"]:
+            print(f"[factory] WARNING: {honcho_status['detail']}", file=sys.stderr)
+        res["honcho"] = honcho_status
     print(json.dumps(res, indent=2))
     return 0
 
@@ -5270,6 +5274,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_up = sub.add_parser("up", help="Start factory-hq workspace with CEO + live board")
     p_up.add_argument("--cwd", help="Working directory for factory-hq")
     p_up.add_argument("--worker", action="store_true", help="Start headless worker watch pane without a local CEO")
+    p_up.add_argument("--if-worker", action="store_true", help="No-op cleanly unless fleet.json role is worker")
+    p_up.add_argument("--ensure-pane", action="store_true", help="Relaunch watch TUI on bare shell in existing factory-worker space even if watch daemon holds the lock")
+    p_up.add_argument("--no-focus", action="store_true", help="Do not focus the created or existing workspace")
     p_up.add_argument("--with-proactive", action="store_true", help="Also ensure the factory-proactive coordinator space is running")
     p_up.add_argument("--with-decisions", action="store_true", help="Also ensure the dedicated factory-decisions CLI space is running")
     p_up.add_argument("--with-deployments", action="store_true", help="Also ensure the dedicated factory-deployments CLI space is running")

@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import socket
@@ -3032,6 +3033,141 @@ def _detect_dotfiles_packages(
     return selected
 
 
+def _ensure_factory_systemd_units(
+    home: Path,
+    *,
+    timeout_s: float = 15.0,
+) -> dict[str, Any]:
+    """Enable and start role-appropriate Factory systemd user units when configured."""
+    fleet_path = home / ".config" / "factory" / "fleet.json"
+    if not fleet_path.is_file():
+        return {"services": {}, "linger": None, "warnings": []}
+    try:
+        raw_cfg = json.loads(fleet_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"services": {}, "linger": None, "warnings": ["unable to parse fleet.json"]}
+    role = str(raw_cfg.get("role") or "").strip().lower() if isinstance(raw_cfg, dict) else ""
+    if role not in ("master", "worker"):
+        return {"services": {}, "linger": None, "warnings": []}
+
+    unit_dir = home / ".config" / "systemd" / "user"
+    candidates = ["factory-watch.service"]
+    if role == "worker":
+        candidates.append("factory-worker-space.service")
+    units = [u for u in candidates if (unit_dir / u).exists()]
+    if not units:
+        return {"services": {}, "linger": None, "warnings": []}
+
+    if shutil.which("systemctl") is None:
+        return {
+            "services": {u: "skipped_no_systemctl" for u in units},
+            "linger": None,
+            "warnings": [],
+        }
+
+    warnings: list[str] = []
+    services: dict[str, str] = {}
+    unit_timeout = max(15.0, float(timeout_s))
+    try:
+        reload_proc = subprocess.run(
+            ["systemctl", "--user", "daemon-reload"],
+            capture_output=True,
+            text=True,
+            timeout=unit_timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "services": {u: "skipped_systemd_unavailable" for u in units},
+            "linger": None,
+            "warnings": [f"systemctl --user daemon-reload unavailable: {exc}"],
+        }
+    if reload_proc.returncode != 0:
+        err = (reload_proc.stderr or reload_proc.stdout or "daemon-reload failed").strip()
+        return {
+            "services": {u: "skipped_systemd_unavailable" for u in units},
+            "linger": None,
+            "warnings": [f"systemctl --user unavailable: {err}"],
+        }
+
+    for unit in units:
+        try:
+            en_proc = subprocess.run(
+                ["systemctl", "--user", "is-enabled", unit],
+                capture_output=True,
+                text=True,
+                timeout=unit_timeout,
+                check=False,
+            )
+            en_state = (en_proc.stdout or "").strip().lower()
+            is_enabled = en_proc.returncode == 0 and en_state in ("enabled", "enabled-runtime", "static", "alias")
+
+            act_proc = subprocess.run(
+                ["systemctl", "--user", "is-active", unit],
+                capture_output=True,
+                text=True,
+                timeout=unit_timeout,
+                check=False,
+            )
+            is_active = act_proc.returncode == 0 and (act_proc.stdout or "").strip().lower() == "active"
+
+            if is_enabled and is_active:
+                services[unit] = "already_active"
+                continue
+            if not is_enabled and is_active:
+                cmd = ["systemctl", "--user", "enable", unit]
+                done_state = "enabled"
+            elif not is_enabled and not is_active:
+                cmd = ["systemctl", "--user", "enable", "--now", unit]
+                done_state = "enabled_started"
+            else:
+                cmd = ["systemctl", "--user", "start", unit]
+                done_state = "started"
+
+            act = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=max(20.0, unit_timeout),
+                check=False,
+            )
+            if act.returncode == 0:
+                services[unit] = done_state
+            else:
+                msg = (act.stderr or act.stdout or f"exit {act.returncode}").strip()
+                services[unit] = f"error:{msg}"
+                warnings.append(f"{unit}: {msg}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            services[unit] = f"error:{exc}"
+            warnings.append(f"{unit}: {exc}")
+
+    linger: bool | None = None
+    if shutil.which("loginctl") is not None:
+        try:
+            user = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
+        except Exception:
+            user = ""
+        if user:
+            try:
+                l_proc = subprocess.run(
+                    ["loginctl", "show-user", user, "-p", "Linger", "--value"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                if l_proc.returncode == 0:
+                    linger = (l_proc.stdout or "").strip().lower() == "yes"
+                    if not linger:
+                        warnings.append(
+                            f"Linger disabled for {user}; run `loginctl enable-linger {user}` for reboot persistence"
+                        )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    return {"services": services, "linger": linger, "warnings": warnings}
+
+
 def sync_local_dotfiles(
     *,
     repo_dir: Path | None = None,
@@ -3040,6 +3176,7 @@ def sync_local_dotfiles(
     include_all: bool = False,
     pull: bool = True,
     dry_run: bool = False,
+    ensure_services: bool = True,
     timeout_s: float = 60.0,
 ) -> dict[str, Any]:
     """Pull ~/dotfiles (when clean on default branch) and safely re-apply stowed packages locally."""
@@ -3242,6 +3379,11 @@ def sync_local_dotfiles(
             continue
         applied.append(pkg)
 
+    svc_info = (
+        _ensure_factory_systemd_units(home, timeout_s=min(20.0, float(timeout_s)))
+        if (not dry_run and ensure_services)
+        else {"services": {}, "linger": None, "warnings": []}
+    )
     failed = len(conflicts)
     return {
         "ok": failed == 0,
@@ -3256,6 +3398,9 @@ def sync_local_dotfiles(
         "would_apply": would_apply,
         "skipped": skipped_tools,
         "conflicts": conflicts,
+        "services": svc_info["services"],
+        "linger": svc_info["linger"],
+        "warnings": svc_info["warnings"],
         "failed": failed,
     }
 
@@ -3508,8 +3653,12 @@ def format_fleet_sync_dotfiles_text(report: Mapping[str, Any]) -> str:
         pkg_text = ",".join(str(p) for p in (pkgs or ())) or "-"
         sha = h_res.get("head_sha") or "-"
         err = f" error={h_res['error']}" if h_res.get("error") else ""
+        svcs = h_res.get("services") or {}
+        svc_part = f" services=[{','.join(f'{k}={v}' for k, v in sorted(svcs.items()))}]" if svcs else ""
+        warns = h_res.get("warnings") or ()
+        warn_part = f" warnings=[{'; '.join(str(w) for w in warns)}]" if warns else ""
         lines.append(
             f"  {h_name}: ok={h_res.get('ok', True)} head={sha} pulled={h_res.get('pulled', False)} "
-            f"packages=[{pkg_text}] failed={h_res.get('failed', 0)}{err}"
+            f"packages=[{pkg_text}] failed={h_res.get('failed', 0)}{svc_part}{warn_part}{err}"
         )
     return "\n".join(lines)

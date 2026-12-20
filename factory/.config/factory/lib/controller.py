@@ -2545,13 +2545,31 @@ class FactoryController:
             pass
         return None
 
-    def _revive_watch_in_workspace(self, workspace_id: str, *, exclude_panes: set[str] | None = None) -> bool:
+    def _revive_watch_in_workspace(
+        self,
+        workspace_id: str,
+        *,
+        exclude_panes: set[str] | None = None,
+        require_shell: bool = False,
+    ) -> bool:
         try:
             panes = self.herdr.pane_list(workspace_id)
         except Exception:
             panes = []
         known_board, known_beads, known_stats = self._known_hq_panes(workspace_id)
         excluded = exclude_panes or set()
+        pane_is_shell_fn = getattr(self.herdr, "pane_is_shell", None) if require_shell else None
+        if require_shell and not callable(pane_is_shell_fn):
+            return False
+        if require_shell:
+            for p in panes:
+                if not isinstance(p, dict) or not p.get("pane_id"):
+                    continue
+                pid = str(p["pane_id"])
+                if pid in excluded or p.get("agent") or p.get("agent_status"):
+                    continue
+                if self._pane_is_watch_board(p, known_board) and not pane_is_shell_fn(pid):
+                    return False
         target_pane: str | None = None
         for p in panes:
             if not isinstance(p, dict) or not p.get("pane_id"):
@@ -2562,6 +2580,8 @@ class FactoryController:
             if p.get("agent") or p.get("agent_status"):
                 continue
             if self._pane_is_beads_tracker(p, known_beads) or self._pane_is_stats_watch(p, known_stats):
+                continue
+            if require_shell and not pane_is_shell_fn(pid):
                 continue
             if self._pane_is_watch_board(p, known_board):
                 target_pane = pid
@@ -2594,7 +2614,7 @@ class FactoryController:
             return False
         return False
 
-    def _up_worker(self, hq_dir: Path, *, focus: bool = True) -> dict[str, Any]:
+    def _up_worker(self, hq_dir: Path, *, focus: bool = True, ensure_pane: bool = False) -> dict[str, Any]:
         cwd = str(hq_dir)
         existing_worker = self._find_existing_worker()
         if existing_worker:
@@ -2602,8 +2622,11 @@ class FactoryController:
             if focus:
                 self.herdr.workspace_focus(existing_worker)
             restarted_watch = False
-            if not self.dry_run and not getattr(self.herdr, "dry_run", False) and not is_watch_running(self.ledger.db_path):
-                restarted_watch = self._revive_watch_in_workspace(existing_worker)
+            if not self.dry_run and not getattr(self.herdr, "dry_run", False):
+                if ensure_pane:
+                    restarted_watch = self._revive_watch_in_workspace(existing_worker, require_shell=True)
+                elif not is_watch_running(self.ledger.db_path):
+                    restarted_watch = self._revive_watch_in_workspace(existing_worker)
             return {
                 "action": "worker_restarted" if restarted_watch else "worker_already_running",
                 "role": "worker",
@@ -3397,13 +3420,21 @@ class FactoryController:
         with_proactive: bool = False,
         with_decisions: bool = False,
         with_deployments: bool = False,
+        focus: bool = True,
+        ensure_pane: bool = False,
+        if_worker: bool = False,
     ) -> dict[str, Any]:
         """Initialize singleton factory-hq workspace at top of list with CEO + live boards (or headless worker)."""
         self._refresh_fleet_config()
+        if if_worker and not self.fleet_config.is_worker():
+            return {
+                "action": "skipped_not_worker",
+                "role": self.fleet_config.role,
+            }
         hq_dir = Path(hq_cwd or Path.home() / ".local/state/factory").resolve()
         hq_dir.mkdir(parents=True, exist_ok=True)
         if worker or self.fleet_config.is_worker():
-            return self._up_worker(hq_dir)
+            return self._up_worker(hq_dir, focus=focus, ensure_pane=ensure_pane)
         self._reconcile_master_fleet_on_up()
         cwd = str(hq_dir)
 

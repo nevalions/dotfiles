@@ -13178,6 +13178,80 @@ class TestAdvanceAndWatchRevival(unittest.TestCase):
             self.assertEqual(pane_runs[0][1][0], "w-worker:p1")
             self.assertIn("watch", pane_runs[0][1][1])
 
+    def test_up_worker_if_worker_and_ensure_pane_behavior(self) -> None:
+        from lib.controller import acquire_watch_lock, release_watch_lock
+        from lib.fleet import FleetConfig
+
+        class ShellAwareWorkerHerdr(FakeHerdr):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dry_run = False
+                self.shell_map: dict[str, bool] = {}
+
+            def is_inside_herdr(self) -> bool:
+                return True
+
+            def pane_is_shell(self, pane_id: str) -> bool:
+                return self.shell_map.get(pane_id, False)
+
+        with tempfile.TemporaryDirectory(prefix="factory-worker-persist-") as td:
+            base = Path(td)
+            db_path = base / "state.db"
+            ledger = FactoryLedger(db_path=db_path)
+
+            master_herdr = ShellAwareWorkerHerdr()
+            master_ctl = FactoryController(
+                ledger=ledger,
+                herdr=master_herdr,
+                prompts_dir=PROMPTS_DIR,
+                dry_run=False,
+                fleet_config=FleetConfig(role="master", host_name="bay-claw"),
+            )
+            skipped = master_ctl.up(hq_cwd=base, worker=True, if_worker=True, ensure_pane=True, focus=False)
+            self.assertEqual(skipped, {"action": "skipped_not_worker", "role": "master"})
+            self.assertEqual(master_herdr.calls, [])
+
+            herdr = ShellAwareWorkerHerdr()
+            herdr.workspaces.append({"workspace_id": "w-worker", "label": "factory-worker"})
+            herdr.panes["w-worker"] = [
+                {
+                    "pane_id": "w-worker:p1",
+                    "terminal_title_stripped": "factory-ctl watch",
+                    "agent": None,
+                }
+            ]
+            herdr.shell_map["w-worker:p1"] = False
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=PROMPTS_DIR,
+                dry_run=False,
+                fleet_config=FleetConfig(role="worker", host_name="asus-nix", master="bay-claw"),
+            )
+
+            fd = acquire_watch_lock(db_path)
+            self.assertIsNotNone(fd)
+            try:
+                # Watch TUI already running in pane: must neither focus nor re-send watch.
+                noop = ctl.up(hq_cwd=base, worker=True, if_worker=True, ensure_pane=True, focus=False)
+                self.assertEqual(noop["action"], "worker_already_running")
+                self.assertFalse(noop["restarted_watch"])
+                self.assertEqual([c for c in herdr.calls if c[0] in ("workspace_focus", "pane_run")], [])
+
+                # Pane recovered as a bare shell while daemon holds watch.lock: relaunch TUI without focusing.
+                herdr.shell_map["w-worker:p1"] = True
+                herdr.panes["w-worker"][0]["terminal_title_stripped"] = "linroot@asus-nix:~/.local/state/factory"
+                revived = ctl.up(hq_cwd=base, worker=True, if_worker=True, ensure_pane=True, focus=False)
+                self.assertEqual(revived["action"], "worker_restarted")
+                self.assertTrue(revived["restarted_watch"])
+                self.assertEqual([c for c in herdr.calls if c[0] == "workspace_focus"], [])
+                pane_runs = [c for c in herdr.calls if c[0] == "pane_run"]
+                self.assertEqual(len(pane_runs), 1)
+                self.assertEqual(pane_runs[0][1][0], "w-worker:p1")
+                self.assertIn("watch", pane_runs[0][1][1])
+            finally:
+                release_watch_lock(db_path, fd)
+
     def test_watch_lock_mutual_exclusion_and_release(self) -> None:
         from lib.controller import acquire_watch_lock, is_watch_running, release_watch_lock
 

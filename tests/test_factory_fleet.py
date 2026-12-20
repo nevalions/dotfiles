@@ -6746,6 +6746,139 @@ class TestFleetSyncDotfiles(unittest.TestCase):
         self.assertEqual(args.package, ["agy"])
         self.assertTrue(args.json)
 
+        up_args = parser.parse_args(["up", "--worker", "--if-worker", "--ensure-pane", "--no-focus"])
+        self.assertTrue(up_args.worker)
+        self.assertTrue(up_args.if_worker)
+        self.assertTrue(up_args.ensure_pane)
+        self.assertTrue(up_args.no_focus)
+
+    def test_ensure_factory_systemd_units_role_and_linger_handling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg_dir = home / ".config" / "factory"
+            unit_dir = home / ".config" / "systemd" / "user"
+            cfg_dir.mkdir(parents=True)
+            unit_dir.mkdir(parents=True)
+            (unit_dir / "factory-watch.service").write_text("[Unit]\n", encoding="utf-8")
+            (unit_dir / "factory-worker-space.service").write_text("[Unit]\n", encoding="utf-8")
+
+            # Master ensures only factory-watch.service, never factory-worker-space.service.
+            (cfg_dir / "fleet.json").write_text(json.dumps({"role": "master"}), encoding="utf-8")
+            calls: list[list[str]] = []
+
+            def fake_run(argv, **_kwargs):
+                calls.append(list(argv))
+                if argv[:3] == ["systemctl", "--user", "daemon-reload"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                if argv[:3] == ["systemctl", "--user", "is-enabled"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout="enabled\n", stderr="")
+                if argv[:3] == ["systemctl", "--user", "is-active"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout="active\n", stderr="")
+                if argv[0] == "loginctl":
+                    return subprocess.CompletedProcess(argv, 0, stdout="yes\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with mock.patch("lib.fleet.shutil.which", return_value="/usr/bin/fake"), mock.patch(
+                "lib.fleet.subprocess.run", side_effect=fake_run
+            ):
+                master_res = fleet._ensure_factory_systemd_units(home)
+            self.assertEqual(master_res["services"], {"factory-watch.service": "already_active"})
+            self.assertTrue(master_res["linger"])
+            self.assertEqual(master_res["warnings"], [])
+
+            # Worker enables+starts both units when linked/inactive and warns when linger is off.
+            (cfg_dir / "fleet.json").write_text(json.dumps({"role": "worker"}), encoding="utf-8")
+            calls.clear()
+
+            def fake_worker_run(argv, **_kwargs):
+                calls.append(list(argv))
+                if argv[:3] == ["systemctl", "--user", "daemon-reload"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                if argv[:3] == ["systemctl", "--user", "is-enabled"]:
+                    return subprocess.CompletedProcess(argv, 1, stdout="linked\n", stderr="")
+                if argv[:3] == ["systemctl", "--user", "is-active"]:
+                    return subprocess.CompletedProcess(argv, 3, stdout="inactive\n", stderr="")
+                if argv[:4] == ["systemctl", "--user", "enable", "--now"]:
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                if argv[0] == "loginctl":
+                    return subprocess.CompletedProcess(argv, 0, stdout="no\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with mock.patch("lib.fleet.shutil.which", return_value="/usr/bin/fake"), mock.patch(
+                "lib.fleet.subprocess.run", side_effect=fake_worker_run
+            ):
+                worker_res = fleet._ensure_factory_systemd_units(home)
+            self.assertEqual(
+                worker_res["services"],
+                {
+                    "factory-watch.service": "enabled_started",
+                    "factory-worker-space.service": "enabled_started",
+                },
+            )
+            self.assertFalse(worker_res["linger"])
+            self.assertTrue(any("enable-linger" in w for w in worker_res["warnings"]))
+            self.assertIn(["systemctl", "--user", "enable", "--now", "factory-watch.service"], calls)
+            self.assertIn(["systemctl", "--user", "enable", "--now", "factory-worker-space.service"], calls)
+
+            # Unavailable user systemd bus degrades cleanly without failing sync.
+            def fake_unavail(argv, **_kwargs):
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="Failed to connect to bus")
+
+            with mock.patch("lib.fleet.shutil.which", return_value="/usr/bin/fake"), mock.patch(
+                "lib.fleet.subprocess.run", side_effect=fake_unavail
+            ):
+                unavail_res = fleet._ensure_factory_systemd_units(home)
+            self.assertEqual(
+                unavail_res["services"],
+                {
+                    "factory-watch.service": "skipped_systemd_unavailable",
+                    "factory-worker-space.service": "skipped_systemd_unavailable",
+                },
+            )
+            self.assertEqual(len(unavail_res["warnings"]), 1)
+
+            # Format output includes services and warnings.
+            text = fleet.format_fleet_sync_dotfiles_text(
+                {
+                    "dry_run": False,
+                    "host": "bay-claw",
+                    "role": "master",
+                    "hosts": {
+                        "asus-nix": {
+                            "ok": True,
+                            "head_sha": "abc1234",
+                            "pulled": True,
+                            "applied": ["factory"],
+                            "services": worker_res["services"],
+                            "warnings": worker_res["warnings"],
+                            "failed": 0,
+                        }
+                    },
+                    "offline_machines": [],
+                    "summary": {"ok": True, "applied_packages": 1, "would_apply_packages": 0, "failed_hosts": 0},
+                }
+            )
+            self.assertIn("factory-worker-space.service=enabled_started", text)
+            self.assertIn("enable-linger", text)
+
+    def test_sync_local_dotfiles_dry_run_skips_systemd_ensure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "dotfiles"
+            home = base / "home"
+            home.mkdir()
+            self._init_git_repo(repo)
+            with mock.patch("lib.fleet._ensure_factory_systemd_units") as mock_ensure:
+                res = fleet.sync_local_dotfiles(
+                    repo_dir=repo,
+                    target_home=home,
+                    packages=["agy"],
+                    pull=False,
+                    dry_run=True,
+                )
+            self.assertTrue(res["ok"])
+            mock_ensure.assert_not_called()
+
     def test_relay_ceo_packet_to_master_skips_busy_and_rejects_not_started(self) -> None:
         pkt = {"event": "BLOCKED", "lane_id": "lane-1", "stage": "plan"}
         for busy_status in ("working", "blocked"):

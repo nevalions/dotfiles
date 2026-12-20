@@ -1,0 +1,17 @@
+[Unit]
+Description=Ensure Workday Agent Factory worker workspace exists
+After=default.target factory-watch.service
+Wants=factory-watch.service
+ConditionPathExists=%h/.config/factory/fleet.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=-%h/.local/state/factory
+Environment=PATH=%h/.local/bin:%h/.gemini/antigravity-cli/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=FACTORY_HERDR_BACKEND=app
+Environment=FACTORY_HERDR_ATTACH=1
+ExecStart=%h/.local/bin/factory-ctl up --worker --if-worker --ensure-pane --no-focus
+
+[Install]
+WantedBy=default.target
