@@ -11,7 +11,7 @@ This document describes the Workday Herdr Agent Factory wiki workflow for `linro
 
 ## Worker Closeout Delta Receipt (`.factory/wiki_delta.json`)
 
-In default `queue` mode, worker lanes never hold `WAIT_WIKI_LOCK` and never push directly to `git.butakov.su`. At closeout, `brain-<id>` writes `.factory/wiki_delta.json`, runs `factory-ctl wiki enqueue .factory/wiki_delta.json`, and writes `.factory/closeout.json`. Both `factory-ctl wiki validate` and `factory-ctl wiki enqueue` (as well as closeout fallback enqueue) render candidate markdown in a temp directory and run `markdownlint-cli2` preflight before queueing:
+In default `queue` mode, worker lanes never hold `WAIT_WIKI_LOCK` and never push directly to `git.butakov.su`. At closeout, `brain-<id>` writes `.factory/wiki_delta.json`, runs `factory-ctl wiki enqueue .factory/wiki_delta.json`, and writes `.factory/closeout.json`. During rendering (and `preflight_wiki_delta_markdown`), `wiki_hub.py` safely wraps bare `http(s)://` URLs (`MD034`) and bare angle-bracket placeholders like `<siteKey>` (`MD033`) in backticks in newly written prose without modifying fenced code blocks, inline code spans, markdown links/images, reference link definitions, valid URL/email autolinks, HTML comments, `[[wikilinks]]`, YAML frontmatter scalars, or pre-existing lines in `RW/log.md`, `RW/index.md`, and existing topic pages. Both `factory-ctl wiki validate` and `factory-ctl wiki enqueue` (as well as closeout fallback enqueue) render candidate markdown in a temp directory and run `markdownlint-cli2` preflight before queueing; `validate` reports `"sanitized": true|false` in `preflight`, and non-sanitized violations (such as `@`-tokens like `postfix@-.service`/`tar@8.x`, `MD037`, `MD038`, or raw HTML tags with attributes/closing/self-closing syntax) still fail closed:
 
 ```json
 {
@@ -57,13 +57,18 @@ factory-ctl wiki init
 # 3. Inspect hub checkout, markdownlint-cli2 availability, and queue
 factory-ctl wiki status --json
 
-# 4. Manual hub refresh, queue inspection, tick, drain, or retry
+# 4. Manual hub refresh, queue inspection, tick, drain, retry, replace, or drop
 factory-ctl wiki sync
 factory-ctl wiki queue
 factory-ctl wiki tick
 factory-ctl wiki drain
 factory-ctl wiki retry <receipt_id>
+factory-ctl wiki enqueue <path> --replace
+factory-ctl wiki drop <receipt_id>
 ```
+
+- `factory-ctl wiki enqueue --replace` overwrites an existing `failed`, `pending`, or `pending_relay` receipt (preserving `created_at`, resetting `attempts=0` and `last_error=''`, and forwarding `--replace` on worker relay). It rejects `applied`, `processing`, and `relayed` receipts without mutation and keeps any open `wiki_queue_failed` alert open until applied or dropped.
+- `factory-ctl wiki drop <receipt_id>` removes a non-`applied`, non-`processing` receipt from `wiki_queue`, records a `wiki_delta_dropped` event, and resolves matching open `wiki_queue_failed` alerts (`dedupe_key=wiki_queue:<receipt_id>`, or unkeyed legacy title fallback when no other failed item shares the title) with `resolved_by="wiki_delta_dropped"`.
 
 ## Legacy Direct Mode Fallback
 

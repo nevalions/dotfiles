@@ -20,22 +20,33 @@ if str(FACTORY_CFG) not in sys.path:
 
 from lib.artifacts import factory_dir, write_json  # noqa: E402
 from lib.controller import FactoryController  # noqa: E402
-from lib.fleet import FleetConfig, FleetMachine, RemoteHostSnapshot, build_local_snapshot, deserialize_remote_snapshot  # noqa: E402
+from lib.fleet import (  # noqa: E402
+    FleetConfig,
+    FleetMachine,
+    RemoteHostSnapshot,
+    build_local_snapshot,
+    deserialize_remote_snapshot,
+    relay_wiki_delta_to_master,
+)
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.ledger import FactoryLedger  # noqa: E402
 from lib.wiki_hub import (  # noqa: E402
     WIKI_HUB_LINT_DEDUPE_KEY,
     WikiHubConfig,
     WikiValidationError,
+    apply_delta_to_worktree,
     decode_delta_b64,
     drain_wiki_queue,
+    drop_wiki_queue_item,
     encode_delta_b64,
+    enqueue_wiki_delta_receipt,
     ensure_wiki_hub_synced,
     find_markdownlint,
     init_wiki_hub,
     inspect_wiki_hub,
     preflight_wiki_delta_markdown,
     process_next_wiki_delta,
+    sanitize_markdown_text,
     validate_wiki_delta,
 )
 
@@ -761,10 +772,10 @@ class TestFactoryWikiHub(unittest.TestCase):
             env = {**os.environ, "FACTORY_WIKI_CONFIG": str(cfg_path)}
 
             bad_cases = [
-                ("md033", "Replaced <node> placeholder."),
+                ("md033-html-attr", 'Raw <div class="raw">html</div> tag.'),
+                ("md033-self-closing", "Break <br/> tag."),
                 ("md034-svc", "Restarted postfix@-.service cleanly."),
                 ("md034-pkg", "Upgraded tar@8.x package."),
-                ("md034-url", "See https://example.com/runbook for details."),
                 ("md037", "Avoid _ spaced _ emphasis."),
                 ("md038", "Avoid ` bad` inline code."),
             ]
@@ -856,6 +867,44 @@ class TestFactoryWikiHub(unittest.TestCase):
             self.assertEqual(enq_ok.returncode, 0, enq_ok.stdout)
             self.assertEqual(ledger.wiki_queue_summary()["pending"], 1)
 
+            auto_san_delta = _sample_delta(201, lane_id="lane-pf-sanitized")
+            auto_san_text = "Replaced <node> placeholder and see https://example.com/runbook for details."
+            auto_san_delta["summary"] = auto_san_text
+            auto_san_delta["source_page"]["key_claims"] = [auto_san_text]
+            auto_san_file = base / "auto-san.json"
+            auto_san_file.write_text(json.dumps(auto_san_delta), encoding="utf-8")
+
+            val_san = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "wiki", "validate", str(auto_san_file)],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(val_san.returncode, 0, val_san.stdout)
+            val_san_payload = json.loads(val_san.stdout)
+            self.assertTrue(val_san_payload["ok"])
+            self.assertTrue(val_san_payload["preflight"]["sanitized"])
+
+            enq_san = subprocess.run(
+                [
+                    sys.executable,
+                    str(FACTORY_CTL),
+                    "--db",
+                    str(db),
+                    "wiki",
+                    "enqueue",
+                    str(auto_san_file),
+                    "--no-relay",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(enq_san.returncode, 0, enq_san.stdout)
+            self.assertEqual(ledger.wiki_queue_summary()["pending"], 2)
+
     @unittest.skipUnless(find_markdownlint() is not None, "markdownlint-cli2 required")
     def test_closeout_enqueue_rejects_markdownlint_delta_and_opens_alert(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wiki-closeout-lint-") as td:
@@ -882,7 +931,7 @@ class TestFactoryWikiHub(unittest.TestCase):
             ledger.update_lane(lane.lane_id, stage="closeout", status="RUN", last_candidate_sha="sha-lint")
             write_json(fdir / "delivery.json", {"status": "delivered", "commit_sha": "abc123def456"})
             bad_delta = _sample_delta(201, lane_id=lane.lane_id)
-            bad_delta["source_page"]["key_claims"] = ["Bad <node> placeholder in prose."]
+            bad_delta["source_page"]["key_claims"] = ['Raw <div class="bad">html</div> in prose.']
             write_json(fdir / "wiki_delta.json", bad_delta)
             write_json(fdir / "closeout.json", {"status": "done", "honcho": "ok", "wiki": "bad"})
             with mock.patch.object(herdr, "agent_prompt") as spy_prompt:
@@ -976,9 +1025,9 @@ class TestFactoryWikiHub(unittest.TestCase):
             ]
             self.assertEqual(len(hub_lint_alerts_2), 1)
 
-            # 3) Delta introducing a NEW MD033 error in RW/log.md (trailing past >800 bytes of pre-existing errors) FAILS CLOSED.
+            # 3) Delta introducing a NEW MD037 error in RW/log.md (trailing past >800 bytes of pre-existing errors) FAILS CLOSED.
             d3_raw = _sample_delta(303, lane_id="lane-bad-log")
-            d3_raw["summary"] = "Added <new-log-tag> in log."
+            d3_raw["summary"] = "Avoid _ spaced _ emphasis in log."
             d3 = validate_wiki_delta(d3_raw)
             ledger.enqueue_wiki_delta(d3["receipt_id"], d3, lane_id="lane-bad-log", repo_name="dotfiles", title=d3["title"])
             res3 = process_next_wiki_delta(ledger, cfg, push=True)
@@ -1003,6 +1052,477 @@ class TestFactoryWikiHub(unittest.TestCase):
             self.assertEqual(res4["action"], "failed")
             self.assertIn("RW/sources/", res4["error"])
             self.assertEqual(ledger.get_wiki_queue_item(d4["receipt_id"]).status, "failed")
+
+    def test_sanitize_markdown_text_edge_cases_and_idempotence(self) -> None:
+        cases = [
+            (
+                "Visit https://cv.butakov.su and http://captcha.butakov.su.",
+                "Visit `https://cv.butakov.su` and `http://captcha.butakov.su`.",
+            ),
+            (
+                "Punct: https://a.example, https://b.example; https://c.example: https://d.example! https://e.example?",
+                "Punct: `https://a.example`, `https://b.example`; `https://c.example`: `https://d.example`! `https://e.example`?",
+            ),
+            (
+                'Quoted "https://q.example" and \'https://s.example\'.',
+                'Quoted "`https://q.example`" and \'`https://s.example`\'.',
+            ),
+            (
+                "Parens (https://example.com/a) and https://en.wikipedia.org/wiki/Foo_(bar). and https://example.com/a(b))",
+                "Parens (`https://example.com/a`) and `https://en.wikipedia.org/wiki/Foo_(bar)`. and `https://example.com/a(b)`)",
+            ),
+            (
+                "Delims [https://example.com/x] and {https://example.com/y}.",
+                "Delims [`https://example.com/x`] and {`https://example.com/y`}.",
+            ),
+            (
+                "KEY=https://cv.butakov.su/path",
+                "KEY=`https://cv.butakov.su/path`",
+            ),
+            (
+                "URL+placeholder https://captcha.butakov.su/<siteKey>/ and https://captcha.butakov.su/server/keys/<siteKey>.",
+                "URL+placeholder `https://captcha.butakov.su/<siteKey>/` and `https://captcha.butakov.su/server/keys/<siteKey>`.",
+            ),
+            (
+                "Placeholders <siteKey>, /<siteKey>/, /server/keys/<siteKey>, <lane_id>, <v1.2>, <foo><bar>",
+                "Placeholders `<siteKey>`, /`<siteKey>`/, /server/keys/`<siteKey>`, `<lane_id>`, `<v1.2>`, `<foo><bar>`",
+            ),
+            (
+                "Keep a < b and 0 < n < 10 and arrows -> <- untouched.",
+                "Keep a < b and 0 < n < 10 and arrows -> <- untouched.",
+            ),
+            (
+                'Keep <div class="x">hi</div> and <br/> and </span> untouched.',
+                'Keep <div class="x">hi</div> and <br/> and </span> untouched.',
+            ),
+            (
+                "Inline `https://keep.example` and `` `https://multi.example` <tag> `` and `<siteKey>`",
+                "Inline `https://keep.example` and `` `https://multi.example` <tag> `` and `<siteKey>`",
+            ),
+            (
+                "Links [text](https://example.com) and ![alt](https://example.com/a(1).png \"T\") and [https://same.example](https://same.example)",
+                "Links [text](https://example.com) and ![alt](https://example.com/a(1).png \"T\") and [https://same.example](https://same.example)",
+            ),
+            (
+                "[ref]: https://ref.example/path\n\nBody https://body.example",
+                "[ref]: https://ref.example/path\n\nBody `https://body.example`",
+            ),
+            (
+                "Autolinks <https://auto.example> <http://plain.example> <mailto:a@b.su> <user@example.com>",
+                "Autolinks <https://auto.example> <http://plain.example> <mailto:a@b.su> <user@example.com>",
+            ),
+            (
+                "Wikilinks [[slug]] and [[slug|label]] and [[slug|see https://example.com <x>]]",
+                "Wikilinks [[slug]] and [[slug|label]] and [[slug|see https://example.com <x>]]",
+            ),
+            (
+                "<!-- https://comment.example <tag>\nline2 https://c2.example -->\nAfter https://after.example",
+                "<!-- https://comment.example <tag>\nline2 https://c2.example -->\nAfter `https://after.example`",
+            ),
+            (
+                "```sh\ncurl https://fenced.example/<siteKey>\n```\n~~~md\n<inside>\n~~~~\nOutside <outside>",
+                "```sh\ncurl https://fenced.example/<siteKey>\n```\n~~~md\n<inside>\n~~~~\nOutside `<outside>`",
+            ),
+            (
+                "   ```txt\nhttps://indented-fence.example <x>\n   ```\nAfter <y>",
+                "   ```txt\nhttps://indented-fence.example <x>\n   ```\nAfter `<y>`",
+            ),
+            (
+                "```txt\nhttps://unclosed.example <x>\n",
+                "```txt\nhttps://unclosed.example <x>\n",
+            ),
+            (
+                "Mixed https://example.com/<div class=\"x\">",
+                "Mixed `https://example.com/`<div class=\"x\">",
+            ),
+        ]
+        for raw, expected in cases:
+            once = sanitize_markdown_text(raw)
+            self.assertEqual(once, expected, f"input={raw!r}")
+            twice = sanitize_markdown_text(once)
+            self.assertEqual(twice, once, f"not idempotent for {raw!r}")
+
+    @unittest.skipUnless(find_markdownlint() is not None, "markdownlint-cli2 required")
+    def test_kube_x22nc_shaped_delta_applies_and_lints_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-kube-x22nc-") as td:
+            base = Path(td)
+            bare, seed = _create_wiki_origin(base)
+            # Add pre-existing lines that must NOT be rewritten.
+            (seed / "RW" / "log.md").write_text(
+                "# Wiki log\n\n## [2026-12-01 00:00] ingest | Old\n\n- notes: Legacy https://old.example <old>\n",
+                encoding="utf-8",
+            )
+            (seed / "RW" / "index.md").write_text(
+                "# Wiki index\n\n"
+                "**Status: 1 sources ingested.**\n\n"
+                "## Sources (1)\n\n"
+                "- [[initial-source]] — legacy https://old-index.example\n\n"
+                "## Topics (1)\n\n"
+                "- [[factory-topic]] — existing rich topic summary\n\n"
+                "## Entities (0)\n\n"
+                "## Synthesis (0)\n",
+                encoding="utf-8",
+            )
+            (seed / "RW" / "topics" / "factory-topic.md").write_text(
+                "---\n"
+                "type: topic\n"
+                "title: Factory Topic\n"
+                "created: 2026-12-01\n"
+                "updated: 2026-12-01\n"
+                "status: growing\n"
+                "sources: [initial-source]\n"
+                "tags: [factory]\n"
+                "---\n\n"
+                "# Factory Topic\n\n"
+                "## Overview\n\n"
+                "- Existing line with https://old-topic.example and <oldTag>.\n",
+                encoding="utf-8",
+            )
+            _git(["add", "RW"], cwd=seed)
+            _git(["commit", "-m", "seed legacy"], cwd=seed)
+            _git(["push", "origin", "main"], cwd=seed)
+
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main", max_attempts=1)
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            delta_raw = {
+                "schema_version": 1,
+                "receipt_id": "kube-x22nc:ea51228293ef",
+                "lane_id": "kube-x22nc",
+                "repo_name": "kube-lvl47",
+                "commit_sha": "ea51228293ef133eefe870eb5e6bf26d3efc7a9b",
+                "title": "Rollout https://cv.butakov.su with <siteKey>",
+                "summary": "Rolled out https://cv.butakov.su wired to https://captcha.butakov.su.",
+                "raw_evidence": {
+                    "slug": "kube-lvl47-cv-butakov-su-rollout-2026-12-19",
+                    "content": "# Evidence\n\n- Already wrapped `https://cv.butakov.su`, `/<siteKey>/`, and `ops@example.com`.\n",
+                },
+                "source_page": {
+                    "slug": "kube-lvl47-cv-butakov-su-rollout-2026-12-19",
+                    "title": "Rollout https://cv.butakov.su with <siteKey>",
+                    "tags": ["kube-lvl47", "cap"],
+                    "summary_bullets": [
+                        "Public app at https://cv.butakov.su validates via https://captcha.butakov.su.",
+                    ],
+                    "key_claims": [
+                        "Endpoint /server/keys/<siteKey> and /<siteKey>/ verify tokens.",
+                        "Contact `ops@example.com` via <https://captcha.butakov.su>.",
+                    ],
+                    "related": ["factory-topic"],
+                },
+                "topic_updates": [
+                    {
+                        "category": "topics",
+                        "slug": "factory-topic",
+                        "section": "Updates",
+                        "bullets": [
+                            "Verified `https://cv.butakov.su` and `/<siteKey>/` for `ops@example.com`.",
+                        ],
+                        "tags": ["kube-lvl47"],
+                    }
+                ],
+            }
+            delta = validate_wiki_delta(delta_raw)
+            pf = preflight_wiki_delta_markdown(delta, cfg=cfg)
+            self.assertTrue(pf["ok"])
+            self.assertTrue(pf["sanitized"])
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ledger.enqueue_wiki_delta(
+                delta["receipt_id"],
+                delta,
+                lane_id=delta["lane_id"],
+                repo_name=delta["repo_name"],
+                commit_sha=delta["commit_sha"],
+                title=delta["title"],
+            )
+            res = process_next_wiki_delta(ledger, cfg, push=True)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["action"], "applied")
+
+            src_text = (hub / "RW" / "sources" / "kube-lvl47-cv-butakov-su-rollout-2026-12-19.md").read_text(encoding="utf-8")
+            self.assertIn("title: Rollout https://cv.butakov.su with <siteKey>", src_text)
+            self.assertIn("# Rollout `https://cv.butakov.su` with `<siteKey>`", src_text)
+            self.assertIn("/server/keys/`<siteKey>`", src_text)
+            self.assertIn("/`<siteKey>`/", src_text)
+            self.assertNotIn("``", src_text)
+
+            topic_text = (hub / "RW" / "topics" / "factory-topic.md").read_text(encoding="utf-8")
+            self.assertIn("- Existing line with https://old-topic.example and <oldTag>.", topic_text)
+            self.assertIn("Verified `https://cv.butakov.su` and `/<siteKey>/` for `ops@example.com`.", topic_text)
+            self.assertNotIn("``", topic_text)
+
+            ev_text = (hub / "RW" / "raw-evidence" / "kube-lvl47-cv-butakov-su-rollout-2026-12-19.md").read_text(encoding="utf-8")
+            self.assertIn("Already wrapped `https://cv.butakov.su`, `/<siteKey>/`, and `ops@example.com`.", ev_text)
+            self.assertNotIn("``", ev_text)
+
+            log_text = (hub / "RW" / "log.md").read_text(encoding="utf-8")
+            self.assertIn("- notes: Legacy https://old.example <old>", log_text)
+            self.assertIn("`https://cv.butakov.su`", log_text)
+
+            index_text = (hub / "RW" / "index.md").read_text(encoding="utf-8")
+            self.assertIn("- [[initial-source]] — legacy https://old-index.example", index_text)
+            self.assertIn("`https://captcha.butakov.su`", index_text)
+
+    def test_wiki_enqueue_replace_and_worker_relay(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-replace-") as td:
+            base = Path(td)
+            db = base / "state.db"
+            cfg_path = base / "wiki.json"
+            cfg_path.write_text(json.dumps({"wiki_dir": str(base / "missing-hub")}), encoding="utf-8")
+            env = {**os.environ, "FACTORY_WIKI_CONFIG": str(cfg_path)}
+            ledger = FactoryLedger(db_path=db)
+
+            d1 = validate_wiki_delta(_sample_delta(401, lane_id="lane-rep", commit_sha="1111111111112222"))
+            rec1, created1, replaced1 = enqueue_wiki_delta_receipt(ledger, d1)
+            self.assertTrue(created1)
+            self.assertFalse(replaced1)
+            orig_created_at = rec1.created_at
+
+            # Simulate failed receipt with open alert.
+            ledger.claim_next_wiki_queue_item()
+            ledger.fail_wiki_queue_item(rec1.receipt_id, "boom", retryable=False, max_attempts=1)
+            alert, _ = ledger.open_alert(
+                f"Wiki delta failed: {rec1.title}",
+                source="wiki_queue_failed",
+                lane_id=rec1.lane_id,
+                dedupe_key=f"wiki_queue:{rec1.receipt_id}",
+                body="boom",
+            )
+
+            d2 = _sample_delta(402, lane_id="lane-rep", commit_sha="1111111111112222")
+            d2["receipt_id"] = rec1.receipt_id
+            d2["title"] = "Replaced title"
+            d2["summary"] = "Replaced summary"
+            d2_file = base / "d2.json"
+            d2_file.write_text(json.dumps(d2), encoding="utf-8")
+
+            # Without --replace, existing row is unchanged.
+            no_rep = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "--db", str(db), "wiki", "enqueue", str(d2_file), "--no-relay"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(no_rep.returncode, 0, no_rep.stdout)
+            no_rep_out = json.loads(no_rep.stdout)
+            self.assertFalse(no_rep_out["created"])
+            self.assertFalse(no_rep_out["replaced"])
+            self.assertEqual(ledger.get_wiki_queue_item(rec1.receipt_id).status, "failed")
+
+            # With --replace, failed row is overwritten and reset while preserving created_at and open alert.
+            rep = subprocess.run(
+                [
+                    sys.executable,
+                    str(FACTORY_CTL),
+                    "--db",
+                    str(db),
+                    "wiki",
+                    "enqueue",
+                    str(d2_file),
+                    "--no-relay",
+                    "--replace",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(rep.returncode, 0, rep.stdout)
+            rep_out = json.loads(rep.stdout)
+            self.assertTrue(rep_out["ok"])
+            self.assertFalse(rep_out["created"])
+            self.assertTrue(rep_out["replaced"])
+            updated = ledger.get_wiki_queue_item(rec1.receipt_id)
+            self.assertEqual(updated.status, "pending")
+            self.assertEqual(updated.attempts, 0)
+            self.assertEqual(updated.last_error, "")
+            self.assertEqual(updated.title, "Replaced title")
+            self.assertEqual(updated.created_at, orig_created_at)
+            self.assertEqual([a.alert_id for a in ledger.list_alerts(open_only=True)], [alert.alert_id])
+
+            # Replace pending row succeeds.
+            d3 = validate_wiki_delta({**d2, "title": "Replaced pending"})
+            rec3, created3, replaced3 = enqueue_wiki_delta_receipt(ledger, d3, replace=True)
+            self.assertFalse(created3)
+            self.assertTrue(replaced3)
+            self.assertEqual(rec3.title, "Replaced pending")
+
+            # Reject replacing processing, applied, and relayed rows.
+            ledger.claim_next_wiki_queue_item()
+            with self.assertRaises(WikiValidationError):
+                enqueue_wiki_delta_receipt(ledger, d3, replace=True)
+
+            bad_cli = subprocess.run(
+                [
+                    sys.executable,
+                    str(FACTORY_CTL),
+                    "--db",
+                    str(db),
+                    "wiki",
+                    "enqueue",
+                    str(d2_file),
+                    "--no-relay",
+                    "--replace",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(bad_cli.returncode, 1)
+            self.assertFalse(json.loads(bad_cli.stdout)["ok"])
+
+            ledger.complete_wiki_queue_item(rec1.receipt_id, applied_sha="deadbeef")
+            with self.assertRaises(ValueError):
+                ledger.enqueue_wiki_delta(rec1.receipt_id, d3, title="Nope", replace=True)
+
+            d_rel = validate_wiki_delta(_sample_delta(403, lane_id="lane-rel", commit_sha="3333333333334444"))
+            ledger.enqueue_wiki_delta(d_rel["receipt_id"], d_rel, status="pending_relay", title=d_rel["title"])
+            ledger.mark_wiki_queue_relayed(d_rel["receipt_id"])
+            with self.assertRaises(WikiValidationError):
+                enqueue_wiki_delta_receipt(ledger, d_rel, replace=True)
+
+            # Worker relay forwards --replace only when requested.
+            seen_argv: list[list[str]] = []
+
+            def _fake_run(_machine: str, argv: list[str], _timeout: float) -> dict[str, object]:
+                seen_argv.append(list(argv))
+                return {"ok": True}
+
+            ok1, _ = relay_wiki_delta_to_master("bay-claw", d_rel, run_fn=_fake_run)
+            ok2, _ = relay_wiki_delta_to_master("bay-claw", d_rel, replace=True, run_fn=_fake_run)
+            self.assertTrue(ok1 and ok2)
+            self.assertNotIn("--replace", seen_argv[0])
+            self.assertIn("--replace", seen_argv[1])
+
+    def test_wiki_drop_removes_item_and_reconciles_alerts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-drop-") as td:
+            base = Path(td)
+            db = base / "state.db"
+            cfg_path = base / "wiki.json"
+            cfg_path.write_text(json.dumps({"wiki_dir": str(base / "missing-hub")}), encoding="utf-8")
+            env = {**os.environ, "FACTORY_WIKI_CONFIG": str(cfg_path)}
+            ledger = FactoryLedger(db_path=db)
+
+            # Two failed receipts sharing a lane: dropping one must only close its own keyed alert.
+            d1 = validate_wiki_delta(_sample_delta(501, lane_id="lane-shared", commit_sha="aaaa11111111"))
+            d2 = validate_wiki_delta(_sample_delta(502, lane_id="lane-shared", commit_sha="bbbb22222222"))
+            ledger.enqueue_wiki_delta(d1["receipt_id"], d1, lane_id="lane-shared", title=d1["title"])
+            ledger.enqueue_wiki_delta(d2["receipt_id"], d2, lane_id="lane-shared", title=d2["title"])
+            ledger.claim_next_wiki_queue_item()
+            ledger.fail_wiki_queue_item(d1["receipt_id"], "err1", retryable=False, max_attempts=1)
+            ledger.claim_next_wiki_queue_item()
+            ledger.fail_wiki_queue_item(d2["receipt_id"], "err2", retryable=False, max_attempts=1)
+            ledger.open_alert(
+                f"Wiki delta failed: {d1['title']}",
+                source="wiki_queue_failed",
+                lane_id="lane-shared",
+                dedupe_key=f"wiki_queue:{d1['receipt_id']}",
+                body="err1",
+            )
+            a2, _ = ledger.open_alert(
+                f"Wiki delta failed: {d2['title']}",
+                source="wiki_queue_failed",
+                lane_id="lane-shared",
+                dedupe_key=f"wiki_queue:{d2['receipt_id']}",
+                body="err2",
+            )
+
+            drop_proc = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "--db", str(db), "wiki", "drop", d1["receipt_id"], "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(drop_proc.returncode, 0, drop_proc.stdout)
+            drop_out = json.loads(drop_proc.stdout)
+            self.assertTrue(drop_out["ok"])
+            self.assertTrue(drop_out["dropped"])
+            self.assertEqual(drop_out["previous_status"], "failed")
+            self.assertEqual(drop_out["alerts_resolved"], 1)
+            self.assertIsNone(ledger.get_wiki_queue_item(d1["receipt_id"]))
+            self.assertEqual([a.alert_id for a in ledger.list_alerts(open_only=True)], [a2.alert_id])
+
+            # Legacy unkeyed alert: shared title stays open until last matching failed item drops.
+            d3_raw = _sample_delta(503, lane_id="lane-leg", commit_sha="cccc33333333")
+            d4_raw = _sample_delta(504, lane_id="lane-leg", commit_sha="dddd44444444")
+            d3_raw["title"] = "Shared Failed Title"
+            d4_raw["title"] = "Shared Failed Title"
+            d3 = validate_wiki_delta(d3_raw)
+            d4 = validate_wiki_delta(d4_raw)
+            ledger.enqueue_wiki_delta(d3["receipt_id"], d3, lane_id="lane-leg", title=d3["title"])
+            ledger.enqueue_wiki_delta(d4["receipt_id"], d4, lane_id="lane-leg", title=d4["title"])
+            ledger.claim_next_wiki_queue_item()
+            ledger.fail_wiki_queue_item(d3["receipt_id"], "e3", retryable=False, max_attempts=1)
+            ledger.claim_next_wiki_queue_item()
+            ledger.fail_wiki_queue_item(d4["receipt_id"], "e4", retryable=False, max_attempts=1)
+            leg_alert, _ = ledger.open_alert(
+                "Wiki delta failed: Shared Failed Title",
+                source="wiki_queue_failed",
+                lane_id=None,
+                dedupe_key="",
+                body="legacy",
+            )
+            r3 = drop_wiki_queue_item(ledger, d3["receipt_id"])
+            self.assertEqual(r3["alerts_resolved"], 0)
+            self.assertIn(leg_alert.alert_id, [a.alert_id for a in ledger.list_alerts(open_only=True)])
+            r4 = drop_wiki_queue_item(ledger, d4["receipt_id"])
+            self.assertEqual(r4["alerts_resolved"], 1)
+            self.assertNotIn(leg_alert.alert_id, [a.alert_id for a in ledger.list_alerts(open_only=True)])
+
+            # Dropping pending, pending_relay, and relayed succeeds.
+            d_p = validate_wiki_delta(_sample_delta(505, lane_id="lane-p"))
+            ledger.enqueue_wiki_delta(d_p["receipt_id"], d_p, status="pending", title=d_p["title"])
+            self.assertEqual(drop_wiki_queue_item(ledger, d_p["receipt_id"])["previous_status"], "pending")
+
+            d_pr = validate_wiki_delta(_sample_delta(506, lane_id="lane-pr"))
+            ledger.enqueue_wiki_delta(d_pr["receipt_id"], d_pr, status="pending_relay", title=d_pr["title"])
+            self.assertEqual(drop_wiki_queue_item(ledger, d_pr["receipt_id"])["previous_status"], "pending_relay")
+
+            d_rl = validate_wiki_delta(_sample_delta(507, lane_id="lane-rl"))
+            ledger.enqueue_wiki_delta(d_rl["receipt_id"], d_rl, status="pending_relay", title=d_rl["title"])
+            ledger.mark_wiki_queue_relayed(d_rl["receipt_id"])
+            self.assertEqual(drop_wiki_queue_item(ledger, d_rl["receipt_id"])["previous_status"], "relayed")
+
+            # Reject dropping processing, applied, and unknown receipt IDs.
+            d_busy = validate_wiki_delta(_sample_delta(508, lane_id="lane-busy"))
+            ledger.enqueue_wiki_delta(d_busy["receipt_id"], d_busy, status="pending", title=d_busy["title"])
+            ledger.claim_next_wiki_queue_item()
+            with self.assertRaises(WikiValidationError):
+                drop_wiki_queue_item(ledger, d_busy["receipt_id"])
+
+            ledger.complete_wiki_queue_item(d_busy["receipt_id"], applied_sha="cafebabe")
+            bad_drop = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "--db", str(db), "wiki", "drop", d_busy["receipt_id"], "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(bad_drop.returncode, 1)
+            self.assertFalse(json.loads(bad_drop.stdout)["ok"])
+
+            unk_drop = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "--db", str(db), "wiki", "drop", "missing:0000", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(unk_drop.returncode, 1)
+            self.assertFalse(json.loads(unk_drop.stdout)["ok"])
+
+            # Verify wiki_delta_dropped event recorded.
+            events = ledger.list_events(kind="wiki_delta_dropped")
+            dropped_ids = {e.payload["receipt_id"] for e in events}
+            self.assertIn(d1["receipt_id"], dropped_ids)
+            self.assertIn(d_rl["receipt_id"], dropped_ids)
 
 
 if __name__ == "__main__":

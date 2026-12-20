@@ -49,6 +49,18 @@ SECRET_PATTERNS = (
 WIKILINK_RE = re.compile(r"\[\[([^\[\]]+)\]\]")
 FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+FENCE_OPEN_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
+REF_LINK_DEF_RE = re.compile(r" {0,3}\[[^\]]+\]:[ \t]+\S[^\r\n]*")
+AUTOLINK_RE = re.compile(
+    r"<(?:https?|mailto):[^\s<>]+>"
+    r"|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+>",
+    re.IGNORECASE,
+)
+BARE_URL_RE = re.compile(r"https?://(?:<[A-Za-z][A-Za-z0-9_.-]*>|[^\s`<>\"'])+")
+BARE_PLACEHOLDER_RE = re.compile(r"(?:<[A-Za-z][A-Za-z0-9_.-]*>)+")
+_URL_TRAILING_PUNCT = frozenset(".,;:!?'\"")
+_URL_CLOSING_DELIMS = {")": "(", "]": "[", "}": "{"}
 DEFAULT_MARKDOWNLINT_CONFIG_JSON = (
     json.dumps(
         {
@@ -646,6 +658,297 @@ def _normalize_markdown(text: str) -> str:
     return "\n".join(out_lines) + "\n"
 
 
+def _is_blank_line_after(text: str, nl_pos: int) -> bool:
+    n = len(text)
+    pos = nl_pos + 1
+    while pos < n and text[pos] in (" ", "\t"):
+        pos += 1
+    return pos < n and text[pos] in ("\n", "\r")
+
+
+def _find_inline_code_end(text: str, start: int) -> int | None:
+    n = len(text)
+    tick_end = start
+    while tick_end < n and text[tick_end] == "`":
+        tick_end += 1
+    tick_len = tick_end - start
+    pos = tick_end
+    while pos < n:
+        ch = text[pos]
+        if ch == "\n" and _is_blank_line_after(text, pos):
+            return None
+        if ch == "`":
+            run_end = pos
+            while run_end < n and text[run_end] == "`":
+                run_end += 1
+            if run_end - pos == tick_len:
+                return run_end
+            pos = run_end
+            continue
+        pos += 1
+    return None
+
+
+def _match_markdown_link(text: str, start: int) -> int | None:
+    n = len(text)
+    pos = start
+    if pos < n and text[pos] == "!":
+        pos += 1
+    if pos >= n or text[pos] != "[":
+        return None
+    pos += 1
+    bracket_depth = 1
+    while pos < n and bracket_depth > 0:
+        ch = text[pos]
+        if ch == "\\":
+            pos += 2
+            continue
+        if ch == "`":
+            end_code = _find_inline_code_end(text, pos)
+            pos = end_code if end_code is not None else pos + 1
+            continue
+        if ch == "\n" and _is_blank_line_after(text, pos):
+            return None
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth -= 1
+        pos += 1
+    if bracket_depth != 0 or pos >= n or text[pos] != "(":
+        return None
+    pos += 1
+    while pos < n and text[pos] in (" ", "\t"):
+        pos += 1
+    if pos >= n:
+        return None
+    if text[pos] == "<":
+        pos += 1
+        while pos < n and text[pos] != ">":
+            if text[pos] == "\\":
+                pos += 2
+                continue
+            if text[pos] == "\n":
+                return None
+            pos += 1
+        if pos >= n or text[pos] != ">":
+            return None
+        pos += 1
+    else:
+        paren_depth = 0
+        while pos < n:
+            ch = text[pos]
+            if ch == "\\":
+                pos += 2
+                continue
+            if ch == "(":
+                paren_depth += 1
+                pos += 1
+                continue
+            if ch == ")":
+                if paren_depth == 0:
+                    return pos + 1
+                paren_depth -= 1
+                pos += 1
+                continue
+            if ch in (" ", "\t", "\n", "\r"):
+                break
+            pos += 1
+    while pos < n and text[pos] in (" ", "\t", "\n", "\r"):
+        if text[pos] == "\n" and _is_blank_line_after(text, pos):
+            return None
+        pos += 1
+    if pos >= n:
+        return None
+    if text[pos] == ")":
+        return pos + 1
+    if text[pos] in ('"', "'", "("):
+        quote = ")" if text[pos] == "(" else text[pos]
+        pos += 1
+        while pos < n and text[pos] != quote:
+            if text[pos] == "\\":
+                pos += 2
+                continue
+            if text[pos] == "\n" and _is_blank_line_after(text, pos):
+                return None
+            pos += 1
+        if pos >= n or text[pos] != quote:
+            return None
+        pos += 1
+        while pos < n and text[pos] in (" ", "\t", "\n", "\r"):
+            if text[pos] == "\n" and _is_blank_line_after(text, pos):
+                return None
+            pos += 1
+        if pos < n and text[pos] == ")":
+            return pos + 1
+    return None
+
+
+def _trim_bare_url(url: str) -> str:
+    trimmed = url
+    while trimmed:
+        last = trimmed[-1]
+        if last in _URL_TRAILING_PUNCT:
+            trimmed = trimmed[:-1]
+            continue
+        opener = _URL_CLOSING_DELIMS.get(last)
+        if opener is not None and trimmed.count(last) > trimmed.count(opener):
+            trimmed = trimmed[:-1]
+            continue
+        break
+    return trimmed
+
+
+def _sanitize_prose_chunk(chunk: str) -> str:
+    out: list[str] = []
+    n = len(chunk)
+    i = 0
+    at_line_start = True
+
+    while i < n:
+        if at_line_start:
+            ref_m = REF_LINK_DEF_RE.match(chunk, i)
+            if ref_m is not None:
+                out.append(ref_m.group(0))
+                i = ref_m.end()
+                at_line_start = False
+                continue
+
+        ch = chunk[i]
+        if ch == "\n":
+            out.append(ch)
+            i += 1
+            at_line_start = True
+            continue
+
+        if ch == "<" and chunk.startswith("<!--", i):
+            end_comment = chunk.find("-->", i + 4)
+            if end_comment == -1:
+                out.append(chunk[i:])
+                break
+            out.append(chunk[i : end_comment + 3])
+            i = end_comment + 3
+            at_line_start = False
+            continue
+
+        if ch == "`":
+            end_code = _find_inline_code_end(chunk, i)
+            if end_code is not None:
+                out.append(chunk[i:end_code])
+                i = end_code
+            else:
+                run_end = i
+                while run_end < n and chunk[run_end] == "`":
+                    run_end += 1
+                out.append(chunk[i:run_end])
+                i = run_end
+            at_line_start = False
+            continue
+
+        if ch == "[" and chunk.startswith("[[", i):
+            nl = chunk.find("\n", i + 2)
+            end_wl = chunk.find("]]", i + 2)
+            if end_wl != -1 and (nl == -1 or end_wl < nl):
+                out.append(chunk[i : end_wl + 2])
+                i = end_wl + 2
+                at_line_start = False
+                continue
+
+        if ch in ("!", "["):
+            link_end = _match_markdown_link(chunk, i)
+            if link_end is not None:
+                out.append(chunk[i:link_end])
+                i = link_end
+                at_line_start = False
+                continue
+
+        if ch == "<":
+            auto_m = AUTOLINK_RE.match(chunk, i)
+            if auto_m is not None:
+                out.append(auto_m.group(0))
+                i = auto_m.end()
+                at_line_start = False
+                continue
+            ph_m = BARE_PLACEHOLDER_RE.match(chunk, i)
+            if ph_m is not None:
+                out.append(f"`{ph_m.group(0)}`")
+                i = ph_m.end()
+                at_line_start = False
+                continue
+
+        if ch in ("h", "H") and (i == 0 or not (chunk[i - 1].isalnum() or chunk[i - 1] == "_")):
+            url_m = BARE_URL_RE.match(chunk, i)
+            if url_m is not None:
+                trimmed = _trim_bare_url(url_m.group(0))
+                if "://" in trimmed and trimmed.split("://", 1)[1]:
+                    out.append(f"`{trimmed}`")
+                    i = url_m.start() + len(trimmed)
+                    at_line_start = False
+                    continue
+
+        out.append(ch)
+        i += 1
+        at_line_start = False
+
+    return "".join(out)
+
+
+def _split_fenced_blocks(text: str) -> list[tuple[bool, str]]:
+    chunks: list[tuple[bool, str]] = []
+    buf: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    close_re: re.Pattern[str] | None = None
+
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if not in_fence:
+            m = FENCE_OPEN_RE.match(body)
+            if m is not None:
+                marker = m.group(2)
+                info = m.group(3)
+                if marker[0] != "`" or "`" not in info:
+                    if buf:
+                        chunks.append((False, "".join(buf)))
+                        buf = []
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    close_re = re.compile(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
+                    buf.append(line)
+                    continue
+            buf.append(line)
+        else:
+            buf.append(line)
+            if close_re is not None and close_re.match(body):
+                chunks.append((True, "".join(buf)))
+                buf = []
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                close_re = None
+
+    if buf:
+        chunks.append((in_fence, "".join(buf)))
+    return chunks
+
+
+def sanitize_markdown_text(text: str) -> str:
+    if not text:
+        return text
+    parts: list[str] = []
+    for is_fenced, chunk in _split_fenced_blocks(text):
+        parts.append(chunk if is_fenced else _sanitize_prose_chunk(chunk))
+    return "".join(parts)
+
+
+def _sanitize_field(text: str, stats: dict[str, bool] | None = None) -> str:
+    cleaned = sanitize_markdown_text(text)
+    if stats is not None and cleaned != text:
+        stats["sanitized"] = True
+    return cleaned
+
+
 def _ensure_section_bullets(body: str, section: str, bullets: Sequence[str]) -> str:
     heading = f"## {section}"
     lines = body.splitlines()
@@ -702,7 +1005,12 @@ def _bullet_line(text: str) -> str:
     return s if s.startswith("- ") else f"- {s}"
 
 
-def _render_source_page(sp: Mapping[str, Any], today: str) -> str:
+def _render_source_page(
+    sp: Mapping[str, Any],
+    today: str,
+    *,
+    stats: dict[str, bool] | None = None,
+) -> str:
     fm: dict[str, str] = {
         "type": "source",
         "title": _format_yaml_scalar(sp["title"]),
@@ -716,21 +1024,23 @@ def _render_source_page(sp: Mapping[str, Any], today: str) -> str:
         fm["source_path"] = sp["source_path"]
     order = ["type", "title", "created", "updated", "status", "sources", "tags", "source_path"]
 
-    parts: list[str] = [_render_frontmatter(fm, order), "", f"# {sp['title']}", "", "## Summary", ""]
-    parts.extend(_bullet_line(b) for b in sp["summary_bullets"])
+    safe_title = _sanitize_field(str(sp["title"]), stats)
+    safe_summary = [_sanitize_field(str(b), stats) for b in sp["summary_bullets"]]
+    parts: list[str] = [_render_frontmatter(fm, order), "", f"# {safe_title}", "", "## Summary", ""]
+    parts.extend(_bullet_line(b) for b in safe_summary)
     parts.extend(["", "## Key claims", ""])
     if sp["key_claims"]:
-        parts.extend(_bullet_line(c) for c in sp["key_claims"])
+        parts.extend(_bullet_line(_sanitize_field(str(c), stats)) for c in sp["key_claims"])
     else:
-        parts.append(_bullet_line(sp["summary_bullets"][0]))
+        parts.append(_bullet_line(safe_summary[0]))
     parts.extend(["", "## Quotes", ""])
     if sp["quotes"]:
-        parts.extend(f"> {q}" for q in sp["quotes"])
+        parts.extend(f"> {_sanitize_field(str(q), stats)}" for q in sp["quotes"])
     else:
         parts.append("None.")
     parts.extend(["", "## Open questions", ""])
     if sp["open_questions"]:
-        parts.extend(_bullet_line(q) for q in sp["open_questions"])
+        parts.extend(_bullet_line(_sanitize_field(str(q), stats)) for q in sp["open_questions"])
     else:
         parts.append("None.")
     parts.extend(["", "## Related", ""])
@@ -753,8 +1063,12 @@ def _update_or_create_topic_page(
     *,
     source_slug: str | None,
     today: str,
+    stats: dict[str, bool] | None = None,
 ) -> str:
     page_type = CATEGORY_TO_TYPE[entry["category"]]
+    safe_section = _sanitize_field(str(entry["section"]), stats)
+    safe_bullets = [_sanitize_field(str(b), stats) for b in entry["bullets"]]
+    safe_conflicts = [_sanitize_field(str(c), stats) for c in entry["conflict_notes"]]
     if page_path.exists():
         raw_text = page_path.read_text(encoding="utf-8")
         fm, order, body = _split_frontmatter(raw_text)
@@ -780,9 +1094,9 @@ def _update_or_create_topic_page(
                 tags.append(t)
         fm["tags"] = _format_yaml_list(tags)
 
-        body = _ensure_section_bullets(body, entry["section"], entry["bullets"])
-        if entry["conflict_notes"]:
-            body = _ensure_section_bullets(body, "Conflict", entry["conflict_notes"])
+        body = _ensure_section_bullets(body, safe_section, safe_bullets)
+        if safe_conflicts:
+            body = _ensure_section_bullets(body, "Conflict", safe_conflicts)
         rel_bullets = [f"[[{r}]]" for r in entry["related"]]
         if rel_bullets:
             body = _ensure_section_bullets(body, "Related", rel_bullets)
@@ -799,18 +1113,19 @@ def _update_or_create_topic_page(
         "tags": _format_yaml_list(entry["tags"]),
     }
     order = ["type", "title", "created", "updated", "status", "sources", "tags"]
+    safe_title = _sanitize_field(str(entry["title"]), stats)
     parts = [
         _render_frontmatter(fm, order),
         "",
-        f"# {entry['title']}",
+        f"# {safe_title}",
         "",
-        f"## {entry['section']}",
+        f"## {safe_section}",
         "",
     ]
-    parts.extend(b if b.startswith("- ") else f"- {b}" for b in entry["bullets"])
-    if entry["conflict_notes"]:
+    parts.extend(b if b.startswith("- ") else f"- {b}" for b in safe_bullets)
+    if safe_conflicts:
         parts.extend(["", "## Conflict", ""])
-        parts.extend(c if c.startswith("- ") else f"- {c}" for c in entry["conflict_notes"])
+        parts.extend(c if c.startswith("- ") else f"- {c}" for c in safe_conflicts)
     parts.extend(["", "## Open questions", "", "None.", "", "## Related", ""])
     if entry["related"]:
         parts.extend(f"- [[{r}]]" for r in entry["related"])
@@ -835,6 +1150,8 @@ def _count_category_pages(rw_dir: Path) -> dict[str, int]:
 def _update_index_md(
     rw_dir: Path,
     entries: Sequence[tuple[str, str, str, bool]],
+    *,
+    stats: dict[str, bool] | None = None,
 ) -> None:
     index_path = rw_dir / "index.md"
     if index_path.exists():
@@ -855,7 +1172,6 @@ def _update_index_md(
     for cat, slug, summary, force_update in entries:
         heading_prefix = f"## {CATEGORY_TO_HEADING[cat]}"
         bullet_prefix = f"- [[{slug}]]"
-        bullet_line = f"- [[{slug}]] — {summary}"
 
         sec_idx = -1
         for i, line in enumerate(lines):
@@ -863,6 +1179,8 @@ def _update_index_md(
                 sec_idx = i
                 break
         if sec_idx == -1:
+            safe_summary = _sanitize_field(str(summary), stats)
+            bullet_line = f"- [[{slug}]] — {safe_summary}"
             lines.extend(["", f"{heading_prefix} ({counts[cat]})", "", bullet_line])
             continue
 
@@ -880,8 +1198,11 @@ def _update_index_md(
 
         if found_idx != -1:
             if force_update:
-                lines[found_idx] = bullet_line
+                safe_summary = _sanitize_field(str(summary), stats)
+                lines[found_idx] = f"- [[{slug}]] — {safe_summary}"
         else:
+            safe_summary = _sanitize_field(str(summary), stats)
+            bullet_line = f"- [[{slug}]] — {safe_summary}"
             insert_at = end_idx
             while insert_at > sec_idx + 1 and lines[insert_at - 1].strip() == "":
                 insert_at -= 1
@@ -921,16 +1242,17 @@ def _append_log_entry(log_path: Path, entry_lines: Sequence[str]) -> None:
     log_path.write_text(combined, encoding="utf-8")
 
 
-def apply_delta_to_worktree(
+def _apply_delta_to_worktree_with_stats(
     wt: Path,
     delta: Mapping[str, Any],
     *,
     now: datetime | None = None,
-) -> list[str]:
+) -> tuple[list[str], bool]:
     ts = now or datetime.now(timezone.utc)
     today = ts.strftime("%Y-%m-%d")
     stamp = ts.strftime("%Y-%m-%d %H:%M")
 
+    stats = {"sanitized": False}
     rw_dir = wt / "RW"
     rw_dir.mkdir(parents=True, exist_ok=True)
     touched: list[str] = []
@@ -941,7 +1263,8 @@ def apply_delta_to_worktree(
         ev_dir = rw_dir / "raw-evidence"
         ev_dir.mkdir(parents=True, exist_ok=True)
         ev_rel = f"RW/raw-evidence/{raw_ev['slug']}.md"
-        (wt / ev_rel).write_text(_normalize_markdown(str(raw_ev["content"])), encoding="utf-8")
+        safe_ev = _sanitize_field(str(raw_ev["content"]), stats)
+        (wt / ev_rel).write_text(_normalize_markdown(safe_ev), encoding="utf-8")
         touched.append(ev_rel)
 
     sp = delta.get("source_page")
@@ -951,7 +1274,7 @@ def apply_delta_to_worktree(
         src_dir = rw_dir / "sources"
         src_dir.mkdir(parents=True, exist_ok=True)
         src_rel = f"RW/sources/{source_slug}.md"
-        (wt / src_rel).write_text(_render_source_page(sp, today), encoding="utf-8")
+        (wt / src_rel).write_text(_render_source_page(sp, today, stats=stats), encoding="utf-8")
         touched.append(src_rel)
         index_entries.append(("sources", source_slug, str(sp["index_summary"]), True))
 
@@ -967,6 +1290,7 @@ def apply_delta_to_worktree(
             topic,
             source_slug=source_slug,
             today=today,
+            stats=stats,
         )
         page_path.write_text(rendered, encoding="utf-8")
         if t_rel not in touched:
@@ -975,21 +1299,33 @@ def apply_delta_to_worktree(
             (cat, t_slug, str(topic["index_summary"]), bool(topic.get("update_index_summary", False)))
         )
 
-    _update_index_md(rw_dir, index_entries)
+    _update_index_md(rw_dir, index_entries, stats=stats)
     touched.append("RW/index.md")
 
     log_path = rw_dir / "log.md"
     touched_csv = ", ".join(touched + ["RW/log.md"])
+    safe_title = _sanitize_field(str(delta["title"]), stats)
+    safe_summary = _sanitize_field(str(delta["summary"]), stats)
     _append_log_entry(
         log_path,
         [
-            f"## [{stamp}] ingest | {delta['title']}",
+            f"## [{stamp}] ingest | {safe_title}",
             "",
             f"- touched: {touched_csv}",
-            f"- notes: {delta['summary']}",
+            f"- notes: {safe_summary}",
         ],
     )
     touched.append("RW/log.md")
+    return touched, stats["sanitized"]
+
+
+def apply_delta_to_worktree(
+    wt: Path,
+    delta: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+) -> list[str]:
+    touched, _ = _apply_delta_to_worktree_with_stats(wt, delta, now=now)
     return touched
 
 
@@ -1119,7 +1455,7 @@ def preflight_wiki_delta_markdown(
             (tmp_wt / ".markdownlint-cli2.jsonc").write_text(src_cfg.read_text(encoding="utf-8"), encoding="utf-8")
         else:
             (tmp_wt / ".markdownlint-cli2.jsonc").write_text(DEFAULT_MARKDOWNLINT_CONFIG_JSON, encoding="utf-8")
-        touched = apply_delta_to_worktree(tmp_wt, delta)
+        touched, sanitized = _apply_delta_to_worktree_with_stats(tmp_wt, delta)
         lint_targets = [rel for rel in touched if rel.endswith(".md") and not rel.startswith("RW/raw-evidence/")]
         linter = run_markdownlint or _default_markdownlint_runner
         lint_ok, lint_err = linter(tmp_wt, lint_targets)
@@ -1127,6 +1463,7 @@ def preflight_wiki_delta_markdown(
             raise WikiValidationError(f"markdownlint-cli2 preflight failed: {lint_err[:800]}")
         return {
             "ok": True,
+            "sanitized": sanitized,
             "rendered_files": touched,
             "lint_targets": lint_targets,
             "markdownlint_checked": bool(run_markdownlint is not None or find_markdownlint() is not None),
@@ -1545,6 +1882,89 @@ def process_next_wiki_delta(
         }
     finally:
         ledger.release_lock("wiki_writer", holder)
+
+
+def enqueue_wiki_delta_receipt(
+    ledger: FactoryLedger,
+    delta: Mapping[str, Any],
+    *,
+    status: str = "pending",
+    replace: bool = False,
+) -> tuple[WikiQueueRecord, bool, bool]:
+    try:
+        rec, created = ledger.enqueue_wiki_delta(
+            str(delta["receipt_id"]),
+            delta,
+            lane_id=str(delta.get("lane_id") or ""),
+            source_machine=str(delta.get("source_machine") or ""),
+            repo_name=str(delta.get("repo_name") or ""),
+            commit_sha=str(delta.get("commit_sha") or ""),
+            title=str(delta.get("title") or ""),
+            status=status,
+            replace=replace,
+        )
+    except ValueError as exc:
+        raise WikiValidationError(str(exc)) from exc
+    return rec, created, bool(replace and not created)
+
+
+def drop_wiki_queue_item(
+    ledger: FactoryLedger,
+    receipt_id: str,
+) -> dict[str, Any]:
+    rid = str(receipt_id or "").strip()
+    if not rid:
+        raise WikiValidationError("receipt_id must be non-empty")
+    try:
+        deleted = ledger.delete_wiki_queue_item(rid)
+    except ValueError as exc:
+        raise WikiValidationError(str(exc)) from exc
+    if deleted is None:
+        raise WikiValidationError(f"Unknown receipt_id: {rid}")
+
+    open_alerts = [a for a in ledger.list_alerts(open_only=True) if a.source == "wiki_queue_failed"]
+    remaining_failed = ledger.list_wiki_queue(status="failed", limit=500)
+    remaining_titles = {
+        t
+        for r in remaining_failed
+        for t in (f"Wiki delta failed: {r.title or r.receipt_id}", f"Wiki delta failed: {r.receipt_id}")
+    }
+    deleted_titles = {
+        f"Wiki delta failed: {deleted.title or deleted.receipt_id}",
+        f"Wiki delta failed: {deleted.receipt_id}",
+    }
+    alerts_resolved = 0
+    for alert in open_alerts:
+        matched = False
+        if alert.dedupe_key == f"wiki_queue:{rid}":
+            matched = True
+        elif not alert.dedupe_key and alert.title in deleted_titles and alert.title not in remaining_titles:
+            matched = True
+        if matched:
+            alerts_resolved += ledger.resolve_alerts(
+                alert_id=alert.alert_id,
+                source="wiki_queue_failed",
+                resolved_by="wiki_delta_dropped",
+            )
+
+    ledger.record_event(
+        "wiki_delta_dropped",
+        {
+            "receipt_id": deleted.receipt_id,
+            "previous_status": deleted.status,
+            "title": deleted.title,
+            "alerts_resolved": alerts_resolved,
+        },
+        lane_id=deleted.lane_id or None,
+    )
+    return {
+        "ok": True,
+        "dropped": True,
+        "receipt_id": deleted.receipt_id,
+        "previous_status": deleted.status,
+        "alerts_resolved": alerts_resolved,
+        "item": deleted.to_dict(),
+    }
 
 
 def drain_wiki_queue(

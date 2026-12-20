@@ -227,6 +227,8 @@ from lib.wiki_hub import (  # noqa: E402
     WikiValidationError,
     decode_delta_b64,
     drain_wiki_queue,
+    drop_wiki_queue_item,
+    enqueue_wiki_delta_receipt,
     ensure_wiki_hub_synced,
     init_wiki_hub,
     inspect_wiki_hub,
@@ -2272,19 +2274,23 @@ def cmd_wiki(args: argparse.Namespace) -> int:
 
         is_worker = not bool(args.no_relay) and fleet_cfg.is_worker() and bool(fleet_cfg.master)
         initial_status = "pending_relay" if is_worker else "pending"
-        rec, created = ledger.enqueue_wiki_delta(
-            normalized["receipt_id"],
-            normalized,
-            lane_id=normalized["lane_id"],
-            source_machine=normalized["source_machine"],
-            repo_name=normalized["repo_name"],
-            commit_sha=normalized["commit_sha"],
-            title=normalized["title"],
-            status=initial_status,
-        )
+        try:
+            rec, created, replaced = enqueue_wiki_delta_receipt(
+                ledger,
+                normalized,
+                status=initial_status,
+                replace=bool(args.replace),
+            )
+        except WikiValidationError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 1
         relayed = False
         if is_worker and rec.status == "pending_relay" and fleet_cfg.master:
-            ok, _ = relay_wiki_delta_to_master(fleet_cfg.master, normalized)
+            ok, _ = relay_wiki_delta_to_master(
+                fleet_cfg.master,
+                normalized,
+                replace=bool(args.replace),
+            )
             if ok:
                 updated = ledger.mark_wiki_queue_relayed(rec.receipt_id)
                 if updated is not None:
@@ -2295,6 +2301,7 @@ def cmd_wiki(args: argparse.Namespace) -> int:
                 {
                     "ok": True,
                     "created": created,
+                    "replaced": replaced,
                     "receipt_id": rec.receipt_id,
                     "status": rec.status,
                     "relayed": relayed,
@@ -2334,6 +2341,15 @@ def cmd_wiki(args: argparse.Namespace) -> int:
             print(json.dumps({"ok": False, "error": f"Unknown receipt_id: {args.receipt_id}"}, indent=2))
             return 1
         print(json.dumps({"ok": True, "item": rec.to_dict()}, indent=2))
+        return 0
+
+    if action == "drop":
+        try:
+            res = drop_wiki_queue_item(ledger, args.receipt_id)
+        except WikiValidationError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 1
+        print(json.dumps(res, indent=2))
         return 0
 
     raise RuntimeError(f"Unknown wiki subcommand: {action}")
@@ -5608,6 +5624,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wk_enq.add_argument("--repo", help="Override repo_name")
     p_wk_enq.add_argument("--commit", help="Override commit_sha")
     p_wk_enq.add_argument("--no-relay", action="store_true", help="Do not relay to Master HQ")
+    p_wk_enq.add_argument("--replace", action="store_true", help="Overwrite an existing failed/pending/pending_relay receipt")
     p_wk_enq.add_argument("--json", action="store_true")
     p_wk_enq.set_defaults(func=cmd_wiki)
 
@@ -5632,6 +5649,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wk_retry.add_argument("receipt_id")
     p_wk_retry.add_argument("--json", action="store_true")
     p_wk_retry.set_defaults(func=cmd_wiki)
+
+    p_wk_drop = wk_sub.add_parser("drop", help="Drop a non-applied wiki delta receipt from the queue")
+    p_wk_drop.add_argument("receipt_id")
+    p_wk_drop.add_argument("--json", action="store_true")
+    p_wk_drop.set_defaults(func=cmd_wiki)
 
     p_dr = sub.add_parser("drain", help="Summarize active lanes for workday end")
     p_dr.set_defaults(func=cmd_drain)

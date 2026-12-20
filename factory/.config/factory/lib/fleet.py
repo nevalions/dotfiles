@@ -1910,6 +1910,7 @@ def relay_wiki_delta_to_master(
     master_machine: str,
     delta_payload: Mapping[str, Any],
     *,
+    replace: bool = False,
     hc_binary: str = "hc",
     timeout_s: float = 20.0,
     run_fn: Callable[[str, Sequence[str], float], dict[str, Any]] | None = None,
@@ -1919,7 +1920,10 @@ def relay_wiki_delta_to_master(
         return False, "master_machine is not configured"
     try:
         b64 = encode_delta_b64(delta_payload)
-        argv = ["wiki", "enqueue", "--payload-b64", b64, "--no-relay", "--json"]
+        argv = ["wiki", "enqueue", "--payload-b64", b64, "--no-relay"]
+        if replace:
+            argv.append("--replace")
+        argv.append("--json")
         if run_fn is not None:
             res = run_fn(master_machine, argv, timeout_s)
         else:

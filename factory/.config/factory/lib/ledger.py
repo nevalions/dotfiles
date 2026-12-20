@@ -4674,6 +4674,7 @@ class FactoryLedger:
         commit_sha: str = "",
         title: str = "",
         status: str = "pending",
+        replace: bool = False,
     ) -> tuple[WikiQueueRecord, bool]:
         now = time.time()
         payload_text = json.dumps(dict(payload), sort_keys=True)
@@ -4684,7 +4685,39 @@ class FactoryLedger:
                 (receipt_id,),
             ).fetchone()
             if existing is not None:
-                return self._row_to_wiki_queue(existing), False
+                if not replace:
+                    return self._row_to_wiki_queue(existing), False
+                existing_status = str(existing["status"])
+                if existing_status not in ("failed", "pending", "pending_relay"):
+                    raise ValueError(
+                        f"Cannot replace wiki queue item {receipt_id!r} with status {existing_status!r}"
+                    )
+                conn.execute(
+                    """
+                    UPDATE wiki_queue
+                    SET lane_id = ?, source_machine = ?, repo_name = ?, commit_sha = ?,
+                        title = ?, payload_json = ?, status = ?, attempts = 0, last_error = '',
+                        applied_sha = '', updated_at = ?, applied_at = NULL
+                    WHERE receipt_id = ?
+                    """,
+                    (
+                        lane_id,
+                        source_machine,
+                        repo_name,
+                        commit_sha,
+                        title,
+                        payload_text,
+                        status,
+                        now,
+                        receipt_id,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM wiki_queue WHERE receipt_id = ?",
+                    (receipt_id,),
+                ).fetchone()
+                assert row is not None
+                return self._row_to_wiki_queue(row), False
             conn.execute(
                 """
                 INSERT INTO wiki_queue (
@@ -4888,6 +4921,23 @@ class FactoryLedger:
                 (receipt_id,),
             ).fetchone()
         return self._row_to_wiki_queue(row) if row is not None else None
+
+    def delete_wiki_queue_item(self, receipt_id: str) -> WikiQueueRecord | None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM wiki_queue WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            current_status = str(row["status"])
+            if current_status in ("applied", "processing"):
+                raise ValueError(
+                    f"Cannot drop wiki queue item {receipt_id!r} with status {current_status!r}"
+                )
+            conn.execute("DELETE FROM wiki_queue WHERE receipt_id = ?", (receipt_id,))
+        return self._row_to_wiki_queue(row)
 
     def wiki_queue_summary(self) -> dict[str, Any]:
         counts: dict[str, int] = {
