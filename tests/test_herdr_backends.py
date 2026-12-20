@@ -28,6 +28,7 @@ from lib import herdr_backends  # noqa: E402
 from lib.controller import FactoryController  # noqa: E402
 from lib.herdr_backends import (  # noqa: E402
     HerdrAppBackend,
+    HerdrBackend,
     HerdrError,
     HerdrTuiBackend,
     detect_herdr_backend,
@@ -247,6 +248,26 @@ class TestHerdrAppBackend(unittest.TestCase):
                 self.assertTrue(tui.can_read_agents())
             with mock.patch.object(herdr_backends, "find_tui_socket", return_value=None):
                 self.assertFalse(tui.can_read_agents())
+
+        app_client = HerdrClient(dry_run=False, backend="app")
+        with mock.patch.object(app_client.backend, "can_read_agents", return_value=True) as mock_app_can:
+            self.assertTrue(app_client.can_read_agents())
+            mock_app_can.assert_called_once_with()
+        with mock.patch.object(app_client.backend, "can_read_agents", return_value=False) as mock_app_can:
+            self.assertFalse(app_client.can_read_agents())
+            mock_app_can.assert_called_once_with()
+
+        tui_client = HerdrClient(dry_run=False, backend="tui")
+        with mock.patch.object(tui_client.backend, "can_read_agents", return_value=True) as mock_tui_can:
+            self.assertTrue(tui_client.can_read_agents())
+            mock_tui_can.assert_called_once_with()
+
+        legacy_client = HerdrClient(dry_run=False, backend="tui")
+        legacy_backend = mock.Mock(spec=["is_inside_herdr"])
+        legacy_backend.is_inside_herdr.return_value = True
+        legacy_client._backend = legacy_backend
+        self.assertTrue(legacy_client.can_read_agents())
+        legacy_backend.is_inside_herdr.assert_called_once_with()
 
     def test_workspace_list_flattens_spaces(self) -> None:
         with mock.patch.object(herdr_backends, "run_cli", return_value={"spaces": _sample_spaces()}) as run_mock:
@@ -1557,6 +1578,7 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
 
         stop = threading.Event()
         calls = [
+            lambda c: c.can_read_agents(),
             lambda c: c.workspace_list(),
             lambda c: c.workspace_create("demo", cwd="/tmp/demo", focus=True),
             lambda c: c.workspace_focus("w1"),
@@ -1600,6 +1622,17 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
         self.assertEqual(workspaces, [{"workspace_id": "w9", "label": "from-subclass"}])
         self.assertEqual(seen_args, [["workspace", "list"]])
 
+    def test_herdr_client_exposes_all_backend_public_methods(self) -> None:
+        backend_methods = {
+            name
+            for name, value in vars(HerdrBackend).items()
+            if not name.startswith("_") and callable(value)
+        }
+        client_missing = sorted(
+            name for name in backend_methods if not callable(getattr(HerdrClient, name, None))
+        )
+        self.assertEqual(client_missing, [])
+
     def test_factory_ctl_backend_flag_and_status(self) -> None:
         ctl_mod = _load_factory_ctl_module()
         parser = ctl_mod.build_parser()
@@ -1623,6 +1656,41 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
             self.assertEqual(rc, 0)
             payload = json.loads(buf.getvalue())
             self.assertIn("lanes", payload)
+
+            text_buf = io.StringIO()
+            with mock.patch("sys.stdout", new=text_buf):
+                rc_text = ctl_mod.main(["--backend", "app", "--dry-run", "--db", str(db_path), "status"])
+            self.assertEqual(rc_text, 0)
+            self.assertTrue(text_buf.getvalue().strip())
+
+            live_client = HerdrClient(dry_run=False, backend="app")
+            with (
+                mock.patch.object(ctl_mod, "_make_herdr_client", return_value=live_client),
+                mock.patch.object(ctl_mod, "list_fleet_agents", side_effect=lambda **kw: kw["local_fallback_fn"]()),
+                mock.patch.object(live_client.backend, "can_read_agents", return_value=True) as mock_can,
+                mock.patch.object(
+                    live_client.backend,
+                    "agent_list",
+                    return_value=[{"pane_id": "t1", "name": "worker-1", "agent_status": "working"}],
+                ) as mock_list,
+            ):
+                statuses, ceo_blocked, ceo_detail = ctl_mod._herdr_agent_snapshot(backend="app")
+                self.assertEqual(statuses, {"t1": "working"})
+                self.assertFalse(ceo_blocked)
+                self.assertEqual(ceo_detail, "")
+                raw_agents = ctl_mod._collect_raw_live_agents(backend="app", local_only=True)
+                self.assertEqual(raw_agents, [{"pane_id": "t1", "name": "worker-1", "agent_status": "working"}])
+                self.assertEqual(mock_can.call_count, 2)
+                self.assertEqual(mock_list.call_count, 2)
+
+            with (
+                mock.patch.object(ctl_mod, "_make_herdr_client", return_value=live_client),
+                mock.patch.object(live_client.backend, "can_read_agents", return_value=False) as mock_can_false,
+                mock.patch.object(live_client.backend, "agent_list") as mock_list_false,
+            ):
+                self.assertEqual(ctl_mod._herdr_agent_snapshot(backend="app"), ({}, False, ""))
+                mock_can_false.assert_called_once_with()
+                mock_list_false.assert_not_called()
 
     def test_factory_ctl_agent_and_notify_subcommands(self) -> None:
         ctl_mod = _load_factory_ctl_module()

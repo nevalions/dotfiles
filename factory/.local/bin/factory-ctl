@@ -159,7 +159,7 @@ from lib.thinker_watch import (  # noqa: E402
     tick_thinker_watch,
 )
 from lib.graphs import render_graphs  # noqa: E402
-from lib.herdr_client import HerdrClient  # noqa: E402
+from lib.herdr_client import HerdrClient, HerdrError  # noqa: E402
 from lib.decisions_tui import run_decisions_tui  # noqa: E402
 from lib.deployments_tui import run_deployments_tui  # noqa: E402
 from lib.hq_snapshot import build_config_snapshot, collect_hq_snapshot  # noqa: E402

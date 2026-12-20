@@ -422,6 +422,15 @@ class HerdrClient:
         """Return True when running inside a Herdr-managed pane or terminal."""
         return self._backend.is_inside_herdr()
 
+    def can_read_agents(self) -> bool:
+        """Return True if this client can reach a local Herdr server to list agents."""
+        if self.dry_run:
+            return True
+        fn = getattr(self._backend, "can_read_agents", None)
+        if callable(fn):
+            return bool(fn())
+        return self.is_inside_herdr()
+
     def workspace_list(self) -> list[dict[str, Any]]:
         """List active Herdr workspaces."""
         if self.dry_run:
