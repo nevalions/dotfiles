@@ -2290,3 +2290,163 @@ test("spawn composer handles leading-dash values with = syntax, resumed lane JSO
   assert.ok(spawnCall.args.includes("--note=- leading dash annotation"), "leading-dash note uses --note= form");
   assert.match(view.flash.text, /demo-9 · lane demo-demo-9/, "extracts issue_id and lane_id from resumed_lane payload");
 });
+
+test("BEADS SCAN attention rows use safe sync actions and fail closed instead of falling back to catalog[0]", async () => {
+  const multiErrSnap = {
+    ...SNAPSHOT,
+    autospawn_repos: [
+      { repo: "government-tenders", repo_paths: ["/r/government-tenders"] },
+      { repo: "thinker", repo_paths: ["/r/thinker"] },
+    ],
+    beads: {
+      ...SNAPSHOT.beads,
+      issues: [],
+      errors: {
+        "archlinux:thinker": "Error: no beads database found",
+        "bay-claw:portfolio": "Error: no beads database found",
+      },
+    },
+    attention: [
+      {
+        severity: "warn",
+        kind: "beads",
+        target_id: "",
+        tab: "beads",
+        label: "BEADS SCAN 2 repo error(s)",
+        detail: "archlinux:thinker, bay-claw:portfolio",
+        sort_ts: NOW - 30,
+      },
+    ],
+  };
+
+  const { view, cx, sink, settle } = await boot(multiErrSnap, { props: { tab: "dash" } });
+  sink.handlers.length = 0;
+  view.render(cx);
+
+  const rowNewWork = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "New work");
+  assert.equal(rowNewWork, undefined, "BEADS SCAN row does not render New work button");
+
+  const rowDryRun = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Sync dry-run");
+  assert.ok(rowDryRun, "BEADS SCAN row renders Sync dry-run button");
+  sink.execs.length = 0;
+  rowDryRun.fn({}, cx);
+  await settle();
+  assert.ok(
+    sink.execs.some((e) => e.args.includes("fleet") && e.args.includes("sync-beads") && e.args.includes("--dry-run")),
+    "row Sync dry-run invokes fleet sync-beads --dry-run",
+  );
+
+  const attItem = multiErrSnap.attention[0];
+  assert.deepEqual(view.resolveRepoTargetForAlert(attItem, null, null, null, null), { repo: "", repoPath: "", machine: "" });
+  view.openSpawnFromAlert(attItem, cx, { preferNew: true });
+  assert.equal(view.spawnDraft, null, "openSpawnFromAlert fails closed on multi-repo BEADS SCAN");
+  assert.ok(view.expanded.has("attention:beads:0"), "expands BEADS SCAN row when failing closed");
+  assert.equal(view.flash.ok, false);
+  assert.match(view.flash.text, /archlinux:thinker/);
+  assert.match(view.flash.text, /sync-beads --dry-run/);
+
+  sink.handlers.length = 0;
+  view.render(cx);
+  const startWithNote = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Start with note…");
+  assert.equal(startWithNote, undefined, "hides Start with note… on multi-repo BEADS SCAN");
+
+  const bootstrapBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Bootstrap sync");
+  assert.ok(bootstrapBtn, "expanded BEADS SCAN detail renders Bootstrap sync button");
+  sink.execs.length = 0;
+  bootstrapBtn.fn({}, cx);
+  await settle();
+  assert.equal(sink.execs.length, 0, "first click arms confirmation for Bootstrap sync");
+  sink.handlers.length = 0;
+  view.render(cx);
+  const confirmBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).includes("Confirm"));
+  assert.ok(confirmBtn, "renders confirm button after first click");
+  confirmBtn.fn({}, cx);
+  await settle();
+  assert.ok(
+    sink.execs.some((e) => e.args.includes("fleet") && e.args.includes("sync-beads") && e.args.includes("--bootstrap")),
+    "confirmed Bootstrap sync invokes fleet sync-beads --bootstrap",
+  );
+});
+
+test("findRepoTarget and BEADS SCAN target remote machine:repo strictly without hijacking local repo", async () => {
+  const remoteOnlySnap = {
+    ...SNAPSHOT,
+    autospawn_repos: [
+      { repo: "government-tenders", repo_paths: ["/r/government-tenders"] },
+      { repo: "thinker", repo_paths: ["/r/thinker"] },
+    ],
+    beads: {
+      ...SNAPSHOT.beads,
+      issues: [],
+      errors: { "archlinux:thinker": "Error: no beads database found" },
+    },
+    attention: [
+      {
+        severity: "warn",
+        kind: "beads",
+        target_id: "",
+        tab: "beads",
+        label: "BEADS SCAN 1 repo error(s)",
+        detail: "archlinux:thinker",
+        sort_ts: NOW - 20,
+      },
+    ],
+  };
+
+  const { view, cx } = await boot(remoteOnlySnap, { props: { tab: "dash" } });
+  const miss = view.findRepoTarget("archlinux:thinker", "", "", { fallbackFirst: false });
+  assert.equal(miss.repoPath, "", "does not hijack local thinker for archlinux:thinker");
+  const missDefault = view.findRepoTarget("nonexistent", "", "", { fallbackFirst: true });
+  assert.equal(missDefault.repoPath, "", "unmatched explicit repo never falls back to catalog[0]");
+  const noFallback = view.findRepoTarget("", "", "", { fallbackFirst: false });
+  assert.equal(noFallback.repoPath, "", "fallbackFirst:false returns empty target");
+
+  view.openSpawnFromAlert(remoteOnlySnap.attention[0], cx);
+  assert.equal(view.spawnDraft, null, "unmatched remote beads scan fails closed");
+
+  const resolvedSnap = {
+    ...remoteOnlySnap,
+    autospawn_repos: [
+      { repo: "government-tenders", repo_paths: ["/r/government-tenders"] },
+      { repo: "thinker", repo_paths: ["/r/thinker", "archlinux:/home/linroot/thinker"] },
+    ],
+  };
+  const { view: view2, cx: cx2 } = await boot(resolvedSnap, { props: { tab: "dash" } });
+  const hit = view2.findRepoTarget("archlinux:thinker", "", "", { fallbackFirst: false });
+  assert.equal(hit.machine, "archlinux");
+  assert.equal(hit.repoPath, "/home/linroot/thinker");
+  view2.openSpawnFromAlert(resolvedSnap.attention[0], cx2);
+  assert.ok(view2.spawnDraft, "opens spawn draft for unambiguous matching remote repo");
+  assert.equal(view2.spawnDraft.machine, "archlinux");
+  assert.equal(view2.spawnDraft.repoPath, "/home/linroot/thinker");
+
+  const localMissingSnap = {
+    ...remoteOnlySnap,
+    autospawn_repos: [
+      { repo: "government-tenders", repo_paths: ["/r/government-tenders"] },
+      { repo: "portfolio", repo_paths: ["archlinux:/home/linroot/code/portfolio"] },
+    ],
+    beads: {
+      ...SNAPSHOT.beads,
+      issues: [],
+      errors: { portfolio: "Error: no beads database found" },
+    },
+    attention: [
+      {
+        severity: "warn",
+        kind: "beads",
+        target_id: "",
+        tab: "beads",
+        label: "BEADS SCAN 1 repo error(s)",
+        detail: "portfolio",
+        sort_ts: NOW - 20,
+      },
+    ],
+  };
+  const { view: view3, cx: cx3 } = await boot(localMissingSnap, { props: { tab: "dash" } });
+  const localResolved = view3.resolveRepoTargetForAlert(localMissingSnap.attention[0], null, null, null, null);
+  assert.deepEqual(localResolved, { repo: "", repoPath: "", machine: "" }, "local error never hijacks remote same-named repo");
+  view3.openSpawnFromAlert(localMissingSnap.attention[0], cx3);
+  assert.equal(view3.spawnDraft, null, "local portfolio error fails closed when only archlinux/portfolio is in catalog");
+  assert.ok(view3.expanded.has("attention:beads:0"), "expands BEADS SCAN row on local/remote mismatch fail-closed");
+});

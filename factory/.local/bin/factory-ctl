@@ -3342,6 +3342,8 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     if action == "sync-beads":
         if args.pull_only and args.push_only:
             raise ValueError("--pull-only and --push-only are mutually exclusive")
+        if args.bootstrap and args.push_only:
+            raise ValueError("--bootstrap cannot be combined with --push-only")
         report = sync_fleet_beads(
             cfg,
             dry_run=bool(args.dry_run),
@@ -3349,6 +3351,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             pull=not bool(args.push_only),
             push=not bool(args.pull_only),
             strategy=args.strategy,
+            bootstrap=bool(args.bootstrap),
             repo_filter=tuple(args.repo or ()),
             machine_filter=tuple(args.machine or ()),
         )
@@ -5931,6 +5934,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_sb.add_argument("--local", action="store_true", help="Sync only local repositories without polling remote hc machines")
     p_fl_sb.add_argument("--pull-only", action="store_true", help="Only run bd dolt pull (skip push)")
     p_fl_sb.add_argument("--push-only", action="store_true", help="Only run bd dolt push --no-adopt (skip pull)")
+    p_fl_sb.add_argument(
+        "--bootstrap",
+        action="store_true",
+        help="Safely bootstrap clones with metadata.json and missing local embedded Dolt DB only after git ls-remote verifies refs/dolt/data exists",
+    )
     p_fl_sb.add_argument("--repo", action="append", default=None, help="Filter to a specific repo name or path (repeatable)")
     p_fl_sb.add_argument("--machine", action="append", default=None, help="Filter to a specific remote hc machine (repeatable)")
     p_fl_sb.add_argument("--strategy", choices=("ours", "theirs"), default=None, help="Conflict resolution strategy for bd dolt pull")

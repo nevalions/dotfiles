@@ -29,6 +29,7 @@ from lib.beads import (  # noqa: E402
     canonical_repo_name,
     file_bead,
     list_dolt_remotes,
+    probe_remote_dolt_ref,
     sync_local_repo_dolt,
 )
 from lib.capabilities import (  # noqa: E402
@@ -56,6 +57,7 @@ from lib.fleet import (  # noqa: E402
     format_agent_summary_line,
     format_fleet_agents_text,
     format_fleet_status_text,
+    format_fleet_sync_beads_text,
     list_fleet_agents,
     load_cached_fleet_snapshots,
     load_fleet_config,
@@ -1654,6 +1656,363 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
         self.assertFalse(fail_res["ok"])
         self.assertEqual(fail_res["status"], "error")
         self.assertEqual(len(calls), 2)
+
+    def test_probe_remote_dolt_ref_and_sync_local_repo_dolt_bootstrap(self) -> None:
+        class _Proc:
+            def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = "") -> None:
+                self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = stderr
+
+        repo_flat = self.tmp_path / "portfolio"
+        (repo_flat / ".beads").mkdir(parents=True)
+        (repo_flat / ".beads" / "metadata.json").write_text('{"dolt_mode":"embedded","dolt_database":"portfolio"}', encoding="utf-8")
+        (repo_flat / ".beads" / "config.yaml").write_text(
+            'sync.remote: "git+ssh://git@git.butakov.su:2222/nevalions/portfolio.git" # primary\n',
+            encoding="utf-8",
+        )
+        seen_cmds: list[list[str]] = []
+
+        def _ls_present(cmd, **_kwargs):
+            seen_cmds.append(list(cmd))
+            return _Proc(0, "abc123def456\trefs/dolt/data\n")
+
+        probe = probe_remote_dolt_ref(repo_flat, run_fn=_ls_present)
+        self.assertTrue(probe["ok"])
+        self.assertTrue(probe["has_dolt_ref"])
+        self.assertEqual(probe["remote"], "ssh://git@git.butakov.su:2222/nevalions/portfolio.git")
+        self.assertEqual(probe["ref_sha"], "abc123def456")
+        self.assertEqual(seen_cmds, [["git", "ls-remote", "ssh://git@git.butakov.su:2222/nevalions/portfolio.git", "refs/dolt/data"]])
+
+        repo_nested = self.tmp_path / "thinker"
+        (repo_nested / ".beads").mkdir(parents=True)
+        (repo_nested / ".beads" / "metadata.json").write_text('{"dolt_mode":"embedded","dolt_database":"thinker"}', encoding="utf-8")
+        (repo_nested / ".beads" / "config.yaml").write_text(
+            "sync:\n  remote: 'git+https://git.butakov.su/nevalions/thinker.git'\n",
+            encoding="utf-8",
+        )
+        seen_cmds.clear()
+        probe_nested = probe_remote_dolt_ref(repo_nested, run_fn=lambda cmd, **_kw: (seen_cmds.append(list(cmd)) or _Proc(0, "")))
+        self.assertTrue(probe_nested["ok"])
+        self.assertFalse(probe_nested["has_dolt_ref"])
+        self.assertEqual(probe_nested["remote"], "https://git.butakov.su/nevalions/thinker.git")
+
+        repo_fallback = self.tmp_path / "jarvis"
+        (repo_fallback / ".beads").mkdir(parents=True)
+        (repo_fallback / ".beads" / "metadata.json").write_text('{"dolt_mode":"embedded","dolt_database":"jarvis"}', encoding="utf-8")
+        probe_fail = probe_remote_dolt_ref(repo_fallback, run_fn=lambda _cmd, **_kw: _Proc(128, "", "fatal: could not read"))
+        self.assertFalse(probe_fail["ok"])
+        self.assertEqual(probe_fail["remote"], "origin")
+        self.assertIn("could not read", probe_fail["error"])
+
+        no_boot_calls: list[list[str]] = []
+
+        def _missing_db_runner(cmd, **_kwargs):
+            no_boot_calls.append(list(cmd))
+            if cmd[:3] == ["bd", "dolt", "remote"]:
+                return _Proc(1, "", "Error: no beads database found")
+            return _Proc(0, "")
+
+        hint_res = sync_local_repo_dolt(repo_flat, bootstrap=False, run_fn=_missing_db_runner)
+        self.assertFalse(hint_res["ok"])
+        self.assertEqual(hint_res["status"], "error")
+        self.assertTrue(hint_res["missing_local_db"])
+        self.assertIn("--bootstrap", hint_res["hint"])
+        self.assertEqual(no_boot_calls, [["bd", "dolt", "remote", "list", "--json"]])
+
+        skip_calls: list[list[str]] = []
+
+        def _no_ref_runner(cmd, **_kwargs):
+            skip_calls.append(list(cmd))
+            if cmd[:3] == ["bd", "dolt", "remote"]:
+                return _Proc(1, "", "Error: no beads database found")
+            if cmd[:2] == ["git", "ls-remote"]:
+                return _Proc(0, "")
+            raise AssertionError(f"unexpected write command: {cmd}")
+
+        skip_res = sync_local_repo_dolt(repo_flat, bootstrap=True, dry_run=False, run_fn=_no_ref_runner)
+        self.assertTrue(skip_res["ok"])
+        self.assertEqual(skip_res["status"], "skipped_no_remote_dolt_ref")
+        self.assertEqual(
+            skip_calls,
+            [
+                ["bd", "dolt", "remote", "list", "--json"],
+                ["git", "ls-remote", "ssh://git@git.butakov.su:2222/nevalions/portfolio.git", "refs/dolt/data"],
+            ],
+        )
+
+        dry_calls: list[list[str]] = []
+
+        def _has_ref_dry_runner(cmd, **_kwargs):
+            dry_calls.append(list(cmd))
+            if cmd[:3] == ["bd", "dolt", "remote"]:
+                return _Proc(1, "", "Error: no beads database found")
+            if cmd[:2] == ["git", "ls-remote"]:
+                return _Proc(0, "deadbeef\trefs/dolt/data\n")
+            raise AssertionError(f"unexpected command during dry-run: {cmd}")
+
+        dry_res = sync_local_repo_dolt(repo_flat, bootstrap=True, dry_run=True, run_fn=_has_ref_dry_runner)
+        self.assertTrue(dry_res["ok"])
+        self.assertEqual(dry_res["status"], "would_bootstrap")
+        self.assertEqual(dry_res["remote_dolt_ref"], "deadbeef")
+        self.assertEqual([a["action"] for a in dry_res["actions"]], ["probe_remote_dolt_ref", "bootstrap", "pull", "push"])
+
+        live_calls: list[list[str]] = []
+        remote_listed_count = 0
+
+        def _has_ref_live_runner(cmd, **_kwargs):
+            nonlocal remote_listed_count
+            live_calls.append(list(cmd))
+            if cmd[:3] == ["bd", "dolt", "remote"]:
+                remote_listed_count += 1
+                if remote_listed_count == 1:
+                    return _Proc(1, "", "Error: no beads database found")
+                return _Proc(0, '[{"name": "origin", "url": "git+ssh://git@git.butakov.su:2222/nevalions/portfolio.git"}]')
+            if cmd[:2] == ["git", "ls-remote"]:
+                return _Proc(0, "deadbeef\trefs/dolt/data\n")
+            return _Proc(0, "")
+
+        live_res = sync_local_repo_dolt(repo_flat, bootstrap=True, dry_run=False, run_fn=_has_ref_live_runner)
+        self.assertTrue(live_res["ok"])
+        self.assertEqual(live_res["status"], "bootstrapped")
+        self.assertTrue(live_res["bootstrapped"])
+        self.assertEqual(
+            live_calls,
+            [
+                ["bd", "dolt", "remote", "list", "--json"],
+                ["git", "ls-remote", "ssh://git@git.butakov.su:2222/nevalions/portfolio.git", "refs/dolt/data"],
+                ["bd", "bootstrap", "--yes"],
+                ["bd", "dolt", "remote", "list", "--json"],
+                ["bd", "dolt", "pull"],
+                ["bd", "dolt", "push", "--no-adopt"],
+            ],
+        )
+        for cmd in live_calls:
+            self.assertNotEqual(cmd[:2], ["bd", "init"])
+            self.assertNotIn("--force", cmd)
+
+        repo_incomplete = self.tmp_path / "incomplete"
+        (repo_incomplete / ".beads" / "embeddeddolt" / "incomplete" / ".dolt").mkdir(parents=True)
+        (repo_incomplete / ".beads" / "metadata.json").write_text(
+            '{"dolt_mode":"embedded","dolt_database":"incomplete"}',
+            encoding="utf-8",
+        )
+        inc_calls: list[list[str]] = []
+        inc_res = sync_local_repo_dolt(
+            repo_incomplete,
+            bootstrap=True,
+            run_fn=lambda cmd, **_kw: (inc_calls.append(list(cmd)) or _Proc(1, "", "Error: no beads database found")),
+        )
+        self.assertFalse(inc_res["ok"])
+        self.assertEqual(inc_res["status"], "error")
+        self.assertTrue(inc_res["incomplete_active"])
+        self.assertIn("bead doctor", inc_res["hint"])
+        self.assertEqual(inc_calls, [["bd", "dolt", "remote", "list", "--json"]])
+
+    def test_sync_fleet_beads_bootstrap_forwarding_summary_text_and_cli(self) -> None:
+        recorded_local: list[dict[str, object]] = []
+        recorded_remote: list[tuple[str, dict[str, object]]] = []
+
+        report = sync_fleet_beads(
+            FleetConfig(role="master", host_name="bay-claw"),
+            local_repos=[self.tmp_path / "portfolio"],
+            bootstrap=True,
+            machines_override=[FleetMachine(name="archlinux", state="connected")],
+            local_beads_fn=lambda _r: {"repo_paths": [], "issues": [], "closed_issues": {}},
+            remote_snapshot_fn=lambda m: RemoteHostSnapshot(
+                machine=m,
+                state="connected",
+                ok=True,
+                beads_snapshot={"repo_paths": [], "issues": [], "closed_issues": {}},
+            ),
+            local_sync_fn=lambda _r, **kw: (
+                recorded_local.append(dict(kw))
+                or {
+                    "ok": True,
+                    "synced": 0,
+                    "bootstrapped": 1,
+                    "would_bootstrap": 0,
+                    "skipped_no_remote": 0,
+                    "skipped_no_remote_dolt_ref": 0,
+                    "failed": 0,
+                    "repos": [{"repo": "portfolio", "status": "bootstrapped"}],
+                }
+            ),
+            remote_sync_fn=lambda m, **kw: (
+                recorded_remote.append((m, dict(kw)))
+                or {
+                    "host": "archlinux.local",
+                    "hosts": {
+                        "archlinux.local": {
+                            "ok": True,
+                            "synced": 0,
+                            "bootstrapped": 0,
+                            "would_bootstrap": 0,
+                            "skipped_no_remote": 0,
+                            "skipped_no_remote_dolt_ref": 1,
+                            "failed": 0,
+                            "repos": [
+                                {
+                                    "repo": "thinker",
+                                    "status": "skipped_no_remote_dolt_ref",
+                                    "note": "no refs/dolt/data",
+                                }
+                            ],
+                        }
+                    },
+                    "summary": {
+                        "ok": True,
+                        "synced_repos": 0,
+                        "bootstrapped_repos": 0,
+                        "would_bootstrap_repos": 0,
+                        "skipped_no_remote": 0,
+                        "skipped_no_remote_dolt_ref": 1,
+                        "failed_repos": 0,
+                    },
+                }
+            ),
+        )
+        self.assertTrue(report["bootstrap"])
+        self.assertTrue(report["summary"]["ok"])
+        self.assertEqual(report["summary"]["bootstrapped_repos"], 1)
+        self.assertEqual(report["summary"]["skipped_no_remote_dolt_ref"], 1)
+        self.assertTrue(recorded_local[0].get("bootstrap"))
+        self.assertTrue(recorded_local[1].get("bootstrap"))
+        self.assertTrue(recorded_remote[0][1].get("bootstrap"))
+
+        no_ref_local_calls: list[dict[str, object]] = []
+        no_ref_remote_calls: list[tuple[str, dict[str, object]]] = []
+
+        def _fake_local_no_ref(_r: object, **kw: object) -> dict[str, object]:
+            no_ref_local_calls.append(dict(kw))
+            if not kw.get("bootstrap"):
+                return {
+                    "ok": False,
+                    "synced": 0,
+                    "bootstrapped": 0,
+                    "would_bootstrap": 0,
+                    "skipped_no_remote": 0,
+                    "skipped_no_remote_dolt_ref": 0,
+                    "failed": 1,
+                    "repos": [{"repo": "portfolio", "status": "error", "error": "Error: no beads database found"}],
+                }
+            return {
+                "ok": True,
+                "synced": 0,
+                "bootstrapped": 0,
+                "would_bootstrap": 0,
+                "skipped_no_remote": 0,
+                "skipped_no_remote_dolt_ref": 1,
+                "failed": 0,
+                "repos": [{"repo": "portfolio", "status": "skipped_no_remote_dolt_ref", "note": "no refs/dolt/data"}],
+            }
+
+        def _fake_remote_no_ref(m: str, **kw: object) -> dict[str, object]:
+            no_ref_remote_calls.append((m, dict(kw)))
+            if not kw.get("bootstrap"):
+                return {
+                    "host": m,
+                    "hosts": {
+                        m: {
+                            "ok": False,
+                            "synced": 0,
+                            "bootstrapped": 0,
+                            "would_bootstrap": 0,
+                            "skipped_no_remote": 0,
+                            "skipped_no_remote_dolt_ref": 0,
+                            "failed": 1,
+                            "repos": [{"repo": "thinker", "status": "error", "error": "Error: no beads database found"}],
+                        }
+                    },
+                    "summary": {"ok": False, "failed_repos": 1},
+                }
+            return {
+                "host": m,
+                "hosts": {
+                    m: {
+                        "ok": True,
+                        "synced": 0,
+                        "bootstrapped": 0,
+                        "would_bootstrap": 0,
+                        "skipped_no_remote": 0,
+                        "skipped_no_remote_dolt_ref": 1,
+                        "failed": 0,
+                        "repos": [{"repo": "thinker", "status": "skipped_no_remote_dolt_ref", "note": "no refs/dolt/data"}],
+                    }
+                },
+                "summary": {"ok": True, "skipped_no_remote_dolt_ref": 1, "failed_repos": 0},
+            }
+
+        multi_report = sync_fleet_beads(
+            FleetConfig(role="master", host_name="bay-claw"),
+            local_repos=[self.tmp_path / "portfolio"],
+            bootstrap=True,
+            machines_override=[
+                FleetMachine(name="archlinux", state="connected"),
+                FleetMachine(name="asus-nix", state="connected"),
+            ],
+            local_beads_fn=lambda _r: {"repo_paths": [], "issues": [], "closed_issues": {}},
+            remote_snapshot_fn=lambda m: RemoteHostSnapshot(
+                machine=m,
+                state="connected",
+                ok=True,
+                beads_snapshot={"repo_paths": [], "issues": [], "closed_issues": {}},
+            ),
+            local_sync_fn=_fake_local_no_ref,
+            remote_sync_fn=_fake_remote_no_ref,
+        )
+        self.assertTrue(multi_report["summary"]["ok"])
+        self.assertEqual(multi_report["summary"]["failed_repos"], 0)
+        self.assertEqual(multi_report["summary"]["skipped_no_remote_dolt_ref"], 3)
+        self.assertTrue(no_ref_local_calls[0].get("bootstrap"))
+        self.assertTrue(no_ref_local_calls[1].get("bootstrap"))
+        self.assertEqual(len(no_ref_remote_calls), 3)
+        self.assertTrue(all(call_kw.get("bootstrap") for _m, call_kw in no_ref_remote_calls))
+        self.assertEqual(multi_report["hosts"]["bay-claw"]["converge_pull"]["skipped_no_remote_dolt_ref"], 1)
+        self.assertEqual(multi_report["hosts"]["archlinux"]["converge_pull"]["skipped_no_remote_dolt_ref"], 1)
+
+        rendered = format_fleet_sync_beads_text(report)
+        self.assertIn("bootstrapped=1", rendered)
+        self.assertIn("no_dolt_ref=1", rendered)
+        self.assertIn("bay-claw:portfolio: bootstrapped", rendered)
+        self.assertIn("archlinux:thinker: skipped_no_remote_dolt_ref (no refs/dolt/data)", rendered)
+
+        ctl_mod = _load_factory_ctl_module()
+        parser = ctl_mod.build_parser()
+        bad_args = parser.parse_args(["fleet", "sync-beads", "--bootstrap", "--push-only"])
+        with mock.patch.object(ctl_mod, "load_fleet_config", return_value=FleetConfig(role="standalone", host_name="laptop")):
+            with self.assertRaisesRegex(ValueError, "--bootstrap cannot be combined with --push-only"):
+                ctl_mod.cmd_fleet(bad_args)
+
+        ok_args = parser.parse_args(["fleet", "sync-beads", "--bootstrap", "--dry-run", "--local", "--json"])
+        with mock.patch.object(ctl_mod, "load_fleet_config", return_value=FleetConfig(role="standalone", host_name="laptop")), mock.patch.object(
+            ctl_mod,
+            "sync_fleet_beads",
+            return_value={
+                "dry_run": True,
+                "local_only": True,
+                "bootstrap": True,
+                "host": "laptop",
+                "role": "standalone",
+                "drift": {"shared_repos": 0, "drifted_repos": 0, "total_stale_open": 0, "repos": []},
+                "hosts": {},
+                "offline_machines": [],
+                "summary": {
+                    "ok": True,
+                    "synced_repos": 0,
+                    "bootstrapped_repos": 0,
+                    "would_bootstrap_repos": 0,
+                    "skipped_no_remote": 0,
+                    "skipped_no_remote_dolt_ref": 0,
+                    "failed_repos": 0,
+                    "drifted_repos": 0,
+                    "total_stale_open": 0,
+                },
+            },
+        ) as mock_sync:
+            rc = ctl_mod.cmd_fleet(ok_args)
+        self.assertEqual(rc, 0)
+        self.assertTrue(mock_sync.call_args.kwargs["bootstrap"])
 
     def test_compute_beads_drift_report_and_sync_fleet_beads(self) -> None:
         drift = compute_beads_drift_report(

@@ -2400,6 +2400,134 @@ def list_dolt_remotes(
     return ([], "unexpected JSON payload from bd dolt remote list")
 
 
+def _is_missing_beads_db_error(err: str) -> bool:
+    norm = (err or "").lower()
+    return "no beads database found" in norm or "beads database not found" in norm
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    s = raw.strip()
+    if not s:
+        return ""
+    if s[0] in ('"', "'"):
+        quote = s[0]
+        end = s.find(quote, 1)
+        if end != -1:
+            return s[1:end].strip()
+        return s[1:].strip()
+    hash_idx = s.find("#")
+    if hash_idx != -1:
+        s = s[:hash_idx]
+    return s.strip()
+
+
+def _read_beads_sync_remote(beads_dir: Path) -> str:
+    config_path = beads_dir / "config.yaml"
+    if not config_path.is_file():
+        return ""
+    try:
+        content = config_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    in_sync_block = False
+    sync_indent = 0
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if in_sync_block and indent <= sync_indent:
+            in_sync_block = False
+        if not in_sync_block:
+            if stripped.startswith("sync.remote:"):
+                return _strip_yaml_scalar(stripped.split(":", 1)[1])
+            if stripped.startswith("sync:") and _strip_yaml_scalar(stripped.split(":", 1)[1]) == "":
+                in_sync_block = True
+                sync_indent = indent
+        elif stripped.startswith("remote:"):
+            return _strip_yaml_scalar(stripped.split(":", 1)[1])
+    return ""
+
+
+def _normalize_git_remote_for_ls_remote(remote: str) -> str:
+    raw = (remote or "").strip()
+    if not raw:
+        return "origin"
+    if raw.startswith("git+"):
+        candidate = raw[4:].strip()
+        if candidate.startswith(("ssh://", "https://", "http://", "file://", "git://")):
+            return candidate
+        return "origin"
+    if raw.startswith(("ssh://", "https://", "http://", "file://", "git://", "/", "./", "../")):
+        return raw
+    if "@" in raw and ":" in raw and "://" not in raw:
+        return raw
+    if re.fullmatch(r"[A-Za-z0-9._-]+", raw):
+        return raw
+    return "origin"
+
+
+def probe_remote_dolt_ref(
+    repo_root: str | Path,
+    *,
+    timeout: float = 15.0,
+    run_fn: Any = None,
+) -> dict[str, Any]:
+    """Check whether the repo's sync.remote (or origin) advertises `refs/dolt/data` via `git ls-remote`."""
+    root_path = Path(repo_root).expanduser()
+    try:
+        resolved = root_path.resolve()
+    except OSError:
+        resolved = root_path
+    beads_dir, _ = _resolve_beads_dir(resolved)
+    raw_remote = _read_beads_sync_remote(beads_dir)
+    target_remote = _normalize_git_remote_for_ls_remote(raw_remote)
+    cmd = ["git", "ls-remote", target_remote, "refs/dolt/data"]
+    runner = run_fn or subprocess.run
+    try:
+        proc = runner(
+            cmd,
+            cwd=str(resolved),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "ok": False,
+            "has_dolt_ref": False,
+            "remote": target_remote,
+            "ref_sha": "",
+            "cmd": cmd,
+            "error": str(exc),
+        }
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"git ls-remote exited with code {proc.returncode}").strip()
+        return {
+            "ok": False,
+            "has_dolt_ref": False,
+            "remote": target_remote,
+            "ref_sha": "",
+            "cmd": cmd,
+            "error": err,
+        }
+    ref_sha = ""
+    for line in (proc.stdout or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == "refs/dolt/data":
+            ref_sha = parts[0]
+            break
+    return {
+        "ok": True,
+        "has_dolt_ref": bool(ref_sha),
+        "remote": target_remote,
+        "ref_sha": ref_sha,
+        "cmd": cmd,
+        "error": None,
+    }
+
+
 def sync_local_repo_dolt(
     repo_root: str | Path,
     *,
@@ -2407,6 +2535,7 @@ def sync_local_repo_dolt(
     push: bool = True,
     dry_run: bool = False,
     strategy: str | None = None,
+    bootstrap: bool = False,
     timeout: float = 30.0,
     run_fn: Any = None,
 ) -> dict[str, Any]:
@@ -2420,8 +2549,257 @@ def sync_local_repo_dolt(
     repo_name = resolved.name or repo_path
     runner = run_fn or subprocess.run
 
+    pull_cmd = ["bd", "dolt", "pull"]
+    if strategy:
+        pull_cmd.extend(["--strategy", strategy])
+    push_cmd = ["bd", "dolt", "push", "--no-adopt"]
+
     remotes, remote_err = list_dolt_remotes(resolved, timeout=min(timeout, 10.0), run_fn=runner)
     if remote_err:
+        if _is_missing_beads_db_error(remote_err):
+            layout = inspect_embeddeddolt_layout(resolved)
+            metadata_exists = (Path(layout["beads_dir"]) / "metadata.json").is_file()
+            if layout["incomplete_active"]:
+                return {
+                    "repo": repo_name,
+                    "repo_path": repo_path,
+                    "ok": False,
+                    "status": "error",
+                    "remotes": [],
+                    "actions": [],
+                    "incomplete_active": True,
+                    "error": remote_err,
+                    "hint": "Active embedded Dolt DB is incomplete; run factory-ctl bead doctor / factory-ctl bead repair.",
+                }
+            eligible = (
+                metadata_exists
+                and not layout["active_database_healthy"]
+                and not layout["incomplete_active"]
+                and not any(d.get("healthy") for d in layout["databases"])
+            )
+            if eligible:
+                if not (bootstrap and pull):
+                    return {
+                        "repo": repo_name,
+                        "repo_path": repo_path,
+                        "ok": False,
+                        "status": "error",
+                        "remotes": [],
+                        "actions": [],
+                        "missing_local_db": True,
+                        "error": remote_err,
+                        "hint": "Local embedded Dolt DB missing; run factory-ctl fleet sync-beads --bootstrap --dry-run to probe remote refs/dolt/data.",
+                    }
+                probe = probe_remote_dolt_ref(resolved, timeout=min(timeout, 15.0), run_fn=runner)
+                if not probe["ok"]:
+                    return {
+                        "repo": repo_name,
+                        "repo_path": repo_path,
+                        "ok": False,
+                        "status": "error",
+                        "remotes": [],
+                        "git_remote": probe["remote"],
+                        "remote_dolt_ref": "",
+                        "actions": [
+                            {
+                                "action": "probe_remote_dolt_ref",
+                                "cmd": probe["cmd"],
+                                "ok": False,
+                                "error": probe["error"],
+                            }
+                        ],
+                        "error": probe["error"] or remote_err,
+                    }
+                if not probe["has_dolt_ref"]:
+                    return {
+                        "repo": repo_name,
+                        "repo_path": repo_path,
+                        "ok": True,
+                        "status": "skipped_no_remote_dolt_ref",
+                        "remotes": [],
+                        "git_remote": probe["remote"],
+                        "remote_dolt_ref": "",
+                        "actions": [
+                            {
+                                "action": "probe_remote_dolt_ref",
+                                "cmd": probe["cmd"],
+                                "ok": True,
+                                "has_dolt_ref": False,
+                            }
+                        ],
+                        "note": f"Remote {probe['remote']} has no refs/dolt/data; skipped without creating a local DB.",
+                    }
+                bootstrap_cmd = ["bd", "bootstrap", "--yes"]
+                if dry_run:
+                    planned: list[dict[str, Any]] = [
+                        {
+                            "action": "probe_remote_dolt_ref",
+                            "cmd": probe["cmd"],
+                            "ok": True,
+                            "has_dolt_ref": True,
+                            "ref_sha": probe["ref_sha"],
+                        },
+                        {"action": "bootstrap", "cmd": bootstrap_cmd, "status": "planned"},
+                    ]
+                    if pull:
+                        planned.append({"action": "pull", "cmd": pull_cmd, "status": "planned"})
+                    if push:
+                        planned.append({"action": "push", "cmd": push_cmd, "status": "planned"})
+                    return {
+                        "repo": repo_name,
+                        "repo_path": repo_path,
+                        "ok": True,
+                        "status": "would_bootstrap",
+                        "remotes": [],
+                        "git_remote": probe["remote"],
+                        "remote_dolt_ref": probe["ref_sha"],
+                        "actions": planned,
+                    }
+                actions: list[dict[str, Any]] = [
+                    {
+                        "action": "probe_remote_dolt_ref",
+                        "cmd": probe["cmd"],
+                        "ok": True,
+                        "has_dolt_ref": True,
+                        "ref_sha": probe["ref_sha"],
+                    }
+                ]
+                try:
+                    with _repo_bd_lock(resolved, timeout=timeout):
+                        try:
+                            boot_proc = runner(
+                                bootstrap_cmd,
+                                cwd=repo_path,
+                                capture_output=True,
+                                text=True,
+                                timeout=timeout,
+                                check=False,
+                            )
+                        except (OSError, subprocess.TimeoutExpired) as exc:
+                            err = str(exc)
+                            actions.append({"action": "bootstrap", "cmd": bootstrap_cmd, "ok": False, "error": err})
+                            return {
+                                "repo": repo_name,
+                                "repo_path": repo_path,
+                                "ok": False,
+                                "status": "error",
+                                "remotes": [],
+                                "git_remote": probe["remote"],
+                                "remote_dolt_ref": probe["ref_sha"],
+                                "actions": actions,
+                                "error": err,
+                            }
+                        if boot_proc.returncode != 0:
+                            err = (
+                                boot_proc.stderr
+                                or boot_proc.stdout
+                                or f"bd bootstrap exited with code {boot_proc.returncode}"
+                            ).strip()
+                            actions.append({"action": "bootstrap", "cmd": bootstrap_cmd, "ok": False, "error": err})
+                            return {
+                                "repo": repo_name,
+                                "repo_path": repo_path,
+                                "ok": False,
+                                "status": "error",
+                                "remotes": [],
+                                "git_remote": probe["remote"],
+                                "remote_dolt_ref": probe["ref_sha"],
+                                "actions": actions,
+                                "error": err,
+                            }
+                        actions.append({"action": "bootstrap", "cmd": bootstrap_cmd, "ok": True})
+                        remotes, post_remote_err = list_dolt_remotes(
+                            resolved,
+                            timeout=min(timeout, 10.0),
+                            run_fn=runner,
+                        )
+                        if post_remote_err:
+                            return {
+                                "repo": repo_name,
+                                "repo_path": repo_path,
+                                "ok": False,
+                                "status": "error",
+                                "bootstrapped": True,
+                                "remotes": [],
+                                "git_remote": probe["remote"],
+                                "remote_dolt_ref": probe["ref_sha"],
+                                "actions": actions,
+                                "error": post_remote_err,
+                            }
+                        if remotes:
+                            post_steps: list[tuple[str, list[str]]] = []
+                            if pull:
+                                post_steps.append(("pull", pull_cmd))
+                            if push:
+                                post_steps.append(("push", push_cmd))
+                            for action_name, cmd in post_steps:
+                                try:
+                                    proc = runner(
+                                        cmd,
+                                        cwd=repo_path,
+                                        capture_output=True,
+                                        text=True,
+                                        timeout=timeout,
+                                        check=False,
+                                    )
+                                except (OSError, subprocess.TimeoutExpired) as exc:
+                                    err = str(exc)
+                                    actions.append({"action": action_name, "cmd": cmd, "ok": False, "error": err})
+                                    return {
+                                        "repo": repo_name,
+                                        "repo_path": repo_path,
+                                        "ok": False,
+                                        "status": "error",
+                                        "bootstrapped": True,
+                                        "remotes": remotes,
+                                        "git_remote": probe["remote"],
+                                        "remote_dolt_ref": probe["ref_sha"],
+                                        "actions": actions,
+                                        "error": err,
+                                    }
+                                if proc.returncode != 0:
+                                    err = (
+                                        proc.stderr
+                                        or proc.stdout
+                                        or f"bd dolt {action_name} exited with code {proc.returncode}"
+                                    ).strip()
+                                    actions.append({"action": action_name, "cmd": cmd, "ok": False, "error": err})
+                                    return {
+                                        "repo": repo_name,
+                                        "repo_path": repo_path,
+                                        "ok": False,
+                                        "status": "error",
+                                        "bootstrapped": True,
+                                        "remotes": remotes,
+                                        "git_remote": probe["remote"],
+                                        "remote_dolt_ref": probe["ref_sha"],
+                                        "actions": actions,
+                                        "error": err,
+                                    }
+                                actions.append({"action": action_name, "cmd": cmd, "ok": True})
+                except OSError as exc:
+                    return {
+                        "repo": repo_name,
+                        "repo_path": repo_path,
+                        "ok": False,
+                        "status": "error",
+                        "remotes": [],
+                        "git_remote": probe["remote"],
+                        "remote_dolt_ref": probe["ref_sha"],
+                        "actions": actions,
+                        "error": str(exc),
+                    }
+                return {
+                    "repo": repo_name,
+                    "repo_path": repo_path,
+                    "ok": True,
+                    "status": "bootstrapped",
+                    "bootstrapped": True,
+                    "git_remote": probe["remote"],
+                    "remote_dolt_ref": probe["ref_sha"],
+                    "remotes": remotes,
+                    "actions": actions,
+                }
         return {
             "repo": repo_name,
             "repo_path": repo_path,
@@ -2440,11 +2818,6 @@ def sync_local_repo_dolt(
             "remotes": [],
             "actions": [],
         }
-
-    pull_cmd = ["bd", "dolt", "pull"]
-    if strategy:
-        pull_cmd.extend(["--strategy", strategy])
-    push_cmd = ["bd", "dolt", "push", "--no-adopt"]
 
     if dry_run:
         planned: list[dict[str, Any]] = []
@@ -2533,6 +2906,7 @@ def sync_local_beads_repos(
     push: bool = True,
     dry_run: bool = False,
     strategy: str | None = None,
+    bootstrap: bool = False,
     repo_filter: Sequence[str] = (),
     timeout: float = 30.0,
     run_fn: Any = None,
@@ -2563,7 +2937,10 @@ def sync_local_beads_repos(
     results: list[dict[str, Any]] = []
     synced = 0
     would_sync = 0
+    bootstrapped = 0
+    would_bootstrap = 0
     skipped_no_remote = 0
+    skipped_no_remote_dolt_ref = 0
     failed = 0
     for path in unique_repos:
         res = sync_local_repo_dolt(
@@ -2572,17 +2949,25 @@ def sync_local_beads_repos(
             push=push,
             dry_run=dry_run,
             strategy=strategy,
+            bootstrap=bootstrap,
             timeout=timeout,
             run_fn=run_fn,
         )
         results.append(res)
+        status = res.get("status")
         if not res.get("ok"):
             failed += 1
-        elif res.get("status") == "skipped_no_remote":
+        elif status == "skipped_no_remote":
             skipped_no_remote += 1
-        elif res.get("status") == "would_sync":
+        elif status == "skipped_no_remote_dolt_ref":
+            skipped_no_remote_dolt_ref += 1
+        elif status == "would_sync":
             would_sync += 1
-        elif res.get("status") == "synced":
+        elif status == "would_bootstrap":
+            would_bootstrap += 1
+        elif status == "bootstrapped":
+            bootstrapped += 1
+        elif status == "synced":
             synced += 1
 
     return {
@@ -2590,7 +2975,10 @@ def sync_local_beads_repos(
         "repos": results,
         "synced": synced,
         "would_sync": would_sync,
+        "bootstrapped": bootstrapped,
+        "would_bootstrap": would_bootstrap,
         "skipped_no_remote": skipped_no_remote,
+        "skipped_no_remote_dolt_ref": skipped_no_remote_dolt_ref,
         "failed": failed,
     }
 

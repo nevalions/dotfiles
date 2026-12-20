@@ -2555,6 +2555,7 @@ def _run_remote_sync_beads(
     pull: bool = True,
     push: bool = True,
     strategy: str | None = None,
+    bootstrap: bool = False,
     repo_filter: Sequence[str] = (),
     hc_binary: str = "hc",
     remote_factory_bin: str = "factory-ctl",
@@ -2563,6 +2564,8 @@ def _run_remote_sync_beads(
     argv = ["fleet", "sync-beads", "--local", "--json"]
     if dry_run:
         argv.append("--dry-run")
+    if bootstrap:
+        argv.append("--bootstrap")
     if pull and not push:
         argv.append("--pull-only")
     elif push and not pull:
@@ -2611,8 +2614,13 @@ def _extract_host_sync_counts(res: Mapping[str, Any], host_name: str) -> dict[st
         failed = int(summary.get("failed_repos", summary.get("failed", 0)) or 0)
         return {
             "ok": bool(summary.get("ok", failed == 0)),
+            "repos": list(res.get("repos") or []),
             "synced": int(summary.get("synced_repos", summary.get("synced", 0)) or 0),
+            "would_sync": int(summary.get("would_sync", 0) or 0),
+            "bootstrapped": int(summary.get("bootstrapped_repos", summary.get("bootstrapped", 0)) or 0),
+            "would_bootstrap": int(summary.get("would_bootstrap_repos", summary.get("would_bootstrap", 0)) or 0),
             "skipped_no_remote": int(summary.get("skipped_no_remote", 0) or 0),
+            "skipped_no_remote_dolt_ref": int(summary.get("skipped_no_remote_dolt_ref", 0) or 0),
             "failed": failed,
         }
     return dict(res)
@@ -2627,6 +2635,7 @@ def sync_fleet_beads(
     pull: bool = True,
     push: bool = True,
     strategy: str | None = None,
+    bootstrap: bool = False,
     repo_filter: Sequence[str] = (),
     machine_filter: Sequence[str] = (),
     hc_binary: str = "hc",
@@ -2673,7 +2682,10 @@ def sync_fleet_beads(
                 "repos": [],
                 "synced": 0,
                 "would_sync": 0,
+                "bootstrapped": 0,
+                "would_bootstrap": 0,
                 "skipped_no_remote": 0,
+                "skipped_no_remote_dolt_ref": 0,
                 "failed": 0,
             }
             continue
@@ -2698,7 +2710,10 @@ def sync_fleet_beads(
                 "repos": [],
                 "synced": 0,
                 "would_sync": 0,
+                "bootstrapped": 0,
+                "would_bootstrap": 0,
                 "skipped_no_remote": 0,
+                "skipped_no_remote_dolt_ref": 0,
                 "failed": 0,
             }
             continue
@@ -2712,7 +2727,10 @@ def sync_fleet_beads(
                 "repos": [],
                 "synced": 0,
                 "would_sync": 0,
+                "bootstrapped": 0,
+                "would_bootstrap": 0,
                 "skipped_no_remote": 0,
+                "skipped_no_remote_dolt_ref": 0,
                 "failed": 0,
             }
             continue
@@ -2724,17 +2742,17 @@ def sync_fleet_beads(
     do_local_sync = local_sync_fn or sync_local_beads_repos
     do_remote_sync = remote_sync_fn or _run_remote_sync_beads
 
-    local_sync_res = dict(
-        do_local_sync(
-            repos,
-            pull=pull,
-            push=push,
-            dry_run=dry_run,
-            strategy=strategy,
-            repo_filter=repo_filter,
-            timeout=timeout_s,
-        )
-    )
+    local_sync_kwargs: dict[str, Any] = {
+        "pull": pull,
+        "push": push,
+        "dry_run": dry_run,
+        "strategy": strategy,
+        "repo_filter": repo_filter,
+        "timeout": timeout_s,
+    }
+    if bootstrap:
+        local_sync_kwargs["bootstrap"] = True
+    local_sync_res = dict(do_local_sync(repos, **local_sync_kwargs))
     local_sync_res.setdefault("ok", int(local_sync_res.get("failed", 0)) == 0)
     hosts_out[local_host] = local_sync_res
 
@@ -2744,17 +2762,19 @@ def sync_fleet_beads(
 
     for machine in connected_machines:
         try:
-            raw_res = do_remote_sync(
-                machine,
-                dry_run=dry_run,
-                pull=pull,
-                push=push,
-                strategy=strategy,
-                repo_filter=repo_filter,
-                hc_binary=hc_binary,
-                remote_factory_bin=remote_factory_bin,
-                timeout_s=timeout_s,
-            )
+            remote_sync_kwargs: dict[str, Any] = {
+                "dry_run": dry_run,
+                "pull": pull,
+                "push": push,
+                "strategy": strategy,
+                "repo_filter": repo_filter,
+                "hc_binary": hc_binary,
+                "remote_factory_bin": remote_factory_bin,
+                "timeout_s": timeout_s,
+            }
+            if bootstrap:
+                remote_sync_kwargs["bootstrap"] = True
+            raw_res = do_remote_sync(machine, **remote_sync_kwargs)
             host_res = _extract_host_sync_counts(raw_res, machine)
             host_res.setdefault("ok", int(host_res.get("failed", 0)) == 0 and not host_res.get("error"))
         except Exception as exc:
@@ -2764,7 +2784,10 @@ def sync_fleet_beads(
                 "repos": [],
                 "synced": 0,
                 "would_sync": 0,
+                "bootstrapped": 0,
+                "would_bootstrap": 0,
                 "skipped_no_remote": 0,
+                "skipped_no_remote_dolt_ref": 0,
                 "failed": 1,
             }
         hosts_out[machine] = host_res
@@ -2774,30 +2797,32 @@ def sync_fleet_beads(
     if not dry_run and pull and push and len(participating_hosts) >= 2:
         for host_name in participating_hosts[:-1]:
             if host_name == local_host:
-                conv_res = dict(
-                    do_local_sync(
-                        repos,
-                        pull=True,
-                        push=False,
-                        dry_run=False,
-                        strategy=strategy,
-                        repo_filter=repo_filter,
-                        timeout=timeout_s,
-                    )
-                )
+                conv_local_kwargs: dict[str, Any] = {
+                    "pull": True,
+                    "push": False,
+                    "dry_run": False,
+                    "strategy": strategy,
+                    "repo_filter": repo_filter,
+                    "timeout": timeout_s,
+                }
+                if bootstrap:
+                    conv_local_kwargs["bootstrap"] = True
+                conv_res = dict(do_local_sync(repos, **conv_local_kwargs))
             else:
                 try:
-                    raw_conv = do_remote_sync(
-                        host_name,
-                        dry_run=False,
-                        pull=True,
-                        push=False,
-                        strategy=strategy,
-                        repo_filter=repo_filter,
-                        hc_binary=hc_binary,
-                        remote_factory_bin=remote_factory_bin,
-                        timeout_s=timeout_s,
-                    )
+                    conv_remote_kwargs: dict[str, Any] = {
+                        "dry_run": False,
+                        "pull": True,
+                        "push": False,
+                        "strategy": strategy,
+                        "repo_filter": repo_filter,
+                        "hc_binary": hc_binary,
+                        "remote_factory_bin": remote_factory_bin,
+                        "timeout_s": timeout_s,
+                    }
+                    if bootstrap:
+                        conv_remote_kwargs["bootstrap"] = True
+                    raw_conv = do_remote_sync(host_name, **conv_remote_kwargs)
                     conv_res = _extract_host_sync_counts(raw_conv, host_name)
                 except Exception as exc:
                     conv_res = {"ok": False, "error": str(exc), "failed": 1}
@@ -2808,14 +2833,20 @@ def sync_fleet_beads(
                 hosts_out[host_name]["ok"] = False
 
     synced_repos = 0
+    bootstrapped_repos = 0
+    would_bootstrap_repos = 0
     skipped_no_remote = 0
+    skipped_no_remote_dolt_ref = 0
     failed_repos = 0
     any_connected_error = False
     for h_name, h_res in hosts_out.items():
         if h_name in offline_machines:
             continue
         synced_repos += int(h_res.get("synced", 0))
+        bootstrapped_repos += int(h_res.get("bootstrapped", 0))
+        would_bootstrap_repos += int(h_res.get("would_bootstrap", 0))
         skipped_no_remote += int(h_res.get("skipped_no_remote", 0))
+        skipped_no_remote_dolt_ref += int(h_res.get("skipped_no_remote_dolt_ref", 0))
         failed_repos += int(h_res.get("failed", 0))
         if not h_res.get("ok", True):
             any_connected_error = True
@@ -2823,6 +2854,7 @@ def sync_fleet_beads(
     return {
         "dry_run": dry_run,
         "local_only": local_only,
+        "bootstrap": bootstrap,
         "host": local_host,
         "role": cfg.role,
         "drift": drift,
@@ -2831,7 +2863,10 @@ def sync_fleet_beads(
         "summary": {
             "ok": failed_repos == 0 and not any_connected_error,
             "synced_repos": synced_repos,
+            "bootstrapped_repos": bootstrapped_repos,
+            "would_bootstrap_repos": would_bootstrap_repos,
             "skipped_no_remote": skipped_no_remote,
+            "skipped_no_remote_dolt_ref": skipped_no_remote_dolt_ref,
             "failed_repos": failed_repos,
             "drifted_repos": int(drift.get("drifted_repos", 0)),
             "total_stale_open": int(drift.get("total_stale_open", 0)),
@@ -2844,10 +2879,18 @@ def format_fleet_sync_beads_text(report: Mapping[str, Any]) -> str:
     summary = report.get("summary") or {}
     drift = report.get("drift") or {}
     mode = "DRY-RUN" if report.get("dry_run") else "SYNC"
+    extra_summary: list[str] = []
+    if summary.get("bootstrapped_repos"):
+        extra_summary.append(f"bootstrapped={summary['bootstrapped_repos']}")
+    if summary.get("would_bootstrap_repos"):
+        extra_summary.append(f"would_bootstrap={summary['would_bootstrap_repos']}")
+    if summary.get("skipped_no_remote_dolt_ref"):
+        extra_summary.append(f"no_dolt_ref={summary['skipped_no_remote_dolt_ref']}")
+    extra_suffix = (" " + " ".join(extra_summary)) if extra_summary else ""
     lines = [
         f"Fleet Beads {mode} ({report.get('host', 'local')} / {report.get('role', 'standalone')}): "
         f"ok={summary.get('ok', False)} synced={summary.get('synced_repos', 0)} "
-        f"skipped={summary.get('skipped_no_remote', 0)} failed={summary.get('failed_repos', 0)} "
+        f"skipped={summary.get('skipped_no_remote', 0)} failed={summary.get('failed_repos', 0)}{extra_suffix} "
         f"drifted_repos={summary.get('drifted_repos', 0)} stale_open={summary.get('total_stale_open', 0)}"
     ]
     offline = report.get("offline_machines") or []
@@ -2869,11 +2912,28 @@ def format_fleet_sync_beads_text(report: Mapping[str, Any]) -> str:
         if h_name in offline:
             lines.append(f"  {h_name}: offline ({h_res.get('error', 'unreachable')})")
             continue
+        host_extra: list[str] = []
+        if h_res.get("bootstrapped"):
+            host_extra.append(f"bootstrapped={h_res['bootstrapped']}")
+        if h_res.get("would_bootstrap"):
+            host_extra.append(f"would_bootstrap={h_res['would_bootstrap']}")
+        if h_res.get("skipped_no_remote_dolt_ref"):
+            host_extra.append(f"no_dolt_ref={h_res['skipped_no_remote_dolt_ref']}")
+        host_suffix = (" " + " ".join(host_extra)) if host_extra else ""
         lines.append(
             f"  {h_name}: ok={h_res.get('ok', True)} synced={h_res.get('synced', 0)} "
             f"would_sync={h_res.get('would_sync', 0)} skipped={h_res.get('skipped_no_remote', 0)} "
-            f"failed={h_res.get('failed', 0)}"
+            f"failed={h_res.get('failed', 0)}{host_suffix}"
         )
+        for repo_res in h_res.get("repos") or []:
+            if not isinstance(repo_res, Mapping):
+                continue
+            r_status = str(repo_res.get("status") or "")
+            if r_status not in ("bootstrapped", "would_bootstrap", "skipped_no_remote_dolt_ref", "error"):
+                continue
+            detail = str(repo_res.get("error") or repo_res.get("note") or repo_res.get("hint") or "").strip()
+            detail_suffix = f" ({detail})" if detail else ""
+            lines.append(f"    {h_name}:{repo_res.get('repo', '?')}: {r_status}{detail_suffix}")
     return "\n".join(lines)
 
 

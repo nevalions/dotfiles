@@ -1720,10 +1720,11 @@ def _open_spawn_modal(
     title: str = "",
     priority: int = 2,
     alert_context: str = "",
+    allow_default_repo: bool = True,
 ) -> None:
     eff_machine, eff_repo_path = _split_repo_path_and_machine(repo_path, machine)
     options = _collect_spawn_repo_options(state)
-    selected_idx = 0
+    selected_idx = 0 if (allow_default_repo and options) else -1
     if eff_repo_path:
         match_idx = next(
             (i for i, (_lbl, opt_p, opt_m) in enumerate(options) if opt_p == eff_repo_path and opt_m == eff_machine),
@@ -1744,13 +1745,31 @@ def _open_spawn_modal(
             (
                 i
                 for i, (opt_lbl, opt_p, opt_m) in enumerate(options)
-                if canonical_repo_name(opt_lbl, opt_p, opt_m) == target_canon
-                and (not eff_machine or opt_m == eff_machine)
+                if canonical_repo_name(
+                    opt_lbl[len(opt_m) + 1 :] if (opt_m and opt_lbl.startswith(f"{opt_m}:")) else opt_lbl,
+                    opt_p,
+                    opt_m,
+                )
+                == target_canon
+                and opt_m == eff_machine
             ),
             None,
         )
-        if match_idx is not None:
-            selected_idx = match_idx
+        if match_idx is None and not eff_machine:
+            match_idx = next(
+                (
+                    i
+                    for i, (opt_lbl, opt_p, opt_m) in enumerate(options)
+                    if canonical_repo_name(
+                        opt_lbl[len(opt_m) + 1 :] if (opt_m and opt_lbl.startswith(f"{opt_m}:")) else opt_lbl,
+                        opt_p,
+                        opt_m,
+                    )
+                    == target_canon
+                ),
+                None,
+            )
+        selected_idx = match_idx if match_idx is not None else -1
 
     eff_mode = "existing" if mode == "existing" else "new"
     state.spawn_mode = True
@@ -1766,7 +1785,10 @@ def _open_spawn_modal(
     state.spawn_priority = max(0, min(4, int(priority)))
     state.spawn_alert_context = alert_context
     state.spawn_note = ""
-    state.spawn_field = "note" if (eff_mode == "existing" or title.strip()) else "title"
+    if selected_idx < 0:
+        state.spawn_field = "repo"
+    else:
+        state.spawn_field = "note" if (eff_mode == "existing" or title.strip()) else "title"
     state.status_message = ""
 
 
@@ -1774,9 +1796,8 @@ def _build_spawn_argv(state: HqTuiState) -> tuple[str, list[str], str | None]:
     """Validate modal inputs and build `(target_machine, sub_argv, error_msg)`."""
     selected_repo_path = ""
     selected_machine = ""
-    if state.spawn_repo_options:
-        idx = max(0, min(state.spawn_repo_index, len(state.spawn_repo_options) - 1))
-        _lbl, selected_repo_path, selected_machine = state.spawn_repo_options[idx]
+    if 0 <= state.spawn_repo_index < len(state.spawn_repo_options):
+        _lbl, selected_repo_path, selected_machine = state.spawn_repo_options[state.spawn_repo_index]
 
     target_machine = (selected_machine or state.hq_machine or "").strip()
     repo_path = selected_repo_path.strip()
@@ -1833,10 +1854,9 @@ def render_spawn_modal(state: HqTuiState, width: int, height: int) -> list[Rende
             mode_segs.append((f"  (Ctrl+T -> Existing bead {state.spawn_issue_id})", "muted"))
         top_lines.append(_dl(clamp_segments(tuple(mode_segs), w), "normal"))
 
-    repo_label = "(none)"
-    if state.spawn_repo_options:
-        idx = max(0, min(state.spawn_repo_index, len(state.spawn_repo_options) - 1))
-        opt_lbl, opt_path, _opt_mach = state.spawn_repo_options[idx]
+    repo_label = "(select repository)" if state.spawn_repo_index < 0 else "(none)"
+    if 0 <= state.spawn_repo_index < len(state.spawn_repo_options):
+        opt_lbl, opt_path, _opt_mach = state.spawn_repo_options[state.spawn_repo_index]
         repo_label = f"{opt_lbl} ({opt_path})" if opt_lbl and opt_lbl != opt_path else opt_path
     repo_active = state.spawn_kind == "new" and state.spawn_field == "repo"
     repo_segs: list[tuple[str, str]] = [
@@ -3018,8 +3038,83 @@ def _jump_to_attention(state: HqTuiState, item: AttentionItem) -> set[str]:
     return actions
 
 
+def _resolve_beads_scan_target(state: HqTuiState, item: AttentionItem) -> tuple[str, str, str, list[str]]:
+    raw_errors = state.beads_snapshot.get("errors") or {}
+    if isinstance(raw_errors, dict) and raw_errors:
+        affected_keys = sorted(str(k).strip() for k in raw_errors.keys() if str(k).strip())
+    else:
+        affected_keys = [tok.strip() for tok in (item.detail or "").split(",") if tok.strip()]
+
+    if len(affected_keys) != 1:
+        return ("", "", "", affected_keys)
+
+    key = affected_keys[0]
+    err_machine = ""
+    err_path = ""
+    err_repo = ""
+    if key.startswith("/"):
+        err_path = key
+    elif ":" in key:
+        m_part, _, rest = key.partition(":")
+        m_clean = m_part.strip()
+        err_machine = "" if m_clean == "local" else m_clean
+        rest = rest.strip()
+        if rest.startswith("/"):
+            err_path = rest
+        else:
+            err_repo = rest
+    else:
+        err_repo = key
+
+    options = _collect_spawn_repo_options(state)
+    if err_path:
+        for opt_lbl, opt_p, opt_m in options:
+            if opt_p == err_path and opt_m == err_machine:
+                return (canonical_repo_name(opt_lbl, opt_p, opt_m), opt_p, opt_m, affected_keys)
+    elif err_repo:
+        target_canon = canonical_repo_name(err_repo, "", err_machine)
+        for opt_lbl, opt_p, opt_m in options:
+            clean_lbl = opt_lbl[len(opt_m) + 1 :] if (opt_m and opt_lbl.startswith(f"{opt_m}:")) else opt_lbl
+            opt_canon = canonical_repo_name(clean_lbl, opt_p, opt_m)
+            if opt_canon == target_canon and opt_m == err_machine:
+                return (opt_canon, opt_p, opt_m, affected_keys)
+
+    return ("", "", "", affected_keys)
+
+
 def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
     """Resolve `item` on Dash into an existing-bead or new-bead spawn modal."""
+    if item.kind == "beads":
+        raw_errors = state.beads_snapshot.get("errors") or {}
+        if isinstance(raw_errors, dict) and raw_errors:
+            err_lines = [f"{k}: {raw_errors[k]}" for k in sorted(raw_errors.keys())]
+            alert_context = "\n".join(err_lines)
+        else:
+            alert_context = (item.detail or item.label or "").strip()
+        remediation_hint = "Run: factory-ctl fleet sync-beads --dry-run (or --bootstrap)"
+        alert_context = f"{alert_context}\n\n{remediation_hint}" if alert_context else remediation_hint
+        repo, repo_path, machine, affected_keys = _resolve_beads_scan_target(state, item)
+        if repo_path and len(affected_keys) == 1:
+            _open_spawn_modal(
+                state,
+                mode="new",
+                source_label=f"Beads scan: {affected_keys[0]}",
+                repo=repo,
+                repo_path=repo_path,
+                machine=machine,
+                title=f"Fix beads scan error in {affected_keys[0]}",
+                alert_context=alert_context,
+                allow_default_repo=False,
+            )
+            return
+        state.expanded_attention.add(attention_key(item))
+        affected_desc = ", ".join(affected_keys) if affected_keys else (item.detail or "unknown")
+        state.status_message = (
+            f"Beads scan affects {affected_desc}; cannot auto-target single repo. "
+            "Run: factory-ctl fleet sync-beads --dry-run (or --bootstrap)"
+        )
+        return
+
     issues = list(state.beads_snapshot.get("issues") or ())
 
     def _find_issue(issue_id: str, repo_hint: str = "", machine_hint: str = "") -> BeadIssue | None:
@@ -3061,6 +3156,7 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
                 title=issue_title,
                 priority=matched_iss.priority if matched_iss is not None else 2,
                 alert_context=ctx,
+                allow_default_repo=False,
             )
         else:
             _open_spawn_modal(
@@ -3072,6 +3168,7 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
                 machine=machine,
                 title=issue_title,
                 alert_context=ctx,
+                allow_default_repo=False,
             )
 
     if item.kind in ("alert", "permission"):
@@ -3149,6 +3246,7 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
                     title=issue_title or title_str,
                     priority=prio,
                     alert_context=alert_ctx,
+                    allow_default_repo=False,
                 )
             else:
                 _open_spawn_modal(
@@ -3161,6 +3259,7 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
                     title=title_str,
                     priority=prio,
                     alert_context=alert_ctx,
+                    allow_default_repo=False,
                 )
             return
 
@@ -3170,6 +3269,7 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
             source_label=f"Attention: {item.kind}",
             title=item.label,
             alert_context=(item.detail or item.label or "").strip(),
+            allow_default_repo=False,
         )
         return
 
@@ -3196,6 +3296,7 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
                 title=issue_title,
                 priority=prio,
                 alert_context=ctx,
+                allow_default_repo=False,
             )
         else:
             _open_spawn_modal(
@@ -3208,6 +3309,7 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
                 title=issue_title,
                 priority=prio,
                 alert_context=ctx or item.detail,
+                allow_default_repo=False,
             )
         return
 
@@ -3260,6 +3362,7 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
         source_label=f"Attention: {item.kind}",
         title="" if item.kind == "ceo" else item.label,
         alert_context=(item.detail or item.label or "").strip(),
+        allow_default_repo=False,
     )
 
 
@@ -3360,7 +3463,10 @@ def handle_key(
         elif k in ("KEY_LEFT", "KEY_RIGHT"):
             delta = -1 if k == "KEY_LEFT" else 1
             if state.spawn_field == "repo" and state.spawn_repo_options:
-                state.spawn_repo_index = (state.spawn_repo_index + delta) % len(state.spawn_repo_options)
+                if state.spawn_repo_index < 0:
+                    state.spawn_repo_index = 0 if k == "KEY_RIGHT" else len(state.spawn_repo_options) - 1
+                else:
+                    state.spawn_repo_index = (state.spawn_repo_index + delta) % len(state.spawn_repo_options)
             elif state.spawn_field == "priority" and state.spawn_kind == "new":
                 state.spawn_priority = max(0, min(4, state.spawn_priority + delta))
         elif k in ("\n", "\r", "KEY_ENTER"):

@@ -1943,15 +1943,44 @@ export default class FactoryHq extends View {
     });
   }
 
-  findRepoTarget(preferredRepo = "", preferredPath = "", preferredMachine = "") {
+  parseBeadsErrorKey(rawKey) {
+    const key = String(rawKey ?? "").trim();
+    if (!key) return { machine: "", repoPath: "", repo: "" };
+    if (key.startsWith("/")) return { machine: "", repoPath: key, repo: "" };
+    const colonIdx = key.indexOf(":");
+    if (colonIdx > 0) {
+      const machRaw = key.slice(0, colonIdx).trim();
+      const machine = machRaw === "local" ? "" : machRaw;
+      const rest = key.slice(colonIdx + 1).trim();
+      if (rest.startsWith("/")) return { machine, repoPath: rest, repo: "" };
+      return { machine, repoPath: "", repo: rest };
+    }
+    return { machine: "", repoPath: "", repo: key };
+  }
+
+  findRepoTarget(preferredRepo = "", preferredPath = "", preferredMachine = "", { fallbackFirst = true } = {}) {
     const catalog = this.spawnRepoCatalog();
     const split = this.splitMachineRepo(preferredPath, preferredMachine);
     const prefPath = String(split.repoPath ?? "").trim();
     const prefMach = String(split.machine ?? "").trim();
     const rawRepo = String(preferredRepo ?? "").trim();
-    const slashIdx = rawRepo.indexOf("/");
-    const repoMach = !prefMach && slashIdx > 0 ? rawRepo.slice(0, slashIdx) : prefMach;
-    const bareRepo = this.bareRepoName(rawRepo, repoMach, prefPath);
+    let repoMach = prefMach;
+    let bareSource = rawRepo;
+    if (!prefMach && !rawRepo.startsWith("/")) {
+      const colonIdx = rawRepo.indexOf(":");
+      const slashIdx = rawRepo.indexOf("/");
+      if (colonIdx > 0 && (slashIdx < 0 || colonIdx < slashIdx)) {
+        const machRaw = rawRepo.slice(0, colonIdx).trim();
+        repoMach = machRaw === "local" ? "" : machRaw;
+        bareSource = rawRepo.slice(colonIdx + 1).trim();
+      } else if (slashIdx > 0) {
+        const machRaw = rawRepo.slice(0, slashIdx).trim();
+        repoMach = machRaw === "local" ? "" : machRaw;
+        bareSource = rawRepo.slice(slashIdx + 1).trim();
+      }
+    }
+    const bareRepo = this.bareRepoName(bareSource, repoMach, prefPath);
+    const emptyTarget = { key: "", repo: "", repoPath: "", machine: "", label: "" };
 
     if (prefPath) {
       const exact = catalog.find((x) => x.repoPath === prefPath && x.machine === prefMach);
@@ -1970,27 +1999,44 @@ export default class FactoryHq extends View {
       };
     }
     if (rawRepo) {
-      const exactLabel = catalog.find((x) => x.label === rawRepo);
-      if (exactLabel) return exactLabel;
       if (repoMach && bareRepo) {
         const byMachRepo = catalog.find((x) => x.machine === repoMach && x.repo === bareRepo);
         if (byMachRepo) return byMachRepo;
+        return emptyTarget;
       }
+      const exactLabel = catalog.find((x) => x.label === rawRepo && (!prefMach || x.machine === prefMach));
+      if (exactLabel) return exactLabel;
       if (bareRepo) {
         const localHit = catalog.find((x) => !x.machine && x.repo === bareRepo);
         if (localHit) return localHit;
         const anyHit = catalog.find((x) => x.repo === bareRepo);
         if (anyHit) return anyHit;
       }
+      return emptyTarget;
     }
     if (prefMach) {
       const machHit = catalog.find((x) => x.machine === prefMach);
       if (machHit) return machHit;
+      return emptyTarget;
     }
-    return catalog[0] ?? { key: "", repo: bareRepo || rawRepo, repoPath: "", machine: prefMach, label: bareRepo || rawRepo };
+    if (!fallbackFirst) return emptyTarget;
+    return catalog[0] ?? emptyTarget;
   }
 
   resolveRepoTargetForAlert(a, ctx, al, rel, lane) {
+    if (a?.kind === "beads") {
+      const rawErrors = this.data?.beads?.errors ?? {};
+      const errKeys = Object.keys(rawErrors).map((k) => String(k).trim()).filter(Boolean).sort();
+      const keys = errKeys.length
+        ? errKeys
+        : String(a.detail ?? "").split(",").map((k) => k.trim()).filter(Boolean);
+      if (keys.length !== 1) return { repo: "", repoPath: "", machine: "" };
+      const parsed = this.parseBeadsErrorKey(keys[0]);
+      const hit = this.findRepoTarget(parsed.repo, parsed.repoPath, parsed.machine, { fallbackFirst: false });
+      if (!hit?.repoPath) return { repo: "", repoPath: "", machine: "" };
+      if ((hit.machine || "") !== (parsed.machine || "")) return { repo: "", repoPath: "", machine: "" };
+      return hit;
+    }
     if (ctx?.repoPath) {
       return {
         repo: this.bareRepoName(ctx.repo, ctx.machine, ctx.repoPath),
@@ -1999,22 +2045,22 @@ export default class FactoryHq extends View {
       };
     }
     if (al?.repo_path || al?.repo) {
-      return this.findRepoTarget(al.repo, al.repo_path, al.machine);
+      return this.findRepoTarget(al.repo, al.repo_path, al.machine, { fallbackFirst: false });
     }
     if (al?.lane_id) {
       const ln = (this.data?.lanes ?? []).find((x) => x.lane_id === al.lane_id);
       if (ln && (ln.repo_root || ln.repo_name)) {
-        return this.findRepoTarget(ln.repo_name, ln.repo_root, ln.machine);
+        return this.findRepoTarget(ln.repo_name, ln.repo_root, ln.machine, { fallbackFirst: false });
       }
     }
     if (rel && (rel.repo_root || rel.repo_name)) {
-      return this.findRepoTarget(rel.repo_name, rel.repo_root, rel.machine);
+      return this.findRepoTarget(rel.repo_name, rel.repo_root, rel.machine, { fallbackFirst: false });
     }
     if (lane && (lane.repo_root || lane.repo_name)) {
-      return this.findRepoTarget(lane.repo_name, lane.repo_root, lane.machine);
+      return this.findRepoTarget(lane.repo_name, lane.repo_root, lane.machine, { fallbackFirst: false });
     }
     if (ctx?.repo) {
-      return this.findRepoTarget(ctx.repo, "", ctx.machine);
+      return this.findRepoTarget(ctx.repo, "", ctx.machine, { fallbackFirst: false });
     }
     const catalog = this.spawnRepoCatalog();
     const hay = `${al?.title ?? ""} ${al?.body ?? ""} ${a?.label ?? ""} ${a?.detail ?? ""}`;
@@ -2024,7 +2070,7 @@ export default class FactoryHq extends View {
         if (new RegExp(`(^|[^A-Za-z0-9_-])${escaped}($|[^A-Za-z0-9_-])`).test(hay)) return item;
       }
     }
-    return catalog[0] ?? { repo: "", repoPath: "", machine: "" };
+    return { repo: "", repoPath: "", machine: "" };
   }
 
   closeSpawnWork(cx = null) {
@@ -2065,6 +2111,25 @@ export default class FactoryHq extends View {
     const hasExisting = Boolean(ctx?.issueId && ctx?.repoPath);
     const mode = !preferNew && hasExisting ? "existing" : "new";
     const target = this.resolveRepoTargetForAlert(a, ctx, al, rel, lane);
+    if (a?.kind === "beads" && !target.repoPath) {
+      const rawErrors = d.beads?.errors ?? {};
+      const errKeys = Object.keys(rawErrors).map((k) => String(k).trim()).filter(Boolean).sort();
+      const affected = errKeys.length ? errKeys.join(", ") : (a.detail || "unknown");
+      const attList = d.attention ?? [];
+      let attIdx = attList.indexOf(a);
+      if (attIdx < 0) {
+        attIdx = attList.findIndex((x) => x.kind === a.kind && x.target_id === a.target_id && x.label === a.label);
+      }
+      this.spawnDraft = null;
+      this.expanded.add(`attention:${a.kind}:${a.target_id || (attIdx >= 0 ? attIdx : 0)}`);
+      this.flash = {
+        ok: false,
+        text: `Beads scan affects ${affected}; cannot auto-target a single repo. Run: factory-ctl fleet sync-beads --dry-run (or --bootstrap)`,
+        at: Date.now(),
+      };
+      cx?.notify?.();
+      return;
+    }
     const title = String(al?.title || info?.title || a.label || "").trim();
 
     this.spawnDraft = {
@@ -2711,13 +2776,30 @@ export default class FactoryHq extends View {
                 }),
               ),
           )
-          .when(!(ctx?.issueId && ctx?.repoPath) && (a.kind === "alert" || a.kind === "release" || a.kind === "beads"), (el) =>
+          .when(!(ctx?.issueId && ctx?.repoPath) && (a.kind === "alert" || a.kind === "release"), (el) =>
             el.child(
               this.button(t, `new-work-${a.kind}-${a.target_id || i}`, "New work", {
                 tone: c.ok,
                 onClick: (_e, cx) => {
                   cx.stop_propagation();
                   this.openSpawnFromAlert(a, cx, { preferNew: true });
+                },
+              }),
+            ),
+          )
+          .when(a.kind === "beads", (el) =>
+            el.child(
+              this.button(t, `beads-sync-dry-run-${a.target_id || i}`, "Sync dry-run", {
+                tone: c.info,
+                onClick: (_e, cx) => {
+                  cx.stop_propagation();
+                  this.action(
+                    `beads-sync-dry-run-${a.target_id || i}`,
+                    "Beads sync dry-run",
+                    this.hqActionArgs(["fleet", "sync-beads", "--dry-run"]),
+                    cx,
+                    { confirm: false },
+                  );
                 },
               }),
             ),
@@ -2766,7 +2848,13 @@ export default class FactoryHq extends View {
             ),
           );
         if (!open || !info) return row;
-        const canSpawnFromDetail = a.kind === "alert" || a.kind === "proactive" || a.kind === "release" || a.kind === "beads" || a.kind === "lane";
+        const beadsTarget = a.kind === "beads" ? this.resolveRepoTargetForAlert(a, ctx, null, null, null) : null;
+        const canSpawnFromDetail =
+          a.kind === "alert" ||
+          a.kind === "proactive" ||
+          a.kind === "release" ||
+          a.kind === "lane" ||
+          (a.kind === "beads" && Boolean(beadsTarget?.repoPath));
         return v_flex()
           .gap(0)
           .child(row)
@@ -2778,7 +2866,7 @@ export default class FactoryHq extends View {
               )
               .when(info.lines.length === 0, (el) => el.child(div().text_size(11).text_color(t.dim).child("No additional details.")))
               .when(info.facts.length > 0, (el) => el.child(factGrid(t, info.facts)))
-              .when(Boolean(info.ceo?.address || info.laneId || info.releaseId || ctx?.issueId || canSpawnFromDetail), (el) =>
+              .when(Boolean(info.ceo?.address || info.laneId || info.releaseId || ctx?.issueId || canSpawnFromDetail || a.kind === "beads"), (el) =>
                 el.child(
                   h_flex()
                     .gap(6)
@@ -2847,16 +2935,47 @@ export default class FactoryHq extends View {
                       ),
                     )
                     .when(a.kind === "beads", (el2) =>
-                      el2.child(
-                        this.button(t, `att-open-beads-${i}`, "Open beads", {
-                          tone: c.info,
-                          onClick: (_e, cx) => {
-                            cx.stop_propagation();
-                            this.setTab("beads");
-                            cx.notify();
-                          },
-                        }),
-                      ),
+                      el2
+                        .child(
+                          this.button(t, `att-open-beads-${i}`, "Open beads", {
+                            tone: c.info,
+                            onClick: (_e, cx) => {
+                              cx.stop_propagation();
+                              this.setTab("beads");
+                              cx.notify();
+                            },
+                          }),
+                        )
+                        .child(
+                          this.button(t, `att-beads-sync-dry-run-${i}`, "Sync dry-run", {
+                            tone: c.info,
+                            onClick: (_e, cx) => {
+                              cx.stop_propagation();
+                              this.action(
+                                `att-beads-sync-dry-run-${i}`,
+                                "Beads sync dry-run",
+                                this.hqActionArgs(["fleet", "sync-beads", "--dry-run"]),
+                                cx,
+                                { confirm: false },
+                              );
+                            },
+                          }),
+                        )
+                        .child(
+                          this.button(t, `att-beads-bootstrap-${i}`, "Bootstrap sync", {
+                            tone: c.warn,
+                            confirm: true,
+                            onClick: (_e, cx) => {
+                              cx.stop_propagation();
+                              this.action(
+                                `att-beads-bootstrap-${i}`,
+                                "Beads bootstrap sync",
+                                this.hqActionArgs(["fleet", "sync-beads", "--bootstrap"]),
+                                cx,
+                              );
+                            },
+                          }),
+                        ),
                     )
                     .when(canSpawnFromDetail, (el2) =>
                       el2.child(

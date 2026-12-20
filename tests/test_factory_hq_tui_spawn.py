@@ -386,6 +386,110 @@ class HqTuiSpawnModalTests(unittest.TestCase):
         self.assertIsNone(err2)
         self.assertIn("--new=- leading dash title", argv2)
 
+    def test_beads_scan_multi_repo_and_unresolved_fail_closed(self) -> None:
+        state = HqTuiState(
+            active_tab="dash",
+            beads_snapshot={
+                "repos_scanned": 2,
+                "repos_with_beads": 0,
+                "repo_paths": ["/home/linroot/government-tenders", "/home/linroot/thinker"],
+                "issues": [],
+                "status_counts": {},
+                "errors": {
+                    "archlinux:thinker": "Error: no beads database found",
+                    "bay-claw:portfolio": "Error: no beads database found",
+                },
+            },
+        )
+        state.autospawn_repos = [
+            {"repo": "government-tenders", "repo_paths": ["/home/linroot/government-tenders"]},
+            {"repo": "thinker", "repo_paths": ["/home/linroot/thinker"]},
+        ]
+        handle_key(state, "s")
+        self.assertFalse(state.spawn_mode)
+        self.assertIn("beads:", state.expanded_attention)
+        self.assertIn("archlinux:thinker", state.status_message)
+        self.assertIn("bay-claw:portfolio", state.status_message)
+        self.assertIn("sync-beads --dry-run", state.status_message)
+
+        remote_only_err_state = HqTuiState(
+            active_tab="dash",
+            beads_snapshot={
+                "repos_scanned": 2,
+                "repos_with_beads": 0,
+                "repo_paths": ["/home/linroot/government-tenders", "/home/linroot/thinker"],
+                "issues": [],
+                "status_counts": {},
+                "errors": {"archlinux:thinker": "Error: no beads database found"},
+            },
+        )
+        remote_only_err_state.autospawn_repos = [
+            {"repo": "government-tenders", "repo_paths": ["/home/linroot/government-tenders"]},
+            {"repo": "thinker", "repo_paths": ["/home/linroot/thinker"]},
+        ]
+        handle_key(remote_only_err_state, "s")
+        self.assertFalse(remote_only_err_state.spawn_mode)
+        self.assertIn("beads:", remote_only_err_state.expanded_attention)
+        self.assertIn("archlinux:thinker", remote_only_err_state.status_message)
+        self.assertNotIn("government-tenders", remote_only_err_state.status_message)
+
+    def test_beads_scan_single_unambiguous_repo_targets_exact_match(self) -> None:
+        state = HqTuiState(
+            active_tab="dash",
+            beads_snapshot={
+                "repos_scanned": 2,
+                "repos_with_beads": 1,
+                "repo_paths": ["/home/linroot/government-tenders", "archlinux:/home/linroot/thinker"],
+                "issues": [],
+                "status_counts": {},
+                "errors": {"archlinux:thinker": "Error: no beads database found"},
+            },
+        )
+        state.autospawn_repos = [
+            {"repo": "government-tenders", "repo_paths": ["/home/linroot/government-tenders"]},
+            {"repo": "thinker", "repo_paths": ["/home/linroot/thinker"]},
+        ]
+        handle_key(state, "s")
+        self.assertTrue(state.spawn_mode)
+        self.assertEqual(state.spawn_kind, "new")
+        self.assertEqual(state.spawn_source_label, "Beads scan: archlinux:thinker")
+        self.assertIn("archlinux:thinker: Error: no beads database found", state.spawn_alert_context)
+        self.assertIn("sync-beads --dry-run", state.spawn_alert_context)
+        mach, argv, err = _build_spawn_argv(state)
+        self.assertIsNone(err)
+        self.assertEqual(mach, "archlinux")
+        self.assertEqual(argv[0:2], ["--repo", "/home/linroot/thinker"])
+
+    def test_unselected_repo_state_validation_rendering_and_cycling(self) -> None:
+        state = HqTuiState(active_tab="dash")
+        state.autospawn_repos = [
+            {"repo": "government-tenders", "repo_paths": ["/home/linroot/government-tenders"]},
+            {"repo": "dotfiles", "repo_paths": ["/home/linroot/dotfiles"]},
+        ]
+        _open_spawn_modal(
+            state,
+            mode="new",
+            source_label="Attention: beads",
+            repo="missing-repo",
+            title="Fix scan",
+            allow_default_repo=False,
+        )
+        self.assertEqual(state.spawn_repo_index, -1)
+        self.assertEqual(state.spawn_field, "repo")
+        _mach, argv, err = _build_spawn_argv(state)
+        self.assertEqual(argv, [])
+        self.assertEqual(err, "Select a target repository before starting work")
+
+        modal_text = "\n".join(ln.text for ln in render_spawn_modal(state, 100, 20))
+        self.assertIn("Target Repo: (select repository)", modal_text)
+        self.assertNotIn("government-tenders", modal_text)
+
+        handle_key(state, "KEY_RIGHT")
+        self.assertEqual(state.spawn_repo_index, 0)
+        state.spawn_repo_index = -1
+        handle_key(state, "KEY_LEFT")
+        self.assertEqual(state.spawn_repo_index, len(state.spawn_repo_options) - 1)
+
 
 if __name__ == "__main__":
     unittest.main()
