@@ -11,7 +11,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
 from .artifacts import (
     FACTORY_DIR_NAME,
@@ -36,6 +41,14 @@ _WIP_TITLE_RE = re.compile(r"^\s*(?:wip|draft)(?:\s*:|\s+)", re.IGNORECASE)
 _REMOTE_URL_RE = re.compile(
     r"^(?:(?:https?|ssh)://)?(?:[^@/]+@)?([^:/]+)(?::\d+)?[:/](.+?)(?:\.git)?/?$"
 )
+
+WORKFLOW_DIRS = (".forgejo/workflows", ".gitea/workflows", ".github/workflows")
+_ALLOWED_PR_TRIGGER_KEYS = frozenset(
+    {"paths", "paths-ignore", "branches", "branches-ignore", "types"}
+)
+_PR_TRIGGERS = ("pull_request", "pull_request_target")
+_EXTGLOB_PREFIXES = ("@(", "+(", "*(", "?(", "!(")
+_INVALID_PATH_CHARS = ("\x00", "\r", "\n")
 
 
 def parse_forgejo_remote(
@@ -407,6 +420,444 @@ def _evaluate_checks(
     if pending or combined_state == "pending":
         return "pending", relevant, failed, pending or ["combined_status"], urls
     return "success", relevant, failed, pending, urls
+
+
+def _find_char_class_end(pattern: str, start: int) -> int:
+    n = len(pattern)
+    k = start + 1
+    if k < n and pattern[k] in ("!", "^"):
+        k += 1
+    if k < n and pattern[k] == "]":
+        k += 1
+    while k < n:
+        if pattern[k] == "]":
+            return k
+        k += 1
+    return -1
+
+
+def _expand_braces(pattern: str, *, max_expansions: int = 64) -> list[str]:
+    groups: list[tuple[int, int, list[str]]] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "[":
+            end = _find_char_class_end(pattern, i)
+            if end < 0:
+                raise ValueError(f"Unclosed character class in pattern {pattern!r}")
+            i = end + 1
+            continue
+        if ch == "}":
+            raise ValueError(f"Unbalanced '}}' in pattern {pattern!r}")
+        if ch == "{":
+            j = i + 1
+            while j < n and pattern[j] != "}":
+                if pattern[j] == "{":
+                    raise ValueError(f"Nested braces not supported in pattern {pattern!r}")
+                j += 1
+            if j >= n:
+                raise ValueError(f"Unbalanced '{{' in pattern {pattern!r}")
+            inner = pattern[i + 1 : j]
+            if not inner:
+                raise ValueError(f"Empty brace group in pattern {pattern!r}")
+            if "[" in inner or "]" in inner:
+                raise ValueError(f"Character class inside braces not supported in pattern {pattern!r}")
+            options = inner.split(",")
+            if any(opt == "" for opt in options):
+                raise ValueError(f"Empty brace option in pattern {pattern!r}")
+            groups.append((i, j, options))
+            i = j + 1
+            continue
+        i += 1
+
+    if not groups:
+        return [pattern]
+
+    total = 1
+    for _, _, opts in groups:
+        total *= len(opts)
+        if total > max_expansions:
+            raise ValueError(
+                f"Brace expansion exceeds limit ({max_expansions}) in pattern {pattern!r}"
+            )
+
+    segments: list[list[str]] = []
+    pos = 0
+    for start, end, opts in groups:
+        if start > pos:
+            segments.append([pattern[pos:start]])
+        segments.append(opts)
+        pos = end + 1
+    if pos < n:
+        segments.append([pattern[pos:]])
+
+    results = [""]
+    for seg in segments:
+        results = [prefix + part for prefix in results for part in seg]
+    return results
+
+
+def _glob_to_regex(raw_pattern: str) -> str:
+    if not raw_pattern:
+        raise ValueError("Empty glob pattern")
+    if any(ch in raw_pattern for ch in _INVALID_PATH_CHARS):
+        raise ValueError(f"Control character in pattern {raw_pattern!r}")
+    if "\\" in raw_pattern:
+        raise ValueError(f"Backslash not supported in pattern {raw_pattern!r}")
+    if "***" in raw_pattern:
+        raise ValueError(f"Triple asterisk not supported in pattern {raw_pattern!r}")
+    if any(prefix in raw_pattern for prefix in _EXTGLOB_PREFIXES):
+        raise ValueError(f"Extglob syntax not supported in pattern {raw_pattern!r}")
+
+    p = raw_pattern[2:] if raw_pattern.startswith("./") else raw_pattern
+    if not p:
+        raise ValueError(f"Empty pattern after stripping './': {raw_pattern!r}")
+    if p.startswith("/"):
+        raise ValueError(f"Leading '/' not supported in pattern {raw_pattern!r}")
+    if p.endswith("/"):
+        raise ValueError(f"Trailing '/' not supported in pattern {raw_pattern!r}")
+    if any(seg in ("", ".", "..") for seg in p.split("/")):
+        raise ValueError(f"Unsupported path segment in pattern {raw_pattern!r}")
+
+    out: list[str] = []
+    i = 0
+    n = len(p)
+    while i < n:
+        if p[i : i + 3] == "**/" and (i == 0 or p[i - 1] == "/"):
+            out.append("(?:.*/)?")
+            i += 3
+        elif p[i:] == "/**":
+            out.append("/.*")
+            i += 3
+        elif p[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif p[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif p[i] == "?":
+            out.append("[^/]")
+            i += 1
+        elif p[i] == "[":
+            end = _find_char_class_end(p, i)
+            if end < 0:
+                raise ValueError(f"Unclosed character class in pattern {raw_pattern!r}")
+            raw_inner = p[i + 1 : end]
+            if not raw_inner:
+                raise ValueError(f"Empty character class in pattern {raw_pattern!r}")
+            if raw_inner.startswith("!"):
+                body = raw_inner[1:]
+                if not body:
+                    raise ValueError(f"Empty negated character class in pattern {raw_pattern!r}")
+                inner = "^" + body
+            elif raw_inner == "^":
+                raise ValueError(f"Empty negated character class in pattern {raw_pattern!r}")
+            else:
+                inner = raw_inner
+            if any(tok in inner for tok in ("[:", "[.", "[=")):
+                raise ValueError(f"POSIX character class not supported in pattern {raw_pattern!r}")
+            cls_expr = f"(?!/)[{inner}]"
+            try:
+                re.compile(cls_expr)
+            except re.error as exc:
+                raise ValueError(f"Invalid character class in pattern {raw_pattern!r}: {exc}") from exc
+            out.append(cls_expr)
+            i = end + 1
+        else:
+            out.append(re.escape(p[i]))
+            i += 1
+
+    return "".join(out)
+
+
+def _compile_workflow_glob(pattern: str) -> re.Pattern[str]:
+    if not pattern or not pattern.strip():
+        raise ValueError("Empty or whitespace glob pattern")
+    if any(ch in pattern for ch in _INVALID_PATH_CHARS):
+        raise ValueError(f"Control character in pattern {pattern!r}")
+    if "\\" in pattern:
+        raise ValueError(f"Backslash not supported in pattern {pattern!r}")
+    if any(prefix in pattern for prefix in _EXTGLOB_PREFIXES):
+        raise ValueError(f"Extglob syntax not supported in pattern {pattern!r}")
+
+    expanded = _expand_braces(pattern)
+    alternatives = [_glob_to_regex(item) for item in expanded]
+    if len(alternatives) == 1:
+        regex_str = rf"\A{alternatives[0]}\Z"
+    else:
+        joined = "|".join(f"(?:{alt})" for alt in alternatives)
+        regex_str = rf"\A(?:{joined})\Z"
+    try:
+        return re.compile(regex_str)
+    except re.error as exc:
+        raise ValueError(f"Invalid compiled glob pattern {pattern!r}: {exc}") from exc
+
+
+def _compile_filter_rules(raw_patterns: Any) -> list[tuple[bool, re.Pattern[str]]]:
+    if isinstance(raw_patterns, str):
+        items: list[Any] = [raw_patterns]
+    elif isinstance(raw_patterns, list) and raw_patterns:
+        items = raw_patterns
+    else:
+        raise ValueError(f"Expected non-empty string or list, got {type(raw_patterns).__name__}")
+
+    rules: list[tuple[bool, re.Pattern[str]]] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError(f"Expected string pattern, got {type(item).__name__}")
+        if not item or not item.strip():
+            raise ValueError("Empty or whitespace pattern")
+        if any(ch in item for ch in _INVALID_PATH_CHARS):
+            raise ValueError(f"Control character in pattern {item!r}")
+        if any(prefix in item for prefix in _EXTGLOB_PREFIXES):
+            raise ValueError(f"Extglob syntax not supported in pattern {item!r}")
+        is_neg = item.startswith("!")
+        body = item[1:] if is_neg else item
+        if not body or not body.strip():
+            raise ValueError(f"Empty negated pattern {item!r}")
+        if body.startswith("!"):
+            raise ValueError(f"Double negation not supported in pattern {item!r}")
+        rules.append((is_neg, _compile_workflow_glob(body)))
+
+    if not any(not is_neg for is_neg, _ in rules):
+        raise ValueError("Path filter must contain at least one positive pattern")
+    return rules
+
+
+def _matches_path_filter(
+    changed_files: Sequence[str],
+    *,
+    mode: str,
+    rules: Sequence[tuple[bool, re.Pattern[str]]],
+) -> bool:
+    if mode == "paths":
+        for path in changed_files:
+            matched = False
+            for is_neg, regex in rules:
+                if regex.match(path):
+                    matched = not is_neg
+            if matched:
+                return True
+        return False
+
+    if mode == "paths-ignore":
+        for path in changed_files:
+            ignored = False
+            for is_neg, regex in rules:
+                if regex.match(path):
+                    ignored = not is_neg
+            if not ignored:
+                return True
+        return False
+
+    raise ValueError(f"Unsupported path filter mode {mode!r}")
+
+
+def evaluate_workflow_path_filters(
+    worktree: Path,
+    changed_files: Sequence[str],
+) -> dict[str, Any]:
+    """Deterministically check whether all PR-triggered workflows skip the PR's changed files."""
+    pr_workflows: list[str] = []
+    matched_workflows: list[str] = []
+    normalized_files: list[str] = []
+
+    def _fail(reason: str, detail: str = "") -> dict[str, Any]:
+        return {
+            "skip": False,
+            "reason": reason,
+            "detail": detail,
+            "pr_workflows": list(pr_workflows),
+            "matched_workflows": list(matched_workflows),
+            "changed_files_count": len(normalized_files),
+        }
+
+    if yaml is None:
+        return _fail("pyyaml_unavailable", "PyYAML is not installed")
+
+    for raw_file in changed_files:
+        if not isinstance(raw_file, str):
+            return _fail("invalid_changed_file", f"non-string path {raw_file!r}")
+        if not raw_file or any(ch in raw_file for ch in _INVALID_PATH_CHARS):
+            return _fail("invalid_changed_file", repr(raw_file))
+        norm = raw_file[2:] if raw_file.startswith("./") else raw_file
+        if not norm or norm.startswith("/") or any(seg in ("", "..") for seg in norm.split("/")):
+            return _fail("invalid_changed_file", repr(raw_file))
+        normalized_files.append(norm)
+
+    if not normalized_files:
+        return _fail("no_changed_files", "PR diff contains zero changed files")
+
+    normalized_set = set(normalized_files)
+    for rel in normalized_files:
+        if rel.lower().endswith((".yml", ".yaml")) and any(
+            rel.startswith(f"{d}/") for d in WORKFLOW_DIRS
+        ):
+            if not (worktree / rel).is_file():
+                return _fail("workflow_deleted_in_pr", rel)
+
+    for rel_dir in WORKFLOW_DIRS:
+        wf_dir = worktree / rel_dir
+        if not wf_dir.exists():
+            continue
+        if not wf_dir.is_dir():
+            return _fail("workflow_read_error", f"{rel_dir} is not a directory")
+        try:
+            entries = sorted(wf_dir.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            return _fail("workflow_read_error", f"{rel_dir}: {exc}")
+
+        for entry in entries:
+            if not entry.name.lower().endswith((".yml", ".yaml")):
+                continue
+            rel_path = f"{rel_dir}/{entry.name}"
+            if not entry.is_file():
+                return _fail("workflow_read_error", f"{rel_path} is not a regular file")
+            try:
+                content = entry.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                return _fail("workflow_read_error", f"{rel_path}: {exc}")
+
+            try:
+                doc = yaml.safe_load(content)
+            except yaml.YAMLError as exc:
+                return _fail("yaml_parse_error", f"{rel_path}: {exc}")
+
+            if not isinstance(doc, dict):
+                return _fail("yaml_parse_error", f"{rel_path}: expected top-level mapping")
+
+            has_str_on = "on" in doc
+            has_bool_on = True in doc
+            if has_str_on and has_bool_on:
+                return _fail("ambiguous_on_key", rel_path)
+            if not has_str_on and not has_bool_on:
+                return _fail("missing_on_key", rel_path)
+            on_val = doc["on"] if has_str_on else doc[True]
+
+            if isinstance(on_val, str):
+                if on_val in _PR_TRIGGERS:
+                    pr_workflows.append(rel_path)
+                    return _fail("unfiltered_pr_workflow", f"{rel_path}: on: {on_val}")
+                continue
+
+            if isinstance(on_val, list):
+                if any(not isinstance(item, str) for item in on_val):
+                    return _fail("invalid_on_value", f"{rel_path}: non-string trigger in on list")
+                if any(item in _PR_TRIGGERS for item in on_val):
+                    pr_workflows.append(rel_path)
+                    return _fail("unfiltered_pr_workflow", f"{rel_path}: on list includes PR trigger")
+                continue
+
+            if not isinstance(on_val, dict):
+                return _fail("invalid_on_value", f"{rel_path}: unsupported on type {type(on_val).__name__}")
+
+            present_triggers = [t for t in _PR_TRIGGERS if t in on_val]
+            if not present_triggers:
+                continue
+
+            pr_workflows.append(rel_path)
+            for trig in present_triggers:
+                if trig == "pull_request_target" and rel_path in normalized_set:
+                    return _fail("pull_request_target_modified_in_pr", rel_path)
+
+                trig_cfg = on_val[trig]
+                if trig_cfg is None:
+                    return _fail("missing_path_filter", f"{rel_path}: {trig} has no filters")
+                if not isinstance(trig_cfg, dict):
+                    return _fail("invalid_on_value", f"{rel_path}: {trig} must be a mapping")
+
+                unknown_keys = [
+                    str(k)
+                    for k in trig_cfg.keys()
+                    if not isinstance(k, str) or k not in _ALLOWED_PR_TRIGGER_KEYS
+                ]
+                if unknown_keys:
+                    return _fail(
+                        "unsupported_pr_trigger_key",
+                        f"{rel_path}: {trig}: {', '.join(sorted(unknown_keys))}",
+                    )
+
+                has_paths = "paths" in trig_cfg
+                has_ignore = "paths-ignore" in trig_cfg
+                if has_paths and has_ignore:
+                    return _fail("both_paths_and_paths_ignore", f"{rel_path}: {trig}")
+                if not has_paths and not has_ignore:
+                    return _fail("missing_path_filter", f"{rel_path}: {trig}")
+
+                mode = "paths" if has_paths else "paths-ignore"
+                try:
+                    rules = _compile_filter_rules(trig_cfg[mode])
+                except ValueError as exc:
+                    return _fail("invalid_path_pattern", f"{rel_path}: {trig}.{mode}: {exc}")
+
+                if _matches_path_filter(normalized_files, mode=mode, rules=rules):
+                    if rel_path not in matched_workflows:
+                        matched_workflows.append(rel_path)
+
+    if not pr_workflows:
+        return _fail("no_pr_workflows_found", "no pull_request workflows found")
+    if matched_workflows:
+        return _fail("workflow_matched", ", ".join(matched_workflows))
+
+    return {
+        "skip": True,
+        "reason": "no_pr_workflow_matched",
+        "detail": "",
+        "pr_workflows": pr_workflows,
+        "matched_workflows": [],
+        "changed_files_count": len(normalized_files),
+    }
+
+
+def _list_pr_changed_files(
+    wt: Path,
+    *,
+    remote: str,
+    base_branch: str,
+    head_sha: str,
+) -> list[str] | None:
+    try:
+        proc = _git(
+            wt,
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            f"{remote}/{base_branch}...{head_sha}",
+        )
+    except UnicodeDecodeError:
+        return None
+    if proc.returncode != 0:
+        return None
+    if not proc.stdout:
+        return []
+    return [entry for entry in proc.stdout.split("\x00") if entry]
+
+
+def _evaluate_pr_workflow_path_filters(
+    wt: Path,
+    *,
+    remote: str,
+    base_branch: str,
+    head_sha: str,
+) -> dict[str, Any]:
+    changed_files = _list_pr_changed_files(
+        wt,
+        remote=remote,
+        base_branch=base_branch,
+        head_sha=head_sha,
+    )
+    if changed_files is None:
+        return {
+            "skip": False,
+            "reason": "git_diff_failed",
+            "detail": f"git diff --name-only --no-renames -z {remote}/{base_branch}...{head_sha}",
+            "pr_workflows": [],
+            "matched_workflows": [],
+            "changed_files_count": 0,
+        }
+    return evaluate_workflow_path_filters(wt, changed_files)
 
 
 def _resolve_required_contexts(
@@ -819,6 +1270,8 @@ def deliver_pr(
     green_snapshot: tuple[str, ...] | None = None
     last_summary: str | None = None
     evaluated_checks: dict[str, str] = {}
+    final_ci_state = "success"
+    path_filter_skip: dict[str, Any] | None = None
 
     while True:
         cur_pr = client.get_pull(repo_slug, pr_number)
@@ -932,17 +1385,51 @@ def deliver_pr(
             green_since = None
             green_snapshot = None
             if verdict_ci == "empty" and now >= appear_deadline:
-                write_json(
-                    fdir / "delivery.json",
-                    {
-                        **pr_state_doc,
-                        "status": "ci_timeout",
-                        "ci_state": "missing",
-                    },
-                )
+                if req_contexts:
+                    skip_eval: dict[str, Any] = {
+                        "skip": False,
+                        "reason": "required_checks_configured",
+                        "detail": ", ".join(req_contexts),
+                        "pr_workflows": [],
+                        "matched_workflows": [],
+                        "changed_files_count": 0,
+                    }
+                else:
+                    skip_eval = _evaluate_pr_workflow_path_filters(
+                        wt,
+                        remote=remote,
+                        base_branch=base_branch,
+                        head_sha=head_sha,
+                    )
+                if skip_eval.get("skip") is True:
+                    final_ci_state = "skipped_path_filter"
+                    path_filter_skip = {
+                        "reason": skip_eval["reason"],
+                        "pr_workflows": skip_eval["pr_workflows"],
+                        "changed_files_count": skip_eval["changed_files_count"],
+                    }
+                    log(
+                        f"PR #{pr_number}: no CI statuses appeared within {int(appear_timeout)}s; "
+                        f"all {len(skip_eval['pr_workflows'])} PR workflow(s) are path-filtered "
+                        f"with zero matches ({skip_eval['changed_files_count']} changed file(s)), "
+                        "skipping CI wait"
+                    )
+                    break
+                reason = str(skip_eval.get("reason") or "unknown")
+                detail = str(skip_eval.get("detail") or "")
+                timeout_doc: dict[str, Any] = {
+                    **pr_state_doc,
+                    "status": "ci_timeout",
+                    "ci_state": "missing",
+                    "ci_path_filter_reason": reason,
+                }
+                if detail:
+                    timeout_doc["ci_path_filter_detail"] = detail
+                write_json(fdir / "delivery.json", timeout_doc)
+                reason_suffix = f"{reason}: {detail}" if detail else reason
                 raise RuntimeError(
                     f"No CI statuses appeared for PR #{pr_number} ({head_sha[:12]}) "
-                    f"within {int(appear_timeout)}s — PR: {pr_url}"
+                    f"within {int(appear_timeout)}s ({reason_suffix}) — PR: {pr_url}"
                 )
             summary = (
                 "waiting for CI statuses to appear"
@@ -982,9 +1469,11 @@ def deliver_pr(
         result = {
             **pr_state_doc,
             "status": "delivered" if delivery_mode == "pr" else "pr_ci_passed",
-            "ci_state": "success",
+            "ci_state": final_ci_state,
             "ci_checks": evaluated_checks,
         }
+        if path_filter_skip is not None:
+            result["ci_path_filter_skip"] = path_filter_skip
         write_json(fdir / "delivery.json", result)
         return result
 
@@ -1050,10 +1539,12 @@ def deliver_pr(
         "candidate_sha256": cand_sha,
         "pr_number": pr_number,
         "pr_url": pr_url,
-        "ci_state": "success",
+        "ci_state": final_ci_state,
         "ci_checks": evaluated_checks,
         "branch_deleted_remote": bool(delete_branch_after_merge),
     }
+    if path_filter_skip is not None:
+        result["ci_path_filter_skip"] = path_filter_skip
     write_json(fdir / "delivery.json", result)
     log(f"PR #{pr_number} squash-merged into {base_branch} as {final_sha[:12]} ({pr_url})")
     return result
