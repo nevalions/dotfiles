@@ -111,6 +111,7 @@ from lib.fleet import (  # noqa: E402
     format_fleet_sync_beads_text,
     format_fleet_sync_dotfiles_text,
     list_fleet_agents,
+    load_cached_fleet_snapshots,
     load_fleet_config,
     merge_beads_snapshots,
     relay_wiki_delta_to_master,
@@ -630,10 +631,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         awaiting_n = sum(1 for r in all_releases if r.status == "await_deploy_approval")
         active_n = sum(1 for r in all_releases if r.status not in RELEASE_SETTLED_STATUSES)
         live_n = max(0, active_n - failed_n - awaiting_n)
+        dry_run = bool(getattr(args, "dry_run", False))
         try:
             raw_live_agents = _collect_raw_live_agents(
                 backend=getattr(args, "backend", None),
                 local_only=bool(getattr(args, "local", False)),
+                dry_run=dry_run,
             )
             enriched_agents = enrich_fleet_agents(raw_live_agents, all_lanes)
         except Exception:
@@ -662,10 +665,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         for snap in ctl._fleet_snapshots:
             if snap.ok:
                 all_lanes_for_agents.extend(snap.lanes)
+        dry_run = bool(getattr(args, "dry_run", False))
         try:
             raw_live_agents = _collect_raw_live_agents(
                 backend=getattr(args, "backend", None),
                 local_only=bool(getattr(args, "local", False)),
+                dry_run=dry_run,
             )
             enriched_agents = enrich_fleet_agents(raw_live_agents, all_lanes_for_agents)
         except Exception:
@@ -675,7 +680,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             ctl.render_board(
                 sort_by=getattr(args, "sort", "urgency"),
                 filter_mode=getattr(args, "filter", "all"),
-                agent_statuses=_herdr_agent_statuses(backend=getattr(args, "backend", None)),
+                agent_statuses=_herdr_agent_statuses(
+                    backend=getattr(args, "backend", None),
+                    dry_run=dry_run,
+                ),
                 live_agents=enriched_agents,
                 agent_summary=agent_summary,
             )
@@ -763,11 +771,18 @@ def cmd_watch(args: argparse.Namespace) -> int:
     sort_by = getattr(args, "sort", "urgency")
     filter_mode = getattr(args, "filter", "all")
     backend = getattr(args, "backend", None)
+    dry_run = bool(getattr(args, "dry_run", False))
     if args.once:
         ctl.check_honcho_readiness(open_alert=not args.dry_run)
         ctl.process_all()
         if not args.quiet:
-            print(ctl.render_board(sort_by=sort_by, filter_mode=filter_mode, agent_statuses=_herdr_agent_statuses(backend=backend)))
+            print(
+                ctl.render_board(
+                    sort_by=sort_by,
+                    filter_mode=filter_mode,
+                    agent_statuses=_herdr_agent_statuses(backend=backend, dry_run=dry_run),
+                )
+            )
         return 0
 
     safe_fp_fn = _make_safe_reload_fingerprint_fn()
@@ -884,7 +899,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     except Exception:
                         pass
             try:
-                statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend)
+                statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend, dry_run=dry_run)
                 ceo_status = (ceo_blocked, ceo_detail)
             except Exception:
                 statuses = None
@@ -985,7 +1000,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 ctl.process_all()
                 last_process_ts = time.monotonic()
             if not args.quiet:
-                statuses = _herdr_agent_statuses(backend=backend)
+                statuses = _herdr_agent_statuses(backend=backend, dry_run=dry_run)
                 if sys.stdout.isatty():
                     term = _live_terminal_size((120, 24))
                     header_lines = 8 if ctl._fleet_snapshots else 7
@@ -1046,13 +1061,14 @@ def _make_hq_tui_hooks(
     fleet_include_skills: bool = True,
 ) -> dict[str, object]:
     backend = getattr(args, "backend", None)
+    dry_run = bool(getattr(args, "dry_run", False))
     last_ceo_status: dict[str, tuple[bool, str]] = {"val": (False, "")}
 
     def _collect_beads() -> dict:
         return collect_local_beads(_resolve_beads_watch_repos(args))
 
     def _poll_agent_statuses() -> dict[str, str]:
-        statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend)
+        statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend, dry_run=dry_run)
         last_ceo_status["val"] = (ceo_blocked, ceo_detail)
         return statuses
 
@@ -1198,7 +1214,7 @@ def _make_hq_tui_hooks(
         "collect_beads_fn": _collect_beads,
         "fetch_bead_detail_fn": _fetch_bead_detail,
         "agent_statuses_fn": _poll_agent_statuses,
-        "live_agents_fn": lambda: _collect_raw_live_agents(backend=backend),
+        "live_agents_fn": lambda: _collect_raw_live_agents(backend=backend, dry_run=dry_run),
         "ceo_status_fn": lambda: last_ceo_status["val"],
         "fleet_snapshots_fn": _poll_fleet if fleet_cfg.is_master() else None,
         "fleet_snapshots_for_tab_fn": _poll_fleet_for_tab if fleet_cfg.is_master() else None,
@@ -1218,9 +1234,10 @@ def _collect_raw_live_agents(
     backend: str | None = None,
     include_shells: bool = False,
     local_only: bool = False,
+    dry_run: bool = False,
 ) -> list[dict]:
     def _local_fallback() -> list[dict]:
-        herdr = _make_herdr_client(backend=backend)
+        herdr = _make_herdr_client(dry_run=dry_run, backend=backend)
         if not herdr.can_read_agents():
             return []
         try:
@@ -1232,12 +1249,17 @@ def _collect_raw_live_agents(
     return list_fleet_agents(
         include_shells=include_shells,
         local_only=local_only,
+        dry_run=dry_run,
         local_fallback_fn=_local_fallback,
     )
 
 
-def _herdr_agent_snapshot(backend: str | None = None) -> tuple[dict[str, str], bool, str]:
-    herdr = _make_herdr_client(backend=backend)
+def _herdr_agent_snapshot(
+    backend: str | None = None,
+    *,
+    dry_run: bool = False,
+) -> tuple[dict[str, str], bool, str]:
+    herdr = _make_herdr_client(dry_run=dry_run, backend=backend)
     if not herdr.can_read_agents():
         return ({}, False, "")
     try:
@@ -1271,18 +1293,20 @@ def cmd_agents(args: argparse.Namespace) -> int:
     local_only = bool(getattr(args, "local", False))
     include_shells = bool(getattr(args, "all", False))
     working_only = bool(getattr(args, "working", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     origin_filter = str(getattr(args, "origin", "all") or "all").strip().lower()
     raw_agents = _collect_raw_live_agents(
         backend=backend,
         include_shells=include_shells,
         local_only=local_only,
+        dry_run=dry_run,
     )
     lanes: list[LaneRecord] = []
     try:
         ctl = _make_controller(args)
         lanes.extend(ctl.ledger.list_lanes(active_only=False))
         if not local_only and ctl.fleet_config.is_master():
-            cached = _load_cached_fleet_snapshots()
+            cached = load_cached_fleet_snapshots(ctl.fleet_config)
             if cached:
                 for snap in cached:
                     if snap.ok:
@@ -1303,8 +1327,8 @@ def cmd_agents(args: argparse.Namespace) -> int:
     return 0
 
 
-def _herdr_agent_statuses(backend: str | None = None) -> dict[str, str]:
-    statuses, _ceo_blocked, _ceo_detail = _herdr_agent_snapshot(backend=backend)
+def _herdr_agent_statuses(backend: str | None = None, *, dry_run: bool = False) -> dict[str, str]:
+    statuses, _ceo_blocked, _ceo_detail = _herdr_agent_snapshot(backend=backend, dry_run=dry_run)
     return statuses
 
 
@@ -1609,8 +1633,8 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         stats_with_fleet_fn=None if args.no_stats else _stats_with_fleet,
         skills_with_fleet_fn=None if args.no_skills else _skills_with_fleet,
         gates_fn=load_gate_modes,
-        agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend)),
-        live_agents_fn=None if args.no_agents else (lambda: _collect_raw_live_agents(backend=backend, local_only=bool(args.local))),
+        agents_fn=None if args.no_agents else (lambda: _herdr_agent_snapshot(backend=backend, dry_run=bool(getattr(args, "dry_run", False)))),
+        live_agents_fn=None if args.no_agents else (lambda: _collect_raw_live_agents(backend=backend, local_only=bool(args.local), dry_run=bool(getattr(args, "dry_run", False)))),
         fleet_snapshots_fn=fleet_snaps_fn,
         proactive_fn=_proactive_summary,
         config_fn=_config_summary,
@@ -3304,7 +3328,10 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         return 0
 
     if action == "agents":
-        agents = list_fleet_agents(include_shells=bool(getattr(args, "all", False)))
+        agents = list_fleet_agents(
+            include_shells=bool(getattr(args, "all", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
         summary = summarize_fleet_agents(agents)
         if args.json:
             print(json.dumps({"summary": summary, "agents": agents}, indent=2))
@@ -4303,10 +4330,11 @@ def _run_decide_watch(args: argparse.Namespace) -> int:
 
     db_path = Path(args.db) if getattr(args, "db", None) else None
     backend = getattr(args, "backend", None)
+    dry_run = bool(getattr(args, "dry_run", False))
     last_ceo_status: dict[str, tuple[bool, str]] = {"val": (False, "")}
 
     def _poll_agents() -> dict[str, str]:
-        statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend)
+        statuses, ceo_blocked, ceo_detail = _herdr_agent_snapshot(backend=backend, dry_run=dry_run)
         last_ceo_status["val"] = (ceo_blocked, ceo_detail)
         return statuses
 

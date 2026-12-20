@@ -1650,18 +1650,36 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "factory.db"
-            buf = io.StringIO()
-            with mock.patch("sys.stdout", new=buf):
-                rc = ctl_mod.main(["--backend", "app", "--dry-run", "--db", str(db_path), "status", "--json"])
-            self.assertEqual(rc, 0)
-            payload = json.loads(buf.getvalue())
-            self.assertIn("lanes", payload)
+            with mock.patch("lib.fleet.run_cli", side_effect=AssertionError("hc must not run in dry-run")):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", new=buf):
+                    rc = ctl_mod.main(["--backend", "app", "--dry-run", "--db", str(db_path), "status", "--json"])
+                self.assertEqual(rc, 0)
+                payload = json.loads(buf.getvalue())
+                self.assertIn("lanes", payload)
 
-            text_buf = io.StringIO()
-            with mock.patch("sys.stdout", new=text_buf):
-                rc_text = ctl_mod.main(["--backend", "app", "--dry-run", "--db", str(db_path), "status"])
-            self.assertEqual(rc_text, 0)
-            self.assertTrue(text_buf.getvalue().strip())
+                text_buf = io.StringIO()
+                with mock.patch("sys.stdout", new=text_buf):
+                    rc_text = ctl_mod.main(["--backend", "app", "--dry-run", "--db", str(db_path), "status"])
+                self.assertEqual(rc_text, 0)
+                self.assertTrue(text_buf.getvalue().strip())
+
+            dry_client = HerdrClient(dry_run=True, backend="app")
+            with (
+                mock.patch.object(ctl_mod, "_make_herdr_client", return_value=dry_client) as mock_make_dry,
+                mock.patch("lib.fleet.run_cli", side_effect=AssertionError("hc must not run in dry-run")),
+            ):
+                self.assertEqual(ctl_mod._herdr_agent_snapshot(backend="app", dry_run=True), ({}, False, ""))
+                self.assertEqual(ctl_mod._herdr_agent_statuses(backend="app", dry_run=True), {})
+                self.assertEqual(ctl_mod._collect_raw_live_agents(backend="app", dry_run=True), [])
+                self.assertEqual(
+                    mock_make_dry.call_args_list,
+                    [
+                        mock.call(dry_run=True, backend="app"),
+                        mock.call(dry_run=True, backend="app"),
+                        mock.call(dry_run=True, backend="app"),
+                    ],
+                )
 
             live_client = HerdrClient(dry_run=False, backend="app")
             with (

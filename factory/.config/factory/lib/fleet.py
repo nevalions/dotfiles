@@ -1434,6 +1434,59 @@ def _cache_entry_satisfies(
     return out
 
 
+def load_cached_fleet_snapshots(
+    cfg: FleetConfig | None = None,
+    *,
+    cache_path: Path | None = None,
+    max_age_s: float | None = None,
+) -> list[RemoteHostSnapshot]:
+    """Load cached remote host snapshots from disk without SSH or network calls."""
+    if cfg is not None and not cfg.auto_discover_hc and not cfg.machines:
+        return []
+    cpath = cache_path if cache_path is not None else default_fleet_cache_path()
+    core_cpath = _core_fleet_cache_path(cpath)
+    doc = _load_fleet_cache_doc(core_cpath) if core_cpath.is_file() else {"version": _FLEET_CACHE_VERSION, "machines": {}}
+    machines_map = doc.get("machines") if isinstance(doc.get("machines"), dict) else {}
+    if not machines_map and cpath.is_file():
+        doc = _load_fleet_cache_doc(cpath)
+        machines_map = doc.get("machines") if isinstance(doc.get("machines"), dict) else {}
+    if not machines_map:
+        return []
+
+    allow_set = {m.strip() for m in cfg.allow_machines if m.strip()} if cfg is not None and cfg.allow_machines else None
+    configured_set = (
+        {m.strip() for m in cfg.machines if m.strip()}
+        if cfg is not None and not cfg.auto_discover_hc
+        else None
+    )
+    now = time.time()
+    snapshots: list[RemoteHostSnapshot] = []
+    for machine_name in sorted(machines_map):
+        if allow_set is not None and machine_name not in allow_set:
+            continue
+        if configured_set is not None and machine_name not in configured_set:
+            continue
+        entry = machines_map.get(machine_name)
+        if not isinstance(entry, Mapping):
+            continue
+        payload = entry.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        if max_age_s is not None:
+            section_ts = entry.get("section_ts") if isinstance(entry.get("section_ts"), Mapping) else {}
+            ts_val = section_ts.get("core")
+            if ts_val is None:
+                ts_val = entry.get("updated_at")
+            try:
+                age = now - float(ts_val)
+            except (TypeError, ValueError):
+                continue
+            if age > max_age_s:
+                continue
+        snapshots.append(deserialize_remote_snapshot(machine_name, payload, state="cached"))
+    return snapshots
+
+
 def collect_fleet_snapshots(
     cfg: FleetConfig,
     *,
@@ -1984,21 +2037,23 @@ def list_fleet_agents(
     hc_binary: str = "hc",
     include_shells: bool = False,
     local_only: bool = False,
+    dry_run: bool = False,
     run_fn: Callable[[list[str], float | None], Any] | None = None,
     local_fallback_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """List live agents (and optionally all terminals) across local and connected `hc` machines."""
     terminals: list[Any] | None = None
-    try:
-        if run_fn is not None:
-            raw = run_fn([hc_binary, "ls", "--json"], 5.0)
-        else:
-            raw = run_cli([resolve_hc_binary(hc_binary), "ls", "--json"], timeout=5.0, parse_json=True)
-        raw_terms = raw.get("terminals") if isinstance(raw, dict) else None
-        if isinstance(raw_terms, list):
-            terminals = raw_terms
-    except (HerdrError, OSError):
-        terminals = None
+    if not dry_run:
+        try:
+            if run_fn is not None:
+                raw = run_fn([hc_binary, "ls", "--json"], 5.0)
+            else:
+                raw = run_cli([resolve_hc_binary(hc_binary), "ls", "--json"], timeout=5.0, parse_json=True)
+            raw_terms = raw.get("terminals") if isinstance(raw, dict) else None
+            if isinstance(raw_terms, list):
+                terminals = raw_terms
+        except (HerdrError, OSError):
+            terminals = None
 
     from_fallback = False
     if (terminals is None or not terminals) and local_fallback_fn is not None:

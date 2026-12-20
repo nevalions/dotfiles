@@ -57,6 +57,7 @@ from lib.fleet import (  # noqa: E402
     format_fleet_agents_text,
     format_fleet_status_text,
     list_fleet_agents,
+    load_cached_fleet_snapshots,
     load_fleet_config,
     merge_beads_snapshots,
     relay_ceo_packet_to_master,
@@ -846,6 +847,147 @@ class TestProactiveAndMeshFeatures(unittest.TestCase):
             st_payload = json.loads(buf_st.getvalue())
             self.assertEqual(st_payload["agent_summary"]["working"], 2)
             self.assertEqual(len(st_payload["agents"]), 3)
+
+    def test_load_cached_fleet_snapshots_and_master_agents_enrichment(self) -> None:
+        now = time.time()
+        cache_path = self.tmp_path / "fleet-cache.json"
+        core_path = self.tmp_path / "fleet-cache.core.json"
+        lane_payload = {
+            "lane_id": "dotfiles-xyz",
+            "issue_id": "dotfiles-xyz",
+            "repo_root": "/home/linroot/dotfiles",
+            "repo_name": "dotfiles",
+            "worktree_path": "/tmp/wt",
+            "branch": "factory/dotfiles-xyz",
+            "base_branch": "main",
+            "base_sha": "abc",
+            "stage": "implement",
+            "status": "ACTIVE",
+            "orch_pane": "t1",
+            "brain_pane": "t2",
+            "build_pane": "t7",
+            "workspace_id": "sp9",
+        }
+        cache_doc = {
+            "version": 1,
+            "machines": {
+                "archlinux": {
+                    "payload": {"version": 1, "host": "archlinux", "role": "worker", "ts": now, "lanes": [lane_payload]},
+                    "section_ts": {"core": now},
+                    "updated_at": now,
+                },
+                "asus-nix": {
+                    "payload": {"version": 1, "host": "asus-nix", "role": "worker", "ts": now - 600.0, "lanes": []},
+                    "section_ts": {"core": now - 600.0},
+                    "updated_at": now - 600.0,
+                },
+            },
+        }
+        cache_path.write_text(json.dumps(cache_doc), encoding="utf-8")
+
+        fallback_snaps = load_cached_fleet_snapshots(FleetConfig(role="master"), cache_path=cache_path)
+        self.assertEqual([s.machine for s in fallback_snaps], ["archlinux", "asus-nix"])
+        self.assertEqual(all(s.ok and s.state == "cached" for s in fallback_snaps), True)
+
+        core_doc = {
+            "version": 1,
+            "machines": {
+                "archlinux": cache_doc["machines"]["archlinux"],
+                "asus-nix": cache_doc["machines"]["asus-nix"],
+            },
+        }
+        core_path.write_text(json.dumps(core_doc), encoding="utf-8")
+        allowed_snaps = load_cached_fleet_snapshots(
+            FleetConfig(role="master", allow_machines=("archlinux",)),
+            cache_path=cache_path,
+        )
+        self.assertEqual([s.machine for s in allowed_snaps], ["archlinux"])
+
+        explicit_snaps = load_cached_fleet_snapshots(
+            FleetConfig(role="master", auto_discover_hc=False, machines=("asus-nix",)),
+            cache_path=cache_path,
+        )
+        self.assertEqual([s.machine for s in explicit_snaps], ["asus-nix"])
+
+        self.assertEqual(
+            load_cached_fleet_snapshots(
+                FleetConfig(role="master", auto_discover_hc=False, machines=()),
+                cache_path=cache_path,
+            ),
+            [],
+        )
+
+        fresh_snaps = load_cached_fleet_snapshots(
+            FleetConfig(role="master"),
+            cache_path=cache_path,
+            max_age_s=60.0,
+        )
+        self.assertEqual([s.machine for s in fresh_snaps], ["archlinux"])
+
+        ctl_mod = _load_factory_ctl_module()
+        db_path = self.tmp_path / "master-agents.db"
+        fleet_cfg_path = self.tmp_path / "master-fleet.json"
+        fleet_cfg_path.write_text(
+            json.dumps({"role": "master", "host_name": "bay-claw", "auto_discover_hc": True}),
+            encoding="utf-8",
+        )
+        fake_agents = [
+            {
+                "address": "archlinux/t7",
+                "local_address": "t7",
+                "machine": "archlinux",
+                "pane_id": "t7",
+                "name": "build-1",
+                "role": "build-1",
+                "kind": "agy",
+                "status": "working",
+                "status_kind": "",
+                "origin": "personal",
+                "space": "sp9",
+                "cwd": "/home/linroot/dotfiles",
+                "parent": "",
+            }
+        ]
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"FACTORY_FLEET_CACHE": str(cache_path), "FACTORY_FLEET_CONFIG": str(fleet_cfg_path)},
+                clear=False,
+            ),
+            mock.patch.object(ctl_mod, "list_fleet_agents", return_value=fake_agents),
+            mock.patch.object(ctl_mod, "load_fleet_config", return_value=FleetConfig(role="master", host_name="bay-claw")),
+        ):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = ctl_mod.main(["--db", str(db_path), "agents", "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(len(payload["agents"]), 1)
+        ag = payload["agents"][0]
+        self.assertEqual(ag["lane_id"], "archlinux:dotfiles-xyz")
+        self.assertEqual(ag["issue_id"], "dotfiles-xyz")
+        self.assertEqual(ag["repo_name"], "dotfiles")
+        self.assertEqual(ag["stage"], "implement")
+        self.assertEqual(ag["lane_status"], "ACTIVE")
+
+    def test_list_fleet_agents_and_cli_dry_run_skip_hc(self) -> None:
+        run_spy = mock.Mock(side_effect=AssertionError("hc must not run in dry-run"))
+        self.assertEqual(list_fleet_agents(dry_run=True, run_fn=run_spy), [])
+        run_spy.assert_not_called()
+
+        ctl_mod = _load_factory_ctl_module()
+        db_path = self.tmp_path / "dry-agents.db"
+        with mock.patch.object(fleet, "run_cli", side_effect=AssertionError("run_cli must not run in dry-run")):
+            for argv in (
+                ["--dry-run", "--db", str(db_path), "agents", "--json"],
+                ["--dry-run", "fleet", "agents", "--json"],
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = ctl_mod.main(argv)
+                self.assertEqual(rc, 0, msg=f"Failed argv={argv}")
+                payload = json.loads(buf.getvalue())
+                self.assertEqual(payload["agents"], [])
 
     def test_proactive_cli_init_pause_resume_and_spawn_new_flag(self) -> None:
         ctl_mod = _load_factory_ctl_module()
