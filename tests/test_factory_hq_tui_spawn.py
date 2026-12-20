@@ -24,7 +24,56 @@ from lib.hq_tui import (  # noqa: E402
     render_spawn_modal,
     run_hq_tui,
 )
-from lib.ledger import AlertRecord, ProactiveProposalRecord  # noqa: E402
+from lib.ledger import AlertRecord, LaneRecord, ProactiveProposalRecord  # noqa: E402
+
+
+def _make_lane(
+    lane_id: str,
+    *,
+    issue_id: str = "dot-42",
+    repo_name: str = "dotfiles",
+    repo_root: str = "/home/linroot/dotfiles",
+    machine: str = "",
+    stage: str = "build",
+    status: str = "NEEDS_USER",
+    orch_pane: str | None = "pane-orch",
+    blocker_summary: str | None = "Waiting for guidance",
+) -> LaneRecord:
+    now = time.time()
+    return LaneRecord(
+        lane_id=lane_id,
+        issue_id=issue_id,
+        repo_root=repo_root,
+        repo_name=repo_name,
+        worktree_path=f"/tmp/wt/{lane_id}",
+        branch=f"factory/{issue_id}",
+        base_branch="main",
+        base_sha="abc123",
+        delivery_mode="local_squash",
+        delivery_style="direct",
+        lane_count=1,
+        builder_model="inherit",
+        workspace_id=f"ws-{lane_id}",
+        orch_pane=orch_pane,
+        brain_pane=None,
+        build_pane=None,
+        pi_run_id=None,
+        stage=stage,
+        status=status,
+        repair_rounds=0,
+        finding_counts={},
+        ceo_wakes=0,
+        human_escalations=1,
+        jev_overrides=0,
+        first_pass_accept=None,
+        last_candidate_sha=None,
+        last_ceo_wake_key=None,
+        blocker_summary=blocker_summary,
+        created_at=now - 120,
+        updated_at=now - 30,
+        completed_at=None,
+        machine=machine,
+    )
 
 
 def _make_alert(
@@ -489,6 +538,150 @@ class HqTuiSpawnModalTests(unittest.TestCase):
         state.spawn_repo_index = -1
         handle_key(state, "KEY_LEFT")
         self.assertEqual(state.spawn_repo_index, len(state.spawn_repo_options) - 1)
+
+    def test_dash_lane_attention_spawns_without_issue_title_attr(self) -> None:
+        lane = _make_lane("lane-dot-42", issue_id="dot-42", status="NEEDS_USER")
+        issue = BeadIssue(
+            id="dot-42",
+            title="Fix dashboard spawn crash",
+            status="blocked",
+            priority=1,
+            repo="dotfiles",
+            repo_path="/home/linroot/dotfiles",
+        )
+        state = HqTuiState(
+            active_tab="dash",
+            lanes=[lane],
+            beads_snapshot={
+                "repos_scanned": 1,
+                "repos_with_beads": 1,
+                "repo_paths": ["/home/linroot/dotfiles"],
+                "issues": [issue],
+                "status_counts": {"blocked": 1},
+                "errors": {},
+            },
+        )
+        handle_key(state, "s")
+        self.assertTrue(state.spawn_mode)
+        self.assertEqual(state.spawn_kind, "existing")
+        self.assertEqual(state.spawn_issue_id, "dot-42")
+        self.assertEqual(state.spawn_issue_title, "Fix dashboard spawn crash")
+        self.assertEqual(state.spawn_title, "Fix dashboard spawn crash")
+        self.assertEqual(state.spawn_priority, 1)
+
+        # Without a matching bead, fall back to alert title, then attention label.
+        now = time.time()
+        alert = AlertRecord(
+            alert_id="al-lane-42",
+            lane_id="lane-dot-42",
+            source="watchdog",
+            title="Lane stalled waiting for input",
+            body="Check failed step",
+            sound=None,
+            status="open",
+            created_at=now - 20,
+            updated_at=now - 10,
+            machine="",
+            issue_id="",
+            repo="",
+            repo_path="",
+        )
+        state_with_alert = HqTuiState(active_tab="dash", lanes=[lane], open_alerts=[alert])
+        handle_key(state_with_alert, "s")
+        self.assertTrue(state_with_alert.spawn_mode)
+        self.assertEqual(state_with_alert.spawn_kind, "existing")
+        self.assertEqual(state_with_alert.spawn_issue_title, "Lane stalled waiting for input")
+        self.assertEqual(state_with_alert.spawn_alert_context, "Check failed step")
+
+        # Permission attention item backed by a lane without bead or alert falls back to item label / new mode.
+        perm_lane = _make_lane(
+            "lane-perm-1",
+            issue_id="",
+            repo_root="",
+            status="RUNNING",
+            orch_pane="pane-perm",
+            blocker_summary="Approve command",
+        )
+        state_perm = HqTuiState(
+            active_tab="dash",
+            lanes=[perm_lane],
+            agent_statuses={"pane-perm": "blocked"},
+        )
+        handle_key(state_perm, "s")
+        self.assertTrue(state_perm.spawn_mode)
+        self.assertEqual(state_perm.spawn_kind, "new")
+        self.assertTrue(state_perm.spawn_title)
+        self.assertEqual(state_perm.spawn_alert_context, "Approve command")
+
+    def test_dash_alert_linked_to_lane_spawns_without_issue_title_attr(self) -> None:
+        lane = _make_lane(
+            "lane-linked-7",
+            issue_id="dot-7",
+            repo_name="dotfiles",
+            repo_root="/home/linroot/dotfiles",
+            machine="bay-claw",
+            status="RUNNING",
+            blocker_summary=None,
+        )
+        now = time.time()
+        alert = AlertRecord(
+            alert_id="al-linked-7",
+            lane_id="bay-claw:lane-linked-7",
+            source="human_notify",
+            title="Need review decision",
+            body="Two options remain",
+            sound=None,
+            status="open",
+            created_at=now - 20,
+            updated_at=now - 10,
+            machine="",
+            issue_id="",
+            repo="",
+            repo_path="",
+        )
+        issue = BeadIssue(
+            id="dot-7",
+            title="Resolve alert lane lookup",
+            status="blocked",
+            priority=1,
+            repo="dotfiles",
+            repo_path="/home/linroot/dotfiles",
+            machine="bay-claw",
+        )
+        state = HqTuiState(
+            active_tab="dash",
+            lanes=[lane],
+            open_alerts=[alert],
+            beads_snapshot={
+                "repos_scanned": 1,
+                "repos_with_beads": 1,
+                "repo_paths": ["bay-claw:/home/linroot/dotfiles"],
+                "issues": [issue],
+                "status_counts": {"blocked": 1},
+                "errors": {},
+            },
+        )
+        handle_key(state, "s")
+        self.assertTrue(state.spawn_mode)
+        self.assertEqual(state.spawn_kind, "existing")
+        self.assertEqual(state.spawn_issue_id, "dot-7")
+        self.assertEqual(state.spawn_issue_title, "Resolve alert lane lookup")
+        self.assertEqual(
+            state.spawn_repo_options[state.spawn_repo_index],
+            ("bay-claw:dotfiles", "/home/linroot/dotfiles", "bay-claw"),
+        )
+        target_machine, sub_argv, err = _build_spawn_argv(state)
+        self.assertIsNone(err)
+        self.assertEqual(target_machine, "bay-claw")
+        self.assertEqual(sub_argv, ["--repo", "/home/linroot/dotfiles", "dot-7", "--no-focus"])
+
+        # Without a matching bead, fall back cleanly to the alert title.
+        state_no_bead = HqTuiState(active_tab="dash", lanes=[lane], open_alerts=[alert])
+        handle_key(state_no_bead, "s")
+        self.assertTrue(state_no_bead.spawn_mode)
+        self.assertEqual(state_no_bead.spawn_kind, "existing")
+        self.assertEqual(state_no_bead.spawn_issue_title, "Need review decision")
+        self.assertEqual(state_no_bead.spawn_title, "Need review decision")
 
 
 if __name__ == "__main__":

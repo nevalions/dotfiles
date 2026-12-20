@@ -3141,7 +3141,7 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
             repo_path = repo_path or matched_iss.repo_path
             repo = repo or matched_iss.repo
             machine = machine or matched_iss.machine
-        issue_title = (ln.issue_title or (matched_iss.title if matched_iss else "") or (alert.title if alert else "") or item.label).strip()
+        issue_title = ((matched_iss.title if matched_iss else "") or (alert.title if alert else "") or item.label).strip()
         ctx = ((alert.body if alert and alert.body else "") or item.detail or ln.blocker_summary or "").replace("\\n", "\n").strip()
         if issue_id and repo_path:
             _open_spawn_modal(
@@ -3198,7 +3198,6 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
                     repo = repo or (ln.repo_name or "").strip()
                     repo_path = repo_path or (ln.repo_root or "").strip()
                     machine = machine or (ln.machine or "").strip()
-                    issue_title = issue_title or (ln.issue_title or "").strip()
 
             prop = next(
                 (
