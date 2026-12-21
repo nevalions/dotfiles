@@ -1304,6 +1304,27 @@ class VoiceWorkerTests(XdgSandboxMixin, unittest.TestCase):
         self.assertIsNone(st_expired_ctl["pending_confirm"])
         self.assertEqual(st_expired_ctl["error"], "Confirmation timed out")
 
+    def test_jev_default_pin_deduplication(self) -> None:
+        self.assertEqual(voice_router.DEFAULT_JEV_MODEL, voice_router.load_jevgate().DEFAULT_MODEL)
+        self.assertEqual(voice_router.get_default_jev_model(), voice_router.DEFAULT_JEV_MODEL)
+        for blank_or_latest in (None, "", "   ", "jev-latest", "JEV-LATEST", "  jev-latest  "):
+            with self.subTest(raw=blank_or_latest):
+                self.assertEqual(voice_router.resolve_jev_model(blank_or_latest), voice_router.DEFAULT_JEV_MODEL)
+        self.assertEqual(voice_router.resolve_jev_model("jev-1.16.0"), "jev-1.16.0")
+        self.assertEqual(voice_router.resolve_jev_model("  jev-1.16.0  "), "jev-1.16.0")
+        self.assertEqual(
+            voice_worker.normalize_config({"jev_model": "jev-latest"})["jev_model"],
+            voice_router.DEFAULT_JEV_MODEL,
+        )
+        self.assertEqual(
+            voice_worker.normalize_config({"jev_model": "JEV-LATEST"})["jev_model"],
+            voice_router.DEFAULT_JEV_MODEL,
+        )
+        self.assertEqual(
+            voice_worker.normalize_config({"jev_model": "jev-1.16.0"})["jev_model"],
+            "jev-1.16.0",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

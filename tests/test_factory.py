@@ -15346,8 +15346,17 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
         from lib import stats as stats_mod
         from lib import stats_view as stats_view_mod
 
-        self.assertEqual(len(stats_mod.JEV_GATES), 10)
-        for gate in ("kube_alert_triage", "renovate_pr_safety", "subagent_tier"):
+        self.assertEqual(len(stats_mod.JEV_GATES), 15)
+        for gate in (
+            "kube_alert_triage",
+            "renovate_pr_safety",
+            "subagent_tier",
+            "semantic_dedupe",
+            "decision_readiness",
+            "thinker_stage1",
+            "thinker_stage2",
+            "portfolio_materiality",
+        ):
             self.assertIn(gate, stats_mod.JEV_GATES)
 
         with tempfile.TemporaryDirectory() as tmp:

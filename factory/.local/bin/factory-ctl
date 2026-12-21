@@ -189,12 +189,34 @@ from lib.decisions_tui import run_decisions_tui  # noqa: E402
 from lib.deployments_tui import run_deployments_tui  # noqa: E402
 from lib.hq_snapshot import build_config_snapshot, collect_hq_snapshot  # noqa: E402
 from lib.hq_tui import TABS as HQ_TABS, _live_terminal_size, run_hq_tui, run_skills_tui  # noqa: E402
+from lib.jev_eval import (  # noqa: E402
+    DEFAULT_MODELS_URL as DEFAULT_JEV_MODELS_URL,
+    render_jev_eval_report,
+    run_jev_eval,
+    run_jev_smoke,
+)
 from lib.jev_questions import (  # noqa: E402
     DEFAULT_ACTIVE_GATES,
     DEFAULT_CALIBRATION_LOG,
     FactoryJevRouter,
     load_gate_modes,
+    load_jev_config,
+    load_jevgate,
+    resolve_jev_config_path,
     save_gate_modes,
+    save_jev_config,
+    validate_pinned_jev_model,
+)
+from lib.jev_watch import (  # noqa: E402
+    JevWatchConfig,
+    JevWatcher,
+    analyze_jev_models,
+    fetch_typesafe_models,
+    get_configured_pinned_model,
+    load_jev_watch_config,
+    resolve_jev_watch_config_path,
+    save_jev_watch_config,
+    validate_models_url,
 )
 from lib.ledger import (  # noqa: E402
     FactoryLedger,
@@ -4211,6 +4233,249 @@ def cmd_agy_watch(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unknown agy-watch subcommand: {action}")
 
 
+def _parse_csv_gates(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    return [part.strip() for part in str(raw).split(",") if part.strip()]
+
+
+def cmd_jev(args: argparse.Namespace) -> int:
+    action = args.jev_cmd
+    if action == "config":
+        cfg_path = Path(args.config_path).expanduser() if getattr(args, "config_path", None) else None
+        resolved_path = resolve_jev_config_path(cfg_path)
+        default_model = str(load_jevgate().DEFAULT_MODEL)
+        existing = load_jev_config(config_path=cfg_path)
+        mutating = (
+            args.model is not None
+            or args.candidate_model is not None
+            or args.shadow_on_active is not None
+        )
+        saved_path: Path | None = None
+        if mutating:
+            next_cfg = dict(existing)
+            if args.model is not None:
+                next_cfg["model"] = validate_pinned_jev_model(args.model, allow_empty=False)
+            if args.candidate_model is not None:
+                raw_cand = str(args.candidate_model).strip()
+                if raw_cand == "" or raw_cand.lower() == "clear":
+                    next_cfg["candidate_model"] = ""
+                else:
+                    next_cfg["candidate_model"] = validate_pinned_jev_model(raw_cand, allow_empty=False)
+            if args.shadow_on_active is not None:
+                next_cfg["shadow_candidate_on_active"] = bool(_parse_cli_bool_str(args.shadow_on_active))
+            saved_path = save_jev_config(next_cfg, config_path=cfg_path)
+            current = next_cfg
+        else:
+            current = existing
+
+        model_val = str(current.get("model") or "")
+        cand_val = str(current.get("candidate_model") or "")
+        shadow_val = bool(current.get("shadow_candidate_on_active", False))
+        payload: dict[str, object] = {
+            "config_path": str(resolved_path),
+            "default_model": default_model,
+            "model": model_val,
+            "effective_model": model_val or default_model,
+            "candidate_model": cand_val,
+            "shadow_candidate_on_active": shadow_val,
+        }
+        if saved_path is not None:
+            payload["saved"] = str(saved_path)
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"config_path: {payload['config_path']}")
+            print(f"default_model: {payload['default_model']}")
+            print(f"model: {model_val or '(default)'}")
+            print(f"effective_model: {payload['effective_model']}")
+            print(f"candidate_model: {cand_val or '(none)'}")
+            print(f"shadow_candidate_on_active: {str(shadow_val).lower()}")
+        return 0
+
+    if action == "models":
+        models_url = validate_models_url(args.models_url or DEFAULT_JEV_MODELS_URL)
+        pinned_model = get_configured_pinned_model()
+        catalog = fetch_typesafe_models(models_url=models_url)
+        analysis = analyze_jev_models(pinned_model=pinned_model, payload=catalog)
+        payload = {
+            "models_url": models_url,
+            "analysis": analysis,
+            "catalog": catalog,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            st = str(analysis.get("status") or "ok").upper()
+            print(
+                f"[{st}] pinned={pinned_model} present={analysis.get('pinned_present')} "
+                f"deprecated={analysis.get('pinned_deprecated')} "
+                f"latest={analysis.get('latest_available_pin') or 'none'} "
+                f"lts={analysis.get('latest_lts_pin') or 'none'}"
+            )
+            models = list(catalog.get("models") or ())
+            if models:
+                print(f"models ({len(models)}): {', '.join(models)}")
+            aliases = dict(analysis.get("alias_targets") or {})
+            if aliases:
+                alias_str = ", ".join(f"{k}->{v or '?'}" for k, v in sorted(aliases.items()))
+                print(f"aliases: {alias_str}")
+            for finding in analysis.get("findings") or ():
+                print(f"  - P{finding.get('priority')} {finding.get('title')}")
+        return 0 if analysis.get("status") != "fail" else 1
+
+    if action == "smoke":
+        model = (
+            validate_pinned_jev_model(args.model, allow_empty=False)
+            if args.model is not None
+            else get_configured_pinned_model()
+        )
+        fixtures_path = Path(args.fixtures).expanduser() if args.fixtures else None
+        gates = _parse_csv_gates(args.gates)
+        report = run_jev_smoke(
+            model=model,
+            fixtures_path=fixtures_path,
+            gates=gates,
+            live=bool(args.live),
+            check_models=not bool(args.no_check_models),
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(render_jev_eval_report(report))
+        return 0 if report.get("status") in ("ok", "warn") else 1
+
+    if action == "eval":
+        baseline = (
+            validate_pinned_jev_model(args.baseline, allow_empty=False)
+            if args.baseline is not None
+            else get_configured_pinned_model()
+        )
+        candidate = validate_pinned_jev_model(args.candidate, allow_empty=False)
+        fixtures_path = Path(args.fixtures).expanduser() if args.fixtures else None
+        gates = _parse_csv_gates(args.gates)
+        report = run_jev_eval(
+            baseline_model=baseline,
+            candidate_model=candidate,
+            fixtures_path=fixtures_path,
+            gates=gates,
+            live=bool(args.live),
+            check_models=not bool(args.no_check_models),
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(render_jev_eval_report(report))
+        return 0 if report.get("status") in ("ok", "warn") else 1
+
+    raise RuntimeError(f"Unknown jev subcommand: {action}")
+
+
+def cmd_jev_watch(args: argparse.Namespace) -> int:
+    action = args.jev_watch_cmd
+    cfg_path = Path(args.config_path).expanduser() if getattr(args, "config_path", None) else None
+    if action == "init":
+        existing = load_jev_watch_config(config_path=cfg_path)
+        models_url = validate_models_url(args.models_url) if args.models_url else existing.models_url
+        cfg = JevWatchConfig(
+            enabled=bool(args.enabled) if args.enabled is not None else existing.enabled,
+            paused=existing.paused,
+            mode=existing.mode,
+            auto_close_resolved=(
+                bool(args.auto_close_resolved)
+                if args.auto_close_resolved is not None
+                else existing.auto_close_resolved
+            ),
+            dotfiles_repo=(args.dotfiles_repo or existing.dotfiles_repo).strip(),
+            models_url=models_url,
+            poll_interval_s=(
+                max(60.0, float(args.poll_interval)) if args.poll_interval is not None else existing.poll_interval_s
+            ),
+            timeout_s=(
+                min(120.0, max(1.0, float(args.timeout))) if args.timeout is not None else existing.timeout_s
+            ),
+            sync_dolt=(
+                bool(args.sync_dolt) if args.sync_dolt is not None else existing.sync_dolt
+            ),
+        )
+        saved = save_jev_watch_config(cfg, config_path=cfg_path)
+        payload = {"saved": str(saved), "config": cfg.to_dict()}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"saved {saved} (enabled={str(cfg.enabled).lower()}, poll_interval_s={cfg.poll_interval_s})")
+        return 0
+
+    if action in ("pause", "resume"):
+        existing = load_jev_watch_config(config_path=cfg_path)
+        cfg = replace(existing, paused=(action == "pause"))
+        saved = save_jev_watch_config(cfg, config_path=cfg_path)
+        payload = {"saved": str(saved), "paused": cfg.paused, "config": cfg.to_dict()}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"jev-watch {'paused' if cfg.paused else 'resumed'} ({saved})")
+        return 0
+
+    if action == "status":
+        cfg = load_jev_watch_config(config_path=cfg_path)
+        ledger = FactoryLedger(db_path=Path(args.db) if getattr(args, "db", None) else None)
+        items = ledger.list_jev_watch_items(limit=50)
+        payload = {
+            "config_path": str(resolve_jev_watch_config_path(cfg_path)),
+            "config": cfg.to_dict(),
+            "effective_paused": cfg.effective_paused,
+            "items": items,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"jev-watch: enabled={str(cfg.enabled).lower()} paused={str(cfg.paused).lower()} "
+                f"(effective={str(cfg.effective_paused).lower()}) mode={cfg.mode} "
+                f"poll_interval_s={cfg.poll_interval_s}"
+            )
+            print(f"config_path: {payload['config_path']}")
+            print(f"models_url: {cfg.models_url}")
+            print(f"dotfiles_repo: {cfg.resolved_dotfiles_repo()}")
+            print(f"items ({len(items)}):")
+            for item in items:
+                bead = item.get("bead_id") or "-"
+                print(
+                    f"  - [{item.get('status')}] {item.get('source_type')} "
+                    f"{item.get('model_id')} bead={bead} {item.get('title')}"
+                )
+        return 0
+
+    if action == "tick":
+        cfg = load_jev_watch_config(config_path=cfg_path)
+        ctl = _make_controller(args)
+        ctl._explicit_jev_watch_config = cfg
+        ctl.jev_watch_config = cfg
+        if cfg_path is not None and isinstance(ctl.jev_watcher, JevWatcher):
+            ctl.jev_watcher = JevWatcher(ctl.ledger, config_path=cfg_path, config=cfg)
+        elif isinstance(ctl.jev_watcher, JevWatcher):
+            ctl.jev_watcher._config = cfg
+        res = ctl.tick_jev_watch(force=bool(args.force))
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            if res.get("skipped"):
+                print(f"jev-watch skipped: {res.get('reason')}")
+            elif not res.get("ok"):
+                print(f"jev-watch failed ({res.get('reason')}): {res.get('error')}")
+            else:
+                analysis = res.get("analysis") or {}
+                print(
+                    f"jev-watch ok: status={analysis.get('status')} pinned={res.get('pinned_model')} "
+                    f"created={len(res.get('created_beads') or ())} "
+                    f"resolved={len(res.get('resolved_items') or ())}"
+                )
+        return 0 if res.get("ok") else 1
+
+    raise RuntimeError(f"Unknown jev-watch subcommand: {action}")
+
+
 def cmd_portfolio_sync(args: argparse.Namespace) -> int:
     action = args.portfolio_sync_cmd
     ledger = FactoryLedger(db_path=Path(args.db) if getattr(args, "db", None) else None)
@@ -6549,6 +6814,83 @@ def build_parser() -> argparse.ArgumentParser:
     p_aw_rs = aw_sub.add_parser("resume", help="Resume paused agy-watch ticks")
     p_aw_rs.add_argument("--config", default=None, help="Override path to agy-watch.json")
     p_aw_rs.set_defaults(func=cmd_agy_watch)
+
+    p_jev = sub.add_parser("jev", help="Manage pinned Jev model config, inspect /v1/models, and run smoke/eval checks")
+    jev_sub = p_jev.add_subparsers(dest="jev_cmd", required=True)
+
+    p_jev_cfg = jev_sub.add_parser("config", help="Show or update pinned Jev model configuration (jev.json)")
+    p_jev_cfg.add_argument("--config-path", default=None, help="Override path to jev.json")
+    p_jev_cfg.add_argument("--model", default=None, help="Pin exact active Jev model id (rejects *latest)")
+    p_jev_cfg.add_argument("--candidate-model", default=None, help="Pin exact candidate Jev model id, or 'clear'/'' to disable")
+    p_jev_cfg.add_argument("--shadow-on-active", default=None, help="Shadow candidate on active gates (true/false)")
+    p_jev_cfg.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_jev_cfg.set_defaults(func=cmd_jev)
+
+    p_jev_models = jev_sub.add_parser("models", help="Fetch TypeSafe /v1/models and compare against configured pin")
+    p_jev_models.add_argument("--models-url", default=None, help="Override TypeSafe models endpoint URL")
+    p_jev_models.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_jev_models.set_defaults(func=cmd_jev)
+
+    p_jev_smoke = jev_sub.add_parser("smoke", help="Validate Jev fixtures offline (default) or run live single-model smoke")
+    jev_smoke_mode = p_jev_smoke.add_mutually_exclusive_group()
+    jev_smoke_mode.add_argument("--live", action="store_true", default=False, help="Run live TypeSafe API smoke checks")
+    jev_smoke_mode.add_argument("--offline", action="store_false", dest="live", help="Offline fixture validation only (default)")
+    p_jev_smoke.add_argument("--model", default=None, help="Pinned Jev model id (defaults to configured pin)")
+    p_jev_smoke.add_argument("--fixtures", default=None, help="Override path to jev_fixtures.json")
+    p_jev_smoke.add_argument("--gates", default=None, help="Comma-separated subset of Jev gate names")
+    p_jev_smoke.add_argument("--no-check-models", action="store_true", help="Skip /v1/models check during live run")
+    p_jev_smoke.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_jev_smoke.set_defaults(func=cmd_jev)
+
+    p_jev_eval = jev_sub.add_parser("eval", help="Plan (dry-run default) or run live baseline vs candidate Jev evaluation")
+    jev_eval_mode = p_jev_eval.add_mutually_exclusive_group()
+    jev_eval_mode.add_argument("--live", action="store_true", default=False, help="Run live TypeSafe API comparison")
+    jev_eval_mode.add_argument("--dry-run", action="store_false", dest="live", help="Offline plan and cost estimate only (default)")
+    p_jev_eval.add_argument("--baseline", default=None, help="Pinned baseline Jev model id (defaults to configured pin)")
+    p_jev_eval.add_argument("--candidate", required=True, help="Pinned candidate Jev model id (rejects *latest)")
+    p_jev_eval.add_argument("--fixtures", default=None, help="Override path to jev_fixtures.json")
+    p_jev_eval.add_argument("--gates", default=None, help="Comma-separated subset of Jev gate names")
+    p_jev_eval.add_argument("--no-check-models", action="store_true", help="Skip /v1/models check during live run")
+    p_jev_eval.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_jev_eval.set_defaults(func=cmd_jev)
+
+    p_jw = sub.add_parser("jev-watch", help="Watch TypeSafe /v1/models for missing, deprecated, or newer Jev pins (propose-only)")
+    jw_sub = p_jw.add_subparsers(dest="jev_watch_cmd", required=True)
+
+    p_jw_init = jw_sub.add_parser("init", help="Configure ~/.config/factory/jev-watch.json")
+    jw_en_grp = p_jw_init.add_mutually_exclusive_group()
+    jw_en_grp.add_argument("--enable", action="store_true", dest="enabled", default=None, help="Enable jev-watch polling")
+    jw_en_grp.add_argument("--disable", action="store_false", dest="enabled", help="Disable jev-watch polling")
+    p_jw_init.add_argument("--dotfiles-repo", default=None, help="Path to dotfiles checkout")
+    p_jw_init.add_argument("--models-url", default=None, help="TypeSafe models endpoint URL")
+    p_jw_init.add_argument("--poll-interval", type=float, default=None, help="Poll interval in seconds (min 60)")
+    p_jw_init.add_argument("--timeout", type=float, default=None, help="HTTP timeout in seconds (1..120)")
+    p_jw_init.add_argument("--no-auto-close", action="store_false", dest="auto_close_resolved", default=None, help="Keep resolved jev-watch beads open")
+    p_jw_init.add_argument("--no-dolt-sync", action="store_false", dest="sync_dolt", default=None, help="Disable best-effort bd dolt push")
+    p_jw_init.add_argument("--config-path", default=None, help="Override path to jev-watch.json")
+    p_jw_init.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_jw_init.set_defaults(func=cmd_jev_watch)
+
+    p_jw_st = jw_sub.add_parser("status", help="Show jev-watch config and tracked items")
+    p_jw_st.add_argument("--config-path", default=None, help="Override path to jev-watch.json")
+    p_jw_st.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_jw_st.set_defaults(func=cmd_jev_watch)
+
+    p_jw_tk = jw_sub.add_parser("tick", help="Run one jev-watch poll tick")
+    p_jw_tk.add_argument("--force", action="store_true", default=False, help="Ignore poll interval and enabled/paused gates")
+    p_jw_tk.add_argument("--config-path", default=None, help="Override path to jev-watch.json")
+    p_jw_tk.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_jw_tk.set_defaults(func=cmd_jev_watch)
+
+    p_jw_pa = jw_sub.add_parser("pause", help="Immediately pause jev-watch ticks (kill switch)")
+    p_jw_pa.add_argument("--config-path", default=None, help="Override path to jev-watch.json")
+    p_jw_pa.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_jw_pa.set_defaults(func=cmd_jev_watch)
+
+    p_jw_rs = jw_sub.add_parser("resume", help="Resume paused jev-watch ticks")
+    p_jw_rs.add_argument("--config-path", default=None, help="Override path to jev-watch.json")
+    p_jw_rs.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_jw_rs.set_defaults(func=cmd_jev_watch)
 
     p_ps = sub.add_parser("portfolio-sync", help="Run leak-proof portfolio telemetry and narrative sync")
     ps_sub = p_ps.add_subparsers(dest="portfolio_sync_cmd", required=True)

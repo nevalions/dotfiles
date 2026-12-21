@@ -22,6 +22,11 @@ from .agy_watch import (
     AgyWatcher,
     load_agy_watch_config,
 )
+from .jev_watch import (
+    JevWatchConfig,
+    JevWatcher,
+    load_jev_watch_config,
+)
 from .thinker_watch import (
     ThinkerWatchConfig,
     ThinkerWatcher,
@@ -1235,6 +1240,8 @@ class FactoryController:
         kube_watcher: KubeWatcher | None = None,
         agy_watch_config: AgyWatchConfig | None = None,
         agy_watcher: AgyWatcher | None = None,
+        jev_watch_config: JevWatchConfig | None = None,
+        jev_watcher: JevWatcher | None = None,
         thinker_watch_config: ThinkerWatchConfig | None = None,
         thinker_watcher: ThinkerWatcher | None = None,
         flash_router: FlashRouter | None = None,
@@ -1280,6 +1287,13 @@ class FactoryController:
             remote_smoke_fn=self._agy_watch_remote_smoke,
         )
         self._agy_watch_thread: threading.Thread | None = None
+        self._explicit_jev_watch_config = jev_watch_config
+        self.jev_watch_config = jev_watch_config or load_jev_watch_config()
+        self.jev_watcher = jev_watcher or JevWatcher(
+            self.ledger,
+            config=jev_watch_config,
+        )
+        self._jev_watch_thread: threading.Thread | None = None
         self._explicit_thinker_watch_config = thinker_watch_config
         self.thinker_watch_config = thinker_watch_config or load_thinker_watch_config()
         self.thinker_watcher = thinker_watcher or ThinkerWatcher(
@@ -2972,6 +2986,36 @@ class FactoryController:
             run_smoke_now=run_smoke_now,
             skip_network=skip_network,
         )
+
+    def _maybe_kick_jev_watch_async(self) -> bool:
+        cfg = self._explicit_jev_watch_config or load_jev_watch_config()
+        if not cfg.enabled or cfg.effective_paused:
+            return False
+        if self._jev_watch_thread is not None and self._jev_watch_thread.is_alive():
+            return False
+        if self._explicit_jev_watch_config is not None and isinstance(self.jev_watcher, JevWatcher):
+            self.jev_watcher._config = self._explicit_jev_watch_config
+        if not self.jev_watcher.is_poll_due():
+            return False
+
+        def _runner() -> None:
+            try:
+                self.tick_jev_watch()
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_runner, name="factory-jev-watch", daemon=True)
+        self._jev_watch_thread = t
+        t.start()
+        return True
+
+    def tick_jev_watch(self, *, force: bool = False) -> dict[str, Any]:
+        """Run one bounded TypeSafe Jev model-pin, deprecation, and release watch tick."""
+        cfg = self._explicit_jev_watch_config or load_jev_watch_config()
+        self.jev_watch_config = cfg
+        if self._explicit_jev_watch_config is not None and isinstance(self.jev_watcher, JevWatcher):
+            self.jev_watcher._config = self._explicit_jev_watch_config
+        return self.jev_watcher.tick(force=force)
 
     def _maybe_kick_thinker_watch_async(self) -> bool:
         cfg = self._explicit_thinker_watch_config or load_thinker_watch_config()
@@ -10949,6 +10993,11 @@ class FactoryController:
             if not self.dry_run and (self._explicit_agy_watch_config or load_agy_watch_config()).enabled:
                 try:
                     self._maybe_kick_agy_watch_async()
+                except Exception:
+                    pass
+            if not self.dry_run and (self._explicit_jev_watch_config or load_jev_watch_config()).enabled:
+                try:
+                    self._maybe_kick_jev_watch_async()
                 except Exception:
                     pass
             if not self.dry_run and (self._explicit_thinker_watch_config or load_thinker_watch_config()).enabled:

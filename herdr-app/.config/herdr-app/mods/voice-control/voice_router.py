@@ -243,6 +243,24 @@ def load_jevgate() -> Any:
     return module
 
 
+def get_default_jev_model() -> str:
+    """Return the vendored jevgate default model pin."""
+    return str(load_jevgate().DEFAULT_MODEL)
+
+
+DEFAULT_JEV_MODEL: str = get_default_jev_model()
+
+
+def resolve_jev_model(raw: object) -> str:
+    """Normalize a Jev model name, falling back from blank or *-latest aliases."""
+    if raw is None:
+        return get_default_jev_model()
+    cleaned = str(raw).strip()
+    if not cleaned or cleaned.lower().endswith("latest"):
+        return get_default_jev_model()
+    return cleaned
+
+
 def _match_space(query: str, context: dict[str, Any]) -> Optional[dict[str, Any]]:
     spaces = context.get("spaces") if isinstance(context, dict) else None
     if not isinstance(spaces, list):
@@ -1422,7 +1440,7 @@ def route_text_with_jev(
     *,
     route_mode: str = "auto",
     api_key: Optional[str] = None,
-    model: str = "jev-1.13.0",
+    model: str | None = None,
     intent_gate: float = 0.70,
     destructive_gate: float = 0.85,
     jev_client: Any = None,
@@ -1443,7 +1461,7 @@ def route_text_with_jev(
         try:
             client = jg.Jev(
                 resolved_key,
-                model=model or jg.DEFAULT_MODEL,
+                model=resolve_jev_model(model),
                 post=_jev_post_adapter,
                 breaker=jg.shared_breaker("voice-control-jev"),
             )
@@ -1743,7 +1761,7 @@ def classify_confirm_reply(
     transcript: str,
     *,
     api_key: Optional[str] = None,
-    model: str = "jev-1.13.0",
+    model: str | None = None,
     jev_client: Any = None,
 ) -> str:
     """Classify a confirmation reply into 'confirm', 'cancel', or 'unclear'."""
@@ -1765,7 +1783,7 @@ def classify_confirm_reply(
         try:
             client = jg.Jev(
                 resolved_key,
-                model=model or jg.DEFAULT_MODEL,
+                model=resolve_jev_model(model),
                 post=_jev_post_adapter,
                 breaker=jg.shared_breaker("voice-control-jev"),
             )

@@ -327,6 +327,21 @@ CREATE TABLE IF NOT EXISTS agy_watch_items (
     meta_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS jev_watch_items (
+    fingerprint TEXT PRIMARY KEY,
+    source_type TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    bead_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    first_seen_at REAL NOT NULL,
+    last_seen_at REAL NOT NULL,
+    resolved_at REAL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE TABLE IF NOT EXISTS thinker_watch_items (
     item_key TEXT PRIMARY KEY,
     item_type TEXT NOT NULL DEFAULT 'thought',
@@ -464,6 +479,7 @@ CREATE INDEX IF NOT EXISTS idx_kube_watch_status ON kube_watch_items (status, so
 CREATE INDEX IF NOT EXISTS idx_kube_watch_bead ON kube_watch_items (bead_id);
 CREATE INDEX IF NOT EXISTS idx_agy_watch_status ON agy_watch_items (status, source_type, last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_agy_watch_host ON agy_watch_items (host, source_type);
+CREATE INDEX IF NOT EXISTS idx_jev_watch_status ON jev_watch_items (status, source_type, last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_thinker_watch_items_status ON thinker_watch_items(status, item_type, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_wiki_queue_status ON wiki_queue (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_wiki_queue_lane ON wiki_queue (lane_id);
@@ -4192,6 +4208,170 @@ class FactoryLedger:
                 params,
             ).fetchall()
         return [self._row_to_agy_watch_item(r) for r in rows]
+
+    @staticmethod
+    def _row_to_jev_watch_item(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except (TypeError, ValueError):
+            meta = {}
+        return {
+            "fingerprint": str(row["fingerprint"]),
+            "source_type": str(row["source_type"]),
+            "model_id": str(row["model_id"] or ""),
+            "status": str(row["status"] or "open"),
+            "bead_id": str(row["bead_id"] or ""),
+            "repo_root": str(row["repo_root"] or ""),
+            "title": str(row["title"] or ""),
+            "summary": str(row["summary"] or ""),
+            "first_seen_at": float(row["first_seen_at"]),
+            "last_seen_at": float(row["last_seen_at"]),
+            "resolved_at": float(row["resolved_at"]) if row["resolved_at"] is not None else None,
+            "meta": meta,
+        }
+
+    def get_jev_watch_item(self, fingerprint: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM jev_watch_items WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+        return self._row_to_jev_watch_item(row) if row is not None else None
+
+    def upsert_jev_watch_item(
+        self,
+        *,
+        fingerprint: str,
+        source_type: str,
+        model_id: str = "",
+        status: str = "open",
+        bead_id: str = "",
+        repo_root: str = "",
+        title: str = "",
+        summary: str = "",
+        meta: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        meta_json = json.dumps(dict(meta or {}), sort_keys=True, ensure_ascii=False)
+        resolved_at = ts if status == "resolved" else None
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO jev_watch_items (
+                    fingerprint, source_type, model_id, status,
+                    bead_id, repo_root, title, summary,
+                    first_seen_at, last_seen_at, resolved_at, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(fingerprint) DO UPDATE SET
+                    source_type = excluded.source_type,
+                    model_id = excluded.model_id,
+                    status = excluded.status,
+                    bead_id = CASE
+                        WHEN excluded.bead_id != '' THEN excluded.bead_id
+                        ELSE jev_watch_items.bead_id
+                    END,
+                    repo_root = CASE
+                        WHEN excluded.repo_root != '' THEN excluded.repo_root
+                        ELSE jev_watch_items.repo_root
+                    END,
+                    title = CASE
+                        WHEN excluded.title != '' THEN excluded.title
+                        ELSE jev_watch_items.title
+                    END,
+                    summary = excluded.summary,
+                    last_seen_at = excluded.last_seen_at,
+                    resolved_at = CASE
+                        WHEN excluded.status = 'resolved' THEN COALESCE(jev_watch_items.resolved_at, excluded.last_seen_at)
+                        ELSE NULL
+                    END,
+                    meta_json = excluded.meta_json
+                """,
+                (
+                    fingerprint,
+                    source_type,
+                    model_id,
+                    status,
+                    bead_id,
+                    repo_root,
+                    title,
+                    summary,
+                    ts,
+                    ts,
+                    resolved_at,
+                    meta_json,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM jev_watch_items WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_jev_watch_item(row)
+
+    def mark_jev_watch_resolved(
+        self,
+        fingerprint: str,
+        *,
+        summary: str = "",
+        meta: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> bool:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT summary, meta_json FROM jev_watch_items WHERE fingerprint = ? AND status != 'resolved'",
+                (fingerprint,),
+            ).fetchone()
+            if existing is None:
+                return False
+            next_summary = summary if summary else str(existing["summary"] or "")
+            if meta:
+                try:
+                    merged_meta = json.loads(existing["meta_json"] or "{}")
+                    if not isinstance(merged_meta, dict):
+                        merged_meta = {}
+                except (TypeError, ValueError):
+                    merged_meta = {}
+                merged_meta.update(dict(meta))
+                meta_json = json.dumps(merged_meta, sort_keys=True, ensure_ascii=False)
+            else:
+                meta_json = str(existing["meta_json"] or "{}")
+            cur = conn.execute(
+                """
+                UPDATE jev_watch_items
+                SET status = 'resolved', summary = ?, resolved_at = ?, last_seen_at = ?, meta_json = ?
+                WHERE fingerprint = ? AND status != 'resolved'
+                """,
+                (next_summary, ts, ts, meta_json, fingerprint),
+            )
+        return cur.rowcount > 0
+
+    def list_jev_watch_items(
+        self,
+        *,
+        status: str | None = None,
+        source_type: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if source_type is not None:
+            clauses.append("source_type = ?")
+            params.append(source_type)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM jev_watch_items {where} ORDER BY last_seen_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_jev_watch_item(r) for r in rows]
 
     @staticmethod
     def _row_to_thinker_watch_item(row: sqlite3.Row) -> ThinkerWatchItem:

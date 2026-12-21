@@ -371,7 +371,7 @@ def _jev(report: Mapping[str, Any], width: int) -> list[DashLine]:
             ]
         )
     cols = [
-        ("GATE", 19, "<", 0),
+        ("GATE", 22, "<", 0),
         ("MODE", 6, "<", 1),
         ("ASKS", 5, ">", 1),
         ("UNSURE", 6, ">", 4),

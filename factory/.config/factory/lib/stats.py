@@ -36,6 +36,38 @@ JEV_GATES = (
     "kube_alert_triage",
     "renovate_pr_safety",
     "subagent_tier",
+    "semantic_dedupe",
+    "decision_readiness",
+    "thinker_stage1",
+    "thinker_stage2",
+    "portfolio_materiality",
+)
+_JEV_075_QUESTIONS: frozenset[str] = frozenset(
+    {
+        "is_transient_flake_or_infra",
+        "is_delivery_verified_on_remote",
+        "is_closeout_and_bead_complete",
+        "has_uncommitted_or_unmerged_work_at_risk",
+        "is_pipeline_regressed",
+        "is_experiment_ready_to_promote",
+        "needs_prompt_or_workflow_fix",
+        "needs_model_tier_adjustment",
+        "is_routine_update_or_hygiene",
+        "is_safe_gitops_remediation",
+        "touches_critical_infra_or_data",
+        "needs_human_investigation",
+        "is_pure_dependency_pin_bump",
+        "mentions_breaking_or_migration",
+        "touches_stateful_or_auth_runtime",
+        "has_unexplained_scope_changes",
+        "is_same_underlying_issue",
+        "needs_human_judgment",
+        "has_clear_options_or_action",
+        "is_raw_unverified_backlog",
+        "has_material_narrative_milestone",
+        "is_routine_chore_only",
+        "has_significant_metric_drift",
+    }
 )
 TOKEN_SCOPES = (
     "lane_agent",
@@ -435,18 +467,7 @@ def _compute_jev_stats(
                                 continue
                             margin = ans.get("margin")
                             if isinstance(margin, (int, float)) and not isinstance(margin, bool):
-                                thresh = (
-                                    0.75
-                                    if q_name
-                                    in (
-                                        "is_transient_flake_or_infra",
-                                        "is_pipeline_regressed",
-                                        "is_experiment_ready_to_promote",
-                                        "needs_prompt_or_workflow_fix",
-                                        "needs_model_tier_adjustment",
-                                    )
-                                    else 0.7
-                                )
+                                thresh = 0.75 if q_name in _JEV_075_QUESTIONS else 0.7
                                 if float(margin) < thresh:
                                     bucket["low_margin_calls"] += 1
                                     break
@@ -1567,10 +1588,10 @@ def render_stats(report: Mapping[str, Any], *, group_by: str | None = None) -> s
             f"malformed={jev['malformed_lines']}):"
         )
         lines.append(
-            f"{'GATE':<19} {'MODE':<8} {'ASKS':<6} {'UNSURE':<7} {'LOW-M':<6} "
+            f"{'GATE':<22} {'MODE':<8} {'ASKS':<6} {'UNSURE':<7} {'LOW-M':<6} "
             f"{'AVG-MS':<8} {'P90-MS':<8} {'TOKENS':<9} {'COST($)':<10} {'SHADOW':<7} {'AGREE':<8}"
         )
-        lines.append("-" * 105)
+        lines.append("-" * 108)
         for gate in JEV_GATES:
             g = jev["gates"][gate]
             mode = "active" if g["active"] else "shadow"
@@ -1578,7 +1599,7 @@ def render_stats(report: Mapping[str, Any], *, group_by: str | None = None) -> s
             p90_ms = f"{g['p90_latency_ms']:.1f}" if g["p90_latency_ms"] is not None else "n/a"
             agree_str = _fmt_pct(g["shadow_agree_rate"])
             lines.append(
-                f"{gate:<19} {mode:<8} {g['ask_calls']:<6} {g['transport_unsure']:<7} {g['low_margin_calls']:<6} "
+                f"{gate:<22} {mode:<8} {g['ask_calls']:<6} {g['transport_unsure']:<7} {g['low_margin_calls']:<6} "
                 f"{avg_ms:<8} {p90_ms:<8} {g['input_tokens_total']:<9} {g['cost_usd_total']:<10.6f} "
                 f"{g['shadow_comparisons']:<7} {agree_str:<8}"
             )

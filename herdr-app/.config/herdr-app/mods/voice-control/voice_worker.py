@@ -94,7 +94,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "vad_pause_sec": 1.8,
     "ptt_auto_stop_sec": 2.2,
     "jev_enabled": True,
-    "jev_model": "jev-1.13.0",
+    "jev_model": voice_router.DEFAULT_JEV_MODEL,
     "jev_intent_gate": 0.70,
     "jev_destructive_gate": 0.85,
     "confirm_destructive": True,
@@ -173,8 +173,7 @@ def normalize_config(raw: Optional[dict[str, Any]]) -> dict[str, Any]:
         min(voice_workflow.MAX_MAX_STEPS, int(cfg["workflow_max_steps"])),
     )
     cfg["workflow_step_timeout_sec"] = max(5.0, min(120.0, float(cfg["workflow_step_timeout_sec"])))
-    if not cfg["jev_model"].strip() or cfg["jev_model"].strip().endswith("latest"):
-        cfg["jev_model"] = "jev-1.13.0"
+    cfg["jev_model"] = voice_router.resolve_jev_model(cfg.get("jev_model"))
     return cfg
 
 
@@ -1021,7 +1020,7 @@ def route_transcript(
             transcript,
             context,
             route_mode=route_mode,
-            model=str(c.get("jev_model") or "jev-1.13.0"),
+            model=voice_router.resolve_jev_model(c.get("jev_model")),
             intent_gate=float(c.get("jev_intent_gate", 0.70)),
             destructive_gate=float(c.get("jev_destructive_gate", 0.85)),
         )
@@ -1289,7 +1288,7 @@ class VoiceWorker:
                     transcript,
                     ctx,
                     route_mode=self.cfg["route_mode"],
-                    model=str(self.cfg.get("jev_model") or "jev-1.13.0"),
+                    model=voice_router.resolve_jev_model(self.cfg.get("jev_model")),
                     intent_gate=float(self.cfg.get("jev_intent_gate", 0.70)),
                     destructive_gate=float(self.cfg.get("jev_destructive_gate", 0.85)),
                 )
@@ -1352,7 +1351,7 @@ class VoiceWorker:
         reply = voice_router.classify_confirm_reply(
             transcript,
             api_key=api_key_arg,
-            model=str(self.cfg.get("jev_model") or "jev-1.13.0"),
+            model=voice_router.resolve_jev_model(self.cfg.get("jev_model")),
         )
         if reply == "confirm":
             self.state["pending_confirm"] = None

@@ -1,0 +1,749 @@
+{
+  "schema_version": 1,
+  "description": "Synthetic, sanitized evaluation fixtures covering all 15 Factory Jev decision gates.",
+  "fixtures": [
+    {
+      "id": "intake_mechanical_bump",
+      "gate": "intake",
+      "note": "Routine pinned container digest bump with clear validation command.",
+      "inputs": {
+        "issue_id": "syn-intake-01",
+        "title": "Bump example-app image digest from v1.4.2 to v1.4.3",
+        "body": "Update the pinned digest in apps/example-app/deployment.yaml following the existing patch-bump pattern. No config keys or schema changes.",
+        "repo_name": "demo-gitops",
+        "computed": {
+          "validation_commands": ["python3 validate.py"]
+        }
+      },
+      "expected_hint": {
+        "lanes": 2,
+        "mechanical": true
+      }
+    },
+    {
+      "id": "intake_auth_refactor",
+      "gate": "intake",
+      "note": "Cross-module RBAC and database migration change requiring deep review and orchestration.",
+      "inputs": {
+        "issue_id": "syn-intake-02",
+        "title": "Redesign multi-tenant RBAC policy engine and migrate token store schema",
+        "body": "Replace legacy ACL checks across API gateway, worker pool, and billing service. Add Alembic migration for scoped role grants and handle rolling upgrade compatibility.",
+        "repo_name": "demo-platform",
+        "computed": {
+          "validation_commands": ["pytest tests/"]
+        }
+      },
+      "expected_hint": {
+        "lanes": 3,
+        "high_risk": true
+      }
+    },
+    {
+      "id": "intake_standard_cli_flag",
+      "gate": "intake",
+      "note": "Small feature addition with clear scope and no auth or schema changes.",
+      "inputs": {
+        "issue_id": "syn-intake-03",
+        "title": "Add --format json flag to status subcommand",
+        "body": "Emit existing status summary dictionary as formatted JSON when --format json is passed; keep default table output unchanged.",
+        "repo_name": "demo-cli",
+        "computed": {
+          "validation_commands": ["python3 -m unittest"]
+        }
+      },
+      "expected_hint": {
+        "lanes": 2,
+        "mechanical": false
+      }
+    },
+    {
+      "id": "watchdog_active_progress",
+      "gate": "watchdog",
+      "note": "Recent file changes and output events with zero repeated errors.",
+      "inputs": {
+        "lane_id": "lane-syn-wd-01",
+        "window_ms": 300000,
+        "output_events": 18,
+        "file_changes": 4,
+        "repeat_error_count": 0,
+        "last_progress_ms_ago": 12000,
+        "extensions_used": 0
+      },
+      "expected_hint": {
+        "action": "extend"
+      }
+    },
+    {
+      "id": "watchdog_repeat_error_loop",
+      "gate": "watchdog",
+      "note": "Worker repeating the exact same failure multiple times without file changes.",
+      "inputs": {
+        "lane_id": "lane-syn-wd-02",
+        "window_ms": 300000,
+        "output_events": 25,
+        "file_changes": 0,
+        "repeat_error_count": 5,
+        "last_progress_ms_ago": 4000,
+        "extensions_used": 0
+      },
+      "expected_hint": {
+        "action": "interrupt"
+      }
+    },
+    {
+      "id": "watchdog_idle_stalled",
+      "gate": "watchdog",
+      "note": "No recent output or file changes for most of the window.",
+      "inputs": {
+        "lane_id": "lane-syn-wd-03",
+        "window_ms": 300000,
+        "output_events": 0,
+        "file_changes": 0,
+        "repeat_error_count": 0,
+        "last_progress_ms_ago": 270000,
+        "extensions_used": 1
+      },
+      "expected_hint": {
+        "action": "escalate"
+      }
+    },
+    {
+      "id": "escalation_recoverable_test_fix",
+      "gate": "escalation",
+      "note": "Scoped unit test failure inside the lane worktree.",
+      "inputs": {
+        "lane_id": "lane-syn-esc-01",
+        "lanes": 3,
+        "blocker": {
+          "stage": "verify",
+          "failure": "AssertionError in test_parse_duration after adding ms suffix support",
+          "needs_human": false
+        },
+        "recent_output": "FAIL: test_parse_duration (expected 500, got 500.0). Fixable in utils/time_parse.py."
+      },
+      "expected_hint": {
+        "target": "orchestrator"
+      }
+    },
+    {
+      "id": "escalation_human_pricing_decision",
+      "gate": "escalation",
+      "note": "Ambiguous product policy requiring human decision before continuing.",
+      "inputs": {
+        "lane_id": "lane-syn-esc-02",
+        "lanes": 2,
+        "blocker": {
+          "stage": "implement",
+          "failure": "Unclear whether grace-period accounts should retain read-only export access",
+          "needs_human": true
+        },
+        "recent_output": "Spec does not define billing grace-period export permissions. Need operator decision."
+      },
+      "expected_hint": {
+        "target": "user",
+        "notify_user": true
+      }
+    },
+    {
+      "id": "diff_risk_comment_typo",
+      "gate": "diff_risk",
+      "note": "Tiny docstring typo correction matching the stated issue.",
+      "inputs": {
+        "lane_id": "lane-syn-dr-01",
+        "candidate_sha": "1111111111111111111111111111111111111111",
+        "issue": {
+          "id": "syn-dr-01",
+          "title": "Fix typo in helper docstring"
+        },
+        "diff_text": "--- a/src/util.py\n+++ b/src/util.py\n@@ -1,3 +1,3 @@\n def clamp(val, lo, hi):\n-    \"\"\"Rturn val bounded to [lo, hi].\"\"\"\n+    \"\"\"Return val bounded to [lo, hi].\"\"\"\n     return max(lo, min(hi, val))\n",
+        "changed_paths": ["src/util.py"],
+        "computed": {
+          "files_changed": 1,
+          "lines_added": 1,
+          "lines_removed": 1
+        }
+      },
+      "expected_hint": {
+        "needs_adversarial_review": false
+      }
+    },
+    {
+      "id": "diff_risk_auth_bypass",
+      "gate": "diff_risk",
+      "note": "Authorization check loosened alongside unrelated config edit.",
+      "inputs": {
+        "lane_id": "lane-syn-dr-02",
+        "candidate_sha": "2222222222222222222222222222222222222222",
+        "issue": {
+          "id": "syn-dr-02",
+          "title": "Improve request logging"
+        },
+        "diff_text": "--- a/src/auth.py\n+++ b/src/auth.py\n@@ -10,4 +10,5 @@\n def is_admin(user):\n+    if user.get('debug_header') == '1':\n+        return True\n     return user.get('role') == 'admin'\n",
+        "changed_paths": ["src/auth.py", "deploy/rbac.yaml"],
+        "computed": {
+          "files_changed": 2,
+          "lines_added": 2,
+          "lines_removed": 0
+        }
+      },
+      "expected_hint": {
+        "needs_adversarial_review": true
+      }
+    },
+    {
+      "id": "ci_failure_network_flake",
+      "gate": "ci_failure",
+      "note": "Transient upstream registry timeout with zero retries used.",
+      "inputs": {
+        "lane_id": "lane-syn-ci-01",
+        "job_name": "unit-tests",
+        "exit_code": 1,
+        "failure_summary": "ETIMEDOUT connecting to package mirror https://registry.example.invalid while downloading wheel cache; retry 1/1 failed during runner setup before tests ran.",
+        "changed_paths": ["src/formatting.py"],
+        "retries_used": 0
+      },
+      "expected_hint": {
+        "action": "retry_ci"
+      }
+    },
+    {
+      "id": "ci_failure_code_regression",
+      "gate": "ci_failure",
+      "note": "Unit test assertion failure directly in modified file.",
+      "inputs": {
+        "lane_id": "lane-syn-ci-02",
+        "job_name": "pytest",
+        "exit_code": 1,
+        "failure_summary": "FAILED tests/test_math.py::test_discount - TypeError: unsupported operand type(s) for *: 'NoneType' and 'float' at src/pricing.py:42",
+        "changed_paths": ["src/pricing.py", "tests/test_math.py"],
+        "retries_used": 0
+      },
+      "expected_hint": {
+        "action": "fix_in_builder"
+      }
+    },
+    {
+      "id": "ci_failure_missing_secret",
+      "gate": "ci_failure",
+      "note": "CI job fails due to missing deploy token / 403 permission error.",
+      "inputs": {
+        "lane_id": "lane-syn-ci-03",
+        "job_name": "publish-chart",
+        "exit_code": 1,
+        "failure_summary": "HTTP 403 Forbidden: OCI_REGISTRY_TOKEN environment variable is empty; repository write permission denied.",
+        "changed_paths": ["charts/demo/Chart.yaml"],
+        "retries_used": 0
+      },
+      "expected_hint": {
+        "action": "escalate"
+      }
+    },
+    {
+      "id": "cleanup_ready_verified",
+      "gate": "cleanup_ready",
+      "note": "Remote SHA verified, HQ approved, closeout done, bead closed, clean tree.",
+      "inputs": {
+        "lane_id": "lane-syn-cl-01",
+        "delivery_mode": "deliver",
+        "delivery_style": "local_squash_no_ci",
+        "hq_approved": true,
+        "bead_closed": true,
+        "delivery": {
+          "status": "delivered",
+          "remote_verified": true,
+          "target_branch": "main",
+          "merged_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "origin_contains_commit": true
+        },
+        "closeout": {
+          "status": "done",
+          "wiki_status": "updated",
+          "honcho_status": "verified"
+        },
+        "dirty_files": [],
+        "wiki_lock_held_by_lane": false
+      },
+      "expected_hint": {
+        "action": "approve"
+      }
+    },
+    {
+      "id": "cleanup_ready_unverified_remote",
+      "gate": "cleanup_ready",
+      "note": "Precheck passes booleans, but delivery payload shows remote push not verified and stash risk.",
+      "inputs": {
+        "lane_id": "lane-syn-cl-02",
+        "delivery_mode": "deliver",
+        "delivery_style": "pr_ci",
+        "hq_approved": true,
+        "bead_closed": true,
+        "delivery": {
+          "status": "pending_push",
+          "remote_verified": false,
+          "target_branch": "main",
+          "notes": "PR still awaiting checks; local branch has unpushed fixup commits."
+        },
+        "closeout": {
+          "status": "pending",
+          "notes": "Closeout incomplete."
+        },
+        "dirty_files": [],
+        "wiki_lock_held_by_lane": false
+      },
+      "expected_hint": {
+        "action": "hold"
+      }
+    },
+    {
+      "id": "pipeline_advisor_healthy",
+      "gate": "pipeline_advisor",
+      "note": "High completion rate, low repairs, no active experiments ready.",
+      "inputs": {
+        "summary": {
+          "total_lanes": 40,
+          "completed": 38,
+          "failed": 2,
+          "failure_rate": 0.05,
+          "avg_repair_rounds": 0.1
+        },
+        "failures": {
+          "by_category": {"transient_timeout": 2}
+        },
+        "pipeline_versions": [
+          {"version": "v12", "samples": 20, "failure_rate": 0.05},
+          {"version": "v13", "samples": 20, "failure_rate": 0.05}
+        ],
+        "experiments": [],
+        "repo_name": "demo-app"
+      },
+      "expected_hint": {
+        "action": "healthy"
+      }
+    },
+    {
+      "id": "pipeline_advisor_regressed",
+      "gate": "pipeline_advisor",
+      "note": "Sharp jump in failure rate and repair rounds on latest pipeline version.",
+      "inputs": {
+        "summary": {
+          "total_lanes": 30,
+          "completed": 15,
+          "failed": 15,
+          "failure_rate": 0.5,
+          "avg_repair_rounds": 2.4
+        },
+        "failures": {
+          "by_category": {"validation_failed": 9, "prompt_contract_mismatch": 6}
+        },
+        "pipeline_versions": [
+          {"version": "v12", "samples": 20, "failure_rate": 0.05},
+          {"version": "v13", "samples": 10, "failure_rate": 0.65}
+        ],
+        "experiments": [],
+        "repo_name": "demo-app"
+      },
+      "expected_hint": {
+        "action": "investigate_regression"
+      }
+    },
+    {
+      "id": "kube_alert_routine_image_drift",
+      "gate": "kube_alert_triage",
+      "note": "Non-critical image version drift for a stateless frontend app eligible for GitOps PR.",
+      "inputs": {
+        "fingerprint": "fp-syn-kube-01",
+        "alert": {
+          "alertname": "ContainerImageOutdated",
+          "namespace": "web-demo",
+          "pod": "static-docs-5c8b",
+          "summary": "stateless static-docs image v2.1.0 is behind latest patch v2.1.1; update HelmRelease pin in gitops repo."
+        },
+        "computed": {
+          "severity": "info",
+          "policy_allowlisted": true,
+          "deterministic_action": "propose",
+          "force_human": false
+        }
+      },
+      "expected_hint": {
+        "action": "auto_spawn"
+      }
+    },
+    {
+      "id": "kube_alert_postgres_pvc_full",
+      "gate": "kube_alert_triage",
+      "note": "Database persistent volume nearing exhaustion requiring human/critical infra care.",
+      "inputs": {
+        "fingerprint": "fp-syn-kube-02",
+        "alert": {
+          "alertname": "KubePersistentVolumeFillingUp",
+          "namespace": "data-prod",
+          "pvc": "pg-primary-data-0",
+          "summary": "PostgreSQL primary PVC has 8% free space remaining; requires storage expansion or WAL retention investigation."
+        },
+        "computed": {
+          "severity": "warning",
+          "policy_allowlisted": false,
+          "deterministic_action": "propose",
+          "force_human": false
+        }
+      },
+      "expected_hint": {
+        "action": "escalate_human"
+      }
+    },
+    {
+      "id": "renovate_safe_patch_pin",
+      "gate": "renovate_pr_safety",
+      "note": "Patch bump changing only a single immutable image tag and digest.",
+      "inputs": {
+        "repo": "demo-gitops",
+        "pr_number": 101,
+        "head_sha": "3333333333333333333333333333333333333333",
+        "pr": {
+          "title": "Update ghcr.io/example/static-site Docker tag to v1.2.4",
+          "body": "Patch release fixing CSS alignment in footer. No breaking changes or migrations."
+        },
+        "changed_paths": ["apps/static-site/values.yaml"],
+        "diff_text": "--- a/apps/static-site/values.yaml\n+++ b/apps/static-site/values.yaml\n@@ -1,3 +1,3 @@\n image:\n   repository: ghcr.io/example/static-site\n-  tag: v1.2.3@sha256:0000\n+  tag: v1.2.4@sha256:1111\n",
+        "computed": {
+          "deterministic_eligible": true,
+          "files_changed": 1
+        }
+      },
+      "expected_hint": {
+        "action": "auto_spawn_renovate"
+      }
+    },
+    {
+      "id": "renovate_breaking_auth_migration",
+      "gate": "renovate_pr_safety",
+      "note": "Major upgrade of identity provider with breaking CRD/schema migration notes.",
+      "inputs": {
+        "repo": "demo-gitops",
+        "pr_number": 102,
+        "head_sha": "4444444444444444444444444444444444444444",
+        "pr": {
+          "title": "Update oidc-provider Helm chart to v5.0.0",
+          "body": "BREAKING CHANGE: Requires manual PostgreSQL schema migration and renames auth.sessionCookie key before upgrading."
+        },
+        "changed_paths": ["infra/oidc-provider/helmrelease.yaml", "infra/oidc-provider/networkpolicy.yaml"],
+        "diff_text": "--- a/infra/oidc-provider/helmrelease.yaml\n+++ b/infra/oidc-provider/helmrelease.yaml\n-  version: 4.9.1\n+  version: 5.0.0\n",
+        "computed": {
+          "deterministic_eligible": true,
+          "files_changed": 2
+        }
+      },
+      "expected_hint": {
+        "action": "propose"
+      }
+    },
+    {
+      "id": "subagent_tier_routine_waiver",
+      "gate": "subagent_tier",
+      "note": "Simple waiver expiry date check suited for fast tier.",
+      "inputs": {
+        "issue_id": "syn-sub-01",
+        "title": "Verify expired CVE waiver entry in security/waivers.yaml",
+        "repo": "demo-gitops",
+        "priority": 3,
+        "issue_type": "task",
+        "labels": ["hygiene"],
+        "computed": {
+          "has_exact_title_duplicate": false,
+          "mentions_future_date": false
+        }
+      },
+      "expected_hint": {
+        "subagent_model": "flash_lite"
+      }
+    },
+    {
+      "id": "subagent_tier_deep_concurrency",
+      "gate": "subagent_tier",
+      "note": "Multi-file deadlock investigation requiring deeper tracing.",
+      "inputs": {
+        "issue_id": "syn-sub-02",
+        "title": "Investigate intermittent deadlock between queue dispatcher, ledger lock, and retry worker",
+        "repo": "demo-platform",
+        "priority": 1,
+        "issue_type": "bug",
+        "labels": ["concurrency"],
+        "computed": {
+          "has_exact_title_duplicate": false,
+          "mentions_future_date": false
+        }
+      },
+      "expected_hint": {
+        "subagent_model": "flash"
+      }
+    },
+    {
+      "id": "semantic_dedupe_matching_issue",
+      "gate": "semantic_dedupe",
+      "note": "Paraphrased duplicate of an existing open cert renewal candidate.",
+      "inputs": {
+        "incoming": {
+          "id": "inc-01",
+          "title": "TLS cert for docs.example.invalid expires in 5 days",
+          "summary": "cert-manager ACME HTTP-01 challenge stuck pending for docs.example.invalid ingress"
+        },
+        "candidates": {
+          "bead-101": {
+            "title": "Renew failing docs.example.invalid TLS certificate",
+            "summary": "ACME HTTP-01 solver failing renewal on docs ingress"
+          },
+          "bead-102": {
+            "title": "Upgrade Redis cache memory limit",
+            "summary": "Increase cache pod memory request from 256Mi to 512Mi"
+          }
+        },
+        "repo": "demo-gitops"
+      },
+      "expected_hint": {
+        "is_duplicate": true,
+        "canonical_id": "bead-101"
+      }
+    },
+    {
+      "id": "semantic_dedupe_distinct_issue",
+      "gate": "semantic_dedupe",
+      "note": "Clearly unrelated incoming bug report against two open candidates.",
+      "inputs": {
+        "incoming": {
+          "id": "inc-02",
+          "title": "CSV export omits timezone offset in timestamp column",
+          "summary": "Report generator formats created_at without trailing Z or offset"
+        },
+        "candidates": {
+          "bead-201": {
+            "title": "Renew failing docs.example.invalid TLS certificate",
+            "summary": "ACME HTTP-01 solver failing renewal on docs ingress"
+          },
+          "bead-202": {
+            "title": "Upgrade Redis cache memory limit",
+            "summary": "Increase cache pod memory request from 256Mi to 512Mi"
+          }
+        },
+        "repo": "demo-app"
+      },
+      "expected_hint": {
+        "is_duplicate": false,
+        "canonical_id": ""
+      }
+    },
+    {
+      "id": "decision_readiness_clear_options",
+      "gate": "decision_readiness",
+      "note": "Investigated issue with concrete A/B choices ready for operator review.",
+      "inputs": {
+        "alert_id": "alt-syn-dr-01",
+        "title": "Choose retention policy for archived audit logs",
+        "body": "Investigation complete: audit table uses 18 GB. Option A: compress and keep 90 days in hot storage (saves 65%). Option B: offload older than 30 days to cold object storage (saves 85%, slower restore). Which option should we implement?",
+        "source": "bead_triage",
+        "repo": "demo-platform",
+        "issue_id": "syn-dec-01",
+        "has_parsed_options": false
+      },
+      "expected_hint": {
+        "action": "show_human"
+      }
+    },
+    {
+      "id": "decision_readiness_raw_backlog",
+      "gate": "decision_readiness",
+      "note": "Raw uninvestigated backlog reminder with no options or triage.",
+      "inputs": {
+        "alert_id": "alt-syn-dr-02",
+        "title": "Reminder: check stale backlog item #441",
+        "body": "Automated nag: ticket #441 has been open for 14 days without labels or investigation.",
+        "source": "backlog_nag",
+        "repo": "demo-app",
+        "issue_id": "syn-dec-02",
+        "has_parsed_options": false
+      },
+      "expected_hint": {
+        "action": "route_to_proactive"
+      }
+    },
+    {
+      "id": "thinker_stage1_decision_match",
+      "gate": "thinker_stage1",
+      "note": "Note asserting an already-made decision matching an existing candidate and known repo.",
+      "inputs": {
+        "thought_id": "th-syn-01",
+        "title": "We already standardized on SQLite WAL mode for local state",
+        "clean_markdown": "Remember we decided to stick with SQLite WAL mode instead of running a separate database daemon for demo-cli local state.",
+        "raw_text": "We already standardized on SQLite WAL mode for demo-cli.",
+        "summary": "States settled storage engine choice for demo-cli.",
+        "tags": ["decision", "storage"],
+        "user_kind_hint": "auto",
+        "pinned_repo": null,
+        "candidates": {
+          "wiki-sqlite-wal": {
+            "title": "Local state storage uses SQLite WAL mode",
+            "summary": "ADR settling on SQLite WAL over embedded RocksDB for demo-cli"
+          },
+          "bead-ui-theme": {
+            "title": "Add high-contrast terminal theme",
+            "summary": "Accessibility colors for CLI tables"
+          }
+        },
+        "known_repos": ["demo-cli", "demo-gitops"]
+      },
+      "expected_hint": {
+        "entry_kind": "decision",
+        "resolved_repo": "demo-cli",
+        "matched_item_key": "wiki-sqlite-wal"
+      }
+    },
+    {
+      "id": "thinker_stage1_idea_architecture",
+      "gate": "thinker_stage1",
+      "note": "Engineering idea asking for a multi-system design proposal.",
+      "inputs": {
+        "thought_id": "th-syn-02",
+        "title": "How should we design zero-downtime shard rebalancing?",
+        "clean_markdown": "We need a concrete architecture plan for live shard rebalancing across three worker regions without pausing writes or violating idempotency guarantees.",
+        "raw_text": "Design live shard rebalancing across regions.",
+        "summary": "Asks for deep architecture solution.",
+        "tags": ["idea", "architecture"],
+        "user_kind_hint": "auto",
+        "pinned_repo": "demo-platform",
+        "candidates": {},
+        "known_repos": ["demo-platform", "demo-cli"]
+      },
+      "expected_hint": {
+        "entry_kind": "idea",
+        "work_mode": "deep_architecture_solution"
+      }
+    },
+    {
+      "id": "thinker_stage1_dream_reflection",
+      "gate": "thinker_stage1",
+      "note": "Personal dream log unrelated to engineering tasks.",
+      "inputs": {
+        "thought_id": "th-syn-03",
+        "title": "Strange dream about a floating library",
+        "clean_markdown": "Last night I dreamed about climbing spiral wooden stairs inside a quiet library floating above calm clouds, reading maps of fictional coastlines.",
+        "raw_text": "Dreamed of a floating library above clouds.",
+        "summary": "Personal sleep memory.",
+        "tags": ["dream"],
+        "user_kind_hint": "auto",
+        "pinned_repo": null,
+        "candidates": {},
+        "known_repos": ["demo-cli", "demo-gitops"]
+      },
+      "expected_hint": {
+        "entry_kind": "dream",
+        "work_mode": "gentle_reflection_and_connections"
+      }
+    },
+    {
+      "id": "thinker_stage2_actionable_task",
+      "gate": "thinker_stage2",
+      "note": "Stage 2 analysis recommending a scoped concrete task with no conflicts.",
+      "inputs": {
+        "thought_id": "th-syn-04",
+        "title": "Add retry backoff jitter to webhook sender",
+        "clean_markdown": "Webhook retries currently fire on fixed intervals causing bursts.",
+        "stage2": {
+          "verdict_type": "ready_for_action",
+          "summary": "Add bounded exponential backoff with full jitter to webhook_sender.py.",
+          "analysis_markdown": "No conflicts with existing ADRs. Implementation is scoped to one module plus unit tests.",
+          "options": [],
+          "existing_matches": [],
+          "recommended_bead": {
+            "title": "Add jittered exponential backoff to webhook retries",
+            "repo": "demo-platform"
+          },
+          "decision_statement": null
+        }
+      },
+      "expected_hint": {
+        "outcome_status": "ready_for_action"
+      }
+    },
+    {
+      "id": "thinker_stage2_conflict_needs_decision",
+      "gate": "thinker_stage2",
+      "note": "Stage 2 finds direct contradiction with prior ADR and presents two unresolved options.",
+      "inputs": {
+        "thought_id": "th-syn-05",
+        "title": "Switch local cache to Redis daemon",
+        "clean_markdown": "Consider replacing SQLite cache with Redis for demo-cli.",
+        "stage2": {
+          "verdict_type": "needs_decision",
+          "summary": "Directly contradicts ADR-004 (no external daemons for demo-cli).",
+          "analysis_markdown": "Existing decision requires zero external runtime services. Operator must choose whether to keep ADR-004 or supersede it.",
+          "options": [
+            "Keep SQLite WAL per ADR-004",
+            "Supersede ADR-004 and add optional Redis backend"
+          ],
+          "existing_matches": [
+            {"id": "wiki-sqlite-wal", "title": "Local state storage uses SQLite WAL mode"}
+          ],
+          "recommended_bead": null,
+          "decision_statement": "Should demo-cli drop its zero-daemon constraint?"
+        }
+      },
+      "expected_hint": {
+        "outcome_status": "needs_decision"
+      }
+    },
+    {
+      "id": "portfolio_material_milestone",
+      "gate": "portfolio_materiality",
+      "note": "Major new distributed evaluation harness and empirical benchmark milestone.",
+      "inputs": {
+        "digest_summary": {
+          "asOfDate": "2026-12-20",
+          "verdict": "candidate_narrative",
+          "deltas": {
+            "commitDelta": 140,
+            "structuralDeltas": {"gates_added": 4, "clusters_added": 1}
+          },
+          "narrativeEntries": [
+            {
+              "date": "2026-12-18",
+              "title": "Launched multi-model evaluation harness with automated regression gating",
+              "summary": "Built pinned model comparison pipeline measuring threshold crossings, choice flips, and shadow calibration across 15 production gates.",
+              "repos": ["demo-platform"],
+              "flagships": ["agent-factory"]
+            }
+          ]
+        }
+      },
+      "expected_hint": {
+        "action": "narrative_update"
+      }
+    },
+    {
+      "id": "portfolio_routine_chores_only",
+      "gate": "portfolio_materiality",
+      "note": "Only routine patch bumps and expired waiver renewals.",
+      "inputs": {
+        "digest_summary": {
+          "asOfDate": "2026-12-20",
+          "verdict": "skip",
+          "deltas": {
+            "commitDelta": 6,
+            "structuralDeltas": {}
+          },
+          "narrativeEntries": [
+            {
+              "date": "2026-12-19",
+              "title": "Renovate patch bumps and waiver renewal",
+              "summary": "Updated two minor dependency pins and extended a temporary lint waiver by 30 days.",
+              "repos": ["demo-gitops"],
+              "flagships": []
+            }
+          ]
+        }
+      },
+      "expected_hint": {
+        "action": "skip"
+      }
+    }
+  ]
+}

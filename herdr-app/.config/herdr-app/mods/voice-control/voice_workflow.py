@@ -744,7 +744,7 @@ def evaluate_step_with_jev(
     confirm_destructive: bool = True,
     jev_enabled: bool = True,
     api_key: Optional[str] = None,
-    model: str = "jev-1.13.0",
+    model: str | None = None,
     intent_gate: float = 0.70,
     destructive_gate: float = 0.85,
     jev_client: Any = None,
@@ -778,7 +778,7 @@ def evaluate_step_with_jev(
             try:
                 client = jev_client or jg.Jev(
                     resolved_key,
-                    model=model or jg.DEFAULT_MODEL,
+                    model=voice_router.resolve_jev_model(model),
                     post=voice_router._jev_post_adapter,
                     breaker=jg.shared_breaker("voice-control-jev"),
                 )
@@ -1282,7 +1282,7 @@ def run_workflow_loop(
     step_timeout = float(cfg.get("workflow_step_timeout_sec", DEFAULT_STEP_TIMEOUT_SEC))
     confirm_destructive = bool(cfg.get("confirm_destructive", True))
     jev_enabled = bool(cfg.get("jev_enabled", True))
-    jev_model = str(cfg.get("jev_model") or "jev-1.13.0")
+    jev_model = voice_router.resolve_jev_model(cfg.get("jev_model"))
     intent_gate = float(cfg.get("jev_intent_gate", 0.70))
     destructive_gate = float(cfg.get("jev_destructive_gate", 0.85))
 

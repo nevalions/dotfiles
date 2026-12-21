@@ -15,6 +15,7 @@ import math
 import os
 import stat
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -27,6 +28,7 @@ SCHEMA_VERSION = 1
 DEFAULT_STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "factory"
 DEFAULT_CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "factory"
 DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "gates.json"
+DEFAULT_JEV_CONFIG_PATH = DEFAULT_CONFIG_DIR / "jev.json"
 DEFAULT_ENV_PATH = DEFAULT_CONFIG_DIR / ".env"
 DEFAULT_CALIBRATION_LOG = DEFAULT_STATE_DIR / "jev-calibration.jsonl"
 DEFAULT_SHADOW_COOLDOWN_SECONDS: float = 300.0
@@ -192,6 +194,103 @@ def save_gate_modes(modes: Mapping[str, bool], config_path: Path | None = None) 
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+    return path
+
+
+def resolve_jev_config_path(config_path: Path | None = None) -> Path:
+    """Resolve `jev.json` path from explicit arg, `FACTORY_JEV_CONFIG`, or default."""
+    if config_path is not None:
+        return Path(config_path).expanduser()
+    env_path = os.environ.get("FACTORY_JEV_CONFIG", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return DEFAULT_JEV_CONFIG_PATH
+
+
+def validate_pinned_jev_model(model: str, *, allow_empty: bool = False) -> str:
+    """Validate that a Jev model id is pinned (non-alias, no whitespace)."""
+    if not isinstance(model, str):
+        raise ValueError("Jev model id must be a string")
+    cleaned = model.strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise ValueError("Jev model id must not be empty")
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"Jev model id must not contain whitespace: {cleaned!r}")
+    if cleaned.lower().endswith("latest"):
+        raise ValueError("pin an exact Jev model id, never a *latest alias")
+    return cleaned
+
+
+def load_jev_config(config_path: Path | None = None) -> dict[str, Any]:
+    """Load pinned Jev model configuration from `jev.json` with env overrides."""
+    cfg: dict[str, Any] = {
+        "model": "",
+        "candidate_model": "",
+        "shadow_candidate_on_active": False,
+    }
+    path = resolve_jev_config_path(config_path)
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            if isinstance(data.get("model"), str):
+                cfg["model"] = data["model"]
+            if isinstance(data.get("candidate_model"), str):
+                cfg["candidate_model"] = data["candidate_model"]
+            if isinstance(data.get("shadow_candidate_on_active"), bool):
+                cfg["shadow_candidate_on_active"] = data["shadow_candidate_on_active"]
+
+    if "FACTORY_JEV_MODEL" in os.environ:
+        env_model = os.environ["FACTORY_JEV_MODEL"].strip()
+        if env_model:
+            cfg["model"] = env_model
+    if "FACTORY_JEV_CANDIDATE_MODEL" in os.environ:
+        cfg["candidate_model"] = os.environ["FACTORY_JEV_CANDIDATE_MODEL"].strip()
+    if "FACTORY_JEV_SHADOW_ON_ACTIVE" in os.environ:
+        env_shadow = os.environ["FACTORY_JEV_SHADOW_ON_ACTIVE"].strip().lower()
+        if env_shadow in ("1", "true", "yes", "on"):
+            cfg["shadow_candidate_on_active"] = True
+        elif env_shadow in ("0", "false", "no", "off"):
+            cfg["shadow_candidate_on_active"] = False
+
+    cfg["model"] = validate_pinned_jev_model(cfg["model"], allow_empty=True)
+    cfg["candidate_model"] = validate_pinned_jev_model(cfg["candidate_model"], allow_empty=True)
+    return cfg
+
+
+def save_jev_config(cfg: dict[str, Any], config_path: Path | None = None) -> Path:
+    """Atomically persist validated pinned Jev model configuration to `jev.json`."""
+    path = resolve_jev_config_path(config_path)
+    raw_model = cfg.get("model", "")
+    raw_candidate = cfg.get("candidate_model", "")
+    payload = {
+        "model": validate_pinned_jev_model("" if raw_model is None else raw_model, allow_empty=True),
+        "candidate_model": validate_pinned_jev_model(
+            "" if raw_candidate is None else raw_candidate,
+            allow_empty=True,
+        ),
+        "shadow_candidate_on_active": bool(cfg.get("shadow_candidate_on_active", False)),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -736,6 +835,10 @@ class FactoryJevRouter:
         calibration_log: Path | None = None,
         env_path: Path | None = None,
         model: str | None = None,
+        jev_config_path: Path | None = None,
+        candidate_model: str | None = None,
+        candidate_jev_client: Any | None = None,
+        shadow_candidate_on_active: bool | None = None,
         shadow_cooldown_seconds: float | None = None,
         shadow_cache_max_entries: int = DEFAULT_SHADOW_CACHE_MAX_ENTRIES,
         clock: Callable[[], float] | None = None,
@@ -749,20 +852,162 @@ class FactoryJevRouter:
         self._shadow_cache_max_entries = max(0, int(shadow_cache_max_entries))
         self._clock: Callable[[], float] = clock or time.monotonic
         self._shadow_cache_lock = threading.RLock()
-        self._shadow_cache: OrderedDict[tuple[str, str], _ShadowCacheEntry] = OrderedDict()
+        self._shadow_cache: OrderedDict[tuple[str, str, str], _ShadowCacheEntry] = OrderedDict()
         self._shadow_cache_hits = 0
         self._shadow_cache_misses = 0
         self._shadow_cache_evictions = 0
+        self._thread_local = threading.local()
+
+        jev_cfg = load_jev_config(config_path=jev_config_path)
+        if model is not None and model != "":
+            effective_model = validate_pinned_jev_model(model, allow_empty=False)
+        else:
+            effective_model = validate_pinned_jev_model(
+                jev_cfg["model"] or self.jg.DEFAULT_MODEL,
+                allow_empty=False,
+            )
+
+        api_key = ""
         if jev_client is not None:
             self.jev = jev_client
+            self.model = str(getattr(jev_client, "model", "") or effective_model)
         else:
             api_key = load_typesafe_api_key(env_path=env_path)
             self.jev = self.jg.Jev(
                 api_key,
-                model=model or self.jg.DEFAULT_MODEL,
+                model=effective_model,
                 breaker=self.jg.shared_breaker("factory-jev"),
                 sink=self.sink,
             )
+            self.model = effective_model
+
+        if candidate_model is not None:
+            effective_candidate_model = validate_pinned_jev_model(candidate_model, allow_empty=True)
+        elif jev_client is None and candidate_jev_client is None:
+            effective_candidate_model = validate_pinned_jev_model(jev_cfg["candidate_model"], allow_empty=True)
+        else:
+            effective_candidate_model = ""
+
+        self.shadow_candidate_on_active = (
+            bool(shadow_candidate_on_active)
+            if shadow_candidate_on_active is not None
+            else bool(jev_cfg.get("shadow_candidate_on_active", False))
+        )
+
+        if candidate_jev_client is not None:
+            self.candidate_jev = candidate_jev_client
+            self.candidate_model = str(getattr(candidate_jev_client, "model", "") or effective_candidate_model)
+        elif effective_candidate_model and effective_candidate_model != self.model and jev_client is None:
+            self.candidate_jev = self.jg.Jev(
+                api_key,
+                model=effective_candidate_model,
+                breaker=self.jg.shared_breaker(f"factory-jev:{effective_candidate_model}"),
+                sink=self.sink,
+            )
+            self.candidate_model = effective_candidate_model
+        else:
+            self.candidate_jev = None
+            self.candidate_model = ""
+
+    def _active_jev(self) -> Any:
+        override = getattr(self._thread_local, "jev_override", None)
+        return override if override is not None else self.jev
+
+    def _cache_get(self, cache_key: tuple[str, str, str], ttl: float) -> _ShadowCacheEntry | None:
+        if ttl <= 0.0 or self._shadow_cache_max_entries <= 0:
+            return None
+        now = self._clock()
+        with self._shadow_cache_lock:
+            cached_entry = self._shadow_cache.get(cache_key)
+            if cached_entry is None:
+                return None
+            if now < cached_entry.expires_at:
+                self._shadow_cache.move_to_end(cache_key)
+                self._shadow_cache_hits += 1
+                return cached_entry
+            del self._shadow_cache[cache_key]
+            return None
+
+    def _cache_put(self, cache_key: tuple[str, str, str], entry: _ShadowCacheEntry, now_after: float) -> None:
+        with self._shadow_cache_lock:
+            self._shadow_cache[cache_key] = entry
+            self._shadow_cache.move_to_end(cache_key)
+            if len(self._shadow_cache) > self._shadow_cache_max_entries:
+                expired_keys = [k for k, v in self._shadow_cache.items() if now_after >= v.expires_at]
+                for ek in expired_keys:
+                    self._shadow_cache.pop(ek, None)
+                while len(self._shadow_cache) > self._shadow_cache_max_entries:
+                    self._shadow_cache.popitem(last=False)
+                    self._shadow_cache_evictions += 1
+
+    def _run_model_shadow(
+        self,
+        *,
+        gate_name: str,
+        incumbent_result: dict[str, Any],
+        candidate_fn: Callable[[], tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]],
+        context: Mapping[str, Any],
+        fingerprint_payload: Any | None,
+    ) -> None:
+        try:
+            shadow_jev = self.candidate_jev
+            if shadow_jev is None:
+                return
+            shadow_model = self.candidate_model or str(getattr(shadow_jev, "model", "") or "")
+            ttl = self._shadow_cooldown_seconds()
+            fingerprint = shadow_input_fingerprint(
+                gate_name,
+                fingerprint_payload if fingerprint_payload is not None else dict(context),
+            )
+            cache_key = (gate_name, fingerprint, shadow_model)
+            if self._cache_get(cache_key, ttl) is not None:
+                return
+
+            with self._shadow_cache_lock:
+                self._shadow_cache_misses += 1
+
+            captured: dict[str, Any] = {"candidate": {}, "unsure": (), "probs": {}, "ok": False}
+
+            def _cand_model() -> dict[str, Any]:
+                prev_override = getattr(self._thread_local, "jev_override", None)
+                self._thread_local.jev_override = shadow_jev
+                try:
+                    cand, unsure, probs = candidate_fn()
+                finally:
+                    self._thread_local.jev_override = prev_override
+                captured["candidate"] = cand
+                captured["unsure"] = unsure
+                captured["probs"] = probs
+                captured["ok"] = True
+                return cand
+
+            shadow_context = dict(context)
+            if "ts" not in shadow_context:
+                shadow_context["ts"] = time.time()
+            shadow_context["input_fingerprint"] = fingerprint
+            shadow_context["model"] = shadow_model
+            shadow_context["baseline_model"] = self.model
+
+            inc_snapshot = copy.deepcopy(incumbent_result)
+            self.jg.shadow(
+                lambda: inc_snapshot,
+                _cand_model,
+                sink=self.sink,
+                key=f"factory.{gate_name}.model_shadow",
+                context=shadow_context,
+                compare=lambda inc, cand: shadow_decisions_agree(gate_name, inc, cand),
+            )
+            if ttl > 0.0 and self._shadow_cache_max_entries > 0 and captured["ok"]:
+                now_after = self._clock()
+                entry = _ShadowCacheEntry(
+                    expires_at=now_after + ttl,
+                    candidate=copy.deepcopy(captured["candidate"]),
+                    unsure_keys=tuple(captured["unsure"]),
+                    probabilities=dict(captured["probs"]),
+                )
+                self._cache_put(cache_key, entry, now_after)
+        except Exception:
+            pass
 
     def _shadow_cooldown_seconds(self) -> float:
         if self._shadow_cooldown_override is not None:
@@ -786,7 +1031,7 @@ class FactoryJevRouter:
         rendered = json.dumps(state_obj, ensure_ascii=False, sort_keys=True)
         budget = max(1024, self.jg.STATE_TOKEN_LIMIT - self.jg.QUESTION_RESERVE_TOKENS)
         trimmed = self.jg.trim(rendered, budget_tokens=budget)
-        return self.jev.ask(trimmed, questions, schema_version=SCHEMA_VERSION, context=dict(context))
+        return self._active_jev().ask(trimmed, questions, schema_version=SCHEMA_VERSION, context=dict(context))
 
     def _extract_meta(self, verdict: Any, keys: tuple[str, ...], gate_threshold: float) -> tuple[tuple[str, ...], dict[str, float | None]]:
         unsure: list[str] = []
@@ -814,6 +1059,18 @@ class FactoryJevRouter:
         is_active = bool(active_override) if active_override is not None else bool(self.active_gates.get(gate_name, False))
         if is_active:
             candidate, unsure, probs = candidate_fn()
+            if (
+                active_override is None
+                and self.candidate_jev is not None
+                and self.shadow_candidate_on_active
+            ):
+                self._run_model_shadow(
+                    gate_name=gate_name,
+                    incumbent_result=candidate,
+                    candidate_fn=candidate_fn,
+                    context=context,
+                    fingerprint_payload=fingerprint_payload,
+                )
             return GateResult(
                 gate=gate_name,
                 active=True,
@@ -824,37 +1081,33 @@ class FactoryJevRouter:
                 cached=False,
             )
 
+        shadow_jev = self.candidate_jev if self.candidate_jev is not None else None
+        shadow_model = (
+            self.candidate_model or str(getattr(shadow_jev, "model", "") or "")
+            if shadow_jev is not None
+            else self.model
+        )
         ttl = self._shadow_cooldown_seconds()
         fingerprint = shadow_input_fingerprint(
             gate_name,
             fingerprint_payload if fingerprint_payload is not None else dict(context),
         )
-        cache_key = (gate_name, fingerprint)
-        if ttl > 0.0 and self._shadow_cache_max_entries > 0:
-            now = self._clock()
-            with self._shadow_cache_lock:
-                cached_entry = self._shadow_cache.get(cache_key)
-                if cached_entry is not None:
-                    if now < cached_entry.expires_at:
-                        self._shadow_cache.move_to_end(cache_key)
-                        self._shadow_cache_hits += 1
-                    else:
-                        del self._shadow_cache[cache_key]
-                        cached_entry = None
-            if cached_entry is not None:
-                decision = incumbent_fn()
-                cand_copy = copy.deepcopy(cached_entry.candidate)
-                if isinstance(cand_copy.get("jev_record"), dict):
-                    cand_copy["jev_record"]["cached"] = True
-                return GateResult(
-                    gate=gate_name,
-                    active=False,
-                    decision=decision,
-                    candidate=cand_copy,
-                    unsure_keys=cached_entry.unsure_keys,
-                    probabilities=dict(cached_entry.probabilities),
-                    cached=True,
-                )
+        cache_key = (gate_name, fingerprint, shadow_model)
+        cached_entry = self._cache_get(cache_key, ttl)
+        if cached_entry is not None:
+            decision = incumbent_fn()
+            cand_copy = copy.deepcopy(cached_entry.candidate)
+            if isinstance(cand_copy.get("jev_record"), dict):
+                cand_copy["jev_record"]["cached"] = True
+            return GateResult(
+                gate=gate_name,
+                active=False,
+                decision=decision,
+                candidate=cand_copy,
+                unsure_keys=cached_entry.unsure_keys,
+                probabilities=dict(cached_entry.probabilities),
+                cached=True,
+            )
 
         with self._shadow_cache_lock:
             self._shadow_cache_misses += 1
@@ -862,7 +1115,13 @@ class FactoryJevRouter:
         captured: dict[str, Any] = {"candidate": {}, "unsure": (), "probs": {}, "ok": False}
 
         def _cand() -> dict[str, Any]:
-            cand, unsure, probs = candidate_fn()
+            prev_override = getattr(self._thread_local, "jev_override", None)
+            if shadow_jev is not None:
+                self._thread_local.jev_override = shadow_jev
+            try:
+                cand, unsure, probs = candidate_fn()
+            finally:
+                self._thread_local.jev_override = prev_override
             captured["candidate"] = cand
             captured["unsure"] = unsure
             captured["probs"] = probs
@@ -873,6 +1132,7 @@ class FactoryJevRouter:
         if "ts" not in shadow_context:
             shadow_context["ts"] = time.time()
         shadow_context["input_fingerprint"] = fingerprint
+        shadow_context["model"] = shadow_model
 
         decision = self.jg.shadow(
             incumbent_fn,
@@ -890,16 +1150,7 @@ class FactoryJevRouter:
                 unsure_keys=tuple(captured["unsure"]),
                 probabilities=dict(captured["probs"]),
             )
-            with self._shadow_cache_lock:
-                self._shadow_cache[cache_key] = entry
-                self._shadow_cache.move_to_end(cache_key)
-                if len(self._shadow_cache) > self._shadow_cache_max_entries:
-                    expired_keys = [k for k, v in self._shadow_cache.items() if now_after >= v.expires_at]
-                    for ek in expired_keys:
-                        self._shadow_cache.pop(ek, None)
-                    while len(self._shadow_cache) > self._shadow_cache_max_entries:
-                        self._shadow_cache.popitem(last=False)
-                        self._shadow_cache_evictions += 1
+            self._cache_put(cache_key, entry, now_after)
 
         return GateResult(
             gate=gate_name,
@@ -1762,7 +2013,6 @@ class FactoryJevRouter:
         repo_list = [str(r).strip() for r in known_repos if str(r).strip()]
         repo_set = set(repo_list)
         threshold = THINKER_GATE_THRESHOLD
-        model_name = str(getattr(self.jev, "model", None) or self.jg.DEFAULT_MODEL)
 
         def _fallback_entry_kind() -> str:
             return hint if hint in THINKER_ENTRY_KINDS else "thought"
@@ -1778,6 +2028,7 @@ class FactoryJevRouter:
             return {**decisions, "jev_record": None}
 
         def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            model_name = str(getattr(self._active_jev(), "model", None) or self.jg.DEFAULT_MODEL)
             cand_criteria = {
                 cid: (
                     f"{str(info.get('title') or cid)[:140]}"
@@ -1916,13 +2167,13 @@ class FactoryJevRouter:
         raw_verdict = str(stage2.get("verdict_type") or "").strip()
         fallback_outcome = raw_verdict if raw_verdict in THINKER_STAGE2_VERDICTS else "organized_insight"
         threshold = THINKER_GATE_THRESHOLD
-        model_name = str(getattr(self.jev, "model", None) or self.jg.DEFAULT_MODEL)
 
         def _incumbent() -> dict[str, Any]:
             decisions = {"outcome_status": fallback_outcome, "used_fallback": True}
             return {**decisions, "jev_record": None}
 
         def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            model_name = str(getattr(self._active_jev(), "model", None) or self.jg.DEFAULT_MODEL)
             qs = _questions_thinker_stage2(self.jg)
             state = {
                 "entry": {
