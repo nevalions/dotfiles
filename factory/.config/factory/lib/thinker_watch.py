@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import tempfile
@@ -640,16 +641,17 @@ class ThinkerWatchConfig:
     base_url: str = DEFAULT_THINKER_BASE_URL
     worker_id: str = ""
     poll_interval_s: float = 60.0
-    lease_seconds: int = 300
+    lease_seconds: int = 480
     max_organize: int = 5
     max_analyze: int = 3
     max_bead_actions: int = 5
     retry_delay_seconds: int = 60
+    max_stage2_retries: int = 5
     use_flash: bool = True
     use_jev: bool = True
     stage1_agy_model: str = MODEL_BRAIN_FAST
     stage1_timeout_s: float = 90.0
-    stage2_timeout_s: float = 180.0
+    stage2_timeout_s: float = 300.0
     auto_spawn_label: str = "auto-factory"
     sync_dolt: bool = True
     wiki_dir: str = ""
@@ -671,6 +673,7 @@ class ThinkerWatchConfig:
             "max_analyze": int(self.max_analyze),
             "max_bead_actions": int(self.max_bead_actions),
             "retry_delay_seconds": int(self.retry_delay_seconds),
+            "max_stage2_retries": int(self.max_stage2_retries),
             "use_flash": bool(self.use_flash),
             "use_jev": bool(self.use_jev),
             "stage1_agy_model": str(self.stage1_agy_model or MODEL_BRAIN_FAST),
@@ -722,16 +725,17 @@ def load_thinker_watch_config(
         base_url=base_url,
         worker_id=str(raw.get("worker_id") or "").strip()[:128],
         poll_interval_s=_clamp_float(raw.get("poll_interval_s"), 60.0, 5.0),
-        lease_seconds=_clamp_int(raw.get("lease_seconds"), 300, 30, 3600),
+        lease_seconds=_clamp_int(raw.get("lease_seconds"), 480, 30, 3600),
         max_organize=_clamp_int(raw.get("max_organize"), 5, 0, 50),
         max_analyze=_clamp_int(raw.get("max_analyze"), 3, 0, 50),
         max_bead_actions=_clamp_int(raw.get("max_bead_actions"), 5, 0, 50),
         retry_delay_seconds=_clamp_int(raw.get("retry_delay_seconds"), 60, 5, 86400),
+        max_stage2_retries=_clamp_int(raw.get("max_stage2_retries"), 5, 1, 20),
         use_flash=bool(raw.get("use_flash", True)),
         use_jev=bool(raw.get("use_jev", True)),
         stage1_agy_model=stage1_model,
         stage1_timeout_s=_clamp_float(raw.get("stage1_timeout_s"), 90.0, 10.0, 600.0),
-        stage2_timeout_s=_clamp_float(raw.get("stage2_timeout_s"), 180.0, 10.0, 900.0),
+        stage2_timeout_s=_clamp_float(raw.get("stage2_timeout_s"), 300.0, 10.0, 900.0),
         auto_spawn_label=auto_label,
         sync_dolt=bool(raw.get("sync_dolt", True)),
         wiki_dir=str(raw.get("wiki_dir") or "").strip(),
@@ -1255,7 +1259,7 @@ def _build_stage1_settings() -> str:
     return json.dumps(
         {
             "permissions": {
-                "deny": ["write_file(*)", "command(*)"],
+                "deny": ["write_file(*)", "command(*)", "mcp(*)"],
                 "allow": [],
             }
         },
@@ -1288,13 +1292,60 @@ def _build_stage2_settings(
             pass
     doc: dict[str, Any] = {
         "permissions": {
-            "deny": ["write_file(*)", "command(*)"],
+            "deny": ["write_file(*)", "command(*)", "mcp(*)"],
             "allow": allow,
         }
     }
     if trusted:
         doc["trustedWorkspaces"] = trusted
     return json.dumps(doc, ensure_ascii=False, sort_keys=True)
+
+
+def _prepare_isolated_agy_home(iso_home: Path, *, real_home: Path | None = None) -> None:
+    """Create an isolated HOME containing only auth/state (~/.gemini/antigravity-cli).
+
+    Omitting ~/.gemini/config prevents global user rules/plugins (e.g., mandatory
+    subagent delegation or Honcho MCP recall) from hijacking headless Stage 1/2 runs.
+    """
+    base_home = Path.home() if real_home is None else real_home
+    real_agy_cli = base_home / ".gemini" / "antigravity-cli"
+    if not real_agy_cli.is_dir():
+        return
+    iso_gemini = iso_home / ".gemini"
+    iso_gemini.mkdir(parents=True, exist_ok=True)
+    iso_agy_cli = iso_gemini / "antigravity-cli"
+    if not iso_agy_cli.exists():
+        try:
+            if os.path.realpath(iso_home) != os.path.realpath(base_home):
+                os.symlink(real_agy_cli, iso_agy_cli)
+        except OSError:
+            pass
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.communicate(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.communicate(timeout=2.0)
+    except Exception:
+        pass
 
 
 def _default_agy_runner(
@@ -1320,24 +1371,31 @@ def _default_agy_runner(
     ]
     env = _cleanup_audit_env(env_path=env_path)
     env.pop(ENV_TOKEN, None)
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd) if cwd is not None else None,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-        return int(proc.returncode), str(proc.stdout or ""), str(proc.stderr or "")
-    except subprocess.TimeoutExpired:
-        return 124, "", f"agy timed out after {timeout_s}s"
-    except FileNotFoundError as exc:
-        return 127, "", f"agy executable not found: {exc}"
-    except OSError as exc:
-        return 126, "", f"agy failed to start: {exc}"
+    with tempfile.TemporaryDirectory(prefix="factory-thinker-agy-home-") as iso_home_str:
+        iso_home = Path(iso_home_str)
+        _prepare_isolated_agy_home(iso_home)
+        env["HOME"] = str(iso_home)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd) if cwd is not None else None,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except FileNotFoundError as exc:
+            return 127, "", f"agy executable not found: {exc}"
+        except OSError as exc:
+            return 126, "", f"agy failed to start: {exc}"
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+            return int(proc.returncode or 0), str(stdout or ""), str(stderr or "")
+        except subprocess.TimeoutExpired:
+            _terminate_process_group(proc)
+            return 124, "", f"agy timed out after {timeout_s}s"
 
 
 def _coerce_stage1(parsed: Mapping[str, Any], *, model_used: str) -> dict[str, Any] | None:
@@ -1517,7 +1575,12 @@ def _stage2_prompt(
         },
     }
     return (
-        "Read-only analysis task. Do NOT edit files or run shell commands. Never read any `RO/` directory. "
+        "Read-only analysis task (single-agent headless mode). Do NOT edit files, run shell commands, "
+        "spawn subagents, or call MCP tools. Never read any `RO/` directory. "
+        "Stay within a tight read budget: use at most 4 targeted `read_file` calls on the most relevant "
+        "candidate wiki pages or repo files (never read `RW/index.md` or multi-thousand-line files "
+        "end-to-end; use narrow line ranges if inspecting large files), then synthesize and output "
+        "your JSON response promptly. "
         "Analyze the Thinker entry according to `work_mode` in the author's original language (RU/EN/mixed). "
         "Cite matching wiki paths, open bead IDs, prior decisions, or repo files accurately in `existing_matches`. "
         "Respond ONLY with a single JSON object containing keys: "
@@ -1897,13 +1960,22 @@ class ThinkerWatcher:
         raw_tier = str(thought.get("stage2_model_tier") or MODEL_BRAIN_STANDARD).strip()
         model_tier = raw_tier if raw_tier in VALID_STAGE2_MODEL_TIERS else MODEL_BRAIN_STANDARD
 
+        prev_item = self.ledger.get_thinker_watch_item(item_key)
+        prior_retries = _clamp_int(thought.get("retry_count"), 0, 0, 100)
+        prior_error = str(
+            thought.get("last_error") or (prev_item.last_error if prev_item is not None else "") or ""
+        )
+        effective_model = model_tier
+        if effective_model != MODEL_BRAIN_FAST and prior_retries >= 1 and "agy_rc_124" in prior_error:
+            effective_model = MODEL_BRAIN_FAST
+
         self.ledger.upsert_thinker_watch_item(
             item_key,
             item_type="thought",
             thought_id=thought_id,
             stage="analyzing",
             status="in_progress",
-            stage2_model_tier=model_tier,
+            stage2_model_tier=effective_model,
             increment_attempts=True,
             now=now,
         )
@@ -1943,7 +2015,7 @@ class ThinkerWatcher:
 
         rc, stdout, stderr = self._run_agy(
             prompt,
-            model=model_tier,
+            model=effective_model,
             settings_json=settings_json,
             timeout_s=cfg.stage2_timeout_s,
             cwd=resolved_repo_path,
@@ -1953,10 +2025,12 @@ class ThinkerWatcher:
         self._record_agy_token_usage(
             scope="stage2_analyze",
             role="thinker_stage2",
-            model=resp_model or model_tier,
+            model=resp_model or effective_model,
             thought_id=thought_id,
             parsed_stream=parsed_stream,
         )
+        next_retryable = (prior_retries + 1) < cfg.max_stage2_retries
+        next_retry_delay = min(cfg.retry_delay_seconds * (2 ** min(prior_retries, 4)), 1800)
         if rc != 0:
             err = f"agy_rc_{rc}:{stderr.strip()[:400]}"
             client.report_fail(
@@ -1964,8 +2038,8 @@ class ThinkerWatcher:
                 worker_id=worker_id,
                 stage="analyzing",
                 error=err,
-                retryable=True,
-                retry_delay_seconds=cfg.retry_delay_seconds,
+                retryable=next_retryable,
+                retry_delay_seconds=next_retry_delay,
             )
             self.ledger.mark_thinker_watch_failed(
                 item_key,
@@ -1978,7 +2052,7 @@ class ThinkerWatcher:
 
         text = str(parsed_stream["text"])
         parsed = _extract_json_object(text)
-        stage2 = _coerce_stage2(parsed, model_used=resp_model or model_tier) if parsed is not None else None
+        stage2 = _coerce_stage2(parsed, model_used=resp_model or effective_model) if parsed is not None else None
         if stage2 is None:
             err = "stage2_invalid_json"
             client.report_fail(
@@ -1986,8 +2060,8 @@ class ThinkerWatcher:
                 worker_id=worker_id,
                 stage="analyzing",
                 error=err,
-                retryable=True,
-                retry_delay_seconds=cfg.retry_delay_seconds,
+                retryable=next_retryable,
+                retry_delay_seconds=next_retry_delay,
             )
             self.ledger.mark_thinker_watch_failed(
                 item_key,

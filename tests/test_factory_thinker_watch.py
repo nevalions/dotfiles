@@ -45,8 +45,13 @@ from lib.thinker_watch import (
     ThinkerWatchConfig,
     ThinkerWatcher,
     VALID_BEAD_IMPL_STATUSES,
+    _build_stage1_settings,
+    _build_stage2_settings,
+    _default_agy_runner,
     _format_utc_iso,
     _parse_utc_iso_ts,
+    _prepare_isolated_agy_home,
+    _stage2_prompt,
     gather_local_candidates,
     load_thinker_factory_token,
     load_thinker_watch_config,
@@ -2343,6 +2348,138 @@ class TestThinkerProgressSyncAndHardening(unittest.TestCase):
         self.assertEqual(res["bead_actions"][0]["reason_code"], "repo_missing_beads")
         self.assertTrue(res["bead_actions"][0]["manual_override"])
         self.assertFalse(progress_hit[0])
+
+
+class TestThinkerStage2TimeoutHardening(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.ledger = FactoryLedger(db_path=self.root / "state.db")
+
+    def test_defaults_settings_mcp_deny_and_bounded_prompt(self) -> None:
+        cfg = load_thinker_watch_config(self.root / "missing.json", env={})
+        self.assertEqual(cfg.stage2_timeout_s, 300.0)
+        self.assertEqual(cfg.lease_seconds, 480)
+        self.assertEqual(cfg.max_stage2_retries, 5)
+
+        s1 = json.loads(_build_stage1_settings())
+        self.assertIn("mcp(*)", s1["permissions"]["deny"])
+        s2 = json.loads(_build_stage2_settings(wiki_dir=None, resolved_repo_path=None))
+        self.assertIn("mcp(*)", s2["permissions"]["deny"])
+
+        prompt = _stage2_prompt(
+            {"id": "th_1", "title": "UI audit", "clean_markdown": "Improve UI"},
+            {},
+            wiki_dir=None,
+            resolved_repo_path=None,
+        )
+        self.assertIn("spawn subagents", prompt)
+        self.assertIn("MCP tools", prompt)
+        self.assertIn("RW/index.md", prompt)
+
+    def test_isolated_agy_home_links_auth_and_omits_global_config(self) -> None:
+        fake_real = self.root / "real-home"
+        (fake_real / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        (fake_real / ".gemini" / "antigravity-cli" / "auth.json").write_text("{}", encoding="utf-8")
+        (fake_real / ".gemini" / "config" / "plugins" / "workflow").mkdir(parents=True)
+        (fake_real / ".gemini" / "config" / "plugins" / "workflow" / "AGENTS.md").write_text("rules", encoding="utf-8")
+
+        iso_home = self.root / "iso-home"
+        iso_home.mkdir()
+        _prepare_isolated_agy_home(iso_home, real_home=fake_real)
+
+        self.assertTrue((iso_home / ".gemini" / "antigravity-cli").is_symlink())
+        self.assertTrue((iso_home / ".gemini" / "antigravity-cli" / "auth.json").is_file())
+        self.assertFalse((iso_home / ".gemini" / "config").exists())
+
+    def test_default_agy_runner_uses_isolated_home_and_kills_process_group_on_timeout(self) -> None:
+        seen_kwargs: dict[str, object] = {}
+        killed_pgs: list[tuple[int, int]] = []
+
+        class _FakeProc:
+            pid = 424242
+            returncode = -15
+
+            def __init__(self, *args, **kwargs) -> None:
+                seen_kwargs.update(kwargs)
+                self._calls = 0
+
+            def communicate(self, timeout=None):
+                self._calls += 1
+                if self._calls == 1:
+                    raise subprocess.TimeoutExpired(cmd=["agy"], timeout=timeout or 1.0)
+                return ("", "")
+
+        with (
+            mock.patch("lib.thinker_watch.subprocess.Popen", side_effect=_FakeProc),
+            mock.patch("lib.thinker_watch.os.killpg", side_effect=lambda pgid, sig: killed_pgs.append((pgid, sig))),
+        ):
+            rc, out, err = _default_agy_runner(
+                "prompt",
+                model=MODEL_BRAIN_STANDARD,
+                settings_json="{}",
+                timeout_s=12.5,
+            )
+
+        self.assertEqual(rc, 124)
+        self.assertEqual(out, "")
+        self.assertIn("agy timed out after 12.5s", err)
+        self.assertTrue(seen_kwargs.get("start_new_session"))
+        child_env = seen_kwargs.get("env")
+        assert isinstance(child_env, dict)
+        self.assertNotEqual(child_env.get("HOME"), str(Path.home()))
+        self.assertTrue(any(pgid == 424242 for pgid, _ in killed_pgs))
+
+    def test_stage2_timeout_stepdown_exponential_backoff_and_retry_cap(self) -> None:
+        seen_models: list[str] = []
+        fail_payloads: list[dict] = []
+
+        def transport(method, url, headers, body, timeout):
+            payload = json.loads(body.decode("utf-8")) if body else None
+            if url.endswith("/api/factory/claim"):
+                return {
+                    "organize_batch": [],
+                    "analyze_batch": [
+                        {
+                            "thought": {
+                                "id": "th_slow",
+                                "title": "Broad UX",
+                                "clean_markdown": "Big analysis",
+                                "stage2_model_tier": MODEL_BRAIN_STANDARD,
+                                "retry_count": 2,
+                                "last_error": "agy_rc_124:agy timed out after 180.0s",
+                            },
+                            "candidates": [],
+                        }
+                    ],
+                    "bead_actions": [],
+                }
+            if url.endswith("/fail"):
+                assert isinstance(payload, dict)
+                fail_payloads.append(payload)
+                return {"ok": True}
+            return {"ok": True}
+
+        def agy_timeout(prompt, *, model, settings_json, timeout_s, cwd=None):
+            seen_models.append(model)
+            return 124, "", f"agy timed out after {timeout_s}s"
+
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+            agy_runner=agy_timeout,
+            discover_repos_fn=lambda: [],
+        )
+        cfg = ThinkerWatchConfig(enabled=True, retry_delay_seconds=60, max_stage2_retries=3)
+        res = watcher.tick(cfg_override=cfg)
+        self.assertFalse(res["ok"])
+        # Stepped down from gemini-helium-xhigh -> gemini-helium-high after prior agy_rc_124 timeout
+        self.assertEqual(seen_models, [MODEL_BRAIN_FAST])
+        # retry_count=2 -> next attempt is 3 == max_stage2_retries => retryable=False, backoff 60 * 2**2 = 240
+        self.assertEqual(len(fail_payloads), 1)
+        self.assertFalse(fail_payloads[0]["retryable"])
+        self.assertEqual(fail_payloads[0]["retry_delay_seconds"], 240)
 
 
 if __name__ == "__main__":
