@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,8 +17,8 @@ from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 import urllib.parse
 
-from .artifacts import _cleanup_audit_env
-from .beads import discover_local_bead_repos, file_bead, list_open_beads
+from .artifacts import FACTORY_DIR_NAME, _cleanup_audit_env, read_json
+from .beads import discover_local_bead_repos, file_bead, has_onboarded_beads, list_open_beads
 from .jev_questions import (
     DEFAULT_CONFIG_DIR,
     FactoryJevRouter,
@@ -49,6 +51,24 @@ VALID_STAGE2_MODEL_TIERS: tuple[str, ...] = (
 VALID_ISSUE_TYPES: tuple[str, ...] = ("task", "feature", "bug", "chore")
 VALID_CANDIDATE_SOURCE_KINDS: tuple[str, ...] = ("global_decision", "thought", "wiki", "bead")
 WIKI_RW_SUBDIRS: tuple[str, ...] = ("topics", "sources", "synthesis", "entities")
+VALID_BEAD_IMPL_STATUSES: tuple[str, ...] = (
+    "queued",
+    "bead_created",
+    "planned",
+    "implementing",
+    "review",
+    "pr_ci",
+    "deploying",
+    "done",
+    "blocked",
+    "failed",
+    "cancelled",
+)
+TERMINAL_BEAD_IMPL_STATUSES: frozenset[str] = frozenset({"done", "failed", "cancelled"})
+_BLOCKED_LANE_STATUSES: frozenset[str] = frozenset({"AWAIT_INTAKE", "NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "HELD"})
+_TERMINAL_LANE_STATUSES: frozenset[str] = frozenset({"DONE", "CLEANED", "CANCELLED"})
+_UNSET: Any = object()
+_SAFE_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 _TOKEN_RE = re.compile(r"[\w\u0400-\u04FF]+", re.UNICODE)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
@@ -126,6 +146,491 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
 
 def _tokenize(text: str) -> set[str]:
     return {tok.lower() for tok in _TOKEN_RE.findall(text or "") if len(tok) >= 3}
+
+
+def _format_utc_iso(ts: float) -> str:
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _parse_utc_iso_ts(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s[-1] in ("Z", "z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return float(dt.timestamp())
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _sanitize_http_url(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or len(s) > 2048:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in s):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(s)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return s
+
+
+def _is_safe_repo_segment(seg: str) -> bool:
+    return bool(seg and seg not in (".", "..") and _SAFE_REPO_SEGMENT_RE.match(seg))
+
+
+def _validate_repo_name(repo_name: str) -> tuple[str | None, str | None, str | None]:
+    raw = str(repo_name or "").strip()
+    if not raw:
+        return (None, None, "missing_repo_name")
+    if "\\" in raw or raw.startswith("/") or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return (None, None, "invalid_repo_name")
+    parts = raw.split("/")
+    if len(parts) == 1:
+        if not _is_safe_repo_segment(parts[0]):
+            return (None, None, "invalid_repo_name")
+        return (parts[0], parts[0], None)
+    if len(parts) == 2:
+        if not (_is_safe_repo_segment(parts[0]) and _is_safe_repo_segment(parts[1])):
+            return (None, None, "invalid_repo_name")
+        return (parts[1], f"{parts[0]}/{parts[1]}", None)
+    return (None, None, "invalid_repo_name")
+
+
+def _resolve_repo_for_analyze(repo_name: str, repos: Sequence[Path]) -> Path | None:
+    short_name, normalized_name, err_code = _validate_repo_name(repo_name)
+    if err_code is not None or not short_name:
+        return None
+    repo_map = {p.name: p for p in repos}
+    return repo_map.get(normalized_name or "") or repo_map.get(short_name)
+
+
+def _diagnose_local_checkout(path: Path, display_name: str, host: str) -> tuple[str, str]:
+    beads_dir = path / ".beads"
+    if (beads_dir / "redirect").is_file():
+        return (
+            "repo_beads_redirect",
+            f"Repository '{display_name}' at {path} on {host} uses a .beads/redirect file instead of a primary Beads store. Run against the primary clone or switch the task to manual mode.",
+        )
+    if (path / ".git").is_file():
+        return (
+            "repo_git_worktree",
+            f"Repository '{display_name}' at {path} on {host} is a git worktree (.git file), not a primary clone. Use the primary clone with Beads initialized or switch the task to manual mode.",
+        )
+    if not beads_dir.is_dir():
+        return (
+            "repo_missing_beads",
+            f"Repository '{display_name}' is cloned at {path} on {host} but is missing .beads/. Run 'bd init' (or repo-init) in {path}, or switch the task to manual mode.",
+        )
+    return (
+        "repo_missing_beads",
+        f"Repository '{display_name}' at {path} on {host} does not have a usable .beads/ store. Verify .beads/ (bd init / repo-init) or switch the task to manual mode.",
+    )
+
+
+def _resolve_bead_action_repo(
+    repo_name: str,
+    repos: Sequence[Path],
+    *,
+    home_dir: Path | None = None,
+    enforce_beads_on_discovered: bool = True,
+) -> tuple[Path | None, str | None, str | None]:
+    try:
+        host = socket.gethostname().strip() or "localhost"
+    except OSError:
+        host = "localhost"
+    short_name, normalized_name, err_code = _validate_repo_name(repo_name)
+    if err_code == "missing_repo_name":
+        return (
+            None,
+            "missing_repo_name",
+            f"Thinker bead action is missing a target repository name on {host}; set a valid repo or switch the task to manual mode.",
+        )
+    if err_code == "invalid_repo_name" or not short_name or not normalized_name:
+        return (
+            None,
+            "invalid_repo_name",
+            f"Invalid repository name {repo_name!r} on {host} (expected 'repo' or 'owner/repo' without path traversal); fix the repo name or switch the task to manual mode.",
+        )
+
+    repo_map = {p.name: p for p in repos}
+    repo_path = repo_map.get(short_name)
+    if repo_path is not None:
+        if enforce_beads_on_discovered and not has_onboarded_beads(repo_path):
+            code, msg = _diagnose_local_checkout(repo_path, normalized_name, host)
+            return (None, code, msg)
+        return (repo_path, None, None)
+
+    base_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    candidates: list[Path] = []
+    if short_name in ("dotfiles", "ansible"):
+        candidates.append(base_home / short_name)
+    candidates.append(base_home / "code" / short_name)
+    for candidate in candidates:
+        try:
+            if candidate.is_dir():
+                code, msg = _diagnose_local_checkout(candidate, normalized_name, host)
+                return (None, code, msg)
+        except OSError:
+            continue
+    return (
+        None,
+        "repo_not_cloned",
+        f"Repository '{normalized_name}' is not cloned locally on {host} (expected under {base_home / 'code' / short_name}). Clone it and initialize Beads (bd init / repo-init), or switch the task to manual mode.",
+    )
+
+
+def _read_worktree_artifacts(
+    worktree_path: str | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    if not worktree_path:
+        return (None, None, None)
+    try:
+        fdir = Path(worktree_path) / FACTORY_DIR_NAME
+        if not fdir.is_dir():
+            return (None, None, None)
+        delivery = read_json(fdir / "delivery.json")
+        blocker = read_json(fdir / "blocker.json")
+        intake = read_json(fdir / "intake_questions.json")
+    except OSError:
+        return (None, None, None)
+    return (
+        delivery if isinstance(delivery, dict) else None,
+        blocker if isinstance(blocker, dict) else None,
+        intake if isinstance(intake, dict) else None,
+    )
+
+
+def _extract_delivery_meta(
+    delivery: Mapping[str, Any] | None,
+    *,
+    lane: Any = None,
+    release: Any = None,
+) -> tuple[str | None, str | None]:
+    pr_candidates: list[Any] = []
+    if release is not None:
+        pr_candidates.append(getattr(release, "pr_url", None))
+    if isinstance(delivery, Mapping):
+        pr_candidates.append(delivery.get("pr_url"))
+    if release is not None:
+        pr_candidates.append(getattr(release, "kube_pr_url", None))
+    pr_url: str | None = None
+    for cand in pr_candidates:
+        cleaned = _sanitize_http_url(cand)
+        if cleaned is not None:
+            pr_url = cleaned
+            break
+
+    sha_candidates: list[Any] = []
+    if release is not None:
+        sha_candidates.append(getattr(release, "commit_sha", None))
+    if isinstance(delivery, Mapping):
+        sha_candidates.extend(
+            [
+                delivery.get("merge_commit_sha"),
+                delivery.get("commit_sha"),
+                delivery.get("remote_sha"),
+                delivery.get("source_sha"),
+            ]
+        )
+    commit_sha: str | None = None
+    for cand in sha_candidates:
+        s = str(cand or "").strip()
+        if s:
+            commit_sha = s[:128]
+            break
+    return (pr_url, commit_sha)
+
+
+def _extract_blocker_reason(
+    lane: Any = None,
+    *,
+    blocker: Mapping[str, Any] | None = None,
+    intake_questions: Mapping[str, Any] | None = None,
+    delivery: Mapping[str, Any] | None = None,
+    release: Any = None,
+    for_release: bool = False,
+) -> str | None:
+    if for_release and release is not None:
+        r_status = str(getattr(release, "status", "") or "").strip()
+        if r_status == "await_deploy_approval":
+            cur_stage = getattr(release, "current_stage", None)
+            stage_name = ""
+            if isinstance(cur_stage, Mapping):
+                stage_name = str(
+                    cur_stage.get("name") or cur_stage.get("env") or cur_stage.get("target") or ""
+                ).strip()
+            if not stage_name:
+                stage_name = "deploy"
+            risk_flags = [
+                str(f).strip() for f in (getattr(release, "risk_flags", None) or ()) if str(f).strip()
+            ]
+            msg = f"Awaiting deploy approval for stage '{stage_name}'"
+            if risk_flags:
+                msg += f" (risk flags: {', '.join(risk_flags)})"
+            return msg[:2000]
+        err_sum = str(getattr(release, "error_summary", "") or "").strip()
+        if err_sum:
+            return err_sum[:2000]
+        failed_checks = [
+            str(c).strip() for c in (getattr(release, "failed_checks", None) or ()) if str(c).strip()
+        ]
+        if failed_checks:
+            return f"Failed checks: {', '.join(failed_checks)}"[:2000]
+        rollout_detail = str(getattr(release, "rollout_detail", "") or "").strip()
+        if rollout_detail:
+            return rollout_detail[:2000]
+        return f"Release {r_status or 'failed'}"[:2000]
+
+    if lane is not None:
+        summary = str(getattr(lane, "blocker_summary", "") or "").strip()
+        if summary:
+            return summary[:2000]
+    if isinstance(blocker, Mapping):
+        for key in ("summary", "reason", "failure", "error", "decision", "detail", "context"):
+            val = str(blocker.get(key) or "").strip()
+            if val:
+                return val[:2000]
+    if isinstance(delivery, Mapping):
+        d_status = str(delivery.get("status") or "").strip().lower()
+        if d_status in ("ci_failed", "ci_timeout", "failed", "blocked", "error", "needs_user"):
+            for key in ("summary", "reason", "error", "detail", "blocker"):
+                val = str(delivery.get(key) or "").strip()
+                if val:
+                    return val[:2000]
+    if isinstance(intake_questions, Mapping):
+        raw_qs = intake_questions.get("questions")
+        if isinstance(raw_qs, Sequence) and not isinstance(raw_qs, (str, bytes)):
+            qs = [str(q).strip() for q in raw_qs if str(q).strip()]
+            if qs:
+                return f"Awaiting intake answers: {'; '.join(qs[:5])}"[:2000]
+    if lane is not None:
+        l_status = str(getattr(lane, "status", "") or "").strip()
+        l_stage = str(getattr(lane, "stage", "") or "").strip()
+        if l_stage:
+            return f"Lane is {l_status} at stage {l_stage}"[:2000]
+        if l_status:
+            return f"Lane is {l_status}"[:2000]
+    return None
+
+
+def _map_factory_state_to_progress(
+    lane: Any = None,
+    release: Any = None,
+    *,
+    delivery: Mapping[str, Any] | None = None,
+    blocker: Mapping[str, Any] | None = None,
+    intake_questions: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    use_release = False
+    if release is not None:
+        if lane is None:
+            use_release = True
+        else:
+            l_status = str(getattr(lane, "status", "") or "").strip()
+            l_stage = str(getattr(lane, "stage", "") or "").strip()
+            if l_status in ("DONE", "CLEANED", "CANCELLED"):
+                use_release = True
+            elif l_stage in ("deliver", "closeout", "done"):
+                use_release = True
+            elif float(getattr(release, "updated_at", 0.0) or 0.0) >= float(getattr(lane, "updated_at", 0.0) or 0.0):
+                use_release = True
+
+    lane_id = str(getattr(lane, "lane_id", "") or getattr(release, "lane_id", "") or "").strip() or None
+    pr_url, commit_sha = _extract_delivery_meta(delivery, lane=lane, release=release)
+
+    if use_release and release is not None:
+        r_status = str(getattr(release, "status", "") or "").strip()
+        if r_status == "post_merge_ci":
+            impl_status = "pr_ci"
+        elif r_status == "await_deploy_approval":
+            impl_status = "blocked"
+        elif r_status in ("watching_autodeploy", "deploying", "verifying_rollout"):
+            impl_status = "deploying"
+        elif r_status in ("deployed", "ci_green"):
+            impl_status = "done"
+        elif r_status == "skipped":
+            if lane is not None and str(getattr(lane, "status", "") or "").strip() in ("DONE", "CLEANED"):
+                impl_status = "done"
+            else:
+                impl_status = "cancelled"
+        elif r_status in ("ci_failed", "deploy_failed", "rollout_failed"):
+            impl_status = "failed"
+        else:
+            return None
+        blocker_reason = (
+            _extract_blocker_reason(release=release, for_release=True)
+            if impl_status in ("blocked", "failed")
+            else None
+        )
+        repo_name = str(getattr(release, "repo_name", "") or "").strip()
+        machine = str(getattr(release, "machine", "") or "").strip()
+        notes = f"release:{r_status}"
+        if repo_name:
+            notes += f" repo:{repo_name}"
+        if machine:
+            notes += f" machine:{machine}"
+        return {
+            "impl_status": impl_status,
+            "lane_id": lane_id,
+            "pr_url": pr_url,
+            "commit_sha": commit_sha,
+            "blocker_reason": blocker_reason,
+            "notes": notes,
+            "source": "release",
+            "machine": machine,
+            "updated_at": float(getattr(release, "updated_at", 0.0) or 0.0),
+        }
+
+    if lane is None:
+        return None
+    l_status = str(getattr(lane, "status", "") or "").strip()
+    l_stage = str(getattr(lane, "stage", "") or "").strip()
+    delivery_status = str((delivery or {}).get("status") or "").strip().lower()
+    if l_status == "CANCELLED":
+        impl_status = "cancelled"
+    elif l_status in _BLOCKED_LANE_STATUSES:
+        impl_status = "failed" if delivery_status in ("ci_failed", "ci_timeout", "failed") else "blocked"
+    elif l_status in ("DONE", "CLEANED"):
+        impl_status = "pr_ci" if delivery_status == "pr_open" else "done"
+    else:
+        stage_map = {
+            "plan": "planned",
+            "implement": "implementing",
+            "review": "review",
+            "deliver": "pr_ci",
+            "closeout": "pr_ci",
+            "done": "done",
+        }
+        impl_status = stage_map.get(l_stage, "")
+        if not impl_status:
+            return None
+    blocker_reason = (
+        _extract_blocker_reason(
+            lane,
+            blocker=blocker,
+            intake_questions=intake_questions,
+            delivery=delivery,
+            for_release=False,
+        )
+        if impl_status in ("blocked", "failed")
+        else None
+    )
+    repo_name = str(getattr(lane, "repo_name", "") or "").strip()
+    machine = str(getattr(lane, "machine", "") or "").strip()
+    notes = f"lane:{l_status}/{l_stage}"
+    if repo_name:
+        notes += f" repo:{repo_name}"
+    if machine:
+        notes += f" machine:{machine}"
+    return {
+        "impl_status": impl_status,
+        "lane_id": lane_id,
+        "pr_url": pr_url,
+        "commit_sha": commit_sha,
+        "blocker_reason": blocker_reason,
+        "notes": notes,
+        "source": "lane",
+        "machine": machine,
+        "updated_at": float(getattr(lane, "updated_at", 0.0) or 0.0),
+    }
+
+
+def _is_manual_override_response(resp: Mapping[str, Any] | None) -> bool:
+    if not isinstance(resp, Mapping):
+        return False
+    if str(resp.get("ignored_reason") or "").strip() == "manual_override_active":
+        return True
+    action = resp.get("action")
+    if isinstance(action, Mapping):
+        if bool(action.get("manual_override")):
+            return True
+        if str(action.get("execution_mode") or "").strip() == "manual":
+            return True
+    if bool(resp.get("manual_override")):
+        return True
+    if str(resp.get("execution_mode") or "").strip() == "manual":
+        return True
+    return False
+
+
+def _is_progress_endpoint_unsupported(exc: ThinkerApiError) -> bool:
+    if exc.status_code in (405, 501):
+        return True
+    if exc.status_code == 404:
+        return "bead action not found" not in str(exc.body or "").lower()
+    return False
+
+
+def _extract_action_last_synced_at(resp: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(resp, Mapping):
+        return None
+    action = resp.get("action")
+    raw = action.get("last_synced_at") if isinstance(action, Mapping) else None
+    if not raw:
+        return None
+    text = str(raw).strip()
+    return text if _parse_utc_iso_ts(text) is not None else None
+
+
+def _read_progress_sync_meta(item: Any) -> dict[str, Any]:
+    if item is None:
+        return {}
+    try:
+        meta = json.loads(getattr(item, "meta_json", "") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(meta, dict):
+        return {}
+    sync = meta.get("progress_sync")
+    return dict(sync) if isinstance(sync, dict) else {}
+
+
+def _merge_complete_sync_meta(
+    resp: Mapping[str, Any] | None,
+    base_sync: Mapping[str, Any],
+) -> tuple[dict[str, Any], bool, bool]:
+    sync_meta = dict(base_sync)
+    changed = False
+    server_synced = _extract_action_last_synced_at(resp)
+    if server_synced and sync_meta.get("server_last_synced_at") != server_synced:
+        sync_meta["server_last_synced_at"] = server_synced
+        changed = True
+    manual_override = _is_manual_override_response(resp)
+    if manual_override:
+        sync_meta.update(
+            {
+                "manual_override": True,
+                "stopped": True,
+                "stop_reason": "manual_override_active",
+            }
+        )
+        changed = True
+    return sync_meta, manual_override, changed
+
+
+def _next_monotonic_observed_at(now: float, prev_sync: Mapping[str, Any]) -> float:
+    ts = float(now)
+    last_pushed = prev_sync.get("last_pushed_at")
+    if isinstance(last_pushed, (int, float)) and not isinstance(last_pushed, bool):
+        ts = max(ts, float(last_pushed) + 0.001)
+    server_synced = _parse_utc_iso_ts(prev_sync.get("server_last_synced_at"))
+    if server_synced is not None:
+        ts = max(ts, server_synced + 0.001)
+    return ts
 
 
 @dataclass(frozen=True)
@@ -303,11 +808,14 @@ class ThinkerApiClient:
             "User-Agent": "factory-thinker-watch/1.0",
         }
 
-    def _sanitize_error(self, text: str) -> str:
+    def _sanitize_text(self, text: str, max_len: int) -> str:
         msg = str(text or "")
         if self._token:
             msg = msg.replace(self._token, "[REDACTED]")
-        return msg[:1000]
+        return msg[:max_len]
+
+    def _sanitize_error(self, text: str) -> str:
+        return self._sanitize_text(text, 1000)
 
     def _request(self, method: str, path: str, payload: Mapping[str, Any] | None = None) -> Any:
         url = f"{self.base_url}{path}"
@@ -465,6 +973,85 @@ class ThinkerApiClient:
             "error": None if error is None else self._sanitize_error(error)[:4000],
         }
         res = self._request("POST", f"/api/factory/bead-actions/{aid}/complete", payload)
+        return dict(res) if isinstance(res, Mapping) else {}
+
+    def _sanitize_detail_value(self, value: Any, *, depth: int = 0) -> Any:
+        if isinstance(value, Mapping):
+            if depth >= 4:
+                return {}
+            return {
+                self._sanitize_text(str(k), 128): self._sanitize_detail_value(v, depth=depth + 1)
+                for k, v in value.items()
+            }
+        if isinstance(value, str):
+            return self._sanitize_text(value, 2000)
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+            if depth >= 4:
+                return []
+            return [self._sanitize_detail_value(v, depth=depth + 1) for v in list(value)[:50]]
+        return self._sanitize_text(str(value), 2000)
+
+    def report_bead_action_progress(
+        self,
+        action_id: str,
+        *,
+        worker_id: str,
+        impl_status: str,
+        observed_at: float | str,
+        bead_id: Any = _UNSET,
+        lane_id: Any = _UNSET,
+        pr_url: Any = _UNSET,
+        commit_sha: Any = _UNSET,
+        blocker_reason: Any = _UNSET,
+        notes: Any = _UNSET,
+        detail: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        norm_status = str(impl_status or "").strip()
+        if norm_status not in VALID_BEAD_IMPL_STATUSES:
+            raise ValueError(f"Invalid Thinker impl_status: {impl_status!r}")
+        if isinstance(observed_at, str):
+            parsed_ts = _parse_utc_iso_ts(observed_at)
+            if parsed_ts is None:
+                raise ValueError(f"Invalid observed_at timestamp: {observed_at!r}")
+            obs_iso = _format_utc_iso(parsed_ts)
+        else:
+            obs_iso = _format_utc_iso(float(observed_at))
+        aid = urllib.parse.quote(str(action_id), safe="")
+        payload: dict[str, Any] = {
+            "worker_id": _resolve_worker_id(self._sanitize_text(str(worker_id or "").strip(), 128)),
+            "observed_at": obs_iso,
+            "impl_status": norm_status,
+        }
+        if bead_id is not _UNSET:
+            payload["bead_id"] = None if bead_id is None else (self._sanitize_text(str(bead_id).strip(), 128) or None)
+        if lane_id is not _UNSET:
+            payload["lane_id"] = None if lane_id is None else (self._sanitize_text(str(lane_id).strip(), 128) or None)
+        if pr_url is not _UNSET:
+            if pr_url is None:
+                payload["pr_url"] = None
+            else:
+                clean_url = _sanitize_http_url(pr_url)
+                if clean_url is not None and (not self._token or self._token not in clean_url):
+                    payload["pr_url"] = clean_url
+        if commit_sha is not _UNSET:
+            payload["commit_sha"] = (
+                None if commit_sha is None else (self._sanitize_text(str(commit_sha).strip(), 128) or None)
+            )
+        if blocker_reason is not _UNSET:
+            payload["blocker_reason"] = (
+                None
+                if blocker_reason is None
+                else (self._sanitize_text(str(blocker_reason).strip(), 2000) or None)
+            )
+        if notes is not _UNSET:
+            payload["notes"] = None if notes is None else (self._sanitize_text(str(notes).strip(), 10000) or None)
+        if detail is not None:
+            if not isinstance(detail, Mapping):
+                raise ValueError(f"Invalid Thinker progress detail: expected mapping, got {type(detail).__name__}")
+            payload["detail"] = self._sanitize_detail_value(detail)
+        res = self._request("POST", f"/api/factory/bead-actions/{aid}/progress", payload)
         return dict(res) if isinstance(res, Mapping) else {}
 
 
@@ -981,6 +1568,8 @@ class ThinkerWatcher:
         discover_repos_fn: Callable[[], list[Path]] | None = None,
         file_bead_fn: Callable[..., dict[str, Any]] | None = None,
         wiki_dir: str | Path | None = None,
+        fleet_snapshots_fn: Callable[[], Sequence[Any]] | None = None,
+        home_dir: str | Path | None = None,
         env: Mapping[str, str] | None = None,
         env_path: Path | None = None,
         now_fn: Callable[[], float] | None = None,
@@ -993,8 +1582,11 @@ class ThinkerWatcher:
         self._agy_runner = agy_runner
         self._list_open_beads = list_open_beads_fn or list_open_beads
         self._discover_repos = discover_repos_fn or discover_local_bead_repos
+        self._uses_default_file_bead = file_bead_fn is None
         self._file_bead = file_bead_fn or file_bead
         self._explicit_wiki_dir = Path(wiki_dir).expanduser() if wiki_dir is not None else None
+        self._fleet_snapshots_fn = fleet_snapshots_fn
+        self._home_dir = Path(home_dir).expanduser() if home_dir is not None else None
         self._env = env
         self._env_path = env_path
         self.now_fn = now_fn or time.time
@@ -1339,9 +1931,8 @@ class ThinkerWatcher:
             max_local=cfg.max_local_candidates,
         )
 
-        repo_map = {p.name: p for p in repos}
         resolved_repo_name = str(thought.get("resolved_repo") or "").strip()
-        resolved_repo_path = repo_map.get(resolved_repo_name)
+        resolved_repo_path = _resolve_repo_for_analyze(resolved_repo_name, repos)
         settings_json = _build_stage2_settings(wiki_dir=wiki_dir, resolved_repo_path=resolved_repo_path)
         prompt = _stage2_prompt(
             thought,
@@ -1444,6 +2035,249 @@ class ThinkerWatcher:
             "model_tier": model_tier,
         }
 
+    def _persist_progress_sync(self, item: Any, sync_state: Mapping[str, Any]) -> None:
+        self.ledger.upsert_thinker_watch_item(
+            item.item_key,
+            item_type=item.item_type,
+            thought_id=item.thought_id,
+            action_id=item.action_id,
+            stage=item.stage,
+            status=item.status,
+            resolved_repo=item.resolved_repo,
+            bead_id=item.bead_id,
+            increment_attempts=False,
+            now=item.last_seen_at,
+            meta={"progress_sync": dict(sync_state)},
+        )
+
+    def _sync_bead_action_progress(
+        self,
+        *,
+        client: ThinkerApiClient,
+        worker_id: str,
+        now: float,
+        errors: list[str],
+    ) -> list[dict[str, Any]]:
+        if self.ledger is None or getattr(self.ledger, "read_only", False):
+            return []
+        items = [
+            item
+            for item in self.ledger.list_thinker_watch_items(item_type="bead_action", limit=200)
+            if item.action_id and item.bead_id
+        ]
+        if not items:
+            return []
+
+        lanes: list[Any] = list(self.ledger.list_lanes(active_only=False))
+        releases: list[Any] = list(self.ledger.list_releases(active_only=False))
+        if self._fleet_snapshots_fn is not None:
+            try:
+                snapshots = list(self._fleet_snapshots_fn() or ())
+            except Exception:
+                snapshots = []
+            for snap in snapshots:
+                if getattr(snap, "ok", True) is False:
+                    continue
+                lanes.extend(getattr(snap, "lanes", ()) or ())
+                releases.extend(getattr(snap, "releases", ()) or ())
+
+        lanes_by_issue: dict[str, Any] = {}
+        for lane in lanes:
+            issue_id = str(getattr(lane, "issue_id", "") or "").strip()
+            if not issue_id:
+                continue
+            prev = lanes_by_issue.get(issue_id)
+            is_active = str(getattr(lane, "status", "") or "").strip() not in _TERMINAL_LANE_STATUSES
+            prev_active = (
+                str(getattr(prev, "status", "") or "").strip() not in _TERMINAL_LANE_STATUSES
+                if prev is not None
+                else False
+            )
+            if (
+                prev is None
+                or (is_active and not prev_active)
+                or (
+                    is_active == prev_active
+                    and float(getattr(lane, "updated_at", 0.0) or 0.0)
+                    >= float(getattr(prev, "updated_at", 0.0) or 0.0)
+                )
+            ):
+                lanes_by_issue[issue_id] = lane
+
+        releases_by_issue: dict[str, Any] = {}
+        releases_by_lane: dict[str, Any] = {}
+        for rel in releases:
+            rel_updated = float(getattr(rel, "updated_at", 0.0) or 0.0)
+            issue_id = str(getattr(rel, "issue_id", "") or "").strip()
+            if issue_id:
+                prev_r = releases_by_issue.get(issue_id)
+                if prev_r is None or rel_updated >= float(getattr(prev_r, "updated_at", 0.0) or 0.0):
+                    releases_by_issue[issue_id] = rel
+            lane_id = str(getattr(rel, "lane_id", "") or "").strip()
+            if lane_id:
+                prev_rl = releases_by_lane.get(lane_id)
+                if prev_rl is None or rel_updated >= float(getattr(prev_rl, "updated_at", 0.0) or 0.0):
+                    releases_by_lane[lane_id] = rel
+
+        synced: list[dict[str, Any]] = []
+        for item in items:
+            prev_sync = _read_progress_sync_meta(item)
+            if prev_sync.get("stopped") or prev_sync.get("manual_override"):
+                continue
+
+            lane = lanes_by_issue.get(item.bead_id)
+            rel_by_issue = releases_by_issue.get(item.bead_id)
+            rel_by_lane = releases_by_lane.get(lane.lane_id) if lane is not None else None
+            if rel_by_issue is not None and rel_by_lane is not None:
+                release = (
+                    rel_by_issue
+                    if float(getattr(rel_by_issue, "updated_at", 0.0) or 0.0)
+                    >= float(getattr(rel_by_lane, "updated_at", 0.0) or 0.0)
+                    else rel_by_lane
+                )
+            else:
+                release = rel_by_issue if rel_by_issue is not None else rel_by_lane
+
+            if lane is None and release is None:
+                continue
+
+            if lane is not None and not getattr(lane, "machine", ""):
+                delivery, blocker, intake_questions = _read_worktree_artifacts(getattr(lane, "worktree_path", None))
+            else:
+                delivery, blocker, intake_questions = (None, None, None)
+
+            mapped = _map_factory_state_to_progress(
+                lane,
+                release,
+                delivery=delivery,
+                blocker=blocker,
+                intake_questions=intake_questions,
+            )
+            if mapped is None:
+                continue
+
+            fp_payload = {
+                "impl_status": mapped["impl_status"],
+                "bead_id": item.bead_id,
+                "lane_id": mapped["lane_id"],
+                "pr_url": mapped["pr_url"],
+                "commit_sha": mapped["commit_sha"],
+                "blocker_reason": mapped["blocker_reason"],
+            }
+            fingerprint = hashlib.sha256(
+                json.dumps(fp_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:16]
+            if prev_sync.get("last_fingerprint") == fingerprint:
+                continue
+
+            had_blocker = bool(prev_sync.get("has_blocker"))
+            if mapped["blocker_reason"] is not None:
+                blocker_arg: Any = mapped["blocker_reason"]
+                next_has_blocker = True
+            elif had_blocker:
+                blocker_arg = None
+                next_has_blocker = False
+            else:
+                blocker_arg = _UNSET
+                next_has_blocker = False
+
+            obs_ts = _next_monotonic_observed_at(now, prev_sync)
+            try:
+                resp = client.report_bead_action_progress(
+                    item.action_id,
+                    worker_id=worker_id,
+                    impl_status=mapped["impl_status"],
+                    observed_at=obs_ts,
+                    bead_id=item.bead_id,
+                    lane_id=mapped["lane_id"] if mapped["lane_id"] is not None else _UNSET,
+                    pr_url=mapped["pr_url"] if mapped["pr_url"] is not None else _UNSET,
+                    commit_sha=mapped["commit_sha"] if mapped["commit_sha"] is not None else _UNSET,
+                    blocker_reason=blocker_arg,
+                    notes=mapped["notes"] if mapped["notes"] is not None else _UNSET,
+                )
+            except ThinkerApiError as exc:
+                if _is_progress_endpoint_unsupported(exc):
+                    break
+                if exc.status_code == 404 and "bead action not found" in str(exc.body or "").lower():
+                    stopped_sync = dict(prev_sync)
+                    stopped_sync.update({"stopped": True, "stop_reason": "action_not_found"})
+                    self._persist_progress_sync(item, stopped_sync)
+                    continue
+                errors.append(f"progress_sync_error:{item.action_id}:{exc}")
+                continue
+
+            if _is_manual_override_response(resp):
+                stopped_sync = dict(prev_sync)
+                stopped_sync.update(
+                    {
+                        "manual_override": True,
+                        "stopped": True,
+                        "stop_reason": "manual_override_active",
+                        "last_ignored_reason": "manual_override_active",
+                        "last_checked_at": now,
+                    }
+                )
+                self._persist_progress_sync(item, stopped_sync)
+                synced.append(
+                    {
+                        "action_id": item.action_id,
+                        "bead_id": item.bead_id,
+                        "applied": False,
+                        "ignored_reason": "manual_override_active",
+                    }
+                )
+                continue
+
+            server_synced = _extract_action_last_synced_at(resp) or prev_sync.get("server_last_synced_at")
+            ignored_reason = str(resp.get("ignored_reason") or "").strip()
+            if ignored_reason == "stale_sync":
+                stale_sync = dict(prev_sync)
+                stale_sync.update(
+                    {
+                        "last_pushed_at": obs_ts,
+                        "last_ignored_reason": "stale_sync",
+                    }
+                )
+                if server_synced:
+                    stale_sync["server_last_synced_at"] = str(server_synced)
+                self._persist_progress_sync(item, stale_sync)
+                synced.append(
+                    {
+                        "action_id": item.action_id,
+                        "bead_id": item.bead_id,
+                        "applied": False,
+                        "ignored_reason": "stale_sync",
+                        "observed_at": _format_utc_iso(obs_ts),
+                    }
+                )
+                continue
+
+            new_sync = dict(prev_sync)
+            new_sync.update(
+                {
+                    "last_fingerprint": fingerprint,
+                    "last_impl_status": mapped["impl_status"],
+                    "last_pushed_at": obs_ts,
+                    "has_blocker": next_has_blocker,
+                    "last_ignored_reason": "",
+                    "manual_override": False,
+                    "stopped": False,
+                }
+            )
+            if server_synced:
+                new_sync["server_last_synced_at"] = str(server_synced)
+            self._persist_progress_sync(item, new_sync)
+            synced.append(
+                {
+                    "action_id": item.action_id,
+                    "bead_id": item.bead_id,
+                    "applied": bool(resp.get("applied", True)),
+                    "impl_status": mapped["impl_status"],
+                    "observed_at": _format_utc_iso(obs_ts),
+                }
+            )
+        return synced
+
     def _process_bead_action(
         self,
         action: Mapping[str, Any],
@@ -1467,15 +2301,18 @@ class ThinkerWatcher:
         now = float(self.now_fn())
 
         existing = self.ledger.get_thinker_watch_item(item_key)
+        base_sync = _read_progress_sync_meta(existing)
         if existing is not None and existing.bead_id and existing.status in ("completed", "bead_created"):
             resolved_repo = existing.resolved_repo or repo_name
-            client.complete_bead_action(
+            complete_resp = client.complete_bead_action(
                 action_id,
                 worker_id=worker_id,
                 success=True,
                 bead_id=existing.bead_id,
                 repo=resolved_repo,
             )
+            next_sync, _manual_ov, sync_changed = _merge_complete_sync_meta(complete_resp, base_sync)
+            meta_update: dict[str, Any] | None = {"progress_sync": next_sync} if sync_changed else None
             if existing.status != "completed":
                 self.ledger.mark_thinker_watch_completed(
                     item_key,
@@ -1484,7 +2321,10 @@ class ThinkerWatcher:
                     resolved_repo=resolved_repo,
                     bead_id=existing.bead_id,
                     now=now,
+                    meta_update=meta_update,
                 )
+            elif meta_update is not None:
+                self._persist_progress_sync(existing, next_sync)
             return {
                 "action_id": action_id,
                 "ok": True,
@@ -1493,11 +2333,61 @@ class ThinkerWatcher:
                 "idempotent": True,
             }
 
-        repo_map = {p.name: p for p in repos}
-        repo_path = repo_map.get(repo_name)
+        repo_path, reason_code, blocker_reason = _resolve_bead_action_repo(
+            repo_name,
+            repos,
+            home_dir=self._home_dir,
+            enforce_beads_on_discovered=self._uses_default_file_bead,
+        )
         if repo_path is None:
-            err = f"unknown_or_unavailable_repo:{repo_name}"
-            client.complete_bead_action(action_id, worker_id=worker_id, success=False, error=err)
+            err = blocker_reason or f"unknown_or_unavailable_repo:{repo_name}"
+            code = reason_code or "repo_not_cloned"
+            manual_override = False
+            sync_meta = dict(base_sync)
+            try:
+                complete_resp = client.complete_bead_action(action_id, worker_id=worker_id, success=False, error=err)
+                sync_meta, manual_override, _sync_changed = _merge_complete_sync_meta(complete_resp, sync_meta)
+            except ThinkerApiError:
+                pass
+            if not manual_override:
+                obs_ts = _next_monotonic_observed_at(now, sync_meta)
+                try:
+                    prog_resp = client.report_bead_action_progress(
+                        action_id,
+                        worker_id=worker_id,
+                        impl_status="failed",
+                        observed_at=obs_ts,
+                        blocker_reason=err,
+                        detail={"reason_code": code, "repo": repo_name},
+                    )
+                    sync_meta, manual_override, _prog_changed = _merge_complete_sync_meta(prog_resp, sync_meta)
+                    if not manual_override:
+                        ignored_reason = str(prog_resp.get("ignored_reason") or "").strip()
+                        if ignored_reason == "stale_sync":
+                            sync_meta.update(
+                                {
+                                    "last_pushed_at": obs_ts,
+                                    "last_ignored_reason": "stale_sync",
+                                }
+                            )
+                        else:
+                            sync_meta.update(
+                                {
+                                    "last_impl_status": "failed",
+                                    "has_blocker": True,
+                                    "last_pushed_at": obs_ts,
+                                    "last_ignored_reason": "",
+                                }
+                            )
+                except ThinkerApiError:
+                    pass
+            item_meta: dict[str, Any] = {
+                "reason_code": code,
+                "blocker_reason": err,
+                "detail": {"reason_code": code, "repo": repo_name},
+            }
+            if sync_meta:
+                item_meta["progress_sync"] = sync_meta
             self.ledger.upsert_thinker_watch_item(
                 item_key,
                 item_type="bead_action",
@@ -1509,8 +2399,17 @@ class ThinkerWatcher:
                 last_error=err,
                 increment_attempts=True,
                 now=now,
+                meta=item_meta,
             )
-            return {"action_id": action_id, "ok": False, "error": err}
+            return {
+                "action_id": action_id,
+                "ok": False,
+                "error": err,
+                "reason_code": code,
+                "blocker_reason": err,
+                "repo": repo_name,
+                "manual_override": manual_override,
+            }
 
         labels: tuple[str, ...] = ("thinker", cfg.auto_spawn_label) if mode == "auto_factory" else ("thinker",)
         self.ledger.upsert_thinker_watch_item(
@@ -1537,26 +2436,42 @@ class ThinkerWatcher:
             )
         except Exception as exc:
             err = f"file_bead_error:{type(exc).__name__}:{exc}"
-            client.complete_bead_action(action_id, worker_id=worker_id, success=False, error=err)
+            fail_meta: dict[str, Any] | None = None
+            try:
+                complete_resp = client.complete_bead_action(action_id, worker_id=worker_id, success=False, error=err)
+                fail_sync, _manual_ov, sync_changed = _merge_complete_sync_meta(complete_resp, base_sync)
+                if sync_changed:
+                    fail_meta = {"progress_sync": fail_sync}
+            except ThinkerApiError:
+                pass
             self.ledger.mark_thinker_watch_failed(
                 item_key,
                 error=err,
                 stage="bead_action",
                 increment_attempts=False,
                 now=now,
+                meta_update=fail_meta,
             )
             return {"action_id": action_id, "ok": False, "error": err}
 
         bead_id = str(res.get("issue_id") or res.get("bead_id") or res.get("id") or "").strip()
         if not bead_id or res.get("ok") is False:
             err = str(res.get("error") or "file_bead_missing_id")
-            client.complete_bead_action(action_id, worker_id=worker_id, success=False, error=err)
+            fail_meta = None
+            try:
+                complete_resp = client.complete_bead_action(action_id, worker_id=worker_id, success=False, error=err)
+                fail_sync, _manual_ov, sync_changed = _merge_complete_sync_meta(complete_resp, base_sync)
+                if sync_changed:
+                    fail_meta = {"progress_sync": fail_sync}
+            except ThinkerApiError:
+                pass
             self.ledger.mark_thinker_watch_failed(
                 item_key,
                 error=err,
                 stage="bead_action",
                 increment_attempts=False,
                 now=now,
+                meta_update=fail_meta,
             )
             return {"action_id": action_id, "ok": False, "error": err}
 
@@ -1573,13 +2488,17 @@ class ThinkerWatcher:
             now=now,
             meta={"mode": mode, "labels": list(labels)},
         )
-        client.complete_bead_action(
+        complete_resp = client.complete_bead_action(
             action_id,
             worker_id=worker_id,
             success=True,
             bead_id=bead_id,
             repo=repo_path.name,
         )
+        complete_meta: dict[str, Any] = {"mode": mode, "labels": list(labels)}
+        done_sync, _manual_ov, sync_changed = _merge_complete_sync_meta(complete_resp, base_sync)
+        if sync_changed:
+            complete_meta["progress_sync"] = done_sync
         self.ledger.mark_thinker_watch_completed(
             item_key,
             stage="completed",
@@ -1587,7 +2506,7 @@ class ThinkerWatcher:
             resolved_repo=repo_path.name,
             bead_id=bead_id,
             now=now,
-            meta_update={"mode": mode, "labels": list(labels)},
+            meta_update=complete_meta,
         )
         return {
             "action_id": action_id,
@@ -1752,6 +2671,13 @@ class ThinkerWatcher:
             except Exception as exc:
                 errors.append(f"bead_action_error:{type(exc).__name__}:{exc}")
 
+        progress_synced = self._sync_bead_action_progress(
+            client=client,
+            worker_id=worker_id,
+            now=now,
+            errors=errors,
+        )
+
         return {
             "ok": len(errors) == 0,
             "skipped": False,
@@ -1761,6 +2687,7 @@ class ThinkerWatcher:
             "organized": organized,
             "analyzed": analyzed,
             "bead_actions": beads_executed,
+            "progress_synced": progress_synced,
             "errors": errors,
         }
 
@@ -1780,6 +2707,8 @@ def tick_thinker_watch(
     discover_repos_fn: Callable[[], list[Path]] | None = None,
     file_bead_fn: Callable[..., dict[str, Any]] | None = None,
     wiki_dir: str | Path | None = None,
+    fleet_snapshots_fn: Callable[[], Sequence[Any]] | None = None,
+    home_dir: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     env_path: Path | None = None,
     now_fn: Callable[[], float] | None = None,
@@ -1795,6 +2724,8 @@ def tick_thinker_watch(
         discover_repos_fn=discover_repos_fn,
         file_bead_fn=file_bead_fn,
         wiki_dir=wiki_dir,
+        fleet_snapshots_fn=fleet_snapshots_fn,
+        home_dir=home_dir,
         env=env,
         env_path=env_path,
         now_fn=now_fn,

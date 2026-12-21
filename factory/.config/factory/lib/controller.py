@@ -1315,6 +1315,7 @@ class FactoryController:
             self.ledger,
             jev_router=self.jev,
             flash_router=flash_router,
+            fleet_snapshots_fn=self._get_fleet_snapshots_for_thinker,
         )
         self._thinker_watch_thread: threading.Thread | None = None
         self.releases = release_watcher or ReleaseWatcher(
@@ -2937,6 +2938,9 @@ class FactoryController:
             except Exception:
                 pass
             self.record_escalation(title, body=body, sound="request", source="kube_watch")
+
+    def _get_fleet_snapshots_for_thinker(self) -> list[RemoteHostSnapshot]:
+        return list(self._fleet_snapshots)
 
     def _agy_watch_remote_hosts(self) -> list[tuple[str, str]]:
         snaps = list(self._fleet_snapshots)

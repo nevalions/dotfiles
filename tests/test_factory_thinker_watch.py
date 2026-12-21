@@ -23,6 +23,7 @@ if str(FACTORY_DIR) not in sys.path:
 
 from lib.beads import BeadIssue
 from lib.controller import FactoryController
+from lib.fleet import RemoteHostSnapshot
 from lib.herdr_client import HerdrClient
 from lib.jev_questions import (
     DEFAULT_ACTIVE_GATES,
@@ -32,7 +33,7 @@ from lib.jev_questions import (
     MODEL_BRAIN_STANDARD,
     load_jevgate,
 )
-from lib.ledger import FactoryLedger
+from lib.ledger import FactoryLedger, LaneRecord, ReleaseRecord
 from lib.llm_router import FlashRouteResult
 from lib.thinker_watch import (
     DEFAULT_THINKER_BASE_URL,
@@ -43,6 +44,9 @@ from lib.thinker_watch import (
     ThinkerApiError,
     ThinkerWatchConfig,
     ThinkerWatcher,
+    VALID_BEAD_IMPL_STATUSES,
+    _format_utc_iso,
+    _parse_utc_iso_ts,
     gather_local_candidates,
     load_thinker_factory_token,
     load_thinker_watch_config,
@@ -635,7 +639,7 @@ class TestJevThinkerGates(unittest.TestCase):
         rec1 = r1.decision["jev_record"]
         self.assertFalse(rec1["configured"])
         self.assertEqual(rec1["fallback_reason"], "not_configured")
-        self.assertEqual(rec1["model"], "jev-1.13.0")
+        self.assertEqual(rec1["model"], self.jg.DEFAULT_MODEL)
 
         r2 = router.gate14_thinker_stage2(
             thought_id="t-unconf",
@@ -646,7 +650,7 @@ class TestJevThinkerGates(unittest.TestCase):
         rec2 = r2.decision["jev_record"]
         self.assertFalse(rec2["configured"])
         self.assertEqual(rec2["fallback_reason"], "not_configured")
-        self.assertEqual(rec2["model"], "jev-1.13.0")
+        self.assertEqual(rec2["model"], self.jg.DEFAULT_MODEL)
         self.assertEqual(r2.decision["outcome_status"], "needs_decision")
         self.assertTrue(r2.decision["used_fallback"])
 
@@ -1501,6 +1505,844 @@ class TestControllerKickCliAndPermissions(unittest.TestCase):
                 for rule in section.get(bucket, ()):
                     if isinstance(rule, str) and rule.startswith("command(") and not rule.startswith("command(regex:"):
                         self.assertFalse(rule.endswith("/)"), f"trailing-slash rule in {section_name}.{bucket}: {rule}")
+
+
+class TestThinkerProgressSyncAndHardening(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.ledger = FactoryLedger(db_path=self.root / "state.db")
+        self.home_dir = self.root / "home"
+        (self.home_dir / "code").mkdir(parents=True)
+
+    def _make_lane(
+        self,
+        *,
+        lane_id: str = "lane-1",
+        issue_id: str = "dotfiles-1",
+        repo_name: str = "dotfiles",
+        worktree_path: str = "",
+        stage: str = "plan",
+        status: str = "RUN",
+        blocker_summary: str | None = None,
+        last_candidate_sha: str | None = None,
+        updated_at: float = 100.0,
+        machine: str = "",
+    ) -> LaneRecord:
+        return LaneRecord(
+            lane_id=lane_id,
+            issue_id=issue_id,
+            repo_root=str(self.home_dir / repo_name),
+            repo_name=repo_name,
+            worktree_path=worktree_path,
+            branch=f"factory/{issue_id}",
+            base_branch="main",
+            base_sha="0" * 40,
+            delivery_mode="deliver",
+            delivery_style="local_squash_no_ci",
+            lane_count=1,
+            builder_model="gemini-helium-high",
+            workspace_id=None,
+            orch_pane=None,
+            brain_pane=None,
+            build_pane=None,
+            pi_run_id=None,
+            stage=stage,
+            status=status,
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha=last_candidate_sha,
+            last_ceo_wake_key=None,
+            blocker_summary=blocker_summary,
+            created_at=50.0,
+            updated_at=updated_at,
+            completed_at=updated_at if status in ("DONE", "CLEANED", "CANCELLED") else None,
+            machine=machine,
+        )
+
+    def _make_release(
+        self,
+        *,
+        release_id: str = "rel-1",
+        lane_id: str | None = "lane-1",
+        issue_id: str | None = "dotfiles-1",
+        repo_name: str = "dotfiles",
+        commit_sha: str = "abc123def456",
+        pr_url: str | None = "https://git.butakov.su/nevalions/dotfiles/pulls/42",
+        status: str = "post_merge_ci",
+        failed_checks: list[str] | None = None,
+        risk_flags: list[str] | None = None,
+        stages: list[dict] | None = None,
+        current_stage_idx: int = 0,
+        rollout_detail: str | None = None,
+        error_summary: str | None = None,
+        updated_at: float = 200.0,
+        machine: str = "",
+    ) -> ReleaseRecord:
+        return ReleaseRecord(
+            release_id=release_id,
+            lane_id=lane_id,
+            issue_id=issue_id,
+            repo_root=str(self.home_dir / repo_name),
+            repo_name=repo_name,
+            repo_slug=f"nevalions/{repo_name}",
+            base_branch="main",
+            commit_sha=commit_sha,
+            pr_number=42,
+            pr_url=pr_url,
+            tag=None,
+            status=status,
+            ci_state="pending",
+            ci_checks={},
+            failed_checks=list(failed_checks or []),
+            risk_flags=list(risk_flags or []),
+            stages=list(stages if stages is not None else [{"name": "prod"}]),
+            current_stage_idx=current_stage_idx,
+            deploy_mode="manual",
+            deploy_pid=None,
+            deploy_log_path=None,
+            kube_pr_number=None,
+            kube_pr_url=None,
+            kube_merge_sha=None,
+            previous_pins={},
+            rollback_cmd=None,
+            rollout_detail=rollout_detail,
+            last_notified_key=None,
+            error_summary=error_summary,
+            created_at=150.0,
+            updated_at=updated_at,
+            completed_at=updated_at if status in ("deployed", "ci_green", "skipped") else None,
+            machine=machine,
+        )
+
+    def _seed_tracked_action(self, action_id: str, bead_id: str, *, repo: str = "dotfiles") -> None:
+        self.ledger.upsert_thinker_watch_item(
+            f"bead_action:{action_id}",
+            item_type="bead_action",
+            thought_id=f"th-{action_id}",
+            action_id=action_id,
+            stage="completed",
+            status="completed",
+            outcome_status="promoted_bead",
+            resolved_repo=repo,
+            bead_id=bead_id,
+            now=10.0,
+        )
+
+    def test_report_bead_action_progress_contract_validation_and_redaction(self) -> None:
+        token = "secret-prog-tok-999"
+        seen: list[tuple[str, str, dict[str, str], dict]] = []
+
+        def transport(method, url, headers, body, timeout):
+            seen.append((method, url, dict(headers), json.loads(body.decode("utf-8"))))
+            return {"applied": True}
+
+        client = ThinkerApiClient("https://thinker.butakov.su", token, transport=transport)
+        self.assertEqual(len(VALID_BEAD_IMPL_STATUSES), 11)
+
+        client.report_bead_action_progress(
+            "act/1 x",
+            worker_id="w" * 200,
+            impl_status="implementing",
+            observed_at=1700000000.123456,
+        )
+        m, u, h, p = seen[-1]
+        self.assertEqual(m, "POST")
+        self.assertEqual(u, "https://thinker.butakov.su/api/factory/bead-actions/act%2F1%20x/progress")
+        self.assertEqual(h["Authorization"], f"Bearer {token}")
+        self.assertFalse(any(k.lower().startswith("remote-") for k in h))
+        self.assertEqual(len(p["worker_id"]), 128)
+        self.assertEqual(p["impl_status"], "implementing")
+        self.assertRegex(p["observed_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
+        for opt_key in ("bead_id", "lane_id", "pr_url", "commit_sha", "blocker_reason", "notes", "detail"):
+            self.assertNotIn(opt_key, p)
+
+        client.report_bead_action_progress(
+            "act-2",
+            worker_id=f"w-{token}-" + ("w" * 200),
+            impl_status="review",
+            observed_at="2026-12-21T12:00:00Z",
+            bead_id="b" * 200,
+            lane_id="l" * 200,
+            commit_sha="c" * 200,
+            blocker_reason=None,
+            notes=f"tok={token} " + ("n" * 10500),
+            pr_url="https://git.butakov.su/nevalions/dotfiles/pulls/7",
+            detail={
+                "reason_code": "repo_not_cloned",
+                "repo": "org/demo",
+                "nested": {"msg": f"tok={token}"},
+                "items": [f"i-{token}", 42, True, None],
+            },
+        )
+        p2 = seen[-1][3]
+        self.assertNotIn(token, p2["worker_id"])
+        self.assertIn("[REDACTED]", p2["worker_id"])
+        self.assertEqual(len(p2["worker_id"]), 128)
+        self.assertEqual(p2["observed_at"], "2026-12-21T12:00:00.000000Z")
+        self.assertEqual(len(p2["bead_id"]), 128)
+        self.assertEqual(len(p2["lane_id"]), 128)
+        self.assertEqual(len(p2["commit_sha"]), 128)
+        self.assertIn("blocker_reason", p2)
+        self.assertIsNone(p2["blocker_reason"])
+        self.assertNotIn(token, p2["notes"])
+        self.assertIn("[REDACTED]", p2["notes"])
+        self.assertEqual(len(p2["notes"]), 10000)
+        self.assertEqual(p2["pr_url"], "https://git.butakov.su/nevalions/dotfiles/pulls/7")
+        self.assertEqual(
+            p2["detail"],
+            {
+                "reason_code": "repo_not_cloned",
+                "repo": "org/demo",
+                "nested": {"msg": "tok=[REDACTED]"},
+                "items": ["i-[REDACTED]", 42, True, None],
+            },
+        )
+
+        with self.assertRaises(ValueError):
+            client.report_bead_action_progress(
+                "act-bad-detail",
+                worker_id="w1",
+                impl_status="failed",
+                observed_at=1700000002.0,
+                detail="not-a-dict",  # type: ignore[arg-type]
+            )
+
+        for bad_url in (
+            "ftp://example.com/pr/1",
+            "https:///no-netloc",
+            "https://example.com/has space",
+            "https://example.com/bad\nline",
+            "https://example.com/" + ("a" * 2050),
+            f"https://example.com/{token}",
+        ):
+            client.report_bead_action_progress(
+                "act-url",
+                worker_id="w1",
+                impl_status="pr_ci",
+                observed_at=1700000001.0,
+                pr_url=bad_url,
+                blocker_reason=f"err {token} " + ("x" * 2500),
+            )
+            p_bad = seen[-1][3]
+            self.assertNotIn("pr_url", p_bad, bad_url)
+            self.assertNotIn(token, p_bad["blocker_reason"])
+            self.assertEqual(len(p_bad["blocker_reason"]), 2000)
+
+        with self.assertRaises(ValueError):
+            client.report_bead_action_progress(
+                "act-bad",
+                worker_id="w1",
+                impl_status="not_a_real_status",
+                observed_at=1700000002.0,
+            )
+
+    def test_full_lifecycle_transitions_dedupe_and_blocker_clearing(self) -> None:
+        self._seed_tracked_action("act-life", "dotfiles-life")
+        wt = self.root / "wt-life"
+        fdir = wt / ".factory"
+        fdir.mkdir(parents=True)
+
+        progress_calls: list[dict] = []
+        now_box = [1000.0]
+
+        def transport(method, url, headers, body, timeout):
+            payload = json.loads(body.decode("utf-8")) if body else None
+            if url.endswith("/api/factory/claim"):
+                return {"organize_batch": [], "analyze_batch": [], "bead_actions": []}
+            if url.endswith("/progress"):
+                progress_calls.append(payload)
+                return {"applied": True, "action": {"last_synced_at": payload["observed_at"]}}
+            return {"ok": True}
+
+        api = ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport)
+        watcher = ThinkerWatcher(self.ledger, api_client=api, now_fn=lambda: now_box[0])
+        cfg = ThinkerWatchConfig(enabled=True)
+
+        def step(lane: LaneRecord | None = None, release: ReleaseRecord | None = None, *, dt: float = 10.0) -> dict:
+            now_box[0] += dt
+            with mock.patch.object(self.ledger, "list_lanes", return_value=[lane] if lane else []), mock.patch.object(
+                self.ledger, "list_releases", return_value=[release] if release else []
+            ):
+                return watcher.tick(cfg_override=cfg, force=True)
+
+        lane_plan = self._make_lane(issue_id="dotfiles-life", worktree_path=str(wt), stage="plan", status="RUN", updated_at=100.0)
+        res = step(lane_plan)
+        self.assertTrue(res["ok"])
+        self.assertEqual(progress_calls[-1]["impl_status"], "planned")
+        self.assertNotIn("blocker_reason", progress_calls[-1])
+
+        count_before = len(progress_calls)
+        step(lane_plan)
+        self.assertEqual(len(progress_calls), count_before)
+
+        step(self._make_lane(issue_id="dotfiles-life", worktree_path=str(wt), stage="implement", status="RUN", updated_at=110.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "implementing")
+
+        step(self._make_lane(issue_id="dotfiles-life", worktree_path=str(wt), stage="review", status="RUN", last_candidate_sha="a" * 64, updated_at=120.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "review")
+        self.assertNotIn("commit_sha", progress_calls[-1])
+
+        (fdir / "intake_questions.json").write_text(json.dumps({"questions": ["Which cluster?"]}), encoding="utf-8")
+        step(self._make_lane(issue_id="dotfiles-life", worktree_path=str(wt), stage="plan", status="AWAIT_INTAKE", updated_at=130.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "blocked")
+        self.assertIn("Which cluster?", progress_calls[-1]["blocker_reason"])
+
+        (fdir / "intake_questions.json").unlink()
+        step(self._make_lane(issue_id="dotfiles-life", worktree_path=str(wt), stage="implement", status="RUN", updated_at=140.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "implementing")
+        self.assertIn("blocker_reason", progress_calls[-1])
+        self.assertIsNone(progress_calls[-1]["blocker_reason"])
+
+        step(self._make_lane(issue_id="dotfiles-life", worktree_path=str(wt), stage="review", status="RUN", updated_at=150.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "review")
+        self.assertNotIn("blocker_reason", progress_calls[-1])
+
+        (fdir / "delivery.json").write_text(
+            json.dumps({"status": "pr_open", "pr_url": "https://git.butakov.su/nevalions/dotfiles/pulls/99", "commit_sha": "sha-pr-99"}),
+            encoding="utf-8",
+        )
+        step(self._make_lane(issue_id="dotfiles-life", worktree_path=str(wt), stage="deliver", status="RUN", updated_at=160.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "pr_ci")
+        self.assertEqual(progress_calls[-1]["pr_url"], "https://git.butakov.su/nevalions/dotfiles/pulls/99")
+        self.assertEqual(progress_calls[-1]["commit_sha"], "sha-pr-99")
+
+        step(self._make_lane(issue_id="dotfiles-life", worktree_path=str(wt), stage="deliver", status="DONE", updated_at=170.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "pr_ci")
+
+        (fdir / "delivery.json").write_text(json.dumps({"status": "delivered", "commit_sha": "sha-merged"}), encoding="utf-8")
+        done_lane = self._make_lane(issue_id="dotfiles-life", worktree_path=str(wt), stage="done", status="DONE", updated_at=180.0)
+        step(done_lane)
+        self.assertEqual(progress_calls[-1]["impl_status"], "done")
+
+        step(done_lane, self._make_release(issue_id="dotfiles-life", status="post_merge_ci", commit_sha="sha-merged", updated_at=190.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "pr_ci")
+
+        step(
+            done_lane,
+            self._make_release(
+                issue_id="dotfiles-life",
+                status="await_deploy_approval",
+                stages=[{"name": "bay-prod"}],
+                risk_flags=["schema_change"],
+                updated_at=200.0,
+            ),
+        )
+        self.assertEqual(progress_calls[-1]["impl_status"], "blocked")
+        self.assertIn("bay-prod", progress_calls[-1]["blocker_reason"])
+        self.assertIn("schema_change", progress_calls[-1]["blocker_reason"])
+
+        step(done_lane, self._make_release(issue_id="dotfiles-life", status="watching_autodeploy", updated_at=210.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "deploying")
+        self.assertIsNone(progress_calls[-1]["blocker_reason"])
+
+        step(done_lane, self._make_release(issue_id="dotfiles-life", status="verifying_rollout", updated_at=220.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "deploying")
+
+        step(done_lane, self._make_release(issue_id="dotfiles-life", status="deployed", updated_at=230.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "done")
+
+        step(done_lane, self._make_release(issue_id="dotfiles-life", status="ci_failed", failed_checks=["pytest"], updated_at=240.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "failed")
+        self.assertIn("pytest", progress_calls[-1]["blocker_reason"])
+
+        step(done_lane, self._make_release(issue_id="dotfiles-life", status="rollout_failed", rollout_detail="pod crashloop", updated_at=250.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "failed")
+        self.assertIn("pod crashloop", progress_calls[-1]["blocker_reason"])
+
+        step(done_lane, self._make_release(issue_id="dotfiles-life", status="skipped", updated_at=260.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "done")
+
+        step(self._make_lane(issue_id="dotfiles-life", worktree_path=str(wt), stage="plan", status="CANCELLED", updated_at=270.0))
+        self.assertEqual(progress_calls[-1]["impl_status"], "cancelled")
+
+    def test_delivery_commit_sha_precedence_and_active_lane_over_terminal(self) -> None:
+        self._seed_tracked_action("act-sha", "dotfiles-sha")
+        wt = self.root / "wt-sha"
+        fdir = wt / ".factory"
+        fdir.mkdir(parents=True)
+        progress_calls: list[dict] = []
+        now_box = [2000.0]
+
+        def transport(method, url, headers, body, timeout):
+            if url.endswith("/api/factory/claim"):
+                return {"organize_batch": [], "analyze_batch": [], "bead_actions": []}
+            if url.endswith("/progress"):
+                progress_calls.append(json.loads(body.decode("utf-8")))
+                return {"applied": True}
+            return {"ok": True}
+
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+            now_fn=lambda: now_box[0],
+        )
+        cfg = ThinkerWatchConfig(enabled=True)
+
+        cases = [
+            ({"status": "delivered", "merge_commit_sha": "sha-merge", "commit_sha": "sha-commit", "remote_sha": "sha-remote", "source_sha": "sha-src"}, "sha-merge"),
+            ({"status": "delivered", "commit_sha": "sha-commit", "remote_sha": "sha-remote", "source_sha": "sha-src"}, "sha-commit"),
+            ({"status": "delivered", "remote_sha": "sha-remote", "source_sha": "sha-src"}, "sha-remote"),
+            ({"status": "delivered", "source_sha": "sha-src"}, "sha-src"),
+            ({"status": "delivered", "merged_sha": "sha-legacy-ignored"}, None),
+        ]
+        for idx, (delivery_doc, expected_sha) in enumerate(cases):
+            now_box[0] += 10.0
+            (fdir / "delivery.json").write_text(json.dumps(delivery_doc), encoding="utf-8")
+            active_lane = self._make_lane(
+                lane_id=f"lane-act-{idx}",
+                issue_id="dotfiles-sha",
+                worktree_path=str(wt),
+                stage="deliver",
+                status="RUN",
+                last_candidate_sha="f" * 64,
+                updated_at=100.0,
+            )
+            newer_cancelled = self._make_lane(
+                lane_id=f"lane-old-{idx}",
+                issue_id="dotfiles-sha",
+                worktree_path=str(wt),
+                stage="plan",
+                status="CANCELLED",
+                updated_at=999.0,
+            )
+            with mock.patch.object(self.ledger, "list_lanes", return_value=[active_lane, newer_cancelled]):
+                watcher.tick(cfg_override=cfg, force=True)
+            self.assertEqual(progress_calls[-1]["impl_status"], "pr_ci")
+            self.assertEqual(progress_calls[-1]["lane_id"], f"lane-act-{idx}")
+            self.assertEqual(progress_calls[-1].get("commit_sha"), expected_sha)
+
+    def test_blocked_delivery_ci_failed_and_blocker_json(self) -> None:
+        self._seed_tracked_action("act-blk", "dotfiles-blk")
+        wt = self.root / "wt-blk"
+        fdir = wt / ".factory"
+        fdir.mkdir(parents=True)
+        (fdir / "blocker.json").write_text(json.dumps({"summary": "Need approval"}), encoding="utf-8")
+        progress_calls: list[dict] = []
+
+        def transport(method, url, headers, body, timeout):
+            if url.endswith("/api/factory/claim"):
+                return {"organize_batch": [], "analyze_batch": [], "bead_actions": []}
+            if url.endswith("/progress"):
+                progress_calls.append(json.loads(body.decode("utf-8")))
+                return {"applied": True}
+            return {"ok": True}
+
+        watcher = ThinkerWatcher(self.ledger, api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport))
+        with mock.patch.object(
+            self.ledger,
+            "list_lanes",
+            return_value=[self._make_lane(issue_id="dotfiles-blk", worktree_path=str(wt), status="NEEDS_USER", stage="review", updated_at=100.0)],
+        ):
+            watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True), force=True)
+        self.assertEqual(progress_calls[-1]["impl_status"], "blocked")
+        self.assertEqual(progress_calls[-1]["blocker_reason"], "Need approval")
+
+        (fdir / "blocker.json").unlink()
+        (fdir / "delivery.json").write_text(json.dumps({"status": "ci_failed", "summary": "lint red"}), encoding="utf-8")
+        with mock.patch.object(
+            self.ledger,
+            "list_lanes",
+            return_value=[self._make_lane(issue_id="dotfiles-blk", worktree_path=str(wt), status="BLOCKED_LANE", stage="deliver", updated_at=110.0)],
+        ):
+            watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True), force=True)
+        self.assertEqual(progress_calls[-1]["impl_status"], "failed")
+        self.assertEqual(progress_calls[-1]["blocker_reason"], "lint red")
+
+    def test_manual_override_and_stale_sync_monotonic_recovery(self) -> None:
+        self._seed_tracked_action("act-mo", "dotfiles-mo")
+        self._seed_tracked_action("act-stale", "dotfiles-stale")
+        calls: list[tuple[str, dict]] = []
+        stale_attempt = [0]
+        server_future_iso = _format_utc_iso(5000.0)
+
+        def transport(method, url, headers, body, timeout):
+            payload = json.loads(body.decode("utf-8")) if body else None
+            if url.endswith("/api/factory/claim"):
+                return {"organize_batch": [], "analyze_batch": [], "bead_actions": []}
+            if url.endswith("/act-mo/progress"):
+                calls.append(("mo", payload))
+                return {"applied": False, "ignored_reason": "manual_override_active", "action": {"manual_override": True}}
+            if url.endswith("/act-stale/progress"):
+                calls.append(("stale", payload))
+                stale_attempt[0] += 1
+                if stale_attempt[0] == 1:
+                    return {"applied": False, "ignored_reason": "stale_sync", "action": {"last_synced_at": server_future_iso}}
+                return {"applied": True, "action": {"last_synced_at": payload["observed_at"]}}
+            return {"ok": True}
+
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+            now_fn=lambda: 1000.0,
+        )
+        lanes = [
+            self._make_lane(lane_id="l-mo", issue_id="dotfiles-mo", stage="implement", updated_at=100.0),
+            self._make_lane(lane_id="l-st", issue_id="dotfiles-stale", stage="implement", updated_at=100.0),
+        ]
+        with mock.patch.object(self.ledger, "list_lanes", return_value=lanes):
+            res1 = watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True), force=True)
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["errors"], [])
+
+            res2 = watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True), force=True)
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["errors"], [])
+
+        mo_calls = [p for tag, p in calls if tag == "mo"]
+        stale_calls = [p for tag, p in calls if tag == "stale"]
+        self.assertEqual(len(mo_calls), 1)
+        self.assertEqual(len(stale_calls), 2)
+        first_ts = _parse_utc_iso_ts(stale_calls[0]["observed_at"])
+        second_ts = _parse_utc_iso_ts(stale_calls[1]["observed_at"])
+        assert first_ts is not None and second_ts is not None
+        self.assertEqual(first_ts, 1000.0)
+        self.assertGreater(second_ts, 5000.0)
+
+        mo_item = self.ledger.get_thinker_watch_item("bead_action:act-mo")
+        assert mo_item is not None
+        self.assertTrue(json.loads(mo_item.meta_json)["progress_sync"]["manual_override"])
+        self.assertTrue(json.loads(mo_item.meta_json)["progress_sync"]["stopped"])
+
+    def test_pre_v016_404_405_fallback_vs_action_not_found_stop(self) -> None:
+        self._seed_tracked_action("act-old", "dotfiles-old")
+        code_box = [404, b'{"detail":"Not Found"}']
+        attempts = [0]
+
+        def transport(method, url, headers, body, timeout):
+            if url.endswith("/api/factory/claim"):
+                return {"organize_batch": [], "analyze_batch": [], "bead_actions": []}
+            if url.endswith("/progress"):
+                attempts[0] += 1
+                raise urllib.error.HTTPError(url, code_box[0], "Err", hdrs=None, fp=io.BytesIO(code_box[1]))
+            return {"ok": True}
+
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+        )
+        lane = self._make_lane(issue_id="dotfiles-old", stage="review")
+        with mock.patch.object(self.ledger, "list_lanes", return_value=[lane]):
+            for status_code, body in ((404, b'{"detail":"Not Found"}'), (405, b'{"detail":"Method Not Allowed"}')):
+                code_box[0] = status_code
+                code_box[1] = body
+                res = watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True), force=True)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["errors"], [])
+
+            item_mid = self.ledger.get_thinker_watch_item("bead_action:act-old")
+            assert item_mid is not None
+            self.assertFalse(json.loads(item_mid.meta_json).get("progress_sync", {}).get("stopped", False))
+
+            code_box[0] = 404
+            code_box[1] = b'{"detail":"Bead action not found"}'
+            res_nf = watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True), force=True)
+            self.assertTrue(res_nf["ok"])
+            self.assertEqual(attempts[0], 3)
+
+            res_after = watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True), force=True)
+            self.assertTrue(res_after["ok"])
+            self.assertEqual(attempts[0], 3)
+
+        item_done = self.ledger.get_thinker_watch_item("bead_action:act-old")
+        assert item_done is not None
+        self.assertEqual(json.loads(item_done.meta_json)["progress_sync"]["stop_reason"], "action_not_found")
+
+    def test_federated_fleet_snapshots_sync_and_controller_wiring(self) -> None:
+        self._seed_tracked_action("act-rem", "thinker-9", repo="thinker")
+        remote_lane = self._make_lane(
+            lane_id="rem-lane-9",
+            issue_id="thinker-9",
+            repo_name="thinker",
+            stage="implement",
+            status="RUN",
+            machine="worker-1",
+            updated_at=300.0,
+        )
+        remote_rel = self._make_release(
+            release_id="rem-rel-9",
+            lane_id="rem-lane-9",
+            issue_id="thinker-9",
+            repo_name="thinker",
+            status="deploying",
+            machine="worker-1",
+            updated_at=400.0,
+        )
+        offline_snap = RemoteHostSnapshot(
+            machine="worker-off",
+            state="offline",
+            ok=False,
+            lanes=[self._make_lane(lane_id="bad", issue_id="thinker-9", status="CANCELLED", updated_at=999.0)],
+        )
+        online_snap = RemoteHostSnapshot(
+            machine="worker-1",
+            state="online",
+            ok=True,
+            lanes=[remote_lane],
+            releases=[remote_rel],
+        )
+        calls: list[dict] = []
+
+        def transport(method, url, headers, body, timeout):
+            if url.endswith("/api/factory/claim"):
+                return {"organize_batch": [], "analyze_batch": [], "bead_actions": []}
+            if url.endswith("/progress"):
+                calls.append(json.loads(body.decode("utf-8")))
+                return {"applied": True}
+            return {"ok": True}
+
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+            fleet_snapshots_fn=lambda: [offline_snap, online_snap],
+        )
+        res = watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True), force=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["impl_status"], "deploying")
+        self.assertEqual(calls[0]["lane_id"], "rem-lane-9")
+
+        ctl = FactoryController(ledger=self.ledger, herdr=HerdrClient(dry_run=True), dry_run=True)
+        ctl._fleet_snapshots = [online_snap]
+        self.assertIsNotNone(ctl.thinker_watcher._fleet_snapshots_fn)
+        assert ctl.thinker_watcher._fleet_snapshots_fn is not None
+        self.assertEqual(ctl.thinker_watcher._fleet_snapshots_fn(), [online_snap])
+
+    def test_forgejo_repo_hardening_reason_codes_and_error_isolation(self) -> None:
+        code_dir = self.home_dir / "code"
+        missing_beads = code_dir / "no-beads-repo"
+        missing_beads.mkdir()
+        (missing_beads / ".git").mkdir()
+
+        redirect_repo = code_dir / "redirect-repo"
+        (redirect_repo / ".beads").mkdir(parents=True)
+        (redirect_repo / ".beads" / "redirect").write_text("../elsewhere/.beads\n", encoding="utf-8")
+
+        wt_repo = code_dir / "wt-repo"
+        wt_repo.mkdir()
+        (wt_repo / ".git").write_text("gitdir: /some/other/repo/.git/worktrees/wt\n", encoding="utf-8")
+
+        owner_ok = code_dir / "good-repo"
+        (owner_ok / ".beads").mkdir(parents=True)
+        (owner_ok / ".git").mkdir()
+
+        actions = [
+            {"id": "a-missing", "thought_id": "t1", "repo": "", "title": "Empty repo"},
+            {"id": "a-trav", "thought_id": "t2", "repo": "../escape", "title": "Traversal"},
+            {"id": "a-multi", "thought_id": "t3", "repo": "a/b/c", "title": "Too many slashes"},
+            {"id": "a-abs", "thought_id": "t4", "repo": "/etc/passwd", "title": "Abs path"},
+            {"id": "a-uncloned", "thought_id": "t5", "repo": "org/not-here", "title": "Not cloned"},
+            {"id": "a-nobeards", "thought_id": "t6", "repo": "org/no-beads-repo", "title": "No beads"},
+            {"id": "a-redir", "thought_id": "t7", "repo": "redirect-repo", "title": "Redirect"},
+            {"id": "a-wt", "thought_id": "t8", "repo": "wt-repo", "title": "Worktree"},
+            {"id": "a-apierr", "thought_id": "t9", "repo": "still-missing", "title": "Transient API err"},
+            {"id": "a-ok", "thought_id": "t10", "repo": "nevalions/good-repo", "title": "Valid owner/name"},
+        ]
+        complete_calls: dict[str, dict] = {}
+        progress_calls: dict[str, dict] = {}
+
+        def transport(method, url, headers, body, timeout):
+            payload = json.loads(body.decode("utf-8")) if body else None
+            if url.endswith("/api/factory/claim"):
+                return {"organize_batch": [], "analyze_batch": [], "bead_actions": actions}
+            if "/a-apierr/" in url:
+                raise urllib.error.HTTPError(url, 503, "Down", hdrs=None, fp=io.BytesIO(b"down"))
+            if url.endswith("/complete"):
+                aid = url.split("/")[-2]
+                complete_calls[aid] = payload
+                return {"ok": True}
+            if url.endswith("/progress"):
+                aid = url.split("/")[-2]
+                progress_calls[aid] = payload
+                return {"applied": True}
+            return {"ok": True}
+
+        filed: list[str] = []
+
+        def fake_file_bead(repo_path, title, **kwargs):
+            filed.append(repo_path.name)
+            return {"ok": True, "issue_id": "good-1"}
+
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+            discover_repos_fn=lambda: [owner_ok],
+            file_bead_fn=fake_file_bead,
+            home_dir=self.home_dir,
+        )
+        res = watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True))
+        self.assertFalse(res["ok"])
+        self.assertEqual(filed, ["good-repo"])
+        by_id = {r["action_id"]: r for r in res["bead_actions"]}
+        self.assertEqual(by_id["a-missing"]["reason_code"], "missing_repo_name")
+        self.assertEqual(by_id["a-trav"]["reason_code"], "invalid_repo_name")
+        self.assertEqual(by_id["a-multi"]["reason_code"], "invalid_repo_name")
+        self.assertEqual(by_id["a-abs"]["reason_code"], "invalid_repo_name")
+        self.assertEqual(by_id["a-uncloned"]["reason_code"], "repo_not_cloned")
+        self.assertEqual(by_id["a-nobeards"]["reason_code"], "repo_missing_beads")
+        self.assertEqual(by_id["a-redir"]["reason_code"], "repo_beads_redirect")
+        self.assertEqual(by_id["a-wt"]["reason_code"], "repo_git_worktree")
+        self.assertEqual(by_id["a-apierr"]["reason_code"], "repo_not_cloned")
+        self.assertTrue(by_id["a-ok"]["ok"])
+        self.assertEqual(by_id["a-ok"]["bead_id"], "good-1")
+
+        self.assertFalse(complete_calls["a-uncloned"]["success"])
+        self.assertIn("not cloned locally", complete_calls["a-uncloned"]["error"])
+        self.assertEqual(progress_calls["a-uncloned"]["impl_status"], "failed")
+        self.assertNotIn("notes", progress_calls["a-uncloned"])
+        self.assertEqual(
+            progress_calls["a-uncloned"]["detail"],
+            {"reason_code": "repo_not_cloned", "repo": "org/not-here"},
+        )
+        self.assertIn("bd init", progress_calls["a-nobeards"]["blocker_reason"])
+        self.assertIn(".beads/redirect", progress_calls["a-redir"]["blocker_reason"])
+        self.assertIn("worktree", progress_calls["a-wt"]["blocker_reason"])
+        self.assertTrue(complete_calls["a-ok"]["success"])
+        self.assertEqual(complete_calls["a-ok"]["repo"], "good-repo")
+
+    def test_complete_last_synced_at_advances_observed_at_on_fail_and_success(self) -> None:
+        server_future_iso = _format_utc_iso(5000.0)
+        ok_repo = self.home_dir / "code" / "skew-ok-repo"
+        (ok_repo / ".beads").mkdir(parents=True)
+        (ok_repo / ".git").mkdir()
+        progress_calls: dict[str, dict] = {}
+        stale_returned = [False]
+
+        def transport(method, url, headers, body, timeout):
+            payload = json.loads(body.decode("utf-8")) if body else None
+            if url.endswith("/api/factory/claim"):
+                return {
+                    "organize_batch": [],
+                    "analyze_batch": [],
+                    "bead_actions": [
+                        {"id": "a-skew-fail", "thought_id": "t1", "repo": "org/skew-missing", "title": "Missing"},
+                        {"id": "a-skew-stale", "thought_id": "t2", "repo": "org/skew-stale", "title": "Stale"},
+                        {"id": "a-skew-ok", "thought_id": "t3", "repo": "skew-ok-repo", "title": "OK"},
+                    ],
+                }
+            if url.endswith("/complete"):
+                return {"ok": True, "action": {"last_synced_at": server_future_iso}}
+            if url.endswith("/progress"):
+                aid = url.split("/")[-2]
+                progress_calls[aid] = payload
+                if aid == "a-skew-stale" and not stale_returned[0]:
+                    stale_returned[0] = True
+                    return {"applied": False, "ignored_reason": "stale_sync", "action": {"last_synced_at": server_future_iso}}
+                return {"applied": True, "action": {"last_synced_at": payload["observed_at"]}}
+            return {"ok": True}
+
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+            discover_repos_fn=lambda: [ok_repo],
+            file_bead_fn=lambda repo_path, title, **kwargs: {"ok": True, "issue_id": "skew-1"},
+            home_dir=self.home_dir,
+            now_fn=lambda: 1000.0,
+        )
+        ok_lane = self._make_lane(lane_id="l-skew", issue_id="skew-1", repo_name="skew-ok-repo", stage="implement", updated_at=100.0)
+        with mock.patch.object(self.ledger, "list_lanes", return_value=[ok_lane]):
+            watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True), force=True)
+
+        fail_obs = _parse_utc_iso_ts(progress_calls["a-skew-fail"]["observed_at"])
+        assert fail_obs is not None
+        self.assertGreater(fail_obs, 5000.0)
+        self.assertNotIn("notes", progress_calls["a-skew-fail"])
+        self.assertEqual(
+            progress_calls["a-skew-fail"]["detail"],
+            {"reason_code": "repo_not_cloned", "repo": "org/skew-missing"},
+        )
+
+        stale_item = self.ledger.get_thinker_watch_item("bead_action:a-skew-stale")
+        assert stale_item is not None
+        stale_sync = json.loads(stale_item.meta_json)["progress_sync"]
+        self.assertEqual(stale_sync["last_ignored_reason"], "stale_sync")
+        self.assertNotIn("last_impl_status", stale_sync)
+        self.assertFalse(stale_sync.get("has_blocker", False))
+
+        ok_obs = _parse_utc_iso_ts(progress_calls["a-skew-ok"]["observed_at"])
+        assert ok_obs is not None
+        self.assertGreater(ok_obs, 5000.0)
+        ok_item = self.ledger.get_thinker_watch_item("bead_action:a-skew-ok")
+        assert ok_item is not None
+        self.assertEqual(json.loads(ok_item.meta_json)["progress_sync"]["server_last_synced_at"], progress_calls["a-skew-ok"]["observed_at"])
+
+    def test_file_bead_failure_tolerates_complete_api_error(self) -> None:
+        good_repo = self.home_dir / "code" / "fb-err-repo"
+        good_repo.mkdir()
+        (good_repo / ".git").mkdir()
+
+        def transport(method, url, headers, body, timeout):
+            if url.endswith("/api/factory/claim"):
+                return {
+                    "organize_batch": [],
+                    "analyze_batch": [],
+                    "bead_actions": [
+                        {"id": "a-exc", "thought_id": "t1", "repo": "fb-err-repo", "title": "Exc"},
+                        {"id": "a-miss", "thought_id": "t2", "repo": "fb-err-repo", "title": "Miss"},
+                    ],
+                }
+            if url.endswith("/complete"):
+                raise urllib.error.HTTPError(url, 503, "Down", hdrs=None, fp=io.BytesIO(b"down"))
+            return {"ok": True}
+
+        def fake_file_bead(repo_path, title, **kwargs):
+            if title == "Exc":
+                raise RuntimeError("bd boom")
+            return {"ok": False, "error": "missing id"}
+
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+            discover_repos_fn=lambda: [good_repo],
+            file_bead_fn=fake_file_bead,
+            home_dir=self.home_dir,
+        )
+        res = watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True))
+        self.assertFalse(res["ok"])
+        by_id = {r["action_id"]: r for r in res["bead_actions"]}
+        self.assertIn("bd boom", by_id["a-exc"]["error"])
+        self.assertEqual(by_id["a-miss"]["error"], "missing id")
+        self.assertEqual(self.ledger.get_thinker_watch_item("bead_action:a-exc").status, "failed")  # type: ignore[union-attr]
+        self.assertEqual(self.ledger.get_thinker_watch_item("bead_action:a-miss").status, "failed")  # type: ignore[union-attr]
+
+    def test_real_file_bead_enforces_onboarded_beads_and_complete_manual_override(self) -> None:
+        raw_repo = self.home_dir / "code" / "raw-no-beads"
+        raw_repo.mkdir()
+        (raw_repo / ".git").mkdir()
+        progress_hit = [False]
+
+        def transport(method, url, headers, body, timeout):
+            if url.endswith("/api/factory/claim"):
+                return {
+                    "organize_batch": [],
+                    "analyze_batch": [],
+                    "bead_actions": [
+                        {"id": "a-real", "thought_id": "tr", "repo": "raw-no-beads", "title": "Should fail"}
+                    ],
+                }
+            if url.endswith("/complete"):
+                return {"ok": True, "action": {"manual_override": True}}
+            if url.endswith("/progress"):
+                progress_hit[0] = True
+                return {"applied": True}
+            return {"ok": True}
+
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+            discover_repos_fn=lambda: [raw_repo],
+            home_dir=self.home_dir,
+        )
+        res = watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["bead_actions"][0]["reason_code"], "repo_missing_beads")
+        self.assertTrue(res["bead_actions"][0]["manual_override"])
+        self.assertFalse(progress_hit[0])
 
 
 if __name__ == "__main__":
