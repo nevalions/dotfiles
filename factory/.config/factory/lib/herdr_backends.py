@@ -6,6 +6,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import select
 import shlex
 import shutil
@@ -42,6 +43,14 @@ AGY_MODEL_PROPAGATED_MARKER = "Propagating selected model override to backend:"
 AGY_AUTO_MODE_OVERRIDE_MARKER = "--mode: overriding agent mode to auto"
 AGY_AUTO_MODE_ACTIVE_MARKER = "SetCycleMode called: auto"
 AGY_CCPA_FALLBACK_MARKER = "falling back to CCPA"
+AGY_MODEL_ERROR_RE = re.compile(
+    r"(?:failed to apply model override|Failed to resolve model flag)",
+    re.IGNORECASE,
+)
+AGY_NETWORK_TIMEOUT_RE = re.compile(
+    r"(?:TLS handshake timeout|FetchAvailableModels failed|Failed to poll FetchAvailableModels|Failed to refresh experiments|loadCodeAssist.*context deadline exceeded)",
+    re.IGNORECASE,
+)
 
 
 def _extract_agy_pid_from_hc_raw(raw: Mapping[str, Any] | None) -> int | None:
@@ -94,10 +103,14 @@ def _agy_log_bootstrap_status(
             "model_propagated": False,
             "auto_mode": "unknown",
             "ccpa_fallback": False,
+            "model_resolution_errors": 0,
+            "network_timeouts": 0,
             "log_readable": False,
         }
     exp_ok = AGY_EXPERIMENTS_REFRESHED_MARKER in text
     model_ok = AGY_MODEL_PROPAGATED_MARKER in text
+    model_resolution_errors = sum(1 for line in text.splitlines() if AGY_MODEL_ERROR_RE.search(line))
+    network_timeouts = sum(1 for line in text.splitlines() if AGY_NETWORK_TIMEOUT_RE.search(line))
     if AGY_AUTO_MODE_ACTIVE_MARKER in text:
         auto_mode = "active"
     elif AGY_AUTO_MODE_OVERRIDE_MARKER in text:
@@ -116,6 +129,8 @@ def _agy_log_bootstrap_status(
         "model_propagated": model_ok,
         "auto_mode": auto_mode,
         "ccpa_fallback": AGY_CCPA_FALLBACK_MARKER in text,
+        "model_resolution_errors": model_resolution_errors,
+        "network_timeouts": network_timeouts,
         "log_readable": True,
     }
 
@@ -714,6 +729,8 @@ class HerdrBackend(ABC):
             "model_propagated": True,
             "auto_mode": "not_requested",
             "ccpa_fallback": False,
+            "model_resolution_errors": 0,
+            "network_timeouts": 0,
             "log_readable": False,
         }
 
@@ -2424,6 +2441,8 @@ class HerdrAppBackend(HerdrBackend):
             "model_propagated": True,
             "auto_mode": "not_requested",
             "ccpa_fallback": False,
+            "model_resolution_errors": 0,
+            "network_timeouts": 0,
             "log_readable": False,
         }
         if self.machine:
@@ -2546,6 +2565,13 @@ class HerdrAppBackend(HerdrBackend):
                     if st["experiments_refreshed"] and st["auto_mode"] == "missing"
                     else "model/experiments not ready"
                 )
+                diag_parts: list[str] = []
+                if st.get("model_resolution_errors"):
+                    diag_parts.append(f"model_errors={st['model_resolution_errors']}")
+                if st.get("network_timeouts"):
+                    diag_parts.append(f"network_timeouts={st['network_timeouts']}")
+                if diag_parts:
+                    reason = f"{reason} [{', '.join(diag_parts)}]"
                 raise HerdrError(f"agent_not_ready: {name} agy bootstrap incomplete ({reason})")
 
     def _wait_for_agent_ready(

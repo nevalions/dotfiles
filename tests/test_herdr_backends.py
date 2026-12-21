@@ -1559,11 +1559,63 @@ class TestHerdrAppBackend(unittest.TestCase):
                 "model_propagated": True,
                 "auto_mode": "missing",
                 "ccpa_fallback": True,
+                "model_resolution_errors": 0,
+                "network_timeouts": 0,
                 "log_readable": True,
             }
             with mock.patch.object(client.backend, "agy_bootstrap_status", return_value=expected) as mock_st:
                 self.assertEqual(client.agy_bootstrap_status("t4", require_model=True), expected)
                 mock_st.assert_called_once_with("t4", require_model=True, require_auto_mode=None)
+
+            tls_stalled_log = (
+                "E1221 08:55:40.103 1 common.go:373] failed to apply model override: "
+                "model gemini-4-neon-high is not recognized as a known model or custom model in settings\n"
+                'W1221 08:55:50.153 337 cache.go:303] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": '
+                "net/http: TLS handshake timeout\n"
+                "W1221 08:55:50.153 443 model_config_manager.go:107] Failed to resolve model flag gemini-4-neon-high: "
+                "model gemini-4-neon-high is not recognized as a known model or custom model in settings\n"
+                "I1221 08:55:52.018 184 experiment_manager.go:118] Experiments refreshed after login\n"
+            )
+            log_path.write_text(tls_stalled_log, encoding="utf-8")
+            stalled_clock = iter([0.0, 0.0, 0.0, 0.5, 1.0, 1.5])
+            with (
+                mock.patch.object(self.backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(self.backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+                mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(stalled_clock, 2.0)),
+                mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+            ):
+                st_stalled = self.backend.agy_bootstrap_status("t4", require_model=True)
+                self.assertFalse(st_stalled["ready"])
+                self.assertEqual(st_stalled["model_resolution_errors"], 2)
+                self.assertEqual(st_stalled["network_timeouts"], 1)
+                with self.assertRaisesRegex(
+                    HerdrError,
+                    r"agent_not_ready.*model/experiments not ready \[model_errors=2, network_timeouts=1\]",
+                ):
+                    self.backend._wait_for_agent_ready(
+                        "ceo",
+                        "t4",
+                        30000,
+                        agent_kind="agy",
+                        experiment_timeout_s=1.0,
+                        require_model=True,
+                    )
+
+            log_path.write_text(
+                tls_stalled_log
+                + 'I1221 08:56:49.031 919 model_config_manager.go:410] Propagating selected model override to backend: label="Gemini Neon (High)"\n',
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(self.backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(self.backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+            ):
+                st_recovered = self.backend.agy_bootstrap_status("t4", require_model=True)
+                self.assertTrue(st_recovered["ready"])
+                self.assertEqual(st_recovered["model_resolution_errors"], 2)
+                self.assertEqual(st_recovered["network_timeouts"], 1)
 
 
 class TestHerdrClientFacadeAndIntegration(unittest.TestCase):

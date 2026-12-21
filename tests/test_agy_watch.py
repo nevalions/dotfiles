@@ -793,6 +793,91 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
             self.assertEqual(res_fast_ok["checks"]["models"]["status"], "ok")
             self.assertEqual(res_fast_ok["checks"]["models"]["attempts"], 1)
 
+    def test_run_agy_smoke_warns_on_transient_model_and_tls_timeout_logs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-smoke-tls-") as td, mock.patch.dict(
+            os.environ,
+            {
+                "FACTORY_PROACTIVE_CONFIG": str(Path(td) / "proactive.json"),
+                "FACTORY_THINKER_WATCH_CONFIG": str(Path(td) / "thinker-watch.json"),
+                "FACTORY_EXPERIMENTS_CONFIG": str(Path(td) / "experiments.json"),
+            },
+        ):
+            recovered_log = (
+                'W1221 16:40:11.376 1 model_config_manager.go:107] Failed to resolve model flag gemini-4-neon-high: '
+                'model gemini-4-neon-high is not recognized as a known model or custom model in settings\n'
+                'W1221 16:40:11.376 226 cache.go:303] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": '
+                'net/http: TLS handshake timeout\n'
+                f'I1221 16:40:24.575 223 model_config_manager.go:410] {AGY_MODEL_PROPAGATED_MARKER} label="Gemini Neon (High)"\n'
+                f'I1221 16:40:24.576 173 experiment_manager.go:118] {AGY_EXPERIMENTS_REFRESHED_MARKER}\n'
+            )
+            warn_res = aw_mod.run_agy_smoke(
+                host_name="bay-claw",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=_make_fake_agy_runner(log_text=recovered_log),
+            )
+            self.assertEqual(warn_res["status"], "warn")
+            self.assertEqual(warn_res["failed_checks"], [])
+            self.assertEqual(warn_res["warn_checks"], ["cli_log_markers"])
+            cli_markers = warn_res["checks"]["cli_log_markers"]
+            self.assertEqual(cli_markers["status"], "warn")
+            self.assertTrue(cli_markers["model_propagated"])
+            self.assertEqual(cli_markers["log_errors"], [])
+            self.assertEqual(len(cli_markers["transient_model_errors"]), 1)
+            self.assertEqual(len(cli_markers["network_timeouts"]), 1)
+
+            stuck_log = (
+                'W1221 16:40:11.376 1 model_config_manager.go:107] Failed to resolve model flag gemini-4-neon-high: '
+                'model gemini-4-neon-high is not recognized as a known model or custom model in settings\n'
+                f'I1221 16:40:24.576 173 experiment_manager.go:118] {AGY_EXPERIMENTS_REFRESHED_MARKER}\n'
+            )
+            fail_res = aw_mod.run_agy_smoke(
+                host_name="bay-claw",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=_make_fake_agy_runner(log_text=stuck_log),
+            )
+            self.assertEqual(fail_res["status"], "fail")
+            self.assertEqual(fail_res["failed_checks"], ["cli_log_markers"])
+            self.assertEqual(len(fail_res["checks"]["cli_log_markers"]["log_errors"]), 1)
+            self.assertEqual(fail_res["checks"]["cli_log_markers"]["transient_model_errors"], [])
+
+            timeout_only_log = (
+                '2026/12/21 16:40:11 FetchAvailableModels failed: failed to get load code assist response\n'
+                f'I1221 16:40:24.575 223 model_config_manager.go:410] {AGY_MODEL_PROPAGATED_MARKER} label="Gemini Helium (High)"\n'
+                f'I1221 16:40:24.576 173 experiment_manager.go:118] {AGY_EXPERIMENTS_REFRESHED_MARKER}\n'
+            )
+            timeout_res = aw_mod.run_agy_smoke(
+                host_name="bay-claw",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=_make_fake_agy_runner(log_text=timeout_only_log),
+            )
+            self.assertEqual(timeout_res["status"], "warn")
+            self.assertEqual(timeout_res["warn_checks"], ["cli_log_markers"])
+            self.assertEqual(timeout_res["checks"]["cli_log_markers"]["transient_model_errors"], [])
+            self.assertEqual(len(timeout_res["checks"]["cli_log_markers"]["network_timeouts"]), 1)
+
+            stderr_warn_res = aw_mod.run_agy_smoke(
+                host_name="bay-claw",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=_make_fake_agy_runner(print_stderr="net/http: TLS handshake timeout\n"),
+            )
+            self.assertEqual(stderr_warn_res["status"], "warn")
+            self.assertEqual(stderr_warn_res["checks"]["print_stream_and_hook"]["status"], "warn")
+            self.assertEqual(len(stderr_warn_res["checks"]["print_stream_and_hook"]["warnings"]), 1)
+
+            clean_res = aw_mod.run_agy_smoke(
+                host_name="bay-claw",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=_make_fake_agy_runner(),
+            )
+            self.assertEqual(clean_res["status"], "ok")
+            self.assertEqual(clean_res["checks"]["cli_log_markers"]["transient_model_errors"], [])
+            self.assertEqual(clean_res["checks"]["cli_log_markers"]["network_timeouts"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
