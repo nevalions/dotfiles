@@ -429,6 +429,22 @@ CREATE TABLE IF NOT EXISTS permission_requests (
     wait_seconds REAL
 );
 
+CREATE TABLE IF NOT EXISTS portfolio_sync_runs (
+    run_id TEXT PRIMARY KEY,
+    started_at REAL NOT NULL,
+    completed_at REAL,
+    dry_run INTEGER NOT NULL DEFAULT 0,
+    collector_verdict TEXT NOT NULL DEFAULT '',
+    gate_action TEXT NOT NULL DEFAULT '',
+    gate_active INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT NOT NULL DEFAULT '',
+    bead_id TEXT NOT NULL DEFAULT '',
+    pr_url TEXT NOT NULL DEFAULT '',
+    digest_path TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_lane_created ON events (lane_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events (kind, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_lane ON agent_tasks (lane_id, started_at, id);
@@ -456,6 +472,7 @@ CREATE INDEX IF NOT EXISTS idx_proactive_proposals_issue ON proactive_proposals 
 CREATE INDEX IF NOT EXISTS idx_perm_req_status ON permission_requests (status, requested_at);
 CREATE INDEX IF NOT EXISTS idx_perm_req_pane ON permission_requests (pane_id, status);
 CREATE INDEX IF NOT EXISTS idx_perm_req_pattern ON permission_requests (role, repo_name, normalized_pattern);
+CREATE INDEX IF NOT EXISTS idx_portfolio_sync_runs_started ON portfolio_sync_runs (started_at DESC);
 """
 
 _LANE_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -888,6 +905,40 @@ class WikiQueueRecord:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "applied_at": self.applied_at,
+        }
+
+
+@dataclass(frozen=True)
+class PortfolioSyncRun:
+    run_id: str
+    started_at: float
+    completed_at: float | None
+    dry_run: bool
+    collector_verdict: str
+    gate_action: str
+    gate_active: bool
+    outcome: str
+    bead_id: str
+    pr_url: str
+    digest_path: str
+    error: str
+    meta: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "started_at": self.started_at,
+            "completed_at": self.completed_at,
+            "dry_run": self.dry_run,
+            "collector_verdict": self.collector_verdict,
+            "gate_action": self.gate_action,
+            "gate_active": self.gate_active,
+            "outcome": self.outcome,
+            "bead_id": self.bead_id,
+            "pr_url": self.pr_url,
+            "digest_path": self.digest_path,
+            "error": self.error,
+            "meta": self.meta,
         }
 
 
@@ -3578,6 +3629,108 @@ class FactoryLedger:
         except sqlite3.OperationalError:
             return []
         return [self._row_to_permission_request(row) for row in rows]
+
+    def _row_to_portfolio_sync_run(self, row: sqlite3.Row) -> PortfolioSyncRun:
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except ValueError:
+            meta = {}
+        return PortfolioSyncRun(
+            run_id=str(row["run_id"]),
+            started_at=float(row["started_at"]),
+            completed_at=float(row["completed_at"]) if row["completed_at"] is not None else None,
+            dry_run=bool(row["dry_run"]),
+            collector_verdict=str(row["collector_verdict"] or ""),
+            gate_action=str(row["gate_action"] or ""),
+            gate_active=bool(row["gate_active"]),
+            outcome=str(row["outcome"] or ""),
+            bead_id=str(row["bead_id"] or ""),
+            pr_url=str(row["pr_url"] or ""),
+            digest_path=str(row["digest_path"] or ""),
+            error=str(row["error"] or ""),
+            meta=meta,
+        )
+
+    def record_portfolio_sync_run(
+        self,
+        run_id: str,
+        *,
+        started_at: float,
+        completed_at: float | None = None,
+        dry_run: bool = False,
+        collector_verdict: str = "",
+        gate_action: str = "",
+        gate_active: bool = False,
+        outcome: str = "",
+        bead_id: str = "",
+        pr_url: str = "",
+        digest_path: str = "",
+        error: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> PortfolioSyncRun:
+        now = time.time() if completed_at is None else float(completed_at)
+        meta_json = json.dumps(meta or {}, sort_keys=True)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO portfolio_sync_runs (
+                    run_id, started_at, completed_at, dry_run,
+                    collector_verdict, gate_action, gate_active, outcome,
+                    bead_id, pr_url, digest_path, error, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    completed_at = excluded.completed_at,
+                    dry_run = excluded.dry_run,
+                    collector_verdict = excluded.collector_verdict,
+                    gate_action = excluded.gate_action,
+                    gate_active = excluded.gate_active,
+                    outcome = excluded.outcome,
+                    bead_id = excluded.bead_id,
+                    pr_url = excluded.pr_url,
+                    digest_path = excluded.digest_path,
+                    error = excluded.error,
+                    meta_json = excluded.meta_json
+                """,
+                (
+                    run_id,
+                    float(started_at),
+                    now,
+                    1 if dry_run else 0,
+                    collector_verdict,
+                    gate_action,
+                    1 if gate_active else 0,
+                    outcome,
+                    bead_id,
+                    pr_url,
+                    digest_path,
+                    error,
+                    meta_json,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM portfolio_sync_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_portfolio_sync_run(row)
+
+    def list_portfolio_sync_runs(self, *, limit: int = 20) -> list[PortfolioSyncRun]:
+        lim = max(1, int(limit))
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM portfolio_sync_runs ORDER BY started_at DESC, run_id DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [self._row_to_portfolio_sync_run(row) for row in rows]
+
+    def latest_portfolio_sync_run(self) -> PortfolioSyncRun | None:
+        items = self.list_portfolio_sync_runs(limit=1)
+        return items[0] if items else None
 
     def _row_to_provider_health(self, row: sqlite3.Row) -> ProviderHealthRecord:
         return ProviderHealthRecord(

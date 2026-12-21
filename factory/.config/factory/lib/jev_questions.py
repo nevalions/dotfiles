@@ -47,6 +47,7 @@ SHADOW_COMPARE_FIELDS: dict[str, tuple[str, ...]] = {
     "decision_readiness": ("action",),
     "thinker_stage1": ("entry_kind", "resolved_repo", "work_mode", "stage2_model_tier", "matched_item_key"),
     "thinker_stage2": ("outcome_status",),
+    "portfolio_materiality": ("action",),
 }
 
 _SHADOW_METADATA_KEYS: frozenset[str] = frozenset(
@@ -75,6 +76,7 @@ DEFAULT_ACTIVE_GATES: dict[str, bool] = {
     "decision_readiness": True,
     "thinker_stage1": True,
     "thinker_stage2": True,
+    "portfolio_materiality": False,
 }
 
 MODEL_CEO = "gemini-4-neon-high"
@@ -507,6 +509,20 @@ def _questions_thinker_stage2(jg: Any) -> dict[str, Any]:
         ),
         "requires_user_choice_first": jg.noul(
             "Does `stage2` present unresolved alternatives or open questions requiring a human operator choice before acting?"
+        ),
+    }
+
+
+def _questions_portfolio_materiality(jg: Any) -> dict[str, Any]:
+    return {
+        "has_material_narrative_milestone": jg.noul(
+            "Do the scrubbed `narrative_entries` describe a genuine new public architectural capability, flagship project milestone, empirical falsification, or major platform upgrade worth adding to a Principal Engineer CV?"
+        ),
+        "is_routine_chore_only": jg.noul(
+            "Are all `narrative_entries` strictly routine maintenance, patch bumps, Renovate updates, waiver renewals, or minor housekeeping that should NOT trigger a CV rewrite?"
+        ),
+        "has_significant_metric_drift": jg.noul(
+            "Do `deltas` show a meaningful verified quantitative change (such as >= 50 commits or structural role/gate/cluster count growth) justifying a metrics-only telemetry refresh?"
         ),
     }
 
@@ -1988,4 +2004,88 @@ class FactoryJevRouter:
                     "decision_statement": stage2.get("decision_statement"),
                 },
             },
+        )
+
+    def gate15_portfolio_materiality(
+        self,
+        digest_summary: dict[str, Any],
+        *,
+        threshold: float = 0.75,
+        active_override: bool | None = None,
+    ) -> GateResult:
+        """Gate 15: Classify a scrubbed portfolio digest into skip, metrics_only, or narrative_update."""
+        raw_verdict = str(digest_summary.get("verdict") or "skip").strip().lower()
+        verdict_map = {
+            "skip": "skip",
+            "metrics_only": "metrics_only",
+            "candidate_narrative": "narrative_update",
+            "narrative_update": "narrative_update",
+        }
+        incumbent_action = verdict_map.get(raw_verdict, "skip")
+        deltas = dict(digest_summary.get("deltas") or {})
+        entries = list(digest_summary.get("narrativeEntries") or [])[:12]
+        compact_entries = [
+            {
+                "date": str(item.get("date") or "")[:32],
+                "title": str(item.get("title") or "")[:200],
+                "summary": str(item.get("summary") or "")[:320],
+                "repos": list(item.get("repos") or [])[:6],
+                "flagships": list(item.get("flagships") or [])[:4],
+            }
+            for item in entries
+            if isinstance(item, dict)
+        ]
+        state = {
+            "as_of_date": str(digest_summary.get("asOfDate") or ""),
+            "collector_verdict": raw_verdict,
+            "deltas": {
+                "commit_delta": int(deltas.get("commitDelta") or 0),
+                "structural_deltas": dict(deltas.get("structuralDeltas") or {}),
+                "narrative_entries": len(compact_entries),
+            },
+            "narrative_entries": compact_entries,
+        }
+
+        def _incumbent() -> dict[str, Any]:
+            return {"action": incumbent_action, "used_fallback": True}
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            if not compact_entries and incumbent_action == "skip":
+                return {"action": "skip", "used_fallback": False}, (), {}
+            if not compact_entries and incumbent_action == "metrics_only":
+                return {"action": "metrics_only", "used_fallback": False}, (), {}
+
+            qs = _questions_portfolio_materiality(self.jg)
+            v = self._ask(state, qs, context={"gate": "portfolio_materiality"})
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, threshold)
+
+            all_unsure = (not keys) or all(isinstance(v[k], self.jg.Unsure) for k in keys)
+            if all_unsure:
+                action = "skip"
+                used_fallback = True
+            else:
+                used_fallback = False
+                is_material = v["has_material_narrative_milestone"].at(threshold)
+                is_chore = v["is_routine_chore_only"].at(threshold)
+                has_drift = v["has_significant_metric_drift"].at(threshold)
+
+                if is_material is True and is_chore is False:
+                    action = "narrative_update"
+                elif has_drift is True or (
+                    incumbent_action == "metrics_only" and has_drift is not False
+                ):
+                    action = "metrics_only"
+                else:
+                    action = "skip"
+
+            return {"action": action, "used_fallback": used_fallback}, unsure, probs
+
+        return self._apply_mode(
+            "portfolio_materiality",
+            _incumbent,
+            evaluate,
+            {"as_of_date": state["as_of_date"]},
+            active_override=active_override,
+            fingerprint_payload=state,
         )

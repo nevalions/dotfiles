@@ -3115,6 +3115,7 @@ def _ensure_factory_systemd_units(
     candidates = ["factory-watch.service"]
     if role == "master":
         candidates.append("factory-schedules.timer")
+        candidates.append("factory-portfolio-sync.timer")
     elif role == "worker":
         candidates.append("factory-worker-space.service")
     units = [u for u in candidates if (unit_dir / u).exists()]

@@ -166,6 +166,21 @@
           ]
         }
       ]
+    },
+    "portfolio": {
+      "tag_strategy": "release_tag",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "portfolio/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "portfolio",
+          "namespace": "portfolio",
+          "images": [
+            "portfolio"
+          ]
+        }
+      ]
     }
   }
 }

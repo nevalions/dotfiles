@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily end-of-day leak-proof portfolio sync timer (Master HQ only)
+
+[Timer]
+OnCalendar=*-*-* 23:30:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

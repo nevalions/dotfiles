@@ -49,6 +49,14 @@ from lib.agy_watch import (  # noqa: E402
 from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate, read_json  # noqa: E402
 from lib.osc7577 import clear_self_resume, emit_self_resume  # noqa: E402
 from lib.permissions_stats import compute_permission_stats, render_permission_stats  # noqa: E402
+from lib.portfolio_sync_runner import (  # noqa: E402
+    DEFAULT_FORGEJO_TOKEN_FILE,
+    DEFAULT_FORGEJO_URL,
+    DEFAULT_MANIFEST_PATH,
+    DEFAULT_PORTFOLIO_DIR,
+    DEFAULT_WIKI_DIR,
+    run_portfolio_sync,
+)
 from lib.forgejo_logs import (  # noqa: E402
     DEFAULT_TAIL_LINES,
     collect_ci_failure_report,
@@ -4203,6 +4211,41 @@ def cmd_agy_watch(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unknown agy-watch subcommand: {action}")
 
 
+def cmd_portfolio_sync(args: argparse.Namespace) -> int:
+    action = args.portfolio_sync_cmd
+    ledger = FactoryLedger(db_path=Path(args.db) if getattr(args, "db", None) else None)
+    if action == "status":
+        limit = int(getattr(args, "limit", 10) or 10)
+        runs = ledger.list_portfolio_sync_runs(limit=limit)
+        manifest_path = Path(args.manifest).expanduser() if getattr(args, "manifest", None) else DEFAULT_MANIFEST_PATH
+        payload = {
+            "manifest_path": str(manifest_path),
+            "manifest_exists": manifest_path.is_file(),
+            "recent_runs": [r.to_dict() for r in runs],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    dry_run = action == "dry-run" or bool(getattr(args, "dry_run", False))
+    res = run_portfolio_sync(
+        ledger=ledger,
+        manifest_path=Path(args.manifest).expanduser() if getattr(args, "manifest", None) else DEFAULT_MANIFEST_PATH,
+        portfolio_dir=Path(args.portfolio_dir).expanduser() if getattr(args, "portfolio_dir", None) else DEFAULT_PORTFOLIO_DIR,
+        wiki_dir=Path(args.wiki_dir).expanduser() if getattr(args, "wiki_dir", None) else DEFAULT_WIKI_DIR,
+        forgejo_url=str(getattr(args, "forgejo_url", None) or DEFAULT_FORGEJO_URL),
+        forgejo_token_file=(
+            Path(args.forgejo_token_file).expanduser()
+            if getattr(args, "forgejo_token_file", None)
+            else DEFAULT_FORGEJO_TOKEN_FILE
+        ),
+        if_master=bool(getattr(args, "if_master", False)),
+        dry_run=dry_run,
+        allow_insecure_manifest=bool(getattr(args, "allow_insecure_manifest", False)),
+    )
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("status") != "error" else 1
+
+
 def cmd_thinker_watch(args: argparse.Namespace) -> int:
     action = args.thinker_watch_cmd
     cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
@@ -6506,6 +6549,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_aw_rs = aw_sub.add_parser("resume", help="Resume paused agy-watch ticks")
     p_aw_rs.add_argument("--config", default=None, help="Override path to agy-watch.json")
     p_aw_rs.set_defaults(func=cmd_agy_watch)
+
+    p_ps = sub.add_parser("portfolio-sync", help="Run leak-proof portfolio telemetry and narrative sync")
+    ps_sub = p_ps.add_subparsers(dest="portfolio_sync_cmd", required=True)
+
+    p_ps_st = ps_sub.add_parser("status", help="Show portfolio-sync manifest status and recent runs")
+    p_ps_st.add_argument("--limit", type=int, default=10, help="Number of recent runs to display")
+    p_ps_st.add_argument("--manifest", default=None, help="Override path to private portfolio-manifest.yaml")
+    p_ps_st.set_defaults(func=cmd_portfolio_sync)
+
+    for sub_name, sub_help in (
+        ("dry-run", "Run collector and Gate 15 materiality check without creating PRs or beads"),
+        ("tick", "Run one scheduled portfolio-sync evaluation and Tier A/B dispatch"),
+        ("now", "Run one immediate portfolio-sync evaluation and Tier A/B dispatch"),
+    ):
+        p_ps_run = ps_sub.add_parser(sub_name, help=sub_help)
+        p_ps_run.add_argument("--if-master", action="store_true", help="Exit cleanly if local fleet role is not master")
+        p_ps_run.add_argument("--dry-run", action="store_true", help="Evaluate without mutating git, PRs, or beads")
+        p_ps_run.add_argument("--json", action="store_true", help="Emit JSON output (always JSON)")
+        p_ps_run.add_argument("--manifest", default=None, help="Override path to private portfolio-manifest.yaml")
+        p_ps_run.add_argument("--portfolio-dir", default=None, help="Override path to nevalions/portfolio checkout")
+        p_ps_run.add_argument("--wiki-dir", default=None, help="Override path to linroot-wiki-code checkout")
+        p_ps_run.add_argument("--forgejo-url", default=None, help="Override Forgejo base URL")
+        p_ps_run.add_argument("--forgejo-token-file", default=None, help="Override Forgejo token file path")
+        p_ps_run.add_argument("--allow-insecure-manifest", action="store_true", help="Skip 0600 check for non-production tests")
+        p_ps_run.set_defaults(func=cmd_portfolio_sync)
 
     p_tw = sub.add_parser("thinker-watch", help="Watch Thinker queue items, organize/analyze, and propose or act on beads")
     tw_sub = p_tw.add_subparsers(dest="thinker_watch_cmd", required=True)
