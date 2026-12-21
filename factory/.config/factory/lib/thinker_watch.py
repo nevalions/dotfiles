@@ -19,7 +19,17 @@ import urllib.error
 import urllib.parse
 
 from .artifacts import FACTORY_DIR_NAME, _cleanup_audit_env, read_json
-from .beads import discover_local_bead_repos, file_bead, has_onboarded_beads, list_open_beads
+from .beads import (
+    _extract_json,
+    _extract_single_issue_dict,
+    _run_bd_readonly,
+    close_bead,
+    collect_local_beads,
+    discover_local_bead_repos,
+    file_bead,
+    has_onboarded_beads,
+    list_open_beads,
+)
 from .jev_questions import (
     DEFAULT_CONFIG_DIR,
     FactoryJevRouter,
@@ -66,6 +76,18 @@ VALID_BEAD_IMPL_STATUSES: tuple[str, ...] = (
     "cancelled",
 )
 TERMINAL_BEAD_IMPL_STATUSES: frozenset[str] = frozenset({"done", "failed", "cancelled"})
+VALID_FORGEJO_PR_STATES: tuple[str, ...] = ("open", "merged", "closed")
+VALID_FORGEJO_CI_STATUSES: tuple[str, ...] = ("success", "pending", "failure", "error")
+DEFAULT_PROGRESS_HEARTBEAT_S: float = 900.0
+DEFAULT_CATALOG_SYNC_INTERVAL_S: float = 900.0
+_CANCELLED_CLOSE_REASON_TOKENS: tuple[str, ...] = (
+    "duplicate",
+    "superseded",
+    "cancel",
+    "wontfix",
+    "won't fix",
+    "obsolete",
+)
 _BLOCKED_LANE_STATUSES: frozenset[str] = frozenset({"AWAIT_INTAKE", "NEEDS_USER", "NEEDS_CEO", "BLOCKED_LANE", "HELD"})
 _TERMINAL_LANE_STATUSES: frozenset[str] = frozenset({"DONE", "CLEANED", "CANCELLED"})
 _UNSET: Any = object()
@@ -568,12 +590,53 @@ def _is_manual_override_response(resp: Mapping[str, Any] | None) -> bool:
     return False
 
 
-def _is_progress_endpoint_unsupported(exc: ThinkerApiError) -> bool:
+def _is_endpoint_unsupported(exc: ThinkerApiError) -> bool:
     if exc.status_code in (405, 501):
         return True
     if exc.status_code == 404:
         return "bead action not found" not in str(exc.body or "").lower()
     return False
+
+
+def _is_progress_endpoint_unsupported(exc: ThinkerApiError) -> bool:
+    return _is_endpoint_unsupported(exc)
+
+
+def _lookup_local_bead_state(
+    repo_path: Path,
+    issue_id: str,
+    *,
+    timeout: float = 8.0,
+) -> tuple[str | None, str]:
+    """Return `(normalized_status, close_reason)` for a local bead via `bd --readonly show`."""
+    clean_id = str(issue_id or "").strip()
+    if not clean_id or not repo_path.is_dir() or not has_onboarded_beads(repo_path):
+        return (None, "")
+    try:
+        proc = _run_bd_readonly(
+            repo_path,
+            ["show", clean_id, "--json"],
+            timeout=timeout,
+            max_lock_retries=1,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return (None, "")
+    if proc.returncode != 0:
+        return (None, "")
+    parsed = _extract_json(proc.stdout)
+    raw = _extract_single_issue_dict(parsed) if parsed is not None else None
+    if not isinstance(raw, Mapping):
+        return (None, "")
+    status = str(raw.get("status") or "").strip().lower() or None
+    close_reason = str(raw.get("close_reason") or "").strip()
+    return (status, close_reason)
+
+
+def _classify_closed_bead_status(close_reason: str) -> str:
+    low = str(close_reason or "").strip().lower()
+    if any(tok in low for tok in _CANCELLED_CLOSE_REASON_TOKENS):
+        return "cancelled"
+    return "done"
 
 
 def _extract_action_last_synced_at(resp: Mapping[str, Any] | None) -> str | None:
@@ -623,7 +686,12 @@ def _merge_complete_sync_meta(
     return sync_meta, manual_override, changed
 
 
-def _next_monotonic_observed_at(now: float, prev_sync: Mapping[str, Any]) -> float:
+def _next_monotonic_observed_at(
+    now: float,
+    prev_sync: Mapping[str, Any],
+    *,
+    min_ts: float | None = None,
+) -> float:
     ts = float(now)
     last_pushed = prev_sync.get("last_pushed_at")
     if isinstance(last_pushed, (int, float)) and not isinstance(last_pushed, bool):
@@ -631,6 +699,8 @@ def _next_monotonic_observed_at(now: float, prev_sync: Mapping[str, Any]) -> flo
     server_synced = _parse_utc_iso_ts(prev_sync.get("server_last_synced_at"))
     if server_synced is not None:
         ts = max(ts, server_synced + 0.001)
+    if min_ts is not None:
+        ts = max(ts, float(min_ts) + 0.001)
     return ts
 
 
@@ -657,6 +727,8 @@ class ThinkerWatchConfig:
     wiki_dir: str = ""
     max_local_candidates: int = 12
     max_thinker_candidates: int = 16
+    progress_heartbeat_s: float = DEFAULT_PROGRESS_HEARTBEAT_S
+    catalog_sync_interval_s: float = DEFAULT_CATALOG_SYNC_INTERVAL_S
 
     def resolved_worker_id(self) -> str:
         return _resolve_worker_id(self.worker_id)
@@ -684,6 +756,8 @@ class ThinkerWatchConfig:
             "wiki_dir": str(self.wiki_dir or ""),
             "max_local_candidates": int(self.max_local_candidates),
             "max_thinker_candidates": int(self.max_thinker_candidates),
+            "progress_heartbeat_s": float(self.progress_heartbeat_s),
+            "catalog_sync_interval_s": float(self.catalog_sync_interval_s),
         }
 
 
@@ -741,6 +815,12 @@ def load_thinker_watch_config(
         wiki_dir=str(raw.get("wiki_dir") or "").strip(),
         max_local_candidates=_clamp_int(raw.get("max_local_candidates"), 12, 0, 50),
         max_thinker_candidates=_clamp_int(raw.get("max_thinker_candidates"), 16, 0, 50),
+        progress_heartbeat_s=_clamp_float(
+            raw.get("progress_heartbeat_s"), DEFAULT_PROGRESS_HEARTBEAT_S, 0.0, 86400.0
+        ),
+        catalog_sync_interval_s=_clamp_float(
+            raw.get("catalog_sync_interval_s"), DEFAULT_CATALOG_SYNC_INTERVAL_S, 0.0, 86400.0
+        ),
     )
 
 
@@ -1007,6 +1087,8 @@ class ThinkerApiClient:
         bead_id: Any = _UNSET,
         lane_id: Any = _UNSET,
         pr_url: Any = _UNSET,
+        pr_state: Any = _UNSET,
+        ci_status: Any = _UNSET,
         commit_sha: Any = _UNSET,
         blocker_reason: Any = _UNSET,
         notes: Any = _UNSET,
@@ -1039,6 +1121,20 @@ class ThinkerApiClient:
                 clean_url = _sanitize_http_url(pr_url)
                 if clean_url is not None and (not self._token or self._token not in clean_url):
                     payload["pr_url"] = clean_url
+        if pr_state is not _UNSET:
+            if pr_state is None:
+                payload["pr_state"] = None
+            else:
+                norm_ps = str(pr_state or "").strip().lower()
+                if norm_ps in VALID_FORGEJO_PR_STATES:
+                    payload["pr_state"] = norm_ps
+        if ci_status is not _UNSET:
+            if ci_status is None:
+                payload["ci_status"] = None
+            else:
+                norm_ci = str(ci_status or "").strip().lower()
+                if norm_ci in VALID_FORGEJO_CI_STATUSES:
+                    payload["ci_status"] = norm_ci
         if commit_sha is not _UNSET:
             payload["commit_sha"] = (
                 None if commit_sha is None else (self._sanitize_text(str(commit_sha).strip(), 128) or None)
@@ -1056,6 +1152,95 @@ class ThinkerApiClient:
                 raise ValueError(f"Invalid Thinker progress detail: expected mapping, got {type(detail).__name__}")
             payload["detail"] = self._sanitize_detail_value(detail)
         res = self._request("POST", f"/api/factory/bead-actions/{aid}/progress", payload)
+        return dict(res) if isinstance(res, Mapping) else {}
+
+    def sync_catalog(
+        self,
+        *,
+        worker_id: str,
+        items: Sequence[Mapping[str, Any]],
+        observed_at: float | str | None = None,
+        replace: bool = True,
+        scope: str = "all",
+    ) -> dict[str, Any]:
+        norm_scope = "worker" if str(scope or "").strip() == "worker" else "all"
+        clean_items: list[dict[str, Any]] = []
+        for raw in list(items)[:1000]:
+            if not isinstance(raw, Mapping):
+                continue
+            kind = str(raw.get("kind") or "").strip().lower()
+            if kind not in ("bead", "lane"):
+                continue
+            ext_id = self._sanitize_text(str(raw.get("external_id") or "").strip(), 256)
+            repo = self._sanitize_text(str(raw.get("repo") or "").strip(), 200)
+            if not ext_id or not repo:
+                continue
+            entry: dict[str, Any] = {
+                "kind": kind,
+                "external_id": ext_id,
+                "repo": repo,
+                "title": self._sanitize_text(str(raw.get("title") or "").strip(), 500),
+                "status": self._sanitize_text(str(raw.get("status") or "").strip(), 128),
+            }
+            for key, max_len in (
+                ("stage", 128),
+                ("bead_id", 128),
+                ("lane_id", 128),
+                ("commit_sha", 128),
+                ("machine", 128),
+            ):
+                val = str(raw.get(key) or "").strip()
+                if val:
+                    entry[key] = self._sanitize_text(val, max_len)
+            clean_url = _sanitize_http_url(raw.get("pr_url"))
+            if clean_url is not None and (not self._token or self._token not in clean_url):
+                entry["pr_url"] = clean_url
+            upd_ts = _parse_utc_iso_ts(raw.get("updated_at"))
+            if upd_ts is not None:
+                entry["updated_at"] = _format_utc_iso(upd_ts)
+            clean_items.append(entry)
+        payload: dict[str, Any] = {
+            "worker_id": _resolve_worker_id(self._sanitize_text(str(worker_id or "").strip(), 128)),
+            "replace": bool(replace),
+            "scope": norm_scope,
+            "items": clean_items,
+        }
+        if observed_at is not None:
+            if isinstance(observed_at, str):
+                parsed_ts = _parse_utc_iso_ts(observed_at)
+                if parsed_ts is not None:
+                    payload["observed_at"] = _format_utc_iso(parsed_ts)
+            else:
+                payload["observed_at"] = _format_utc_iso(float(observed_at))
+        res = self._request("POST", "/api/factory/catalog", payload)
+        return dict(res) if isinstance(res, Mapping) else {}
+
+    def list_sync_requests(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        clamped = _clamp_int(limit, 50, 1, 200)
+        res = self._request("GET", f"/api/factory/bead-actions/sync-requests?limit={clamped}")
+        if not isinstance(res, Sequence) or isinstance(res, (str, bytes)):
+            return []
+        return [dict(item) for item in res if isinstance(item, Mapping)]
+
+    def ack_bead_action_sync(
+        self,
+        action_id: str,
+        *,
+        worker_id: str,
+        observed_at: float | str | None = None,
+    ) -> dict[str, Any]:
+        aid = urllib.parse.quote(str(action_id), safe="")
+        payload: dict[str, Any] = {
+            "worker_id": _resolve_worker_id(self._sanitize_text(str(worker_id or "").strip(), 128)),
+        }
+        if observed_at is not None:
+            if isinstance(observed_at, str):
+                parsed_ts = _parse_utc_iso_ts(observed_at)
+                if parsed_ts is not None:
+                    payload["observed_at"] = _format_utc_iso(parsed_ts)
+            else:
+                payload["observed_at"] = _format_utc_iso(float(observed_at))
+        res = self._request("POST", f"/api/factory/bead-actions/{aid}/sync-ack", payload)
         return dict(res) if isinstance(res, Mapping) else {}
 
 
@@ -1630,6 +1815,8 @@ class ThinkerWatcher:
         list_open_beads_fn: Callable[..., tuple[list[Any], str | None]] | None = None,
         discover_repos_fn: Callable[[], list[Path]] | None = None,
         file_bead_fn: Callable[..., dict[str, Any]] | None = None,
+        bead_state_fn: Callable[[Path, str], tuple[str | None, str]] | None = None,
+        close_bead_fn: Callable[..., dict[str, Any]] | None = None,
         wiki_dir: str | Path | None = None,
         fleet_snapshots_fn: Callable[[], Sequence[Any]] | None = None,
         home_dir: str | Path | None = None,
@@ -1643,10 +1830,13 @@ class ThinkerWatcher:
         self._explicit_flash_router = flash_router
         self._explicit_jev_router = jev_router
         self._agy_runner = agy_runner
+        self._uses_default_list_open_beads = list_open_beads_fn is None
         self._list_open_beads = list_open_beads_fn or list_open_beads
         self._discover_repos = discover_repos_fn or discover_local_bead_repos
         self._uses_default_file_bead = file_bead_fn is None
         self._file_bead = file_bead_fn or file_bead
+        self._bead_state_fn = bead_state_fn or _lookup_local_bead_state
+        self._close_bead = close_bead_fn or close_bead
         self._explicit_wiki_dir = Path(wiki_dir).expanduser() if wiki_dir is not None else None
         self._fleet_snapshots_fn = fleet_snapshots_fn
         self._home_dir = Path(home_dir).expanduser() if home_dir is not None else None
@@ -1654,6 +1844,9 @@ class ThinkerWatcher:
         self._env_path = env_path
         self.now_fn = now_fn or time.time
         self._last_poll_at: float = 0.0
+        self._last_catalog_hash: str = ""
+        self._last_catalog_pushed_at: float = 0.0
+        self._catalog_unsupported: bool = False
 
     def _resolve_wiki_dir(self, cfg: ThinkerWatchConfig) -> Path | None:
         if self._explicit_wiki_dir is not None:
@@ -2124,24 +2317,7 @@ class ThinkerWatcher:
             meta={"progress_sync": dict(sync_state)},
         )
 
-    def _sync_bead_action_progress(
-        self,
-        *,
-        client: ThinkerApiClient,
-        worker_id: str,
-        now: float,
-        errors: list[str],
-    ) -> list[dict[str, Any]]:
-        if self.ledger is None or getattr(self.ledger, "read_only", False):
-            return []
-        items = [
-            item
-            for item in self.ledger.list_thinker_watch_items(item_type="bead_action", limit=200)
-            if item.action_id and item.bead_id
-        ]
-        if not items:
-            return []
-
+    def _collect_lanes_and_releases(self) -> tuple[list[Any], list[Any]]:
         lanes: list[Any] = list(self.ledger.list_lanes(active_only=False))
         releases: list[Any] = list(self.ledger.list_releases(active_only=False))
         if self._fleet_snapshots_fn is not None:
@@ -2154,9 +2330,346 @@ class ThinkerWatcher:
                     continue
                 lanes.extend(getattr(snap, "lanes", ()) or ())
                 releases.extend(getattr(snap, "releases", ()) or ())
+        return lanes, releases
+
+    def _sync_factory_catalog(
+        self,
+        *,
+        client: ThinkerApiClient,
+        cfg: ThinkerWatchConfig,
+        worker_id: str,
+        repos: Sequence[Path],
+        lanes: Sequence[Any],
+        now: float,
+        errors: list[str],
+    ) -> dict[str, Any] | None:
+        if self._catalog_unsupported or cfg.catalog_sync_interval_s <= 0:
+            return None
+        by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        lane_by_issue: dict[str, Any] = {}
+        for lane in lanes:
+            lid = str(getattr(lane, "lane_id", "") or "").strip()
+            repo_name = str(getattr(lane, "repo_name", "") or "").strip()
+            l_status = str(getattr(lane, "status", "") or "").strip()
+            issue_id = str(getattr(lane, "issue_id", "") or "").strip()
+            if issue_id and (issue_id not in lane_by_issue or l_status not in _TERMINAL_LANE_STATUSES):
+                lane_by_issue[issue_id] = lane
+            if not lid or not repo_name or l_status in ("CLEANED", "CANCELLED"):
+                continue
+            delivery: dict[str, Any] | None = None
+            if not getattr(lane, "machine", ""):
+                delivery, _, _ = _read_worktree_artifacts(getattr(lane, "worktree_path", None))
+            pr_url, commit_sha = _extract_delivery_meta(delivery, lane=lane)
+            item: dict[str, Any] = {
+                "kind": "lane",
+                "external_id": lid,
+                "repo": repo_name,
+                "title": str(getattr(lane, "title", "") or issue_id or lid)[:500],
+                "status": l_status,
+                "stage": str(getattr(lane, "stage", "") or "").strip() or None,
+                "bead_id": issue_id or None,
+                "lane_id": lid,
+                "pr_url": pr_url,
+                "commit_sha": commit_sha,
+                "machine": str(getattr(lane, "machine", "") or "").strip() or None,
+                "updated_at": float(getattr(lane, "updated_at", 0.0) or 0.0) or None,
+            }
+            by_key[("lane", lid)] = item
+
+        bead_issues: list[Any] = []
+        if repos:
+            if self._uses_default_list_open_beads:
+                try:
+                    collected = collect_local_beads(repos, use_cache=True)
+                    bead_issues = list(collected.get("issues") or [])
+                except Exception:
+                    bead_issues = []
+            else:
+                for repo_path in repos:
+                    try:
+                        issues, err = self._list_open_beads(repo_path)
+                    except Exception:
+                        continue
+                    if not err and issues:
+                        for iss in issues:
+                            if not getattr(iss, "repo", ""):
+                                try:
+                                    setattr(iss, "repo", repo_path.name)
+                                except Exception:
+                                    pass
+                            bead_issues.append(iss)
+
+        for iss in bead_issues:
+            bid = str(getattr(iss, "id", "") or "").strip()
+            repo_name = str(getattr(iss, "repo", "") or "").strip()
+            if not bid or not repo_name:
+                continue
+            matched_lane = lane_by_issue.get(bid)
+            by_key[("bead", bid)] = {
+                "kind": "bead",
+                "external_id": bid,
+                "repo": repo_name,
+                "title": str(getattr(iss, "title", "") or bid)[:500],
+                "status": str(getattr(iss, "status", "") or "open").strip(),
+                "stage": str(getattr(matched_lane, "stage", "") or "").strip() or None if matched_lane else None,
+                "bead_id": bid,
+                "lane_id": str(getattr(matched_lane, "lane_id", "") or "").strip() or None if matched_lane else None,
+                "machine": str(getattr(matched_lane, "machine", "") or "").strip() or None if matched_lane else None,
+                "updated_at": getattr(iss, "updated_at", None) or getattr(iss, "created_at", None),
+            }
+
+        items = [by_key[k] for k in sorted(by_key.keys())][:1000]
+        if not items and not self._last_catalog_hash:
+            return None
+        digest = hashlib.sha256(
+            json.dumps(items, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        ).hexdigest()[:16]
+        if (
+            digest == self._last_catalog_hash
+            and self._last_catalog_pushed_at > 0
+            and (now - self._last_catalog_pushed_at) < cfg.catalog_sync_interval_s
+        ):
+            return None
+
+        try:
+            resp = client.sync_catalog(
+                worker_id=worker_id,
+                items=items,
+                observed_at=now,
+                replace=True,
+                scope="all",
+            )
+        except ThinkerApiError as exc:
+            if _is_endpoint_unsupported(exc):
+                self._catalog_unsupported = True
+                return None
+            errors.append(f"catalog_sync_error:{exc}")
+            return None
+
+        self._last_catalog_hash = digest
+        self._last_catalog_pushed_at = now
+        return {
+            "stored_count": int(resp.get("stored_count") or len(items)),
+            "beads_count": int(resp.get("beads_count") or sum(1 for i in items if i["kind"] == "bead")),
+            "lanes_count": int(resp.get("lanes_count") or sum(1 for i in items if i["kind"] == "lane")),
+        }
+
+    def _reconcile_sync_requests(
+        self,
+        sync_requested_actions: Sequence[Mapping[str, Any]],
+        *,
+        client: ThinkerApiClient,
+        cfg: ThinkerWatchConfig,
+        worker_id: str,
+        repos: Sequence[Path],
+        now: float,
+        errors: list[str],
+    ) -> tuple[set[str], dict[str, float], list[dict[str, Any]]]:
+        """Reconcile user-initiated sync_requested_actions from Thinker (`dotfiles-dtc`).
+
+        Returns `(force_sync_action_ids, sync_requested_ts_by_action, acked_records)`.
+        """
+        force_sync_ids: set[str] = set()
+        sync_req_ts: dict[str, float] = {}
+        reconciled: list[dict[str, Any]] = []
+        if self.ledger is None or getattr(self.ledger, "read_only", False):
+            return force_sync_ids, sync_req_ts, reconciled
+
+        for action in sync_requested_actions:
+            if not isinstance(action, Mapping):
+                continue
+            action_id = str(action.get("id") or "").strip()
+            if not action_id:
+                continue
+            thought_id = str(action.get("thought_id") or "").strip()
+            repo_name = str(action.get("repo") or "").strip()
+            bead_id = str(action.get("bead_id") or "").strip()
+            lane_id = str(action.get("lane_id") or "").strip()
+            exec_mode = str(action.get("execution_mode") or "auto_factory").strip()
+            manual_override = bool(action.get("manual_override", False))
+            impl_status = str(action.get("impl_status") or "").strip()
+            req_ts = _parse_utc_iso_ts(action.get("sync_requested_at"))
+            if req_ts is not None:
+                sync_req_ts[action_id] = req_ts
+            item_key = f"bead_action:{action_id}"
+            existing = self.ledger.get_thinker_watch_item(item_key)
+            prev_sync = _read_progress_sync_meta(existing)
+
+            # Case 1: User marked Done or Cancelled -> reconcile local bead + ack
+            if impl_status in ("done", "cancelled"):
+                bead_closed = False
+                if bead_id and repo_name:
+                    repo_path = _resolve_repo_for_analyze(repo_name, repos)
+                    if repo_path is not None:
+                        b_status, _ = self._bead_state_fn(repo_path, bead_id)
+                        if b_status and b_status != "closed":
+                            try:
+                                self._close_bead(
+                                    repo_path,
+                                    bead_id,
+                                    reason=f"Reconciled from Thinker action {action_id} ({impl_status})",
+                                    push_dolt=cfg.sync_dolt,
+                                )
+                                bead_closed = True
+                            except Exception as exc:
+                                errors.append(f"sync_close_bead_error:{action_id}:{bead_id}:{exc}")
+                next_sync = dict(prev_sync)
+                next_sync.update(
+                    {
+                        "stopped": True,
+                        "stop_reason": f"terminal_{impl_status}",
+                        "manual_override": manual_override,
+                        "last_impl_status": impl_status,
+                        "last_checked_at": now,
+                    }
+                )
+                self.ledger.upsert_thinker_watch_item(
+                    item_key,
+                    item_type="bead_action",
+                    thought_id=thought_id or (existing.thought_id if existing else ""),
+                    action_id=action_id,
+                    stage="completed",
+                    status="completed",
+                    outcome_status=impl_status,
+                    resolved_repo=repo_name or (existing.resolved_repo if existing else ""),
+                    bead_id=bead_id or (existing.bead_id if existing else ""),
+                    increment_attempts=False,
+                    now=now,
+                    meta={"progress_sync": next_sync, "linked_lane_id": lane_id},
+                )
+                ack_ts = max(now, (req_ts or now) + 0.001)
+                try:
+                    client.ack_bead_action_sync(action_id, worker_id=worker_id, observed_at=ack_ts)
+                except ThinkerApiError as exc:
+                    if not _is_endpoint_unsupported(exc):
+                        errors.append(f"sync_ack_error:{action_id}:{exc}")
+                reconciled.append(
+                    {
+                        "action_id": action_id,
+                        "bead_id": bead_id,
+                        "reconciled": impl_status,
+                        "bead_closed": bead_closed,
+                        "acked": True,
+                    }
+                )
+                continue
+
+            # Case 2: Non-terminal manual override -> persist locally + ack so Sync queued clears
+            if exec_mode == "manual" or manual_override:
+                next_sync = dict(prev_sync)
+                next_sync.update(
+                    {
+                        "manual_override": True,
+                        "stopped": True,
+                        "stop_reason": "manual_override_active",
+                        "last_checked_at": now,
+                    }
+                )
+                if existing is not None:
+                    self._persist_progress_sync(existing, next_sync)
+                ack_ts = max(now, (req_ts or now) + 0.001)
+                try:
+                    client.ack_bead_action_sync(action_id, worker_id=worker_id, observed_at=ack_ts)
+                except ThinkerApiError as exc:
+                    if not _is_endpoint_unsupported(exc):
+                        errors.append(f"sync_ack_error:{action_id}:{exc}")
+                reconciled.append(
+                    {
+                        "action_id": action_id,
+                        "bead_id": bead_id,
+                        "reconciled": "manual_override",
+                        "acked": True,
+                    }
+                )
+                continue
+
+            # Case 3: Active auto_factory sync request -> clear stale stop flags, adopt links, force progress sync
+            next_sync = dict(prev_sync)
+            next_sync.update(
+                {
+                    "stopped": False,
+                    "manual_override": False,
+                    "stop_reason": "",
+                    "last_ignored_reason": "",
+                }
+            )
+            server_synced = str(action.get("last_synced_at") or "").strip()
+            if server_synced and _parse_utc_iso_ts(server_synced) is not None:
+                next_sync["server_last_synced_at"] = server_synced
+
+            adopted_bead = bead_id or (existing.bead_id if existing is not None else "")
+            adopted_repo = repo_name or (existing.resolved_repo if existing is not None else "")
+            if adopted_bead or lane_id or existing is not None:
+                meta_patch: dict[str, Any] = {"progress_sync": next_sync}
+                if lane_id:
+                    meta_patch["linked_lane_id"] = lane_id
+                self.ledger.upsert_thinker_watch_item(
+                    item_key,
+                    item_type="bead_action",
+                    thought_id=thought_id or (existing.thought_id if existing else ""),
+                    action_id=action_id,
+                    stage=(existing.stage if existing is not None else "bead_created") or "bead_created",
+                    status=(existing.status if existing is not None else "completed") or "completed",
+                    resolved_repo=adopted_repo,
+                    bead_id=adopted_bead,
+                    increment_attempts=False,
+                    now=now,
+                    meta=meta_patch,
+                )
+            force_sync_ids.add(action_id)
+
+        return force_sync_ids, sync_req_ts, reconciled
+
+    def _sync_bead_action_progress(
+        self,
+        *,
+        client: ThinkerApiClient,
+        cfg: ThinkerWatchConfig | None = None,
+        worker_id: str,
+        now: float,
+        errors: list[str],
+        repos: Sequence[Path] = (),
+        lanes: Sequence[Any] | None = None,
+        releases: Sequence[Any] | None = None,
+        force_sync_ids: set[str] | None = None,
+        sync_requested_ts: Mapping[str, float] | None = None,
+    ) -> list[dict[str, Any]]:
+        if self.ledger is None or getattr(self.ledger, "read_only", False):
+            return []
+        active_cfg = cfg or ThinkerWatchConfig()
+        forced = set(force_sync_ids or ())
+        req_ts_map = dict(sync_requested_ts or {})
+
+        raw_items = list(self.ledger.list_thinker_watch_items(item_type="bead_action", limit=200))
+        items: list[Any] = []
+        linked_lane_by_action: dict[str, str] = {}
+        for item in raw_items:
+            if not item.action_id:
+                continue
+            try:
+                item_meta = json.loads(getattr(item, "meta_json", "") or "{}")
+            except (TypeError, ValueError):
+                item_meta = {}
+            linked_lane = str(item_meta.get("linked_lane_id") or "").strip() if isinstance(item_meta, dict) else ""
+            if linked_lane:
+                linked_lane_by_action[item.action_id] = linked_lane
+            if item.bead_id or linked_lane:
+                items.append(item)
+
+        if lanes is None or releases is None:
+            collected_lanes, collected_releases = self._collect_lanes_and_releases()
+            lanes_list = list(collected_lanes if lanes is None else lanes)
+            releases_list = list(collected_releases if releases is None else releases)
+        else:
+            lanes_list = list(lanes)
+            releases_list = list(releases)
 
         lanes_by_issue: dict[str, Any] = {}
-        for lane in lanes:
+        lanes_by_id: dict[str, Any] = {}
+        for lane in lanes_list:
+            lid = str(getattr(lane, "lane_id", "") or "").strip()
+            if lid:
+                lanes_by_id[lid] = lane
             issue_id = str(getattr(lane, "issue_id", "") or "").strip()
             if not issue_id:
                 continue
@@ -2180,7 +2693,7 @@ class ThinkerWatcher:
 
         releases_by_issue: dict[str, Any] = {}
         releases_by_lane: dict[str, Any] = {}
-        for rel in releases:
+        for rel in releases_list:
             rel_updated = float(getattr(rel, "updated_at", 0.0) or 0.0)
             issue_id = str(getattr(rel, "issue_id", "") or "").strip()
             if issue_id:
@@ -2194,14 +2707,25 @@ class ThinkerWatcher:
                     releases_by_lane[lane_id] = rel
 
         synced: list[dict[str, Any]] = []
+        handled_forced: set[str] = set()
+        heartbeat_s = float(active_cfg.progress_heartbeat_s)
+
         for item in items:
+            is_forced = item.action_id in forced
             prev_sync = _read_progress_sync_meta(item)
-            if prev_sync.get("stopped") or prev_sync.get("manual_override"):
+            if not is_forced and (prev_sync.get("stopped") or prev_sync.get("manual_override")):
                 continue
 
-            lane = lanes_by_issue.get(item.bead_id)
-            rel_by_issue = releases_by_issue.get(item.bead_id)
-            rel_by_lane = releases_by_lane.get(lane.lane_id) if lane is not None else None
+            linked_lane_id = linked_lane_by_action.get(item.action_id, "")
+            lane = lanes_by_issue.get(item.bead_id) if item.bead_id else None
+            if lane is None and linked_lane_id:
+                lane = lanes_by_id.get(linked_lane_id)
+            rel_by_issue = releases_by_issue.get(item.bead_id) if item.bead_id else None
+            rel_by_lane = (
+                releases_by_lane.get(lane.lane_id)
+                if lane is not None
+                else (releases_by_lane.get(linked_lane_id) if linked_lane_id else None)
+            )
             if rel_by_issue is not None and rel_by_lane is not None:
                 release = (
                     rel_by_issue
@@ -2212,23 +2736,79 @@ class ThinkerWatcher:
             else:
                 release = rel_by_issue if rel_by_issue is not None else rel_by_lane
 
-            if lane is None and release is None:
-                continue
-
-            if lane is not None and not getattr(lane, "machine", ""):
-                delivery, blocker, intake_questions = _read_worktree_artifacts(getattr(lane, "worktree_path", None))
-            else:
-                delivery, blocker, intake_questions = (None, None, None)
-
-            mapped = _map_factory_state_to_progress(
-                lane,
-                release,
-                delivery=delivery,
-                blocker=blocker,
-                intake_questions=intake_questions,
+            last_pushed_raw = prev_sync.get("last_pushed_at")
+            last_sync_ts: float | None = (
+                float(last_pushed_raw)
+                if isinstance(last_pushed_raw, (int, float)) and not isinstance(last_pushed_raw, bool)
+                else _parse_utc_iso_ts(prev_sync.get("server_last_synced_at"))
             )
-            if mapped is None:
-                continue
+            heartbeat_due = heartbeat_s > 0 and (last_sync_ts is None or (now - last_sync_ts) >= heartbeat_s)
+
+            mapped: dict[str, Any] | None = None
+            if lane is None and release is None:
+                # No Factory lane/release yet (or bead closed without a lane).
+                prev_status = str(prev_sync.get("last_impl_status") or "").strip()
+                if not is_forced and prev_status in TERMINAL_BEAD_IMPL_STATUSES:
+                    continue
+                if not item.bead_id or not item.resolved_repo:
+                    continue
+                last_bead_check = prev_sync.get("last_bead_check_at")
+                check_interval = min(300.0, heartbeat_s) if heartbeat_s > 0 else 300.0
+                check_due = (
+                    is_forced
+                    or heartbeat_due
+                    or not isinstance(last_bead_check, (int, float))
+                    or (now - float(last_bead_check)) >= check_interval
+                )
+                if not check_due:
+                    continue
+                repo_path = _resolve_repo_for_analyze(item.resolved_repo, repos)
+                if repo_path is None:
+                    continue
+                bead_status, close_reason = self._bead_state_fn(repo_path, item.bead_id)
+                if bead_status is None:
+                    continue
+                if bead_status == "closed":
+                    closed_impl = _classify_closed_bead_status(close_reason)
+                    note_txt = f"bead:closed ({close_reason[:300]})" if close_reason else "bead:closed"
+                    mapped = {
+                        "impl_status": closed_impl,
+                        "lane_id": None,
+                        "pr_url": None,
+                        "commit_sha": None,
+                        "blocker_reason": None,
+                        "notes": note_txt,
+                    }
+                elif is_forced or heartbeat_due:
+                    open_impl = "blocked" if bead_status == "blocked" else "bead_created"
+                    mapped = {
+                        "impl_status": open_impl,
+                        "lane_id": None,
+                        "pr_url": None,
+                        "commit_sha": None,
+                        "blocker_reason": f"Bead {item.bead_id} is blocked" if bead_status == "blocked" else None,
+                        "notes": f"bead:{bead_status} (awaiting factory lane)",
+                    }
+                else:
+                    checked_sync = dict(prev_sync)
+                    checked_sync["last_bead_check_at"] = now
+                    self._persist_progress_sync(item, checked_sync)
+                    continue
+            else:
+                if lane is not None and not getattr(lane, "machine", ""):
+                    delivery, blocker, intake_questions = _read_worktree_artifacts(getattr(lane, "worktree_path", None))
+                else:
+                    delivery, blocker, intake_questions = (None, None, None)
+
+                mapped = _map_factory_state_to_progress(
+                    lane,
+                    release,
+                    delivery=delivery,
+                    blocker=blocker,
+                    intake_questions=intake_questions,
+                )
+                if mapped is None:
+                    continue
 
             fp_payload = {
                 "impl_status": mapped["impl_status"],
@@ -2241,7 +2821,8 @@ class ThinkerWatcher:
             fingerprint = hashlib.sha256(
                 json.dumps(fp_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:16]
-            if prev_sync.get("last_fingerprint") == fingerprint:
+            is_terminal = mapped["impl_status"] in TERMINAL_BEAD_IMPL_STATUSES
+            if prev_sync.get("last_fingerprint") == fingerprint and not is_forced and (is_terminal or not heartbeat_due):
                 continue
 
             had_blocker = bool(prev_sync.get("has_blocker"))
@@ -2255,14 +2836,14 @@ class ThinkerWatcher:
                 blocker_arg = _UNSET
                 next_has_blocker = False
 
-            obs_ts = _next_monotonic_observed_at(now, prev_sync)
+            obs_ts = _next_monotonic_observed_at(now, prev_sync, min_ts=req_ts_map.get(item.action_id))
             try:
                 resp = client.report_bead_action_progress(
                     item.action_id,
                     worker_id=worker_id,
                     impl_status=mapped["impl_status"],
                     observed_at=obs_ts,
-                    bead_id=item.bead_id,
+                    bead_id=item.bead_id if item.bead_id else _UNSET,
                     lane_id=mapped["lane_id"] if mapped["lane_id"] is not None else _UNSET,
                     pr_url=mapped["pr_url"] if mapped["pr_url"] is not None else _UNSET,
                     commit_sha=mapped["commit_sha"] if mapped["commit_sha"] is not None else _UNSET,
@@ -2276,9 +2857,12 @@ class ThinkerWatcher:
                     stopped_sync = dict(prev_sync)
                     stopped_sync.update({"stopped": True, "stop_reason": "action_not_found"})
                     self._persist_progress_sync(item, stopped_sync)
+                    handled_forced.add(item.action_id)
                     continue
                 errors.append(f"progress_sync_error:{item.action_id}:{exc}")
                 continue
+
+            handled_forced.add(item.action_id)
 
             if _is_manual_override_response(resp):
                 stopped_sync = dict(prev_sync)
@@ -2332,6 +2916,7 @@ class ThinkerWatcher:
                     "last_fingerprint": fingerprint,
                     "last_impl_status": mapped["impl_status"],
                     "last_pushed_at": obs_ts,
+                    "last_bead_check_at": now,
                     "has_blocker": next_has_blocker,
                     "last_ignored_reason": "",
                     "manual_override": False,
@@ -2350,6 +2935,18 @@ class ThinkerWatcher:
                     "observed_at": _format_utc_iso(obs_ts),
                 }
             )
+
+        # Explicitly ack any remaining sync_requested_actions that had no progress push
+        for action_id in sorted(forced - handled_forced):
+            ack_ts = max(now, (req_ts_map.get(action_id) or now) + 0.001)
+            try:
+                client.ack_bead_action_sync(action_id, worker_id=worker_id, observed_at=ack_ts)
+                synced.append({"action_id": action_id, "applied": False, "acked": True})
+            except ThinkerApiError as exc:
+                if _is_endpoint_unsupported(exc):
+                    break
+                errors.append(f"sync_ack_error:{action_id}:{exc}")
+
         return synced
 
     def _process_bead_action(
@@ -2376,8 +2973,15 @@ class ThinkerWatcher:
 
         existing = self.ledger.get_thinker_watch_item(item_key)
         base_sync = _read_progress_sync_meta(existing)
-        if existing is not None and existing.bead_id and existing.status in ("completed", "bead_created"):
-            resolved_repo = existing.resolved_repo or repo_name
+        action_bead_id = str(action.get("bead_id") or "").strip()
+        repo_changed = bool(existing is not None and existing.resolved_repo and repo_name and existing.resolved_repo != repo_name)
+        if (
+            existing is not None
+            and existing.bead_id
+            and existing.status in ("completed", "bead_created")
+            and (not repo_changed or action_bead_id == existing.bead_id)
+        ):
+            resolved_repo = repo_name if repo_changed else (existing.resolved_repo or repo_name)
             complete_resp = client.complete_bead_action(
                 action_id,
                 worker_id=worker_id,
@@ -2387,7 +2991,37 @@ class ThinkerWatcher:
             )
             next_sync, _manual_ov, sync_changed = _merge_complete_sync_meta(complete_resp, base_sync)
             meta_update: dict[str, Any] | None = {"progress_sync": next_sync} if sync_changed else None
-            if existing.status != "completed":
+            if repo_changed:
+                note_msg = (
+                    f"repo_changed:{existing.resolved_repo}->{repo_name}; "
+                    f"existing bead {existing.bead_id} remains in {existing.resolved_repo}"
+                )
+                try:
+                    client.report_bead_action_progress(
+                        action_id,
+                        worker_id=worker_id,
+                        impl_status="bead_created",
+                        observed_at=_next_monotonic_observed_at(now, next_sync),
+                        bead_id=existing.bead_id,
+                        notes=note_msg,
+                    )
+                except ThinkerApiError:
+                    pass
+                self.ledger.upsert_thinker_watch_item(
+                    item_key,
+                    item_type="bead_action",
+                    thought_id=thought_id,
+                    action_id=action_id,
+                    stage="completed",
+                    status="completed",
+                    outcome_status="promoted_bead",
+                    resolved_repo=resolved_repo,
+                    bead_id=existing.bead_id,
+                    increment_attempts=False,
+                    now=now,
+                    meta=meta_update,
+                )
+            elif existing.status != "completed":
                 self.ledger.mark_thinker_watch_completed(
                     item_key,
                     stage="completed",
@@ -2405,6 +3039,7 @@ class ThinkerWatcher:
                 "bead_id": existing.bead_id,
                 "repo": resolved_repo,
                 "idempotent": True,
+                "repo_changed": repo_changed,
             }
 
         repo_path, reason_code, blocker_reason = _resolve_bead_action_repo(
@@ -2681,7 +3316,21 @@ class ThinkerWatcher:
         organize_batch = list(batch.get("organize_batch") or [])
         analyze_batch = list(batch.get("analyze_batch") or [])
         bead_actions = list(batch.get("bead_actions") or [])
-        repos = self._safe_discover_repos() if (organize_batch or analyze_batch or bead_actions) else []
+        sync_requested_actions = list(batch.get("sync_requested_actions") or [])
+        has_tracked_actions = bool(
+            self.ledger is not None
+            and not getattr(self.ledger, "read_only", False)
+            and self.ledger.list_thinker_watch_items(item_type="bead_action", limit=1)
+        )
+        need_repos = bool(
+            organize_batch
+            or analyze_batch
+            or bead_actions
+            or sync_requested_actions
+            or has_tracked_actions
+            or (cfg.catalog_sync_interval_s > 0 and not self._catalog_unsupported)
+        )
+        repos = self._safe_discover_repos() if need_repos else []
         wiki_dir = self._resolve_wiki_dir(cfg) if (organize_batch or analyze_batch) else None
 
         organized: list[dict[str, Any]] = []
@@ -2728,9 +3377,11 @@ class ThinkerWatcher:
             except Exception as exc:
                 errors.append(f"analyze_error:{type(exc).__name__}:{exc}")
 
+        dispatched_action_ids: set[str] = set()
         for action in bead_actions:
             if not isinstance(action, Mapping) or not str(action.get("id") or "").strip():
                 continue
+            dispatched_action_ids.add(str(action.get("id") or "").strip())
             try:
                 res = self._process_bead_action(
                     action,
@@ -2745,11 +3396,40 @@ class ThinkerWatcher:
             except Exception as exc:
                 errors.append(f"bead_action_error:{type(exc).__name__}:{exc}")
 
+        lanes_all, releases_all = self._collect_lanes_and_releases()
+        catalog_synced = self._sync_factory_catalog(
+            client=client,
+            cfg=cfg,
+            worker_id=worker_id,
+            repos=repos,
+            lanes=lanes_all,
+            now=now,
+            errors=errors,
+        )
+
+        force_sync_ids, sync_req_ts, sync_reconciled = self._reconcile_sync_requests(
+            sync_requested_actions,
+            client=client,
+            cfg=cfg,
+            worker_id=worker_id,
+            repos=repos,
+            now=now,
+            errors=errors,
+        )
+        # Actions just dispatched via /complete already cleared sync_requested_at on server
+        force_sync_ids -= dispatched_action_ids
+
         progress_synced = self._sync_bead_action_progress(
             client=client,
+            cfg=cfg,
             worker_id=worker_id,
             now=now,
             errors=errors,
+            repos=repos,
+            lanes=lanes_all,
+            releases=releases_all,
+            force_sync_ids=force_sync_ids,
+            sync_requested_ts=sync_req_ts,
         )
 
         return {
@@ -2762,6 +3442,8 @@ class ThinkerWatcher:
             "analyzed": analyzed,
             "bead_actions": beads_executed,
             "progress_synced": progress_synced,
+            "sync_reconciled": sync_reconciled,
+            "catalog_synced": catalog_synced,
             "errors": errors,
         }
 

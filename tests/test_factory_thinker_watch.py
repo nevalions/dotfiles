@@ -2482,5 +2482,406 @@ class TestThinkerStage2TimeoutHardening(unittest.TestCase):
         self.assertEqual(fail_payloads[0]["retry_delay_seconds"], 240)
 
 
+class TestThinkerDtcCatalogSyncAndClosedBeads(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.ledger = FactoryLedger(db_path=self.root / "state.db")
+        self.repo_portfolio = self.root / "portfolio"
+        self.repo_portfolio.mkdir()
+        (self.repo_portfolio / ".git").mkdir()
+        (self.repo_portfolio / ".beads").mkdir()
+        self.repo_thinker = self.root / "thinker"
+        self.repo_thinker.mkdir()
+        (self.repo_thinker / ".git").mkdir()
+        (self.repo_thinker / ".beads").mkdir()
+
+    def _make_lane(
+        self,
+        *,
+        lane_id: str,
+        repo_path: Path,
+        repo_name: str,
+        issue_id: str,
+        stage: str,
+        status: str = "RUN",
+        updated_at: float = 995.0,
+    ) -> LaneRecord:
+        return LaneRecord(
+            lane_id=lane_id,
+            issue_id=issue_id,
+            repo_root=str(repo_path),
+            repo_name=repo_name,
+            worktree_path=str(self.root / f"wt-{lane_id}"),
+            branch=f"factory/{issue_id}",
+            base_branch="main",
+            base_sha="0" * 40,
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=1,
+            builder_model="gemini-helium-high",
+            workspace_id=None,
+            orch_pane=None,
+            brain_pane=None,
+            build_pane=None,
+            pi_run_id=None,
+            stage=stage,
+            status=status,
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha=None,
+            last_ceo_wake_key=None,
+            blocker_summary=None,
+            created_at=50.0,
+            updated_at=updated_at,
+            completed_at=None,
+            machine="",
+        )
+
+    def test_catalog_push_hash_gating_and_pre_uoj_404_degradation(self) -> None:
+        catalog_calls: list[dict] = []
+        now_box = [1000.0]
+
+        def transport(method, url, headers, body, timeout):
+            payload = json.loads(body.decode("utf-8")) if body else None
+            if url.endswith("/api/factory/claim"):
+                return {"organize_batch": [], "analyze_batch": [], "bead_actions": [], "sync_requested_actions": []}
+            if url.endswith("/api/factory/catalog"):
+                assert isinstance(payload, dict)
+                catalog_calls.append(payload)
+                return {"stored_count": len(payload["items"]), "beads_count": 1, "lanes_count": 1}
+            return {"ok": True}
+
+        open_bead = BeadIssue(
+            id="thinker-1",
+            title="Open bead",
+            status="open",
+            priority=2,
+            issue_type="task",
+            repo="thinker",
+            repo_path=str(self.repo_thinker),
+            updated_at="2026-12-21T18:00:00Z",
+        )
+        lane = self._make_lane(
+            lane_id="thinker-1",
+            repo_path=self.repo_thinker,
+            repo_name="thinker",
+            issue_id="thinker-1",
+            stage="implement",
+            updated_at=995.0,
+        )
+        api = ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport)
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=api,
+            discover_repos_fn=lambda: [self.repo_thinker],
+            list_open_beads_fn=lambda _r: ([open_bead], None),
+            now_fn=lambda: now_box[0],
+        )
+        cfg = ThinkerWatchConfig(enabled=True, catalog_sync_interval_s=900.0)
+        with mock.patch.object(self.ledger, "list_lanes", return_value=[lane]):
+            res1 = watcher.tick(cfg_override=cfg, force=True)
+            self.assertTrue(res1["ok"])
+            self.assertEqual(len(catalog_calls), 1)
+            kinds = {(i["kind"], i["external_id"]) for i in catalog_calls[0]["items"]}
+            self.assertEqual(kinds, {("bead", "thinker-1"), ("lane", "thinker-1")})
+
+            # Unchanged catalog within interval -> skipped
+            now_box[0] += 60.0
+            res2 = watcher.tick(cfg_override=cfg, force=True)
+            self.assertTrue(res2["ok"])
+            self.assertIsNone(res2["catalog_synced"])
+            self.assertEqual(len(catalog_calls), 1)
+
+            # After interval -> re-pushed
+            now_box[0] += 900.0
+            res3 = watcher.tick(cfg_override=cfg, force=True)
+            self.assertTrue(res3["ok"])
+            self.assertEqual(len(catalog_calls), 2)
+
+        # Pre-v0.1.8 404 degrades cleanly without error
+        def transport_404(method, url, headers, body, timeout):
+            if url.endswith("/api/factory/claim"):
+                return {"organize_batch": [], "analyze_batch": [], "bead_actions": []}
+            if url.endswith("/api/factory/catalog"):
+                raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=io.BytesIO(b"Not Found"))
+            return {"ok": True}
+
+        watcher_old = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport_404),
+            discover_repos_fn=lambda: [self.repo_thinker],
+            list_open_beads_fn=lambda _r: ([open_bead], None),
+            now_fn=lambda: 2000.0,
+        )
+        res_old = watcher_old.tick(cfg_override=cfg, force=True)
+        self.assertTrue(res_old["ok"])
+        self.assertTrue(watcher_old._catalog_unsupported)
+
+    def test_closed_beads_sync_done_or_cancelled_and_open_bead_heartbeat(self) -> None:
+        progress_calls: list[tuple[str, dict]] = []
+        now_box = [2000.0]
+
+        # Seed 3 bead_created actions with no Factory lanes/releases
+        for aid, bid, repo in (
+            ("ba-dup", "portfolio-wu4", "portfolio"),
+            ("ba-shipped", "thinker-3jz", "thinker"),
+            ("ba-open", "thinker-open", "thinker"),
+        ):
+            self.ledger.upsert_thinker_watch_item(
+                f"bead_action:{aid}",
+                item_type="bead_action",
+                thought_id="th-1",
+                action_id=aid,
+                stage="completed",
+                status="completed",
+                resolved_repo=repo,
+                bead_id=bid,
+                now=1000.0,
+                meta={"progress_sync": {"server_last_synced_at": _format_utc_iso(1000.0)}},
+            )
+
+        def bead_state(repo_path: Path, issue_id: str) -> tuple[str | None, str]:
+            if issue_id == "portfolio-wu4":
+                return ("closed", "Exact duplicate of open bead portfolio-cpb")
+            if issue_id == "thinker-3jz":
+                return ("closed", "Already shipped on origin/main (thinker-d5p)")
+            if issue_id == "thinker-open":
+                return ("open", "")
+            return (None, "")
+
+        def transport(method, url, headers, body, timeout):
+            payload = json.loads(body.decode("utf-8")) if body else None
+            if url.endswith("/api/factory/claim"):
+                return {"organize_batch": [], "analyze_batch": [], "bead_actions": [], "sync_requested_actions": []}
+            if url.endswith("/progress"):
+                aid = url.split("/bead-actions/")[1].split("/progress")[0]
+                assert isinstance(payload, dict)
+                progress_calls.append((aid, payload))
+                return {"applied": True, "action": {"last_synced_at": payload["observed_at"]}}
+            return {"ok": True}
+
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+            discover_repos_fn=lambda: [self.repo_portfolio, self.repo_thinker],
+            list_open_beads_fn=lambda _r: ([], None),
+            bead_state_fn=bead_state,
+            now_fn=lambda: now_box[0],
+        )
+        cfg = ThinkerWatchConfig(enabled=True, progress_heartbeat_s=900.0, catalog_sync_interval_s=0.0)
+        res = watcher.tick(cfg_override=cfg, force=True)
+        self.assertTrue(res["ok"])
+
+        by_aid = {aid: p for aid, p in progress_calls}
+        self.assertEqual(by_aid["ba-dup"]["impl_status"], "cancelled")
+        self.assertIn("duplicate", by_aid["ba-dup"]["notes"].lower())
+        self.assertEqual(by_aid["ba-shipped"]["impl_status"], "done")
+        self.assertIn("Already shipped", by_aid["ba-shipped"]["notes"])
+        # Open bead past 900s heartbeat refreshes last_synced_at as bead_created
+        self.assertEqual(by_aid["ba-open"]["impl_status"], "bead_created")
+
+        # Next tick 60s later: none of the 3 re-push (closed are terminal; open is within heartbeat)
+        progress_calls.clear()
+        now_box[0] += 60.0
+        res2 = watcher.tick(cfg_override=cfg, force=True)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(progress_calls, [])
+
+    def test_sync_requested_actions_adopts_links_clears_stopped_and_reconciles_terminal(self) -> None:
+        progress_calls: list[tuple[str, dict]] = []
+        ack_calls: list[tuple[str, dict]] = []
+        closed_beads: list[tuple[str, str, str]] = []
+        now = 5000.0
+
+        # Previously stopped item that user un-overrode / clicked Sync now on
+        self.ledger.upsert_thinker_watch_item(
+            "bead_action:ba-resumed",
+            item_type="bead_action",
+            thought_id="th-r",
+            action_id="ba-resumed",
+            stage="completed",
+            status="completed",
+            resolved_repo="thinker",
+            bead_id="thinker-res",
+            now=4000.0,
+            meta={"progress_sync": {"stopped": True, "manual_override": True, "stop_reason": "manual_override_active"}},
+        )
+
+        sync_reqs = [
+            # 1. Previously stopped action resumed via Sync now
+            {
+                "id": "ba-resumed",
+                "thought_id": "th-r",
+                "repo": "thinker",
+                "bead_id": "thinker-res",
+                "execution_mode": "auto_factory",
+                "manual_override": False,
+                "impl_status": "bead_created",
+                "sync_requested_at": _format_utc_iso(4999.0),
+                "last_synced_at": _format_utc_iso(4000.0),
+            },
+            # 2. User-linked action never created by this watcher
+            {
+                "id": "ba-linked",
+                "thought_id": "th-l",
+                "repo": "portfolio",
+                "bead_id": "portfolio-ext",
+                "execution_mode": "auto_factory",
+                "manual_override": False,
+                "impl_status": "bead_created",
+                "sync_requested_at": _format_utc_iso(4999.5),
+            },
+            # 3. User clicked Cancel on an open bead -> closes bead + sync-ack
+            {
+                "id": "ba-cancel",
+                "thought_id": "th-c",
+                "repo": "thinker",
+                "bead_id": "thinker-cancel",
+                "execution_mode": "auto_factory",
+                "manual_override": True,
+                "impl_status": "cancelled",
+                "sync_requested_at": _format_utc_iso(4999.0),
+            },
+            # 4. Unlinked queued task with Sync now -> falls back to sync-ack
+            {
+                "id": "ba-unlinked",
+                "thought_id": "th-u",
+                "repo": "thinker",
+                "bead_id": None,
+                "execution_mode": "auto_factory",
+                "manual_override": False,
+                "impl_status": "queued",
+                "sync_requested_at": _format_utc_iso(4999.0),
+            },
+        ]
+
+        def transport(method, url, headers, body, timeout):
+            payload = json.loads(body.decode("utf-8")) if body else None
+            if url.endswith("/api/factory/claim"):
+                return {
+                    "organize_batch": [],
+                    "analyze_batch": [],
+                    "bead_actions": [],
+                    "sync_requested_actions": sync_reqs,
+                }
+            if url.endswith("/progress"):
+                aid = url.split("/bead-actions/")[1].split("/progress")[0]
+                assert isinstance(payload, dict)
+                progress_calls.append((aid, payload))
+                return {"applied": True, "action": {"last_synced_at": payload["observed_at"]}}
+            if url.endswith("/sync-ack"):
+                aid = url.split("/bead-actions/")[1].split("/sync-ack")[0]
+                assert isinstance(payload, dict)
+                ack_calls.append((aid, payload))
+                return {"id": aid, "sync_requested_at": None}
+            return {"ok": True}
+
+        def bead_state(_repo: Path, issue_id: str) -> tuple[str | None, str]:
+            if issue_id == "thinker-cancel":
+                return ("open", "")
+            return ("open", "")
+
+        def fake_close(repo_path: Path, issue_id: str, *, reason: str, push_dolt: bool = True):
+            closed_beads.append((repo_path.name, issue_id, reason))
+            return {"ok": True}
+
+        lane_ext = self._make_lane(
+            lane_id="portfolio-ext",
+            repo_path=self.repo_portfolio,
+            repo_name="portfolio",
+            issue_id="portfolio-ext",
+            stage="review",
+            updated_at=4990.0,
+        )
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+            discover_repos_fn=lambda: [self.repo_portfolio, self.repo_thinker],
+            list_open_beads_fn=lambda _r: ([], None),
+            bead_state_fn=bead_state,
+            close_bead_fn=fake_close,
+            now_fn=lambda: now,
+        )
+        cfg = ThinkerWatchConfig(enabled=True, catalog_sync_interval_s=0.0)
+        with mock.patch.object(self.ledger, "list_lanes", return_value=[lane_ext]):
+            res = watcher.tick(cfg_override=cfg, force=True)
+        self.assertTrue(res["ok"])
+
+        prog_by_aid = {aid: p for aid, p in progress_calls}
+        self.assertIn("ba-resumed", prog_by_aid)
+        self.assertEqual(prog_by_aid["ba-resumed"]["impl_status"], "bead_created")
+        self.assertIn("ba-linked", prog_by_aid)
+        self.assertEqual(prog_by_aid["ba-linked"]["impl_status"], "review")
+        self.assertEqual(prog_by_aid["ba-linked"]["lane_id"], "portfolio-ext")
+
+        self.assertEqual(len(closed_beads), 1)
+        self.assertEqual(closed_beads[0][:2], ("thinker", "thinker-cancel"))
+        acked_ids = {aid for aid, _ in ack_calls}
+        self.assertEqual(acked_ids, {"ba-cancel", "ba-unlinked"})
+
+    def test_changed_repo_requeue_creates_new_bead_instead_of_stale_idempotent_shortcut(self) -> None:
+        self.ledger.upsert_thinker_watch_item(
+            "bead_action:ba-move",
+            item_type="bead_action",
+            thought_id="th-m",
+            action_id="ba-move",
+            stage="completed",
+            status="completed",
+            resolved_repo="portfolio",
+            bead_id="portfolio-old",
+            now=1000.0,
+        )
+        filed: list[tuple[str, str]] = []
+        completed: list[dict] = []
+
+        def transport(method, url, headers, body, timeout):
+            payload = json.loads(body.decode("utf-8")) if body else None
+            if url.endswith("/api/factory/claim"):
+                return {
+                    "organize_batch": [],
+                    "analyze_batch": [],
+                    "bead_actions": [
+                        {
+                            "id": "ba-move",
+                            "thought_id": "th-m",
+                            "repo": "thinker",
+                            "previous_repo": "portfolio",
+                            "bead_id": None,
+                            "title": "Moved task",
+                            "description": "Now targets thinker",
+                            "mode": "auto_factory",
+                        }
+                    ],
+                }
+            if url.endswith("/complete"):
+                assert isinstance(payload, dict)
+                completed.append(payload)
+                return {"ok": True}
+            return {"ok": True}
+
+        def fake_file_bead(repo_path: Path, title: str, **kwargs):
+            filed.append((repo_path.name, title))
+            return {"ok": True, "issue_id": "thinker-new"}
+
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+            discover_repos_fn=lambda: [self.repo_portfolio, self.repo_thinker],
+            list_open_beads_fn=lambda _r: ([], None),
+            file_bead_fn=fake_file_bead,
+        )
+        res = watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True, catalog_sync_interval_s=0.0), force=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(filed, [("thinker", "Moved task")])
+        self.assertEqual(completed[0]["bead_id"], "thinker-new")
+        self.assertEqual(completed[0]["repo"], "thinker")
+
+
 if __name__ == "__main__":
     unittest.main()
