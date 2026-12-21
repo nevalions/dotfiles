@@ -3113,7 +3113,9 @@ def _ensure_factory_systemd_units(
 
     unit_dir = home / ".config" / "systemd" / "user"
     candidates = ["factory-watch.service"]
-    if role == "worker":
+    if role == "master":
+        candidates.append("factory-schedules.timer")
+    elif role == "worker":
         candidates.append("factory-worker-space.service")
     units = [u for u in candidates if (unit_dir / u).exists()]
     if not units:

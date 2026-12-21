@@ -159,6 +159,22 @@ from lib.thinker_watch import (  # noqa: E402
     save_thinker_watch_config,
     tick_thinker_watch,
 )
+from lib.schedules import (  # noqa: E402
+    DEFAULT_MAX_LOOKBACK_HOURS,
+    ScheduledSpawn,
+    VALID_LANE_COUNTS,
+    VALID_SCHEDULE_MODES,
+    add_schedule,
+    build_schedules_list_payload,
+    build_schedules_status_payload,
+    default_schedules_state_path,
+    format_schedules_list_text,
+    format_schedules_status_text,
+    init_schedules_config,
+    remove_schedule,
+    set_schedule_enabled,
+    tick_schedules,
+)
 from lib.graphs import render_graphs  # noqa: E402
 from lib.herdr_client import HerdrClient, HerdrError  # noqa: E402
 from lib.decisions_tui import run_decisions_tui  # noqa: E402
@@ -4289,6 +4305,154 @@ def cmd_thinker_watch(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unknown thinker-watch subcommand: {action}")
 
 
+def cmd_schedule(args: argparse.Namespace) -> int:
+    action = args.schedule_cmd
+    cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
+    state_path = Path(args.state).expanduser() if getattr(args, "state", None) else None
+    fleet_cfg_path = Path(args.fleet_config).expanduser() if getattr(args, "fleet_config", None) else None
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "init":
+        saved, created, cfg = init_schedules_config(config_path=cfg_path)
+        payload = {
+            "config_path": str(saved),
+            "state_path": str(state_path or default_schedules_state_path()),
+            "created": created,
+            "enabled": cfg.enabled,
+            "schedule_count": len(cfg.schedules),
+        }
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            verb = "Initialized" if created else "Exists"
+            print(f"{verb}: {saved} ({len(cfg.schedules)} schedule(s))")
+        return 0
+
+    if action == "list":
+        payload = build_schedules_list_payload(config_path=cfg_path, state_path=state_path)
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(format_schedules_list_text(payload))
+        return 0
+
+    if action == "status":
+        payload = build_schedules_status_payload(
+            config_path=cfg_path,
+            state_path=state_path,
+            fleet_config_path=fleet_cfg_path,
+        )
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(format_schedules_status_text(payload))
+        return 0
+
+    if action == "add":
+        entry = ScheduledSpawn(
+            id=str(args.id).strip(),
+            enabled=not bool(getattr(args, "disabled", False)),
+            cron=str(args.cron).strip(),
+            tz=str(getattr(args, "tz", "UTC") or "UTC").strip() or "UTC",
+            repo=str(args.repo).strip(),
+            title=str(args.title).strip(),
+            body=str(getattr(args, "body", "") or ""),
+            note=str(getattr(args, "note", "") or ""),
+            mode=str(getattr(args, "mode", "local-only") or "local-only").strip(),
+            lanes=int(getattr(args, "lanes", 2)),
+            priority=int(getattr(args, "priority", 2)),
+            labels=list(getattr(args, "label", None) or ()),
+            target_machine=str(getattr(args, "target_machine", "") or "").strip(),
+            skip_if_active=not bool(getattr(args, "no_skip_if_active", False)),
+            created_at=time.time(),
+        )
+        saved_entry, saved_path = add_schedule(
+            entry,
+            config_path=cfg_path,
+            replace_existing=bool(getattr(args, "replace", False)),
+        )
+        payload = {
+            "ok": True,
+            "config_path": str(saved_path),
+            "schedule": saved_entry.to_config_dict(),
+        }
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Saved schedule {saved_entry.id} ({saved_entry.cron} {saved_entry.tz}) -> {saved_path}")
+        return 0
+
+    if action == "remove":
+        removed, saved_path = remove_schedule(
+            str(args.id).strip(),
+            config_path=cfg_path,
+            state_path=state_path,
+        )
+        payload = {
+            "ok": True,
+            "config_path": str(saved_path),
+            "removed": removed.id,
+        }
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Removed schedule {removed.id} from {saved_path}")
+        return 0
+
+    if action in ("enable", "disable"):
+        want_enabled = action == "enable"
+        updated, saved_path = set_schedule_enabled(
+            str(args.id).strip(),
+            want_enabled,
+            config_path=cfg_path,
+        )
+        payload = {
+            "ok": True,
+            "config_path": str(saved_path),
+            "id": updated.id,
+            "enabled": updated.enabled,
+        }
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            state_word = "Enabled" if want_enabled else "Disabled"
+            print(f"{state_word} schedule {updated.id}")
+        return 0
+
+    if action == "tick":
+        db_override = Path(args.db).expanduser() if getattr(args, "db", None) else None
+        res = tick_schedules(
+            config_path=cfg_path,
+            state_path=state_path,
+            fleet_config_path=fleet_cfg_path,
+            db_path=db_override,
+            if_master=bool(getattr(args, "if_master", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            force_id=(str(args.force).strip() if getattr(args, "force", None) else None),
+            max_lookback_hours=float(getattr(args, "max_lookback_hours", DEFAULT_MAX_LOOKBACK_HOURS)),
+            factory_ctl_bin=str(Path(__file__).resolve()),
+        )
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            if res.get("skipped"):
+                print(f"Schedules tick skipped: {res['skipped']}")
+            elif res.get("dry_run"):
+                print(
+                    f"Dry-run: {len(res.get('due') or [])} due, "
+                    f"{len(res.get('skipped_active') or [])} skipped_active"
+                )
+            else:
+                print(
+                    f"Tick complete: {len(res.get('spawned') or [])} spawned, "
+                    f"{len(res.get('skipped_active') or [])} skipped_active, "
+                    f"{len(res.get('errors') or [])} errors"
+                )
+        return 0 if res.get("ok", True) else 1
+
+    raise RuntimeError(f"Unknown schedule subcommand: {action}")
+
+
 def _parse_interactive_decision_input(raw: str, options: list[dict[str, str]]) -> tuple[str | None, str]:
     text = raw.strip()
     if not text:
@@ -6392,6 +6556,79 @@ def build_parser() -> argparse.ArgumentParser:
     p_tw_tk.add_argument("--json", action="store_true", help="Output JSON (always JSON; accepted for CLI consistency)")
     p_tw_tk.add_argument("--config", default=None, help="Override path to thinker-watch.json")
     p_tw_tk.set_defaults(func=cmd_thinker_watch)
+
+    p_sc = sub.add_parser("schedule", help="Manage persistent, reboot-proof scheduled Factory pipeline spawns")
+    sc_sub = p_sc.add_subparsers(dest="schedule_cmd", required=True)
+
+    p_sc_init = sc_sub.add_parser("init", help="Ensure ~/.config/factory/schedules.json exists without overwriting")
+    p_sc_init.add_argument("--config", default=None, help="Override path to schedules.json")
+    p_sc_init.add_argument("--state", default=None, help="Override path to schedules-state.json")
+    p_sc_init.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_sc_init.set_defaults(func=cmd_schedule)
+
+    p_sc_ls = sc_sub.add_parser("list", help="List configured schedules, next fire time, and last run status")
+    p_sc_ls.add_argument("--config", default=None, help="Override path to schedules.json")
+    p_sc_ls.add_argument("--state", default=None, help="Override path to schedules-state.json")
+    p_sc_ls.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_sc_ls.set_defaults(func=cmd_schedule)
+
+    p_sc_st = sc_sub.add_parser("status", help="Show schedules config/state paths, counts, and next scheduled fire")
+    p_sc_st.add_argument("--config", default=None, help="Override path to schedules.json")
+    p_sc_st.add_argument("--state", default=None, help="Override path to schedules-state.json")
+    p_sc_st.add_argument("--fleet-config", default=None, help="Override path to fleet.json")
+    p_sc_st.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_sc_st.set_defaults(func=cmd_schedule)
+
+    p_sc_add = sc_sub.add_parser("add", help="Add (or --replace) a persistent scheduled pipeline spawn")
+    p_sc_add.add_argument("--id", required=True, help="Schedule slug (^[a-z0-9][a-z0-9_-]{0,79}$)")
+    p_sc_add.add_argument("--cron", required=True, help="5-field cron expression ('min hour dom month dow')")
+    p_sc_add.add_argument("--repo", required=True, help="Target repository path (e.g. ~/dotfiles)")
+    p_sc_add.add_argument("--title", required=True, help="Bead/lane title (supports {date} and {iso_week})")
+    p_sc_add.add_argument("--tz", default="UTC", help="Timezone name (default: UTC; IANA zones supported)")
+    p_sc_add.add_argument("--mode", default="local-only", choices=VALID_SCHEDULE_MODES, help="Delivery mode (default: local-only)")
+    p_sc_add.add_argument("--lanes", type=int, default=2, choices=VALID_LANE_COUNTS, help="Pane count (2 or 3; default: 2)")
+    p_sc_add.add_argument("--priority", type=int, default=2, choices=(0, 1, 2, 3, 4), help="Bead priority 0-4 (default: 2)")
+    p_sc_add.add_argument("--body", default="", help="Optional bead description body")
+    p_sc_add.add_argument("--note", default="", help="Optional user note/instructions passed to spawn")
+    p_sc_add.add_argument("--label", action="append", default=None, help="Repeatable bead label")
+    p_sc_add.add_argument("--target", dest="target_machine", default="", help="Optional remote machine (--on <machine>)")
+    p_sc_add.add_argument("--no-skip-if-active", action="store_true", default=False, help="Allow spawning even if an active lane exists for this schedule")
+    p_sc_add.add_argument("--disabled", action="store_true", default=False, help="Add schedule in disabled state")
+    p_sc_add.add_argument("--replace", action="store_true", default=False, help="Overwrite an existing schedule with the same ID")
+    p_sc_add.add_argument("--config", default=None, help="Override path to schedules.json")
+    p_sc_add.add_argument("--state", default=None, help="Override path to schedules-state.json")
+    p_sc_add.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_sc_add.set_defaults(func=cmd_schedule)
+
+    p_sc_rm = sc_sub.add_parser("remove", help="Remove a scheduled pipeline by ID")
+    p_sc_rm.add_argument("id", help="Schedule ID to remove")
+    p_sc_rm.add_argument("--config", default=None, help="Override path to schedules.json")
+    p_sc_rm.add_argument("--state", default=None, help="Override path to schedules-state.json")
+    p_sc_rm.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_sc_rm.set_defaults(func=cmd_schedule)
+
+    p_sc_en = sc_sub.add_parser("enable", help="Enable a scheduled pipeline by ID")
+    p_sc_en.add_argument("id", help="Schedule ID to enable")
+    p_sc_en.add_argument("--config", default=None, help="Override path to schedules.json")
+    p_sc_en.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_sc_en.set_defaults(func=cmd_schedule)
+
+    p_sc_dis = sc_sub.add_parser("disable", help="Disable a scheduled pipeline by ID")
+    p_sc_dis.add_argument("id", help="Schedule ID to disable")
+    p_sc_dis.add_argument("--config", default=None, help="Override path to schedules.json")
+    p_sc_dis.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_sc_dis.set_defaults(func=cmd_schedule)
+
+    p_sc_tk = sc_sub.add_parser("tick", help="Evaluate due schedules and spawn pipelines")
+    p_sc_tk.add_argument("--if-master", action="store_true", default=False, help="Exit 0 with skipped=not_master when fleet role != master")
+    p_sc_tk.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help="Compute due schedules without spawning or writing state")
+    p_sc_tk.add_argument("--force", default=None, metavar="SCHEDULE_ID", help="Force-trigger a specific schedule ID now")
+    p_sc_tk.add_argument("--max-lookback-hours", type=float, default=DEFAULT_MAX_LOOKBACK_HOURS, help="Max catch-up lookback window in hours (default: 48)")
+    p_sc_tk.add_argument("--config", default=None, help="Override path to schedules.json")
+    p_sc_tk.add_argument("--state", default=None, help="Override path to schedules-state.json")
+    p_sc_tk.add_argument("--fleet-config", default=None, help="Override path to fleet.json")
+    p_sc_tk.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_sc_tk.set_defaults(func=cmd_schedule)
 
     p_decide = sub.add_parser("decide", help="Interactive, persistent watch TUI, or CLI operator decision UI for pending alerts and NEEDS_USER lanes")
     p_decide.add_argument("target", nargs="?", default=None, help="Optional alert ID or lane ID (omit for interactive picker)")

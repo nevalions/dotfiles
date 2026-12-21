@@ -1,0 +1,12 @@
+[Unit]
+Description=Evaluate and spawn due Factory scheduled pipelines
+After=default.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=-%h/.local/state/factory
+Environment=PATH=%h/.local/bin:%h/.gemini/antigravity-cli/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=FACTORY_HERDR_BACKEND=app
+Environment=FACTORY_HERDR_ATTACH=1
+ExecStart=%h/.local/bin/factory-ctl schedule tick --if-master --json
+TimeoutStartSec=3min
