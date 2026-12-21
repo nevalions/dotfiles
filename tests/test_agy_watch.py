@@ -665,6 +665,134 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
             self.assertIsNotNone(resolved)
             self.assertEqual(resolved.status, "resolved")
 
+    def test_run_agy_smoke_strips_antigravity_env_vars(self) -> None:
+        observed_envs: list[tuple[str, dict[str, str]]] = []
+        base_runner = _make_fake_agy_runner()
+
+        def recording_runner(cmd, **kwargs):
+            env = dict(kwargs.get("env") or {})
+            sub = "--print" if "--print" in cmd else (cmd[1] if len(cmd) > 1 else "")
+            observed_envs.append((sub, env))
+            return base_runner(cmd, **kwargs)
+
+        with tempfile.TemporaryDirectory(prefix="agy-smoke-env-") as td, mock.patch.dict(
+            os.environ,
+            {
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:42424",
+                "ANTIGRAVITY_PARENT_PID": "99999",
+                "REGULAR_KEEP_VAR": "keep-me",
+                "FACTORY_PROACTIVE_CONFIG": str(Path(td) / "proactive.json"),
+                "FACTORY_THINKER_WATCH_CONFIG": str(Path(td) / "thinker-watch.json"),
+                "FACTORY_EXPERIMENTS_CONFIG": str(Path(td) / "experiments.json"),
+            },
+        ), mock.patch.object(
+            aw_mod,
+            "apply_agy_proxy_env",
+            side_effect=lambda env, **_kw: {**dict(env), "HTTPS_PROXY": "http://127.0.0.1:10809"},
+        ):
+            res = aw_mod.run_agy_smoke(
+                host_name="archlinux",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=recording_runner,
+            )
+
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual([sub for sub, _ in observed_envs], ["--version", "--help", "models", "--print"])
+        for sub, env in observed_envs:
+            ag_keys = [k for k in env if k.startswith("ANTIGRAVITY_")]
+            self.assertEqual(ag_keys, [], f"ANTIGRAVITY_* leaked to {sub}: {ag_keys}")
+            self.assertEqual(env.get("REGULAR_KEEP_VAR"), "keep-me", f"Missing REGULAR_KEEP_VAR in {sub}")
+            if sub in ("models", "--print"):
+                self.assertEqual(env.get("HTTPS_PROXY"), "http://127.0.0.1:10809", f"Missing proxy in {sub}")
+
+    def test_run_agy_smoke_models_bounded_timeout_retry(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-smoke-retry-") as td, mock.patch.dict(
+            os.environ,
+            {
+                "FACTORY_PROACTIVE_CONFIG": str(Path(td) / "proactive.json"),
+                "FACTORY_THINKER_WATCH_CONFIG": str(Path(td) / "thinker-watch.json"),
+                "FACTORY_EXPERIMENTS_CONFIG": str(Path(td) / "experiments.json"),
+            },
+        ):
+            def run_with_models_sequence(outcomes: list[object]):
+                base_runner = _make_fake_agy_runner()
+                calls = [0]
+
+                def seq_runner(cmd, **kwargs):
+                    if len(cmd) >= 2 and cmd[1] == "models":
+                        idx = calls[0]
+                        calls[0] += 1
+                        outcome = outcomes[idx]
+                        if isinstance(outcome, BaseException):
+                            raise outcome
+                        return outcome
+                    return base_runner(cmd, **kwargs)
+
+                res = aw_mod.run_agy_smoke(
+                    host_name="archlinux",
+                    dotfiles_repo=REPO_ROOT,
+                    which_fn=lambda _b: "/usr/local/bin/agy",
+                    run_fn=seq_runner,
+                )
+                return res, calls[0]
+
+            # 1) Non-zero timeout on attempt 1 -> succeeds on attempt 2
+            res_nz_ok, calls_nz_ok = run_with_models_sequence(
+                [
+                    subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr="Error: timed out waiting for available models"),
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout=SAMPLE_MODELS_STDOUT, stderr=""),
+                ]
+            )
+            self.assertEqual(calls_nz_ok, 2)
+            self.assertEqual(res_nz_ok["checks"]["models"]["status"], "ok")
+            self.assertEqual(res_nz_ok["checks"]["models"]["attempts"], 2)
+            self.assertEqual(res_nz_ok["status"], "ok")
+
+            # 2) TimeoutExpired on attempt 1 -> succeeds on attempt 2
+            res_exc_ok, calls_exc_ok = run_with_models_sequence(
+                [
+                    subprocess.TimeoutExpired(["agy", "models"], 45.0),
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout=SAMPLE_MODELS_STDOUT, stderr=""),
+                ]
+            )
+            self.assertEqual(calls_exc_ok, 2)
+            self.assertEqual(res_exc_ok["checks"]["models"]["status"], "ok")
+            self.assertEqual(res_exc_ok["checks"]["models"]["attempts"], 2)
+
+            # 3) Both attempts time out -> stops after 2 attempts with warn
+            res_both_to, calls_both_to = run_with_models_sequence(
+                [
+                    subprocess.TimeoutExpired(["agy", "models"], 45.0),
+                    subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr="Error: timed out waiting for available models"),
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout=SAMPLE_MODELS_STDOUT, stderr=""),
+                ]
+            )
+            self.assertEqual(calls_both_to, 2)
+            self.assertEqual(res_both_to["checks"]["models"]["status"], "warn")
+            self.assertEqual(res_both_to["checks"]["models"]["attempts"], 2)
+            self.assertIn("timed out", res_both_to["checks"]["models"]["error"])
+
+            # 4) Non-timeout failure does NOT retry
+            res_non_to, calls_non_to = run_with_models_sequence(
+                [
+                    subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr="Error: authentication required"),
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout=SAMPLE_MODELS_STDOUT, stderr=""),
+                ]
+            )
+            self.assertEqual(calls_non_to, 1)
+            self.assertEqual(res_non_to["checks"]["models"]["status"], "warn")
+            self.assertEqual(res_non_to["checks"]["models"]["attempts"], 1)
+            self.assertEqual(res_non_to["checks"]["models"]["returncode"], 1)
+
+            # 5) Immediate success records attempts == 1
+            res_fast_ok, calls_fast_ok = run_with_models_sequence(
+                [subprocess.CompletedProcess(["agy", "models"], 0, stdout=SAMPLE_MODELS_STDOUT, stderr="")]
+            )
+            self.assertEqual(calls_fast_ok, 1)
+            self.assertEqual(res_fast_ok["checks"]["models"]["status"], "ok")
+            self.assertEqual(res_fast_ok["checks"]["models"]["attempts"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -158,6 +158,8 @@ _LOG_MODEL_ERROR_RE = re.compile(
     r"(?:failed to apply model override|Failed to resolve model flag)",
     re.IGNORECASE,
 )
+_MODELS_TIMEOUT_RE = re.compile(r"(?:timed?\s*out|timeout)", re.IGNORECASE)
+_MODELS_MAX_ATTEMPTS = 2
 
 
 def default_dotfiles_repo() -> Path:
@@ -475,6 +477,25 @@ def _check_status_rank(status: str) -> int:
     return {"ok": 0, "skipped": 0, "warn": 1, "fail": 2}.get(status, 2)
 
 
+def _smoke_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    apply_proxy: bool = False,
+) -> dict[str, str]:
+    """Build a subprocess env for run_agy_smoke without inherited ANTIGRAVITY_* vars."""
+    source = os.environ if env is None else env
+    cleaned = {k: v for k, v in source.items() if not k.startswith("ANTIGRAVITY_")}
+    if apply_proxy:
+        cleaned = apply_agy_proxy_env(cleaned, zshrc_local_path=Path.home() / ".zshrc.local")
+        cleaned = {k: v for k, v in cleaned.items() if not k.startswith("ANTIGRAVITY_")}
+    return cleaned
+
+
+def _is_models_timeout_output(stdout: str | None, stderr: str | None) -> bool:
+    combined = f"{stderr or ''}\n{stdout or ''}"
+    return bool(_MODELS_TIMEOUT_RE.search(combined))
+
+
 def run_agy_smoke(
     *,
     agy_bin: str = "agy",
@@ -508,7 +529,14 @@ def run_agy_smoke(
             "summary": f"agy binary '{agy_bin}' not found on PATH",
         }
 
-    version = probe_agy_version(which_fn=lambda _name: resolved_bin, run_fn=runner, timeout_s=min(10.0, timeout_s))
+    clean_env = _smoke_env(os.environ, apply_proxy=False)
+
+    def _version_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        call_kwargs = dict(kwargs)
+        call_kwargs.setdefault("env", dict(clean_env))
+        return runner(cmd, **call_kwargs)
+
+    version = probe_agy_version(which_fn=lambda _name: resolved_bin, run_fn=_version_runner, timeout_s=min(10.0, timeout_s))
     if version:
         checks["version"] = {"status": "ok", "version": version, "binary": resolved_bin}
     else:
@@ -520,6 +548,7 @@ def run_agy_smoke(
             [resolved_bin, "--help"],
             capture_output=True,
             text=True,
+            env=dict(clean_env),
             timeout=min(15.0, timeout_s),
             check=False,
         )
@@ -557,34 +586,52 @@ def run_agy_smoke(
         checks["print_stream_and_hook"] = {"status": "skipped", "reason": "skip_network"}
         checks["cli_log_markers"] = {"status": "skipped", "reason": "skip_network"}
     else:
-        base_env = apply_agy_proxy_env(os.environ, zshrc_local_path=Path.home() / ".zshrc.local")
+        base_env = _smoke_env(clean_env, apply_proxy=True)
         req_models = required_factory_models()
-        try:
-            models_proc = runner(
-                [resolved_bin, "models"],
-                capture_output=True,
-                text=True,
-                env=base_env,
-                timeout=min(45.0, timeout_s),
-                check=False,
-            )
+        models_result: dict[str, Any] = {"status": "warn", "error": "models check did not run", "attempts": 0}
+        for attempt in range(1, _MODELS_MAX_ATTEMPTS + 1):
+            try:
+                models_proc = runner(
+                    [resolved_bin, "models"],
+                    capture_output=True,
+                    text=True,
+                    env=dict(base_env),
+                    timeout=min(45.0, timeout_s),
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                models_result = {"status": "warn", "error": str(exc), "attempts": attempt}
+                if attempt < _MODELS_MAX_ATTEMPTS:
+                    continue
+                break
+            except (OSError, subprocess.SubprocessError) as exc:
+                models_result = {"status": "warn", "error": str(exc), "attempts": attempt}
+                break
+
             if models_proc.returncode != 0:
-                checks["models"] = {
+                models_result = {
                     "status": "warn",
                     "returncode": models_proc.returncode,
                     "error": (models_proc.stderr or models_proc.stdout or "").strip()[:300],
+                    "attempts": attempt,
                 }
-            else:
-                available_models = parse_agy_models_output(models_proc.stdout or "")
-                missing_models = sorted(m for m in req_models if m not in available_models)
-                checks["models"] = {
-                    "status": "fail" if missing_models else "ok",
-                    "model_count": len(available_models),
-                    "required_models": list(req_models),
-                    "missing_models": missing_models,
-                }
-        except (OSError, subprocess.SubprocessError) as exc:
-            checks["models"] = {"status": "warn", "error": str(exc)}
+                if attempt < _MODELS_MAX_ATTEMPTS and _is_models_timeout_output(
+                    models_proc.stdout, models_proc.stderr
+                ):
+                    continue
+                break
+
+            available_models = parse_agy_models_output(models_proc.stdout or "")
+            missing_models = sorted(m for m in req_models if m not in available_models)
+            models_result = {
+                "status": "fail" if missing_models else "ok",
+                "model_count": len(available_models),
+                "required_models": list(req_models),
+                "missing_models": missing_models,
+                "attempts": attempt,
+            }
+            break
+        checks["models"] = models_result
 
         with tempfile.TemporaryDirectory(prefix="agy-smoke-") as td:
             root = Path(td)
