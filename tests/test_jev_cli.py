@@ -220,25 +220,96 @@ class JevCliTests(unittest.TestCase):
 
     def test_jev_models_mocked_via_module(self) -> None:
         mod = _load_factory_ctl_module()
-        fake_catalog = {
+        live_alias_catalog = {
             "raw_count": 2,
-            "models": ["jev-1.13.0", "jev-1.14.0"],
-            "pinned_ids": ["jev-1.13.0", "jev-1.14.0"],
-            "aliases": {"jev-latest": "jev-1.14.0"},
+            "models": ["jev-latest", "jev-preview"],
+            "pinned_ids": [],
+            "aliases": {"jev-latest": "", "jev-preview": ""},
             "deprecated_ids": [],
-            "lts_ids": ["jev-1.13.0"],
-            "metadata_by_id": {},
+            "lts_ids": [],
+            "metadata_by_id": {
+                "jev-latest": {
+                    "id": "jev-latest",
+                    "release_date": "2026-10-22T02:00:00+00:00",
+                    "description": "The latest iteration of TypeSafe's System One Model: Jev",
+                },
+                "jev-preview": {
+                    "id": "jev-preview",
+                    "release_date": "2026-10-14T20:14:00+00:00",
+                    "description": "Preview the next version of Jev",
+                },
+            },
         }
+        fake_docs = {
+            "pinned_ids": ["jev-1.13.0", "jev-1.14.0", "jev-1.16.0"],
+            "lts_ids": ["jev-1.16.0"],
+            "deprecated_ids": [],
+            "source": "docs",
+        }
+
         buf = io.StringIO()
         with mock.patch.object(mod, "get_configured_pinned_model", return_value="jev-1.13.0"), mock.patch.object(
-            mod, "fetch_typesafe_models", return_value=fake_catalog
+            mod, "fetch_typesafe_models", return_value=live_alias_catalog
+        ), mock.patch.object(
+            mod, "fetch_typesafe_docs_models", return_value=fake_docs
         ), redirect_stdout(buf):
             rc = mod.main(["jev", "models", "--models-url", "https://example.invalid/v1/models", "--json"])
         self.assertEqual(rc, 0)
         doc = json.loads(buf.getvalue())
         self.assertEqual(doc["models_url"], "https://example.invalid/v1/models")
+        self.assertEqual(doc["docs_error"], "")
+        self.assertTrue(doc["catalog"]["docs_checked"])
+        self.assertTrue(doc["catalog"]["alias_only"])
+        self.assertEqual(doc["catalog"]["lts_ids"], ["jev-1.16.0"])
         self.assertEqual(doc["analysis"]["status"], "warn")
-        self.assertEqual(doc["analysis"]["latest_available_pin"], "jev-1.14.0")
+        self.assertTrue(doc["analysis"]["pinned_present"])
+        self.assertEqual(doc["analysis"]["latest_available_pin"], "jev-1.16.0")
+        self.assertEqual(doc["analysis"]["latest_lts_pin"], "jev-1.16.0")
+
+        buf_txt = io.StringIO()
+        with mock.patch.object(mod, "get_configured_pinned_model", return_value="jev-1.16.0"), mock.patch.object(
+            mod, "fetch_typesafe_models", return_value=live_alias_catalog
+        ), mock.patch.object(
+            mod, "fetch_typesafe_docs_models", return_value=fake_docs
+        ), redirect_stdout(buf_txt):
+            rc_txt = mod.main(["jev", "models", "--models-url", "https://example.invalid/v1/models"])
+        self.assertEqual(rc_txt, 0)
+        out_txt = buf_txt.getvalue()
+        self.assertIn("[OK]", out_txt)
+        self.assertIn("alias_only=true", out_txt)
+        self.assertIn("docs_checked=true", out_txt)
+        self.assertIn("lts=jev-1.16.0", out_txt)
+        self.assertIn("lts_ids: jev-1.16.0", out_txt)
+        self.assertIn("2026-10-22T02:00:00+00:00", out_txt)
+
+        buf_nodocs = io.StringIO()
+        with mock.patch.object(mod, "get_configured_pinned_model", return_value="jev-1.13.0"), mock.patch.object(
+            mod, "fetch_typesafe_models", return_value=live_alias_catalog
+        ), mock.patch.object(
+            mod, "fetch_typesafe_docs_models", side_effect=AssertionError("must skip docs")
+        ), redirect_stdout(buf_nodocs):
+            rc_nodocs = mod.main(["jev", "models", "--no-docs", "--json"])
+        self.assertEqual(rc_nodocs, 0)
+        doc_nodocs = json.loads(buf_nodocs.getvalue())
+        self.assertEqual(doc_nodocs["docs_url"], "")
+        self.assertFalse(doc_nodocs["catalog"]["docs_checked"])
+        self.assertTrue(doc_nodocs["analysis"]["alias_only"])
+        self.assertIsNone(doc_nodocs["analysis"]["pinned_present"])
+        self.assertEqual(doc_nodocs["analysis"]["status"], "ok")
+
+        buf_docserr = io.StringIO()
+        with mock.patch.object(mod, "get_configured_pinned_model", return_value="jev-1.13.0"), mock.patch.object(
+            mod, "fetch_typesafe_models", return_value=live_alias_catalog
+        ), mock.patch.object(
+            mod, "fetch_typesafe_docs_models", side_effect=RuntimeError("docs timeout")
+        ), redirect_stdout(buf_docserr):
+            rc_err = mod.main(["jev", "models", "--docs-url", "https://example.invalid/models.md", "--json"])
+        self.assertEqual(rc_err, 0)
+        doc_err = json.loads(buf_docserr.getvalue())
+        self.assertEqual(doc_err["docs_error"], "docs timeout")
+        self.assertEqual(doc_err["analysis"]["docs_error"], "docs timeout")
+        self.assertEqual(doc_err["analysis"]["status"], "ok")
+        self.assertIsNone(doc_err["analysis"]["pinned_present"])
 
     def test_jev_watch_cli_lifecycle_and_tick(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jev-watch-cli-") as td:
@@ -260,6 +331,9 @@ class JevCliTests(unittest.TestCase):
                     str(repo_dir),
                     "--models-url",
                     "https://example.invalid/v1/models",
+                    "--docs-url",
+                    "https://example.invalid/models.md",
+                    "--no-docs",
                     "--poll-interval",
                     "3600",
                     "--timeout",
@@ -279,6 +353,8 @@ class JevCliTests(unittest.TestCase):
             self.assertEqual(init_doc["config"]["mode"], "propose")
             self.assertEqual(init_doc["config"]["dotfiles_repo"], str(repo_dir))
             self.assertEqual(init_doc["config"]["models_url"], "https://example.invalid/v1/models")
+            self.assertEqual(init_doc["config"]["docs_url"], "https://example.invalid/models.md")
+            self.assertFalse(init_doc["config"]["check_docs"])
             self.assertEqual(init_doc["config"]["poll_interval_s"], 3600.0)
             self.assertEqual(init_doc["config"]["timeout_s"], 20.0)
             self.assertFalse(init_doc["config"]["auto_close_resolved"])

@@ -790,6 +790,44 @@ class TestJevFixturesAndEval(unittest.TestCase):
             self.assertFalse(missing_report["model_check"]["baseline_present"])
             self.assertIn("not found", render_jev_eval_report(missing_report))
 
+            alias_only_payload = {
+                "ok": True,
+                "models": [
+                    {
+                        "name": "jev-latest",
+                        "description": "The latest iteration of TypeSafe's System One Model: Jev",
+                        "release_date": "2026-10-22T02:00:00+00:00",
+                    },
+                    {
+                        "name": "jev-preview",
+                        "description": "Preview the next version of Jev",
+                        "release_date": "2026-10-14T20:14:00+00:00",
+                    },
+                ],
+            }
+            alias_report = run_jev_eval(
+                baseline_model="jev-1.14.0",
+                candidate_model="jev-1.16.0",
+                fixtures_path=fx_path,
+                gates=["intake"],
+                client_factory=lambda model, sink: _StubJev(
+                    model,
+                    noul_probs={"is_mechanical_edit": 0.9},
+                    input_tokens=100,
+                    cost_usd=0.00001,
+                    latency_ms=10,
+                    sink=sink,
+                ),
+                models_fetcher=lambda **_kw: alias_only_payload,
+            )
+            self.assertEqual(alias_report["status"], "ok", alias_report["errors"])
+            self.assertTrue(alias_report["model_check"]["ok"])
+            self.assertTrue(alias_report["model_check"]["alias_only"])
+            self.assertIsNone(alias_report["model_check"]["baseline_present"])
+            self.assertIsNone(alias_report["model_check"]["candidate_present"])
+            self.assertEqual(alias_report["errors"], [])
+            self.assertIn("alias_only=True", render_jev_eval_report(alias_report))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -295,14 +295,36 @@ def _inspect_models_catalog(
     baseline_model: str,
     candidate_model: str,
 ) -> dict[str, Any]:
+    try:
+        from .jev_watch import parse_jev_semver
+    except Exception:
+        parse_jev_semver = None
+
     ids: set[str] = set()
+    pinned_ids: set[str] = set()
     latest_alias = ""
+
+    def _is_pinned(model_id: str) -> bool:
+        if parse_jev_semver is not None:
+            return parse_jev_semver(model_id) is not None
+        return False
+
+    raw_pinned = catalog.get("pinned_ids")
+    if isinstance(raw_pinned, list):
+        for item in raw_pinned:
+            if isinstance(item, str) and item.strip():
+                cleaned = item.strip()
+                if _is_pinned(cleaned):
+                    pinned_ids.add(cleaned)
 
     raw_ids = catalog.get("model_ids")
     if isinstance(raw_ids, list):
         for item in raw_ids:
             if isinstance(item, str) and item.strip():
-                ids.add(item.strip())
+                cleaned = item.strip()
+                ids.add(cleaned)
+                if _is_pinned(cleaned):
+                    pinned_ids.add(cleaned)
 
     for key in ("latest_alias", "jev_latest", "latest"):
         val = catalog.get(key)
@@ -321,7 +343,10 @@ def _inspect_models_catalog(
             continue
         for entry in entries:
             if isinstance(entry, str) and entry.strip():
-                ids.add(entry.strip())
+                cleaned = entry.strip()
+                ids.add(cleaned)
+                if _is_pinned(cleaned):
+                    pinned_ids.add(cleaned)
                 continue
             if not isinstance(entry, Mapping):
                 continue
@@ -331,13 +356,21 @@ def _inspect_models_catalog(
                 latest_alias = target
             if eid:
                 ids.add(eid)
+                if _is_pinned(eid):
+                    pinned_ids.add(eid)
             entry_aliases = entry.get("aliases")
             if isinstance(entry_aliases, list) and "jev-latest" in entry_aliases and eid:
                 latest_alias = eid
 
+    all_ids = ids | pinned_ids
+    alias_only = bool(ids) and not pinned_ids
     ok = bool(catalog.get("ok", True)) and not bool(catalog.get("error"))
-    baseline_present = (baseline_model in ids) if ids else None
-    candidate_present = (candidate_model in ids) if (candidate_model and ids) else None
+    if alias_only:
+        baseline_present = True if baseline_model in ids else None
+        candidate_present = (True if candidate_model in ids else None) if candidate_model else None
+    else:
+        baseline_present = (baseline_model in all_ids) if all_ids else None
+        candidate_present = (candidate_model in all_ids) if (candidate_model and all_ids) else None
     return {
         "checked": True,
         "ok": ok,
@@ -345,7 +378,8 @@ def _inspect_models_catalog(
         "latest_alias": latest_alias,
         "baseline_present": baseline_present,
         "candidate_present": candidate_present,
-        "model_ids": sorted(ids),
+        "alias_only": alias_only,
+        "model_ids": sorted(all_ids),
     }
 
 
@@ -691,6 +725,7 @@ def run_jev_eval(
         "latest_alias": "",
         "baseline_present": None,
         "candidate_present": None,
+        "alias_only": False,
         "model_ids": [],
     }
 
@@ -773,6 +808,7 @@ def run_jev_eval(
                 "latest_alias": "",
                 "baseline_present": None,
                 "candidate_present": None,
+                "alias_only": False,
                 "model_ids": [],
             }
         if model_check.get("baseline_present") is False:
@@ -920,6 +956,7 @@ def render_jev_eval_report(report: dict[str, Any]) -> str:
             f"jev-latest={model_check.get('latest_alias') or '?'} "
             f"baseline_present={model_check.get('baseline_present')} "
             f"candidate_present={model_check.get('candidate_present')}"
+            + (" alias_only=True" if model_check.get("alias_only") else "")
             + (f" error={model_check.get('error')}" if model_check.get("error") else "")
         )
 

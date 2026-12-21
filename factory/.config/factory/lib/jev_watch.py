@@ -22,6 +22,7 @@ from .jevgate_single import DEFAULT_MODEL
 from .ledger import FactoryLedger
 
 DEFAULT_MODELS_URL = "https://api.typesafe.ai/v1/models"
+DEFAULT_DOCS_MODELS_URL = "https://docs.typesafe.ai/go/models.md"
 DEFAULT_JEV_WATCH_CONFIG_PATH = (
     Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "factory" / "jev-watch.json"
 )
@@ -31,6 +32,11 @@ STATE_ERROR_FP = "jev_watch_state:error"
 FINDING_SOURCE_TYPES = ("missing_pin", "deprecation", "upstream_release")
 
 _JEV_SEMVER_RE = re.compile(r"^jev-(\d+)\.(\d+)(?:\.(\d+))?$")
+_DOCS_MODEL_ID_RE = re.compile(r"(?<![A-Za-z0-9._-])(jev-\d+\.\d+(?:\.\d+)?)(?![A-Za-z0-9_-]|\.\d)")
+_LTS_TEXT_RE = re.compile(r"\b(?:ltsafe|lts|long[\s_-]+term[\s_-]+support)\b", re.IGNORECASE)
+_LTS_NEGATED_RE = re.compile(r"\b(?:no|not|non)[\s_-]+(?:ltsafe|lts|long[\s_-]+term[\s_-]+support)\b", re.IGNORECASE)
+_DEPRECATED_TEXT_RE = re.compile(r"\b(?:deprecated|retiring|retired|sunset|eol)\b", re.IGNORECASE)
+_MD_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
 _MAX_MODELS_BYTES = 2 * 1024 * 1024
 _DEPRECATED_STATUSES = frozenset({"deprecated", "retiring", "retired", "sunset", "eol"})
 _LTS_TIERS = frozenset({"lts", "ltsafe", "long_term_support", "long-term-support"})
@@ -88,6 +94,8 @@ class JevWatchConfig:
     auto_close_resolved: bool = True
     dotfiles_repo: str = ""
     models_url: str = DEFAULT_MODELS_URL
+    docs_url: str = DEFAULT_DOCS_MODELS_URL
+    check_docs: bool = True
     poll_interval_s: float = 86400.0
     timeout_s: float = 15.0
     sync_dolt: bool = True
@@ -127,6 +135,11 @@ def load_jev_watch_config(config_path: Path | None = None) -> JevWatchConfig:
         models_url = validate_models_url(raw_url)
     except ValueError:
         models_url = DEFAULT_MODELS_URL
+    raw_docs_url = str(raw.get("docs_url") or DEFAULT_DOCS_MODELS_URL).strip() or DEFAULT_DOCS_MODELS_URL
+    try:
+        docs_url = validate_models_url(raw_docs_url)
+    except ValueError:
+        docs_url = DEFAULT_DOCS_MODELS_URL
     return JevWatchConfig(
         enabled=bool(raw.get("enabled", False)),
         paused=bool(raw.get("paused", False)),
@@ -134,6 +147,8 @@ def load_jev_watch_config(config_path: Path | None = None) -> JevWatchConfig:
         auto_close_resolved=bool(raw.get("auto_close_resolved", True)),
         dotfiles_repo=str(raw.get("dotfiles_repo") or "").strip(),
         models_url=models_url,
+        docs_url=docs_url,
+        check_docs=bool(raw.get("check_docs", True)),
         poll_interval_s=_clamp_float(raw.get("poll_interval_s", 86400.0), 86400.0, minimum=60.0),
         timeout_s=_clamp_float(raw.get("timeout_s", 15.0), 15.0, minimum=1.0, maximum=120.0),
         sync_dolt=bool(raw.get("sync_dolt", True)),
@@ -234,6 +249,8 @@ def parse_typesafe_models_payload(payload: Any) -> dict[str, Any]:
                     "tier": "",
                     "target": "",
                     "aliases": [],
+                    "release_date": "",
+                    "description": "",
                 },
             )
             continue
@@ -280,6 +297,9 @@ def parse_typesafe_models_payload(payload: Any) -> dict[str, Any]:
         if is_lts:
             lts_set.add(model_id)
 
+        release_date = _first_nonempty_str(item, ("release_date",))
+        description = _first_nonempty_str(item, ("description",))
+
         metadata_by_id[model_id] = {
             "id": model_id,
             "deprecated": is_deprecated,
@@ -290,6 +310,8 @@ def parse_typesafe_models_payload(payload: Any) -> dict[str, Any]:
             "tier": tier,
             "target": target,
             "aliases": alias_list,
+            "release_date": release_date,
+            "description": description,
         }
 
     pinned_ids = sorted(pinned_set, key=lambda m: (parse_jev_semver(m) or (0, 0, 0), m))
@@ -349,6 +371,161 @@ def fetch_typesafe_models(
     return parse_typesafe_models_payload(data)
 
 
+def _split_md_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|") and not stripped.endswith("\\|"):
+        stripped = stripped[:-1]
+    return [cell.replace("\\|", "|").strip() for cell in re.split(r"(?<!\\)\|", stripped)]
+
+
+def _normalize_md_label(cell: str) -> str:
+    cleaned = re.sub(r"[`*_]+", "", cell).strip().rstrip(":").strip().lower()
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def parse_docs_models_markdown(markdown: str) -> dict[str, Any]:
+    pinned_set: set[str] = set()
+    lts_set: set[str] = set()
+    deprecated_set: set[str] = set()
+
+    blocks: list[list[list[str]]] = []
+    current_block: list[list[str]] = []
+    for line in (markdown or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("|") and "|" in stripped[1:]:
+            cells = _split_md_table_row(stripped)
+            if cells and all(_MD_SEP_CELL_RE.match(c.replace(" ", "")) for c in cells if c):
+                continue
+            current_block.append(cells)
+        elif current_block:
+            blocks.append(current_block)
+            current_block = []
+    if current_block:
+        blocks.append(current_block)
+
+    for rows in blocks:
+        model_cols: dict[int, list[str]] = {}
+        for row in rows:
+            if not row:
+                continue
+            label = _normalize_md_label(row[0])
+            if label != "model id":
+                continue
+            for idx, cell in enumerate(row[1:], start=1):
+                ids = [m for m in _DOCS_MODEL_ID_RE.findall(cell) if parse_jev_semver(m) is not None]
+                if ids:
+                    model_cols.setdefault(idx, []).extend(ids)
+                    pinned_set.update(ids)
+                    if _DEPRECATED_TEXT_RE.search(cell):
+                        deprecated_set.update(ids)
+        if not model_cols:
+            continue
+        for row in rows:
+            if not row:
+                continue
+            label = _normalize_md_label(row[0])
+            if label == "model id":
+                continue
+            is_lts_row = label in ("long-term support", "long term support", "lts") or "long-term support" in label
+            is_dep_row = label in ("status", "lifecycle", "deprecated", "deprecation", "retirement", "sunset", "notes", "support")
+            if not (is_lts_row or is_dep_row):
+                continue
+            for idx, ids in model_cols.items():
+                if idx >= len(row):
+                    continue
+                cell = row[idx]
+                if is_lts_row and _LTS_TEXT_RE.search(cell) and not _LTS_NEGATED_RE.search(cell):
+                    lts_set.update(ids)
+                if is_dep_row and _DEPRECATED_TEXT_RE.search(cell):
+                    deprecated_set.update(ids)
+
+    key_fn = lambda m: (parse_jev_semver(m) or (0, 0, 0), m)
+    return {
+        "pinned_ids": sorted(pinned_set, key=key_fn),
+        "lts_ids": sorted(lts_set, key=key_fn),
+        "deprecated_ids": sorted(deprecated_set, key=key_fn),
+        "source": "docs",
+    }
+
+
+def fetch_typesafe_docs_models(
+    *,
+    docs_url: str = DEFAULT_DOCS_MODELS_URL,
+    timeout_s: float = 15.0,
+    opener: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    validated_url = validate_models_url(docs_url)
+    clamped_timeout = _clamp_float(timeout_s, 15.0, minimum=1.0, maximum=120.0)
+    req = urllib.request.Request(
+        validated_url,
+        headers={
+            "Accept": "text/markdown, text/plain;q=0.9, */*;q=0.1",
+            "User-Agent": "factory-jev-watch/1.0",
+        },
+        method="GET",
+    )
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=clamped_timeout) as resp:
+            raw_bytes = resp.read(_MAX_MODELS_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"HTTP {exc.code} from docs models endpoint") from None
+    except TimeoutError:
+        raise RuntimeError("timeout fetching TypeSafe docs models") from None
+    except urllib.error.URLError as exc:
+        reason = "timeout" if isinstance(exc.reason, TimeoutError) else str(exc.reason)
+        raise RuntimeError(f"transport error fetching TypeSafe docs models: {reason}") from None
+    except OSError as exc:
+        raise RuntimeError(f"transport error fetching TypeSafe docs models: {exc}") from None
+    if len(raw_bytes) > _MAX_MODELS_BYTES:
+        raise ValueError(f"docs models response exceeded {_MAX_MODELS_BYTES} bytes")
+    return parse_docs_models_markdown(raw_bytes.decode("utf-8", errors="replace"))
+
+
+def merge_model_catalogs(
+    api_catalog: dict[str, Any],
+    docs_catalog: dict[str, Any] | None,
+) -> dict[str, Any]:
+    api_pinned = [str(m) for m in (api_catalog.get("pinned_ids") or ()) if parse_jev_semver(str(m)) is not None]
+    api_lts = [str(m) for m in (api_catalog.get("lts_ids") or ())]
+    api_dep = [str(m) for m in (api_catalog.get("deprecated_ids") or ())]
+    api_alias_only = len(api_pinned) == 0
+
+    docs_checked = isinstance(docs_catalog, Mapping)
+    docs_pinned: list[str] = []
+    docs_lts: list[str] = []
+    docs_dep: list[str] = []
+    docs_source = ""
+    if docs_checked and docs_catalog is not None:
+        docs_pinned = [str(m) for m in (docs_catalog.get("pinned_ids") or ()) if parse_jev_semver(str(m)) is not None]
+        docs_lts = [str(m) for m in (docs_catalog.get("lts_ids") or ())]
+        docs_dep = [str(m) for m in (docs_catalog.get("deprecated_ids") or ())]
+        docs_source = str(docs_catalog.get("source") or "docs")
+
+    sort_key = lambda m: (parse_jev_semver(m) or (999999, 0, 0), m)
+    raw_meta = api_catalog.get("metadata_by_id")
+    metadata_by_id = (
+        {str(k): dict(v) for k, v in raw_meta.items() if isinstance(v, Mapping)}
+        if isinstance(raw_meta, Mapping)
+        else {}
+    )
+    return {
+        "raw_count": int(api_catalog.get("raw_count") or 0),
+        "models": [str(m) for m in (api_catalog.get("models") or ())],
+        "pinned_ids": sorted(set(api_pinned) | set(docs_pinned), key=sort_key),
+        "aliases": dict(api_catalog.get("aliases") or {}),
+        "deprecated_ids": sorted(set(api_dep) | set(docs_dep), key=sort_key),
+        "lts_ids": sorted(set(api_lts) | set(docs_lts), key=sort_key),
+        "metadata_by_id": metadata_by_id,
+        "docs_checked": docs_checked,
+        "docs_source": docs_source,
+        "api_alias_only": api_alias_only,
+        "alias_only": api_alias_only,
+    }
+
+
 def analyze_jev_models(*, pinned_model: str, payload: dict[str, Any]) -> dict[str, Any]:
     pinned = (pinned_model or "").strip()
     models = [str(m) for m in (payload.get("models") or ())]
@@ -366,8 +543,15 @@ def analyze_jev_models(*, pinned_model: str, payload: dict[str, Any]) -> dict[st
     deprecated_ids = {str(m) for m in (payload.get("deprecated_ids") or ())}
     raw_meta = payload.get("metadata_by_id")
     metadata_by_id = raw_meta if isinstance(raw_meta, Mapping) else {}
+    docs_checked = bool(payload.get("docs_checked", False))
+    api_alias_only = (
+        bool(payload.get("api_alias_only"))
+        if "api_alias_only" in payload
+        else (bool(models) and not pinned_ids)
+    )
 
-    pinned_present: bool | None = None if not models else (pinned in models)
+    known_ids = set(pinned_ids) | set(models)
+    pinned_present: bool | None = None if not pinned_ids else (pinned in known_ids)
     pinned_deprecated = bool(pinned and pinned in deprecated_ids)
     deprecation_info = dict(metadata_by_id.get(pinned) or {}) if pinned_deprecated else None
     newer_available = bool(latest_available_pin and is_newer_jev_version(latest_available_pin, pinned))
@@ -375,15 +559,16 @@ def analyze_jev_models(*, pinned_model: str, payload: dict[str, Any]) -> dict[st
 
     findings: list[dict[str, Any]] = []
     if pinned_present is False:
+        catalog_label = "TypeSafe docs models list" if (api_alias_only and docs_checked) else "/v1/models"
         findings.append(
             {
                 "fingerprint": f"jev-missing:{pinned}",
                 "source_type": "missing_pin",
                 "model_id": pinned,
                 "priority": 1,
-                "title": f"[jev-watch] Pinned Jev model {pinned} missing from TypeSafe /v1/models",
+                "title": f"[jev-watch] Pinned Jev model {pinned} missing from {catalog_label}",
                 "summary": (
-                    f"Configured pin {pinned} was not returned by /v1/models "
+                    f"Configured pin {pinned} was not found in {catalog_label} "
                     f"(latest available: {latest_available_pin or 'none'})."
                 ),
                 "meta": {
@@ -431,6 +616,7 @@ def analyze_jev_models(*, pinned_model: str, payload: dict[str, Any]) -> dict[st
     if upgrade_target:
         is_lts = upgrade_target == latest_lts_pin
         tag = " (LTS)" if is_lts else ""
+        source_summary = "TypeSafe models docs advertise" if (api_alias_only and docs_checked) else "TypeSafe /v1/models advertises"
         findings.append(
             {
                 "fingerprint": f"jev-upgrade:{upgrade_target}",
@@ -438,7 +624,7 @@ def analyze_jev_models(*, pinned_model: str, payload: dict[str, Any]) -> dict[st
                 "model_id": upgrade_target,
                 "priority": 2,
                 "title": f"[jev-watch] Newer Jev {'LTS ' if is_lts else ''}pin {upgrade_target} available (current {pinned})",
-                "summary": f"TypeSafe /v1/models advertises {upgrade_target}{tag}, newer than pinned {pinned}.",
+                "summary": f"{source_summary} {upgrade_target}{tag}, newer than pinned {pinned}.",
                 "meta": {
                     "pinned_model": pinned,
                     "target_model": upgrade_target,
@@ -467,6 +653,8 @@ def analyze_jev_models(*, pinned_model: str, payload: dict[str, Any]) -> dict[st
         "newer_available": newer_available,
         "newer_lts_available": newer_lts_available,
         "deprecation_info": deprecation_info,
+        "alias_only": api_alias_only,
+        "docs_checked": docs_checked,
         "status": status,
         "findings": findings,
     }
@@ -528,6 +716,7 @@ class JevWatcher:
         config: JevWatchConfig | None = None,
         pinned_model_fn: Callable[[], str] | None = None,
         models_fetch_fn: Callable[..., dict[str, Any]] | None = None,
+        docs_fetch_fn: Callable[..., dict[str, Any]] | None = None,
         bead_create_fn: Callable[..., Any] | None = None,
         bead_close_fn: Callable[..., Any] | None = None,
         dolt_push_fn: Callable[[Path], bool] | None = None,
@@ -537,7 +726,9 @@ class JevWatcher:
         self.config_path = config_path
         self._config = config
         self.pinned_model_fn = pinned_model_fn or get_configured_pinned_model
+        self._has_custom_models_fetch = models_fetch_fn is not None
         self.models_fetch_fn = models_fetch_fn or fetch_typesafe_models
+        self.docs_fetch_fn = docs_fetch_fn
         self.bead_create_fn = bead_create_fn or create_bead
         self.bead_close_fn = bead_close_fn or close_bead
         self.dolt_push_fn = dolt_push_fn or _best_effort_dolt_push
@@ -647,7 +838,22 @@ class JevWatcher:
                 "error": err_msg,
             }
 
-        analysis = analyze_jev_models(pinned_model=pinned_model, payload=payload)
+        docs_catalog: dict[str, Any] | None = None
+        docs_error = ""
+        if cfg.check_docs:
+            docs_fn = self.docs_fetch_fn
+            if docs_fn is None and not self._has_custom_models_fetch:
+                docs_fn = fetch_typesafe_docs_models
+            if docs_fn is not None:
+                try:
+                    docs_catalog = docs_fn(docs_url=cfg.docs_url, timeout_s=cfg.timeout_s)
+                except Exception as exc:
+                    docs_error = str(exc) or type(exc).__name__
+
+        merged_payload = merge_model_catalogs(payload, docs_catalog) if cfg.check_docs else payload
+        analysis = analyze_jev_models(pinned_model=pinned_model, payload=merged_payload)
+        if cfg.check_docs:
+            analysis["docs_error"] = docs_error
         self.ledger.upsert_jev_watch_item(
             fingerprint=STATE_LAST_POLL_FP,
             source_type="state",
@@ -667,8 +873,11 @@ class JevWatcher:
                 "pinned_deprecated": analysis["pinned_deprecated"],
                 "newer_available": analysis["newer_available"],
                 "newer_lts_available": analysis["newer_lts_available"],
+                "alias_only": bool(analysis.get("alias_only", False)),
+                "docs_checked": bool(merged_payload.get("docs_checked", False)),
+                "docs_error": docs_error,
                 "finding_count": len(analysis["findings"]),
-                "raw_count": int(payload.get("raw_count") or 0),
+                "raw_count": int(merged_payload.get("raw_count") or 0),
             },
             now=now,
         )
@@ -742,7 +951,7 @@ class JevWatcher:
                     },
                 )
 
-        if cfg.auto_close_resolved and bool(payload.get("models")):
+        if cfg.auto_close_resolved and bool(merged_payload.get("pinned_ids")):
             for source_type in FINDING_SOURCE_TYPES:
                 for item in self.ledger.list_jev_watch_items(status="open", source_type=source_type):
                     fp = str(item["fingerprint"])

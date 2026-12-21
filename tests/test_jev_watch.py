@@ -21,8 +21,9 @@ from lib.ledger import FactoryLedger
 
 
 class _FakeHttpResponse:
-    def __init__(self, payload: object) -> None:
-        self._buf = io.BytesIO(json.dumps(payload).encode("utf-8"))
+    def __init__(self, payload: object, *, raw_text: str | None = None) -> None:
+        raw = raw_text.encode("utf-8") if raw_text is not None else json.dumps(payload).encode("utf-8")
+        self._buf = io.BytesIO(raw)
 
     def read(self, n: int = -1) -> bytes:
         return self._buf.read(n)
@@ -32,6 +33,33 @@ class _FakeHttpResponse:
 
     def __exit__(self, *_exc: object) -> None:
         return None
+
+
+LIVE_ALIAS_MODELS_PAYLOAD = {
+    "models": [
+        {
+            "name": "jev-latest",
+            "description": "The latest iteration of TypeSafe's System One Model: Jev",
+            "release_date": "2026-10-22T02:00:00+00:00",
+        },
+        {
+            "name": "jev-preview",
+            "description": "Preview the next version of Jev before it gets promoted to jev-latest. Most of the time this is the same as jev-latest",
+            "release_date": "2026-10-14T20:14:00+00:00",
+        },
+    ]
+}
+
+LIVE_DOCS_MODELS_MARKDOWN = """\
+# Models
+
+It currently lists the aliases. Versioned IDs such as `jev-1.16.0` and `jev-1.14.0` are accepted by the `model` field whether or not they appear in the list.
+
+| | Jev 1.16 | Jev 1.14 | Jev 1.13 |
+| :- | :- | :- | :- |
+| Model ID | `jev-1.16.0` | `jev-1.14.0` | `jev-1.13.0` |
+| Long-term support | [LTSafe](#long-term-support) (24 months) | — | — |
+"""
 
 
 class JevWatchConfigAndParserTests(unittest.TestCase):
@@ -45,6 +73,8 @@ class JevWatchConfigAndParserTests(unittest.TestCase):
                 auto_close_resolved=False,
                 dotfiles_repo="/tmp/fake-dotfiles",
                 models_url="https://example.test/v1/models",
+                docs_url="https://example.test/go/models.md",
+                check_docs=False,
                 poll_interval_s=3600.0,
                 timeout_s=20.0,
                 sync_dolt=False,
@@ -76,6 +106,7 @@ class JevWatchConfigAndParserTests(unittest.TestCase):
                         "poll_interval_s": 5,
                         "timeout_s": 999,
                         "models_url": "file:///etc/passwd",
+                        "docs_url": "file:///etc/shadow",
                     }
                 ),
                 encoding="utf-8",
@@ -85,6 +116,8 @@ class JevWatchConfigAndParserTests(unittest.TestCase):
             self.assertEqual(clamped.poll_interval_s, 60.0)
             self.assertEqual(clamped.timeout_s, 120.0)
             self.assertEqual(clamped.models_url, jw_mod.DEFAULT_MODELS_URL)
+            self.assertEqual(clamped.docs_url, jw_mod.DEFAULT_DOCS_MODELS_URL)
+            self.assertTrue(clamped.check_docs)
 
             cfg_path.write_text(json.dumps({"timeout_s": 0.1, "poll_interval_s": -10}), encoding="utf-8")
             low_clamped = jw_mod.load_jev_watch_config(cfg_path)
@@ -241,6 +274,100 @@ class JevWatchConfigAndParserTests(unittest.TestCase):
         self.assertEqual(res_empty["status"], "ok")
         self.assertIsNone(res_empty["pinned_present"])
         self.assertEqual(res_empty["findings"], [])
+
+    def test_live_alias_only_payload_metadata_and_ok_analysis(self) -> None:
+        parsed = jw_mod.parse_typesafe_models_payload(LIVE_ALIAS_MODELS_PAYLOAD)
+        self.assertEqual(parsed["models"], ["jev-latest", "jev-preview"])
+        self.assertEqual(parsed["pinned_ids"], [])
+        self.assertEqual(
+            parsed["metadata_by_id"]["jev-latest"]["release_date"],
+            "2026-10-22T02:00:00+00:00",
+        )
+        self.assertEqual(
+            parsed["metadata_by_id"]["jev-latest"]["description"],
+            "The latest iteration of TypeSafe's System One Model: Jev",
+        )
+        self.assertEqual(
+            parsed["metadata_by_id"]["jev-preview"]["release_date"],
+            "2026-10-14T20:14:00+00:00",
+        )
+
+        res = jw_mod.analyze_jev_models(pinned_model="jev-1.13.0", payload=parsed)
+        self.assertEqual(res["status"], "ok")
+        self.assertIsNone(res["pinned_present"])
+        self.assertTrue(res["alias_only"])
+        self.assertEqual(res["findings"], [])
+
+    def test_parse_and_fetch_docs_models_markdown_and_merge(self) -> None:
+        parsed_docs = jw_mod.parse_docs_models_markdown(LIVE_DOCS_MODELS_MARKDOWN)
+        self.assertEqual(parsed_docs["pinned_ids"], ["jev-1.13.0", "jev-1.14.0", "jev-1.16.0"])
+        self.assertEqual(parsed_docs["lts_ids"], ["jev-1.16.0"])
+        self.assertEqual(parsed_docs["deprecated_ids"], [])
+        self.assertEqual(parsed_docs["source"], "docs")
+
+        extended_md = """\
+| | Jev 1.16 | Jev 1.14 | Jev 1.12 |
+| :- | :- | :- | :- |
+| Model ID | jev-1.16.0 | jev-1.14.0 | `jev-1.12.0` |
+| Long-term support | LTSafe (24 months) | Not LTS | — |
+| Status | Active | Active | Deprecated (sunset 2027-01-01) |
+"""
+        parsed_ext = jw_mod.parse_docs_models_markdown(extended_md)
+        self.assertEqual(parsed_ext["pinned_ids"], ["jev-1.12.0", "jev-1.14.0", "jev-1.16.0"])
+        self.assertEqual(parsed_ext["lts_ids"], ["jev-1.16.0"])
+        self.assertEqual(parsed_ext["deprecated_ids"], ["jev-1.12.0"])
+
+        seen: dict[str, object] = {}
+
+        def fake_opener(req: object, timeout: float = 0.0) -> _FakeHttpResponse:
+            seen["url"] = getattr(req, "full_url", "")
+            seen["accept"] = req.get_header("Accept")  # type: ignore[attr-defined]
+            seen["ua"] = req.get_header("User-agent")  # type: ignore[attr-defined]
+            seen["timeout"] = timeout
+            return _FakeHttpResponse(None, raw_text=LIVE_DOCS_MODELS_MARKDOWN)
+
+        fetched = jw_mod.fetch_typesafe_docs_models(timeout_s=9.0, opener=fake_opener)
+        self.assertEqual(seen["url"], jw_mod.DEFAULT_DOCS_MODELS_URL)
+        self.assertIn("text/markdown", str(seen["accept"]))
+        self.assertEqual(seen["ua"], "factory-jev-watch/1.0")
+        self.assertEqual(seen["timeout"], 9.0)
+        self.assertEqual(fetched["pinned_ids"], ["jev-1.13.0", "jev-1.14.0", "jev-1.16.0"])
+
+        api_catalog = jw_mod.parse_typesafe_models_payload(LIVE_ALIAS_MODELS_PAYLOAD)
+        merged = jw_mod.merge_model_catalogs(api_catalog, fetched)
+        self.assertTrue(merged["docs_checked"])
+        self.assertEqual(merged["docs_source"], "docs")
+        self.assertTrue(merged["api_alias_only"])
+        self.assertTrue(merged["alias_only"])
+        self.assertEqual(merged["models"], ["jev-latest", "jev-preview"])
+        self.assertEqual(merged["pinned_ids"], ["jev-1.13.0", "jev-1.14.0", "jev-1.16.0"])
+        self.assertEqual(merged["lts_ids"], ["jev-1.16.0"])
+        self.assertEqual(
+            merged["metadata_by_id"]["jev-latest"]["release_date"],
+            "2026-10-22T02:00:00+00:00",
+        )
+
+        res_old = jw_mod.analyze_jev_models(pinned_model="jev-1.13.0", payload=merged)
+        self.assertEqual(res_old["status"], "warn")
+        self.assertTrue(res_old["pinned_present"])
+        self.assertTrue(res_old["alias_only"])
+        self.assertTrue(res_old["docs_checked"])
+        self.assertEqual([f["fingerprint"] for f in res_old["findings"]], ["jev-upgrade:jev-1.16.0"])
+        self.assertTrue(res_old["findings"][0]["meta"]["is_lts"])
+
+        res_current = jw_mod.analyze_jev_models(pinned_model="jev-1.16.0", payload=merged)
+        self.assertEqual(res_current["status"], "ok")
+        self.assertTrue(res_current["pinned_present"])
+        self.assertEqual(res_current["findings"], [])
+
+        merged_no_docs = jw_mod.merge_model_catalogs(api_catalog, None)
+        self.assertFalse(merged_no_docs["docs_checked"])
+        self.assertTrue(merged_no_docs["api_alias_only"])
+        res_no_docs = jw_mod.analyze_jev_models(pinned_model="jev-1.13.0", payload=merged_no_docs)
+        self.assertEqual(res_no_docs["status"], "ok")
+        self.assertIsNone(res_no_docs["pinned_present"])
+        self.assertTrue(res_no_docs["alias_only"])
+        self.assertEqual(res_no_docs["findings"], [])
 
 
 class JevWatchLedgerAndWatcherTests(unittest.TestCase):
@@ -441,6 +568,96 @@ class JevWatchLedgerAndWatcherTests(unittest.TestCase):
             self.assertIsNotNone(err_state)
             self.assertEqual(err_state["status"], "error")
             self.assertEqual(ledger.get_jev_watch_item("jev_watch_state:last_poll")["status"], "ok")
+
+    def test_watcher_tick_alias_only_docs_fallback_and_error_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="jev-watch-docs-") as td:
+            root = Path(td)
+            dotfiles_dir = root / "dotfiles"
+            dotfiles_dir.mkdir()
+            ledger = FactoryLedger(db_path=root / "state.db")
+
+            api_alias = jw_mod.parse_typesafe_models_payload(LIVE_ALIAS_MODELS_PAYLOAD)
+            docs_box: list[object] = [jw_mod.parse_docs_models_markdown(LIVE_DOCS_MODELS_MARKDOWN)]
+            pinned = ["jev-1.13.0"]
+            created: list[str] = []
+            closed: list[str] = []
+
+            def fake_create(repo_root: Path, title: str, **_kwargs: object) -> BeadIssue:
+                bid = f"dotfiles-{len(created) + 1}"
+                created.append(bid)
+                return BeadIssue(id=bid, title=title, status="open", repo="dotfiles", repo_path=str(repo_root))
+
+            def fake_close(_repo_root: Path, issue_id: str, **_kwargs: object) -> dict[str, object]:
+                closed.append(issue_id)
+                return {"closed": True, "id": issue_id}
+
+            def fake_docs(**_kw: object) -> dict[str, object]:
+                item = docs_box[0]
+                if isinstance(item, BaseException):
+                    raise item
+                return item  # type: ignore[return-value]
+
+            with mock.patch.object(
+                jw_mod, "fetch_typesafe_docs_models", side_effect=AssertionError("must not hit network")
+            ):
+                no_docs_watcher = jw_mod.JevWatcher(
+                    ledger,
+                    config=jw_mod.JevWatchConfig(
+                        enabled=True, dotfiles_repo=str(dotfiles_dir), sync_dolt=False
+                    ),
+                    pinned_model_fn=lambda: pinned[0],
+                    models_fetch_fn=lambda **_kw: api_alias,
+                    bead_create_fn=fake_create,
+                    bead_close_fn=fake_close,
+                )
+                res_no_docs = no_docs_watcher.tick(force=True)
+            self.assertTrue(res_no_docs["ok"])
+            self.assertEqual(res_no_docs["analysis"]["status"], "ok")
+            self.assertIsNone(res_no_docs["analysis"]["pinned_present"])
+            self.assertTrue(res_no_docs["analysis"]["alias_only"])
+            self.assertEqual(created, [])
+
+            watcher = jw_mod.JevWatcher(
+                ledger,
+                config=jw_mod.JevWatchConfig(
+                    enabled=True, dotfiles_repo=str(dotfiles_dir), sync_dolt=False
+                ),
+                pinned_model_fn=lambda: pinned[0],
+                models_fetch_fn=lambda **_kw: api_alias,
+                docs_fetch_fn=fake_docs,
+                bead_create_fn=fake_create,
+                bead_close_fn=fake_close,
+            )
+            res_upgrade = watcher.tick(force=True)
+            self.assertTrue(res_upgrade["ok"])
+            self.assertEqual(res_upgrade["analysis"]["status"], "warn")
+            self.assertTrue(res_upgrade["analysis"]["pinned_present"])
+            self.assertTrue(res_upgrade["analysis"]["docs_checked"])
+            self.assertEqual(res_upgrade["analysis"]["docs_error"], "")
+            self.assertEqual(res_upgrade["analysis"]["latest_lts_pin"], "jev-1.16.0")
+            self.assertEqual(created, ["dotfiles-1"])
+
+            docs_box[0] = RuntimeError("docs endpoint timeout")
+            res_docs_err = watcher.tick(force=True)
+            self.assertTrue(res_docs_err["ok"])
+            self.assertEqual(res_docs_err["analysis"]["status"], "ok")
+            self.assertIsNone(res_docs_err["analysis"]["pinned_present"])
+            self.assertTrue(res_docs_err["analysis"]["alias_only"])
+            self.assertIn("docs endpoint timeout", res_docs_err["analysis"]["docs_error"])
+            self.assertEqual(closed, [])
+            self.assertEqual(res_docs_err["resolved_items"], [])
+            last_poll = ledger.get_jev_watch_item("jev_watch_state:last_poll")
+            self.assertIsNotNone(last_poll)
+            self.assertIn("docs endpoint timeout", last_poll["meta"]["docs_error"])
+
+            docs_box[0] = jw_mod.parse_docs_models_markdown(LIVE_DOCS_MODELS_MARKDOWN)
+            pinned[0] = "jev-1.16.0"
+            res_resolved = watcher.tick(force=True)
+            self.assertTrue(res_resolved["ok"])
+            self.assertEqual(res_resolved["analysis"]["status"], "ok")
+            self.assertTrue(res_resolved["analysis"]["pinned_present"])
+            self.assertEqual(closed, ["dotfiles-1"])
+            self.assertEqual(len(res_resolved["resolved_items"]), 1)
 
 
 if __name__ == "__main__":

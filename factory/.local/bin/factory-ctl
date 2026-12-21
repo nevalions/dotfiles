@@ -208,12 +208,15 @@ from lib.jev_questions import (  # noqa: E402
     validate_pinned_jev_model,
 )
 from lib.jev_watch import (  # noqa: E402
+    DEFAULT_DOCS_MODELS_URL as DEFAULT_JEV_DOCS_MODELS_URL,
     JevWatchConfig,
     JevWatcher,
     analyze_jev_models,
+    fetch_typesafe_docs_models,
     fetch_typesafe_models,
     get_configured_pinned_model,
     load_jev_watch_config,
+    merge_model_catalogs,
     resolve_jev_watch_config_path,
     save_jev_watch_config,
     validate_models_url,
@@ -4295,11 +4298,25 @@ def cmd_jev(args: argparse.Namespace) -> int:
 
     if action == "models":
         models_url = validate_models_url(args.models_url or DEFAULT_JEV_MODELS_URL)
+        no_docs = bool(getattr(args, "no_docs", False))
+        docs_url = validate_models_url(getattr(args, "docs_url", None) or DEFAULT_JEV_DOCS_MODELS_URL)
         pinned_model = get_configured_pinned_model()
-        catalog = fetch_typesafe_models(models_url=models_url)
+        api_catalog = fetch_typesafe_models(models_url=models_url)
+        docs_catalog: dict[str, object] | None = None
+        docs_error = ""
+        if not no_docs:
+            try:
+                docs_catalog = fetch_typesafe_docs_models(docs_url=docs_url)
+            except Exception as exc:
+                docs_error = str(exc) or type(exc).__name__
+        catalog = merge_model_catalogs(api_catalog, docs_catalog)
         analysis = analyze_jev_models(pinned_model=pinned_model, payload=catalog)
+        if docs_error:
+            analysis["docs_error"] = docs_error
         payload = {
             "models_url": models_url,
+            "docs_url": "" if no_docs else docs_url,
+            "docs_error": docs_error,
             "analysis": analysis,
             "catalog": catalog,
         }
@@ -4311,11 +4328,27 @@ def cmd_jev(args: argparse.Namespace) -> int:
                 f"[{st}] pinned={pinned_model} present={analysis.get('pinned_present')} "
                 f"deprecated={analysis.get('pinned_deprecated')} "
                 f"latest={analysis.get('latest_available_pin') or 'none'} "
-                f"lts={analysis.get('latest_lts_pin') or 'none'}"
+                f"lts={analysis.get('latest_lts_pin') or 'none'} "
+                f"alias_only={str(bool(analysis.get('alias_only'))).lower()} "
+                f"docs_checked={str(bool(catalog.get('docs_checked'))).lower()}"
             )
+            if docs_error:
+                print(f"docs_error: {docs_error}")
             models = list(catalog.get("models") or ())
+            meta_by_id = catalog.get("metadata_by_id") if isinstance(catalog.get("metadata_by_id"), dict) else {}
             if models:
-                print(f"models ({len(models)}): {', '.join(models)}")
+                rendered_models: list[str] = []
+                for model_id in models:
+                    entry = meta_by_id.get(model_id) if isinstance(meta_by_id.get(model_id), dict) else {}
+                    rdate = str(entry.get("release_date") or "").strip()
+                    rendered_models.append(f"{model_id} (release_date={rdate})" if rdate else model_id)
+                print(f"models ({len(models)}): {', '.join(rendered_models)}")
+            pinned_ids = list(catalog.get("pinned_ids") or ())
+            if pinned_ids:
+                print(f"pinned_ids ({len(pinned_ids)}): {', '.join(pinned_ids)}")
+            lts_ids = list(catalog.get("lts_ids") or ())
+            if lts_ids:
+                print(f"lts_ids: {', '.join(lts_ids)}")
             aliases = dict(analysis.get("alias_targets") or {})
             if aliases:
                 alias_str = ", ".join(f"{k}->{v or '?'}" for k, v in sorted(aliases.items()))
@@ -4377,6 +4410,7 @@ def cmd_jev_watch(args: argparse.Namespace) -> int:
     if action == "init":
         existing = load_jev_watch_config(config_path=cfg_path)
         models_url = validate_models_url(args.models_url) if args.models_url else existing.models_url
+        docs_url = validate_models_url(args.docs_url) if args.docs_url else existing.docs_url
         cfg = JevWatchConfig(
             enabled=bool(args.enabled) if args.enabled is not None else existing.enabled,
             paused=existing.paused,
@@ -4388,6 +4422,8 @@ def cmd_jev_watch(args: argparse.Namespace) -> int:
             ),
             dotfiles_repo=(args.dotfiles_repo or existing.dotfiles_repo).strip(),
             models_url=models_url,
+            docs_url=docs_url,
+            check_docs=bool(args.check_docs) if args.check_docs is not None else existing.check_docs,
             poll_interval_s=(
                 max(60.0, float(args.poll_interval)) if args.poll_interval is not None else existing.poll_interval_s
             ),
@@ -6828,6 +6864,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_jev_models = jev_sub.add_parser("models", help="Fetch TypeSafe /v1/models and compare against configured pin")
     p_jev_models.add_argument("--models-url", default=None, help="Override TypeSafe models endpoint URL")
+    p_jev_models.add_argument("--docs-url", default=None, help="Override TypeSafe docs models markdown URL")
+    p_jev_models.add_argument("--no-docs", action="store_true", default=False, help="Skip fetching versioned pins from TypeSafe docs markdown")
     p_jev_models.add_argument("--json", action="store_true", help="Output structured JSON")
     p_jev_models.set_defaults(func=cmd_jev)
 
@@ -6863,6 +6901,8 @@ def build_parser() -> argparse.ArgumentParser:
     jw_en_grp.add_argument("--disable", action="store_false", dest="enabled", help="Disable jev-watch polling")
     p_jw_init.add_argument("--dotfiles-repo", default=None, help="Path to dotfiles checkout")
     p_jw_init.add_argument("--models-url", default=None, help="TypeSafe models endpoint URL")
+    p_jw_init.add_argument("--docs-url", default=None, help="TypeSafe docs models markdown URL")
+    p_jw_init.add_argument("--no-docs", action="store_false", dest="check_docs", default=None, help="Disable fetching versioned pins from TypeSafe docs markdown")
     p_jw_init.add_argument("--poll-interval", type=float, default=None, help="Poll interval in seconds (min 60)")
     p_jw_init.add_argument("--timeout", type=float, default=None, help="HTTP timeout in seconds (1..120)")
     p_jw_init.add_argument("--no-auto-close", action="store_false", dest="auto_close_resolved", default=None, help="Keep resolved jev-watch beads open")
