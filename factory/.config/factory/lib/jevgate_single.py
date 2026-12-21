@@ -5,7 +5,7 @@ Bump by re-running scripts/vendor.sh; the .sha256 beside this file pins it.
 """
 from __future__ import annotations
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 
 # ───── jevgate/answers.py ─────
@@ -306,7 +306,7 @@ from typing import Any, Callable, Mapping
 
 
 DEFAULT_BASE_URL = "https://api.typesafe.ai/v1"
-DEFAULT_MODEL = "jev-1.13.0"  # the only model; jev-latest aliases it and may move
+DEFAULT_MODEL = "jev-1.16.0"  # first LTSafe model (24 months); never use a *latest alias
 DEFAULT_TIMEOUT_S = 5.0
 # List price on 2026-09-27; output tokens are not billed.
 USD_PER_MILLION_INPUT_TOKENS = 0.042
