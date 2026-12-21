@@ -7,11 +7,17 @@ always falls back to the safe incumbent path.
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import importlib.util
 import json
+import math
 import os
 import stat
 import sys
+import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +29,36 @@ DEFAULT_CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".conf
 DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "gates.json"
 DEFAULT_ENV_PATH = DEFAULT_CONFIG_DIR / ".env"
 DEFAULT_CALIBRATION_LOG = DEFAULT_STATE_DIR / "jev-calibration.jsonl"
+DEFAULT_SHADOW_COOLDOWN_SECONDS: float = 300.0
+DEFAULT_SHADOW_CACHE_MAX_ENTRIES: int = 1024
+
+SHADOW_COMPARE_FIELDS: dict[str, tuple[str, ...]] = {
+    "intake": ("lanes", "brain_model", "brain_effort", "builder_model", "builder_effort"),
+    "watchdog": ("action",),
+    "escalation": ("target", "notify_user"),
+    "diff_risk": ("needs_adversarial_review", "review_depth"),
+    "ci_failure": ("action",),
+    "cleanup_ready": ("action",),
+    "pipeline_advisor": ("action",),
+    "kube_alert_triage": ("action",),
+    "renovate_pr_safety": ("action",),
+    "subagent_tier": ("subagent_model",),
+    "semantic_dedupe": ("is_duplicate", "canonical_id"),
+    "decision_readiness": ("action",),
+    "thinker_stage1": ("entry_kind", "resolved_repo", "work_mode", "stage2_model_tier", "matched_item_key"),
+    "thinker_stage2": ("outcome_status",),
+}
+
+_SHADOW_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "reason",
+        "signals",
+        "transient",
+        "jev_record",
+        "used_fallback",
+        "cached",
+    }
+)
 
 DEFAULT_ACTIVE_GATES: dict[str, bool] = {
     "intake": False,
@@ -483,6 +519,7 @@ class GateResult:
     candidate: dict[str, Any]
     unsure_keys: tuple[str, ...]
     probabilities: dict[str, float | None]
+    cached: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -492,7 +529,147 @@ class GateResult:
             "candidate": self.candidate,
             "unsure_keys": list(self.unsure_keys),
             "probabilities": self.probabilities,
+            "cached": self.cached,
         }
+
+
+@dataclass(frozen=True)
+class _ShadowCacheEntry:
+    expires_at: float
+    candidate: dict[str, Any]
+    unsure_keys: tuple[str, ...]
+    probabilities: dict[str, float | None]
+
+
+def load_shadow_cooldown_seconds(default: float = DEFAULT_SHADOW_COOLDOWN_SECONDS) -> float:
+    """Read FACTORY_JEV_SHADOW_COOLDOWN_SECONDS (0 disables shadow TTL caching)."""
+    raw = os.environ.get("FACTORY_JEV_SHADOW_COOLDOWN_SECONDS", "").strip()
+    if not raw:
+        return max(0.0, float(default))
+    try:
+        val = float(raw)
+    except ValueError:
+        return max(0.0, float(default))
+    if not math.isfinite(val):
+        return max(0.0, float(default))
+    return max(0.0, val)
+
+
+def shadow_input_fingerprint(gate_name: str, payload: Any) -> str:
+    """Compute a deterministic SHA-256 fingerprint for a gate's canonical input payload."""
+    canonical = json.dumps(
+        {"gate": gate_name, "payload": payload},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def shadow_decisions_agree(gate_name: str, incumbent: Any, candidate: Any) -> bool:
+    """Compare shadow incumbent and candidate on operational decision fields, ignoring provenance metadata."""
+    if not isinstance(incumbent, Mapping) or not isinstance(candidate, Mapping):
+        return bool(incumbent == candidate)
+    gate = gate_name[len("factory."):] if gate_name.startswith("factory.") else gate_name
+    fields = SHADOW_COMPARE_FIELDS.get(gate)
+    if fields is not None:
+        return all(incumbent.get(field) == candidate.get(field) for field in fields)
+    inc_clean = {k: v for k, v in incumbent.items() if k not in _SHADOW_METADATA_KEYS}
+    cand_clean = {k: v for k, v in candidate.items() if k not in _SHADOW_METADATA_KEYS}
+    return inc_clean == cand_clean
+
+
+def recompute_shadow_row_agree(row: Mapping[str, Any]) -> bool | None:
+    """Recompute semantic shadow agreement for a new or legacy calibration JSONL row."""
+    if row.get("kind") != "shadow":
+        return None
+    if row.get("error") is not None:
+        return None
+    key = str(row.get("key") or "")
+    gate = key[len("factory."):] if key.startswith("factory.") else str(row.get("gate") or "")
+    incumbent = row.get("incumbent")
+    candidate = row.get("candidate")
+    if incumbent is not None and candidate is not None:
+        return shadow_decisions_agree(gate, incumbent, candidate)
+    existing = row.get("agree")
+    return existing if isinstance(existing, bool) else None
+
+
+def backfill_shadow_calibration_log(
+    log_path: Path | None = None,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Atomically recompute semantic `agree` booleans on legacy shadow rows in jev-calibration.jsonl."""
+    path = Path(log_path).expanduser() if log_path is not None else DEFAULT_CALIBRATION_LOG
+    summary: dict[str, Any] = {
+        "exists": path.exists(),
+        "path": str(path),
+        "total_lines": 0,
+        "shadow_rows": 0,
+        "updated_rows": 0,
+        "flipped_to_true": 0,
+        "flipped_to_false": 0,
+        "unchanged_shadow_rows": 0,
+        "skipped_shadow_rows": 0,
+        "malformed_lines": 0,
+        "dry_run": bool(dry_run),
+        "written": False,
+    }
+    if not path.exists():
+        return summary
+
+    out_lines: list[str] = []
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            summary["total_lines"] += 1
+            stripped = raw_line.strip()
+            if not stripped:
+                out_lines.append(raw_line)
+                continue
+            try:
+                row = json.loads(stripped)
+            except ValueError:
+                summary["malformed_lines"] += 1
+                out_lines.append(raw_line)
+                continue
+            if not isinstance(row, dict):
+                summary["malformed_lines"] += 1
+                out_lines.append(raw_line)
+                continue
+            if row.get("kind") != "shadow":
+                out_lines.append(raw_line)
+                continue
+            summary["shadow_rows"] += 1
+            if row.get("error") is not None or row.get("incumbent") is None or row.get("candidate") is None:
+                summary["skipped_shadow_rows"] += 1
+                out_lines.append(raw_line)
+                continue
+            recomputed = recompute_shadow_row_agree(row)
+            if recomputed is None:
+                summary["skipped_shadow_rows"] += 1
+                out_lines.append(raw_line)
+                continue
+            if row.get("agree") is recomputed:
+                summary["unchanged_shadow_rows"] += 1
+                out_lines.append(raw_line)
+                continue
+            row["agree"] = recomputed
+            summary["updated_rows"] += 1
+            if recomputed:
+                summary["flipped_to_true"] += 1
+            else:
+                summary["flipped_to_false"] += 1
+            ending = "\n" if raw_line.endswith("\n") else ""
+            out_lines.append(json.dumps(row, ensure_ascii=False) + ending)
+
+    if summary["updated_rows"] > 0 and not dry_run:
+        tmp = path.with_name(f"{path.name}.backfill.{os.getpid()}.tmp")
+        tmp.write_text("".join(out_lines), encoding="utf-8")
+        os.replace(tmp, path)
+        summary["written"] = True
+    return summary
 
 
 def read_secure_env_key(key_name: str, *, env_path: Path | None = None) -> str:
@@ -543,10 +720,23 @@ class FactoryJevRouter:
         calibration_log: Path | None = None,
         env_path: Path | None = None,
         model: str | None = None,
+        shadow_cooldown_seconds: float | None = None,
+        shadow_cache_max_entries: int = DEFAULT_SHADOW_CACHE_MAX_ENTRIES,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.jg = load_jevgate()
         self.active_gates = dict(active_gates) if active_gates is not None else load_gate_modes()
         self.sink = sink if sink is not None else self.jg.JsonlSink(calibration_log or DEFAULT_CALIBRATION_LOG)
+        self._shadow_cooldown_override: float | None = (
+            max(0.0, float(shadow_cooldown_seconds)) if shadow_cooldown_seconds is not None else None
+        )
+        self._shadow_cache_max_entries = max(0, int(shadow_cache_max_entries))
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._shadow_cache_lock = threading.RLock()
+        self._shadow_cache: OrderedDict[tuple[str, str], _ShadowCacheEntry] = OrderedDict()
+        self._shadow_cache_hits = 0
+        self._shadow_cache_misses = 0
+        self._shadow_cache_evictions = 0
         if jev_client is not None:
             self.jev = jev_client
         else:
@@ -557,6 +747,24 @@ class FactoryJevRouter:
                 breaker=self.jg.shared_breaker("factory-jev"),
                 sink=self.sink,
             )
+
+    def _shadow_cooldown_seconds(self) -> float:
+        if self._shadow_cooldown_override is not None:
+            return self._shadow_cooldown_override
+        return load_shadow_cooldown_seconds()
+
+    def clear_shadow_cache(self) -> None:
+        with self._shadow_cache_lock:
+            self._shadow_cache.clear()
+
+    def shadow_cache_stats(self) -> dict[str, int]:
+        with self._shadow_cache_lock:
+            return {
+                "entries": len(self._shadow_cache),
+                "hits": self._shadow_cache_hits,
+                "misses": self._shadow_cache_misses,
+                "evictions": self._shadow_cache_evictions,
+            }
 
     def _ask(self, state_obj: Mapping[str, Any], questions: Mapping[str, Any], *, context: Mapping[str, Any]) -> Any:
         rendered = json.dumps(state_obj, ensure_ascii=False, sort_keys=True)
@@ -585,6 +793,7 @@ class FactoryJevRouter:
         context: Mapping[str, Any],
         *,
         active_override: bool | None = None,
+        fingerprint_payload: Any | None = None,
     ) -> GateResult:
         is_active = bool(active_override) if active_override is not None else bool(self.active_gates.get(gate_name, False))
         if is_active:
@@ -596,23 +805,86 @@ class FactoryJevRouter:
                 candidate=candidate,
                 unsure_keys=unsure,
                 probabilities=probs,
+                cached=False,
             )
-        captured: dict[str, Any] = {"candidate": {}, "unsure": (), "probs": {}}
+
+        ttl = self._shadow_cooldown_seconds()
+        fingerprint = shadow_input_fingerprint(
+            gate_name,
+            fingerprint_payload if fingerprint_payload is not None else dict(context),
+        )
+        cache_key = (gate_name, fingerprint)
+        if ttl > 0.0 and self._shadow_cache_max_entries > 0:
+            now = self._clock()
+            with self._shadow_cache_lock:
+                cached_entry = self._shadow_cache.get(cache_key)
+                if cached_entry is not None:
+                    if now < cached_entry.expires_at:
+                        self._shadow_cache.move_to_end(cache_key)
+                        self._shadow_cache_hits += 1
+                    else:
+                        del self._shadow_cache[cache_key]
+                        cached_entry = None
+            if cached_entry is not None:
+                decision = incumbent_fn()
+                cand_copy = copy.deepcopy(cached_entry.candidate)
+                if isinstance(cand_copy.get("jev_record"), dict):
+                    cand_copy["jev_record"]["cached"] = True
+                return GateResult(
+                    gate=gate_name,
+                    active=False,
+                    decision=decision,
+                    candidate=cand_copy,
+                    unsure_keys=cached_entry.unsure_keys,
+                    probabilities=dict(cached_entry.probabilities),
+                    cached=True,
+                )
+
+        with self._shadow_cache_lock:
+            self._shadow_cache_misses += 1
+
+        captured: dict[str, Any] = {"candidate": {}, "unsure": (), "probs": {}, "ok": False}
 
         def _cand() -> dict[str, Any]:
             cand, unsure, probs = candidate_fn()
             captured["candidate"] = cand
             captured["unsure"] = unsure
             captured["probs"] = probs
+            captured["ok"] = True
             return cand
+
+        shadow_context = dict(context)
+        if "ts" not in shadow_context:
+            shadow_context["ts"] = time.time()
+        shadow_context["input_fingerprint"] = fingerprint
 
         decision = self.jg.shadow(
             incumbent_fn,
             _cand,
             sink=self.sink,
             key=f"factory.{gate_name}",
-            context=context,
+            context=shadow_context,
+            compare=lambda inc, cand: shadow_decisions_agree(gate_name, inc, cand),
         )
+        if ttl > 0.0 and self._shadow_cache_max_entries > 0 and captured["ok"]:
+            now_after = self._clock()
+            entry = _ShadowCacheEntry(
+                expires_at=now_after + ttl,
+                candidate=copy.deepcopy(captured["candidate"]),
+                unsure_keys=tuple(captured["unsure"]),
+                probabilities=dict(captured["probs"]),
+            )
+            with self._shadow_cache_lock:
+                self._shadow_cache[cache_key] = entry
+                self._shadow_cache.move_to_end(cache_key)
+                if len(self._shadow_cache) > self._shadow_cache_max_entries:
+                    expired_keys = [k for k, v in self._shadow_cache.items() if now_after >= v.expires_at]
+                    for ek in expired_keys:
+                        self._shadow_cache.pop(ek, None)
+                    while len(self._shadow_cache) > self._shadow_cache_max_entries:
+                        self._shadow_cache.popitem(last=False)
+                        self._shadow_cache_evictions += 1
+
         return GateResult(
             gate=gate_name,
             active=False,
@@ -620,6 +892,7 @@ class FactoryJevRouter:
             candidate=captured["candidate"],
             unsure_keys=captured["unsure"],
             probabilities=captured["probs"],
+            cached=False,
         )
 
     def gate1_intake(
@@ -699,6 +972,11 @@ class FactoryJevRouter:
             evaluate,
             {"issue_id": issue_id, "repo": repo_name},
             active_override=active_override,
+            fingerprint_payload={
+                "issue": {"id": issue_id, "title": title, "body": body},
+                "repo": repo_name,
+                "computed": dict(computed),
+            },
         )
 
     def gate2_watchdog(
@@ -760,6 +1038,15 @@ class FactoryJevRouter:
             evaluate,
             {"lane_id": lane_id},
             active_override=active_override,
+            fingerprint_payload={
+                "lane_id": lane_id,
+                "windowMs": window_ms,
+                "outputEvents": output_events,
+                "fileChanges": file_changes,
+                "repeatErrorCount": repeat_error_count,
+                "lastProgressMsAgo": last_progress_ms_ago,
+                "extensions_used": extensions_used,
+            },
         )
 
     def gate3_escalation(
@@ -800,6 +1087,12 @@ class FactoryJevRouter:
             evaluate,
             {"lane_id": lane_id},
             active_override=active_override,
+            fingerprint_payload={
+                "lane_id": lane_id,
+                "lanes": lanes,
+                "blocker": dict(blocker),
+                "recent_output": recent_output[-3000:],
+            },
         )
 
     def gate4_diff_risk(
@@ -864,6 +1157,14 @@ class FactoryJevRouter:
             evaluate,
             {"lane_id": lane_id, "candidate_sha": candidate_sha},
             active_override=active_override,
+            fingerprint_payload={
+                "lane_id": lane_id,
+                "candidate_sha": candidate_sha,
+                "issue": dict(issue),
+                "changed_paths": list(changed_paths),
+                "computed": dict(computed),
+                "diff": diff_text[:12000],
+            },
         )
 
     def gate5_ci_failure(
@@ -911,6 +1212,14 @@ class FactoryJevRouter:
             evaluate,
             {"lane_id": lane_id, "job": job_name},
             active_override=active_override,
+            fingerprint_payload={
+                "lane_id": lane_id,
+                "job_name": job_name,
+                "exit_code": exit_code,
+                "failure_summary": failure_summary[:3000],
+                "changed_paths": list(changed_paths),
+                "retries_used": retries_used,
+            },
         )
 
     def gate6_cleanup_ready(
@@ -978,6 +1287,17 @@ class FactoryJevRouter:
             evaluate,
             {"lane_id": lane_id},
             active_override=active_override,
+            fingerprint_payload={
+                "lane_id": lane_id,
+                "delivery_mode": delivery_mode,
+                "delivery_style": delivery_style,
+                "hq_approved": hq_approved,
+                "bead_closed": bead_closed,
+                "delivery": dict(delivery),
+                "closeout": dict(closeout),
+                "dirty_files": list(dirty_files),
+                "wiki_lock_held_by_lane": wiki_lock_held_by_lane,
+            },
         )
 
     def gate7_pipeline_advisor(
@@ -1043,6 +1363,13 @@ class FactoryJevRouter:
             evaluate,
             {"repo": repo_name or "all"},
             active_override=active_override,
+            fingerprint_payload={
+                "repo": repo_name,
+                "summary": dict(summary),
+                "failures": dict(failures),
+                "pipeline_versions": list(pipeline_versions),
+                "experiments": list(experiments),
+            },
         )
 
     def gate8_kube_alert_triage(
@@ -1099,6 +1426,11 @@ class FactoryJevRouter:
             evaluate,
             {"fingerprint": fingerprint},
             active_override=active_override,
+            fingerprint_payload={
+                "fingerprint": fingerprint,
+                "alert": dict(alert),
+                "computed": dict(computed),
+            },
         )
 
     def gate9_renovate_pr_safety(
@@ -1154,6 +1486,15 @@ class FactoryJevRouter:
             evaluate,
             {"repo": repo, "pr_number": pr_number, "head_sha": head_sha},
             active_override=active_override,
+            fingerprint_payload={
+                "repo": repo,
+                "pr_number": pr_number,
+                "head_sha": head_sha,
+                "pr": dict(pr),
+                "changed_paths": list(changed_paths),
+                "computed": dict(computed),
+                "diff": diff_text[:10000],
+            },
         )
 
     def gate10_subagent_tier(
@@ -1211,6 +1552,17 @@ class FactoryJevRouter:
             evaluate,
             {"issue_id": issue_id, "repo": repo},
             active_override=active_override,
+            fingerprint_payload={
+                "issue": {
+                    "id": issue_id,
+                    "title": title,
+                    "repo": repo,
+                    "priority": priority,
+                    "issue_type": issue_type,
+                    "labels": list(labels),
+                },
+                "computed": comp,
+            },
         )
 
     def gate11_semantic_dedupe(
@@ -1292,6 +1644,11 @@ class FactoryJevRouter:
                 "incoming_id": str(incoming.get("id") or incoming.get("alert_id") or incoming.get("fingerprint") or ""),
             },
             active_override=active_override,
+            fingerprint_payload={
+                "repo": repo,
+                "incoming": dict(incoming),
+                "candidates": cand_map,
+            },
         )
 
     def gate12_decision_readiness(
@@ -1355,6 +1712,17 @@ class FactoryJevRouter:
             evaluate,
             {"alert_id": alert_id, "source": src, "repo": repo},
             active_override=active_override,
+            fingerprint_payload={
+                "alert": {
+                    "alert_id": alert_id,
+                    "source": src,
+                    "repo": repo,
+                    "issue_id": issue_id,
+                    "title": title[:200],
+                    "body": body[:1600],
+                    "has_parsed_options": bool(has_parsed_options),
+                }
+            },
         )
 
     def gate13_thinker_stage1(
@@ -1504,6 +1872,20 @@ class FactoryJevRouter:
             evaluate,
             {"thought_id": thought_id},
             active_override=active_override,
+            fingerprint_payload={
+                "entry": {
+                    "id": thought_id,
+                    "title": title[:240],
+                    "summary": summary[:600],
+                    "clean_markdown": clean_markdown[:5000],
+                    "raw_text": raw_text[:2000],
+                    "tags": list(tags),
+                    "user_kind_hint": hint,
+                    "pinned_repo": pinned,
+                },
+                "candidates": cand_map,
+                "known_repos": repo_list,
+            },
         )
 
     def gate14_thinker_stage2(
@@ -1590,4 +1972,20 @@ class FactoryJevRouter:
             evaluate,
             {"thought_id": thought_id},
             active_override=active_override,
+            fingerprint_payload={
+                "entry": {
+                    "id": thought_id,
+                    "title": title[:240],
+                    "clean_markdown": clean_markdown[:3000],
+                },
+                "stage2": {
+                    "verdict_type": fallback_outcome,
+                    "summary": str(stage2.get("summary") or "")[:800],
+                    "analysis_markdown": str(stage2.get("analysis_markdown") or "")[:5000],
+                    "options": list(stage2.get("options") or [])[:6],
+                    "existing_matches": list(stage2.get("existing_matches") or [])[:8],
+                    "recommended_bead": stage2.get("recommended_bead"),
+                    "decision_statement": stage2.get("decision_statement"),
+                },
+            },
         )

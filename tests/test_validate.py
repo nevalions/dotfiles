@@ -70,12 +70,12 @@ class ValidateCheckTests(unittest.TestCase):
             first, second = run.call_args_list
             self.assertEqual(first.args[0], [
                 'stow', '--simulate', '--dir', str(self.validate.ROOT), '--target', target,
-                'openclaude', 'claude-skills', 'git', 'zshrc'])
+                'openclaude', 'claude-skills', 'codex-skills', 'git', 'kimi', 'zshrc'])
             self.assertEqual(first.kwargs['cwd'], target)
             self.assertEqual(first.kwargs['env']['HOME'], target)
             self.assertEqual(second.args[0], [
                 'stow', '--simulate', '--no-folding', '--dir', str(self.validate.ROOT),
-                '--target', target, 'agy', 'factory', 'herdr-app', 'rbw'])
+                '--target', target, 'agy', 'factory', 'herdr-app', 'pi', 'rbw'])
             self.assertEqual(second.kwargs['cwd'], target)
             self.assertEqual(second.kwargs['env']['HOME'], target)
 
@@ -134,6 +134,56 @@ class ValidateCheckTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs['env']['HERDR_CONFIG_PATH'],
                          str(self.validate.ROOT / 'herdr/.config/herdr/config.toml'))
 
+    def test_skills_passes_valid_skills_and_relative_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex_skill = root / 'codex-skills/.agents/skills/sample-skill'
+            codex_skill.mkdir(parents=True)
+            (codex_skill / 'SKILL.md').write_text(
+                '---\nname: sample-skill\ndescription: Use when testing valid skills.\n---\n'
+                'Follow normal conventions.\n',
+                encoding='utf-8',
+            )
+            claude_skills_dir = root / 'claude-skills/.claude/skills'
+            claude_skills_dir.mkdir(parents=True)
+            (claude_skills_dir / 'sample-skill').symlink_to('../../../codex-skills/.agents/skills/sample-skill')
+            with patch.object(self.validate, 'ROOT', root), patch('sys.stdout', io.StringIO()):
+                self.assertTrue(self.validate.validate('skills'))
+
+    def test_skills_fails_on_broken_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex_skill = root / 'codex-skills/.agents/skills/sample-skill'
+            codex_skill.mkdir(parents=True)
+            (codex_skill / 'SKILL.md').write_text(
+                '---\nname: sample-skill\ndescription: Use when testing valid skills.\n---\n',
+                encoding='utf-8',
+            )
+            claude_skills_dir = root / 'claude-skills/.claude/skills'
+            claude_skills_dir.mkdir(parents=True)
+            (claude_skills_dir / 'broken-skill').symlink_to('../../../codex-skills/.agents/skills/does-not-exist')
+            with patch.object(self.validate, 'ROOT', root), patch('sys.stderr', io.StringIO()):
+                self.assertFalse(self.validate.validate('skills'))
+
+    def test_skills_fails_on_tier1_static_finding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex_skill = root / 'codex-skills/.agents/skills/bad-skill'
+            codex_skill.mkdir(parents=True)
+            (codex_skill / 'SKILL.md').write_text(
+                '---\nname: bad-skill\ndescription: Use when testing machine paths.\n---\n'
+                'Read /home/developer/secret.txt first.\n',
+                encoding='utf-8',
+            )
+            claude_skill = root / 'claude-skills/.claude/skills/ok-skill'
+            claude_skill.mkdir(parents=True)
+            (claude_skill / 'SKILL.md').write_text(
+                '---\nname: ok-skill\ndescription: Use when testing ok skill.\n---\n',
+                encoding='utf-8',
+            )
+            with patch.object(self.validate, 'ROOT', root), patch('sys.stderr', io.StringIO()):
+                self.assertFalse(self.validate.validate('skills'))
+
 
 class MainTests(unittest.TestCase):
     def setUp(self):
@@ -167,7 +217,7 @@ class MainTests(unittest.TestCase):
                 patch.object(self.validate, 'validate', return_value=True) as validate, \
                 patch('sys.stdout', stdout):
             self.assertEqual(self.validate.main(), 0)
-        self.assertEqual([c.args[0] for c in validate.call_args_list], ['stow', 'lua'])
+        self.assertEqual([c.args[0] for c in validate.call_args_list], ['stow', 'lua', 'skills'])
         self.assertIn('SKIP: claude', stdout.getvalue())
         self.assertIn('SKIP: herdr', stdout.getvalue())
 
@@ -181,6 +231,7 @@ class MainTests(unittest.TestCase):
 
     def test_main_fails_when_all_default_checks_are_skipped(self):
         with patch.object(sys, 'argv', ['validate.py']), \
+                patch.object(self.validate, 'CHECKS', ('stow', 'lua', 'claude', 'herdr')), \
                 patch.object(self.validate.shutil, 'which', return_value=None), \
                 patch.object(self.validate, 'validate') as validate, \
                 patch('sys.stdout', io.StringIO()), \

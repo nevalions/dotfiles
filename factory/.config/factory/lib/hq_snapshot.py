@@ -46,6 +46,7 @@ from .fleet import (
 )
 from .kube_watch import KubeWatchConfig
 from .ledger import (
+    AgentTaskRecord,
     AlertRecord,
     EventRecord,
     FactoryLedger,
@@ -57,6 +58,8 @@ from .ledger import (
     SkillEvaluationRecord,
     SkillObservationRecord,
     TokenUsageRecord,
+    compute_agent_task_stats,
+    compute_model_breakdown,
     extract_alert_bead_refs,
 )
 from .permissions_stats import compute_permission_stats
@@ -1014,6 +1017,53 @@ def build_config_snapshot(
     return out
 
 
+def _filter_lanes_for_stats(
+    lanes: Sequence[LaneRecord],
+    *,
+    since: float | None = None,
+    repo: str | None = None,
+) -> list[LaneRecord]:
+    matched: list[LaneRecord]
+    if repo is not None:
+        resolved_repo = str(Path(str(repo)).resolve())
+        matched = [
+            ln
+            for ln in lanes
+            if ln.repo_name == repo or ln.repo_root == resolved_repo or ln.repo_root == repo
+        ]
+    else:
+        matched = list(lanes)
+    if since is not None:
+        return [ln for ln in matched if ln.created_at >= since]
+    return matched
+
+
+def _resolve_stats_model_breakdown(
+    stats_report: Mapping[str, Any],
+    lanes: Sequence[LaneRecord],
+) -> list[dict[str, Any]]:
+    raw_breakdowns = stats_report.get("breakdowns")
+    existing = (
+        list(raw_breakdowns.get("model") or [])
+        if isinstance(raw_breakdowns, Mapping) and isinstance(raw_breakdowns.get("model"), list)
+        else []
+    )
+    if existing and isinstance(existing[0], Mapping) and "upgraded_to" in existing[0]:
+        return existing
+    if any(
+        isinstance(ln.pipeline_meta, Mapping) and str(ln.pipeline_meta.get("initial_builder_model") or "").strip()
+        for ln in lanes
+    ):
+        filters = stats_report.get("filters") if isinstance(stats_report.get("filters"), Mapping) else {}
+        filtered = _filter_lanes_for_stats(
+            lanes,
+            since=filters.get("since"),
+            repo=filters.get("repo"),
+        )
+        return compute_model_breakdown(filtered)
+    return existing
+
+
 def build_hq_snapshot(
     *,
     beads_snapshot: Mapping[str, Any],
@@ -1245,11 +1295,7 @@ def build_hq_snapshot(
         "stats": (
             {
                 **{k: _jsonable(stats_report.get(k)) for k in STATS_KEYS},
-                "model_breakdown": _jsonable(
-                    stats_report["breakdowns"].get("model", [])
-                    if isinstance(stats_report.get("breakdowns"), Mapping)
-                    else []
-                ),
+                "model_breakdown": _jsonable(_resolve_stats_model_breakdown(stats_report, lanes)),
             }
             if stats_report
             else None
@@ -1341,7 +1387,7 @@ def collect_hq_snapshot(
     lanes = (
         [ln for ln in all_local_lanes if ln.status not in ("CLEANED", "CANCELLED")]
         if active_only_lanes
-        else all_local_lanes
+        else list(all_local_lanes)
     )
     releases = list(_try("releases", lambda: ledger.list_releases(active_only=False), []))
     events = list(_try("events", lambda: ledger.list_events(since=time.time() - EVENT_FEED_WINDOW_SECONDS, limit=EVENT_FEED_LIMIT), []))
@@ -1377,6 +1423,7 @@ def collect_hq_snapshot(
     fleet_snaps: list[RemoteHostSnapshot] = []
     remote_lanes: list[LaneRecord] = []
     remote_token_usage: list[TokenUsageRecord] = []
+    remote_agent_tasks: list[AgentTaskRecord] = []
     remote_skill_observations: list[SkillObservationRecord] = []
     remote_skill_attempt_totals: list[SkillAttemptTotalRecord] = []
     remote_skill_evaluations: list[SkillEvaluationRecord] = []
@@ -1391,6 +1438,7 @@ def collect_hq_snapshot(
                     continue
                 remote_lanes.extend(rsnap.lanes)
                 remote_token_usage.extend(rsnap.token_usage)
+                remote_agent_tasks.extend(getattr(rsnap, "agent_tasks", ()) or ())
                 remote_skill_observations.extend(rsnap.skill_observations)
                 remote_skill_attempt_totals.extend(rsnap.skill_attempt_totals)
                 remote_skill_evaluations.extend(rsnap.skill_evaluations)
@@ -1416,12 +1464,47 @@ def collect_hq_snapshot(
         stats_report = _try("stats", lambda: stats_fn(since_ts), None)
     else:
         stats_report = None
-    if isinstance(stats_report, dict) and remote_permission_requests:
-        stats_report = dict(stats_report)
-        stats_report["permissions"] = compute_permission_stats(
-            permission_requests,
-            since=since_ts,
+    if isinstance(stats_report, Mapping):
+        stats_copy: dict[str, Any] | None = None
+        if remote_permission_requests:
+            stats_copy = dict(stats_report) if stats_copy is None else stats_copy
+            stats_copy["permissions"] = compute_permission_stats(
+                permission_requests,
+                since=since_ts,
+            )
+
+        filters = stats_report.get("filters") if isinstance(stats_report.get("filters"), Mapping) else {}
+        repo_filter = filters.get("repo")
+        eff_since = filters.get("since") if "since" in filters else since_ts
+        all_stats_lanes = _filter_lanes_for_stats(
+            list(all_local_lanes) + list(remote_lanes),
+            since=eff_since,
+            repo=repo_filter,
         )
+
+        if remote_agent_tasks:
+            local_agent_tasks = list(_try("agent_tasks", lambda: ledger.list_agent_tasks(since=eff_since), []))
+            all_tasks = local_agent_tasks + [
+                t for t in remote_agent_tasks
+                if eff_since is None or t.started_at >= eff_since
+            ]
+            task_lane_ids = {ln.lane_id for ln in all_stats_lanes} if repo_filter is not None else None
+            stats_copy = dict(stats_report) if stats_copy is None else stats_copy
+            stats_copy["agent_tasks"] = compute_agent_task_stats(
+                all_tasks,
+                lane_ids=task_lane_ids,
+                since=eff_since,
+            )
+
+        if all_stats_lanes:
+            stats_copy = dict(stats_report) if stats_copy is None else stats_copy
+            raw_breakdowns = stats_copy.get("breakdowns")
+            breakdowns = dict(raw_breakdowns) if isinstance(raw_breakdowns, Mapping) else {}
+            breakdowns["model"] = compute_model_breakdown(all_stats_lanes)
+            stats_copy["breakdowns"] = breakdowns
+
+        if stats_copy is not None:
+            stats_report = stats_copy
     if skills_with_fleet_fn is not None:
         skills_report = _try(
             "skills",

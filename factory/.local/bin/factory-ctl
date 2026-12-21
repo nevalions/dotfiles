@@ -203,7 +203,9 @@ from lib.repo_policy import resolve_repo_policy  # noqa: E402
 from lib.skills_eval import (  # noqa: E402
     AgyHeadlessEvalAdapter,
     OpenCodeSkillEvalAdapter,
-    build_check_agents_fixtures,
+    Tier3FixtureError,
+    Tier3FixtureNotFoundError,
+    resolve_tier3_fixtures,
     run_tier1_static,
     run_tier2_overlap,
     run_tier3_paired_eval,
@@ -2892,7 +2894,30 @@ def cmd_skills(args: argparse.Namespace) -> int:
             import tempfile
 
             with tempfile.TemporaryDirectory(prefix="factory-eval-") as tmp:
-                cases = build_check_agents_fixtures(Path(tmp))
+                try:
+                    cases, _fixture_meta = resolve_tier3_fixtures(skill_entry, Path(tmp))
+                except Tier3FixtureError as exc:
+                    reason = (
+                        f"tier3_fixture_not_found:{skill_id}"
+                        if isinstance(exc, Tier3FixtureNotFoundError)
+                        else f"tier3_fixture_invalid:{skill_id}"
+                    )
+                    skill_dir_str = str(
+                        skill_entry.get("skill_dir_realpath")
+                        or Path(str(skill_entry.get("skill_md_path") or "")).parent
+                    )
+                    err = {
+                        "status": "blocked",
+                        "blocked_reason": reason,
+                        "skill_id": skill_id,
+                        "error": str(exc),
+                        "how_to_fix": f"Add a schema_version 1 fixture file at {Path(skill_dir_str) / 'fixtures' / 'tier3.json'}",
+                    }
+                    if args.json:
+                        print(json.dumps(err, indent=2))
+                    else:
+                        print(f"Error: {exc}", file=sys.stderr)
+                    return 1
                 if runtime == "opencode_go":
                     t3_adapter = OpenCodeSkillEvalAdapter(
                         model=args.model or "opencode-go/deepseek-v4.1-flash",

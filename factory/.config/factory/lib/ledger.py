@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import statistics
 import subprocess
 import time
 import urllib.parse
@@ -652,6 +653,11 @@ class LaneRecord:
     ceo_wake_pending: int = 0
     machine: str = ""
 
+    @property
+    def initial_builder_model(self) -> str:
+        raw = str((self.pipeline_meta or {}).get("initial_builder_model") or "").strip()
+        return raw or self.builder_model
+
     def to_dict(self) -> dict[str, Any]:
         out = {
             "lane_id": self.lane_id,
@@ -980,9 +986,10 @@ class AgentTaskRecord:
     started_at: float
     ended_at: float | None
     meta: dict[str, Any]
+    machine: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "id": self.id,
             "lane_id": self.lane_id,
             "role": self.role,
@@ -997,6 +1004,9 @@ class AgentTaskRecord:
             "ended_at": self.ended_at,
             "meta": self.meta,
         }
+        if self.machine:
+            out["machine"] = self.machine
+        return out
 
 
 @dataclass(frozen=True)
@@ -1985,6 +1995,45 @@ class FactoryLedger:
                 (norm_lane, scope, runtime, role, model, norm_session),
             ).fetchone()
         return self._row_to_token_usage(row)
+
+    def record_token_usage(
+        self,
+        *,
+        lane_id: str = "",
+        scope: str,
+        runtime: str,
+        role: str,
+        model: str,
+        session_id: str = "",
+        status: str = "observed",
+        input_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        output_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        api_calls: int = 0,
+        cost_usd: float | None = None,
+        source: str = "none",
+        recorded_at: float | None = None,
+    ) -> TokenUsageRecord:
+        return self.upsert_token_usage(
+            lane_id=lane_id,
+            scope=scope,
+            runtime=runtime,
+            role=role,
+            model=model,
+            session_id=session_id,
+            status=status,
+            input_tokens=input_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
+            api_calls=api_calls,
+            cost_usd=cost_usd,
+            source=source,
+            recorded_at=recorded_at,
+        )
 
     def list_token_usage(
         self,
@@ -5126,3 +5175,126 @@ def is_watch_running(db_path: str | Path) -> bool:
         except OSError:
             pass
     return True
+
+
+def _is_lane_completed_for_stats(lane: LaneRecord) -> bool:
+    return lane.status == "DONE" or (
+        lane.status == "CLEANED" and (lane.completed_at is not None or lane.stage == "done")
+    )
+
+
+def _is_lane_active_for_stats(lane: LaneRecord) -> bool:
+    return lane.status not in ("DONE", "CLEANED", "CANCELLED")
+
+
+def compute_model_breakdown(lanes: Sequence[LaneRecord]) -> list[dict[str, Any]]:
+    """Compute per-model lane performance attributed to `initial_builder_model`.
+
+    Falls back to `lane.builder_model` for legacy lanes without `initial_builder_model`.
+    Preserves all existing breakdown keys and adds non-breaking upgrade/rescue counters.
+    """
+    groups: dict[str, list[LaneRecord]] = {}
+    rescued_total: dict[str, int] = {}
+    rescued_completed: dict[str, int] = {}
+
+    for ln in lanes:
+        initial = ln.initial_builder_model
+        groups.setdefault(initial, []).append(ln)
+        if ln.builder_model and ln.builder_model != initial:
+            rescued_total[ln.builder_model] = rescued_total.get(ln.builder_model, 0) + 1
+            if _is_lane_completed_for_stats(ln):
+                rescued_completed[ln.builder_model] = rescued_completed.get(ln.builder_model, 0) + 1
+
+    rows: list[dict[str, Any]] = []
+    for key, items in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        total = len(items)
+        completed = sum(1 for ln in items if _is_lane_completed_for_stats(ln))
+        active = sum(1 for ln in items if _is_lane_active_for_stats(ln))
+        fp_eligible = [ln for ln in items if ln.first_pass_accept is not None]
+        fp_rate = (
+            round(sum(1 for ln in fp_eligible if ln.first_pass_accept == 1) / len(fp_eligible), 4)
+            if fp_eligible
+            else None
+        )
+        avg_repairs = round(sum(ln.repair_rounds for ln in items) / total, 4) if total > 0 else None
+        lead_times = [
+            max(0.0, ln.completed_at - ln.created_at)
+            for ln in items
+            if _is_lane_completed_for_stats(ln) and ln.completed_at is not None
+        ]
+        median_lead = round(statistics.median(lead_times), 3) if lead_times else None
+        upgraded_to: dict[str, int] = {}
+        for ln in items:
+            if ln.builder_model and ln.builder_model != key:
+                upgraded_to[ln.builder_model] = upgraded_to.get(ln.builder_model, 0) + 1
+        rows.append(
+            {
+                "key": key,
+                "total_lanes": total,
+                "completed_lanes": completed,
+                "active_lanes": active,
+                "first_pass_rate": fp_rate,
+                "avg_repair_rounds": avg_repairs,
+                "ceo_wakes": sum(ln.ceo_wakes for ln in items),
+                "human_escalations": sum(ln.human_escalations for ln in items),
+                "median_lead_time_seconds": median_lead,
+                "upgraded_lanes": sum(upgraded_to.values()),
+                "upgraded_to": dict(sorted(upgraded_to.items())),
+                "rescued_lanes": rescued_total.get(key, 0),
+                "rescued_completed_lanes": rescued_completed.get(key, 0),
+            }
+        )
+    return rows
+
+
+def _aggregate_agent_task_group(tasks: Sequence[AgentTaskRecord]) -> dict[str, Any]:
+    total = len(tasks)
+    completed = sum(1 for t in tasks if t.status == "completed")
+    failed = sum(1 for t in tasks if t.status in ("failed", "cancelled"))
+    blocked = sum(1 for t in tasks if t.status == "blocked")
+    rotated = sum(1 for t in tasks if t.status == "rotated")
+    durations = [
+        max(0.0, t.ended_at - t.started_at)
+        for t in tasks
+        if t.ended_at is not None
+    ]
+    return {
+        "total": total,
+        "completed": completed,
+        "failed": failed,
+        "blocked": blocked,
+        "rotated": rotated,
+        "completion_rate": round(completed / total, 4) if total > 0 else None,
+        "median_duration_seconds": round(statistics.median(durations), 3) if durations else None,
+    }
+
+
+def compute_agent_task_stats(
+    tasks: Sequence[AgentTaskRecord],
+    *,
+    lane_ids: set[str] | None = None,
+    since: float | None = None,
+) -> dict[str, Any]:
+    """Aggregate local and/or federated `AgentTaskRecord` rows into stats schema."""
+    filtered = [
+        t
+        for t in tasks
+        if (since is None or t.started_at >= since)
+        and (lane_ids is None or t.lane_id in lane_ids)
+    ]
+    by_status: dict[str, int] = {}
+    by_role_items: dict[str, list[AgentTaskRecord]] = {}
+    by_model_items: dict[str, list[AgentTaskRecord]] = {}
+    by_rm_items: dict[str, list[AgentTaskRecord]] = {}
+    for t in filtered:
+        by_status[t.status] = by_status.get(t.status, 0) + 1
+        by_role_items.setdefault(t.role, []).append(t)
+        by_model_items.setdefault(t.model, []).append(t)
+        by_rm_items.setdefault(f"{t.role}:{t.model}", []).append(t)
+    return {
+        "total": len(filtered),
+        "by_status": by_status,
+        "by_role": {k: _aggregate_agent_task_group(v) for k, v in sorted(by_role_items.items())},
+        "by_model": {k: _aggregate_agent_task_group(v) for k, v in sorted(by_model_items.items())},
+        "by_role_model": {k: _aggregate_agent_task_group(v) for k, v in sorted(by_rm_items.items())},
+    }

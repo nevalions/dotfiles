@@ -59,8 +59,18 @@ _PRESERVE_VALUE_FLAGS = frozenset(
         "--remote-control-name",
     }
 )
-_STRIP_BOOL_FLAGS = frozenset({"-c", "--continue", "--new-project", "--server"})
-_STRIP_VALUE_FLAGS = frozenset({"-r", "--resume", "--conversation"})
+_PRESERVE_BOOL_FLAGS = frozenset(
+    {
+        "--dangerously-skip-permissions",
+        "--disable-slash-commands",
+        "--no-server",
+        "--remote-agent",
+        "--remote-control",
+        "--sandbox",
+    }
+)
+_STRIP_BOOL_FLAGS = frozenset({"-c", "--continue", "--new-project", "--server", "--hub"})
+_STRIP_VALUE_FLAGS = frozenset({"-r", "--resume", "--conversation", "--hub-port"})
 _STRIP_PROMPT_VALUE_FLAGS = frozenset({"-i", "--prompt-interactive"})
 _SESSION_FLAGS = ("--resume", "-r", "--conversation")
 _MODEL_EFFORT_SUFFIXES = ("-none", "-low", "-medium", "-high", "-xhigh", "-max")
@@ -104,8 +114,12 @@ def _is_valid_pty_path(path: str) -> bool:
     return path.startswith("/dev/pts/") or path.startswith("/dev/tty")
 
 
-def _is_valid_session_id(value: Any) -> bool:
+def is_valid_agy_session_id(value: Any) -> bool:
+    """Return True if value is a safe, well-formed agy conversation ID."""
     return isinstance(value, str) and bool(_SESSION_ID_RE.match(value.strip()))
+
+
+_is_valid_session_id = is_valid_agy_session_id
 
 
 def build_osc7577_report(
@@ -174,6 +188,19 @@ def extract_session_id_from_cmdline(cmdline: Sequence[str]) -> str | None:
     return None
 
 
+def agy_conversation_exists(session_id: str, *, agy_home: Path | None = None) -> bool:
+    """Return True if the agy conversation DB, presence lock, or brain dir exists locally."""
+    if not is_valid_agy_session_id(session_id):
+        return False
+    sid = str(session_id).strip()
+    base = agy_home or Path(os.environ.get("AGY_HOME") or (Path.home() / ".gemini/antigravity-cli"))
+    return (
+        (base / "conversations" / f"{sid}.db").is_file()
+        or (base / "presence" / f"{sid}.lock").exists()
+        or (base / "brain" / sid).is_dir()
+    )
+
+
 def _model_embeds_effort(model: str | None) -> bool:
     m = (model or "").strip().lower()
     if not m:
@@ -198,33 +225,20 @@ def _extract_model_from_args(args: Sequence[str]) -> str | None:
     return selected
 
 
-def sanitize_agy_resume_argv(cmdline: Sequence[str], session_id: str | None) -> list[str]:
-    """Return a clean interactive agy resume argv list, or [] for non-interactive invocations."""
-    if not cmdline:
-        return []
-    exe = str(cmdline[0]).strip()
-    if not exe:
-        return []
-    base = os.path.basename(exe)
-    if base in _AGY_BIN_NAMES:
-        exe = base
-
-    args = list(cmdline[1:])
-    for arg in args:
-        if arg == "--":
-            break
-        if arg in _NON_INTERACTIVE_FLAGS or arg.startswith(_NON_INTERACTIVE_PREFIXES):
-            return []
-
-    resuming = _is_valid_session_id(session_id)
+def _filter_agy_resume_args(
+    args: Sequence[str],
+    *,
+    resuming: bool,
+    reject_non_interactive_subcommands: bool = False,
+) -> list[str] | None:
     strip_redundant_effort = _model_embeds_effort(_extract_model_from_args(args))
     filtered: list[str] = []
     idx = 0
     saw_positional = False
     while idx < len(args):
-        arg = args[idx]
+        arg = str(args[idx])
         if arg == "--":
-            filtered.extend(args[idx:])
+            filtered.extend(str(item) for item in args[idx:])
             break
         if arg in _STRIP_BOOL_FLAGS or any(arg.startswith(f"{flag}=") for flag in _STRIP_BOOL_FLAGS):
             idx += 1
@@ -253,25 +267,70 @@ def sanitize_agy_resume_argv(cmdline: Sequence[str], session_id: str | None) -> 
         if strip_redundant_effort and arg.startswith("--effort="):
             idx += 1
             continue
-        if arg in _PRESERVE_VALUE_FLAGS:
+        if reject_non_interactive_subcommands and arg in _PRESERVE_VALUE_FLAGS:
             filtered.append(arg)
             if idx + 1 < len(args):
-                filtered.append(args[idx + 1])
+                filtered.append(str(args[idx + 1]))
                 idx += 2
             else:
                 idx += 1
             continue
-        if not saw_positional and not arg.startswith("-"):
+        if reject_non_interactive_subcommands and not saw_positional and not arg.startswith("-"):
             saw_positional = True
             if arg in _NON_INTERACTIVE_SUBCOMMANDS:
-                return []
+                return None
         filtered.append(arg)
         idx += 1
+    return filtered
+
+
+def sanitize_agy_resume_argv(cmdline: Sequence[str], session_id: str | None) -> list[str]:
+    """Return a clean interactive agy resume argv list, or [] for non-interactive invocations."""
+    if not cmdline:
+        return []
+    exe = str(cmdline[0]).strip()
+    if not exe:
+        return []
+    base = os.path.basename(exe)
+    if base in _AGY_BIN_NAMES:
+        exe = base
+
+    args = [str(item) for item in cmdline[1:]]
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in _NON_INTERACTIVE_FLAGS or arg.startswith(_NON_INTERACTIVE_PREFIXES):
+            return []
+
+    resuming = is_valid_agy_session_id(session_id)
+    filtered = _filter_agy_resume_args(
+        args,
+        resuming=resuming,
+        reject_non_interactive_subcommands=True,
+    )
+    if filtered is None:
+        return []
 
     result = [exe, *filtered]
     if resuming:
         result.extend(["--resume", str(session_id).strip()])
     return result
+
+
+def build_agy_resume_args(
+    base_args: Sequence[str],
+    session_id: str | None,
+    *,
+    agy_home: Path | None = None,
+) -> list[str]:
+    """Strip stale resume flags from base_args and append --resume <id> if valid and present."""
+    args = [str(item) for item in base_args]
+    resuming = is_valid_agy_session_id(session_id) and agy_conversation_exists(str(session_id), agy_home=agy_home)
+    cleaned = _filter_agy_resume_args(args, resuming=resuming)
+    assert cleaned is not None
+    if resuming:
+        cleaned.extend(["--resume", str(session_id).strip()])
+    return cleaned
 
 
 def _read_proc_cmdline(pid_dir: Path) -> list[str]:
@@ -366,7 +425,7 @@ def discover_agy_process_info(agy_pid: int, *, proc_root: Path = Path("/proc")) 
         try:
             fd_entries = sorted(
                 fd_dir.iterdir(),
-                key=lambda p: (0 if p.name == "0" else 1, int(p.name) if p.name.isdigit() else 999999),
+                key=lambda p: (int(p.name) if p.name.isdigit() else 999999, p.name),
             )
         except OSError:
             fd_entries = []

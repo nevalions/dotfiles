@@ -18,7 +18,7 @@ Use for task admission, implementation, review, and delivery. Keep overhead low 
 
 1. **Outcome First — No JSON Receipt Ceremony**
    - Do **not** create `-evidence/` directories full of JSON receipt files (`intake.json`, `admission-intent.json`, `actual-admission.json`, `owner-candidate-binding.json`, `guard-input.json`, `preparation-results.json`, etc.).
-   - Do **not** run offline bureaucratic validators (`review_loop_guard.py`, `validate_gate.py`, `fast_track_packet.py`) or compute SHA-256 history chains before admitting or reviewing work.
+   - Do **not** run offline bureaucratic validators (`legacy/review_loop_guard.py`, `legacy/validate_gate.py`, `legacy/fast_track_packet.py`) or compute SHA-256 history chains before admitting or reviewing work.
    - Track task state, test results, and handoffs directly in the Kanban card comments and native lifecycle metadata.
 
 2. **Fast Path for Easy & Bounded Tasks**
@@ -37,12 +37,12 @@ Use for task admission, implementation, review, and delivery. Keep overhead low 
    - If there is a real bug or failing test in the deliverable, use `kanban_request_changes` with a clear, actionable fix description. Do **not** permanently park a task in `blocked` or `triage` after 2 review rounds if the issue is a straightforward, fixable defect—allow normal iterative correction. Reserve `kanban_block` for genuine external blockers or human policy decisions.
 
 4. **Pragmatic Guard & Error Handling**
-   - If a command or payload hits a false-positive string match in a local hook (for example, `rbw-guard.py` triggering because a prose comment mentioned `rbw-env`), simply remove the offending string from the prose or use native file tools (`read_file`, `write_file`, `edit_file`) and continue. Only treat a guard refusal as a hard stop when you were actually attempting a forbidden credential or production mutation.
+   - If a command or payload hits a false-positive string match in a local hook (for example, `~/.hermes/agent-hooks/rbw-guard.py` triggering because a prose comment mentioned `rbw-env`), simply remove the offending string from the prose or use native file tools (`read_file`, `write_file`, `edit_file`) and continue. Only treat a guard refusal as a hard stop when you were actually attempting a forbidden credential or production mutation.
    - Ordinary technical hiccups (wrong working directory, missing flag, typo in a test command) should be fixed immediately in-place without escalating to the user or creating new cards.
 
 5. **Real Safety & Delivery Boundaries**
    - **Git Worktrees:** Edit code in the assigned task worktree (`--workspace dir:/absolute/path` or task worktree), preserving unrelated work in the main checkout. Run `git-freshness` once before starting new repository work; never `git pull`, `stash`, or `reset` over active uncommitted edits.
-   - **External Actions Gate:** Local implementation, local testing, and local commits on a task branch are standing authorized work. Pushing to remote, opening/merging PRs, publishing images, or mutating production clusters (`commiter`, `cluster-operator`) follow the repository's delivery rules (e.g., `scripts/ship.sh` and independent CI verification) and require explicit user request or standing repo authorization.
+   - **External Actions Gate:** Local implementation, local testing, and local commits on a task branch are standing authorized work. Pushing to remote, opening/merging PRs, publishing images, or mutating production clusters (`commiter`, `cluster-operator`) follow the repository's delivery rules (e.g., `<repo>/scripts/ship.sh` and independent CI verification) and require explicit user request or standing repo authorization.
    - **Cluster Observation:** Always use `cluster-operator` (via the `observer` peer when configured) for live cluster checks, never `ansible-operator`.
 
 ## Standard Workflow Stages

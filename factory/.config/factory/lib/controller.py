@@ -3608,10 +3608,10 @@ class FactoryController:
         fdir: Path,
         repair_round: int,
     ) -> tuple[LaneRecord, bool, bool]:
-        """Auto-upgrade Jev-downgraded Builder/Brain models by one tier when a lane hits VERDICT: FIX."""
+        """Auto-upgrade Builder/Brain models by one tier when a lane hits VERDICT: FIX."""
         old_builder = lane.builder_model
         old_brain = self._lane_brain_model(lane)
-        new_builder = promote_model_tier(old_builder, role="build") if old_builder == MODEL_BUILDER_FAST else old_builder
+        new_builder = promote_model_tier(old_builder, role="build")
         new_brain = promote_model_tier(old_brain, role="brain") if old_brain != MODEL_BRAIN else old_brain
 
         builder_upgraded = new_builder != old_builder
@@ -3620,7 +3620,11 @@ class FactoryController:
             return lane, False, False
 
         meta = dict(lane.pipeline_meta or {})
+        if builder_upgraded and not str(meta.get("initial_builder_model") or "").strip():
+            meta["initial_builder_model"] = old_builder
         if brain_upgraded:
+            if not str(meta.get("initial_brain_model") or "").strip():
+                meta["initial_brain_model"] = old_brain
             meta["brain_model"] = new_brain
             meta["brain_effort"] = model_effort_for(new_brain, default="high")
             meta["brain_upgrade_pending"] = True
@@ -3633,6 +3637,8 @@ class FactoryController:
         task_data = read_json(task_path)
         if isinstance(task_data, dict):
             if builder_upgraded:
+                if not str(task_data.get("initial_builder_model") or "").strip():
+                    task_data["initial_builder_model"] = str(meta.get("initial_builder_model") or old_builder)
                 task_data["builder_model"] = new_builder
                 task_data["builder_effort"] = model_effort_for(new_builder, default="medium")
             if brain_upgraded:
@@ -3644,6 +3650,7 @@ class FactoryController:
             "model_tier_upgrade",
             {
                 "repair_round": repair_round,
+                "initial_builder_model": str(meta.get("initial_builder_model") or old_builder),
                 "builder_from": old_builder,
                 "builder_to": new_builder,
                 "builder_upgraded": builder_upgraded,
@@ -3779,6 +3786,7 @@ class FactoryController:
             **pv_info,
             "brain_model": brain_model,
             "brain_effort": brain_effort,
+            "initial_builder_model": builder_model,
             "experiment_jev_gates": jev_gate_overrides,
             "experiment_details": exp_res["details"],
         }
@@ -3856,6 +3864,7 @@ class FactoryController:
             "brief_quality": brief_quality,
             "brain_model": brain_model,
             "brain_effort": brain_effort,
+            "initial_builder_model": builder_model,
             "builder_model": builder_model,
             "builder_effort": builder_effort,
             "jev_gate1": gate1.to_dict(),
@@ -4607,6 +4616,7 @@ class FactoryController:
                     "delivery_mode": delivery_mode,
                     "repo_policy": policy.to_dict(),
                     "lanes": lane_count,
+                    "initial_builder_model": builder_model,
                     "builder_model": builder_model,
                     "builder_effort": model_effort_for(builder_model, default="high"),
                     "budgets": {
@@ -4665,6 +4675,7 @@ class FactoryController:
                 orch_pane=orch_p,
                 brain_pane=brain_p,
                 build_pane=build_p,
+                pipeline_meta={"initial_builder_model": builder_model},
             )
             if startup_blocked:
                 adopt_updates: dict[str, Any] = {

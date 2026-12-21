@@ -590,9 +590,10 @@ def collect_lane_token_usage(
         if role_observed:
             ledger.delete_unobserved_token_usage(lane.lane_id, role, scope="lane_agent")
         else:
+            brain_model = str((lane.pipeline_meta or {}).get("brain_model") or "").strip() or MODEL_BRAIN
             default_model = {
                 "orch": MODEL_ORCHESTRATOR,
-                "brain": MODEL_BRAIN,
+                "brain": brain_model,
                 "build": lane.builder_model,
             }.get(role, "unknown")
             rec = ledger.upsert_token_usage(
@@ -1566,9 +1567,10 @@ def collect_lane_skill_usage(
             if sessions.get(cand_role):
                 primary_role = cand_role
                 break
+    brain_model = str((lane.pipeline_meta or {}).get("brain_model") or "").strip() or MODEL_BRAIN
     primary_model = {
         "build": lane.builder_model or "unknown",
-        "brain": MODEL_BRAIN,
+        "brain": brain_model,
         "orch": MODEL_ORCHESTRATOR,
     }.get(primary_role, lane.builder_model or "unknown")
     any_session = False

@@ -22,8 +22,10 @@ import urllib.request
 from .artifacts import apply_agy_proxy_env
 from .beads import BeadIssue, _best_effort_bd_dolt_push, close_bead, create_bead, list_open_beads
 from .capabilities import probe_agy_version
+from .experiments import load_experiments_config
 from .herdr_backends import AGY_EXPERIMENTS_REFRESHED_MARKER, AGY_MODEL_PROPAGATED_MARKER
 from .jev_questions import (
+    DEFAULT_CONFIG_DIR,
     MODEL_BRAIN,
     MODEL_BRAIN_FAST,
     MODEL_BRAIN_STANDARD,
@@ -34,8 +36,9 @@ from .jev_questions import (
     agy_model_args,
 )
 from .ledger import FactoryLedger
-from .proactive import ProactiveConfig
+from .proactive import ProactiveConfig, load_proactive_config
 from .telemetry import parse_agy_stream_json
+from .thinker_watch import ThinkerWatchConfig, load_thinker_watch_config
 
 DEFAULT_AGY_WATCH_CONFIG_PATH = (
     Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "factory" / "agy-watch.json"
@@ -83,6 +86,8 @@ FALLBACK_OSC7577_FLAGS: frozenset[str] = frozenset(
         "--agent",
         "--continue",
         "--conversation",
+        "--dangerously-skip-permissions",
+        "--disable-slash-commands",
         "--effort",
         "--help",
         "--hub",
@@ -93,14 +98,18 @@ FALLBACK_OSC7577_FLAGS: frozenset[str] = frozenset(
         "--mode",
         "--model",
         "--new-project",
+        "--no-server",
         "--output-format",
         "--print",
         "--print-timeout",
         "--project",
         "--prompt",
         "--prompt-interactive",
+        "--remote-agent",
+        "--remote-control",
         "--remote-control-name",
         "--resume",
+        "--sandbox",
         "--server",
         "--settings",
         "--version",
@@ -312,6 +321,7 @@ def _load_osc7577_known_sets(dotfiles_repo: Path | None = None) -> tuple[frozens
             for attr in (
                 "_NON_INTERACTIVE_FLAGS",
                 "_PRESERVE_VALUE_FLAGS",
+                "_PRESERVE_BOOL_FLAGS",
                 "_STRIP_BOOL_FLAGS",
                 "_STRIP_VALUE_FLAGS",
                 "_STRIP_PROMPT_VALUE_FLAGS",
@@ -365,7 +375,59 @@ def parse_agy_models_output(stdout: str) -> set[str]:
     return models
 
 
+def _xdg_factory_override(env_var: str, filename: str) -> Path | None:
+    if os.environ.get(env_var, "").strip():
+        return None
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if not xdg:
+        return None
+    candidate = Path(xdg).expanduser() / "factory" / filename
+    if candidate.parent == DEFAULT_CONFIG_DIR:
+        return None
+    return candidate
+
+
 def required_factory_models() -> tuple[str, ...]:
+    try:
+        proactive_model = str(load_proactive_config().model or "").strip() or ProactiveConfig().model
+    except Exception:
+        proactive_model = ProactiveConfig().model
+
+    thinker_override = _xdg_factory_override("FACTORY_THINKER_WATCH_CONFIG", "thinker-watch.json")
+    try:
+        thinker_cfg = (
+            load_thinker_watch_config(config_path=thinker_override)
+            if thinker_override is not None
+            else load_thinker_watch_config()
+        )
+        thinker_model = str(thinker_cfg.stage1_agy_model or "").strip() or ThinkerWatchConfig().stage1_agy_model
+    except Exception:
+        thinker_model = ThinkerWatchConfig().stage1_agy_model
+
+    exp_override = _xdg_factory_override("FACTORY_EXPERIMENTS_CONFIG", "experiments.json")
+    exp_models: list[str] = []
+    try:
+        exp_cfg = (
+            load_experiments_config(config_path=exp_override)
+            if exp_override is not None
+            else load_experiments_config()
+        )
+        if isinstance(exp_cfg, Mapping):
+            for exp in exp_cfg.get("experiments") or ():
+                if not isinstance(exp, Mapping) or not exp.get("enabled", True):
+                    continue
+                dim = str(exp.get("dimension") or "").strip()
+                if dim not in ("builder_model", "brain_model"):
+                    continue
+                for var in exp.get("variants") or ():
+                    if not isinstance(var, Mapping):
+                        continue
+                    val = var.get("value")
+                    if isinstance(val, str) and val.strip():
+                        exp_models.append(val.strip())
+    except Exception:
+        exp_models = []
+
     models = [
         MODEL_CEO,
         MODEL_ORCHESTRATOR,
@@ -374,7 +436,9 @@ def required_factory_models() -> tuple[str, ...]:
         MODEL_BRAIN_FAST,
         MODEL_BUILDER_DEFAULT,
         MODEL_BUILDER_FAST,
-        ProactiveConfig().model,
+        proactive_model,
+        thinker_model,
+        *exp_models,
     ]
     return tuple(dict.fromkeys(m for m in models if m))
 

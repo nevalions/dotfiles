@@ -1,21 +1,28 @@
 # Codex skills
 
-The 13 skills from `claude-skills` plus `claude-to-codex` and the upstream Beads skill, adapted for Codex and stowed to
-`~/.agents/skills`. Install with `python3 codex/install.py` from the repo root,
-or `stow codex-skills` for a fresh skills-only installation. Use the installer
-to migrate an existing installation made with `--no-folding`; Codex 0.160.0
-requires regular skill files under the linked skills root for discovery.
+The tracked skills in `codex-skills/.agents/skills/` (24 total — adapted from
+`claude-skills`, shared infrastructure/factory skills, and the upstream Beads
+skill) are stowed to `~/.agents/skills`. Install with `python3 codex/install.py`
+from the repo root, or `stow codex-skills` for a fresh skills-only installation.
+Use the installer to migrate an existing installation made with `--no-folding`;
+Codex 0.160.0 requires regular skill files under the linked skills root for
+discovery.
 
 Use `$work`, `$create`, `$commit-task`, `$pr`, `$merge`, `$docs-commit`, `$search`,
 `$triage`, `$scan-security`, `$check-agents`, `$shell-history`, `$tools-audit`,
-`$herdr`, and `$beads`, or describe the matching task in plain language. The 15 local
-skills also include `$claude-to-codex`. Supply the task
-id or topic in the prompt. The ten local workflow skills allow automatic
-selection in `agents/openai.yaml` with scoped descriptions. Claude-only Fork/Plan/model frontmatter is
-removed; each skill now carries a model/effort recommendation and escalation
-criteria. Shared task and plugin routes live at `~/.codex/model-policy.md`.
+`$herdr`, `$beads`, `$claude-to-codex`, `$codex-to-kimi`, `$factory-audit`,
+`$find-skills`, `$honcho-save`, `$kube-bump-and-deploy`, `$kube-onboard-app`,
+`$repo-init`, `$reverse-engineer-anything`, and `$typesafe-ai`, or describe the
+matching task in plain language. Supply the task id or topic in the prompt. Ten
+local workflow skills (`check-agents`, `commit-task`, `create`, `docs-commit`,
+`merge`, `pr`, `scan-security`, `tools-audit`, `triage`, `work`) enable
+automatic selection in `agents/openai.yaml` (`allow_implicit_invocation: true`)
+with scoped descriptions. Claude-only Fork/Plan/model frontmatter is removed; each
+skill carries a model/effort recommendation and escalation criteria where
+applicable. Shared task and plugin routes live at `~/.codex/model-policy.md`.
 Native profiles and custom agents apply model choices; skill prose does not
-switch the parent model. `$claude-to-codex` preserves model intent in future migrations.
+switch the parent model. `$claude-to-codex` and `$codex-to-kimi` preserve model
+intent in cross-harness migrations.
 
 Tasks needing file inspection, tools, edits or external research automatically
 delegate by workload across code, research, documentation, debugging, review,
@@ -53,6 +60,35 @@ owned by the user or other sessions still requires explicit instructions. Its
 upstream pin is in `claude-skills/README.md`.
 The Codex tools-audit scanner reads Codex JSONL sessions and prints inventory
 and tool counts without conversation content or credentials.
+
+## Tracked skills inventory
+
+| Skill | Focus |
+|-------|-------|
+| `beads` | Upstream Dolt-powered `bd` issue tracker workflow (vendored below) |
+| `check-agents` | Global and project `AGENTS.md` / instruction scope verification |
+| `claude-to-codex` | Add or refresh a Codex companion alongside existing Claude Code config |
+| `codex-to-kimi` | Add or refresh a Kimi Code companion alongside existing Codex config |
+| `commit-task` | Commit repository changes for a `bd` issue (commit-only) |
+| `create` | Create or record a single `bd` issue |
+| `docs-commit` | Update affected documentation and commit |
+| `factory-audit` | Read-only Workday Herdr Agent Factory pipeline, telemetry, and Jev audit |
+| `find-skills` | Discover and install skills from the open ecosystem via `npx skills` |
+| `herdr` | Inspect or control Herdr panes, tabs, workspaces, and pane-based agents |
+| `honcho-save` | Save verified durable findings to Honcho with confirmed readback |
+| `kube-bump-and-deploy` | Bump and deploy Helm charts or container image pins in `kube-lvl47` |
+| `kube-onboard-app` | Onboard a new application across `ci-images`, Harbor, `kube-lvl47`, and DNS |
+| `merge` | Local squash-merge into the default branch and push |
+| `pr` | Feature-branch-only push and PR preparation |
+| `repo-init` | Initialize a Git + Forgejo repository with 4-point `bd` sync and CI conventions |
+| `reverse-engineer-anything` | Reverse engineer packaged/binary/Electron/browser targets or AgentEnv bundles |
+| `scan-security` | Repository security scan / review (remediation and filing require authorization) |
+| `search` | Web-backed research via Perplexity (`plan`, `ecosystem`, `security` modes) |
+| `shell-history` | Query actual fleet/local command execution via the atuin MCP server |
+| `tools-audit` | Read-only audit of installed Codex skills, agents, MCP servers, plugins, hooks |
+| `triage` | Read-only Forgejo branch, PR, issue, and CI triage |
+| `typesafe-ai` | Build, review, or debug TypeSafe (`Jev`) typed-question integrations |
+| `work` | Implement, investigate, or fix a specific `bd` issue |
 
 ## Beads
 

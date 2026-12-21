@@ -23,10 +23,21 @@ Written here rather than vendored, so there is no upstream to pin.
 | `work`, `create`, `commit-task` | bd (beads) issue workflow: start, file, commit-and-close. | 2026-09-03 |
 | `pr`, `merge`, `docs-commit` | Solo-owner git flow: prepare a feature branch, squash-merge to the default branch, update docs before committing. | 2026-09-03 |
 | `search` | Perplexity-backed research; `plan`, `security` and `ecosystem` modes, each with a fixed output shape. | 2026-09-03 |
-| `triage`, `scan-security`, `check-agents` | Read-only Forgejo triage, Semgrep scan filed to bd, instruction-file canary check. | 2026-09-03 |
+| `triage`, `scan-security`, `check-agents`, `tools-audit` | Read-only Forgejo triage, Semgrep scan filed to bd, instruction-file canary check, Claude Code setup/transcript audit. | 2026-09-03 |
 
 `renovate-triage` stays outside this repo on purpose: it names hosts and
 internal paths.
+
+## Shared symlinked skills
+
+Symlinked into `codex-skills/.agents/skills/` so Claude Code, Codex, and AGY share one reviewed copy:
+
+| Skill | Purpose | Source |
+|-------|---------|--------|
+| `beads` | Dolt-powered `bd` issue tracker workflow, dependencies, and compaction recovery. | `codex-skills/.agents/skills/beads` |
+| `factory-audit` | Read-only Workday Herdr Agent Factory pipeline, telemetry, and Jev audit. | `codex-skills/.agents/skills/factory-audit` |
+| `kube-onboard-app` | Onboard a new application across `ci-images`, Harbor, `kube-lvl47`, and Ansible DNS. | `codex-skills/.agents/skills/kube-onboard-app` |
+| `repo-init` | Initialize a Git + Forgejo repository with 4-point `bd` sync and CI conventions. | `codex-skills/.agents/skills/repo-init` |
 
 ## Agents
 

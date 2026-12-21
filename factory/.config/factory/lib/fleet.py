@@ -33,6 +33,7 @@ from .beads import (
 )
 from .herdr_backends import HerdrError, run_cli
 from .ledger import (
+    AgentTaskRecord,
     AlertRecord,
     EventRecord,
     FactoryLedger,
@@ -43,6 +44,7 @@ from .ledger import (
     SkillEvaluationRecord,
     SkillObservationRecord,
     TokenUsageRecord,
+    compute_agent_task_stats,
 )
 from .progress import ProgressSnapshot, resolve_lane_progress
 from .wiki_hub import encode_delta_b64
@@ -206,6 +208,7 @@ class RemoteHostSnapshot:
     max_lanes: int | None = None
     max_held_lanes: int | None = None
     token_usage: list[TokenUsageRecord] = field(default_factory=list)
+    agent_tasks: list[AgentTaskRecord] = field(default_factory=list)
     skill_observations: list[SkillObservationRecord] = field(default_factory=list)
     skill_attempt_totals: list[SkillAttemptTotalRecord] = field(default_factory=list)
     skill_evaluations: list[SkillEvaluationRecord] = field(default_factory=list)
@@ -246,6 +249,7 @@ class RemoteHostSnapshot:
             "pending_ceo_packets": len(self.pending_ceo_packets),
             "watch_running": self.watch_running,
             "tokens_total": tokens_total,
+            "agent_tasks_total": len(self.agent_tasks),
             "ts": self.ts,
         }
 
@@ -813,6 +817,30 @@ def _token_usage_from_dict(raw: Mapping[str, Any], *, machine: str) -> TokenUsag
     )
 
 
+def _agent_task_from_dict(raw: Mapping[str, Any], *, machine: str) -> AgentTaskRecord:
+    raw_lane = str(raw.get("lane_id") or "")
+    q_lane = qualify_machine_key(machine, raw_lane) if raw_lane else ""
+    raw_pane = raw.get("pane_id")
+    q_pane = qualify_machine_key(machine, str(raw_pane)) if raw_pane else None
+    raw_meta = raw.get("meta")
+    return AgentTaskRecord(
+        id=int(raw.get("id") or 0),
+        lane_id=q_lane,
+        role=str(raw.get("role") or "unknown"),
+        stage=str(raw.get("stage") or ""),
+        action=str(raw.get("action") or ""),
+        attempt=int(raw.get("attempt") or 1),
+        model=str(raw.get("model") or "unknown"),
+        pane_id=q_pane,
+        status=str(raw.get("status") or "completed"),
+        outcome=str(raw["outcome"]) if raw.get("outcome") is not None else None,
+        started_at=float(raw.get("started_at") or 0.0),
+        ended_at=_opt_float(raw.get("ended_at")),
+        meta=dict(raw_meta) if isinstance(raw_meta, Mapping) else {},
+        machine=str(raw.get("machine") or machine),
+    )
+
+
 def _opt_int(raw: Any) -> int | None:
     return int(raw) if raw is not None else None
 
@@ -1009,6 +1037,7 @@ def build_local_snapshot(
     include_labeled: bool = True,
     include_tokens: bool = True,
     include_skills: bool = True,
+    include_agent_tasks: bool | None = None,
     active_only_lanes: bool = False,
     beads_repos: Sequence[Path] | None = None,
     auto_spawn_label: str = "auto-factory",
@@ -1038,6 +1067,8 @@ def build_local_snapshot(
     ]
     wiki_queue = ledger.wiki_queue_summary()
     token_usage = [t.to_dict() for t in ledger.list_token_usage()[-1500:]] if include_tokens else []
+    eff_include_agent_tasks = include_tokens if include_agent_tasks is None else bool(include_agent_tasks)
+    agent_tasks = [t.to_dict() for t in ledger.list_agent_tasks()[-1500:]] if eff_include_agent_tasks else []
     skill_observations = [r.to_dict() for r in ledger.list_skill_observations()[-1500:]] if include_skills else []
     skill_attempt_totals = [r.to_dict() for r in ledger.list_skill_attempt_totals()] if include_skills else []
     skill_evaluations = [r.to_dict() for r in ledger.list_skill_evaluations()] if include_skills else []
@@ -1130,6 +1161,7 @@ def build_local_snapshot(
         "max_lanes": resolve_max_lanes(max_lanes, fleet_config=active_cfg),
         "max_held_lanes": resolve_max_held_lanes(None, fleet_config=active_cfg, max_lanes=resolve_max_lanes(max_lanes, fleet_config=active_cfg)),
         "token_usage": token_usage,
+        "agent_tasks": agent_tasks,
         "skill_observations": skill_observations,
         "skill_attempt_totals": skill_attempt_totals,
         "skill_evaluations": skill_evaluations,
@@ -1165,6 +1197,16 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         for item in (payload.get("token_usage") or [])
         if isinstance(item, Mapping)
     ]
+    raw_agent_tasks = payload.get("agent_tasks")
+    agent_tasks = (
+        [
+            _agent_task_from_dict(item, machine=machine)
+            for item in raw_agent_tasks
+            if isinstance(item, Mapping)
+        ]
+        if isinstance(raw_agent_tasks, Sequence) and not isinstance(raw_agent_tasks, (str, bytes))
+        else []
+    )
     skill_observations = [
         _skill_observation_from_dict(item, machine=machine)
         for item in (payload.get("skill_observations") or [])
@@ -1280,6 +1322,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         max_lanes=_parse_positive_int(payload.get("max_lanes")),
         max_held_lanes=_parse_positive_int(payload.get("max_held_lanes")),
         token_usage=token_usage,
+        agent_tasks=agent_tasks,
         skill_observations=skill_observations,
         skill_attempt_totals=skill_attempt_totals,
         skill_evaluations=skill_evaluations,
@@ -1293,6 +1336,7 @@ _FLEET_CACHE_LOCK = threading.Lock()
 _HEAVY_SNAPSHOT_KEYS: tuple[str, ...] = (
     "beads_snapshot",
     "token_usage",
+    "agent_tasks",
     "skill_observations",
     "skill_attempt_totals",
     "skill_evaluations",
@@ -1353,7 +1397,7 @@ def _merge_fleet_cache_entry(
     for k, v in payload.items():
         if k == "beads_snapshot" and not include_beads:
             continue
-        if k == "token_usage" and not include_tokens:
+        if k in ("token_usage", "agent_tasks") and not include_tokens:
             continue
         if k in ("skill_observations", "skill_attempt_totals", "skill_evaluations") and not include_skills:
             continue
@@ -1428,6 +1472,7 @@ def _cache_entry_satisfies(
         out["beads_snapshot"] = {}
     if not include_tokens:
         out["token_usage"] = []
+        out["agent_tasks"] = []
     if not include_skills:
         out["skill_observations"] = []
         out["skill_attempt_totals"] = []
@@ -1674,6 +1719,22 @@ def _normalize_closed_map(raw_closed: Mapping[str, Any] | None, machine: str = "
             norm_key = raw_key
         out[norm_key] = _fresher_timestamp(out.get(norm_key, ""), str(v or ""))
     return out
+
+
+def merge_fleet_agent_tasks(
+    local_tasks: Sequence[AgentTaskRecord],
+    remote_snapshots: Sequence[RemoteHostSnapshot],
+    *,
+    lane_ids: set[str] | None = None,
+    since: float | None = None,
+) -> dict[str, Any]:
+    """Merge local and remote worker `agent_tasks` into unified stats schema."""
+    combined: list[AgentTaskRecord] = list(local_tasks)
+    for snap in remote_snapshots:
+        if not snap.ok:
+            continue
+        combined.extend(getattr(snap, "agent_tasks", ()) or ())
+    return compute_agent_task_stats(combined, lane_ids=lane_ids, since=since)
 
 
 def merge_beads_snapshots(

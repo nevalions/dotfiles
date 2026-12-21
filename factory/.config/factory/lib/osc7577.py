@@ -10,6 +10,61 @@ import sys
 import time
 from typing import Any, Mapping, Sequence
 
+_AGY_BIN_NAMES = frozenset({"agy", "antigravity"})
+_NON_INTERACTIVE_SUBCOMMANDS = frozenset(
+    {
+        "conversations",
+        "acp",
+        "mcp",
+        "plugin",
+        "plugins",
+        "models",
+        "usage",
+        "update",
+        "install",
+        "help",
+        "changelog",
+        "agent",
+        "agents",
+        "agentview",
+        "login",
+        "logout",
+        "server",
+        "remote-control",
+        "mic-serve",
+    }
+)
+_NON_INTERACTIVE_FLAGS = frozenset(
+    {"-p", "--print", "--prompt", "-h", "--help", "-v", "--version", "--hub", "--hub-port"}
+)
+_NON_INTERACTIVE_PREFIXES = ("--prompt=", "--print=", "-p=", "--hub=", "--hub-port=")
+_PRESERVE_VALUE_FLAGS = frozenset(
+    {
+        "--model",
+        "--effort",
+        "--mode",
+        "--settings",
+        "--add-dir",
+        "--agent",
+        "--project",
+        "--log-file",
+        "--input-format",
+        "--output-format",
+        "--json-schema",
+        "--print-timeout",
+        "--remote-control-name",
+    }
+)
+_PRESERVE_BOOL_FLAGS = frozenset(
+    {
+        "--dangerously-skip-permissions",
+        "--disable-slash-commands",
+        "--no-server",
+        "--remote-agent",
+        "--remote-control",
+        "--sandbox",
+    }
+)
 _PRESENCE_LOCK_RE = re.compile(r"/presence/([^/]+)\.lock$")
 _CONV_DB_RE = re.compile(r"/conversations/([^/]+)\.db$")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$")
@@ -23,6 +78,14 @@ _FIXED_EFFORT_MODELS = frozenset({"gemini-pro-orchestrator", "gemini-pro-orchest
 
 def _sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _mac_hex(body: str, token: str) -> str:
+    """MAC framing: sha256(f'{body}:{token}') to stay protocol-compatible with
+
+    agy/osc7577.py and herdr-core.
+    """
+    return _sha256_hex(f"{body}:{token}")
 
 
 def is_valid_agy_session_id(session_id: str | None) -> bool:
@@ -52,7 +115,7 @@ def build_osc7577_report(
         encoded_cwd = base64.b64encode(cwd.encode("utf-8")).decode("ascii")
         parts.append(f"cwd={encoded_cwd}")
     body = ":".join(parts)
-    mac = _sha256_hex(f"{body}:{token}")
+    mac = _mac_hex(body, token)
     return f"\x1b]7577;{body}:mac={mac}\x1b\\"
 
 
@@ -69,7 +132,7 @@ def build_osc7577_clear(
         raise ValueError("token must be non-empty")
     ts = int(time.time()) if timestamp is None else int(timestamp)
     body = f"pid={int(pid)}:time={ts}:clear"
-    mac = _sha256_hex(f"{body}:{token}")
+    mac = _mac_hex(body, token)
     return f"\x1b]7577;{body}:mac={mac}\x1b\\"
 
 
@@ -125,7 +188,8 @@ def clear_self_resume(
         return False
 
 
-def _extract_session_from_cmdline(cmdline: Sequence[str]) -> str | None:
+def extract_session_id_from_cmdline(cmdline: Sequence[str]) -> str | None:
+    """Extract a conversation/session ID from an agy argv list."""
     args = list(cmdline[1:]) if len(cmdline) > 1 else []
     idx = 0
     while idx < len(args):
@@ -145,6 +209,9 @@ def _extract_session_from_cmdline(cmdline: Sequence[str]) -> str | None:
                 break
         idx += 1
     return None
+
+
+_extract_session_from_cmdline = extract_session_id_from_cmdline
 
 
 def discover_agy_session_for_pid(pid: int, *, proc_root: Path = Path("/proc")) -> str | None:
@@ -228,22 +295,20 @@ def _extract_model_from_args(args: Sequence[str]) -> str | None:
     return selected
 
 
-def build_agy_resume_args(
-    base_args: Sequence[str],
-    session_id: str | None,
+def _filter_agy_resume_args(
+    args: Sequence[str],
     *,
-    agy_home: Path | None = None,
-) -> list[str]:
-    """Strip stale resume flags from base_args and append --resume <id> if valid and present."""
-    cleaned: list[str] = []
-    args = list(base_args)
-    resuming = is_valid_agy_session_id(session_id) and agy_conversation_exists(str(session_id), agy_home=agy_home)
+    resuming: bool,
+    reject_non_interactive_subcommands: bool = False,
+) -> list[str] | None:
     strip_redundant_effort = _model_embeds_effort(_extract_model_from_args(args))
+    filtered: list[str] = []
     idx = 0
+    saw_positional = False
     while idx < len(args):
         arg = str(args[idx])
         if arg == "--":
-            cleaned.extend(str(item) for item in args[idx:])
+            filtered.extend(str(item) for item in args[idx:])
             break
         if arg in _STRIP_BOOL_FLAGS or any(arg.startswith(f"{flag}=") for flag in _STRIP_BOOL_FLAGS):
             idx += 1
@@ -272,9 +337,67 @@ def build_agy_resume_args(
         if strip_redundant_effort and arg.startswith("--effort="):
             idx += 1
             continue
-        cleaned.append(arg)
+        if reject_non_interactive_subcommands and arg in _PRESERVE_VALUE_FLAGS:
+            filtered.append(arg)
+            if idx + 1 < len(args):
+                filtered.append(str(args[idx + 1]))
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if reject_non_interactive_subcommands and not saw_positional and not arg.startswith("-"):
+            saw_positional = True
+            if arg in _NON_INTERACTIVE_SUBCOMMANDS:
+                return None
+        filtered.append(arg)
         idx += 1
+    return filtered
 
+
+def sanitize_agy_resume_argv(cmdline: Sequence[str], session_id: str | None) -> list[str]:
+    """Return a clean interactive agy resume argv list, or [] for non-interactive invocations."""
+    if not cmdline:
+        return []
+    exe = str(cmdline[0]).strip()
+    if not exe:
+        return []
+    base = os.path.basename(exe)
+    if base in _AGY_BIN_NAMES:
+        exe = base
+
+    args = [str(item) for item in cmdline[1:]]
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in _NON_INTERACTIVE_FLAGS or arg.startswith(_NON_INTERACTIVE_PREFIXES):
+            return []
+
+    resuming = is_valid_agy_session_id(session_id)
+    filtered = _filter_agy_resume_args(
+        args,
+        resuming=resuming,
+        reject_non_interactive_subcommands=True,
+    )
+    if filtered is None:
+        return []
+
+    result = [exe, *filtered]
+    if resuming:
+        result.extend(["--resume", str(session_id).strip()])
+    return result
+
+
+def build_agy_resume_args(
+    base_args: Sequence[str],
+    session_id: str | None,
+    *,
+    agy_home: Path | None = None,
+) -> list[str]:
+    """Strip stale resume flags from base_args and append --resume <id> if valid and present."""
+    args = [str(item) for item in base_args]
+    resuming = is_valid_agy_session_id(session_id) and agy_conversation_exists(str(session_id), agy_home=agy_home)
+    cleaned = _filter_agy_resume_args(args, resuming=resuming)
+    assert cleaned is not None
     if resuming:
         cleaned.extend(["--resume", str(session_id).strip()])
     return cleaned

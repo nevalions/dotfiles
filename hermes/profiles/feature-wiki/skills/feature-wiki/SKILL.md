@@ -14,7 +14,7 @@ Use repo-scout for initial repository orientation.
 Use this skill for deeper investigation of bounded capabilities.
 
 Default wiki:
- /home/linroot/vault/linroot-wiki-code
+ ~/vault/linroot-wiki-code
 
 Create or improve pages in this existing vault.
 Do not create a separate vault unless requested.

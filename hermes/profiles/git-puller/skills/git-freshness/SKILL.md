@@ -10,7 +10,7 @@ Require an explicit repository path, installed Git, and a verified local git-fre
 
 ## Workflow start
 1. Resolve the requested repository and branch. Do not substitute the current directory if the task specifies another repository.
-2. Run `/home/linroot/.local/bin/git-freshness start --repo /absolute/repository/path` for that repository only when workflow synchronization is authorized. Substitute the verified target path using safe argument quoting. Run once before editing begins, not after every tool call. It may fetch and perform a clean fast-forward. Do not manually bypass a blocking result.
+2. Run `~/.local/bin/git-freshness start --repo /absolute/repository/path` for that repository only when workflow synchronization is authorized. Substitute the verified target path using safe argument quoting. Run once before editing begins, not after every tool call. It may fetch and perform a clean fast-forward. Do not manually bypass a blocking result.
 3. On dirty state, divergence, detached HEAD, absent upstream, or network failure, report the exact blocker. Preserve existing changes. Ask for a decision or route authorized integration to Commiter.
 4. Pass the checked repository, branch, HEAD, result, and remaining limitations to the workflow owner. A previous check does not cover a different repository or branch.
 

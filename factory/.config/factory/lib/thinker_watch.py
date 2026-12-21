@@ -944,13 +944,25 @@ def _stage2_prompt(
     )
 
 
-def _extract_agy_text(stdout: str) -> tuple[str, str]:
+def _parse_agy_output(stdout: str) -> dict[str, Any]:
     parsed = parse_agy_stream_json(stdout.splitlines(), {})
     text = str(parsed.get("assistant_text") or "").strip() or stdout.strip()
     model = str(parsed.get("model") or "").strip()
     if model == "unknown":
         model = ""
-    return text, model
+    usage = parsed.get("usage")
+    return {
+        "text": text,
+        "model": model,
+        "usage": dict(usage) if isinstance(usage, Mapping) else None,
+        "api_calls": int(parsed.get("api_calls") or 0),
+        "conversation_id": str(parsed.get("conversation_id") or "").strip(),
+    }
+
+
+def _extract_agy_text(stdout: str) -> tuple[str, str]:
+    parsed = _parse_agy_output(stdout)
+    return str(parsed["text"]), str(parsed["model"])
 
 
 class ThinkerWatcher:
@@ -1036,6 +1048,51 @@ class ThinkerWatcher:
             env_path=self._env_path,
         )
 
+    def _record_agy_token_usage(
+        self,
+        *,
+        scope: str,
+        role: str,
+        model: str,
+        thought_id: str,
+        parsed_stream: Mapping[str, Any],
+    ) -> None:
+        if self.ledger is None or getattr(self.ledger, "read_only", False):
+            return
+        usage = parsed_stream.get("usage")
+        if not isinstance(usage, Mapping) or not usage:
+            return
+        input_tokens = int(usage.get("input_tokens") or 0)
+        cache_read_tokens = int(usage.get("cache_read_tokens") or 0)
+        cache_write_tokens = int(usage.get("cache_write_tokens") or 0)
+        output_tokens = int(usage.get("output_tokens") or 0)
+        reasoning_tokens = int(usage.get("reasoning_tokens") or 0)
+        if not (input_tokens or cache_read_tokens or cache_write_tokens or output_tokens or reasoning_tokens):
+            return
+        conv_id = str(parsed_stream.get("conversation_id") or "").strip()
+        session_id = conv_id or f"{role}:{thought_id or 'unknown'}"
+        api_calls = max(1, int(parsed_stream.get("api_calls") or 1))
+        try:
+            self.ledger.record_token_usage(
+                lane_id="",
+                scope=scope,
+                runtime="agy",
+                role=role,
+                model=model or "unknown",
+                session_id=session_id,
+                status="observed",
+                input_tokens=input_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                output_tokens=output_tokens,
+                reasoning_tokens=reasoning_tokens,
+                api_calls=api_calls,
+                cost_usd=None,
+                source="agy_stream_json",
+            )
+        except Exception:
+            return
+
     def _run_stage1_organizer(self, thought: Mapping[str, Any], cfg: ThinkerWatchConfig) -> tuple[dict[str, Any] | None, str]:
         system_prompt, user_prompt = _stage1_prompts(thought)
         errors: list[str] = []
@@ -1070,10 +1127,19 @@ class ThinkerWatcher:
             settings_json=_build_stage1_settings(),
             timeout_s=cfg.stage1_timeout_s,
         )
+        parsed_stream = _parse_agy_output(stdout) if stdout.strip() else {"text": "", "model": "", "usage": None, "api_calls": 0, "conversation_id": ""}
+        resp_model = str(parsed_stream["model"])
+        self._record_agy_token_usage(
+            scope="stage1_organize",
+            role="thinker_stage1",
+            model=resp_model or cfg.stage1_agy_model,
+            thought_id=str(thought.get("id") or "").strip(),
+            parsed_stream=parsed_stream,
+        )
         if rc != 0:
             errors.append(f"agy_rc_{rc}:{stderr.strip()[:240]}")
             return None, "; ".join(errors)
-        text, resp_model = _extract_agy_text(stdout)
+        text = str(parsed_stream["text"])
         parsed = _extract_json_object(text)
         if parsed is None:
             errors.append("agy_invalid_json")
@@ -1291,6 +1357,15 @@ class ThinkerWatcher:
             timeout_s=cfg.stage2_timeout_s,
             cwd=resolved_repo_path,
         )
+        parsed_stream = _parse_agy_output(stdout) if stdout.strip() else {"text": "", "model": "", "usage": None, "api_calls": 0, "conversation_id": ""}
+        resp_model = str(parsed_stream["model"])
+        self._record_agy_token_usage(
+            scope="stage2_analyze",
+            role="thinker_stage2",
+            model=resp_model or model_tier,
+            thought_id=thought_id,
+            parsed_stream=parsed_stream,
+        )
         if rc != 0:
             err = f"agy_rc_{rc}:{stderr.strip()[:400]}"
             client.report_fail(
@@ -1310,7 +1385,7 @@ class ThinkerWatcher:
             )
             return {"thought_id": thought_id, "ok": False, "error": err}
 
-        text, resp_model = _extract_agy_text(stdout)
+        text = str(parsed_stream["text"])
         parsed = _extract_json_object(text)
         stage2 = _coerce_stage2(parsed, model_used=resp_model or model_tier) if parsed is not None else None
         if stage2 is None:

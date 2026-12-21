@@ -79,21 +79,25 @@ class _FakeFlashRouter:
         return self.result
 
 
-def _agy_stream(payload: dict, *, model: str = "gemini-helium-xhigh") -> str:
+def _agy_stream(
+    payload: dict,
+    *,
+    model: str = "gemini-helium-xhigh",
+    conversation_id: str = "conv-1",
+    usage: dict | None = None,
+) -> str:
+    step_update: dict[str, object] = {
+        "step_type": "agent_response",
+        "state": "DONE",
+        "text_delta": json.dumps(payload, ensure_ascii=False),
+    }
+    if usage is not None:
+        step_update["usage"] = dict(usage)
     return (
         "\n".join(
             [
-                json.dumps({"event": "init", "conversation_id": "conv-1", "init": {"model": model}}),
-                json.dumps(
-                    {
-                        "event": "step_update",
-                        "step_update": {
-                            "step_type": "agent_response",
-                            "state": "DONE",
-                            "text_delta": json.dumps(payload, ensure_ascii=False),
-                        },
-                    }
-                ),
+                json.dumps({"event": "init", "conversation_id": conversation_id, "init": {"model": model}}),
+                json.dumps({"event": "step_update", "step_update": step_update}),
                 json.dumps(
                     {
                         "event": "result",
@@ -1041,6 +1045,139 @@ class TestThinkerStagesAndDedupe(unittest.TestCase):
             item = ledger.get_thinker_watch_item(f"thought:s2f-{mode}")
             assert item is not None
             self.assertEqual(item.status, "failed")
+
+    def test_stage1_fallback_and_stage2_persist_agy_token_usage(self) -> None:
+        ledger = FactoryLedger(db_path=self.root / "tokens.db")
+        s1_json = {
+            "title": "Fallback usage",
+            "clean_markdown": "Clean fallback body.",
+            "summary": "Fallback summary",
+            "language": "en",
+            "extracted_points": [],
+            "spoiled_words_fixed": [],
+            "tags": ["telemetry"],
+        }
+        s2_json = {
+            "verdict_type": "organized_insight",
+            "summary": "Stage 2 insight",
+            "analysis_markdown": "## Insight\nLooks good.",
+            "existing_matches": [],
+        }
+
+        def agy_runner(prompt, *, model, settings_json, timeout_s, cwd=None):
+            if "Read-only analysis task" in prompt:
+                return (
+                    0,
+                    _agy_stream(
+                        s2_json,
+                        model=model,
+                        conversation_id="conv-stage2-1",
+                        usage={
+                            "input_tokens": 420,
+                            "cache_read_tokens": 180,
+                            "output_tokens": 95,
+                            "reasoning_tokens": 30,
+                        },
+                    ),
+                    "",
+                )
+            return (
+                0,
+                _agy_stream(
+                    s1_json,
+                    model=model,
+                    conversation_id="conv-stage1-1",
+                    usage={
+                        "input_tokens": 210,
+                        "cache_read_tokens": 40,
+                        "output_tokens": 65,
+                        "reasoning_tokens": 12,
+                    },
+                ),
+                "",
+            )
+
+        thought_s1 = {"id": "t-tok-1", "raw_text": "Note for stage1 fallback", "user_kind_hint": "auto"}
+        bundle_s2 = {
+            "thought": {
+                "id": "t-tok-2",
+                "title": "Analyze me",
+                "clean_markdown": "Clean body for stage2",
+                "stage2_model_tier": MODEL_BRAIN_STANDARD,
+                "resolved_repo": "dotfiles",
+            },
+            "candidates": [],
+        }
+        api, _calls = self._make_api_mock(
+            {"organize_batch": [thought_s1], "analyze_batch": [bundle_s2], "bead_actions": []}
+        )
+        watcher = ThinkerWatcher(
+            ledger,
+            api_client=api,
+            flash_router=_FakeFlashRouter(result=FlashRouteResult(ok=False, error="flash_down")),
+            agy_runner=agy_runner,
+            discover_repos_fn=lambda: [self.repo_a],
+            list_open_beads_fn=lambda _r: ([], None),
+            wiki_dir=self.wiki_dir,
+        )
+        res = watcher.tick(cfg_override=ThinkerWatchConfig(enabled=True, use_flash=True, use_jev=False))
+        self.assertTrue(res["ok"])
+
+        rows = ledger.list_token_usage()
+        by_scope = {r.scope: r for r in rows}
+        self.assertIn("stage1_organize", by_scope)
+        self.assertIn("stage2_analyze", by_scope)
+
+        s1_row = by_scope["stage1_organize"]
+        self.assertEqual(s1_row.runtime, "agy")
+        self.assertEqual(s1_row.role, "thinker_stage1")
+        self.assertEqual(s1_row.model, MODEL_BRAIN_FAST)
+        self.assertEqual(s1_row.session_id, "conv-stage1-1")
+        self.assertEqual(s1_row.status, "observed")
+        self.assertEqual(s1_row.source, "agy_stream_json")
+        self.assertEqual(s1_row.input_tokens, 210)
+        self.assertEqual(s1_row.cache_read_tokens, 40)
+        self.assertEqual(s1_row.output_tokens, 65)
+        self.assertEqual(s1_row.reasoning_tokens, 12)
+        self.assertEqual(s1_row.api_calls, 1)
+
+        s2_row = by_scope["stage2_analyze"]
+        self.assertEqual(s2_row.runtime, "agy")
+        self.assertEqual(s2_row.role, "thinker_stage2")
+        self.assertEqual(s2_row.model, MODEL_BRAIN_STANDARD)
+        self.assertEqual(s2_row.session_id, "conv-stage2-1")
+        self.assertEqual(s2_row.status, "observed")
+        self.assertEqual(s2_row.source, "agy_stream_json")
+        self.assertEqual(s2_row.input_tokens, 420)
+        self.assertEqual(s2_row.cache_read_tokens, 180)
+        self.assertEqual(s2_row.output_tokens, 95)
+        self.assertEqual(s2_row.reasoning_tokens, 30)
+        self.assertEqual(s2_row.api_calls, 1)
+
+    def test_agy_token_usage_recording_is_failsafe_for_none_ledger_and_empty_usage(self) -> None:
+        watcher_none = ThinkerWatcher(
+            None,  # type: ignore[arg-type]
+            agy_runner=lambda *a, **kw: (0, _agy_stream({"title": "T", "clean_markdown": "Body"}, usage={"input_tokens": 10, "output_tokens": 5}), ""),
+        )
+        coerced, err = watcher_none._run_stage1_organizer(
+            {"id": "t-none", "raw_text": "hello"},
+            ThinkerWatchConfig(enabled=True, use_flash=False, use_jev=False),
+        )
+        self.assertIsNotNone(coerced)
+        self.assertEqual(err, "")
+
+        ledger = FactoryLedger(db_path=self.root / "empty-usage.db")
+        watcher_empty = ThinkerWatcher(
+            ledger,
+            agy_runner=lambda *a, **kw: (0, _agy_stream({"title": "T", "clean_markdown": "Body"}, usage=None), ""),
+        )
+        coerced2, err2 = watcher_empty._run_stage1_organizer(
+            {"id": "t-empty", "raw_text": "hello"},
+            ThinkerWatchConfig(enabled=True, use_flash=False, use_jev=False),
+        )
+        self.assertIsNotNone(coerced2)
+        self.assertEqual(err2, "")
+        self.assertEqual(ledger.list_token_usage(), [])
 
 
 class TestThinkerStage3BeadActions(unittest.TestCase):

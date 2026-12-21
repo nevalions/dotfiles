@@ -14,12 +14,18 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 OSC_SCRIPT = ROOT / "agy/.gemini/antigravity-cli/osc7577.py"
+FACTORY_OSC_SCRIPT = ROOT / "factory/.config/factory/lib/osc7577.py"
 STATUS_SCRIPT = ROOT / "agy/.gemini/antigravity-cli/statusline.py"
 
 spec = importlib.util.spec_from_file_location("agy_osc7577", OSC_SCRIPT)
 assert spec is not None and spec.loader is not None
 osc7577 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(osc7577)
+
+factory_spec = importlib.util.spec_from_file_location("factory_osc7577", FACTORY_OSC_SCRIPT)
+assert factory_spec is not None and factory_spec.loader is not None
+factory_osc7577 = importlib.util.module_from_spec(factory_spec)
+factory_spec.loader.exec_module(factory_osc7577)
 
 status_spec = importlib.util.spec_from_file_location("agy_statusline_mod", STATUS_SCRIPT)
 assert status_spec is not None and status_spec.loader is not None
@@ -365,6 +371,74 @@ class AgyOsc7577Tests(unittest.TestCase):
         body, mac = inner.rsplit(":mac=", 1)
         self.assertEqual(mac, hashlib.sha256(f"{body}:{token}".encode("utf-8")).hexdigest())
         self.assertNotEqual(mac, hmac.new(token.encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest())
+
+    def test_agy_and_factory_osc7577_parity(self):
+        for attr in (
+            "_AGY_BIN_NAMES",
+            "_NON_INTERACTIVE_SUBCOMMANDS",
+            "_NON_INTERACTIVE_FLAGS",
+            "_NON_INTERACTIVE_PREFIXES",
+            "_PRESERVE_VALUE_FLAGS",
+            "_PRESERVE_BOOL_FLAGS",
+            "_STRIP_BOOL_FLAGS",
+            "_STRIP_VALUE_FLAGS",
+            "_STRIP_PROMPT_VALUE_FLAGS",
+            "_SESSION_FLAGS",
+            "_MODEL_EFFORT_SUFFIXES",
+            "_FIXED_EFFORT_MODELS",
+        ):
+            self.assertEqual(getattr(osc7577, attr), getattr(factory_osc7577, attr), attr)
+
+        self.assertEqual(
+            osc7577.build_osc7577_report(77, ["agy", "--model", "m1"], "tok", cwd="/tmp", timestamp=1700000000),
+            factory_osc7577.build_osc7577_report(77, ["agy", "--model", "m1"], "tok", cwd="/tmp", timestamp=1700000000),
+        )
+        self.assertEqual(
+            osc7577.build_osc7577_clear(77, "tok", timestamp=1700000000),
+            factory_osc7577.build_osc7577_clear(77, "tok", timestamp=1700000000),
+        )
+        self.assertEqual(
+            osc7577.extract_session_id_from_cmdline(["agy", "--conversation=sess-42"]),
+            factory_osc7577.extract_session_id_from_cmdline(["agy", "--conversation=sess-42"]),
+        )
+
+        sanitize_cases = [
+            (["agy", "--model", "gemini-4-neon-high", "--effort", "high", "--agent", "reviewer", "--no-server"], "sess-2"),
+            (["agy", "--model", "gemini-4-neon-high", "--agent=reviewer", "--sandbox"], "sess-2"),
+            (["agy", "--model", "gemini-4-neon", "--agent=reviewer", "--agent", "backup"], None),
+            (["agy", "--agent", "--no-server", "--", "--hub", "--hub-port", "4400"], "sess-5"),
+            (["agy", "--hub"], "sess-1"),
+            (["agy", "--hub=1", "--model", "m1"], "sess-1"),
+            (["agy", "--hub-port", "4400"], "sess-1"),
+            (["agy", "--hub-port=4400"], "sess-1"),
+            (["agy", "--project", "help", "--agent", "models"], None),
+            (["agy", "--project", "help", "--agent", "models"], "sess-2"),
+        ]
+        for cmdline, sid in sanitize_cases:
+            self.assertEqual(
+                osc7577.sanitize_agy_resume_argv(cmdline, sid),
+                factory_osc7577.sanitize_agy_resume_argv(cmdline, sid),
+                (cmdline, sid),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_home = Path(tmp) / "agy_home"
+            (agy_home / "conversations").mkdir(parents=True)
+            (agy_home / "conversations" / "sess-valid-1.db").write_text("", encoding="utf-8")
+
+            resume_arg_cases = [
+                (["--model", "m1", "--hub", "--hub-port", "4400", "--agent", "reviewer", "--no-server"], "sess-valid-1"),
+                (["--model", "m1", "--hub=true", "--hub-port=4400", "--agent=reviewer", "--sandbox"], "sess-valid-1"),
+                (["--model", "m1", "--agent", "reviewer", "--agent=extra", "--settings", "{}"], "sess-missing"),
+                (["--agent", "--no-server", "--", "--hub", "--agent", "literal"], "sess-valid-1"),
+                (["--model", "gemini-4-hydrogen-high", "--effort", "high", "--add-dir", "/tmp/d"], None),
+            ]
+            for base_args, sid in resume_arg_cases:
+                self.assertEqual(
+                    osc7577.build_agy_resume_args(base_args, sid, agy_home=agy_home),
+                    factory_osc7577.build_agy_resume_args(base_args, sid, agy_home=agy_home),
+                    (base_args, sid),
+                )
 
 
 class AgyOsc7577StateDirTests(unittest.TestCase):

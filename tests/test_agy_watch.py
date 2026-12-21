@@ -198,6 +198,17 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
         self.assertEqual(legacy_snap.agy_version, "")
 
     def test_run_agy_smoke_ok_warn_fail_and_skip_network(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-smoke-iso-cfg-") as iso_td, mock.patch.dict(
+            os.environ,
+            {
+                "FACTORY_PROACTIVE_CONFIG": str(Path(iso_td) / "proactive.json"),
+                "FACTORY_THINKER_WATCH_CONFIG": str(Path(iso_td) / "thinker-watch.json"),
+                "FACTORY_EXPERIMENTS_CONFIG": str(Path(iso_td) / "experiments.json"),
+            },
+        ):
+            self._run_agy_smoke_ok_warn_fail_and_skip_network_impl()
+
+    def _run_agy_smoke_ok_warn_fail_and_skip_network_impl(self) -> None:
         ok_res = aw_mod.run_agy_smoke(
             host_name="archlinux",
             dotfiles_repo=REPO_ROOT,
@@ -260,6 +271,142 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
         )
         self.assertEqual(offline["status"], "ok")
         self.assertEqual(offline["checks"]["models"]["status"], "skipped")
+
+    def test_required_factory_models_reads_live_configs_with_safe_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-live-models-") as td:
+            root = Path(td)
+            proactive_path = root / "proactive.json"
+            thinker_path = root / "thinker-watch.json"
+            exp_path = root / "experiments.json"
+
+            proactive_path.write_text(json.dumps({"model": "gemini-live-proactive"}), encoding="utf-8")
+            thinker_path.write_text(json.dumps({"stage1_agy_model": "gemini-live-thinker"}), encoding="utf-8")
+            exp_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "experiments": [
+                            {
+                                "id": "exp-active",
+                                "dimension": "builder_model",
+                                "enabled": True,
+                                "variants": [
+                                    {"name": "ctrl", "weight": 1, "value": "gemini-exp-ctrl"},
+                                    {"name": "treat", "weight": 1, "value": "gemini-exp-treat"},
+                                ],
+                            },
+                            {
+                                "id": "exp-disabled",
+                                "dimension": "builder_model",
+                                "enabled": False,
+                                "variants": [
+                                    {"name": "off", "weight": 1, "value": "gemini-exp-disabled"},
+                                ],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "FACTORY_PROACTIVE_CONFIG": str(proactive_path),
+                    "FACTORY_THINKER_WATCH_CONFIG": str(thinker_path),
+                    "FACTORY_EXPERIMENTS_CONFIG": str(exp_path),
+                },
+            ):
+                models = aw_mod.required_factory_models()
+            self.assertIn("gemini-live-proactive", models)
+            self.assertIn("gemini-live-thinker", models)
+            self.assertIn("gemini-exp-ctrl", models)
+            self.assertIn("gemini-exp-treat", models)
+            self.assertNotIn("gemini-exp-disabled", models)
+
+            proactive_path.write_text("{not-json", encoding="utf-8")
+            thinker_path.write_text("{not-json", encoding="utf-8")
+            exp_path.write_text(json.dumps({"schema_version": 99, "experiments": "bad"}), encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "FACTORY_PROACTIVE_CONFIG": str(proactive_path),
+                    "FACTORY_THINKER_WATCH_CONFIG": str(thinker_path),
+                    "FACTORY_EXPERIMENTS_CONFIG": str(exp_path),
+                },
+            ):
+                fallback_models = aw_mod.required_factory_models()
+            self.assertIn(aw_mod.ProactiveConfig().model, fallback_models)
+            self.assertIn(aw_mod.ThinkerWatchConfig().stage1_agy_model, fallback_models)
+            self.assertIn(aw_mod.MODEL_CEO, fallback_models)
+
+            xdg_dir = root / "xdg"
+            factory_dir = xdg_dir / "factory"
+            factory_dir.mkdir(parents=True)
+            (factory_dir / "proactive.json").write_text(json.dumps({"model": "gemini-xdg-proactive"}), encoding="utf-8")
+            (factory_dir / "thinker-watch.json").write_text(
+                json.dumps({"stage1_agy_model": "gemini-xdg-thinker"}), encoding="utf-8"
+            )
+            (factory_dir / "experiments.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "experiments": [
+                            {
+                                "id": "exp-xdg",
+                                "dimension": "builder_model",
+                                "enabled": True,
+                                "variants": [{"name": "v1", "weight": 1, "value": "gemini-xdg-exp"}],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("FACTORY_PROACTIVE_CONFIG", "FACTORY_THINKER_WATCH_CONFIG", "FACTORY_EXPERIMENTS_CONFIG")
+            }
+            clean_env["XDG_CONFIG_HOME"] = str(xdg_dir)
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                xdg_models = aw_mod.required_factory_models()
+            self.assertIn("gemini-xdg-proactive", xdg_models)
+            self.assertIn("gemini-xdg-thinker", xdg_models)
+            self.assertIn("gemini-xdg-exp", xdg_models)
+
+    def test_fallback_osc7577_flags_covers_required_bool_and_current_flags(self) -> None:
+        self.assertTrue(aw_mod.REQUIRED_FACTORY_FLAGS.issubset(aw_mod.FALLBACK_OSC7577_FLAGS))
+        self.assertTrue(aw_mod.KNOWN_AGY_BOOL_FLAGS.issubset(aw_mod.FALLBACK_OSC7577_FLAGS))
+        for flag in (
+            "--no-server",
+            "--sandbox",
+            "--settings",
+            "--add-dir",
+            "--disable-slash-commands",
+            "--dangerously-skip-permissions",
+            "--remote-agent",
+            "--remote-control",
+            "--hub",
+            "--hub-port",
+        ):
+            self.assertIn(flag, aw_mod.FALLBACK_OSC7577_FLAGS)
+
+        with tempfile.TemporaryDirectory(prefix="agy-fallback-flags-") as td:
+            missing_repo = Path(td) / "missing-dotfiles"
+            missing_home = Path(td) / "missing-home"
+            with mock.patch.object(Path, "home", return_value=missing_home):
+                known_flags, known_subcmds = aw_mod._load_osc7577_known_sets(missing_repo)
+                smoke_res = aw_mod.run_agy_smoke(
+                    skip_network=True,
+                    host_name="archlinux",
+                    dotfiles_repo=missing_repo,
+                    which_fn=lambda _b: "/usr/local/bin/agy",
+                    run_fn=_make_fake_agy_runner(),
+                )
+            self.assertTrue(aw_mod.FALLBACK_OSC7577_FLAGS.issubset(known_flags))
+            self.assertEqual(known_subcmds, aw_mod.FALLBACK_OSC7577_SUBCOMMANDS)
+            self.assertEqual(smoke_res["checks"]["cli_flags"]["status"], "ok")
+            self.assertEqual(smoke_res["checks"]["cli_flags"]["new_flags"], [])
 
     def test_agy_watcher_version_bump_dedupe_auto_fix_resolve_and_upstream(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agy-watch-test-") as td:

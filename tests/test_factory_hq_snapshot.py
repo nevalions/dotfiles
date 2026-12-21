@@ -28,6 +28,7 @@ from lib.beads import BeadIssue  # noqa: E402
 from lib.fleet import RemoteHostSnapshot  # noqa: E402
 from lib.hq_snapshot import DESCRIPTION_LIMIT, build_hq_snapshot, collect_hq_snapshot  # noqa: E402
 from lib.ledger import (  # noqa: E402
+    AgentTaskRecord,
     AlertRecord,
     EventRecord,
     FactoryLedger,
@@ -1062,6 +1063,136 @@ class HqTuiReadOnlyTests(unittest.TestCase):
         self.assertEqual(snap["decisions"][0]["auto_deploy_reason"], "high_risk_flags:db-migration")
         self.assertIn("Auto-deploy paused: high_risk_flags:db-migration", snap["decisions"][0]["body"])
         self.assertNotIn("Hold: true", snap["decisions"][0]["body"])
+
+    def test_collect_hq_snapshot_merges_remote_agent_tasks_and_initial_model_attribution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "fed-master.db")
+            local_lane = ledger.create_lane(
+                lane_id="local-1",
+                issue_id="local-1",
+                repo_root="/tmp/demo",
+                repo_name="demo",
+                worktree_path="/tmp/wt/local-1",
+                branch="factory/local-1",
+                base_branch="main",
+                base_sha="abc",
+                delivery_mode="deliver",
+                delivery_style="direct_squash",
+                lane_count=2,
+                builder_model="gemini-helium-xhigh",
+                pipeline_meta={"initial_builder_model": "gemini-helium-high"},
+            )
+            ledger.update_lane(
+                local_lane.lane_id,
+                stage="done",
+                status="DONE",
+                first_pass_accept=0,
+                repair_rounds=1,
+                completed_at=local_lane.created_at + 120.0,
+            )
+            t_local = ledger.start_agent_task(
+                lane_id="local-1",
+                role="build",
+                stage="implement",
+                action="implement",
+                model="gemini-helium-high",
+                started_at=NOW - 200.0,
+            )
+            ledger.finish_agent_task(t_local.id, status="completed", outcome="ok", ended_at=NOW - 140.0)
+
+            remote_lane = LaneRecord(
+                **{
+                    **_lane("archlinux:rem-1", stage="done", status="DONE", updated_at=NOW - 30).to_dict(),
+                    "builder_model": "gemini-helium-high",
+                    "first_pass_accept": 1,
+                    "repair_rounds": 0,
+                    "completed_at": NOW - 3500,
+                    "pipeline_meta": {},
+                    "machine": "archlinux",
+                }
+            )
+            remote_snap = RemoteHostSnapshot(
+                machine="archlinux",
+                state="connected",
+                ok=True,
+                role="worker",
+                host_name="archlinux",
+                ts=NOW,
+                lanes=[remote_lane],
+                agent_tasks=[
+                    AgentTaskRecord(
+                        id=10,
+                        lane_id="archlinux:rem-1",
+                        role="build",
+                        stage="implement",
+                        action="implement",
+                        attempt=1,
+                        model="gemini-helium-high",
+                        pane_id="archlinux:p3",
+                        status="completed",
+                        outcome="ok",
+                        started_at=NOW - 100.0,
+                        ended_at=NOW - 60.0,
+                        meta={},
+                        machine="archlinux",
+                    ),
+                    AgentTaskRecord(
+                        id=11,
+                        lane_id="archlinux:rem-1",
+                        role="brain",
+                        stage="review",
+                        action="review",
+                        attempt=1,
+                        model="gemini-4-neon-high",
+                        pane_id="archlinux:p2",
+                        status="completed",
+                        outcome="PASS",
+                        started_at=NOW - 50.0,
+                        ended_at=NOW - 20.0,
+                        meta={},
+                        machine="archlinux",
+                    ),
+                ],
+            )
+            legacy_remote = RemoteHostSnapshot(
+                machine="legacy-node",
+                state="connected",
+                ok=True,
+                role="worker",
+                host_name="legacy-node",
+                ts=NOW,
+            )
+            snap = collect_hq_snapshot(
+                beads_fn=lambda: {"repos_scanned": 0, "repos_with_beads": 0, "repo_paths": [], "status_counts": {}, "errors": {}, "issues": []},
+                ledger=ledger,
+                stats_with_fleet_fn=lambda since_ts, ex_lanes, ex_tok: compute_stats(
+                    ledger,
+                    since=since_ts,
+                    include_jev=False,
+                    extra_lanes=ex_lanes,
+                    extra_token_usage=ex_tok,
+                ),
+                fleet_snapshots_fn=lambda: [remote_snap, legacy_remote],
+            )
+        json.dumps(snap)
+        by_model = {r["key"]: r for r in snap["stats"]["model_breakdown"]}
+        self.assertIn("gemini-helium-high", by_model)
+        self.assertNotIn("gemini-helium-xhigh", by_model)
+        row = by_model["gemini-helium-high"]
+        self.assertEqual(row["total_lanes"], 2)
+        self.assertEqual(row["completed_lanes"], 2)
+        self.assertEqual(row["first_pass_rate"], 0.5)
+        self.assertEqual(row["avg_repair_rounds"], 0.5)
+        self.assertEqual(row["upgraded_lanes"], 1)
+        self.assertEqual(row["upgraded_to"], {"gemini-helium-xhigh": 1})
+
+        at = snap["stats"]["agent_tasks"]
+        self.assertEqual(at["total"], 3)
+        self.assertEqual(at["by_status"]["completed"], 3)
+        self.assertEqual(at["by_role_model"]["build:gemini-helium-high"]["total"], 2)
+        self.assertEqual(at["by_role_model"]["build:gemini-helium-high"]["median_duration_seconds"], 50.0)
+        self.assertEqual(at["by_role_model"]["brain:gemini-4-neon-high"]["total"], 1)
+        self.assertEqual(at["by_role_model"]["brain:gemini-4-neon-high"]["median_duration_seconds"], 30.0)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,8 @@ from .beads import (
     EXCLUDED_STATUSES,
     canonical_repo_name,
     choose_authoritative_record,
+    get_fresh_bead_status,
+    has_onboarded_beads,
     is_epic_issue,
     list_labeled_ready_beads,
     normalize_issue_title_key,
@@ -43,6 +45,57 @@ from .ledger import (
 VALID_PROACTIVE_MODES: frozenset[str] = frozenset({"propose", "propose_and_labeled", "auto_spawn"})
 VALID_MASTER_SPAWN_POLICIES: frozenset[str] = frozenset({"never", "when_no_workers", "always"})
 VALID_TRIAGE_VERDICTS: frozenset[str] = frozenset({"stale", "easy_fix", "manual_decision", "work"})
+VALID_UNKNOWN_DESKTOP_HOST_POLICIES: frozenset[str] = frozenset({"allow", "defer"})
+ACTIONABLE_BEAD_STATUSES: frozenset[str] = frozenset({"open", "ready"})
+TERMINAL_BEAD_STATUSES: frozenset[str] = frozenset(
+    {"closed", "tombstone", "done", "cancelled", "canceled", "resolved", "wontfix"}
+)
+DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS: dict[str, float] = {
+    "repo_not_ready": 24.0,
+    "desktop_hardware_required": 1.0,
+    "bead_not_open": 168.0,
+}
+_DESKTOP_HARDWARE_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("pipewire", re.compile(r"\bpipewire\b", re.IGNORECASE)),
+    ("pulseaudio", re.compile(r"\bpulseaudio\b", re.IGNORECASE)),
+    ("wireplumber", re.compile(r"\bwireplumber\b", re.IGNORECASE)),
+    ("wayland", re.compile(r"\bwayland\b", re.IGNORECASE)),
+    ("hyprland", re.compile(r"\bhyprland\b", re.IGNORECASE)),
+    ("sway", re.compile(r"\bsway(?:wm|msg|lock|idle)\b", re.IGNORECASE)),
+    ("waybar", re.compile(r"\bwaybar\b", re.IGNORECASE)),
+    ("x11", re.compile(r"\bx11\b|\bxorg\b|\bxwayland\b", re.IGNORECASE)),
+    ("bluetooth", re.compile(r"\bbluetooth\b|\bbluez\b", re.IGNORECASE)),
+    ("webcam", re.compile(r"\bwebcam\b|\bv4l2\b", re.IGNORECASE)),
+    ("microphone", re.compile(r"\bmicrophone\b", re.IGNORECASE)),
+    (
+        "audio_device",
+        re.compile(r"\baudio[\s_-]+(?:device|input|output|sink|source|capture|playback)\b|\balsa\b", re.IGNORECASE),
+    ),
+    ("gpu", re.compile(r"\bgpu\b|\bvulkan\b|\bvaapi\b|\bopengl\b", re.IGNORECASE)),
+    ("nvidia", re.compile(r"\bnvidia\b|\bcuda\b", re.IGNORECASE)),
+    ("gui", re.compile(r"\bgui\b", re.IGNORECASE)),
+)
+_DESKTOP_HARDWARE_LABELS: dict[str, str] = {
+    "desktop": "desktop",
+    "desktop-only": "desktop",
+    "requires-desktop": "desktop",
+    "hardware": "hardware",
+    "requires-hardware": "hardware",
+    "gui": "gui",
+    "wayland": "wayland",
+    "hyprland": "hyprland",
+    "x11": "x11",
+    "pipewire": "pipewire",
+    "pulseaudio": "pulseaudio",
+    "audio": "audio_device",
+    "requires-audio": "audio_device",
+    "bluetooth": "bluetooth",
+    "webcam": "webcam",
+    "microphone": "microphone",
+    "gpu": "gpu",
+    "requires-gpu": "gpu",
+    "nvidia": "nvidia",
+}
 DEFAULT_TRIAGE_SNOOZE_HOURS: dict[str, float] = {
     "stale": 168.0,
     "easy_fix": 24.0,
@@ -107,6 +160,9 @@ class ProactiveConfig:
     auto_spawn_work_max_priority: int = 2
     max_held_lanes: int | None = None
     flash_fast_path: bool = True
+    preflight_admission: bool = True
+    host_desktop_capabilities: dict[str, bool] = field(default_factory=dict)
+    unknown_desktop_host_policy: str = "allow"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -140,6 +196,9 @@ class ProactiveConfig:
             "auto_spawn_work_max_priority": self.auto_spawn_work_max_priority,
             "max_held_lanes": self.max_held_lanes,
             "flash_fast_path": self.flash_fast_path,
+            "preflight_admission": self.preflight_admission,
+            "host_desktop_capabilities": dict(sorted(self.host_desktop_capabilities.items())),
+            "unknown_desktop_host_policy": self.unknown_desktop_host_policy,
         }
 
 
@@ -158,10 +217,30 @@ class ProactiveCandidate:
     created_at: str = ""
     updated_at: str = ""
     issue_type: str = "task"
+    description: str = ""
 
     def dedupe_key(self) -> str:
         canon_repo = canonical_repo_name(self.repo, self.repo_path, self.machine)
         return f"{canon_repo}:{self.issue_id}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class AdmissionCheckResult:
+    """Deterministic pre-spawn admission preflight result for a single candidate."""
+
+    admitted: bool
+    category: str = ""
+    reasons: tuple[str, ...] = ()
+    detail: str = ""
+    triage_verdict: str = ""
+    snooze_seconds: float = 0.0
+    fresh_status: str = ""
+    hardware_requirements: tuple[str, ...] = ()
+    target_machine: str = ""
+    repo_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -261,6 +340,7 @@ class ProactiveTickPlan:
     host_capable: bool | None = None
     host_block_reasons: tuple[str, ...] = ()
     skipped_incapable: tuple[dict[str, Any], ...] = ()
+    admission_deferred: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -274,6 +354,7 @@ class ProactiveTickPlan:
             "host_capable": self.host_capable,
             "host_block_reasons": list(self.host_block_reasons),
             "skipped_incapable": list(self.skipped_incapable),
+            "admission_deferred": list(self.admission_deferred),
             "spawn_actions": [c.to_dict() for c in self.spawn_actions],
             "proposals": [c.to_dict() for c in self.proposals],
             "release_alerts": list(self.release_alerts),
@@ -312,6 +393,27 @@ def _norm_worker_lane_map(raw: Any) -> dict[str, int]:
             out[name] = max(0, int(v))
         except (TypeError, ValueError):
             continue
+    return dict(sorted(out.items()))
+
+
+def _norm_host_bool_map(raw: Any) -> dict[str, bool]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, bool] = {}
+    for k, v in raw.items():
+        name = str(k or "").strip()
+        if not name:
+            continue
+        if isinstance(v, bool):
+            out[name] = v
+        elif isinstance(v, str):
+            low = v.strip().lower()
+            if low in ("1", "true", "yes", "on", "desktop"):
+                out[name] = True
+            elif low in ("0", "false", "no", "off", "headless"):
+                out[name] = False
+        elif isinstance(v, (int, float)):
+            out[name] = bool(v)
     return dict(sorted(out.items()))
 
 
@@ -477,6 +579,20 @@ def load_proactive_config(
         flash_fast_path = True
     elif env_flash in ("0", "false", "no", "off"):
         flash_fast_path = False
+    preflight_admission = bool(data.get("preflight_admission", True))
+    env_preflight = active_env.get("FACTORY_PROACTIVE_PREFLIGHT_ADMISSION", "").strip().lower()
+    if env_preflight in ("1", "true", "yes", "on"):
+        preflight_admission = True
+    elif env_preflight in ("0", "false", "no", "off"):
+        preflight_admission = False
+    host_desktop_capabilities = _norm_host_bool_map(data.get("host_desktop_capabilities"))
+    raw_unknown_desktop = (
+        active_env.get("FACTORY_PROACTIVE_UNKNOWN_DESKTOP_POLICY", "").strip().lower()
+        or str(data.get("unknown_desktop_host_policy") or "allow").strip().lower()
+    )
+    unknown_desktop_host_policy = (
+        raw_unknown_desktop if raw_unknown_desktop in VALID_UNKNOWN_DESKTOP_HOST_POLICIES else "allow"
+    )
 
     return ProactiveConfig(
         enabled=enabled,
@@ -509,6 +625,9 @@ def load_proactive_config(
         auto_spawn_work_max_priority=auto_spawn_work_max_priority,
         max_held_lanes=max_held_lanes,
         flash_fast_path=flash_fast_path,
+        preflight_admission=preflight_admission,
+        host_desktop_capabilities=host_desktop_capabilities,
+        unknown_desktop_host_policy=unknown_desktop_host_policy,
     )
 
 
@@ -1130,6 +1249,739 @@ def _choose_release_alert(
     return candidate if _rank(candidate) > _rank(existing) else existing
 
 
+def detect_desktop_hardware_requirements(
+    cand_or_title: ProactiveCandidate | str,
+    *,
+    description: str = "",
+    labels: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Detect explicit desktop/hardware requirements from bead title, description, and labels."""
+    if isinstance(cand_or_title, str):
+        title_s = cand_or_title
+        desc_s = description or ""
+        lbls: Sequence[str] = labels
+    else:
+        title_s = str(getattr(cand_or_title, "title", "") or "")
+        desc_s = description or str(getattr(cand_or_title, "description", "") or "")
+        lbls = labels or tuple(getattr(cand_or_title, "labels", ()) or ())
+
+    found: set[str] = set()
+    for raw_label in lbls:
+        norm = str(raw_label or "").strip().lower()
+        if not norm:
+            continue
+        mapped = _DESKTOP_HARDWARE_LABELS.get(norm)
+        if mapped:
+            found.add(mapped)
+            continue
+        for tag, pattern in _DESKTOP_HARDWARE_TEXT_PATTERNS:
+            if pattern.search(norm):
+                found.add(tag)
+
+    haystack = f"{title_s}\n{desc_s}".strip()
+    if haystack:
+        for tag, pattern in _DESKTOP_HARDWARE_TEXT_PATTERNS:
+            if pattern.search(haystack):
+                found.add(tag)
+
+    return tuple(sorted(found))
+
+
+def probe_local_desktop_capability(
+    *,
+    env: Mapping[str, str] | None = None,
+    runtime_dir: Path | None = None,
+    dev_dir: Path | None = None,
+) -> bool:
+    """Return True when the local host exposes live desktop/display/audio hardware signals."""
+    active_env = os.environ if env is None else env
+    if (
+        str(active_env.get("WAYLAND_DISPLAY") or "").strip()
+        or str(active_env.get("DISPLAY") or "").strip()
+        or str(active_env.get("HYPRLAND_INSTANCE_SIGNATURE") or "").strip()
+    ):
+        return True
+    session_type = str(active_env.get("XDG_SESSION_TYPE") or "").strip().lower()
+    if session_type in ("wayland", "x11"):
+        return True
+
+    rt = runtime_dir
+    if rt is None:
+        raw_rt = str(active_env.get("XDG_RUNTIME_DIR") or "").strip()
+        if raw_rt:
+            rt = Path(raw_rt).expanduser()
+        else:
+            try:
+                rt = Path(f"/run/user/{os.getuid()}")
+            except AttributeError:
+                rt = None
+    if rt is not None and rt.is_dir():
+        try:
+            for entry in rt.iterdir():
+                name = entry.name
+                if name.startswith(("wayland-", "pipewire-", "pulse")):
+                    return True
+        except OSError:
+            pass
+
+    d_dir = dev_dir if dev_dir is not None else Path("/dev")
+    if d_dir.is_dir():
+        for marker in ("nvidia0", "nvidiactl"):
+            if (d_dir / marker).exists():
+                return True
+    return False
+
+
+def resolve_host_desktop_capability(
+    machine: str,
+    *,
+    host_desktop_capabilities: Mapping[str, bool] | None = None,
+    cfg: ProactiveConfig | None = None,
+    host_capabilities: HostCapabilities | None = None,
+    local_host_name: str = "",
+) -> bool | None:
+    """Resolve whether `machine` ('' for local) is desktop-capable (True), headless (False), or unspecified (None)."""
+    mach = (machine or "").strip()
+    lookup_maps: list[Mapping[str, bool]] = []
+    if host_desktop_capabilities:
+        lookup_maps.append(host_desktop_capabilities)
+    if cfg is not None and cfg.host_desktop_capabilities:
+        lookup_maps.append(cfg.host_desktop_capabilities)
+
+    keys: list[str] = []
+    if mach:
+        keys.append(mach)
+    else:
+        keys.extend(["", "local"])
+        if local_host_name.strip():
+            keys.append(local_host_name.strip())
+        if host_capabilities is not None and (host_capabilities.host_name or "").strip():
+            hname = host_capabilities.host_name.strip()
+            if hname not in keys:
+                keys.append(hname)
+
+    for mapping in lookup_maps:
+        for key in keys:
+            if key in mapping and mapping[key] is not None:
+                return bool(mapping[key])
+
+    if not mach and host_capabilities is not None:
+        explicit_desktop = getattr(host_capabilities, "desktop_capable", None)
+        if isinstance(explicit_desktop, bool):
+            return explicit_desktop
+        explicit_headless = getattr(host_capabilities, "headless", None)
+        if isinstance(explicit_headless, bool):
+            return not explicit_headless
+
+    return None
+
+
+def _coerce_admission_result(
+    raw: Any,
+    *,
+    category: str,
+    default_reason: str,
+    default_verdict: str,
+    target_machine: str,
+    repo_path: str,
+) -> AdmissionCheckResult:
+    if isinstance(raw, AdmissionCheckResult):
+        return raw
+    if isinstance(raw, RepoCapability):
+        if raw.capable:
+            return AdmissionCheckResult(admitted=True, target_machine=target_machine, repo_path=repo_path)
+        reasons = tuple(raw.reasons or (default_reason,))
+        return AdmissionCheckResult(
+            admitted=False,
+            category=category,
+            reasons=reasons,
+            detail=", ".join(reasons),
+            triage_verdict=default_verdict,
+            snooze_seconds=DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS.get(category, 24.0) * 3600.0,
+            target_machine=target_machine,
+            repo_path=repo_path,
+        )
+    if isinstance(raw, Mapping):
+        admitted = bool(raw.get("admitted", raw.get("capable", raw.get("ready", True))))
+        if admitted:
+            return AdmissionCheckResult(admitted=True, target_machine=target_machine, repo_path=repo_path)
+        raw_reasons = raw.get("reasons")
+        if isinstance(raw_reasons, str):
+            reasons = (raw_reasons.strip(),) if raw_reasons.strip() else (default_reason,)
+        elif isinstance(raw_reasons, Sequence):
+            reasons = tuple(str(r).strip() for r in raw_reasons if str(r or "").strip()) or (default_reason,)
+        else:
+            single = str(raw.get("reason") or "").strip()
+            reasons = (single,) if single else (default_reason,)
+        verdict = str(raw.get("triage_verdict") or default_verdict).strip()
+        snooze_s = float(
+            raw.get("snooze_seconds")
+            if raw.get("snooze_seconds") is not None
+            else DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS.get(category, 24.0) * 3600.0
+        )
+        return AdmissionCheckResult(
+            admitted=False,
+            category=str(raw.get("category") or category),
+            reasons=reasons,
+            detail=str(raw.get("detail") or ", ".join(reasons)),
+            triage_verdict=verdict,
+            snooze_seconds=snooze_s,
+            target_machine=target_machine,
+            repo_path=repo_path,
+        )
+    if bool(raw):
+        return AdmissionCheckResult(admitted=True, target_machine=target_machine, repo_path=repo_path)
+    return AdmissionCheckResult(
+        admitted=False,
+        category=category,
+        reasons=(default_reason,),
+        detail=default_reason,
+        triage_verdict=default_verdict,
+        snooze_seconds=DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS.get(category, 24.0) * 3600.0,
+        target_machine=target_machine,
+        repo_path=repo_path,
+    )
+
+
+def _lookup_repo_catalog_entry(
+    repo_catalog: Mapping[str, Any] | Sequence[str] | set[str] | frozenset[str],
+    *,
+    repo: str,
+    repo_path: str,
+    raw_path: str,
+    machine: str,
+) -> tuple[bool, Any]:
+    canon = canonical_repo_name(repo, repo_path, machine)
+    lookup_keys = [
+        k
+        for k in (
+            f"{machine}/{canon}" if (machine and canon) else "",
+            f"{machine}:{raw_path}" if (machine and raw_path) else "",
+            (repo_path or "").strip(),
+            (raw_path or "").strip(),
+            (repo or "").strip(),
+            canon,
+        )
+        if k
+    ]
+    if isinstance(repo_catalog, Mapping):
+        for key in lookup_keys:
+            if key in repo_catalog:
+                return (True, repo_catalog[key])
+        for raw_k, val in repo_catalog.items():
+            norm_k = canonical_repo_entry(str(raw_k))
+            if norm_k and norm_k == canon:
+                return (True, val)
+        return (False, None)
+    entries = tuple(str(item or "").strip() for item in repo_catalog if str(item or "").strip())
+    if _repo_matches_entries(repo, entries, repo_path=repo_path, machine=machine):
+        return (True, True)
+    return (False, None)
+
+
+def check_repo_readiness(
+    cand: ProactiveCandidate,
+    *,
+    target_machine: str = "",
+    repo_catalog: Mapping[str, Any] | Sequence[str] | set[str] | frozenset[str] | None = None,
+    local_issue_paths: Mapping[tuple[str, str], str] | None = None,
+    worker_issue_paths: Mapping[str, Mapping[tuple[str, str], str]] | None = None,
+    require_beads: bool = True,
+    require_local_exists: bool = True,
+    repo_readiness_fn: Callable[[ProactiveCandidate], AdmissionCheckResult | RepoCapability | Mapping[str, Any] | bool] | None = None,
+) -> AdmissionCheckResult:
+    """Verify the target repo exists in catalog / on target machine and is beads-onboarded."""
+    parsed_machine, raw_path = split_machine_key(cand.repo_path or "")
+    eff_machine = (target_machine or cand.machine or parsed_machine).strip()
+    eff_path = (raw_path or cand.repo_path or "").strip()
+    canon_repo = canonical_repo_name(cand.repo, cand.repo_path, eff_machine)
+    snooze_s = DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS["repo_not_ready"] * 3600.0
+
+    if repo_readiness_fn is not None:
+        return _coerce_admission_result(
+            repo_readiness_fn(cand),
+            category="repo_not_ready",
+            default_reason="repo_not_ready",
+            default_verdict="manual_decision",
+            target_machine=eff_machine,
+            repo_path=eff_path,
+        )
+
+    if not eff_path:
+        return AdmissionCheckResult(
+            admitted=False,
+            category="repo_not_ready",
+            reasons=("missing_repo_path",),
+            detail=f"Candidate {cand.issue_id} has no repository path",
+            triage_verdict="manual_decision",
+            snooze_seconds=snooze_s,
+            target_machine=eff_machine,
+            repo_path=eff_path,
+        )
+
+    if repo_catalog is not None:
+        found, entry = _lookup_repo_catalog_entry(
+            repo_catalog,
+            repo=cand.repo,
+            repo_path=cand.repo_path,
+            raw_path=eff_path,
+            machine=eff_machine,
+        )
+        if not found:
+            return AdmissionCheckResult(
+                admitted=False,
+                category="repo_not_ready",
+                reasons=(f"repo_not_in_catalog:{canon_repo or eff_path}",),
+                detail=f"Repository {canon_repo or eff_path} is not registered in factory repo catalog",
+                triage_verdict="manual_decision",
+                snooze_seconds=snooze_s,
+                target_machine=eff_machine,
+                repo_path=eff_path,
+            )
+        if isinstance(entry, RepoCapability):
+            if not entry.capable or (require_beads and not entry.has_beads):
+                reasons = list(entry.reasons)
+                if require_beads and not entry.has_beads and "repo_missing_beads" not in reasons and "missing_beads" not in reasons:
+                    reasons.append("repo_missing_beads")
+                return AdmissionCheckResult(
+                    admitted=False,
+                    category="repo_not_ready",
+                    reasons=tuple(reasons or ["repo_not_ready"]),
+                    detail=f"Repository {canon_repo} failed catalog readiness: {', '.join(reasons or ['repo_not_ready'])}",
+                    triage_verdict="manual_decision",
+                    snooze_seconds=snooze_s,
+                    target_machine=eff_machine,
+                    repo_path=eff_path,
+                )
+        elif isinstance(entry, Mapping):
+            entry_reasons: list[str] = []
+            if entry.get("exists") is False:
+                entry_reasons.append("repo_not_found")
+            if require_beads and (entry.get("has_beads") is False or entry.get("onboarded") is False):
+                entry_reasons.append("repo_missing_beads")
+            if entry.get("capable") is False or entry.get("ready") is False:
+                raw_r = entry.get("reasons")
+                if isinstance(raw_r, Sequence) and not isinstance(raw_r, str):
+                    entry_reasons.extend(str(r).strip() for r in raw_r if str(r or "").strip())
+                elif not entry_reasons:
+                    entry_reasons.append("repo_not_ready")
+            if entry_reasons:
+                dedup = tuple(dict.fromkeys(entry_reasons))
+                return AdmissionCheckResult(
+                    admitted=False,
+                    category="repo_not_ready",
+                    reasons=dedup,
+                    detail=f"Repository {canon_repo} not ready in catalog: {', '.join(dedup)}",
+                    triage_verdict="manual_decision",
+                    snooze_seconds=snooze_s,
+                    target_machine=eff_machine,
+                    repo_path=eff_path,
+                )
+        elif entry is False:
+            return AdmissionCheckResult(
+                admitted=False,
+                category="repo_not_ready",
+                reasons=(f"repo_unonboarded:{canon_repo or eff_path}",),
+                detail=f"Repository {canon_repo or eff_path} is marked un-onboarded in catalog",
+                triage_verdict="manual_decision",
+                snooze_seconds=snooze_s,
+                target_machine=eff_machine,
+                repo_path=eff_path,
+            )
+
+    if eff_machine:
+        if worker_issue_paths is not None and eff_machine in worker_issue_paths:
+            worker_map = worker_issue_paths.get(eff_machine) or {}
+            if worker_map and (canon_repo, cand.issue_id) not in worker_map:
+                worker_repos = {k[0] for k in worker_map}
+                if canon_repo not in worker_repos:
+                    return AdmissionCheckResult(
+                        admitted=False,
+                        category="repo_not_ready",
+                        reasons=(f"repo_not_on_target_worker:{eff_machine}",),
+                        detail=f"Repository {canon_repo} is not present on target worker {eff_machine}",
+                        triage_verdict="manual_decision",
+                        snooze_seconds=snooze_s,
+                        target_machine=eff_machine,
+                        repo_path=eff_path,
+                    )
+        return AdmissionCheckResult(admitted=True, target_machine=eff_machine, repo_path=eff_path)
+
+    if local_issue_paths is not None and local_issue_paths and repo_catalog is not None:
+        local_repos = {k[0] for k in local_issue_paths}
+        if canon_repo and canon_repo not in local_repos and (canon_repo, cand.issue_id) not in local_issue_paths:
+            pass
+
+    path_obj = Path(eff_path).expanduser()
+    if path_obj.exists():
+        if not path_obj.is_dir():
+            return AdmissionCheckResult(
+                admitted=False,
+                category="repo_not_ready",
+                reasons=("repo_path_not_a_directory",),
+                detail=f"Repository path is not a directory: {path_obj}",
+                triage_verdict="manual_decision",
+                snooze_seconds=snooze_s,
+                target_machine="",
+                repo_path=str(path_obj),
+            )
+        if require_beads and not has_onboarded_beads(path_obj):
+            return AdmissionCheckResult(
+                admitted=False,
+                category="repo_not_ready",
+                reasons=("repo_missing_beads",),
+                detail=f"Repository {canon_repo or path_obj.name} at {path_obj} lacks .beads/ (un-onboarded)",
+                triage_verdict="manual_decision",
+                snooze_seconds=snooze_s,
+                target_machine="",
+                repo_path=str(path_obj),
+            )
+    elif require_local_exists:
+        return AdmissionCheckResult(
+            admitted=False,
+            category="repo_not_ready",
+            reasons=("repo_not_found",),
+            detail=f"Repository path does not exist locally: {path_obj}",
+            triage_verdict="manual_decision",
+            snooze_seconds=snooze_s,
+            target_machine="",
+            repo_path=str(path_obj),
+        )
+
+    return AdmissionCheckResult(admitted=True, target_machine="", repo_path=eff_path)
+
+
+def check_host_hardware_capability(
+    cand: ProactiveCandidate,
+    *,
+    target_machine: str = "",
+    host_desktop_capabilities: Mapping[str, bool] | None = None,
+    cfg: ProactiveConfig | None = None,
+    host_capabilities: HostCapabilities | None = None,
+    local_host_name: str = "",
+    unknown_policy: str | None = None,
+    no_desktop_worker_online: bool = False,
+) -> AdmissionCheckResult:
+    """Verify the target host satisfies explicit desktop/hardware requirements detected in `cand`."""
+    parsed_machine, raw_path = split_machine_key(cand.repo_path or "")
+    eff_machine = (target_machine or cand.machine or parsed_machine).strip()
+    reqs = detect_desktop_hardware_requirements(cand)
+    if not reqs:
+        return AdmissionCheckResult(admitted=True, target_machine=eff_machine, repo_path=raw_path or cand.repo_path)
+
+    desktop_cap = resolve_host_desktop_capability(
+        eff_machine,
+        host_desktop_capabilities=host_desktop_capabilities,
+        cfg=cfg,
+        host_capabilities=host_capabilities,
+        local_host_name=local_host_name,
+    )
+    snooze_s = DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS["desktop_hardware_required"] * 3600.0
+    req_csv = ",".join(reqs)
+
+    if desktop_cap is True:
+        return AdmissionCheckResult(
+            admitted=True,
+            hardware_requirements=reqs,
+            target_machine=eff_machine,
+            repo_path=raw_path or cand.repo_path,
+        )
+
+    if desktop_cap is False:
+        reason_code = (
+            f"no_desktop_capable_host_online:{req_csv}"
+            if no_desktop_worker_online
+            else f"headless_host_missing_hardware:{req_csv}"
+        )
+        host_label = eff_machine or (host_capabilities.host_name if host_capabilities else "") or "local"
+        return AdmissionCheckResult(
+            admitted=False,
+            category="desktop_hardware_required",
+            reasons=(reason_code,),
+            detail=f"Bead {cand.issue_id} requires desktop/hardware ({req_csv}) unavailable on headless host {host_label}",
+            triage_verdict="manual_decision",
+            snooze_seconds=snooze_s,
+            hardware_requirements=reqs,
+            target_machine=eff_machine,
+            repo_path=raw_path or cand.repo_path,
+        )
+
+    eff_policy = (
+        (unknown_policy or (cfg.unknown_desktop_host_policy if cfg is not None else "allow")).strip().lower()
+    )
+    if eff_policy == "defer":
+        return AdmissionCheckResult(
+            admitted=False,
+            category="desktop_hardware_required",
+            reasons=(f"host_desktop_capability_unknown:{req_csv}",),
+            detail=f"Bead {cand.issue_id} requires desktop/hardware ({req_csv}) and target host capability is unspecified",
+            triage_verdict="manual_decision",
+            snooze_seconds=snooze_s,
+            hardware_requirements=reqs,
+            target_machine=eff_machine,
+            repo_path=raw_path or cand.repo_path,
+        )
+
+    return AdmissionCheckResult(
+        admitted=True,
+        hardware_requirements=reqs,
+        target_machine=eff_machine,
+        repo_path=raw_path or cand.repo_path,
+    )
+
+
+def check_fresh_bead_status(
+    cand: ProactiveCandidate,
+    *,
+    target_machine: str = "",
+    bead_status_fn: Callable[[ProactiveCandidate], str | Mapping[str, Any] | tuple[str | None, str | None] | None] | None = None,
+    allow_remote_probe: bool = False,
+    timeout: float = 8.0,
+) -> AdmissionCheckResult:
+    """Verify right before spawn that `cand` is still open/actionable (fail-open on transient `bd` errors)."""
+    parsed_machine, raw_path = split_machine_key(cand.repo_path or "")
+    eff_machine = (target_machine or cand.machine or parsed_machine).strip()
+    eff_path = (raw_path or cand.repo_path or "").strip()
+
+    live_status: str | None = None
+    if bead_status_fn is not None:
+        try:
+            probe = bead_status_fn(cand)
+        except Exception:
+            probe = None
+        if isinstance(probe, str):
+            live_status = probe.strip().lower() or None
+        elif isinstance(probe, tuple) and probe:
+            live_status = str(probe[0] or "").strip().lower() or None
+        elif isinstance(probe, Mapping):
+            raw_st = probe.get("status")
+            if raw_st is None and isinstance(probe.get("bead"), Mapping):
+                raw_st = probe["bead"].get("status")
+            live_status = str(raw_st or "").strip().lower() or None
+    elif not eff_machine:
+        if eff_path:
+            live_status, _err = get_fresh_bead_status(eff_path, cand.issue_id, timeout=timeout)
+    elif allow_remote_probe and eff_path:
+        try:
+            remote_res = run_remote_factory_json(
+                eff_machine,
+                ["bead", "inspect", "--repo", eff_path, cand.issue_id, "--commits", "1"],
+                timeout_s=timeout,
+            )
+            if isinstance(remote_res, Mapping):
+                bead_obj = remote_res.get("bead")
+                if isinstance(bead_obj, Mapping):
+                    live_status = str(bead_obj.get("status") or "").strip().lower() or None
+        except Exception:
+            live_status = None
+
+    if not live_status:
+        return AdmissionCheckResult(admitted=True, target_machine=eff_machine, repo_path=eff_path)
+
+    if live_status in ACTIONABLE_BEAD_STATUSES:
+        return AdmissionCheckResult(
+            admitted=True,
+            fresh_status=live_status,
+            target_machine=eff_machine,
+            repo_path=eff_path,
+        )
+
+    if live_status in TERMINAL_BEAD_STATUSES:
+        return AdmissionCheckResult(
+            admitted=False,
+            category="bead_not_open",
+            reasons=(f"bead_already_resolved:{live_status}",),
+            detail=f"Bead {cand.issue_id} is already {live_status} on fresh check",
+            triage_verdict="stale",
+            snooze_seconds=DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS["bead_not_open"] * 3600.0,
+            fresh_status=live_status,
+            target_machine=eff_machine,
+            repo_path=eff_path,
+        )
+
+    return AdmissionCheckResult(
+        admitted=False,
+        category="bead_not_open",
+        reasons=(f"bead_not_actionable:{live_status}",),
+        detail=f"Bead {cand.issue_id} is currently {live_status} (not open/ready)",
+        triage_verdict="",
+        snooze_seconds=0.0,
+        fresh_status=live_status,
+        target_machine=eff_machine,
+        repo_path=eff_path,
+    )
+
+
+def run_pre_spawn_admission_preflight(
+    cand: ProactiveCandidate,
+    *,
+    target_machine: str = "",
+    cfg: ProactiveConfig | None = None,
+    repo_catalog: Mapping[str, Any] | Sequence[str] | set[str] | frozenset[str] | None = None,
+    local_issue_paths: Mapping[tuple[str, str], str] | None = None,
+    worker_issue_paths: Mapping[str, Mapping[tuple[str, str], str]] | None = None,
+    repo_readiness_fn: Callable[[ProactiveCandidate], AdmissionCheckResult | RepoCapability | Mapping[str, Any] | bool] | None = None,
+    host_desktop_capabilities: Mapping[str, bool] | None = None,
+    host_capabilities: HostCapabilities | None = None,
+    bead_status_fn: Callable[[ProactiveCandidate], str | Mapping[str, Any] | tuple[str | None, str | None] | None] | None = None,
+    require_beads: bool = True,
+    require_local_exists: bool = False,
+    allow_remote_probe: bool = False,
+    check_bead_freshness: bool = True,
+    no_desktop_worker_online: bool = False,
+) -> AdmissionCheckResult:
+    """Run deterministic pre-spawn admission checks: repo readiness, host hardware, fresh bead status."""
+    repo_res = check_repo_readiness(
+        cand,
+        target_machine=target_machine,
+        repo_catalog=repo_catalog,
+        local_issue_paths=local_issue_paths,
+        worker_issue_paths=worker_issue_paths,
+        require_beads=require_beads,
+        require_local_exists=require_local_exists,
+        repo_readiness_fn=repo_readiness_fn,
+    )
+    if not repo_res.admitted:
+        return repo_res
+
+    hw_res = check_host_hardware_capability(
+        cand,
+        target_machine=target_machine,
+        host_desktop_capabilities=host_desktop_capabilities,
+        cfg=cfg,
+        host_capabilities=host_capabilities,
+        no_desktop_worker_online=no_desktop_worker_online,
+    )
+    if not hw_res.admitted:
+        return hw_res
+
+    if check_bead_freshness:
+        status_res = check_fresh_bead_status(
+            cand,
+            target_machine=target_machine,
+            bead_status_fn=bead_status_fn,
+            allow_remote_probe=allow_remote_probe,
+        )
+        if not status_res.admitted:
+            return status_res
+        return AdmissionCheckResult(
+            admitted=True,
+            fresh_status=status_res.fresh_status,
+            hardware_requirements=hw_res.hardware_requirements,
+            target_machine=hw_res.target_machine,
+            repo_path=repo_res.repo_path,
+        )
+
+    return AdmissionCheckResult(
+        admitted=True,
+        hardware_requirements=hw_res.hardware_requirements,
+        target_machine=hw_res.target_machine,
+        repo_path=repo_res.repo_path,
+    )
+
+
+def _admission_entry_dict(cand: ProactiveCandidate, res: AdmissionCheckResult, *, target_machine: str = "") -> dict[str, Any]:
+    mach = (target_machine or res.target_machine or cand.machine or "").strip()
+    return {
+        "issue_id": cand.issue_id,
+        "dedupe_key": cand.dedupe_key(),
+        "repo": cand.repo,
+        "repo_path": cand.repo_path,
+        "machine": mach or "local",
+        "bead_updated_at": cand.updated_at,
+        "category": res.category,
+        "reasons": list(res.reasons),
+        "detail": res.detail,
+        "triage_verdict": res.triage_verdict,
+        "snooze_seconds": res.snooze_seconds,
+        "fresh_status": res.fresh_status,
+        "hardware_requirements": list(res.hardware_requirements),
+    }
+
+
+def _record_admission_outcome(
+    ledger: FactoryLedger,
+    entry: Mapping[str, Any],
+    *,
+    event_kind: str,
+    execution_mode: str,
+    now: float,
+) -> None:
+    dkey = str(entry.get("dedupe_key") or "").strip()
+    issue_id = str(entry.get("issue_id") or "").strip()
+    repo = str(entry.get("repo") or "").strip()
+    repo_path = str(entry.get("repo_path") or "").strip()
+    machine = str(entry.get("machine") or "local").strip()
+    category = str(entry.get("category") or "").strip()
+    reasons = [str(r) for r in (entry.get("reasons") or ()) if str(r or "").strip()]
+    detail = str(entry.get("detail") or ", ".join(reasons)).strip()
+    verdict = str(entry.get("triage_verdict") or "").strip()
+    fresh_status = str(entry.get("fresh_status") or "").strip()
+    hw_reqs = [str(r) for r in (entry.get("hardware_requirements") or ()) if str(r or "").strip()]
+    snooze_s = float(entry.get("snooze_seconds") or 0.0)
+    bead_updated_at = str(entry.get("bead_updated_at") or "").strip()
+
+    ledger.record_event(
+        event_kind,
+        {
+            "dedupe_key": dkey,
+            "issue_id": issue_id,
+            "repo": repo,
+            "repo_path": repo_path,
+            "machine": machine,
+            "execution_mode": execution_mode,
+            "category": category,
+            "reasons": reasons,
+            "detail": detail,
+            "triage_verdict": verdict,
+            "fresh_status": fresh_status,
+            "hardware_requirements": hw_reqs,
+        },
+    )
+
+    if dkey and issue_id and verdict in VALID_TRIAGE_VERDICTS:
+        meta: dict[str, Any] = {
+            "auto_admission": True,
+            "admission_category": category,
+            "admission_reasons": reasons,
+        }
+        if fresh_status:
+            meta["fresh_status"] = fresh_status
+        if hw_reqs:
+            meta["hardware_requirements"] = hw_reqs
+        ledger.upsert_proactive_triage(
+            dedupe_key=dkey,
+            issue_id=issue_id,
+            verdict=verdict,
+            repo=repo,
+            machine="" if machine == "local" else machine,
+            reason=detail or ", ".join(reasons),
+            evidence=f"admission:{category}:{','.join(reasons)}",
+            bead_updated_at=bead_updated_at,
+            snooze_until=(now + snooze_s) if snooze_s > 0 else 0.0,
+            meta=meta,
+            now=now,
+        )
+
+    if dkey and category == "bead_not_open" and verdict == "stale":
+        reason_tag = f"bead_{fresh_status or 'resolved'}"
+        ledger.resolve_proactive_proposals(
+            dedupe_key=dkey,
+            status="triaged",
+            verdict="stale",
+            reason=reason_tag,
+            now=now,
+        )
+        ledger.resolve_alerts(
+            dedupe_key=dkey,
+            issue_id=issue_id,
+            repo=repo,
+            exclude_sources=tuple(sorted(_PROTECTED_ALERT_SOURCES)),
+            resolved_by=reason_tag,
+            now=now,
+        )
+
+
 def evaluate_proactive_tick(
     cfg: ProactiveConfig,
     *,
@@ -1149,6 +2001,10 @@ def evaluate_proactive_tick(
     worker_issue_paths: Mapping[str, Mapping[tuple[str, str], str]] | None = None,
     local_max_held_lanes: int | None = None,
     worker_max_held_lanes: Mapping[str, int | None] | None = None,
+    repo_catalog: Mapping[str, Any] | Sequence[str] | set[str] | frozenset[str] | None = None,
+    repo_readiness_fn: Callable[[ProactiveCandidate], AdmissionCheckResult | RepoCapability | Mapping[str, Any] | bool] | None = None,
+    host_desktop_capabilities: Mapping[str, bool] | None = None,
+    require_repo_exists: bool = False,
 ) -> ProactiveTickPlan:
     """Pure policy evaluation selecting bounded auto-spawns and proposals."""
     ref_now = time.time() if now is None else float(now)
@@ -1247,6 +2103,7 @@ def evaluate_proactive_tick(
     recent_proposed_keys: set[str] = set()
     recent_spawned_keys: set[str] = set()
     recent_failed_spawn_keys: set[str] = set()
+    recent_admission_skipped_keys: set[str] = set()
     recent_release_alert_keys: set[str] = set()
     escalated_proposal_keys: set[str] = {
         canonical_dedupe_key(p.dedupe_key, repo=p.repo, issue_id=p.issue_id)
@@ -1270,8 +2127,19 @@ def evaluate_proactive_tick(
             recent_spawned_keys.add(key)
         elif ev.kind == "proactive_spawn_failed":
             recent_failed_spawn_keys.add(key)
+        elif ev.kind == "proactive_admission_skipped":
+            if str(ev.payload.get("category") or "") != "desktop_hardware_required":
+                recent_admission_skipped_keys.add(key)
         elif ev.kind == "proactive_release_alert":
             recent_release_alert_keys.add(key)
+
+    def _host_desktop_cap(mach: str) -> bool | None:
+        return resolve_host_desktop_capability(
+            mach,
+            host_desktop_capabilities=host_desktop_capabilities,
+            cfg=cfg,
+            host_capabilities=host_capabilities,
+        )
 
     prefer_remote = is_master and bool(workers_tuple) and cfg.master_spawn_policy != "always"
     remote_worker_copy: dict[tuple[str, str], ProactiveCandidate] = {}
@@ -1286,8 +2154,20 @@ def evaluate_proactive_tick(
             prev_rc = remote_worker_copy.get(rkey)
             if prev_rc is None:
                 remote_worker_copy[rkey] = raw_cand
-            elif cfg.preferred_worker and mach == cfg.preferred_worker and prev_rc.machine != cfg.preferred_worker:
-                remote_worker_copy[rkey] = raw_cand
+            else:
+                needs_hw = bool(cfg.preflight_admission and detect_desktop_hardware_requirements(raw_cand))
+                if needs_hw:
+                    new_cap = _host_desktop_cap(mach)
+                    old_cap = _host_desktop_cap((prev_rc.machine or "").strip())
+                    new_rank = 2 if new_cap is True else (1 if new_cap is None else 0)
+                    old_rank = 2 if old_cap is True else (1 if old_cap is None else 0)
+                    if new_rank > old_rank:
+                        remote_worker_copy[rkey] = raw_cand
+                        continue
+                    if new_rank < old_rank:
+                        continue
+                if cfg.preferred_worker and mach == cfg.preferred_worker and prev_rc.machine != cfg.preferred_worker:
+                    remote_worker_copy[rkey] = raw_cand
 
     deduped_candidates = dedupe_proactive_candidates(
         candidates,
@@ -1337,6 +2217,8 @@ def evaluate_proactive_tick(
     spawn_actions: list[ProactiveCandidate] = []
     spawned_keys: set[str] = set()
     skipped_incapable: list[dict[str, Any]] = []
+    admission_deferred: list[dict[str, Any]] = []
+    admission_deferred_keys: set[str] = set()
     verified_easy_fix_keys: set[str] = set()
     verified_work_keys: set[str] = set()
     for cand in eligible:
@@ -1438,6 +2320,46 @@ def evaluate_proactive_tick(
                 return False
         return True
 
+    def _worker_list_for_hw(hw_reqs: tuple[str, ...]) -> tuple[str, ...]:
+        if not hw_reqs or not cfg.preflight_admission:
+            return ordered_workers
+        desktop_w: list[str] = []
+        unknown_w: list[str] = []
+        for w in ordered_workers:
+            wcap = _host_desktop_cap(w)
+            if wcap is True:
+                desktop_w.append(w)
+            elif wcap is None and cfg.unknown_desktop_host_policy == "allow":
+                unknown_w.append(w)
+        return tuple(desktop_w + unknown_w)
+
+    def _has_any_desktop_host_available() -> bool:
+        if any(_host_desktop_cap(w) is True for w in ordered_workers):
+            return True
+        if allow_local_spawn and _host_desktop_cap("") is True:
+            return True
+        return False
+
+    def _record_admission_defer(
+        target_cand: ProactiveCandidate,
+        adm_res: AdmissionCheckResult,
+        *,
+        target_machine: str = "",
+        dkey: str = "",
+    ) -> None:
+        entry = _admission_entry_dict(target_cand, adm_res, target_machine=target_machine)
+        admission_deferred.append(entry)
+        skipped_incapable.append(
+            {
+                "issue_id": target_cand.issue_id,
+                "repo": target_cand.repo,
+                "repo_path": target_cand.repo_path,
+                "reasons": list(adm_res.reasons),
+            }
+        )
+        if dkey:
+            admission_deferred_keys.add(dkey)
+
     if effective_slots > 0 and cfg.mode in ("propose_and_labeled", "auto_spawn"):
         spawn_passes = (False, True) if (cfg.auto_spawn_work and verified_work_keys) else (False,)
         for work_pass in spawn_passes:
@@ -1445,7 +2367,13 @@ def evaluate_proactive_tick(
                 if len(spawn_actions) >= effective_slots:
                     break
                 dkey = cand.dedupe_key()
-                if dkey in spawned_keys or dkey in recent_spawned_keys or dkey in recent_failed_spawn_keys:
+                if (
+                    dkey in spawned_keys
+                    or dkey in recent_spawned_keys
+                    or dkey in recent_failed_spawn_keys
+                    or dkey in recent_admission_skipped_keys
+                    or dkey in admission_deferred_keys
+                ):
                     continue
                 cand_is_local = not (cand.machine or "").strip()
                 has_label = cfg.auto_spawn_label in cand.labels
@@ -1458,7 +2386,14 @@ def evaluate_proactive_tick(
                     and _triage_is_current(triage, cand)
                     and (triage.snooze_until <= 0 or ref_now < triage.snooze_until)
                 ):
-                    continue
+                    can_unpark_desktop = (
+                        cfg.preflight_admission
+                        and bool((triage.meta or {}).get("auto_admission"))
+                        and str((triage.meta or {}).get("admission_category") or "") == "desktop_hardware_required"
+                        and _has_any_desktop_host_available()
+                    )
+                    if not can_unpark_desktop:
+                        continue
                 if cfg.mode == "propose_and_labeled":
                     if work_pass:
                         if not is_verified_work:
@@ -1474,13 +2409,16 @@ def evaluate_proactive_tick(
                 if norm_t and (canon_repo, norm_t) in spawned_norm_titles:
                     continue
                 canon_issue_key = (canon_repo, cand.issue_id)
+                hw_reqs = detect_desktop_hardware_requirements(cand) if cfg.preflight_admission else ()
+                eligible_workers = _worker_list_for_hw(hw_reqs)
+                has_online_desktop_worker = any(_host_desktop_cap(w) is True for w in ordered_workers)
 
                 routed_cand = cand
                 routed_local = cand_is_local
 
-                if is_master and cand_is_local and allow_remote_spawn and ordered_workers and worker_issue_map:
+                if is_master and cand_is_local and allow_remote_spawn and eligible_workers and worker_issue_map:
                     if canon_issue_key not in terminal_canon_keys:
-                        for w_mach in ordered_workers:
+                        for w_mach in eligible_workers:
                             if not _worker_has_slot(w_mach, work_pass=work_pass):
                                 continue
                             w_rpath = (worker_issue_map.get(w_mach) or {}).get(canon_issue_key)
@@ -1498,6 +2436,44 @@ def evaluate_proactive_tick(
                             routed_cand = remote_try
                             routed_local = False
                             break
+                elif (
+                    cfg.preflight_admission
+                    and hw_reqs
+                    and not cand_is_local
+                    and _host_desktop_cap((cand.machine or "").strip()) is False
+                ):
+                    rerouted = False
+                    if allow_remote_spawn and eligible_workers and worker_issue_map and canon_issue_key not in terminal_canon_keys:
+                        for w_mach in eligible_workers:
+                            if not _worker_has_slot(w_mach, work_pass=work_pass):
+                                continue
+                            w_rpath = (worker_issue_map.get(w_mach) or {}).get(canon_issue_key)
+                            if not w_rpath:
+                                continue
+                            remote_try = replace(cand, machine=w_mach, repo=f"{w_mach}/{canon_repo}", repo_path=w_rpath)
+                            if not is_repo_autospawn_enabled(
+                                cfg,
+                                remote_try.repo,
+                                repo_path=remote_try.repo_path,
+                                machine=remote_try.machine,
+                                for_master_local=False,
+                            ):
+                                continue
+                            routed_cand = remote_try
+                            routed_local = False
+                            rerouted = True
+                            break
+                    if (
+                        not rerouted
+                        and is_master
+                        and allow_local_spawn
+                        and _host_desktop_cap("") is True
+                        and canon_issue_key not in terminal_canon_keys
+                    ):
+                        local_rpath = local_issue_map.get(canon_issue_key)
+                        if local_rpath:
+                            routed_cand = replace(cand, machine="", repo=canon_repo, repo_path=local_rpath)
+                            routed_local = True
 
                 if routed_local:
                     if not allow_local_spawn:
@@ -1517,7 +2493,6 @@ def evaluate_proactive_tick(
                             if not allow_remote_spawn and local_active_count + local_spawned_count >= m_cap:
                                 break
                             continue
-                        local_spawned_count += 1
                     else:
                         if eff_local_held_cap is not None and local_held_count >= eff_local_held_cap:
                             if not work_pass:
@@ -1541,15 +2516,106 @@ def evaluate_proactive_tick(
                             for_master_local=False,
                         ):
                             continue
-                        local_spawned_count += 1
+                        if repo_capability_fn is not None:
+                            cap_ok, cap_reasons = _extract_capability_verdict(repo_capability_fn(routed_cand))
+                            if not cap_ok:
+                                if not work_pass:
+                                    skipped_incapable.append(
+                                        {
+                                            "issue_id": routed_cand.issue_id,
+                                            "repo": routed_cand.repo,
+                                            "repo_path": routed_cand.repo_path,
+                                            "reasons": list(cap_reasons or ("repo_incapable",)),
+                                        }
+                                    )
+                                continue
+                    if cfg.preflight_admission:
+                        hw_res = check_host_hardware_capability(
+                            routed_cand,
+                            target_machine="",
+                            host_desktop_capabilities=host_desktop_capabilities,
+                            cfg=cfg,
+                            host_capabilities=host_capabilities,
+                            no_desktop_worker_online=is_master and not has_online_desktop_worker,
+                        )
+                        if not hw_res.admitted:
+                            if not work_pass:
+                                _record_admission_defer(routed_cand, hw_res, target_machine="", dkey=dkey)
+                            continue
+                        repo_res = check_repo_readiness(
+                            routed_cand,
+                            target_machine="",
+                            repo_catalog=repo_catalog,
+                            local_issue_paths=local_issue_paths if repo_catalog is not None else None,
+                            require_beads=True,
+                            require_local_exists=require_repo_exists,
+                            repo_readiness_fn=repo_readiness_fn,
+                        )
+                        if not repo_res.admitted:
+                            if not work_pass:
+                                _record_admission_defer(routed_cand, repo_res, target_machine="", dkey=dkey)
+                            continue
+                    local_spawned_count += 1
                 else:
                     if not allow_remote_spawn:
                         continue
                     cand_mach = (routed_cand.machine or "").strip()
+                    if cfg.preflight_admission:
+                        hw_res = check_host_hardware_capability(
+                            routed_cand,
+                            target_machine=cand_mach,
+                            host_desktop_capabilities=host_desktop_capabilities,
+                            cfg=cfg,
+                            host_capabilities=host_capabilities,
+                            no_desktop_worker_online=is_master and not has_online_desktop_worker,
+                        )
+                        if not hw_res.admitted:
+                            if not work_pass:
+                                _record_admission_defer(routed_cand, hw_res, target_machine=cand_mach, dkey=dkey)
+                            continue
+                        repo_res = check_repo_readiness(
+                            routed_cand,
+                            target_machine=cand_mach,
+                            repo_catalog=repo_catalog,
+                            worker_issue_paths=worker_issue_paths if worker_issue_paths else None,
+                            require_beads=True,
+                            require_local_exists=False,
+                            repo_readiness_fn=repo_readiness_fn,
+                        )
+                        if not repo_res.admitted:
+                            if not work_pass:
+                                _record_admission_defer(routed_cand, repo_res, target_machine=cand_mach, dkey=dkey)
+                            continue
                     if not _worker_has_slot(cand_mach, work_pass=work_pass):
                         local_rpath = local_issue_map.get(canon_issue_key)
                         if is_master and local_rpath and canon_issue_key not in terminal_canon_keys:
                             local_try = replace(routed_cand, machine="", repo=canon_repo, repo_path=local_rpath)
+                            if cfg.preflight_admission:
+                                ov_hw = check_host_hardware_capability(
+                                    local_try,
+                                    target_machine="",
+                                    host_desktop_capabilities=host_desktop_capabilities,
+                                    cfg=cfg,
+                                    host_capabilities=host_capabilities,
+                                    no_desktop_worker_online=False,
+                                )
+                                if not ov_hw.admitted:
+                                    if not work_pass:
+                                        _record_admission_defer(local_try, ov_hw, target_machine="", dkey=dkey)
+                                    continue
+                                ov_repo = check_repo_readiness(
+                                    local_try,
+                                    target_machine="",
+                                    repo_catalog=repo_catalog,
+                                    local_issue_paths=local_issue_paths if repo_catalog is not None else None,
+                                    require_beads=True,
+                                    require_local_exists=require_repo_exists,
+                                    repo_readiness_fn=repo_readiness_fn,
+                                )
+                                if not ov_repo.admitted:
+                                    if not work_pass:
+                                        _record_admission_defer(local_try, ov_repo, target_machine="", dkey=dkey)
+                                    continue
                             if _master_candidate_eligible(local_try, record_skip=not work_pass, work_pass=work_pass):
                                 routed_cand = local_try
                                 routed_local = True
@@ -1587,6 +2653,7 @@ def evaluate_proactive_tick(
             triage = triage_by_key.get(dkey)
             is_covered = (
                 dkey in spawned_keys
+                or dkey in admission_deferred_keys
                 or dkey in recent_spawned_keys
                 or dkey in recent_proposed_keys
                 or dkey in verified_easy_fix_keys
@@ -1614,6 +2681,7 @@ def evaluate_proactive_tick(
                 dkey = cand.dedupe_key()
                 if (
                     dkey in spawned_keys
+                    or dkey in admission_deferred_keys
                     or dkey in recent_spawned_keys
                     or dkey in recent_proposed_keys
                     or dkey in verified_easy_fix_keys
@@ -1821,6 +2889,7 @@ def evaluate_proactive_tick(
         host_capable=host_capable,
         host_block_reasons=host_block_reasons,
         skipped_incapable=tuple(skipped_incapable),
+        admission_deferred=tuple(admission_deferred),
     )
 
 
@@ -1895,6 +2964,7 @@ def gather_proactive_candidates(
                 created_at=issue.created_at,
                 updated_at=issue.updated_at,
                 issue_type=issue.issue_type,
+                description=issue.description,
             )
         )
 
@@ -1929,6 +2999,7 @@ def gather_proactive_candidates(
                     created_at=issue.created_at,
                     updated_at=issue.updated_at,
                     issue_type=issue.issue_type,
+                    description=issue.description,
                 )
             )
     return dedupe_proactive_candidates(
@@ -2448,6 +3519,15 @@ def execute_proactive_plan(
     fast_path_fn: Callable[[ProactiveCandidate], Mapping[str, Any] | None] | None = None,
     dry_run: bool = False,
     now: float | None = None,
+    cfg: ProactiveConfig | None = None,
+    repo_catalog: Mapping[str, Any] | Sequence[str] | set[str] | frozenset[str] | None = None,
+    repo_readiness_fn: Callable[[ProactiveCandidate], AdmissionCheckResult | RepoCapability | Mapping[str, Any] | bool] | None = None,
+    host_desktop_capabilities: Mapping[str, bool] | None = None,
+    host_capabilities: HostCapabilities | None = None,
+    bead_status_fn: Callable[[ProactiveCandidate], str | Mapping[str, Any] | tuple[str | None, str | None] | None] | None = None,
+    require_repo_exists: bool = False,
+    allow_remote_bead_probe: bool = False,
+    preflight_admission: bool = True,
 ) -> dict[str, Any]:
     """Execute a `ProactiveTickPlan` safely, recording audit events in `ledger`."""
     if plan.skipped:
@@ -2459,16 +3539,68 @@ def execute_proactive_plan(
             "spawned": [],
             "fast_pathed": [],
             "proposed": [],
+            "admission_skipped": [],
         }
 
     ref_now = time.time() if now is None else float(now)
     spawned: list[dict[str, Any]] = []
     fast_pathed: list[dict[str, Any]] = []
+    admission_skipped: list[dict[str, Any]] = []
+    combined_skipped_incapable: list[dict[str, Any]] = list(plan.skipped_incapable)
     errors: list[str] = []
+
+    for deferred in plan.admission_deferred:
+        deferred_copy = dict(deferred)
+        admission_skipped.append(deferred_copy)
+        if not dry_run:
+            _record_admission_outcome(
+                ledger,
+                deferred_copy,
+                event_kind="proactive_admission_deferred",
+                execution_mode=plan.execution_mode,
+                now=ref_now,
+            )
+
+    preflight_enabled = preflight_admission and (cfg.preflight_admission if cfg is not None else True)
 
     for cand in plan.spawn_actions:
         remote_machine, raw_path = split_machine_key(cand.repo_path)
         target_machine = cand.machine or remote_machine
+        if preflight_enabled:
+            preflight = run_pre_spawn_admission_preflight(
+                cand,
+                target_machine=target_machine,
+                cfg=cfg,
+                repo_catalog=repo_catalog,
+                repo_readiness_fn=repo_readiness_fn,
+                host_desktop_capabilities=host_desktop_capabilities,
+                host_capabilities=host_capabilities,
+                bead_status_fn=bead_status_fn,
+                require_beads=True,
+                require_local_exists=require_repo_exists,
+                allow_remote_probe=bool(target_machine) and allow_remote_bead_probe and spawn_remote_fn is None and not dry_run,
+                check_bead_freshness=(not dry_run) or (bead_status_fn is not None),
+            )
+            if not preflight.admitted:
+                skip_entry = _admission_entry_dict(cand, preflight, target_machine=target_machine)
+                admission_skipped.append(skip_entry)
+                combined_skipped_incapable.append(
+                    {
+                        "issue_id": cand.issue_id,
+                        "repo": cand.repo,
+                        "repo_path": cand.repo_path,
+                        "reasons": list(preflight.reasons),
+                    }
+                )
+                if not dry_run:
+                    _record_admission_outcome(
+                        ledger,
+                        skip_entry,
+                        event_kind="proactive_admission_skipped",
+                        execution_mode=plan.execution_mode,
+                        now=ref_now,
+                    )
+                continue
         if not dry_run and fast_path_fn is not None:
             try:
                 fp_res = fast_path_fn(cand)
@@ -2596,7 +3728,8 @@ def execute_proactive_plan(
             "online_workers": list(plan.online_workers),
             "host_capable": plan.host_capable,
             "host_block_reasons": list(plan.host_block_reasons),
-            "skipped_incapable": list(plan.skipped_incapable),
+            "skipped_incapable": list(combined_skipped_incapable),
+            "admission_skipped": list(admission_skipped),
             "active_lanes": plan.active_lanes,
             "available_slots": plan.available_slots,
             "proposals": enriched_proposals,
@@ -2738,7 +3871,8 @@ def execute_proactive_plan(
         "online_workers": list(plan.online_workers),
         "host_capable": plan.host_capable,
         "host_block_reasons": list(plan.host_block_reasons),
-        "skipped_incapable": list(plan.skipped_incapable),
+        "skipped_incapable": combined_skipped_incapable,
+        "admission_skipped": admission_skipped,
         "active_lanes": plan.active_lanes,
         "available_slots": plan.available_slots,
         "spawned": spawned,
