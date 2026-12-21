@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -54,6 +56,8 @@ from .beads import (
     create_bead,
     discover_local_bead_repos,
     format_epoch_timestamp,
+    has_onboarded_beads,
+    is_missing_issue_error,
     parse_iso_timestamp,
 )
 from .capabilities import (
@@ -93,6 +97,7 @@ from .fleet import (
     run_remote_factory_json,
     split_machine_key,
     summarize_fleet_agents,
+    sync_fleet_beads,
     sync_master_fleet_config,
 )
 from .wiki_hub import (
@@ -1019,22 +1024,32 @@ def _resolve_spawn_base(
     return "HEAD", _git_output(repo_root, "rev-parse", "HEAD")
 
 
-def _read_beads_issue(repo_root: Path, issue_id: str) -> dict[str, Any]:
+def _probe_beads_issue(repo_root: Path, issue_id: str) -> tuple[dict[str, Any], str | None, bool]:
     try:
         proc = _run_bd_readonly(
             repo_root,
             ["show", issue_id, "--json"],
             timeout=20.0,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return {}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {}, str(exc), False
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"bd show exited with code {proc.returncode}").strip()
+        return {}, err, is_missing_issue_error(err, issue_id)
+    if not proc.stdout.strip():
+        return {}, f"Issue {issue_id} not found", True
     parsed = _extract_json(proc.stdout)
     if parsed is None:
-        return {}
+        return {}, "malformed JSON from bd show", False
     extracted = _extract_single_issue_dict(parsed)
-    return extracted if isinstance(extracted, dict) else {}
+    if not isinstance(extracted, dict):
+        return {}, f"Issue {issue_id} not found", True
+    return extracted, None, False
+
+
+def _read_beads_issue(repo_root: Path, issue_id: str) -> dict[str, Any]:
+    issue, _err, _is_missing = _probe_beads_issue(repo_root, issue_id)
+    return issue
 
 
 def _find_existing_worktree(repo_root: Path, issue_id: str) -> tuple[Path, str] | None:
@@ -1341,6 +1356,8 @@ class FactoryController:
         self._fleet_revive_cooldown: dict[str, float] = {}
         self._fleet_auto_deploy_cooldown: dict[str, float] = {}
         self._proactive_last_tick: float = 0.0
+        self._proactive_beads_sync_lock = threading.Lock()
+        self._proactive_last_beads_sync: float = 0.0
         self._last_collected_agents: list[dict[str, Any]] = []
         self._session_label_cache: dict[str, str] = {}
         self._session_probe_ts: dict[str, float] = {}
@@ -3210,6 +3227,263 @@ class FactoryController:
             return None
         return parsed if isinstance(parsed, dict) else None
 
+    def _maybe_sync_fleet_beads_for_proactive(
+        self,
+        cfg: ProactiveConfig,
+        *,
+        local_repos: Sequence[Path],
+        dry_run: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        if cfg.beads_sync_interval_s <= 0:
+            return {"attempted": False, "skipped": True, "reason": "disabled"}
+        if dry_run or self.dry_run:
+            return {"attempted": False, "skipped": True, "reason": "dry_run"}
+        if not self.fleet_config.is_master():
+            return {"attempted": False, "skipped": True, "reason": "not_master"}
+        if not self._proactive_beads_sync_lock.acquire(blocking=False):
+            return {"attempted": False, "skipped": True, "reason": "busy"}
+
+        fd: int | None = None
+        locked_file = False
+        try:
+            state_dir = self.ledger.db_path.parent
+            state_dir.mkdir(parents=True, exist_ok=True)
+            lock_path = state_dir / "proactive-beads-sync.lock"
+            state_path = state_dir / "proactive-beads-sync.json"
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked_file = True
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EACCES):
+                    return {"attempted": False, "skipped": True, "reason": "busy"}
+                return {"attempted": False, "skipped": True, "reason": f"lock_error:{exc}"}
+
+            ref_now = time.time() if now is None else float(now)
+            persisted_last_ts = 0.0
+            if state_path.is_file():
+                try:
+                    loaded = json.loads(state_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        persisted_last_ts = float(loaded.get("last_sync_at") or 0.0)
+                except (OSError, TypeError, ValueError):
+                    persisted_last_ts = 0.0
+            last_ts = max(self._proactive_last_beads_sync, persisted_last_ts)
+            if last_ts > 0.0 and (ref_now - last_ts) < cfg.beads_sync_interval_s:
+                return {
+                    "attempted": False,
+                    "skipped": True,
+                    "reason": "throttled",
+                    "next_sync_in_s": round(cfg.beads_sync_interval_s - (ref_now - last_ts), 1),
+                }
+
+            timeout_s = min(max(float(self.fleet_config.poll_timeout_s) * 2.0, 20.0), 45.0)
+            ok = False
+            synced_repos = 0
+            skipped_no_remote = 0
+            skipped_no_remote_dolt_ref = 0
+            failed_repos = 0
+            offline_machines: list[str] = []
+            error = ""
+            try:
+                raw = sync_fleet_beads(
+                    self.fleet_config,
+                    local_repos=local_repos,
+                    hc_binary=self.herdr.hc_binary,
+                    timeout_s=timeout_s,
+                )
+                summary = raw.get("summary") if isinstance(raw, Mapping) and isinstance(raw.get("summary"), Mapping) else {}
+                ok = bool(summary.get("ok", raw.get("ok", False) if isinstance(raw, Mapping) else False))
+                synced_repos = int(summary.get("synced_repos", 0) or 0)
+                skipped_no_remote = int(summary.get("skipped_no_remote", 0) or 0)
+                skipped_no_remote_dolt_ref = int(summary.get("skipped_no_remote_dolt_ref", 0) or 0)
+                failed_repos = int(summary.get("failed_repos", 0) or 0)
+                offline_machines = list(raw.get("offline_machines") or []) if isinstance(raw, Mapping) else []
+                error = str(raw.get("error") or "") if isinstance(raw, Mapping) else ""
+            except Exception as exc:
+                ok = False
+                error = str(exc)
+
+            self._proactive_last_beads_sync = ref_now
+            tmp_path = state_path.with_suffix(".json.tmp")
+            try:
+                tmp_path.write_text(
+                    json.dumps({"last_sync_at": ref_now, "ok": ok, "error": error}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(tmp_path, state_path)
+            except OSError:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+
+            result = {
+                "attempted": True,
+                "skipped": False,
+                "ok": ok,
+                "synced_repos": synced_repos,
+                "skipped_no_remote": skipped_no_remote,
+                "skipped_no_remote_dolt_ref": skipped_no_remote_dolt_ref,
+                "failed_repos": failed_repos,
+                "offline_machines": offline_machines,
+                "error": error,
+            }
+            self.ledger.record_event("proactive_beads_sync", {"trigger": "periodic", **result})
+            return result
+        finally:
+            if fd is not None:
+                if locked_file:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._proactive_beads_sync_lock.release()
+
+    def _sync_single_repo_beads_for_missing_issue(
+        self,
+        repo_root: Path,
+        repo_name: str,
+        *,
+        issue_id: str,
+    ) -> dict[str, Any]:
+        canon_repo = canonical_repo_name(repo_name, str(repo_root))
+        if self.dry_run:
+            return {"attempted": False, "skipped": True, "reason": "dry_run", "repo": canon_repo}
+
+        if self.fleet_config.is_master():
+            try:
+                raw = sync_fleet_beads(
+                    self.fleet_config,
+                    local_repos=[repo_root],
+                    repo_filter=[canon_repo],
+                    hc_binary=self.herdr.hc_binary,
+                    timeout_s=30.0,
+                )
+                summary = dict(raw.get("summary") or {}) if isinstance(raw, Mapping) else {}
+                return {
+                    "attempted": True,
+                    "mode": "master",
+                    "repo": canon_repo,
+                    "issue_id": issue_id,
+                    "ok": bool(summary.get("ok", raw.get("ok", True) if isinstance(raw, Mapping) else False)),
+                    "summary": summary,
+                    "offline_machines": list(raw.get("offline_machines") or []) if isinstance(raw, Mapping) else [],
+                }
+            except Exception as exc:
+                return {
+                    "attempted": True,
+                    "mode": "master",
+                    "repo": canon_repo,
+                    "issue_id": issue_id,
+                    "ok": False,
+                    "error": str(exc),
+                }
+
+        if self.fleet_config.is_worker():
+            master_error = ""
+            if self.fleet_config.master:
+                try:
+                    remote_res = run_remote_factory_json(
+                        self.fleet_config.master,
+                        [
+                            "fleet",
+                            "sync-beads",
+                            "--repo",
+                            canon_repo,
+                            "--machine",
+                            self.fleet_config.resolved_host_name(),
+                            "--json",
+                        ],
+                        hc_binary=self.herdr.hc_binary,
+                        timeout_s=30.0,
+                    )
+                    summary = dict(remote_res.get("summary") or {}) if isinstance(remote_res, Mapping) else {}
+                    remote_ok = bool(summary.get("ok", remote_res.get("ok", True) if isinstance(remote_res, Mapping) else False))
+                    if remote_ok:
+                        return {
+                            "attempted": True,
+                            "mode": "worker_master_sync",
+                            "repo": canon_repo,
+                            "issue_id": issue_id,
+                            "master": self.fleet_config.master,
+                            "ok": True,
+                            "summary": summary,
+                            "offline_machines": list(remote_res.get("offline_machines") or []) if isinstance(remote_res, Mapping) else [],
+                        }
+                    master_error = str(remote_res.get("error") or "master sync reported not ok") if isinstance(remote_res, Mapping) else "master sync reported not ok"
+                except Exception as exc:
+                    master_error = str(exc)
+
+            mode = "worker_local_fallback" if self.fleet_config.master else "worker_local_only"
+            try:
+                raw = sync_fleet_beads(
+                    self.fleet_config,
+                    local_repos=[repo_root],
+                    local_only=True,
+                    repo_filter=[canon_repo],
+                    hc_binary=self.herdr.hc_binary,
+                    timeout_s=30.0,
+                )
+                summary = dict(raw.get("summary") or {}) if isinstance(raw, Mapping) else {}
+                out: dict[str, Any] = {
+                    "attempted": True,
+                    "mode": mode,
+                    "repo": canon_repo,
+                    "issue_id": issue_id,
+                    "ok": bool(summary.get("ok", raw.get("ok", True) if isinstance(raw, Mapping) else False)),
+                    "summary": summary,
+                }
+                if master_error:
+                    out["master_error"] = master_error
+                return out
+            except Exception as exc:
+                out = {
+                    "attempted": True,
+                    "mode": mode,
+                    "repo": canon_repo,
+                    "issue_id": issue_id,
+                    "ok": False,
+                    "error": str(exc),
+                }
+                if master_error:
+                    out["master_error"] = master_error
+                return out
+
+        try:
+            raw = sync_fleet_beads(
+                self.fleet_config,
+                local_repos=[repo_root],
+                local_only=True,
+                repo_filter=[canon_repo],
+                hc_binary=self.herdr.hc_binary,
+                timeout_s=30.0,
+            )
+            summary = dict(raw.get("summary") or {}) if isinstance(raw, Mapping) else {}
+            return {
+                "attempted": True,
+                "mode": "standalone_local_only",
+                "repo": canon_repo,
+                "issue_id": issue_id,
+                "ok": bool(summary.get("ok", raw.get("ok", True) if isinstance(raw, Mapping) else False)),
+                "summary": summary,
+            }
+        except Exception as exc:
+            return {
+                "attempted": True,
+                "mode": "standalone_local_only",
+                "repo": canon_repo,
+                "issue_id": issue_id,
+                "ok": False,
+                "error": str(exc),
+            }
+
     def tick_proactive(self, *, force: bool = False, dry_run: bool = False) -> dict[str, Any]:
         """Run one bounded proactive evaluation + execution tick (works standalone or Master HQ)."""
         self._refresh_fleet_config()
@@ -3229,6 +3503,11 @@ class FactoryController:
         local_releases = self.ledger.list_releases(active_only=False)
         extra_repos = [ln.repo_root for ln in local_lanes if ln.repo_root]
         local_repos = discover_local_bead_repos(extra_repos=extra_repos)
+        beads_sync_meta = self._maybe_sync_fleet_beads_for_proactive(
+            cfg,
+            local_repos=local_repos,
+            dry_run=dry_run,
+        )
         local_beads = collect_local_beads(local_repos)
 
         remote_snaps: list[RemoteHostSnapshot] = []
@@ -3439,15 +3718,32 @@ class FactoryController:
                 track_release_fn=self.releases.track_release,
             ).to_dict()
 
+        def _sync_repo_beads(repo_name: str, target_machine: str) -> dict[str, Any]:
+            try:
+                is_master = self.fleet_config.is_master()
+                return sync_fleet_beads(
+                    self.fleet_config,
+                    local_repos=local_repos,
+                    local_only=not is_master,
+                    repo_filter=[repo_name],
+                    machine_filter=([target_machine] if (target_machine and is_master) else ()),
+                    hc_binary=self.herdr.hc_binary,
+                    timeout_s=30.0,
+                )
+            except Exception as exc:
+                return {"summary": {"ok": False}, "ok": False, "error": str(exc)}
+
         exec_res = execute_proactive_plan(
             plan,
             ledger=self.ledger,
             spawn_local_fn=_spawn_local,
+            sync_beads_fn=_sync_repo_beads,
             notify_agent_fn=_notify_proactive,
             subagent_tier_fn=_subagent_tier,
             fast_path_fn=_fast_path if (cfg.flash_fast_path and not dry_run and not self.dry_run) else None,
             dry_run=dry_run or self.dry_run,
         )
+        exec_res["beads_sync"] = beads_sync_meta
         if reconcile_res.get("escalated"):
             exec_res["escalated"] = reconcile_res["escalated"]
         if reconcile_res.get("resolved"):
@@ -3769,6 +4065,39 @@ class FactoryController:
 
         if not title:
             beads = _read_beads_issue(repo_root, issue_id)
+            if not beads and has_onboarded_beads(repo_root):
+                probe_issue, _probe_err, is_missing = _probe_beads_issue(repo_root, issue_id)
+                if probe_issue:
+                    beads = probe_issue
+                elif is_missing:
+                    sync_meta = self._sync_single_repo_beads_for_missing_issue(
+                        repo_root,
+                        policy.repo_name,
+                        issue_id=issue_id,
+                    )
+                    beads = _read_beads_issue(repo_root, issue_id)
+                    probe_err2: str | None = None
+                    is_missing2 = False
+                    if not beads:
+                        probe_issue2, probe_err2, is_missing2 = _probe_beads_issue(repo_root, issue_id)
+                        if probe_issue2:
+                            beads = probe_issue2
+                    if not self.dry_run:
+                        self.ledger.record_event(
+                            "spawn_beads_sync_retry",
+                            {
+                                "issue_id": issue_id,
+                                "repo": policy.repo_name,
+                                "role": self.fleet_config.role,
+                                "recovered": bool(beads),
+                                "sync": sync_meta,
+                            },
+                        )
+                    if not beads and is_missing2 and self.fleet_config.is_worker():
+                        raise RuntimeError(
+                            f"Issue {issue_id} not found in {policy.repo_name} after targeted beads sync"
+                            + (f": {probe_err2}" if probe_err2 else "")
+                        )
             title = str(beads.get("title") or issue_id)
             if not body:
                 body = str(beads.get("description") or "")

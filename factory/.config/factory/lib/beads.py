@@ -2477,6 +2477,18 @@ def _is_missing_beads_db_error(err: str) -> bool:
     return "no beads database found" in norm or "beads database not found" in norm
 
 
+def is_missing_issue_error(err: str, issue_id: str = "") -> bool:
+    norm = (err or "").strip().lower()
+    if not norm or _is_missing_beads_db_error(norm):
+        return False
+    if "no issue found" in norm or "unknown issue" in norm:
+        return True
+    if "not found" not in norm and "does not exist" not in norm:
+        return False
+    norm_id = (issue_id or "").strip().lower()
+    return ("issue" in norm) or ("bead" in norm) or (bool(norm_id) and norm_id in norm)
+
+
 def _strip_yaml_scalar(raw: str) -> str:
     s = raw.strip()
     if not s:

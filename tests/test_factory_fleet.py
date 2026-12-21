@@ -28,6 +28,7 @@ from lib.beads import (  # noqa: E402
     BeadIssue,
     canonical_repo_name,
     file_bead,
+    is_missing_issue_error,
     list_dolt_remotes,
     probe_remote_dolt_ref,
     sync_local_repo_dolt,
@@ -3355,6 +3356,7 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
             mock.patch.object(controller, "collect_local_beads", return_value=local_beads_snap),
             mock.patch.object(proactive, "list_labeled_ready_beads", return_value=[]),
             mock.patch.object(controller, "collect_fleet_snapshots", return_value=[offline_snap]),
+            mock.patch.object(controller, "sync_fleet_beads", return_value={"summary": {"ok": True}, "offline_machines": ["archlinux"]}),
             mock.patch.object(ctl1, "_probe_host_capabilities", return_value=host_ok),
             mock.patch.object(controller, "check_repo_capability", return_value=repo_ok),
             mock.patch.object(controller, "has_remote_factory_branch", return_value=False),
@@ -3385,6 +3387,7 @@ class TestMasterFallbackAndCapabilities(unittest.TestCase):
             mock.patch.object(controller, "collect_local_beads", return_value=local_beads_snap),
             mock.patch.object(proactive, "list_labeled_ready_beads", return_value=[]),
             mock.patch.object(controller, "collect_fleet_snapshots", return_value=[offline_snap]),
+            mock.patch.object(controller, "sync_fleet_beads", return_value={"summary": {"ok": True}, "offline_machines": ["archlinux"]}),
             mock.patch.object(ctl2, "_probe_host_capabilities", return_value=host_ok),
             mock.patch.object(controller, "check_repo_capability", return_value=repo_ok),
             mock.patch.object(controller, "has_remote_factory_branch", return_value=True),
@@ -5432,6 +5435,7 @@ class TestMasterFleetPersistence(unittest.TestCase):
                 mock.patch("lib.controller.discover_local_bead_repos", return_value=[]),
                 mock.patch("lib.controller.collect_local_beads", return_value={"issues": [], "errors": []}),
                 mock.patch("lib.controller.collect_fleet_snapshots", return_value=[worker_snap]),
+                mock.patch("lib.controller.sync_fleet_beads", return_value={"summary": {"ok": True}, "offline_machines": []}),
             ):
                 res = ctl.tick_proactive(force=True)
             self.assertEqual(res["execution_mode"], "workers")
@@ -7061,6 +7065,204 @@ class TestFleetSyncDotfiles(unittest.TestCase):
                 alerts = ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
                 self.assertEqual(len(alerts), 1)
                 self.assertEqual(alerts[0].source, "blocker")
+
+    def test_is_missing_issue_error_classification(self) -> None:
+        self.assertTrue(is_missing_issue_error("Issue thinker-9g3 not found"))
+        self.assertTrue(is_missing_issue_error("Error: bead kube-2d7uj does not exist"))
+        self.assertTrue(is_missing_issue_error("no issue found"))
+        self.assertTrue(is_missing_issue_error("unknown issue foo-1"))
+        self.assertTrue(is_missing_issue_error("thinker-9g3 not found", "thinker-9g3"))
+
+        self.assertFalse(is_missing_issue_error(""))
+        self.assertFalse(is_missing_issue_error("No beads database found"))
+        self.assertFalse(is_missing_issue_error("beads database not found: issue x not found"))
+        self.assertFalse(is_missing_issue_error("repo_not_found"))
+        self.assertFalse(is_missing_issue_error("file not found"))
+        self.assertFalse(is_missing_issue_error("command not found"))
+        self.assertFalse(is_missing_issue_error("Error 1105: database locked"))
+        self.assertFalse(is_missing_issue_error("ssh timeout"))
+        self.assertFalse(is_missing_issue_error("foo not found", "thinker-9g3"))
+
+    def test_spawn_worker_missing_issue_retries_master_sync_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            repo = td / "demo-sync-ok"
+            wt_dir = td / "worktrees"
+            self._init_git_repo(repo)
+            (repo / ".beads").mkdir()
+            ledger = FactoryLedger(db_path=td / "state.db")
+            herdr = HerdrClient(dry_run=True)
+            worker_cfg = FleetConfig(role="worker", host_name="worker-a", master="bay-claw")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=FACTORY_CFG_DIR / "prompts",
+                fleet_config=worker_cfg,
+                dry_run=False,
+            )
+            synced = {"done": False}
+
+            def fake_bd(_root: Path, argv: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+                if not synced["done"]:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="Issue w-1 not found")
+                payload = json.dumps([{"id": "w-1", "title": "Synced From Master", "description": "Fresh body"}])
+                return subprocess.CompletedProcess(argv, 0, stdout=payload, stderr="")
+
+            def fake_remote_sync(machine: str, argv: list[str], **_kw: object) -> dict[str, object]:
+                self.assertEqual(machine, "bay-claw")
+                self.assertEqual(
+                    argv,
+                    ["fleet", "sync-beads", "--repo", repo.name, "--machine", "worker-a", "--json"],
+                )
+                synced["done"] = True
+                return {"summary": {"ok": True, "synced_repos": 1}, "offline_machines": []}
+
+            with (
+                mock.patch("lib.controller._run_bd_readonly", side_effect=fake_bd),
+                mock.patch("lib.controller.run_remote_factory_json", side_effect=fake_remote_sync) as remote_mock,
+                mock.patch("lib.controller.sync_fleet_beads") as local_sync_mock,
+                mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+            ):
+                lane = ctl.spawn(repo, "w-1", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+
+            remote_mock.assert_called_once()
+            local_sync_mock.assert_not_called()
+            task = json.loads((Path(lane.worktree_path) / ".factory" / "task.json").read_text(encoding="utf-8"))
+            self.assertEqual(task["title"], "Synced From Master")
+            self.assertEqual(task["body"], "Fresh body")
+            events = [ev for ev in ledger.list_events() if ev.kind == "spawn_beads_sync_retry"]
+            self.assertEqual(len(events), 1)
+            self.assertTrue(events[0].payload["recovered"])
+            self.assertEqual(events[0].payload["sync"]["mode"], "worker_master_sync")
+
+    def test_spawn_worker_missing_issue_falls_back_local_and_raises_if_still_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            repo = td / "demo-sync-fail"
+            wt_dir = td / "worktrees"
+            self._init_git_repo(repo)
+            (repo / ".beads").mkdir()
+            ledger = FactoryLedger(db_path=td / "state.db")
+            herdr = HerdrClient(dry_run=True)
+            worker_cfg = FleetConfig(role="worker", host_name="worker-a", master="bay-claw")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=FACTORY_CFG_DIR / "prompts",
+                fleet_config=worker_cfg,
+                dry_run=False,
+            )
+
+            def fake_bd(_root: Path, argv: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="Issue w-2 not found")
+
+            with (
+                mock.patch("lib.controller._run_bd_readonly", side_effect=fake_bd),
+                mock.patch("lib.controller.run_remote_factory_json", side_effect=RuntimeError("master unreachable")) as remote_mock,
+                mock.patch(
+                    "lib.controller.sync_fleet_beads",
+                    return_value={"summary": {"ok": True, "synced_repos": 0}},
+                ) as local_sync_mock,
+                mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+            ):
+                with self.assertRaisesRegex(RuntimeError, r"Issue w-2 not found in .* after targeted beads sync"):
+                    ctl.spawn(repo, "w-2", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+
+            remote_mock.assert_called_once()
+            local_sync_mock.assert_called_once()
+            self.assertTrue(local_sync_mock.call_args.kwargs["local_only"])
+            self.assertEqual(local_sync_mock.call_args.kwargs["repo_filter"], [repo.name])
+            events = [ev for ev in ledger.list_events() if ev.kind == "spawn_beads_sync_retry"]
+            self.assertEqual(len(events), 1)
+            self.assertFalse(events[0].payload["recovered"])
+            self.assertEqual(events[0].payload["sync"]["mode"], "worker_local_fallback")
+
+    def test_spawn_master_and_standalone_missing_issue_retry_and_no_beads_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            beads_repo = td / "demo-beads"
+            plain_repo = td / "demo-plain"
+            wt_dir = td / "worktrees"
+            self._init_git_repo(beads_repo)
+            self._init_git_repo(plain_repo)
+            (beads_repo / ".beads").mkdir()
+
+            herdr = HerdrClient(dry_run=True)
+
+            master_ledger = FactoryLedger(db_path=td / "master.db")
+            master_ctl = FactoryController(
+                ledger=master_ledger,
+                herdr=herdr,
+                prompts_dir=FACTORY_CFG_DIR / "prompts",
+                fleet_config=FleetConfig(role="master", host_name="bay-claw"),
+                dry_run=False,
+            )
+            recovered = {"done": False}
+
+            def fake_bd_master(_root: Path, argv: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+                if not recovered["done"]:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="Issue m-1 not found")
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps([{"id": "m-1", "title": "Master Synced", "description": ""}]),
+                    stderr="",
+                )
+
+            def fake_master_sync(_cfg: FleetConfig, **kwargs: object) -> dict[str, object]:
+                self.assertEqual(kwargs.get("repo_filter"), [beads_repo.name])
+                self.assertNotIn("local_only", kwargs)
+                recovered["done"] = True
+                return {"summary": {"ok": True, "synced_repos": 1}, "offline_machines": ["asus-nix"]}
+
+            with (
+                mock.patch("lib.controller._run_bd_readonly", side_effect=fake_bd_master),
+                mock.patch("lib.controller.sync_fleet_beads", side_effect=fake_master_sync) as sync_mock,
+                mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+            ):
+                lane_m = master_ctl.spawn(beads_repo, "m-1", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+            sync_mock.assert_called_once()
+            task_m = json.loads((Path(lane_m.worktree_path) / ".factory" / "task.json").read_text(encoding="utf-8"))
+            self.assertEqual(task_m["title"], "Master Synced")
+
+            sa_ledger = FactoryLedger(db_path=td / "standalone.db")
+            sa_ctl = FactoryController(
+                ledger=sa_ledger,
+                herdr=herdr,
+                prompts_dir=FACTORY_CFG_DIR / "prompts",
+                fleet_config=FleetConfig(role="standalone", host_name="local-box"),
+                dry_run=False,
+            )
+            with (
+                mock.patch(
+                    "lib.controller._run_bd_readonly",
+                    return_value=subprocess.CompletedProcess(["show"], 1, stdout="", stderr="Issue s-1 not found"),
+                ),
+                mock.patch("lib.controller.run_remote_factory_json") as remote_mock,
+                mock.patch(
+                    "lib.controller.sync_fleet_beads",
+                    return_value={"summary": {"ok": True, "skipped_no_remote": 1}},
+                ) as sync_sa_mock,
+                mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+            ):
+                lane_s = sa_ctl.spawn(beads_repo, "s-1", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+            remote_mock.assert_not_called()
+            sync_sa_mock.assert_called_once()
+            self.assertTrue(sync_sa_mock.call_args.kwargs["local_only"])
+            task_s = json.loads((Path(lane_s.worktree_path) / ".factory" / "task.json").read_text(encoding="utf-8"))
+            self.assertEqual(task_s["title"], "s-1")
+
+            with (
+                mock.patch("lib.controller._probe_beads_issue") as probe_mock,
+                mock.patch("lib.controller._read_beads_issue", return_value={}),
+                mock.patch("lib.controller.sync_fleet_beads") as sync_plain_mock,
+                mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+            ):
+                lane_p = sa_ctl.spawn(plain_repo, "p-1", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+            probe_mock.assert_not_called()
+            sync_plain_mock.assert_not_called()
+            task_p = json.loads((Path(lane_p.worktree_path) / ".factory" / "task.json").read_text(encoding="utf-8"))
+            self.assertEqual(task_p["title"], "p-1")
 
 
 if __name__ == "__main__":

@@ -3554,6 +3554,11 @@ def cmd_proactive(args: argparse.Namespace) -> int:
             max_auto_lanes=int(args.max_auto_lanes) if args.max_auto_lanes is not None else existing.max_auto_lanes,
             max_proposals_per_tick=int(args.max_proposals) if args.max_proposals is not None else existing.max_proposals_per_tick,
             poll_interval_s=float(args.interval) if args.interval is not None else existing.poll_interval_s,
+            beads_sync_interval_s=(
+                max(0.0, float(args.beads_sync_interval))
+                if getattr(args, "beads_sync_interval", None) is not None
+                else existing.beads_sync_interval_s
+            ),
             cooldown_seconds=float(args.cooldown) if args.cooldown is not None else existing.cooldown_seconds,
             preferred_worker=(args.preferred_worker if args.preferred_worker is not None else existing.preferred_worker).strip(),
             quiet_hours=quiet_hours,
@@ -3629,7 +3634,7 @@ def cmd_proactive(args: argparse.Namespace) -> int:
         recent = [
             ev.to_dict()
             for ev in ledger.list_events(since=time.time() - 86400)
-            if ev.kind in ("proactive_spawn", "proactive_proposal", "proactive_up", "proactive_triage", "proactive_escalated")
+            if ev.kind in ("proactive_spawn", "proactive_proposal", "proactive_up", "proactive_triage", "proactive_escalated", "proactive_beads_sync")
         ][-15:]
         triaged = ledger.list_proactive_triage()
         pending_proposals = ledger.list_proactive_proposals(status="pending")
@@ -6539,6 +6544,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_init.add_argument("--max-auto-lanes", type=int, default=None, help="Max concurrent active lanes across fleet")
     p_pr_init.add_argument("--max-proposals", type=int, default=None, help="Max proposals per tick")
     p_pr_init.add_argument("--interval", type=float, default=None, help="Tick interval seconds (default: 300)")
+    p_pr_init.add_argument(
+        "--beads-sync-interval",
+        type=float,
+        default=None,
+        help="Periodic fleet beads sync interval seconds in proactive tick (default: 600, 0 disables)",
+    )
     p_pr_init.add_argument("--cooldown", type=float, default=None, help="Dedupe cooldown seconds (default: 3600)")
     p_pr_init.add_argument("--preferred-worker", default=None, help="Optional preferred worker machine name")
     p_pr_init.add_argument("--quiet-hours", default=None, help="Quiet hours range START-END (e.g. 23-7)")

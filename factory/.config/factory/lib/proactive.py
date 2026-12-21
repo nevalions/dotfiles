@@ -20,6 +20,7 @@ from .beads import (
     get_fresh_bead_status,
     has_onboarded_beads,
     is_epic_issue,
+    is_missing_issue_error,
     list_labeled_ready_beads,
     normalize_issue_title_key,
     parse_iso_timestamp,
@@ -104,6 +105,7 @@ DEFAULT_TRIAGE_SNOOZE_HOURS: dict[str, float] = {
 }
 DEFAULT_AUTO_SPAWN_LABEL = "auto-factory"
 DEFAULT_POLL_INTERVAL_S = 300.0
+DEFAULT_BEADS_SYNC_INTERVAL_S = 600.0
 DEFAULT_COOLDOWN_S = 3600.0
 DEFAULT_PROPOSAL_ESCALATION_S = 900.0
 DEFAULT_PROPOSAL_ALERT_TTL_S = 86400.0
@@ -141,6 +143,7 @@ class ProactiveConfig:
     max_proposals_per_tick: int = 3
     max_release_alerts_per_tick: int = 3
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S
+    beads_sync_interval_s: float = DEFAULT_BEADS_SYNC_INTERVAL_S
     cooldown_seconds: float = DEFAULT_COOLDOWN_S
     preferred_worker: str = ""
     quiet_hours: tuple[int, int] | None = None
@@ -177,6 +180,7 @@ class ProactiveConfig:
             "max_proposals_per_tick": self.max_proposals_per_tick,
             "max_release_alerts_per_tick": self.max_release_alerts_per_tick,
             "poll_interval_s": self.poll_interval_s,
+            "beads_sync_interval_s": self.beads_sync_interval_s,
             "cooldown_seconds": self.cooldown_seconds,
             "preferred_worker": self.preferred_worker,
             "quiet_hours": list(self.quiet_hours) if self.quiet_hours is not None else None,
@@ -515,6 +519,18 @@ def load_proactive_config(
         poll_interval_s = max(30.0, float(data.get("poll_interval_s", DEFAULT_POLL_INTERVAL_S)))
     except (TypeError, ValueError):
         poll_interval_s = DEFAULT_POLL_INTERVAL_S
+    raw_beads_sync = active_env.get("FACTORY_PROACTIVE_BEADS_SYNC_INTERVAL_S", "").strip()
+    try:
+        beads_sync_interval_s = max(
+            0.0,
+            float(
+                raw_beads_sync
+                if raw_beads_sync
+                else data.get("beads_sync_interval_s", DEFAULT_BEADS_SYNC_INTERVAL_S)
+            ),
+        )
+    except (TypeError, ValueError):
+        beads_sync_interval_s = DEFAULT_BEADS_SYNC_INTERVAL_S
     try:
         cooldown_s = max(60.0, float(data.get("cooldown_seconds", DEFAULT_COOLDOWN_S)))
     except (TypeError, ValueError):
@@ -606,6 +622,7 @@ def load_proactive_config(
         max_proposals_per_tick=max_proposals,
         max_release_alerts_per_tick=max_release_alerts,
         poll_interval_s=poll_interval_s,
+        beads_sync_interval_s=beads_sync_interval_s,
         cooldown_seconds=cooldown_s,
         preferred_worker=preferred_worker,
         quiet_hours=quiet_hours,
@@ -3514,6 +3531,7 @@ def execute_proactive_plan(
     ledger: FactoryLedger,
     spawn_local_fn: Callable[[str, str], dict[str, Any]],
     spawn_remote_fn: Callable[[str, str, str], dict[str, Any]] | None = None,
+    sync_beads_fn: Callable[[str, str], Mapping[str, Any] | None] | None = None,
     notify_agent_fn: Callable[[str], bool | Mapping[str, Any]] | None = None,
     subagent_tier_fn: Callable[[ProactiveCandidate], Mapping[str, Any]] | None = None,
     fast_path_fn: Callable[[ProactiveCandidate], Mapping[str, Any] | None] | None = None,
@@ -3643,29 +3661,63 @@ def execute_proactive_plan(
         if dry_run:
             spawned.append({"issue_id": cand.issue_id, "repo": cand.repo, "machine": target_machine or "local", "dry_run": True})
             continue
-        try:
+        def _invoke_spawn() -> dict[str, Any]:
             if target_machine:
                 if spawn_remote_fn is not None:
-                    res = spawn_remote_fn(target_machine, raw_path or cand.repo_path, cand.issue_id)
-                else:
-                    res = run_remote_factory_json(
-                        target_machine,
-                        ["spawn", "--repo", raw_path or cand.repo_path, cand.issue_id, "--no-focus"],
-                        timeout_s=45.0,
-                    )
-            else:
-                res = spawn_local_fn(cand.repo_path, cand.issue_id)
-            ledger.record_event(
-                "proactive_spawn",
-                {
-                    "dedupe_key": cand.dedupe_key(),
-                    "issue_id": cand.issue_id,
-                    "repo": cand.repo,
-                    "machine": target_machine or "local",
-                    "execution_mode": plan.execution_mode,
-                    "result": res,
-                },
-            )
+                    return spawn_remote_fn(target_machine, raw_path or cand.repo_path, cand.issue_id)
+                return run_remote_factory_json(
+                    target_machine,
+                    ["spawn", "--repo", raw_path or cand.repo_path, cand.issue_id, "--no-focus"],
+                    timeout_s=45.0,
+                )
+            return spawn_local_fn(cand.repo_path, cand.issue_id)
+
+        beads_sync_retried = False
+        try:
+            try:
+                res = _invoke_spawn()
+            except Exception as exc:
+                if dry_run or sync_beads_fn is None or not is_missing_issue_error(str(exc), cand.issue_id):
+                    raise
+                canon_repo = canonical_repo_name(cand.repo, cand.repo_path, cand.machine)
+                sync_ok = False
+                sync_err = ""
+                try:
+                    sync_res = sync_beads_fn(canon_repo, target_machine)
+                    if isinstance(sync_res, Mapping):
+                        summary = sync_res.get("summary") if isinstance(sync_res.get("summary"), Mapping) else {}
+                        sync_ok = bool(summary.get("ok", sync_res.get("ok", True)))
+                        sync_err = str(sync_res.get("error") or "")
+                    else:
+                        sync_ok = bool(sync_res)
+                except Exception as sync_exc:
+                    sync_ok = False
+                    sync_err = str(sync_exc)
+                ledger.record_event(
+                    "proactive_beads_sync",
+                    {
+                        "trigger": "missing_issue_retry",
+                        "dedupe_key": cand.dedupe_key(),
+                        "issue_id": cand.issue_id,
+                        "repo": canon_repo,
+                        "machine": target_machine or "local",
+                        "ok": sync_ok,
+                        "error": sync_err,
+                    },
+                )
+                beads_sync_retried = True
+                res = _invoke_spawn()
+            spawn_payload: dict[str, Any] = {
+                "dedupe_key": cand.dedupe_key(),
+                "issue_id": cand.issue_id,
+                "repo": cand.repo,
+                "machine": target_machine or "local",
+                "execution_mode": plan.execution_mode,
+                "result": res,
+            }
+            if beads_sync_retried:
+                spawn_payload["beads_sync_retried"] = True
+            ledger.record_event("proactive_spawn", spawn_payload)
             lane_id = str((res or {}).get("lane_id") or "") if isinstance(res, Mapping) else ""
             ledger.resolve_proactive_proposals(
                 dedupe_key=cand.dedupe_key(),
@@ -3680,15 +3732,16 @@ def execute_proactive_plan(
                 resolved_by="proactive_spawn",
                 now=ref_now,
             )
-            spawned.append(
-                {
-                    "issue_id": cand.issue_id,
-                    "repo": cand.repo,
-                    "machine": target_machine or "local",
-                    "execution_mode": plan.execution_mode,
-                    "result": res,
-                }
-            )
+            spawn_entry: dict[str, Any] = {
+                "issue_id": cand.issue_id,
+                "repo": cand.repo,
+                "machine": target_machine or "local",
+                "execution_mode": plan.execution_mode,
+                "result": res,
+            }
+            if beads_sync_retried:
+                spawn_entry["beads_sync_retried"] = True
+            spawned.append(spawn_entry)
         except Exception as exc:
             errors.append(f"spawn {cand.dedupe_key()}: {exc}")
             if not dry_run:

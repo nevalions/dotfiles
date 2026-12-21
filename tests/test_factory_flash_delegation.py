@@ -665,6 +665,7 @@ class TestProactiveFastPathIntegration(unittest.TestCase):
                 mock.patch("lib.controller.discover_local_bead_repos", return_value=[]),
                 mock.patch("lib.controller.collect_local_beads", return_value={"issues": [], "repo_paths": []}),
                 mock.patch("lib.controller.load_fleet_config", return_value=FleetConfig(role="master", host_name="bay-claw")),
+                mock.patch("lib.controller.sync_fleet_beads", return_value={"summary": {"ok": True}, "offline_machines": []}),
                 mock.patch("lib.controller.run_remote_factory_ctl", side_effect=fake_remote_ctl),
                 mock.patch("lib.proactive.run_remote_factory_json") as mock_remote_spawn,
             ):
