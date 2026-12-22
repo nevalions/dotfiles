@@ -93,6 +93,7 @@ EVENT_FEED_LIMIT = 60
 DESCRIPTION_LIMIT = 400
 STATS_KEYS: tuple[str, ...] = ("filters", "summary", "stages", "verdicts", "failures", "tokens", "permissions", "timeseries", "agent_tasks", "jev")
 _PERMISSION_ALERT_SOURCES: frozenset[str] = frozenset({"permission_blocked", "ceo_permission", "proactive_permission"})
+_NON_DECISION_ALERT_SOURCES: frozenset[str] = frozenset({"git_freshness", "git_freshness_fallback"})
 
 
 def _jsonable(value: Any) -> Any:
@@ -406,7 +407,11 @@ def build_pending_decisions(
     for al in alerts:
         if al.status != "open":
             continue
-        if al.source == "ceo_blocked" or al.source in _PERMISSION_ALERT_SOURCES:
+        if (
+            al.source == "ceo_blocked"
+            or al.source in _PERMISSION_ALERT_SOURCES
+            or al.source in _NON_DECISION_ALERT_SOURCES
+        ):
             continue
         if not include_unverified_timeouts and al.source in _UNVERIFIED_TIMEOUT_SOURCES:
             continue

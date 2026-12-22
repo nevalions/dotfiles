@@ -3481,6 +3481,33 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             return 0
         return 1
 
+    if action == "sync-repos":
+        ctl = _make_controller(args)
+        explicit_repos = list(args.repo) if getattr(args, "repo", None) else None
+        report = ctl.sync_git_freshness_alerts(
+            fetch=not bool(getattr(args, "no_fetch", False)),
+            repos=explicit_repos,
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            pulled_n = int(report.get("pulled_count") or 0)
+            breaking_n = int(report.get("breaking_count") or 0)
+            resolved_n = int(report.get("alerts_resolved") or 0)
+            opened_n = int(report.get("alerts_opened") or 0)
+            print(
+                f"git-freshness sync: total={report.get('total', 0)} pulled={pulled_n} "
+                f"breaking={breaking_n} alerts_opened={opened_n} alerts_resolved={resolved_n}"
+            )
+            for item in report.get("pulled_repos") or ():
+                if isinstance(item, dict):
+                    detail = f" ({item['detail']})" if item.get("detail") else ""
+                    print(f"  PULLED  {item.get('repo_name')}: {str(item.get('before_sha') or '')[:8]} -> {str(item.get('after_sha') or '')[:8]}{detail}")
+            for item in report.get("breaking_repos") or ():
+                if isinstance(item, dict):
+                    print(f"  BLOCKED {item.get('repo_name')}: {item.get('reason')}: {item.get('detail')}")
+        return 0 if int(report.get("breaking_count") or 0) == 0 else 1
+
     if action == "capabilities":
         pcfg = load_proactive_config()
         min_ram = float(args.min_free_ram) if getattr(args, "min_free_ram", None) is not None else pcfg.min_free_ram_gb
@@ -6696,6 +6723,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_sd.add_argument("--json", action="store_true")
     p_fl_sd.add_argument("--config", default=None, help="Override path to fleet.json")
     p_fl_sd.set_defaults(func=cmd_fleet)
+
+    p_fl_sr = fl_sub.add_parser("sync-repos", help="Run safe automatic fast-forward pull across local repos and refresh git-freshness alerts")
+    p_fl_sr.add_argument("--repo", action="append", default=None, help="Explicit repo path to sync (repeatable)")
+    p_fl_sr.add_argument("--no-fetch", action="store_true", help="Skip git fetch and use existing remote tracking refs")
+    p_fl_sr.add_argument("--json", action="store_true")
+    p_fl_sr.add_argument("--config", default=None, help="Override path to fleet.json")
+    p_fl_sr.set_defaults(func=cmd_fleet)
 
     p_fl_cap = fl_sub.add_parser("capabilities", help="Probe local host and per-repo Factory execution capabilities")
     p_fl_cap.add_argument("--repo", action="append", default=None, help="Explicit repo path to check (repeatable)")

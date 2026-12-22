@@ -43,7 +43,7 @@ from lib.git_freshness import (
     summarize_repo_freshness,
 )
 from lib.herdr_client import HerdrClient
-from lib.hq_snapshot import build_hq_snapshot, collect_hq_snapshot
+from lib.hq_snapshot import build_hq_snapshot, build_pending_decisions, collect_hq_snapshot
 from lib.jev_questions import FactoryJevRouter, load_jevgate
 from lib.ledger import FactoryLedger
 from lib.llm_router import FlashRouter, LLMProviderSpec
@@ -612,6 +612,129 @@ class TestSpawnAndFreshnessAlerts(unittest.TestCase):
             self.assertFalse(opt_res["auto_pull_enabled"])
             self.assertEqual(_git(opt_repo, "rev-parse", "HEAD"), opt_local)
             self.assertEqual(opt_res["alerts_opened"], 1)
+
+    def test_auto_pull_resolves_identical_dirty_stale_rebase_head_tag_pinned_and_excludes_decisions(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-unblock-") as td:
+            base = Path(td)
+            ctl, ledger = self._make_controller(base / "state.db")
+
+            # 1) Upstream-identical dirty tracked + untracked files fast-forward losslessly while keeping unrelated WIP.
+            id_origin, id_repo = _init_repo_with_origin(base, name="identical-dirty")
+            _advance_origin(base, id_origin, filename="app.py", content="version = 2\n", peer_name="p-id")
+            id_up = _advance_origin(base, id_origin, filename="added.txt", content="from upstream\n", peer_name="p-id")
+            (id_repo / "app.py").write_text("version = 2\n", encoding="utf-8")
+            (id_repo / "added.txt").write_text("from upstream\n", encoding="utf-8")
+            (id_repo / "unrelated_wip.txt").write_text("keep me\n", encoding="utf-8")
+            id_entry = probe_repo_freshness(id_repo, fetch=True, repo_name="identical-dirty")
+            id_res = auto_pull_repo(id_entry)
+            self.assertEqual(id_res.action, "pulled", msg=id_res)
+            self.assertFalse(id_res.breaking)
+            self.assertIn("upstream-identical", id_res.detail)
+            self.assertEqual(_git(id_repo, "rev-parse", "HEAD"), id_up)
+            self.assertEqual((id_repo / "app.py").read_text(encoding="utf-8"), "version = 2\n")
+            self.assertEqual((id_repo / "added.txt").read_text(encoding="utf-8"), "from upstream\n")
+            self.assertEqual((id_repo / "unrelated_wip.txt").read_text(encoding="utf-8"), "keep me\n")
+
+            # Real conflicting edit (even 1 byte different from origin/main) MUST still fail closed untouched.
+            _advance_origin(base, id_origin, filename="app.py", content="version = 3\n", peer_name="p-id")
+            (id_repo / "app.py").write_text("version = 3-local\n", encoding="utf-8")
+            diff_res = auto_pull_repo(probe_repo_freshness(id_repo, fetch=True, repo_name="identical-dirty"))
+            self.assertTrue(diff_res.breaking)
+            self.assertEqual(diff_res.reason, "dirty_conflict")
+            self.assertEqual((id_repo / "app.py").read_text(encoding="utf-8"), "version = 3-local\n")
+
+            # 2) Stale .git/REBASE_HEAD without rebase-merge/rebase-apply does NOT block auto-pull,
+            #    while real rebase-merge directory DOES block.
+            rb_origin, rb_repo = _init_repo_with_origin(base, name="stale-rebase")
+            rb_up1 = _advance_origin(base, rb_origin, filename="r1.txt", content="r1\n", peer_name="p-rb")
+            (rb_repo / ".git" / "REBASE_HEAD").write_text("deadbeef\n", encoding="utf-8")
+            rb_res = auto_pull_repo(probe_repo_freshness(rb_repo, fetch=True, repo_name="stale-rebase"))
+            self.assertEqual(rb_res.action, "pulled", msg=rb_res)
+            self.assertFalse(rb_res.breaking)
+            self.assertEqual(_git(rb_repo, "rev-parse", "HEAD"), rb_up1)
+
+            _advance_origin(base, rb_origin, filename="r2.txt", content="r2\n", peer_name="p-rb")
+            (rb_repo / ".git" / "rebase-merge").mkdir()
+            rb_active = auto_pull_repo(probe_repo_freshness(rb_repo, fetch=True, repo_name="stale-rebase"))
+            self.assertTrue(rb_active.breaking)
+            self.assertEqual(rb_active.reason, "git_operation_in_progress")
+            self.assertIn("rebase", rb_active.detail)
+
+            # 3) Tag-pinned clone (remote.origin.fetch only fetches tags) is classified as pinned (non-breaking),
+            #    and detached HEAD without local default branch skips cleanly without raising a breaking alert.
+            tag_origin, tag_seed = _init_repo_with_origin(base, name="tag-seed")
+            _git(tag_seed, "tag", "v1.0.0")
+            _git(tag_seed, "push", "origin", "v1.0.0")
+            tag_clone = base / "tag-pinned"
+            subprocess.run(
+                ["git", "clone", "--branch", "v1.0.0", "--single-branch", str(tag_origin), str(tag_clone)],
+                check=True,
+                capture_output=True,
+            )
+            _advance_origin(base, tag_origin, filename="later.txt", content="later\n", peer_name="p-tag")
+            tag_entry = probe_repo_freshness(tag_clone, fetch=True, repo_name="tag-pinned")
+            self.assertEqual(tag_entry.status, "pinned")
+            self.assertFalse(tag_entry.fetch_attempted)
+            self.assertFalse(tag_entry.needs_attention)
+            self.assertEqual(tag_entry.summary_label(), "pinned")
+            tag_pull = auto_pull_repo(tag_entry)
+            self.assertEqual(tag_pull.action, "skipped")
+            self.assertFalse(tag_pull.breaking)
+            self.assertEqual(tag_pull.reason, "tag_pinned")
+
+            det_origin, det_repo = _init_repo_with_origin(base, name="detached-no-main")
+            det_sha = _git(det_repo, "rev-parse", "HEAD")
+            _git(det_repo, "checkout", "--detach", det_sha)
+            _git(det_repo, "branch", "-D", "main")
+            _advance_origin(base, det_origin, filename="d.txt", content="d\n", peer_name="p-det")
+            det_pull = auto_pull_repo(probe_repo_freshness(det_repo, fetch=True, repo_name="detached-no-main"))
+            self.assertEqual(det_pull.action, "skipped")
+            self.assertFalse(det_pull.breaking)
+            self.assertEqual(det_pull.reason, "detached_head")
+
+            # 4) git_freshness / git_freshness_fallback alerts stay Dash warns and NEVER pollute PENDING HUMAN DECISIONS.
+            ledger.open_alert(
+                "1 local repo(s) auto-pull blocked",
+                body="identical-dirty (dirty_conflict)",
+                source="git_freshness",
+                dedupe_key="hq:git_freshness:repos",
+            )
+            ledger.open_alert(
+                "Spawn fallback",
+                body="offline",
+                source="git_freshness_fallback",
+                dedupe_key="git_freshness:fallback:demo:lane-1",
+            )
+            open_alerts = ledger.list_alerts(open_only=True)
+            self.assertEqual(len(open_alerts), 2)
+            self.assertEqual(build_pending_decisions(alerts=open_alerts, lanes=[]), [])
+            att = collect_attention(lanes=[], releases=[], progress={}, alerts=open_alerts)
+            self.assertEqual(len(att), 2)
+            self.assertTrue(all(item.severity == "warn" for item in att))
+
+            # 5) `factory-ctl fleet sync-repos --repo <path> --json` runs auto-pull on demand.
+            cli_origin, cli_repo = _init_repo_with_origin(base, name="cli-sync")
+            cli_up = _advance_origin(base, cli_origin, filename="c.txt", content="c\n", peer_name="p-cli")
+            cli = subprocess.run(
+                [
+                    sys.executable,
+                    str(FACTORY_CTL),
+                    "--db",
+                    str(base / "cli.db"),
+                    "fleet",
+                    "sync-repos",
+                    "--repo",
+                    str(cli_repo),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            cli_data = json.loads(cli.stdout)
+            self.assertEqual(cli_data["pulled_count"], 1)
+            self.assertEqual(cli_data["breaking_count"], 0)
+            self.assertEqual(_git(cli_repo, "rev-parse", "HEAD"), cli_up)
 
     def test_auto_approve_done_allows_protected_freshness_alert(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gf-approve-") as td:
