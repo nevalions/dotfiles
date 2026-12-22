@@ -44,6 +44,7 @@ from lib.agy_watch import (  # noqa: E402
     load_agy_watch_config,
     run_agy_smoke,
     save_agy_watch_config,
+    summarize_agy_startup_errors,
     validate_releases_url,
 )
 from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate, read_json  # noqa: E402
@@ -4198,6 +4199,36 @@ def cmd_agy_watch(args: argparse.Namespace) -> int:
                 if getattr(args, "sync_dolt", None) is not None
                 else existing.sync_dolt
             ),
+            collect_startup_errors=(
+                bool(args.collect_startup_errors)
+                if getattr(args, "collect_startup_errors", None) is not None
+                else existing.collect_startup_errors
+            ),
+            startup_error_window_s=(
+                float(args.startup_error_window)
+                if getattr(args, "startup_error_window", None) is not None
+                else existing.startup_error_window_s
+            ),
+            startup_error_unrecovered_threshold=(
+                int(args.startup_error_unrecovered_threshold)
+                if getattr(args, "startup_error_unrecovered_threshold", None) is not None
+                else existing.startup_error_unrecovered_threshold
+            ),
+            startup_error_burst_threshold=(
+                int(args.startup_error_burst_threshold)
+                if getattr(args, "startup_error_burst_threshold", None) is not None
+                else existing.startup_error_burst_threshold
+            ),
+            startup_error_post_upgrade_burst_threshold=(
+                int(args.startup_error_post_upgrade_burst_threshold)
+                if getattr(args, "startup_error_post_upgrade_burst_threshold", None) is not None
+                else existing.startup_error_post_upgrade_burst_threshold
+            ),
+            startup_error_post_upgrade_window_s=(
+                float(args.startup_error_post_upgrade_window)
+                if getattr(args, "startup_error_post_upgrade_window", None) is not None
+                else existing.startup_error_post_upgrade_window_s
+            ),
         )
         saved = save_agy_watch_config(cfg, config_path=cfg_path)
         print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
@@ -4215,12 +4246,115 @@ def cmd_agy_watch(args: argparse.Namespace) -> int:
         ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
         items = ledger.list_agy_watch_items(status=None if getattr(args, "all", False) else "open")
         states = ledger.list_agy_watch_items(source_type="agy_host_state")
+        now_ts = time.time()
+        startup_records = list(ledger.list_agy_startup_errors(since=now_ts - 86400.0, limit=500))
+        if not getattr(args, "local", False) and not args.db:
+            try:
+                fleet_cfg = load_fleet_config()
+                if fleet_cfg.role == "master" or fleet_cfg.machines:
+                    seen_ids = {(r.machine or fleet_cfg.resolved_host_name(), r.error_id) for r in startup_records}
+                    for snap in collect_fleet_snapshots(
+                        fleet_config=fleet_cfg,
+                        include_beads=False,
+                        include_tokens=False,
+                        include_skills=False,
+                    ):
+                        if not snap.ok:
+                            continue
+                        for rec in snap.agy_startup_errors:
+                            if rec.created_at < (now_ts - 86400.0):
+                                continue
+                            key = (rec.machine or snap.machine, rec.error_id)
+                            if key not in seen_ids:
+                                seen_ids.add(key)
+                                startup_records.append(rec)
+            except Exception:
+                pass
         payload = {
             "config": cfg.to_dict(),
             "host_states": [item.to_dict() for item in states],
             "tracked_items": [item.to_dict() for item in items if item.source_type != "agy_host_state"],
+            "startup_errors_24h": summarize_agy_startup_errors(
+                startup_records, now=now_ts, window_s=86400.0, recent_limit=10
+            ),
         }
         print(json.dumps(payload, indent=2))
+        return 0
+
+    if action == "errors":
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        now_ts = time.time()
+        raw_since_hours = getattr(args, "since_hours", 24.0)
+        since_hours = 24.0 if raw_since_hours is None else float(raw_since_hours)
+        since_ts = now_ts - max(0.0, since_hours) * 3600.0 if since_hours > 0 else None
+        lim = max(1, int(getattr(args, "limit", 100) or 100))
+        records = list(
+            ledger.list_agy_startup_errors(
+                since=since_ts,
+                machine=getattr(args, "host", None) or None,
+                agy_version=getattr(args, "version", None) or None,
+                error_kind=getattr(args, "kind", None) or None,
+                unrecovered_only=bool(getattr(args, "unrecovered", False)),
+                limit=max(500, lim),
+            )
+        )
+        if not getattr(args, "local", False) and not args.db:
+            try:
+                fleet_cfg = load_fleet_config()
+                if fleet_cfg.role == "master" or fleet_cfg.machines:
+                    seen_ids = {(r.machine or fleet_cfg.resolved_host_name(), r.error_id) for r in records}
+                    for snap in collect_fleet_snapshots(
+                        fleet_config=fleet_cfg,
+                        include_beads=False,
+                        include_tokens=False,
+                        include_skills=False,
+                    ):
+                        if not snap.ok:
+                            continue
+                        for rec in snap.agy_startup_errors:
+                            if since_ts is not None and rec.created_at < since_ts:
+                                continue
+                            if getattr(args, "host", None) and (rec.machine or snap.machine) != args.host:
+                                continue
+                            if getattr(args, "version", None) and rec.agy_version != args.version:
+                                continue
+                            if getattr(args, "kind", None) and rec.error_kind != args.kind:
+                                continue
+                            if getattr(args, "unrecovered", False) and rec.recovered:
+                                continue
+                            key = (rec.machine or snap.machine, rec.error_id)
+                            if key not in seen_ids:
+                                seen_ids.add(key)
+                                records.append(rec)
+            except Exception:
+                pass
+        records.sort(key=lambda r: r.created_at, reverse=True)
+        summary = summarize_agy_startup_errors(
+            records,
+            now=now_ts,
+            window_s=(since_hours * 3600.0 if since_hours > 0 else None),
+            recent_limit=lim,
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(summary, indent=2))
+        else:
+            print(
+                f"AGY startup errors (window={since_hours:g}h): total={summary['total']} "
+                f"unrecovered={summary['unrecovered']} recovered={summary['recovered']}"
+            )
+            if summary["by_kind"]:
+                print("  by_kind:    " + ", ".join(f"{k}={v}" for k, v in sorted(summary["by_kind"].items())))
+            if summary["by_host"]:
+                print("  by_host:    " + ", ".join(f"{k}={v}" for k, v in sorted(summary["by_host"].items())))
+            if summary["by_version"]:
+                print("  by_version: " + ", ".join(f"{k}={v}" for k, v in sorted(summary["by_version"].items())))
+            for row in summary["recent"][:20]:
+                status_tag = "RECOVERED" if row.get("recovered") else "FAILED"
+                print(
+                    f"  - [{status_tag}] {row.get('machine') or 'local'} agy={row.get('agy_version') or '?'} "
+                    f"{row.get('error_kind')} lane={row.get('lane_id') or '-'} role={row.get('role') or '-'} "
+                    f"exp={row.get('expected_model') or '-'} got={row.get('propagated_model_label') or '-'}"
+                )
         return 0
 
     if action == "tick":
@@ -6835,6 +6969,14 @@ def build_parser() -> argparse.ArgumentParser:
     aw_dl_grp = p_aw_init.add_mutually_exclusive_group()
     aw_dl_grp.add_argument("--dolt-sync", action="store_true", dest="sync_dolt", default=None, help="Enable best-effort bd dolt push")
     aw_dl_grp.add_argument("--no-dolt-sync", action="store_false", dest="sync_dolt", help="Disable best-effort bd dolt push")
+    aw_se_grp = p_aw_init.add_mutually_exclusive_group()
+    aw_se_grp.add_argument("--startup-errors", action="store_true", dest="collect_startup_errors", default=None, help="Collect live Factory AGY startup errors and file beads when broken")
+    aw_se_grp.add_argument("--no-startup-errors", action="store_false", dest="collect_startup_errors", help="Disable live Factory AGY startup error bead filing")
+    p_aw_init.add_argument("--startup-error-window", type=float, default=None, help="Rolling window seconds for live AGY startup error aggregation (default: 21600)")
+    p_aw_init.add_argument("--startup-error-unrecovered-threshold", type=int, default=None, help="Unrecovered startup errors required to file a bead (default: 1)")
+    p_aw_init.add_argument("--startup-error-burst-threshold", type=int, default=None, help="Total startup errors in window required to file a bead (default: 3)")
+    p_aw_init.add_argument("--startup-error-post-upgrade-burst-threshold", type=int, default=None, help="Total startup errors within 24h after an AGY upgrade required to file a bead (default: 2)")
+    p_aw_init.add_argument("--startup-error-post-upgrade-window", type=float, default=None, help="Post-upgrade heightened-sensitivity window in seconds (default: 86400)")
     p_aw_init.add_argument("--paused", action="store_true", help="Initialize paused")
     p_aw_init.add_argument("--disabled", action="store_true", help="Initialize disabled")
     p_aw_init.add_argument("--config", default=None, help="Override path to agy-watch.json")
@@ -6842,8 +6984,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_aw_st = aw_sub.add_parser("status", help="Show agy-watch policy, host AGY versions, and tracked beads")
     p_aw_st.add_argument("--all", action="store_true", help="Include resolved items")
+    p_aw_st.add_argument("--local", action="store_true", help="Only inspect local startup errors (skip remote fleet snapshots)")
     p_aw_st.add_argument("--config", default=None, help="Override path to agy-watch.json")
     p_aw_st.set_defaults(func=cmd_agy_watch)
+
+    p_aw_err = aw_sub.add_parser("errors", help="Inspect collected live AGY startup errors across local and fleet hosts")
+    p_aw_err.add_argument("--since-hours", type=float, default=24.0, help="Lookback window in hours (0 for all)")
+    p_aw_err.add_argument("--host", default=None, help="Filter by host/machine name")
+    p_aw_err.add_argument("--version", default=None, help="Filter by AGY CLI version")
+    p_aw_err.add_argument("--kind", default=None, help="Filter by error_kind (e.g. model_mismatch, model_permanently_failed)")
+    p_aw_err.add_argument("--unrecovered", action="store_true", help="Show only unrecovered startup errors")
+    p_aw_err.add_argument("--local", action="store_true", help="Only inspect local ledger (skip remote fleet snapshots)")
+    p_aw_err.add_argument("--limit", type=int, default=100, help="Maximum recent records to return")
+    p_aw_err.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_aw_err.set_defaults(func=cmd_agy_watch)
 
     p_aw_tk = aw_sub.add_parser("tick", help="Run one AGY version-bump & compatibility smoke watch tick now")
     p_aw_tk.add_argument("--force", action="store_true", default=False, help="Ignore poll intervals and enabled/paused gates")

@@ -68,6 +68,7 @@ from .capabilities import (
     has_honcho_api_key,
     has_honcho_plugin,
     has_remote_factory_branch,
+    probe_agy_version,
     probe_host_capabilities,
 )
 from .dashboard import (
@@ -210,6 +211,7 @@ from .jev_questions import (
     promote_model_tier,
 )
 from .ledger import (
+    AgyStartupErrorRecord,
     FactoryLedger,
     LaneRecord,
     PiTeamRunAdapter,
@@ -1303,11 +1305,14 @@ class FactoryController:
         )
         self._explicit_agy_watch_config = agy_watch_config
         self.agy_watch_config = agy_watch_config or load_agy_watch_config()
+        self._cached_agy_version: str = ""
+        self._cached_agy_version_at: float = 0.0
         self.agy_watcher = agy_watcher or AgyWatcher(
             self.ledger,
             host_name=self.fleet_config.resolved_host_name(),
             remote_hosts_fn=self._agy_watch_remote_hosts,
             remote_smoke_fn=self._agy_watch_remote_smoke,
+            startup_errors_fn=self._agy_watch_startup_errors,
         )
         self._agy_watch_thread: threading.Thread | None = None
         self._explicit_jev_watch_config = jev_watch_config
@@ -2316,6 +2321,18 @@ class FactoryController:
             err_text = f"{exc} {exc.stderr}".lower()
             if "agent_not_ready" in err_text or "blocked during startup" in err_text:
                 ceo_blocked = True
+                ceo_st = self._pane_agy_bootstrap_status(ceo_pane, expected_model=MODEL_CEO)
+                self._record_agy_startup_error(
+                    None,
+                    role="ceo",
+                    pane_id=ceo_pane,
+                    error_kind=self._classify_bootstrap_error_kind(ceo_st, default="startup_blocked"),
+                    status_dict=ceo_st,
+                    expected_model=MODEL_CEO,
+                    recovered=False,
+                    excerpt=str(ceo_st.get("excerpt") or f"{exc} {exc.stderr}").strip()[:500],
+                    meta={"source": "launch_ceo"},
+                )
             else:
                 raise
         replayed_lanes: list[str] = []
@@ -2753,6 +2770,18 @@ class FactoryController:
             err_text = f"{exc} {exc.stderr}".lower()
             if "agent_not_ready" in err_text or "blocked during startup" in err_text:
                 blocked = True
+                pro_st = self._pane_agy_bootstrap_status(pane_id, expected_model=cfg.model)
+                self._record_agy_startup_error(
+                    None,
+                    role="proactive",
+                    pane_id=pane_id,
+                    error_kind=self._classify_bootstrap_error_kind(pro_st, default="startup_blocked"),
+                    status_dict=pro_st,
+                    expected_model=cfg.model,
+                    recovered=False,
+                    excerpt=str(pro_st.get("excerpt") or f"{exc} {exc.stderr}").strip()[:500],
+                    meta={"source": "launch_proactive"},
+                )
             else:
                 raise
         if not blocked and not resumed:
@@ -2972,6 +3001,119 @@ class FactoryController:
         if not isinstance(payload, dict):
             raise RuntimeError(f"Unexpected remote agy-smoke response from {machine}")
         return payload
+
+    def _current_agy_version(self) -> str:
+        now = time.monotonic()
+        if self._cached_agy_version and (now - self._cached_agy_version_at) < 300.0:
+            return self._cached_agy_version
+        try:
+            ver = str(probe_agy_version() or "").strip()
+        except Exception:
+            ver = ""
+        if ver:
+            self._cached_agy_version = ver
+            self._cached_agy_version_at = now
+        return ver or self._cached_agy_version
+
+    @staticmethod
+    def _classify_bootstrap_error_kind(
+        status: Mapping[str, Any] | None,
+        *,
+        default: str = "bootstrap_stalled",
+    ) -> str:
+        st = status or {}
+        if st.get("model_mismatch"):
+            return "model_mismatch"
+        if st.get("model_permanently_failed"):
+            return "model_permanently_failed"
+        if st.get("auto_mode") == "missing":
+            return "auto_mode_missing"
+        return default
+
+    def _record_agy_startup_error(
+        self,
+        lane: LaneRecord | None,
+        *,
+        role: str = "",
+        pane_id: str = "",
+        error_kind: str = "startup_blocked",
+        status_dict: Mapping[str, Any] | None = None,
+        expected_model: str = "",
+        recovered: bool = False,
+        attempts: int = 1,
+        err_sig: str = "",
+        excerpt: str = "",
+        meta: Mapping[str, Any] | None = None,
+    ) -> None:
+        st = status_dict or {}
+        final_excerpt = str(excerpt or st.get("excerpt") or "").strip()[:500]
+        try:
+            self.ledger.record_agy_startup_error(
+                error_kind=error_kind,
+                machine=self.fleet_config.resolved_host_name(),
+                agy_version=self._current_agy_version(),
+                lane_id=lane.lane_id if lane is not None else None,
+                issue_id=lane.issue_id if lane is not None else "",
+                repo_name=lane.repo_name if lane is not None else "",
+                stage=lane.stage if lane is not None else "",
+                role=role,
+                pane_id=pane_id,
+                expected_model=expected_model,
+                propagated_model_label=str(st.get("propagated_model_label") or ""),
+                model_flag_failed=int(st.get("model_flag_failed") or 0),
+                model_resolution_errors=int(st.get("model_resolution_errors") or 0),
+                network_timeouts=int(st.get("network_timeouts") or 0),
+                ccpa_fallback=bool(st.get("ccpa_fallback")),
+                recovered=recovered,
+                attempts=attempts,
+                err_sig=err_sig,
+                log_path=str(st.get("log_path") or ""),
+                excerpt=final_excerpt,
+                meta=meta,
+            )
+        except Exception:
+            pass
+
+    def _agy_watch_startup_errors(self, since: float, *, include_remote: bool = True) -> list[AgyStartupErrorRecord]:
+        local_host = self.fleet_config.resolved_host_name()
+        combined: list[AgyStartupErrorRecord] = []
+        seen: set[tuple[str, str]] = set()
+        for rec in self.ledger.list_agy_startup_errors(since=since, limit=500):
+            host = rec.machine or local_host
+            key = (host, rec.error_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            if not rec.machine and local_host:
+                rec = replace(rec, machine=local_host)
+            combined.append(rec)
+        if not include_remote:
+            combined.sort(key=lambda r: r.created_at, reverse=True)
+            return combined
+        snaps = list(self._fleet_snapshots)
+        if not snaps:
+            fleet_cfg = self._explicit_fleet_config or load_fleet_config()
+            if fleet_cfg.role == "master" or fleet_cfg.machines:
+                try:
+                    snaps = collect_fleet_snapshots(fleet_config=fleet_cfg)
+                except Exception:
+                    snaps = []
+        for snap in snaps:
+            if not snap.ok:
+                continue
+            for rec in snap.agy_startup_errors:
+                if rec.created_at < since:
+                    continue
+                host = rec.machine or snap.machine
+                key = (host, rec.error_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if not rec.machine:
+                    rec = replace(rec, machine=snap.machine)
+                combined.append(rec)
+        combined.sort(key=lambda r: r.created_at, reverse=True)
+        return combined
 
     def _maybe_kick_agy_watch_async(self) -> bool:
         cfg = self._explicit_agy_watch_config or load_agy_watch_config()
@@ -4523,6 +4665,22 @@ class FactoryController:
                     },
                     lane_id=lane_id,
                 )
+                for blocked_name in startup_blocked:
+                    b_role = "orch" if blocked_name.startswith("orch-") else ("build" if blocked_name.startswith("build-") else "brain")
+                    b_pane = orch_pane if b_role == "orch" else (build_pane if b_role == "build" else brain_pane)
+                    b_model = self._expected_pane_model(lane, b_role)
+                    b_st = self._pane_agy_bootstrap_status(b_pane, expected_model=b_model) if b_pane else {}
+                    self._record_agy_startup_error(
+                        lane,
+                        role=b_role,
+                        pane_id=b_pane or "",
+                        error_kind=self._classify_bootstrap_error_kind(b_st, default="startup_blocked"),
+                        status_dict=b_st,
+                        expected_model=b_model,
+                        recovered=False,
+                        excerpt=str(b_st.get("excerpt") or msg)[:500],
+                        meta={"source": "spawn", "target": blocked_name},
+                    )
         elif root_pane:
             if orch_pane:
                 self.herdr.agent_prompt(
@@ -5132,6 +5290,19 @@ class FactoryController:
                             new_pid and not self._is_pane_agy_bootstrap_ready(new_pid, expected_model=exp_model)
                         ):
                             bootstrap_pending_names.append(_agent_name(role_key, lane.lane_id))
+                        self._record_agy_startup_error(
+                            lane,
+                            role=role_key,
+                            pane_id=pid,
+                            error_kind=self._classify_bootstrap_error_kind(st),
+                            status_dict=st,
+                            expected_model=exp_model,
+                            recovered=bool(
+                                rotated_ok
+                                and (not new_pid or self._is_pane_agy_bootstrap_ready(new_pid, expected_model=exp_model))
+                            ),
+                            meta={"source": "resume", "new_pane": new_pid or ""},
+                        )
                 if bootstrap_pending_names and lane.stage == "plan" and not (wt_path / FACTORY_DIR_NAME / "plan.md").exists():
                     startup_blocked = list(bootstrap_pending_names)
                     meta = dict(lane.pipeline_meta or {})
@@ -8699,6 +8870,17 @@ class FactoryController:
         new_ready = ok and (
             not new_pane or self._is_pane_agy_bootstrap_ready(new_pane, expected_model=expected_model)
         )
+        self._record_agy_startup_error(
+            rotated_lane,
+            role=role,
+            pane_id=pane_id,
+            error_kind=self._classify_bootstrap_error_kind(st),
+            status_dict=st,
+            expected_model=expected_model,
+            recovered=bool(new_ready),
+            attempts=used + 1,
+            meta={"source": "preprompt_rotate", "new_pane": new_pane or ""},
+        )
         return rotated_lane, new_ready
 
     def _handle_startup_auto_mode_missing(
@@ -8766,6 +8948,18 @@ class FactoryController:
                     },
                     lane_id=lane.lane_id,
                 )
+                self._record_agy_startup_error(
+                    updated,
+                    role=role,
+                    pane_id=pane_id,
+                    error_kind="auto_mode_missing",
+                    status_dict=st,
+                    expected_model=expected_model,
+                    recovered=False,
+                    attempts=restarts + 1,
+                    excerpt=str(st.get("excerpt") or msg)[:500],
+                    meta={"source": "startup_auto_mode_failed", "target": target_name},
+                )
                 self.ledger.open_alert(
                     f"AGY auto mode inactive: {lane.lane_id}",
                     body=msg,
@@ -8810,6 +9004,17 @@ class FactoryController:
                     },
                     lane_id=lane.lane_id,
                 )
+                self._record_agy_startup_error(
+                    updated,
+                    role=role,
+                    pane_id=pane_id,
+                    error_kind="auto_mode_missing",
+                    status_dict=st,
+                    expected_model=expected_model,
+                    recovered=False,
+                    attempts=restarts + 1,
+                    meta={"source": "startup_auto_mode_restart_failed", "target": target_name},
+                )
                 return updated
             new_pane = (
                 rotated_lane.build_pane
@@ -8835,6 +9040,17 @@ class FactoryController:
                     "ccpa_fallback": bool(st.get("ccpa_fallback")),
                 },
                 lane_id=lane.lane_id,
+            )
+            self._record_agy_startup_error(
+                updated,
+                role=role,
+                pane_id=pane_id,
+                error_kind="auto_mode_missing",
+                status_dict=st,
+                expected_model=expected_model,
+                recovered=True,
+                attempts=restarts + 1,
+                meta={"source": "startup_auto_mode_restart", "new_pane": new_pane or "", "target": target_name},
             )
             try:
                 self._publish_sidebar_stats(agent_statuses=statuses)
@@ -8919,6 +9135,18 @@ class FactoryController:
                 },
                 lane_id=lane.lane_id,
             )
+            self._record_agy_startup_error(
+                updated,
+                role=role,
+                pane_id=pane_id,
+                error_kind=reason_code,
+                status_dict=st,
+                expected_model=expected_model,
+                recovered=False,
+                attempts=restarts + 1,
+                excerpt=str(st.get("excerpt") or msg)[:500],
+                meta={"source": "startup_bootstrap_failed", "target": target_name},
+            )
             self.ledger.open_alert(
                 f"AGY bootstrap failed: {lane.lane_id}",
                 body=msg,
@@ -8965,6 +9193,17 @@ class FactoryController:
                 },
                 lane_id=lane.lane_id,
             )
+            self._record_agy_startup_error(
+                updated,
+                role=role,
+                pane_id=pane_id,
+                error_kind=reason_code,
+                status_dict=st,
+                expected_model=expected_model,
+                recovered=False,
+                attempts=restarts + 1,
+                meta={"source": "startup_bootstrap_restart_failed", "target": target_name},
+            )
             return updated
         new_pane = (
             rotated_lane.build_pane
@@ -8996,6 +9235,17 @@ class FactoryController:
                 "attempt": restarts + 1,
             },
             lane_id=lane.lane_id,
+        )
+        self._record_agy_startup_error(
+            updated,
+            role=role,
+            pane_id=pane_id,
+            error_kind=reason_code,
+            status_dict=st,
+            expected_model=expected_model,
+            recovered=True,
+            attempts=restarts + 1,
+            meta={"source": "startup_bootstrap_restart", "new_pane": new_pane or "", "target": target_name},
         )
         try:
             self._publish_sidebar_stats(agent_statuses=statuses)
@@ -9243,24 +9493,40 @@ class FactoryController:
         if not self._is_pane_agy_bootstrap_ready(intake_pane, expected_model=lead_expected_model):
             st = self._pane_agy_bootstrap_status(intake_pane, expected_model=lead_expected_model)
             if st.get("log_readable") and (st.get("model_permanently_failed") or st.get("model_mismatch")):
+                failed_pane = intake_pane
                 rotated_lane, ok = self._rotate_pane(lane, lead_role, allow_bootstrap_incomplete=True)
                 if not ok:
                     return None
                 lane = rotated_lane
                 intake_pane = lane.orch_pane if lead_role == "orch" else lane.brain_pane
                 if not self._is_pane_agy_bootstrap_ready(intake_pane, expected_model=lead_expected_model):
+                    meta = dict(lane.pipeline_meta or {})
                     meta["startup_intake_pending"] = True
                     meta["startup_bootstrap_pending"] = True
                     meta["startup_model_error_last_sig"] = err_sig
                     meta["startup_model_error_retries"] = attempts + 1
                     meta["startup_model_error_last_at"] = time.time()
-                    return self.ledger.update_lane(
+                    updated_rot = self.ledger.update_lane(
                         lane.lane_id,
                         status="RUN",
                         blocker_summary=f"Rotated unhydrated {lead_role} pane after plan model error; waiting for bootstrap"[:240],
                         failure_category=None,
                         pipeline_meta=meta,
                     )
+                    self._record_agy_startup_error(
+                        updated_rot,
+                        role=lead_role,
+                        pane_id=failed_pane or "",
+                        error_kind="plan_model_not_specified",
+                        status_dict=st,
+                        expected_model=lead_expected_model,
+                        recovered=True,
+                        attempts=attempts + 1,
+                        err_sig=err_sig,
+                        excerpt=tail_after_err.strip()[:500],
+                        meta={"source": "startup_model_error_rotate", "new_pane": intake_pane or ""},
+                    )
+                    return updated_rot
             else:
                 return None
 
@@ -9314,6 +9580,18 @@ class FactoryController:
                 },
                 lane_id=lane.lane_id,
             )
+            self._record_agy_startup_error(
+                updated,
+                role=lead_role,
+                pane_id=lead_pane or "",
+                error_kind="plan_model_not_specified",
+                expected_model=lead_expected_model,
+                recovered=False,
+                attempts=attempts + 1,
+                err_sig=err_sig,
+                excerpt=tail_after_err.strip()[:500],
+                meta={"source": "startup_model_error_recovery_failed", "error": err_msg or "delivery_failed"},
+            )
             return updated
 
         cleaned_meta, _ = _clear_startup_pending_meta(meta)
@@ -9341,6 +9619,18 @@ class FactoryController:
                 "attempts": attempts + 1,
             },
             lane_id=lane.lane_id,
+        )
+        self._record_agy_startup_error(
+            updated,
+            role=lead_role,
+            pane_id=lead_pane or "",
+            error_kind="plan_model_not_specified",
+            expected_model=lead_expected_model,
+            recovered=True,
+            attempts=attempts + 1,
+            err_sig=err_sig,
+            excerpt=tail_after_err.strip()[:500],
+            meta={"source": "startup_model_error_recovered"},
         )
         try:
             self._publish_sidebar_stats(agent_statuses=statuses)
@@ -9397,6 +9687,8 @@ class FactoryController:
         expected_model = self._expected_pane_model(lane, role)
         rotated = False
         if not self._is_pane_agy_bootstrap_ready(pane_id, expected_model=expected_model):
+            failed_stage_pane = pane_id
+            stage_st = self._pane_agy_bootstrap_status(failed_stage_pane, expected_model=expected_model)
             rotated_lane, ok = self._rotate_pane(lane, role, allow_bootstrap_incomplete=True)
             if not ok:
                 return None
@@ -9408,13 +9700,27 @@ class FactoryController:
                 meta["stage_model_error_retries"] = attempts + 1
                 meta["stage_model_error_last_at"] = time.time()
                 meta["stage_model_error_last_sig"] = err_sig
-                return self.ledger.update_lane(
+                updated_stage_rot = self.ledger.update_lane(
                     lane.lane_id,
                     status="RUN",
                     blocker_summary=f"Rotated unhydrated {role} pane after model error; waiting for AGY bootstrap"[:240],
                     failure_category=None,
                     pipeline_meta=meta,
                 )
+                self._record_agy_startup_error(
+                    updated_stage_rot,
+                    role=role,
+                    pane_id=failed_stage_pane or "",
+                    error_kind="plan_model_not_specified",
+                    status_dict=stage_st,
+                    expected_model=expected_model,
+                    recovered=False,
+                    attempts=attempts + 1,
+                    err_sig=err_sig,
+                    excerpt=tail_after_err.strip()[:500],
+                    meta={"source": "stage_model_error_rotate", "new_pane": pane_id or ""},
+                )
+                return updated_stage_rot
         _nudge_target, prompt_text = self._resume_nudge(lane)
         if not prompt_text:
             return None
@@ -9444,6 +9750,18 @@ class FactoryController:
                 },
                 lane_id=lane.lane_id,
             )
+            self._record_agy_startup_error(
+                updated,
+                role=role,
+                pane_id=pane_id or "",
+                error_kind="plan_model_not_specified",
+                expected_model=expected_model,
+                recovered=False,
+                attempts=attempts + 1,
+                err_sig=err_sig,
+                excerpt=tail_after_err.strip()[:500],
+                meta={"source": "stage_model_error_recovery_failed", "rotated": rotated},
+            )
             return updated
         meta["stage_model_error_last_sig"] = err_sig
         updated = self.ledger.update_lane(
@@ -9469,6 +9787,18 @@ class FactoryController:
                 "attempts": attempts + 1,
             },
             lane_id=lane.lane_id,
+        )
+        self._record_agy_startup_error(
+            updated,
+            role=role,
+            pane_id=pane_id or "",
+            error_kind="plan_model_not_specified",
+            expected_model=expected_model,
+            recovered=True,
+            attempts=attempts + 1,
+            err_sig=err_sig,
+            excerpt=tail_after_err.strip()[:500],
+            meta={"source": "stage_model_error_recovered", "rotated": rotated},
         )
         try:
             self._publish_sidebar_stats(agent_statuses=statuses)

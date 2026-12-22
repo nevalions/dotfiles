@@ -44,9 +44,12 @@ from .fleet import (
     split_machine_key,
     summarize_fleet_agents,
 )
+from .agy_watch import summarize_agy_startup_errors
 from .kube_watch import KubeWatchConfig
 from .ledger import (
     AgentTaskRecord,
+    AgyStartupErrorRecord,
+    AgyWatchItem,
     AlertRecord,
     EventRecord,
     FactoryLedger,
@@ -1086,6 +1089,8 @@ def build_hq_snapshot(
     ceo_blocked: bool = False,
     ceo_detail: str = "",
     permission_requests: Sequence[PermissionRequestRecord] | None = None,
+    agy_watch_items: Sequence[AgyWatchItem] | None = None,
+    agy_startup_errors: Sequence[AgyStartupErrorRecord] | None = None,
     max_lanes: int = DEFAULT_MAX_LANES,
     since: str = "all",
     errors: Mapping[str, str] | None = None,
@@ -1306,6 +1311,22 @@ def build_hq_snapshot(
         "wiki_hub": _jsonable(wiki_hub) if wiki_hub is not None else None,
         "gates": dict(gates or {}),
         "fleet": [_jsonable(h) for h in (fleet_hosts or ())],
+        "agy_watch": {
+            "host_states": [
+                item.to_dict() for item in (agy_watch_items or ()) if item.source_type == "agy_host_state"
+            ],
+            "open_items": [
+                item.to_dict()
+                for item in (agy_watch_items or ())
+                if item.source_type != "agy_host_state" and item.status == "open"
+            ],
+            "startup_errors_24h": summarize_agy_startup_errors(
+                list(agy_startup_errors or ()),
+                now=ref_now,
+                window_s=86400.0,
+                recent_limit=10,
+            ),
+        },
         "proactive": proactive_out,
         "autospawn_repos": autospawn_repos,
         "config": _jsonable(config_summary) if config_summary is not None else None,
@@ -1395,6 +1416,10 @@ def collect_hq_snapshot(
     release_events = list(_try("release_events", lambda: load_release_events(ledger), []))
     alerts = list(_try("alerts", lambda: ledger.list_alerts(open_only=True), []))
     permission_requests = list(_try("permission_requests", lambda: ledger.list_permission_requests(limit=500), []))
+    agy_watch_items = list(_try("agy_watch_items", lambda: ledger.list_agy_watch_items(limit=200), []))
+    agy_startup_errors = list(
+        _try("agy_startup_errors", lambda: ledger.list_agy_startup_errors(since=time.time() - 86400.0, limit=500), [])
+    )
     proactive_proposals = list(_try("proactive_proposals", lambda: ledger.list_proactive_proposals(status="pending"), []))
     wiki_lock = _try("wiki_lock", lambda: ledger.lock_status("wiki"), None)
     wiki_queue = _try("wiki_queue", wiki_queue_fn, None) if wiki_queue_fn is not None else _try("wiki_queue", ledger.wiki_queue_summary, None)
@@ -1432,6 +1457,7 @@ def collect_hq_snapshot(
         fleet_snaps = list(async_results.get("fleet") or [])
         if fleet_snaps:
             beads_snapshot = merge_beads_snapshots(beads_snapshot, fleet_snaps)
+            seen_agy_err = {(r.machine or "local", r.error_id) for r in agy_startup_errors}
             for rsnap in fleet_snaps:
                 fleet_hosts.append(rsnap.summary_dict())
                 if not rsnap.ok:
@@ -1450,6 +1476,11 @@ def collect_hq_snapshot(
                 releases.extend(rsnap.releases)
                 alerts.extend(rsnap.open_alerts)
                 permission_requests.extend(rsnap.permission_requests)
+                for aerr in getattr(rsnap, "agy_startup_errors", ()) or ():
+                    akey = (aerr.machine or rsnap.machine, aerr.error_id)
+                    if akey not in seen_agy_err:
+                        seen_agy_err.add(akey)
+                        agy_startup_errors.append(aerr)
                 events.extend(rsnap.recent_events)
                 progress.update(rsnap.progress)
                 statuses.update(rsnap.agent_statuses)
@@ -1549,6 +1580,8 @@ def collect_hq_snapshot(
         ceo_blocked=ceo_blocked,
         ceo_detail=ceo_detail,
         permission_requests=permission_requests,
+        agy_watch_items=agy_watch_items,
+        agy_startup_errors=agy_startup_errors,
         max_lanes=effective_max_lanes,
         since=since,
         errors=errors,

@@ -34,6 +34,7 @@ from .beads import (
 from .herdr_backends import HerdrError, run_cli
 from .ledger import (
     AgentTaskRecord,
+    AgyStartupErrorRecord,
     AlertRecord,
     EventRecord,
     FactoryLedger,
@@ -213,6 +214,7 @@ class RemoteHostSnapshot:
     skill_attempt_totals: list[SkillAttemptTotalRecord] = field(default_factory=list)
     skill_evaluations: list[SkillEvaluationRecord] = field(default_factory=list)
     permission_requests: list[PermissionRequestRecord] = field(default_factory=list)
+    agy_startup_errors: list[AgyStartupErrorRecord] = field(default_factory=list)
     agy_version: str = ""
 
     def summary_dict(self) -> dict[str, Any]:
@@ -250,6 +252,8 @@ class RemoteHostSnapshot:
             "watch_running": self.watch_running,
             "tokens_total": tokens_total,
             "agent_tasks_total": len(self.agent_tasks),
+            "agy_version": self.agy_version,
+            "agy_startup_errors": len(self.agy_startup_errors),
             "ts": self.ts,
         }
 
@@ -1077,6 +1081,10 @@ def build_local_snapshot(
         for r in ledger.list_permission_requests(limit=500)
         if not (r.status == "open" and r.lane_id and r.lane_id in closed_lane_ids)
     ]
+    agy_startup_errors = [
+        r.to_dict()
+        for r in ledger.list_agy_startup_errors(since=ref_now - 7 * 86400, limit=300)
+    ]
 
     progress_out: dict[str, dict[str, Any]] = {}
     for ln in lanes:
@@ -1166,6 +1174,7 @@ def build_local_snapshot(
         "skill_attempt_totals": skill_attempt_totals,
         "skill_evaluations": skill_evaluations,
         "permission_requests": permission_requests,
+        "agy_startup_errors": agy_startup_errors,
         "beads_snapshot": beads_payload,
     }
 
@@ -1225,6 +1234,11 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
     permission_requests = [
         _permission_request_from_dict(item, machine=machine)
         for item in (payload.get("permission_requests") or [])
+        if isinstance(item, Mapping)
+    ]
+    agy_startup_errors = [
+        AgyStartupErrorRecord.from_dict(item, default_machine=machine)
+        for item in (payload.get("agy_startup_errors") or [])
         if isinstance(item, Mapping)
     ]
 
@@ -1327,6 +1341,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         skill_attempt_totals=skill_attempt_totals,
         skill_evaluations=skill_evaluations,
         permission_requests=permission_requests,
+        agy_startup_errors=agy_startup_errors,
         agy_version=str(payload.get("agy_version") or "").strip(),
     )
 

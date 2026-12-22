@@ -1092,6 +1092,28 @@ def summarize_event(ev: EventRecord) -> tuple[str, str]:
         return (f"proactive escalated {p.get('issue_id') or ''}".strip(), "error")
     if kind == "proactive_proposal":
         return (f"proposed {p.get('issue_id') or ''} ({p.get('repo') or ''})".strip(), "warn")
+    if kind == "agy_version_changed":
+        host = _clean(p.get("host") or "")
+        prev_v = _clean(p.get("previous_version") or "?")
+        cur_v = _clean(p.get("version") or "?")
+        return (f"agy updated {host}: {prev_v}→{cur_v}"[:48], "warn")
+    if kind == "agy_watch_signal":
+        host = _clean(p.get("host") or "")
+        err_kind = _clean(p.get("error_kind") or p.get("status") or "alert")
+        bid = _clean(p.get("bead_id") or "")
+        suffix = f" ({bid})" if bid else ""
+        return (f"agy-watch {host}: {err_kind}{suffix}"[:48], "error")
+    if kind in ("startup_bootstrap_restart", "startup_auto_mode_restart", "pane_bootstrap_preprompt_rotate"):
+        role = _clean(p.get("role") or "")
+        reason = _clean(p.get("reason") or ("auto_mode" if "auto_mode" in kind else "bootstrap"))
+        return (f"agy rotate {role} ({reason})"[:48], "warn")
+    if kind in ("startup_bootstrap_failed", "startup_auto_mode_failed"):
+        role = _clean(p.get("role") or "")
+        reason = _clean(p.get("reason") or "auto_mode_missing")
+        return (f"agy startup failed {role} ({reason})"[:48], "error")
+    if kind in ("startup_model_error_recovered", "stage_model_error_recovered"):
+        role = _clean(p.get("role") or "")
+        return (f"agy model err recovered ({role})"[:48], "warn")
     if kind.startswith("release_"):
         rid = str(p.get("release_id") or "")
         style = "error" if "fail" in kind else "normal"

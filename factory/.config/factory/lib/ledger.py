@@ -327,6 +327,33 @@ CREATE TABLE IF NOT EXISTS agy_watch_items (
     meta_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS agy_startup_errors (
+    error_id TEXT PRIMARY KEY,
+    machine TEXT NOT NULL DEFAULT '',
+    agy_version TEXT NOT NULL DEFAULT '',
+    lane_id TEXT,
+    issue_id TEXT NOT NULL DEFAULT '',
+    repo_name TEXT NOT NULL DEFAULT '',
+    stage TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    pane_id TEXT NOT NULL DEFAULT '',
+    error_kind TEXT NOT NULL,
+    expected_model TEXT NOT NULL DEFAULT '',
+    propagated_model_label TEXT NOT NULL DEFAULT '',
+    model_flag_failed INTEGER NOT NULL DEFAULT 0,
+    model_resolution_errors INTEGER NOT NULL DEFAULT 0,
+    network_timeouts INTEGER NOT NULL DEFAULT 0,
+    ccpa_fallback INTEGER NOT NULL DEFAULT 0,
+    recovered INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    err_sig TEXT NOT NULL DEFAULT '',
+    log_path TEXT NOT NULL DEFAULT '',
+    excerpt TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    resolved_at REAL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE TABLE IF NOT EXISTS jev_watch_items (
     fingerprint TEXT PRIMARY KEY,
     source_type TEXT NOT NULL,
@@ -479,6 +506,9 @@ CREATE INDEX IF NOT EXISTS idx_kube_watch_status ON kube_watch_items (status, so
 CREATE INDEX IF NOT EXISTS idx_kube_watch_bead ON kube_watch_items (bead_id);
 CREATE INDEX IF NOT EXISTS idx_agy_watch_status ON agy_watch_items (status, source_type, last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_agy_watch_host ON agy_watch_items (host, source_type);
+CREATE INDEX IF NOT EXISTS idx_agy_startup_errors_created ON agy_startup_errors (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agy_startup_errors_kind_ver ON agy_startup_errors (error_kind, agy_version, created_at);
+CREATE INDEX IF NOT EXISTS idx_agy_startup_errors_lane ON agy_startup_errors (lane_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_jev_watch_status ON jev_watch_items (status, source_type, last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_thinker_watch_items_status ON thinker_watch_items(status, item_type, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_wiki_queue_status ON wiki_queue (status, created_at);
@@ -1554,6 +1584,96 @@ class PermissionRequestRecord:
             "resolved_at": self.resolved_at,
             "wait_seconds": self.wait_seconds,
         }
+
+
+@dataclass(frozen=True)
+class AgyStartupErrorRecord:
+    error_id: str
+    machine: str
+    agy_version: str
+    lane_id: str | None
+    issue_id: str
+    repo_name: str
+    stage: str
+    role: str
+    pane_id: str
+    error_kind: str
+    expected_model: str
+    propagated_model_label: str
+    model_flag_failed: int
+    model_resolution_errors: int
+    network_timeouts: int
+    ccpa_fallback: bool
+    recovered: bool
+    attempts: int
+    err_sig: str
+    log_path: str
+    excerpt: str
+    created_at: float
+    resolved_at: float | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "error_id": self.error_id,
+            "machine": self.machine,
+            "agy_version": self.agy_version,
+            "lane_id": self.lane_id,
+            "issue_id": self.issue_id,
+            "repo_name": self.repo_name,
+            "stage": self.stage,
+            "role": self.role,
+            "pane_id": self.pane_id,
+            "error_kind": self.error_kind,
+            "expected_model": self.expected_model,
+            "propagated_model_label": self.propagated_model_label,
+            "model_flag_failed": self.model_flag_failed,
+            "model_resolution_errors": self.model_resolution_errors,
+            "network_timeouts": self.network_timeouts,
+            "ccpa_fallback": self.ccpa_fallback,
+            "recovered": self.recovered,
+            "attempts": self.attempts,
+            "err_sig": self.err_sig,
+            "log_path": self.log_path,
+            "excerpt": self.excerpt,
+            "created_at": self.created_at,
+            "resolved_at": self.resolved_at,
+            "meta": dict(self.meta),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any], *, default_machine: str = "") -> AgyStartupErrorRecord:
+        meta_raw = raw.get("meta")
+        meta = dict(meta_raw) if isinstance(meta_raw, Mapping) else {}
+        resolved_raw = raw.get("resolved_at")
+        resolved_at = float(resolved_raw) if isinstance(resolved_raw, (int, float)) else None
+        lane_raw = raw.get("lane_id")
+        return cls(
+            error_id=str(raw.get("error_id") or ""),
+            machine=str(raw.get("machine") or default_machine or "").strip(),
+            agy_version=str(raw.get("agy_version") or "").strip(),
+            lane_id=str(lane_raw) if lane_raw else None,
+            issue_id=str(raw.get("issue_id") or ""),
+            repo_name=str(raw.get("repo_name") or ""),
+            stage=str(raw.get("stage") or ""),
+            role=str(raw.get("role") or ""),
+            pane_id=str(raw.get("pane_id") or ""),
+            error_kind=str(raw.get("error_kind") or "startup_blocked"),
+            expected_model=str(raw.get("expected_model") or ""),
+            propagated_model_label=str(raw.get("propagated_model_label") or ""),
+            model_flag_failed=int(raw.get("model_flag_failed") or 0),
+            model_resolution_errors=int(raw.get("model_resolution_errors") or 0),
+            network_timeouts=int(raw.get("network_timeouts") or 0),
+            ccpa_fallback=bool(raw.get("ccpa_fallback")),
+            recovered=bool(raw.get("recovered")),
+            attempts=int(raw.get("attempts") or 1),
+            err_sig=str(raw.get("err_sig") or ""),
+            log_path=str(raw.get("log_path") or ""),
+            excerpt=str(raw.get("excerpt") or ""),
+            created_at=float(raw.get("created_at") or 0.0),
+            resolved_at=resolved_at,
+            meta=meta,
+        )
 
 
 class FactoryLedger:
@@ -4072,13 +4192,19 @@ class FactoryLedger:
         summary: str = "",
         now: float | None = None,
         meta: Mapping[str, Any] | None = None,
+        clear_bead_id: bool = False,
     ) -> AgyWatchItem:
         ts = time.time() if now is None else float(now)
         meta_json = json.dumps(dict(meta or {}), sort_keys=True, ensure_ascii=False)
         resolved_at = ts if status == "resolved" else None
+        bead_update_sql = (
+            "excluded.bead_id"
+            if clear_bead_id
+            else "CASE WHEN excluded.bead_id != '' THEN excluded.bead_id ELSE agy_watch_items.bead_id END"
+        )
         with self._connect() as conn:
             conn.execute(
-                """
+                f"""
                 INSERT INTO agy_watch_items (
                     fingerprint, source_type, host, version, status,
                     bead_id, repo_root, title, summary,
@@ -4089,10 +4215,7 @@ class FactoryLedger:
                     host = excluded.host,
                     version = excluded.version,
                     status = excluded.status,
-                    bead_id = CASE
-                        WHEN excluded.bead_id != '' THEN excluded.bead_id
-                        ELSE agy_watch_items.bead_id
-                    END,
+                    bead_id = {bead_update_sql},
                     repo_root = CASE
                         WHEN excluded.repo_root != '' THEN excluded.repo_root
                         ELSE agy_watch_items.repo_root
@@ -4208,6 +4331,169 @@ class FactoryLedger:
                 params,
             ).fetchall()
         return [self._row_to_agy_watch_item(r) for r in rows]
+
+    @staticmethod
+    def _row_to_agy_startup_error(row: sqlite3.Row) -> AgyStartupErrorRecord:
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except (TypeError, ValueError):
+            meta = {}
+        return AgyStartupErrorRecord(
+            error_id=str(row["error_id"]),
+            machine=str(row["machine"] or ""),
+            agy_version=str(row["agy_version"] or ""),
+            lane_id=str(row["lane_id"]) if row["lane_id"] else None,
+            issue_id=str(row["issue_id"] or ""),
+            repo_name=str(row["repo_name"] or ""),
+            stage=str(row["stage"] or ""),
+            role=str(row["role"] or ""),
+            pane_id=str(row["pane_id"] or ""),
+            error_kind=str(row["error_kind"] or ""),
+            expected_model=str(row["expected_model"] or ""),
+            propagated_model_label=str(row["propagated_model_label"] or ""),
+            model_flag_failed=int(row["model_flag_failed"] or 0),
+            model_resolution_errors=int(row["model_resolution_errors"] or 0),
+            network_timeouts=int(row["network_timeouts"] or 0),
+            ccpa_fallback=bool(row["ccpa_fallback"]),
+            recovered=bool(row["recovered"]),
+            attempts=int(row["attempts"] or 1),
+            err_sig=str(row["err_sig"] or ""),
+            log_path=str(row["log_path"] or ""),
+            excerpt=str(row["excerpt"] or ""),
+            created_at=float(row["created_at"]),
+            resolved_at=float(row["resolved_at"]) if row["resolved_at"] is not None else None,
+            meta=meta,
+        )
+
+    def record_agy_startup_error(
+        self,
+        *,
+        error_kind: str,
+        machine: str = "",
+        agy_version: str = "",
+        lane_id: str | None = None,
+        issue_id: str = "",
+        repo_name: str = "",
+        stage: str = "",
+        role: str = "",
+        pane_id: str = "",
+        expected_model: str = "",
+        propagated_model_label: str = "",
+        model_flag_failed: int = 0,
+        model_resolution_errors: int = 0,
+        network_timeouts: int = 0,
+        ccpa_fallback: bool = False,
+        recovered: bool = False,
+        attempts: int = 1,
+        err_sig: str = "",
+        log_path: str = "",
+        excerpt: str = "",
+        now: float | None = None,
+        resolved_at: float | None = None,
+        meta: Mapping[str, Any] | None = None,
+        error_id: str | None = None,
+    ) -> AgyStartupErrorRecord:
+        ts = time.time() if now is None else float(now)
+        eid = (error_id or "").strip() or f"agyerr-{uuid.uuid4().hex[:12]}"
+        res_ts = (ts if recovered else None) if resolved_at is None else float(resolved_at)
+        bounded_excerpt = str(excerpt or "").strip()[:500]
+        meta_json = json.dumps(dict(meta or {}), sort_keys=True, ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agy_startup_errors (
+                    error_id, machine, agy_version, lane_id, issue_id, repo_name,
+                    stage, role, pane_id, error_kind, expected_model, propagated_model_label,
+                    model_flag_failed, model_resolution_errors, network_timeouts,
+                    ccpa_fallback, recovered, attempts, err_sig, log_path, excerpt,
+                    created_at, resolved_at, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(error_id) DO UPDATE SET
+                    machine = excluded.machine,
+                    agy_version = excluded.agy_version,
+                    recovered = excluded.recovered,
+                    attempts = excluded.attempts,
+                    excerpt = CASE WHEN excluded.excerpt != '' THEN excluded.excerpt ELSE agy_startup_errors.excerpt END,
+                    resolved_at = excluded.resolved_at,
+                    meta_json = excluded.meta_json
+                """,
+                (
+                    eid,
+                    str(machine or "").strip(),
+                    str(agy_version or "").strip(),
+                    lane_id,
+                    str(issue_id or ""),
+                    str(repo_name or ""),
+                    str(stage or ""),
+                    str(role or ""),
+                    str(pane_id or ""),
+                    str(error_kind or "startup_blocked").strip() or "startup_blocked",
+                    str(expected_model or ""),
+                    str(propagated_model_label or ""),
+                    max(0, int(model_flag_failed or 0)),
+                    max(0, int(model_resolution_errors or 0)),
+                    max(0, int(network_timeouts or 0)),
+                    1 if ccpa_fallback else 0,
+                    1 if recovered else 0,
+                    max(1, int(attempts or 1)),
+                    str(err_sig or ""),
+                    str(log_path or ""),
+                    bounded_excerpt,
+                    ts,
+                    res_ts,
+                    meta_json,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM agy_startup_errors WHERE error_id = ?",
+                (eid,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_agy_startup_error(row)
+
+    def list_agy_startup_errors(
+        self,
+        *,
+        since: float | None = None,
+        machine: str | None = None,
+        agy_version: str | None = None,
+        error_kind: str | None = None,
+        lane_id: str | None = None,
+        unrecovered_only: bool = False,
+        limit: int = 500,
+    ) -> list[AgyStartupErrorRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if machine:
+            clauses.append("machine = ?")
+            params.append(str(machine))
+        if agy_version:
+            clauses.append("agy_version = ?")
+            params.append(str(agy_version))
+        if error_kind:
+            clauses.append("error_kind = ?")
+            params.append(str(error_kind))
+        if lane_id:
+            clauses.append("lane_id = ?")
+            params.append(str(lane_id))
+        if unrecovered_only:
+            clauses.append("recovered = 0")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT * FROM agy_startup_errors {where} ORDER BY created_at DESC LIMIT ?",
+                    params,
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [self._row_to_agy_startup_error(r) for r in rows]
 
     @staticmethod
     def _row_to_jev_watch_item(row: sqlite3.Row) -> dict[str, Any]:

@@ -101,7 +101,7 @@ def _make_fake_agy_runner(
     log_text: str | None = None,
 ):
     effective_log = (
-        f"I1218 19:00:00.000 1 model_config_manager.go:410] {AGY_MODEL_PROPAGATED_MARKER} label=\"Gemini 4 Hydrogen (Low)\"\n"
+        f"I1218 19:00:00.000 1 model_config_manager.go:410] {AGY_MODEL_PROPAGATED_MARKER} label=\"Gemini Helium (High)\"\n"
         f"I1218 19:00:01.000 1 experiment_manager.go:94] {AGY_EXPERIMENTS_REFRESHED_MARKER}\n"
         if log_text is None
         else log_text
@@ -812,6 +812,7 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
             )
             warn_res = aw_mod.run_agy_smoke(
                 host_name="bay-claw",
+                model="gemini-4-neon-high",
                 dotfiles_repo=REPO_ROOT,
                 which_fn=lambda _b: "/usr/local/bin/agy",
                 run_fn=_make_fake_agy_runner(log_text=recovered_log),
@@ -877,6 +878,413 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
             self.assertEqual(clean_res["status"], "ok")
             self.assertEqual(clean_res["checks"]["cli_log_markers"]["transient_model_errors"], [])
             self.assertEqual(clean_res["checks"]["cli_log_markers"]["network_timeouts"], [])
+
+    def test_run_agy_smoke_fails_on_model_mismatch_and_permanent_flag_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-smoke-mm-") as td, mock.patch.dict(
+            os.environ,
+            {
+                "FACTORY_PROACTIVE_CONFIG": str(Path(td) / "proactive.json"),
+                "FACTORY_THINKER_WATCH_CONFIG": str(Path(td) / "thinker-watch.json"),
+                "FACTORY_EXPERIMENTS_CONFIG": str(Path(td) / "experiments.json"),
+            },
+        ):
+            mismatch_log = (
+                f'I1222 10:15:00.000 1 model_config_manager.go:410] {AGY_MODEL_PROPAGATED_MARKER} label="Gemini Neon (High)"\n'
+                f'I1222 10:15:01.000 1 experiment_manager.go:118] {AGY_EXPERIMENTS_REFRESHED_MARKER}\n'
+            )
+            mm_res = aw_mod.run_agy_smoke(
+                host_name="archlinux",
+                model="gemini-helium-high",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=_make_fake_agy_runner(log_text=mismatch_log),
+            )
+            self.assertEqual(mm_res["status"], "fail")
+            self.assertEqual(mm_res["failed_checks"], ["cli_log_markers"])
+            self.assertTrue(mm_res["checks"]["cli_log_markers"]["model_mismatch"])
+            self.assertEqual(mm_res["checks"]["cli_log_markers"]["propagated_model_label"], "Gemini Neon (High)")
+
+            perm_fail_log = (
+                "W1222 10:15:10.000 1 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                "W1222 10:15:20.000 1 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                f"I1222 10:15:25.000 1 experiment_manager.go:118] {AGY_EXPERIMENTS_REFRESHED_MARKER}\n"
+            )
+            pf_res = aw_mod.run_agy_smoke(
+                host_name="archlinux",
+                model="gemini-helium-high",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=_make_fake_agy_runner(log_text=perm_fail_log),
+            )
+            self.assertEqual(pf_res["status"], "fail")
+            self.assertTrue(pf_res["checks"]["cli_log_markers"]["model_permanently_failed"])
+            self.assertEqual(pf_res["checks"]["cli_log_markers"]["model_flag_failed"], 2)
+
+    def test_watcher_tracks_version_upgrade_and_files_auto_factory_bead_on_startup_errors(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-watch-se-") as td:
+            root = Path(td)
+            ledger = FactoryLedger(db_path=root / "state.db")
+            repo = root / "dotfiles"
+            repo.mkdir()
+
+            now_val = [10_000.0]
+            current_ver = ["1.6.1"]
+            open_beads: list[BeadIssue] = []
+            created_calls: list[dict[str, object]] = []
+            dolt_pushes: list[Path] = []
+
+            def fake_smoke(**kwargs):
+                ver = current_ver[0]
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "host": kwargs.get("host_name") or "bay-claw",
+                    "version": ver,
+                    "failed_checks": [],
+                    "warn_checks": [],
+                    "summary": f"agy {ver}: all 5 smoke checks passed",
+                }
+
+            def fake_create(repo_root, title, **kwargs):
+                bid = f"dotfiles-se-{len(created_calls) + 1}"
+                created_calls.append({"repo_root": repo_root, "title": title, **kwargs})
+                return BeadIssue(id=bid, title=title, status="open", priority=kwargs.get("priority", 1))
+
+            watcher = aw_mod.AgyWatcher(
+                ledger,
+                host_name="bay-claw",
+                local_version_fn=lambda: current_ver[0],
+                local_smoke_fn=fake_smoke,
+                list_open_beads_fn=lambda _r: (list(open_beads), None),
+                create_bead_fn=fake_create,
+                dolt_push_fn=lambda r: (dolt_pushes.append(r) or True),
+                now_fn=lambda: now_val[0],
+            )
+            cfg = aw_mod.AgyWatchConfig(
+                enabled=True,
+                mode="auto_fix",
+                dotfiles_repo=str(repo),
+                check_upstream=False,
+                check_fleet=False,
+                startup_error_window_s=3600.0,
+                startup_error_unrecovered_threshold=1,
+                startup_error_burst_threshold=3,
+                startup_error_post_upgrade_burst_threshold=2,
+            )
+
+            # Tick 1: baseline 1.6.1
+            r1 = watcher.tick(cfg_override=cfg, force=True)
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["version_changes"], [])
+            self.assertEqual(created_calls, [])
+
+            # Upgrade to 1.6.2 -> records agy_version_changed event + version_changed_at
+            now_val[0] += 400.0
+            current_ver[0] = "1.6.2"
+            r2 = watcher.tick(cfg_override=cfg)
+            self.assertEqual(len(r2["version_changes"]), 1)
+            self.assertEqual(r2["version_changes"][0]["previous_version"], "1.6.1")
+            self.assertEqual(r2["version_changes"][0]["version"], "1.6.2")
+            ver_events = ledger.list_events(kind="agy_version_changed")
+            self.assertEqual(len(ver_events), 1)
+            state_item = ledger.get_agy_watch_item("agy-host-state:bay-claw")
+            self.assertIsNotNone(state_item)
+            self.assertEqual(state_item.meta.get("version_changed_at"), now_val[0])
+
+            # Record 1 auto-recovered model_permanently_failed -> below post-upgrade burst threshold (2)
+            ledger.record_agy_startup_error(
+                error_kind="model_permanently_failed",
+                machine="bay-claw",
+                agy_version="1.6.2",
+                lane_id="lane-1",
+                role="brain",
+                expected_model="gemini-helium-high",
+                model_flag_failed=2,
+                recovered=True,
+                excerpt="Failed to resolve model flag gemini-helium-high",
+                now=now_val[0] + 10.0,
+            )
+            now_val[0] += 400.0
+            r3 = watcher.tick(cfg_override=cfg)
+            self.assertEqual(created_calls, [])
+            self.assertEqual(r3["startup_error_alerts"], [])
+
+            # Record 2nd auto-recovered error within post-upgrade window -> hits post-upgrade burst threshold (2)!
+            ledger.record_agy_startup_error(
+                error_kind="model_permanently_failed",
+                machine="bay-claw",
+                agy_version="1.6.2",
+                lane_id="lane-2",
+                role="build",
+                expected_model="gemini-helium-high",
+                model_flag_failed=2,
+                recovered=True,
+                excerpt="Failed to resolve model flag gemini-helium-high",
+                now=now_val[0] + 5.0,
+            )
+            now_val[0] += 400.0
+            r4 = watcher.tick(cfg_override=cfg)
+            self.assertEqual(len(created_calls), 1)
+            self.assertEqual(len(r4["startup_error_alerts"]), 1)
+            self.assertTrue(r4["startup_error_alerts"][0]["version_changed_recently"])
+            self.assertEqual(r4["startup_error_alerts"][0]["auto_spawn"], True)
+            self.assertIn("auto-factory", created_calls[0]["labels"])
+            self.assertIn("agy-startup-error", created_calls[0]["labels"])
+            self.assertIn("1.6.1", created_calls[0]["description"])
+            self.assertEqual(len(dolt_pushes), 1)
+            bead1_id = r4["beads_created"][0]["bead_id"]
+            open_beads.append(BeadIssue(id=bead1_id, title=str(created_calls[0]["title"]), status="open", priority=1))
+
+            # Tick 5: open bead exists -> deduped, no duplicate bead created
+            now_val[0] += 400.0
+            r5 = watcher.tick(cfg_override=cfg)
+            self.assertEqual(len(created_calls), 1)
+            self.assertEqual(r5["beads_created"], [])
+
+            # Simulate closing the bead in Beads -> marks agy_watch_item resolved & does NOT re-file on old errors
+            open_beads.clear()
+            now_val[0] += 400.0
+            r6 = watcher.tick(cfg_override=cfg)
+            self.assertEqual(len(created_calls), 1)
+            resolved_item = ledger.get_agy_watch_item("agy-startup-error:bay-claw:1.6.2:model_permanently_failed")
+            self.assertIsNotNone(resolved_item)
+            self.assertEqual(resolved_item.status, "resolved")
+
+            # New unrecovered error AFTER resolution -> re-arms and files a fresh auto-factory bead immediately
+            ledger.record_agy_startup_error(
+                error_kind="model_permanently_failed",
+                machine="bay-claw",
+                agy_version="1.6.2",
+                lane_id="lane-3",
+                role="brain",
+                expected_model="gemini-helium-high",
+                recovered=False,
+                excerpt="plan model not specified",
+                now=now_val[0] + 10.0,
+            )
+            now_val[0] += 400.0
+            r7 = watcher.tick(cfg_override=cfg)
+            self.assertEqual(len(created_calls), 2)
+            self.assertEqual(r7["beads_created"][0]["unrecovered_count"], 1)
+
+    def test_fleet_snapshot_roundtrips_agy_startup_errors_and_cli_errors_command(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-fleet-se-") as td:
+            db_path = Path(td) / "state.db"
+            ledger = FactoryLedger(db_path=db_path)
+            now_ts = 1_800_000_000.0
+            ledger.record_agy_startup_error(
+                error_kind="model_mismatch",
+                machine="archlinux",
+                agy_version="1.6.2",
+                lane_id="kube-lvl47-1",
+                issue_id="kube-1",
+                repo_name="kube-lvl47",
+                stage="plan",
+                role="brain",
+                pane_id="p1",
+                expected_model="gemini-helium-high",
+                propagated_model_label="Gemini Neon (High)",
+                recovered=False,
+                log_path="/tmp/cli-1.log",
+                excerpt='Propagated model to LS label="Gemini Neon (High)"',
+                now=now_ts,
+            )
+            raw_snap = fleet_mod.build_local_snapshot(
+                ledger,
+                cfg=fleet_mod.FleetConfig(role="worker", host_name="archlinux"),
+                include_beads=False,
+                include_tokens=False,
+                include_skills=False,
+                now=now_ts + 5.0,
+            )
+            self.assertEqual(len(raw_snap["agy_startup_errors"]), 1)
+            snap = fleet_mod.deserialize_remote_snapshot("archlinux", raw_snap)
+            self.assertEqual(len(snap.agy_startup_errors), 1)
+            self.assertEqual(snap.agy_startup_errors[0].error_kind, "model_mismatch")
+            self.assertEqual(snap.agy_startup_errors[0].propagated_model_label, "Gemini Neon (High)")
+            self.assertEqual(snap.summary_dict()["agy_startup_errors"], 1)
+            self.assertIn("agy_version", snap.summary_dict())
+
+            proc = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "--db", str(db_path), "agy-watch", "errors", "--since-hours", "0", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["total"], 1)
+            self.assertEqual(out["unrecovered"], 1)
+            self.assertEqual(out["by_kind"], {"model_mismatch": 1})
+            self.assertEqual(out["by_version"], {"1.6.2": 1})
+
+    def test_bootstrap_log_status_returns_log_path_and_excerpt(self) -> None:
+        from lib.herdr_backends import _agy_log_bootstrap_status
+
+        with tempfile.TemporaryDirectory(prefix="agy-log-ex-") as td:
+            log_file = Path(td) / "cli-test.log"
+            log_file.write_text(
+                "I1222 10:15:00.000 1 main.go:1] starting\n"
+                "W1222 10:15:10.000 1 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                "W1222 10:15:20.000 1 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                f"I1222 10:15:25.000 1 experiment_manager.go:118] {AGY_EXPERIMENTS_REFRESHED_MARKER}\n",
+                encoding="utf-8",
+            )
+            st = _agy_log_bootstrap_status(log_file, require_model=True, expected_model="gemini-helium-high")
+            self.assertEqual(st["log_path"], str(log_file))
+            self.assertTrue(st["model_permanently_failed"])
+            self.assertIn("Failed to resolve model flag gemini-helium-high", st["excerpt"])
+            self.assertLessEqual(len(st["excerpt"]), 500)
+
+    def test_startup_error_edge_cases_readonly_rearm_since_zero_signal_dedupe_and_views(self) -> None:
+        import sqlite3
+        from lib import dashboard as dash_mod
+        from lib import hq_snapshot as hq_mod
+        from lib.ledger import EventRecord
+
+        with tempfile.TemporaryDirectory(prefix="agy-edge-") as td:
+            root = Path(td)
+            # 1) read_only=True on a pre-migration DB without agy_startup_errors table returns [] cleanly
+            ro_db = root / "old.db"
+            conn = sqlite3.connect(str(ro_db))
+            conn.execute("CREATE TABLE lanes (lane_id TEXT PRIMARY KEY)")
+            conn.commit()
+            conn.close()
+            ro_ledger = FactoryLedger(db_path=ro_db, read_only=True)
+            self.assertEqual(ro_ledger.list_agy_startup_errors(), [])
+
+            # 2) --since-hours 0 returns records older than 24h
+            db_path = root / "state.db"
+            ledger = FactoryLedger(db_path=db_path)
+            old_ts = 1_600_000_000.0
+            rec = ledger.record_agy_startup_error(
+                error_kind="auto_mode_missing",
+                machine="archlinux",
+                agy_version="1.6.2",
+                lane_id="lane-old",
+                role="brain",
+                recovered=False,
+                now=old_ts,
+            )
+            proc = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "--db", str(db_path), "agy-watch", "errors", "--since-hours", "0", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["total"], 1)
+            self.assertEqual(out["by_kind"], {"auto_mode_missing": 1})
+
+            # 3) Re-arming when create_bead fails clears stale closed bead_id and retries on next tick without spamming signals
+            rearm_ledger = FactoryLedger(db_path=root / "rearm.db")
+            repo = root / "dotfiles"
+            repo.mkdir()
+            now_val = [20_000.0]
+            open_beads: list[BeadIssue] = []
+            fail_create = [False]
+            created_ids: list[str] = []
+
+            def fake_create(_repo, title, **kwargs):
+                if fail_create[0]:
+                    raise RuntimeError("transient bd failure")
+                bid = f"dotfiles-rearm-{len(created_ids) + 1}"
+                created_ids.append(bid)
+                return BeadIssue(id=bid, title=title, status="open", priority=1)
+
+            watcher = aw_mod.AgyWatcher(
+                rearm_ledger,
+                host_name="bay-claw",
+                local_version_fn=lambda: "1.6.2",
+                local_smoke_fn=lambda **kw: {
+                    "ok": True,
+                    "status": "ok",
+                    "host": kw.get("host_name") or "bay-claw",
+                    "version": "1.6.2",
+                    "failed_checks": [],
+                    "warn_checks": [],
+                    "summary": "agy 1.6.2: all 5 smoke checks passed",
+                },
+                list_open_beads_fn=lambda _r: (list(open_beads), None),
+                create_bead_fn=fake_create,
+                dolt_push_fn=lambda _r: True,
+                now_fn=lambda: now_val[0],
+            )
+            cfg = aw_mod.AgyWatchConfig(
+                enabled=True,
+                mode="auto_fix",
+                dotfiles_repo=str(repo),
+                check_upstream=False,
+                check_fleet=False,
+            )
+            rearm_ledger.record_agy_startup_error(
+                error_kind="model_mismatch",
+                machine="bay-claw",
+                agy_version="1.6.2",
+                lane_id="l1",
+                recovered=False,
+                now=now_val[0] - 10.0,
+            )
+            r1 = watcher.tick(cfg_override=cfg, force=True)
+            self.assertEqual(len(created_ids), 1)
+            open_beads.append(BeadIssue(id=created_ids[0], title="t", status="open", priority=1))
+            sig_count_1 = len(rearm_ledger.list_events(kind="agy_watch_signal"))
+
+            # Unchanged tick does NOT spam agy_watch_signal
+            now_val[0] += 400.0
+            watcher.tick(cfg_override=cfg)
+            self.assertEqual(len(rearm_ledger.list_events(kind="agy_watch_signal")), sig_count_1)
+
+            # Close bead -> resolves item
+            open_beads.clear()
+            now_val[0] += 400.0
+            watcher.tick(cfg_override=cfg)
+            self.assertEqual(rearm_ledger.get_agy_watch_item("agy-startup-error:bay-claw:1.6.2:model_mismatch").status, "resolved")
+
+            # New error + create_bead fails -> stale bead_id must be cleared so next tick retries instead of auto-resolving
+            rearm_ledger.record_agy_startup_error(
+                error_kind="model_mismatch",
+                machine="bay-claw",
+                agy_version="1.6.2",
+                lane_id="l2",
+                recovered=False,
+                now=now_val[0] + 10.0,
+            )
+            fail_create[0] = True
+            now_val[0] += 400.0
+            r_fail = watcher.tick(cfg_override=cfg)
+            self.assertFalse(r_fail["ok"])
+            rearmed = rearm_ledger.get_agy_watch_item("agy-startup-error:bay-claw:1.6.2:model_mismatch")
+            self.assertEqual(rearmed.status, "open")
+            self.assertEqual(rearmed.bead_id, "")
+
+            # Next tick create_bead succeeds -> files fresh bead!
+            fail_create[0] = False
+            now_val[0] += 400.0
+            r_retry = watcher.tick(cfg_override=cfg)
+            self.assertTrue(r_retry["ok"])
+            self.assertEqual(len(created_ids), 2)
+
+            # 4) dashboard.summarize_event & hq_snapshot.build_hq_snapshot surface new agy_watch data
+            ev_v = EventRecord(id=1, lane_id=None, kind="agy_version_changed", payload={"host": "archlinux", "previous_version": "1.6.1", "version": "1.6.2"}, created_at=now_val[0])
+            txt, style = dash_mod.summarize_event(ev_v)
+            self.assertIn("1.6.1→1.6.2", txt)
+            self.assertEqual(style, "warn")
+
+            snap = hq_mod.build_hq_snapshot(
+                beads_snapshot={},
+                lanes=[],
+                releases=[],
+                events=[],
+                alerts=[],
+                stats_report=None,
+                agy_watch_items=rearm_ledger.list_agy_watch_items(),
+                agy_startup_errors=[rec],
+                now=old_ts + 60.0,
+            )
+            self.assertEqual(snap["agy_watch"]["startup_errors_24h"]["total"], 1)
+            self.assertEqual(len(snap["agy_watch"]["host_states"]), 1)
 
 
 if __name__ == "__main__":

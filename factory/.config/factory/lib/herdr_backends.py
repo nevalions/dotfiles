@@ -168,6 +168,8 @@ def _agy_log_bootstrap_status(
             "model_permanently_failed": False,
             "network_timeouts": 0,
             "log_readable": False,
+            "log_path": str(log_path),
+            "excerpt": "",
         }
     lines = text.splitlines()
     exp_ok = AGY_EXPERIMENTS_REFRESHED_MARKER in text
@@ -196,6 +198,21 @@ def _agy_log_bootstrap_status(
         auto_ok = True
     else:
         auto_ok = auto_mode != "missing"
+    excerpt_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if (
+            AGY_MODEL_FLAG_FAILED_RE.search(stripped)
+            or AGY_MODEL_ERROR_RE.search(stripped)
+            or AGY_EXPERIMENTS_FAILED_RE.search(stripped)
+            or AGY_NETWORK_TIMEOUT_RE.search(stripped)
+            or AGY_CCPA_FALLBACK_MARKER in stripped
+            or (model_mismatch and AGY_MODEL_PROPAGATED_MARKER in stripped)
+        ):
+            excerpt_lines.append(stripped)
+    excerpt = "\n".join(excerpt_lines[-6:])[-500:]
     return {
         "ready": exp_ok and (not require_model or (model_ok and not model_mismatch)) and auto_ok,
         "experiments_refreshed": exp_ok,
@@ -210,6 +227,8 @@ def _agy_log_bootstrap_status(
         "model_permanently_failed": model_permanently_failed,
         "network_timeouts": network_timeouts,
         "log_readable": True,
+        "log_path": str(log_path),
+        "excerpt": excerpt,
     }
 
 
@@ -818,6 +837,8 @@ class HerdrBackend(ABC):
             "model_permanently_failed": False,
             "network_timeouts": 0,
             "log_readable": False,
+            "log_path": "",
+            "excerpt": "",
         }
 
     def is_agy_bootstrap_ready(
@@ -2542,6 +2563,8 @@ class HerdrAppBackend(HerdrBackend):
             "model_permanently_failed": False,
             "network_timeouts": 0,
             "log_readable": False,
+            "log_path": "",
+            "excerpt": "",
         }
         if self.machine:
             return default_ready

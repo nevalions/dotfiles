@@ -24,10 +24,14 @@ from .beads import BeadIssue, _best_effort_bd_dolt_push, close_bead, create_bead
 from .capabilities import probe_agy_version
 from .experiments import load_experiments_config
 from .herdr_backends import (
+    AGY_EXPERIMENTS_FAILED_RE,
     AGY_EXPERIMENTS_REFRESHED_MARKER,
     AGY_MODEL_ERROR_RE,
+    AGY_MODEL_FLAG_FAILED_RE,
+    AGY_MODEL_PROPAGATED_LABEL_RE,
     AGY_MODEL_PROPAGATED_MARKER,
     AGY_NETWORK_TIMEOUT_RE,
+    agy_model_matches_label,
 )
 from .jev_questions import (
     DEFAULT_CONFIG_DIR,
@@ -40,7 +44,7 @@ from .jev_questions import (
     MODEL_ORCHESTRATOR,
     agy_model_args,
 )
-from .ledger import FactoryLedger
+from .ledger import AgyStartupErrorRecord, FactoryLedger
 from .proactive import ProactiveConfig, load_proactive_config
 from .telemetry import parse_agy_stream_json
 from .thinker_watch import ThinkerWatchConfig, load_thinker_watch_config
@@ -199,6 +203,12 @@ class AgyWatchConfig:
     smoke_model: str = MODEL_BUILDER_FAST
     smoke_timeout_s: float = 60.0
     sync_dolt: bool = True
+    collect_startup_errors: bool = True
+    startup_error_window_s: float = 21600.0
+    startup_error_unrecovered_threshold: int = 1
+    startup_error_burst_threshold: int = 3
+    startup_error_post_upgrade_burst_threshold: int = 2
+    startup_error_post_upgrade_window_s: float = 86400.0
 
     def resolved_dotfiles_repo(self) -> Path:
         raw = self.dotfiles_repo.strip()
@@ -211,6 +221,14 @@ class AgyWatchConfig:
 def _safe_float(raw: Any, default: float, *, minimum: float) -> float:
     try:
         val = float(raw)
+    except (TypeError, ValueError):
+        return max(minimum, default)
+    return max(minimum, val)
+
+
+def _safe_int(raw: Any, default: int, *, minimum: int) -> int:
+    try:
+        val = int(raw)
     except (TypeError, ValueError):
         return max(minimum, default)
     return max(minimum, val)
@@ -265,6 +283,20 @@ def load_agy_watch_config(config_path: str | Path | None = None) -> AgyWatchConf
         smoke_model=str(raw.get("smoke_model") or MODEL_BUILDER_FAST).strip() or MODEL_BUILDER_FAST,
         smoke_timeout_s=_safe_float(raw.get("smoke_timeout_s", 60.0), 60.0, minimum=10.0),
         sync_dolt=bool(raw.get("sync_dolt", True)),
+        collect_startup_errors=bool(raw.get("collect_startup_errors", True)),
+        startup_error_window_s=_safe_float(raw.get("startup_error_window_s", 21600.0), 21600.0, minimum=300.0),
+        startup_error_unrecovered_threshold=_safe_int(
+            raw.get("startup_error_unrecovered_threshold", 1), 1, minimum=1
+        ),
+        startup_error_burst_threshold=_safe_int(
+            raw.get("startup_error_burst_threshold", 3), 3, minimum=1
+        ),
+        startup_error_post_upgrade_burst_threshold=_safe_int(
+            raw.get("startup_error_post_upgrade_burst_threshold", 2), 2, minimum=1
+        ),
+        startup_error_post_upgrade_window_s=_safe_float(
+            raw.get("startup_error_post_upgrade_window_s", 86400.0), 86400.0, minimum=600.0
+        ),
     )
 
 
@@ -766,7 +798,17 @@ def run_agy_smoke(
                 else:
                     exp_ok = AGY_EXPERIMENTS_REFRESHED_MARKER in log_text
                     model_ok = AGY_MODEL_PROPAGATED_MARKER in log_text
+                    propagated_labels = AGY_MODEL_PROPAGATED_LABEL_RE.findall(log_text)
+                    propagated_model_label = propagated_labels[-1].strip() if propagated_labels else None
+                    model_mismatch = bool(
+                        model
+                        and propagated_model_label
+                        and not agy_model_matches_label(model, propagated_model_label)
+                    )
                     lines = log_text.splitlines()
+                    model_flag_failed = sum(1 for line in lines if AGY_MODEL_FLAG_FAILED_RE.search(line))
+                    experiments_failed = bool(AGY_EXPERIMENTS_FAILED_RE.search(log_text))
+                    model_permanently_failed = (not model_ok) and (model_flag_failed >= 2)
                     log_errors = [
                         line.strip()
                         for line in lines
@@ -783,9 +825,9 @@ def run_agy_smoke(
                         for line in lines
                         if AGY_NETWORK_TIMEOUT_RE.search(line)
                     ]
-                    if log_errors:
+                    if log_errors or model_mismatch or model_permanently_failed:
                         log_status = "fail"
-                    elif not exp_ok or not model_ok or transient_model_errors or network_timeouts:
+                    elif not exp_ok or not model_ok or transient_model_errors or network_timeouts or experiments_failed:
                         log_status = "warn"
                     else:
                         log_status = "ok"
@@ -793,6 +835,11 @@ def run_agy_smoke(
                         "status": log_status,
                         "experiments_refreshed": exp_ok,
                         "model_propagated": model_ok,
+                        "propagated_model_label": propagated_model_label,
+                        "model_mismatch": model_mismatch,
+                        "model_flag_failed": model_flag_failed,
+                        "experiments_failed": experiments_failed,
+                        "model_permanently_failed": model_permanently_failed,
                         "log_errors": log_errors[:10],
                         "transient_model_errors": transient_model_errors[:10],
                         "network_timeouts": network_timeouts[:10],
@@ -843,8 +890,51 @@ def _best_effort_dolt_push(repo_root: Path) -> bool:
     return _best_effort_bd_dolt_push(repo_root, timeout=25.0)
 
 
+def summarize_agy_startup_errors(
+    records: Sequence[AgyStartupErrorRecord],
+    *,
+    now: float | None = None,
+    window_s: float | None = None,
+    recent_limit: int = 10,
+) -> dict[str, Any]:
+    ref_now = time.time() if now is None else float(now)
+    cutoff = (ref_now - float(window_s)) if window_s is not None else None
+    filtered = [
+        rec for rec in records
+        if cutoff is None or rec.created_at >= cutoff
+    ]
+    filtered.sort(key=lambda r: r.created_at, reverse=True)
+    by_kind: dict[str, int] = {}
+    by_host: dict[str, int] = {}
+    by_version: dict[str, int] = {}
+    by_model: dict[str, int] = {}
+    unrecovered = 0
+    for rec in filtered:
+        if not rec.recovered:
+            unrecovered += 1
+        kind = rec.error_kind or "startup_blocked"
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        host = rec.machine or "local"
+        by_host[host] = by_host.get(host, 0) + 1
+        ver = rec.agy_version or "unknown"
+        by_version[ver] = by_version.get(ver, 0) + 1
+        if rec.expected_model:
+            by_model[rec.expected_model] = by_model.get(rec.expected_model, 0) + 1
+    return {
+        "total": len(filtered),
+        "unrecovered": unrecovered,
+        "recovered": len(filtered) - unrecovered,
+        "window_s": window_s,
+        "by_kind": by_kind,
+        "by_host": by_host,
+        "by_version": by_version,
+        "by_model": by_model,
+        "recent": [r.to_dict() for r in filtered[: max(0, int(recent_limit))]],
+    }
+
+
 class AgyWatcher:
-    """Poll installed/fleet/upstream AGY versions, run compatibility smoke tests, and file deduped dotfiles beads."""
+    """Poll installed/fleet/upstream AGY versions, run compatibility smoke tests, collect live startup errors, and file deduped dotfiles beads."""
 
     def __init__(
         self,
@@ -855,6 +945,7 @@ class AgyWatcher:
         local_smoke_fn: Callable[..., dict[str, Any]] | None = None,
         remote_hosts_fn: Callable[[], Sequence[tuple[str, str]]] | None = None,
         remote_smoke_fn: Callable[[str], dict[str, Any]] | None = None,
+        startup_errors_fn: Callable[[float], Sequence[AgyStartupErrorRecord]] | None = None,
         upstream_release_fn: Callable[[str], dict[str, Any]] | None = None,
         list_open_beads_fn: Callable[[Path], tuple[list[BeadIssue], str | None]] | None = None,
         create_bead_fn: Callable[..., BeadIssue] | None = None,
@@ -868,6 +959,9 @@ class AgyWatcher:
         self.local_smoke_fn = local_smoke_fn or run_agy_smoke
         self.remote_hosts_fn = remote_hosts_fn
         self.remote_smoke_fn = remote_smoke_fn
+        self.startup_errors_fn = startup_errors_fn or (
+            lambda since: self.ledger.list_agy_startup_errors(since=since, limit=500)
+        )
         self.upstream_release_fn = upstream_release_fn or fetch_upstream_cli_release
         self.list_open_beads_fn = list_open_beads_fn or (lambda repo: list_open_beads(repo, limit=0))
         self.create_bead_fn = create_bead_fn or create_bead
@@ -957,6 +1051,79 @@ class AgyWatcher:
         )
         return title, description, acceptance
 
+    def _format_startup_error_bead(
+        self,
+        *,
+        host: str,
+        version: str,
+        previous_version: str,
+        version_changed_recently: bool,
+        error_kind: str,
+        records: Sequence[AgyStartupErrorRecord],
+        auto_spawn: bool,
+    ) -> tuple[str, str, str]:
+        ver_label = version or "unknown"
+        total = len(records)
+        unrecovered = sum(1 for r in records if not r.recovered)
+        lanes = sorted({r.lane_id for r in records if r.lane_id})
+        roles = sorted({r.role for r in records if r.role})
+        expected_models = sorted({r.expected_model for r in records if r.expected_model})
+        got_labels = sorted({r.propagated_model_label for r in records if r.propagated_model_label})
+        title = f"[agy-watch] Fix agy {ver_label} startup error ({error_kind}) on {host}"
+        upgrade_line = (
+            f"Yes (`{previous_version or 'unknown'}` -> `{ver_label}` recently detected)"
+            if version_changed_recently
+            else (f"No (current `{ver_label}`, previous `{previous_version}`)" if previous_version else f"No (current `{ver_label}`)")
+        )
+        samples: list[dict[str, Any]] = []
+        for rec in sorted(records, key=lambda r: r.created_at, reverse=True)[:5]:
+            samples.append(
+                {
+                    "error_id": rec.error_id,
+                    "lane_id": rec.lane_id,
+                    "issue_id": rec.issue_id,
+                    "role": rec.role,
+                    "stage": rec.stage,
+                    "expected_model": rec.expected_model,
+                    "propagated_model_label": rec.propagated_model_label,
+                    "recovered": rec.recovered,
+                    "attempts": rec.attempts,
+                    "model_flag_failed": rec.model_flag_failed,
+                    "network_timeouts": rec.network_timeouts,
+                    "ccpa_fallback": rec.ccpa_fallback,
+                    "log_path": rec.log_path,
+                    "excerpt": rec.excerpt,
+                    "created_at": rec.created_at,
+                }
+            )
+        description = (
+            f"Live Factory AGY startup error telemetry detected `{error_kind}` on host `{host}` "
+            f"running `agy {ver_label}`.\n\n"
+            f"- Occurrences in window: {total} ({unrecovered} unrecovered, {total - unrecovered} auto-recovered)\n"
+            f"- Recent AGY version update: {upgrade_line}\n"
+            f"- Affected lanes: {', '.join(lanes[:10]) or 'none (singleton/unknown)'}\n"
+            f"- Affected roles: {', '.join(roles) or 'unknown'}\n"
+            f"- Expected models: {', '.join(expected_models) or 'unknown'}\n"
+            f"- Propagated model labels: {', '.join(got_labels) or 'none'}\n\n"
+            "Investigate root cause and patch the affected dotfiles integration points:\n"
+            "- `factory/.config/factory/lib/herdr_backends.py`\n"
+            "- `factory/.config/factory/lib/controller.py`\n"
+            "- `factory/.config/factory/lib/agy_watch.py`\n"
+            "- `factory/.config/factory/lib/jev_questions.py`\n"
+            "- `agy/.gemini/antigravity-cli/osc7577.py`\n\n"
+            "Recent startup error samples:\n```json\n"
+            + json.dumps(samples, indent=2, sort_keys=True)
+            + "\n```\n"
+        )
+        acceptance = (
+            "1. Root cause of the AGY startup error is identified and fixed (including regression tests).\n"
+            "2. `factory-ctl agy-smoke --json`, `python3 validate.py`, and Factory unit tests pass.\n"
+            "3. Changes are merged to `main` and synced across fleet via `factory-ctl fleet sync-dotfiles`."
+        )
+        if auto_spawn:
+            acceptance += "\n4. Auto-labeled for Factory proactive lane spawn."
+        return title, description, acceptance
+
     def tick(
         self,
         *,
@@ -998,11 +1165,14 @@ class AgyWatcher:
         beads_created: list[dict[str, Any]] = []
         beads_closed: list[dict[str, Any]] = []
         smokes_run: list[dict[str, Any]] = []
+        version_changes: list[dict[str, Any]] = []
+        startup_error_alerts: list[dict[str, Any]] = []
         errors: list[str] = []
         if beads_err:
             errors.append(f"list_open_beads:{beads_err}")
         dolt_dirty = False
         local_version = ""
+        host_versions: dict[str, str] = {}
 
         if do_local:
             self._last_local_poll_at = now
@@ -1010,12 +1180,14 @@ class AgyWatcher:
             host_targets: list[tuple[str, str, bool]] = []
             if local_version:
                 host_targets.append((self.host_name, local_version, True))
+                host_versions[self.host_name] = local_version
             if cfg.check_fleet and not skip_network and self.remote_hosts_fn is not None:
                 try:
                     for machine, rver in self.remote_hosts_fn():
                         rver_s = str(rver or "").strip()
                         if machine and machine != self.host_name and rver_s:
                             host_targets.append((machine, rver_s, False))
+                            host_versions[machine] = rver_s
                 except Exception as exc:
                     errors.append(f"remote_hosts:{exc}")
 
@@ -1025,6 +1197,13 @@ class AgyWatcher:
                 prev_version = prev_state.version if prev_state is not None else ""
                 prev_checked = prev_state.last_seen_at if prev_state is not None else 0.0
                 version_changed = bool(version and version != prev_version)
+                version_upgraded = bool(version and prev_version and version != prev_version)
+                prev_changed_at = (
+                    prev_state.meta.get("version_changed_at")
+                    if prev_state is not None and isinstance(prev_state.meta, Mapping)
+                    else None
+                )
+                version_changed_at = now if version_upgraded else prev_changed_at
                 stale = (now - prev_checked) >= cfg.smoke_max_age_s
                 if not (force or run_smoke_now or version_changed or stale):
                     continue
@@ -1048,6 +1227,26 @@ class AgyWatcher:
 
                 smoke_status = str(smoke.get("status") or "fail")
                 smoke_version = str(smoke.get("version") or version)
+                host_versions[host] = smoke_version
+                if version_upgraded:
+                    version_changes.append(
+                        {
+                            "host": host,
+                            "previous_version": prev_version,
+                            "version": smoke_version,
+                            "ts": now,
+                        }
+                    )
+                    if not dry_run:
+                        self.ledger.record_event(
+                            "agy_version_changed",
+                            {
+                                "host": host,
+                                "previous_version": prev_version,
+                                "version": smoke_version,
+                                "ts": now,
+                            },
+                        )
                 smokes_run.append(
                     {
                         "host": host,
@@ -1071,6 +1270,7 @@ class AgyWatcher:
                         meta={
                             "previous_version": prev_version,
                             "version_changed": version_changed,
+                            "version_changed_at": version_changed_at,
                             "failed_checks": list(smoke.get("failed_checks") or []),
                             "warn_checks": list(smoke.get("warn_checks") or []),
                         },
@@ -1187,6 +1387,203 @@ class AgyWatcher:
                             },
                         )
 
+            if cfg.collect_startup_errors and self.startup_errors_fn is not None:
+                if dotfiles_repo.is_dir() and not beads_err and not dry_run:
+                    for open_se in self.ledger.list_agy_watch_items(status="open", source_type="agy_startup_error"):
+                        if open_se.bead_id and self._find_open_bead(open_beads, bead_id=open_se.bead_id) is None:
+                            self.ledger.mark_agy_watch_resolved(
+                                open_se.fingerprint,
+                                now=now,
+                                meta_update={"resolved_by": "bead_closed"},
+                            )
+                try:
+                    allow_remote_se = bool(cfg.check_fleet and not skip_network)
+                    try:
+                        raw_startup_errors = list(
+                            self.startup_errors_fn(now - cfg.startup_error_window_s, include_remote=allow_remote_se)
+                        )
+                    except TypeError:
+                        raw_startup_errors = list(self.startup_errors_fn(now - cfg.startup_error_window_s))
+                except Exception as exc:
+                    errors.append(f"startup_errors:{exc}")
+                    raw_startup_errors = []
+
+                grouped_errors: dict[tuple[str, str, str], list[AgyStartupErrorRecord]] = {}
+                for rec in raw_startup_errors:
+                    if rec.created_at < (now - cfg.startup_error_window_s):
+                        continue
+                    rec_host = (rec.machine or self.host_name).strip() or self.host_name
+                    rec_ver = (rec.agy_version or host_versions.get(rec_host) or "unknown").strip() or "unknown"
+                    rec_kind = (rec.error_kind or "startup_blocked").strip() or "startup_blocked"
+                    grouped_errors.setdefault((rec_host, rec_ver, rec_kind), []).append(rec)
+
+                for (err_host, err_ver, err_kind), recs in sorted(grouped_errors.items()):
+                    issue_fp = f"agy-startup-error:{err_host}:{err_ver}:{err_kind}"
+                    existing_item = self.ledger.get_agy_watch_item(issue_fp)
+                    active_recs = list(recs)
+                    if (
+                        existing_item is not None
+                        and existing_item.status == "resolved"
+                        and existing_item.resolved_at is not None
+                    ):
+                        active_recs = [r for r in active_recs if r.created_at > existing_item.resolved_at]
+                    if not active_recs:
+                        continue
+                    host_state = self.ledger.get_agy_watch_item(f"agy-host-state:{err_host}")
+                    prev_ver = ""
+                    ver_changed_at: float | None = None
+                    if host_state is not None and isinstance(host_state.meta, Mapping):
+                        prev_ver = str(host_state.meta.get("previous_version") or "")
+                        raw_vca = host_state.meta.get("version_changed_at")
+                        if isinstance(raw_vca, (int, float)):
+                            ver_changed_at = float(raw_vca)
+                    version_changed_recently = bool(
+                        ver_changed_at is not None
+                        and (now - ver_changed_at) <= cfg.startup_error_post_upgrade_window_s
+                    )
+                    total_count = len(active_recs)
+                    unrecovered_count = sum(1 for r in active_recs if not r.recovered)
+                    burst_threshold = (
+                        cfg.startup_error_post_upgrade_burst_threshold
+                        if version_changed_recently
+                        else cfg.startup_error_burst_threshold
+                    )
+                    if (
+                        unrecovered_count < cfg.startup_error_unrecovered_threshold
+                        and total_count < burst_threshold
+                    ):
+                        continue
+
+                    auto_spawn = cfg.mode == "auto_fix"
+                    title, desc, acc = self._format_startup_error_bead(
+                        host=err_host,
+                        version=err_ver,
+                        previous_version=prev_ver,
+                        version_changed_recently=version_changed_recently,
+                        error_kind=err_kind,
+                        records=active_recs,
+                        auto_spawn=auto_spawn,
+                    )
+                    open_match = self._find_open_bead(
+                        open_beads,
+                        bead_id=existing_item.bead_id if (existing_item is not None and existing_item.status == "open") else "",
+                        title=title,
+                    )
+                    bead_id = open_match.id if open_match is not None else (
+                        existing_item.bead_id if (beads_err and existing_item is not None and existing_item.status == "open") else ""
+                    )
+                    if not bead_id and not beads_err and not dry_run and dotfiles_repo.is_dir():
+                        labels = ["agy-watch", "agy-startup-error"]
+                        if auto_spawn:
+                            labels.append(cfg.auto_spawn_label)
+                        try:
+                            created = self.create_bead_fn(
+                                dotfiles_repo,
+                                title,
+                                description=desc,
+                                priority=1,
+                                issue_type="bug",
+                                acceptance=acc,
+                                labels=labels,
+                                actor="factory-agy-watch",
+                            )
+                            bead_id = created.id
+                            open_beads.append(created)
+                            beads_created.append(
+                                {
+                                    "fingerprint": issue_fp,
+                                    "source_type": "agy_startup_error",
+                                    "bead_id": bead_id,
+                                    "host": err_host,
+                                    "version": err_ver,
+                                    "error_kind": err_kind,
+                                    "total_count": total_count,
+                                    "unrecovered_count": unrecovered_count,
+                                    "version_changed_recently": version_changed_recently,
+                                    "status": "fail",
+                                    "auto_spawn": auto_spawn,
+                                    "title": title,
+                                }
+                            )
+                            dolt_dirty = True
+                        except Exception as exc:
+                            errors.append(f"create_bead:{issue_fp}:{exc}")
+                    summary_text = (
+                        f"agy {err_ver} {err_kind} on {err_host}: "
+                        f"{total_count} error(s) ({unrecovered_count} unrecovered)"
+                        + (" [post-upgrade]" if version_changed_recently else "")
+                    )
+                    startup_error_alerts.append(
+                        {
+                            "fingerprint": issue_fp,
+                            "host": err_host,
+                            "version": err_ver,
+                            "error_kind": err_kind,
+                            "total_count": total_count,
+                            "unrecovered_count": unrecovered_count,
+                            "version_changed_recently": version_changed_recently,
+                            "bead_id": bead_id,
+                            "auto_spawn": auto_spawn,
+                            "summary": summary_text,
+                        }
+                    )
+                    if not dry_run:
+                        latest_err_at = max(r.created_at for r in active_recs)
+                        prev_latest_err_at = (
+                            float(existing_item.meta.get("latest_error_at") or 0.0)
+                            if existing_item is not None and isinstance(existing_item.meta, Mapping)
+                            else 0.0
+                        )
+                        rearming_without_bead = bool(
+                            existing_item is not None and existing_item.status == "resolved" and not bead_id
+                        )
+                        should_emit_signal = bool(
+                            existing_item is None
+                            or existing_item.status != "open"
+                            or latest_err_at > prev_latest_err_at
+                            or (bead_id and bead_id != existing_item.bead_id)
+                        )
+                        self.ledger.upsert_agy_watch_item(
+                            issue_fp,
+                            source_type="agy_startup_error",
+                            host=err_host,
+                            version=err_ver,
+                            status="open",
+                            bead_id=bead_id,
+                            repo_root=str(dotfiles_repo),
+                            title=title,
+                            summary=summary_text,
+                            now=now,
+                            clear_bead_id=rearming_without_bead,
+                            meta={
+                                "error_kind": err_kind,
+                                "total_count": total_count,
+                                "unrecovered_count": unrecovered_count,
+                                "previous_version": prev_ver,
+                                "version_changed_recently": version_changed_recently,
+                                "auto_spawn": auto_spawn,
+                                "latest_error_at": latest_err_at,
+                                "sample_lanes": sorted({r.lane_id for r in active_recs if r.lane_id})[:10],
+                            },
+                        )
+                        if should_emit_signal:
+                            self.ledger.record_event(
+                                "agy_watch_signal",
+                                {
+                                    "fingerprint": issue_fp,
+                                    "source_type": "agy_startup_error",
+                                    "host": err_host,
+                                    "version": err_ver,
+                                    "error_kind": err_kind,
+                                    "total_count": total_count,
+                                    "unrecovered_count": unrecovered_count,
+                                    "version_changed_recently": version_changed_recently,
+                                    "status": "fail",
+                                    "bead_id": bead_id,
+                                    "auto_spawn": auto_spawn,
+                                },
+                            )
+
         upstream_info: dict[str, Any] | None = None
         if do_upstream:
             self._last_upstream_poll_at = now
@@ -1272,6 +1669,8 @@ class AgyWatcher:
             "ts": now,
             "local_version": local_version,
             "smokes_run": smokes_run,
+            "version_changes": version_changes,
+            "startup_error_alerts": startup_error_alerts,
             "upstream": upstream_info,
             "beads_created": beads_created,
             "beads_closed": beads_closed,
