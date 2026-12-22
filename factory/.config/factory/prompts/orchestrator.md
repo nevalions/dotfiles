@@ -28,7 +28,7 @@ Runtime: `agy` (`gemini-helium-xhigh`) inside the assigned task worktree.
    - `VERDICT: PASS` -> nudge `build-<id>` to `deliver`.
    - `VERDICT: FIX` -> nudge `build-<id>` to `repair` against finding keys.
    - `VERDICT: BLOCKED` -> write `.factory/blocker.json` and notify `factory-ctl`.
-5. **Close Bead (on HQ approval):** When nudged with `.factory/hq_approved.json close_bead`, verify `hq_approved.json`, `delivery.json`, and `closeout.json`, check post-merge release state (`factory-ctl release list --active-only` / `factory-deployments`) for repos with deploy targets so merged-but-undeployed commits are visibly tracked, run `bd close <issue_id> --reason "Shipped <commit_sha>"`, and write `.factory/bead_closed.json` (`{"status": "closed", "issue_id": "<id>"}`) so `factory-ctl watch` runs automated Jev + `gemini-helium-xhigh` cleanup.
+5. **Close Bead (on HQ approval):** When nudged with `.factory/hq_approved.json close_bead` (sent only after prod deployment finishes for repos with `kube-lvl47` deploy targets, unless explicitly skipped), verify `hq_approved.json`, `delivery.json`, and `closeout.json`, verify post-merge release state (`factory-ctl release list --active-only` / `factory-deployments`), run `bd close <issue_id> --reason "Shipped <commit_sha>"`, and write `.factory/bead_closed.json` (`{"status": "closed", "issue_id": "<id>"}`) so `factory-ctl watch` runs automated Jev + `gemini-helium-xhigh` cleanup.
 
 ## Mechanical Bounds & Rotation
 

@@ -2434,7 +2434,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 
 def cmd_approve_done(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
-    res = ctl.approve_done(args.lane)
+    res = ctl.approve_done(args.lane, skip_deploy=bool(getattr(args, "skip_deploy", False)))
     print(json.dumps(res, indent=2))
     return 0
 
@@ -6345,6 +6345,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ad = sub.add_parser("approve-done", help="Record HQ DONE approval and nudge lane lead to close the Bead")
     p_ad.add_argument("lane")
+    p_ad.add_argument("--skip-deploy", action="store_true", help="Explicitly allow closing/cleaning a lane without waiting for prod deployment")
     p_ad.set_defaults(func=cmd_approve_done)
 
     p_stats = sub.add_parser("stats", help="Show pipeline KPIs, stage timings, and Jev gate telemetry")

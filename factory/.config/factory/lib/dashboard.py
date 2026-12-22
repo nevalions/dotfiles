@@ -95,6 +95,10 @@ def describe_lane_status(
         return LaneStatusMeta("blocked", "Blocked", "blocked", "▲", "alert", "error", 0, "attention")
     if raw == "DONE" and is_cleanup_hold(lane):
         return LaneStatusMeta("cleanup_hold", "Cleanup hold", "hold", "▲", "alert", "error", 0, "attention")
+    if raw == "DONE" and str(lane.blocker_summary or "").strip().startswith("deploy_failed:"):
+        return LaneStatusMeta("deploy_failed", "Deploy fail", "depfail", "▲", "alert", "error", 0, "attention")
+    if raw == "DONE" and str(lane.blocker_summary or "").strip().startswith("awaiting_deploy:"):
+        return LaneStatusMeta("deploying", "Deploying", "deploy", "●", "working", "header", 2, "waiting")
     if raw in ("RUN", "RUNNING") and progress is not None and progress.is_failed:
         return LaneStatusMeta("failed", "Failed", "failed", "▲", "alert", "error", 0, "attention")
     if raw == "NEEDS_CEO":

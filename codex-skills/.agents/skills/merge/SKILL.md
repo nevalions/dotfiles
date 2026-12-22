@@ -45,7 +45,7 @@ Merge the task branch to the repository default branch, then clean up after requ
    - Query `git ls-remote --heads origin refs/heads/<task>`; an absent ref is already cleaned. If its SHA matches the merged source, delete with `git push --force-with-lease=refs/heads/<task>:<recorded-source-sha> origin :refs/heads/<task>`. This exact-SHA deletion lease rejects concurrent new work; never retry with a blind force or broaden the ref scope.
    - Fetch/prune remote-tracking refs after remote deletion. Never bulk-delete by age/pattern, force-remove worktrees, reset or discard work.
 
-5) Verify/report and close the linked issue when complete:
+5) Verify/report, deploy to prod (when applicable), and close the linked issue when complete:
    - Verify task refs are absent locally and remotely and eligible task worktrees are removed. Report CI evidence, what was cleaned and anything retained with its reason; pending cleanup must remain explicit.
-   - When merging into a repo with factory release targets (`deploy-targets.json` / `kube-lvl47` stages), check `factory-ctl release list --active-only` or `factory-ctl release wait <repo> --timeout 0` and report whether the commit is `deployed`, in-flight, or paused in `await_deploy_approval` (`stage_on_hold`).
-   - Close the linked bd issue only when its acceptance criteria are met: `bd close <id>`.
+   - When merging into a repo with factory release targets (`factory-ctl release targets <repo>` has non-empty `stages` in `deploy-targets.json` / `kube-lvl47`) and the user did not explicitly request `no-deploy`, `local-only`, `branch-only`, or `PR`: track and complete the production deployment as the final step via `factory-ctl release track <repo> <merged_sha> --tick` and `factory-ctl release wait <repo>` until `deployed` (or explicitly paused in `await_deploy_approval` when gated). Never claim deployed while still in-flight or paused.
+   - Close the linked bd issue only when its acceptance criteria (including prod deployment when applicable) are met: `bd close <id>`.

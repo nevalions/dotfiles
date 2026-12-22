@@ -687,6 +687,43 @@ def _image_short_name(image_ref: str) -> str:
     return image_ref.strip().rstrip("/").rsplit("/", 1)[-1]
 
 
+def _repo_name_match_keys(repo_name: str) -> list[str]:
+    """Return normalized lookup keys for matching repo names to deploy targets / images."""
+    raw = (repo_name or "").strip().lower()
+    if not raw:
+        return []
+    keys: list[str] = [raw]
+    dashed = raw.replace(".", "-")
+    if dashed not in keys:
+        keys.append(dashed)
+    if "." in raw:
+        stem = raw.rsplit(".", 1)[0]
+        if stem and stem not in keys:
+            keys.append(stem)
+        stem_dashed = stem.replace(".", "-")
+        if stem_dashed and stem_dashed not in keys:
+            keys.append(stem_dashed)
+    return keys
+
+
+def stage_image_tag(rel: ReleaseRecord, stage: Mapping[str, Any] | None = None) -> str:
+    """Resolve the image tag to bump/watch for a specific stage, respecting per-stage `tag_prefix`."""
+    raw_tag = str(rel.tag or "").strip()
+    if not raw_tag:
+        return ""
+    cur_stage = stage if stage is not None else rel.current_stage
+    if not isinstance(cur_stage, Mapping):
+        return raw_tag
+    stage_prefix = str(cur_stage.get("tag_prefix") or "")
+    first_prefix = str((rel.stages[0].get("tag_prefix") if rel.stages else "") or "")
+    base_tag = raw_tag
+    if first_prefix and base_tag.startswith(first_prefix):
+        base_tag = base_tag[len(first_prefix) :]
+    if stage_prefix:
+        return raw_tag if raw_tag.startswith(stage_prefix) else f"{stage_prefix}{base_tag}"
+    return base_tag
+
+
 def _normalize_stage(raw_stage: Mapping[str, Any], *, auto_deploy: bool = False) -> dict[str, Any]:
     images = [str(x).strip() for x in (raw_stage.get("images") or []) if str(x).strip()]
     also_verify = [
@@ -758,11 +795,14 @@ def resolve_deploy_target(
         config_path=config_path,
         kube_repo_override=kube_repo_override,
     )
-    key = repo_name.strip().lower()
+    match_keys = _repo_name_match_keys(repo_name)
     raw_target = None
-    for tname, tcfg in targets.items():
-        if tname.strip().lower() == key and isinstance(tcfg, Mapping):
-            raw_target = tcfg
+    for candidate_key in match_keys:
+        for tname, tcfg in targets.items():
+            if tname.strip().lower() == candidate_key and isinstance(tcfg, Mapping):
+                raw_target = tcfg
+                break
+        if raw_target is not None:
             break
 
     auto_by_overlay_img: dict[tuple[str, str], dict[str, Any]] = {}
@@ -800,11 +840,18 @@ def resolve_deploy_target(
                     norm["tag_prefix"] = str(matched_auto[0]["tag_prefix"])
             stages.append(norm)
     else:
-        matched_entries = list(auto_by_short.get(key) or [])
+        matched_entries: list[dict[str, Any]] = []
+        for candidate_key in match_keys:
+            matched_entries = list(auto_by_short.get(candidate_key) or [])
+            if matched_entries:
+                break
         if not matched_entries:
-            for short, items in auto_by_short.items():
-                if short == f"{key}-frontend" or short == f"{key}-relay":
-                    matched_entries.extend(items)
+            for candidate_key in match_keys:
+                for short, items in auto_by_short.items():
+                    if short == f"{candidate_key}-frontend" or short == f"{candidate_key}-relay":
+                        matched_entries.extend(items)
+                if matched_entries:
+                    break
         if matched_entries:
             track = str(matched_entries[0].get("track") or "release")
             tag_strategy = "describe" if track == "describe" else "release_tag"
@@ -1691,7 +1738,8 @@ class ReleaseWatcher:
         stage = rel.current_stage
         if stage is None:
             raise RuntimeError(f"Release {rel.release_id} has no deploy stage at index {rel.current_stage_idx}.")
-        if not rel.tag:
+        stage_tag = stage_image_tag(rel, stage)
+        if not stage_tag:
             raise RuntimeError(f"Release {rel.release_id} has no resolved tag to deploy.")
 
         resolved = resolve_deploy_target(
@@ -1711,7 +1759,7 @@ class ReleaseWatcher:
             overlay,
             prev_pins,
             repo_name=rel.repo_name,
-            failed_tag=rel.tag,
+            failed_tag=stage_tag,
         )
 
         logs_dir = self._state_logs_dir()
@@ -1737,7 +1785,7 @@ class ReleaseWatcher:
                 previous_pins=prev_pins,
                 rollback_cmd=rollback_cmd,
                 error_summary=None,
-                rollout_detail=f"{QUEUED_DETAIL_PREFIX}{overlay} ({rel.tag})",
+                rollout_detail=f"{QUEUED_DETAIL_PREFIX}{overlay} ({stage_tag})",
             )
             self.ledger.record_event(
                 "release_deploy_queued",
@@ -1745,7 +1793,7 @@ class ReleaseWatcher:
                     "release_id": rel.release_id,
                     "stage": stage.get("name"),
                     "overlay": overlay,
-                    "tag": rel.tag,
+                    "tag": stage_tag,
                     "log_path": str(log_path),
                     "reason": "serialized_kube_repo_deploy",
                     **extra_ev,
@@ -1785,7 +1833,7 @@ class ReleaseWatcher:
                     previous_pins=prev_pins,
                     rollback_cmd=rollback_cmd,
                     error_summary=None,
-                    rollout_detail=f"{QUEUED_DETAIL_PREFIX}{overlay} ({rel.tag})",
+                    rollout_detail=f"{QUEUED_DETAIL_PREFIX}{overlay} ({stage_tag})",
                 )
                 self.ledger.record_event(
                     "release_deploy_queued",
@@ -1793,7 +1841,7 @@ class ReleaseWatcher:
                         "release_id": rel.release_id,
                         "stage": stage.get("name"),
                         "overlay": overlay,
-                        "tag": rel.tag,
+                        "tag": stage_tag,
                         "log_path": str(log_path),
                         **extra_ev,
                     },
@@ -1810,7 +1858,7 @@ class ReleaseWatcher:
             previous_pins=prev_pins,
             rollback_cmd=rollback_cmd,
             error_summary=None,
-            rollout_detail=f"Running bump-image.sh for {overlay} ({rel.tag})",
+            rollout_detail=f"Running bump-image.sh for {overlay} ({stage_tag})",
         )
         self.ledger.record_event(
             "release_deploy_started",
@@ -1818,7 +1866,7 @@ class ReleaseWatcher:
                 "release_id": rel.release_id,
                 "stage": stage.get("name"),
                 "overlay": overlay,
-                "tag": rel.tag,
+                "tag": stage_tag,
                 "pid": pid,
                 "log_path": str(log_path),
                 **extra_ev,
@@ -1959,13 +2007,14 @@ class ReleaseWatcher:
             raise RuntimeError(f"kube-lvl47 bump script not found: {script}")
         overlay = str(stage["overlay"])
         images = [str(i) for i in stage["images"]]
-        note = f"factory release {rel.release_id}: {rel.repo_name}@{rel.commit_sha[:12]} ({rel.tag})"
+        stage_tag = stage_image_tag(rel, stage)
+        note = f"factory release {rel.release_id}: {rel.repo_name}@{rel.commit_sha[:12]} ({stage_tag})"
         cmd_parts = [
             "bash",
             str(script),
             "--overlay",
             overlay,
-            *[f"{img}={rel.tag}" for img in images],
+            *[f"{img}={stage_tag}" for img in images],
             "--note",
             note,
         ]
@@ -2012,7 +2061,7 @@ class ReleaseWatcher:
         )
         self.ledger.record_event(
             "release_skipped",
-            {"release_id": rel.release_id, "reason": reason},
+            {"release_id": rel.release_id, "reason": reason, "manual": True},
             lane_id=rel.lane_id,
         )
         return updated
@@ -2090,6 +2139,7 @@ class ReleaseWatcher:
             {"release_id": rel.release_id, "stage_idx": stage_idx, "stage": stage.get("name")},
             lane_id=rel.lane_id,
         )
+        stage_tag = stage_image_tag(rel, stage) or rel.tag or ""
         if stage.get("auto_deploy"):
             return self.ledger.update_release(
                 rel.release_id,
@@ -2099,7 +2149,7 @@ class ReleaseWatcher:
                 kube_pr_number=None,
                 kube_pr_url=None,
                 kube_merge_sha=None,
-                rollout_detail=f"Watching auto-deploy PR for {stage.get('overlay')} ({rel.tag})",
+                rollout_detail=f"Watching auto-deploy PR for {stage.get('overlay')} ({stage_tag})",
             )
 
         eligible, auto_reason = should_auto_deploy_stage(rel, stage, self._get_releases_config())
@@ -2371,7 +2421,7 @@ class ReleaseWatcher:
         kube_repo = target.kube_repo
         overlay = str(stage.get("overlay") or "")
         images = [str(i) for i in (stage.get("images") or [])]
-        tag = rel.tag or ""
+        tag = stage_image_tag(rel, stage)
         marker_patterns = []
         for img in images:
             short = _image_short_name(img)
@@ -2695,8 +2745,9 @@ class ReleaseWatcher:
         do_fetch = fetched_kube_repos is None or kube_repo not in fetched_kube_repos
         if fetched_kube_repos is not None:
             fetched_kube_repos.add(kube_repo)
+        stage_tag = stage_image_tag(rel, stage)
         kustomize_text, pin_sha = _read_overlay_kustomization(kube_repo, overlay, fetch_origin=do_fetch)
-        newer_pinned = _overlay_pins_newer_than_tag(kustomize_text, images, rel.tag or "")
+        newer_pinned = _overlay_pins_newer_than_tag(kustomize_text, images, stage_tag)
         if newer_pinned:
             detail = f"Superseded: overlay already pinned at newer tag {newer_pinned}"
             skipped = self.ledger.update_release(
@@ -2717,7 +2768,7 @@ class ReleaseWatcher:
                 lane_id=rel.lane_id,
             )
             return skipped
-        if not _overlay_pins_match_tag(kustomize_text, images, rel.tag or ""):
+        if not _overlay_pins_match_tag(kustomize_text, images, stage_tag):
             cfg = self._get_releases_config()
             eligible, auto_reason = should_auto_deploy_stage(rel, stage, cfg)
             if eligible and not (self.dry_run and self._deploy_launcher is None):
@@ -2822,8 +2873,9 @@ class ReleaseWatcher:
         do_fetch = fetched_kube_repos is None or kube_repo not in fetched_kube_repos
         if fetched_kube_repos is not None:
             fetched_kube_repos.add(kube_repo)
+        stage_tag = stage_image_tag(rel, stage)
         kustomize_text, pin_sha = _read_overlay_kustomization(kube_repo, overlay, fetch_origin=do_fetch)
-        newer_pinned = _overlay_pins_newer_than_tag(kustomize_text, images, rel.tag or "")
+        newer_pinned = _overlay_pins_newer_than_tag(kustomize_text, images, stage_tag)
         if newer_pinned:
             detail = f"Superseded: overlay already pinned at newer tag {newer_pinned}"
             skipped = self.ledger.update_release(
@@ -2844,7 +2896,7 @@ class ReleaseWatcher:
                 lane_id=rel.lane_id,
             )
             return skipped
-        if not _overlay_pins_match_tag(kustomize_text, images, rel.tag or ""):
+        if not _overlay_pins_match_tag(kustomize_text, images, stage_tag):
             eligible, auto_reason = should_auto_deploy_stage(rel, stage, self._get_releases_config())
             if eligible and not (self.dry_run and self._deploy_launcher is None):
                 return self._auto_trigger_deploy(rel, stage, reason=auto_reason)

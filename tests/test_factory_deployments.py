@@ -815,6 +815,385 @@ class FactoryDeploymentsTests(unittest.TestCase):
             self.assertFalse(ctl._ensure_deployments_visible_for_release())
             self.assertEqual(opened, [False])
 
+    def test_deploy_targets_cover_all_kustomize_apps_and_domain_matching(self) -> None:
+        from lib.releases import resolve_deploy_target, stage_image_tag
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kube_repo = Path(tmp) / "kube-lvl47"
+            (kube_repo / "deploy").mkdir(parents=True)
+            (kube_repo / "deploy/auto-deploy.yaml").write_text(
+                "apps:\n"
+                "  - image: docker.butakov.su/library/videosemka-su-frontend\n"
+                "    overlay: videosemka-su/overlays/prod\n"
+                "    cluster: bay\n"
+                "    kustomization: videosemka-su\n"
+                "    hold: false\n"
+                "    track: describe\n"
+                "  - image: docker.butakov.su/library/custom-site-su-frontend\n"
+                "    overlay: custom-site-su/overlays/prod\n"
+                "    cluster: bay\n"
+                "    kustomization: custom-site-su\n"
+                "    hold: false\n"
+                "    track: describe\n"
+                "  - image: docker.butakov.su/library/another-app-frontend\n"
+                "    overlay: another-app/overlays/prod\n"
+                "    cluster: bay\n"
+                "    kustomization: another-app\n"
+                "    hold: false\n"
+                "    track: describe\n"
+                "  - image: docker.butakov.su/library/statsboards-frontend\n"
+                "    overlay: stats/overlays/dev\n"
+                "    cluster: bay\n"
+                "    kustomization: stats-dev\n"
+                "    hold: false\n"
+                "    track: describe\n"
+                "    tag_prefix: dev-\n",
+                encoding="utf-8",
+            )
+            cfg_path = FACTORY_CFG_DIR / "deploy-targets.json"
+            for repo_name, expected_overlay in [
+                ("government-tenders", "government-tenders/overlays/prod"),
+                ("thinker", "thinker/overlays/prod"),
+                ("videosemka.su", "videosemka-su/overlays/prod"),
+                ("videooperator.su", "videooperator-su/overlays/prod"),
+                ("ochistka-musoroprovoda.ru", "ochistka-musoroprovoda/overlays/prod"),
+                ("stream-cms", "streaming"),
+                ("uploader", "portal-media/overlays/prod"),
+                ("portal-contact", "videooperator-su/overlays/prod"),
+            ]:
+                t = resolve_deploy_target(repo_name, config_path=cfg_path, kube_repo_override=kube_repo)
+                self.assertTrue(t.stages, f"{repo_name} should resolve deploy stages")
+                self.assertEqual(t.stages[0]["overlay"], expected_overlay)
+
+            # Fallback domain normalization (dot -> dash and TLD stripping)
+            t_custom = resolve_deploy_target("custom-site.su", config_path=cfg_path, kube_repo_override=kube_repo)
+            self.assertEqual(t_custom.stages[0]["overlay"], "custom-site-su/overlays/prod")
+            t_another = resolve_deploy_target("another-app.ru", config_path=cfg_path, kube_repo_override=kube_repo)
+            self.assertEqual(t_another.stages[0]["overlay"], "another-app/overlays/prod")
+
+            # Multi-stage tag_prefix handling (dev- prefix on stage 0, bare tag on prod stage 1)
+            t_fas = resolve_deploy_target("frontend-angular-signals", config_path=cfg_path, kube_repo_override=kube_repo)
+            self.assertEqual(len(t_fas.stages), 2)
+            self.assertEqual(t_fas.stages[0]["overlay"], "stats/overlays/dev")
+            self.assertEqual(t_fas.stages[1]["overlay"], "stats/overlays/prod")
+            rel = _sample_release(repo_name="frontend-angular-signals")
+            rel = ReleaseRecord(**{**rel.__dict__, "tag": "dev-v0.138.2-22-g20fe6a42", "stages": t_fas.stages})
+            self.assertEqual(stage_image_tag(rel, t_fas.stages[0]), "dev-v0.138.2-22-g20fe6a42")
+            self.assertEqual(stage_image_tag(rel, t_fas.stages[1]), "v0.138.2-22-g20fe6a42")
+
+            t_sbb = resolve_deploy_target("statsboards-backend", config_path=cfg_path, kube_repo_override=kube_repo)
+            self.assertEqual(len(t_sbb.stages), 2)
+            self.assertEqual(t_sbb.stages[1]["overlay"], "stats/overlays/prod")
+
+    def test_done_lane_holds_approval_until_prod_release_deployed(self) -> None:
+        from lib.dashboard import describe_lane_status
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "thinker"
+            _init_git_repo(repo)
+            (repo / ".forgejo/workflows").mkdir(parents=True)
+            (repo / ".forgejo/workflows/ci.yml").write_text("on: [push, pull_request]\n", encoding="utf-8")
+            wt = root / "wt-thinker-1"
+            wt.mkdir()
+            fdir = wt / ".factory"
+            fdir.mkdir()
+            (fdir / "task.json").write_text(json.dumps({"issue_id": "thinker-1", "title": "Fix bug"}), encoding="utf-8")
+            (fdir / "delivery.json").write_text(
+                json.dumps(
+                    {
+                        "status": "delivered",
+                        "remote_verified": True,
+                        "merge_commit_sha": "b1cb94e062b993cb0f468d85921734c86cc5ba5e",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (fdir / "closeout.json").write_text(
+                json.dumps({"status": "done", "honcho": "saved and verified", "wiki": "enqueued"}),
+                encoding="utf-8",
+            )
+
+            ledger = FactoryLedger(root / "state.db")
+            herdr = _FakeHerdr()
+            watcher = ReleaseWatcher(ledger, herdr=herdr, config_path=FACTORY_CFG_DIR / "deploy-targets.json", dry_run=True)
+            ctl = FactoryController(ledger=ledger, herdr=herdr, release_watcher=watcher, dry_run=True)
+            lane = ledger.create_lane(
+                lane_id="thinker-1",
+                issue_id="thinker-1",
+                repo_root=str(repo),
+                repo_name="thinker",
+                worktree_path=str(wt),
+                branch="factory/thinker-1",
+                base_branch="main",
+                base_sha="0" * 40,
+                delivery_mode="deliver",
+                delivery_style="pr_ci",
+                lane_count=2,
+                builder_model="gemini-helium-high",
+                workspace_id="ws-1",
+                orch_pane=None,
+                brain_pane="pane-brain",
+                build_pane="pane-build",
+            )
+            ledger.update_lane(lane.lane_id, stage="closeout", status="RUN")
+            rel = _sample_release(
+                release_id="thinker-b1cb94e0",
+                repo_root=str(repo),
+                repo_name="thinker",
+                status="deploying",
+                error_summary="",
+                rollout_detail="Running bump-image.sh for thinker/overlays/prod (v0.1.12)",
+            )
+            rel = ReleaseRecord(**{**rel.__dict__, "lane_id": lane.lane_id, "issue_id": "thinker-1"})
+            _seed_release(ledger, rel)
+
+            # Closeout completes while release is still deploying -> DONE without hq_approved or CEO wake
+            updated = ctl.process_lane(ledger.get_lane(lane.lane_id), agent_statuses={})
+            self.assertEqual(updated.stage, "done")
+            self.assertEqual(updated.status, "DONE")
+            self.assertFalse((fdir / "hq_approved.json").exists())
+            self.assertTrue((updated.blocker_summary or "").startswith("awaiting_deploy:"))
+            self.assertEqual(describe_lane_status(updated).code, "deploying")
+            self.assertIsNone(ctl._build_pending_ceo_packet_for_lane(updated))
+
+            # Cleanup tick waits peacefully while deploying (never triggers stale_done)
+            waiting = ctl._process_done_cleanup(updated, agent_statuses={})
+            self.assertEqual(waiting.status, "DONE")
+            self.assertFalse((fdir / "hq_approved.json").exists())
+            with self.assertRaises(RuntimeError):
+                ctl.approve_done(lane.lane_id)
+
+            # Once release reaches deployed, next tick auto-approves DONE & clears blocker_summary
+            ledger.update_release(rel.release_id, status="deployed", completed_at=time.time())
+            after = ctl._process_done_cleanup(ledger.get_lane(lane.lane_id), agent_statuses={})
+            self.assertTrue((fdir / "hq_approved.json").is_file())
+            hq_doc = json.loads((fdir / "hq_approved.json").read_text(encoding="utf-8"))
+            self.assertEqual(hq_doc["approved_by"], "auto_done")
+            self.assertIsNone(after.blocker_summary)
+
+    def test_done_lane_superseded_and_failed_release_gates(self) -> None:
+        from lib.dashboard import describe_lane_status
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "government-tenders"
+            _init_git_repo(repo)
+            wt1 = root / "wt-1"
+            wt1.mkdir()
+            (wt1 / ".factory").mkdir()
+            (wt1 / ".factory/delivery.json").write_text(
+                json.dumps({"status": "delivered", "remote_verified": True, "merge_commit_sha": "11111111" * 5}),
+                encoding="utf-8",
+            )
+            (wt1 / ".factory/closeout.json").write_text(
+                json.dumps({"status": "done", "honcho": "saved", "wiki": "enqueued"}),
+                encoding="utf-8",
+            )
+
+            ledger = FactoryLedger(root / "state.db")
+            herdr = _FakeHerdr()
+            watcher = ReleaseWatcher(ledger, herdr=herdr, config_path=FACTORY_CFG_DIR / "deploy-targets.json", dry_run=True)
+            ctl = FactoryController(ledger=ledger, herdr=herdr, release_watcher=watcher, dry_run=True)
+            lane1 = ledger.create_lane(
+                lane_id="government-tenders-tenders-1",
+                issue_id="tenders-1",
+                repo_root=str(repo),
+                repo_name="government-tenders",
+                worktree_path=str(wt1),
+                branch="factory/tenders-1",
+                base_branch="main",
+                base_sha="0" * 40,
+                delivery_mode="deliver",
+                delivery_style="pr_ci",
+                lane_count=2,
+                builder_model="gemini-helium-high",
+                workspace_id="ws-1",
+                orch_pane=None,
+                brain_pane="pane-b1",
+                build_pane="pane-u1",
+            )
+            ledger.update_lane(lane1.lane_id, stage="done", status="DONE")
+            r1 = _sample_release(
+                release_id="government-tenders-11111111",
+                repo_root=str(repo),
+                repo_name="government-tenders",
+                status="skipped",
+                error_summary="",
+                rollout_detail="Superseded by newer green release government-tenders-22222222 (22222222)",
+            )
+            r1 = ReleaseRecord(**{**r1.__dict__, "lane_id": lane1.lane_id, "issue_id": "tenders-1"})
+            _seed_release(ledger, r1)
+
+            r2 = _sample_release(
+                release_id="government-tenders-22222222",
+                repo_root=str(repo),
+                repo_name="government-tenders",
+                status="deploying",
+                error_summary="",
+                rollout_detail="Running bump-image.sh",
+            )
+            r2 = ReleaseRecord(**{**r2.__dict__, "lane_id": "government-tenders-tenders-2", "issue_id": "tenders-2", "commit_sha": "22222222" * 5})
+            _seed_release(ledger, r2)
+
+            # Superseded release waits while superseding release is still deploying
+            res_wait = ctl._process_done_cleanup(ledger.get_lane(lane1.lane_id), agent_statuses={})
+            self.assertFalse((wt1 / ".factory/hq_approved.json").exists())
+            self.assertTrue((res_wait.blocker_summary or "").startswith("awaiting_deploy:"))
+
+            # Once superseding release reaches deployed, lane1 auto-approves
+            ledger.update_release(r2.release_id, status="deployed", completed_at=time.time())
+            ctl._process_done_cleanup(ledger.get_lane(lane1.lane_id), agent_statuses={})
+            self.assertTrue((wt1 / ".factory/hq_approved.json").is_file())
+
+            # Failed release blocks auto-approve and surfaces deploy_failed; manual skip unblocks it
+            wt2 = root / "wt-2"
+            wt2.mkdir()
+            (wt2 / ".factory").mkdir()
+            (wt2 / ".factory/delivery.json").write_text(
+                json.dumps({"status": "delivered", "remote_verified": True, "merge_commit_sha": "33333333" * 5}),
+                encoding="utf-8",
+            )
+            (wt2 / ".factory/closeout.json").write_text(
+                json.dumps({"status": "done", "honcho": "saved", "wiki": "enqueued"}),
+                encoding="utf-8",
+            )
+            lane2 = ledger.create_lane(
+                lane_id="government-tenders-tenders-3",
+                issue_id="tenders-3",
+                repo_root=str(repo),
+                repo_name="government-tenders",
+                worktree_path=str(wt2),
+                branch="factory/tenders-3",
+                base_branch="main",
+                base_sha="0" * 40,
+                delivery_mode="deliver",
+                delivery_style="pr_ci",
+                lane_count=2,
+                builder_model="gemini-helium-high",
+                workspace_id="ws-2",
+                orch_pane=None,
+                brain_pane="pane-b2",
+                build_pane="pane-u2",
+            )
+            ledger.update_lane(lane2.lane_id, stage="done", status="DONE")
+            r3 = _sample_release(
+                release_id="government-tenders-33333333",
+                repo_root=str(repo),
+                repo_name="government-tenders",
+                status="ci_failed",
+                error_summary="CI build failed",
+            )
+            r3 = ReleaseRecord(**{**r3.__dict__, "lane_id": lane2.lane_id, "issue_id": "tenders-3", "commit_sha": "33333333" * 5})
+            _seed_release(ledger, r3)
+
+            res_fail = ctl._process_done_cleanup(ledger.get_lane(lane2.lane_id), agent_statuses={})
+            self.assertFalse((wt2 / ".factory/hq_approved.json").exists())
+            self.assertTrue((res_fail.blocker_summary or "").startswith("deploy_failed:"))
+            self.assertEqual(describe_lane_status(res_fail).code, "deploy_failed")
+            with self.assertRaises(RuntimeError):
+                ctl.approve_done(lane2.lane_id)
+
+            # Explicit operator skip_release unlocks lane auto-approve
+            watcher.skip_release(r3.release_id, reason="operator skipped intentionally")
+            ctl._process_done_cleanup(ledger.get_lane(lane2.lane_id), agent_statuses={})
+            self.assertTrue((wt2 / ".factory/hq_approved.json").is_file())
+
+            # Explicit approve_done(..., skip_deploy=True) also overrides a failed release gate
+            (wt2 / ".factory/hq_approved.json").unlink()
+            ledger.update_release(r3.release_id, status="deploy_failed", error_summary="bump failed")
+            res_override = ctl.approve_done(lane2.lane_id, skip_deploy=True)
+            self.assertTrue(res_override["approved"])
+            hq_override = json.loads((wt2 / ".factory/hq_approved.json").read_text(encoding="utf-8"))
+            self.assertTrue(hq_override.get("skip_deploy"))
+
+    def test_done_lane_user_opt_out_and_skip_deploy_override(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "thinker"
+            _init_git_repo(repo)
+            wt = root / "wt-optout"
+            wt.mkdir()
+            (wt / ".factory").mkdir()
+            (wt / ".factory/task.json").write_text(
+                json.dumps({"issue_id": "thinker-9", "title": "Docs only", "user_note": "Please merge [no-deploy]"}),
+                encoding="utf-8",
+            )
+            (wt / ".factory/delivery.json").write_text(
+                json.dumps({"status": "delivered", "remote_verified": True, "merge_commit_sha": "44444444" * 5}),
+                encoding="utf-8",
+            )
+            (wt / ".factory/closeout.json").write_text(
+                json.dumps({"status": "done", "honcho": "saved", "wiki": "enqueued"}),
+                encoding="utf-8",
+            )
+            ledger = FactoryLedger(root / "state.db")
+            herdr = _FakeHerdr()
+            watcher = ReleaseWatcher(ledger, herdr=herdr, config_path=FACTORY_CFG_DIR / "deploy-targets.json", dry_run=True)
+            ctl = FactoryController(ledger=ledger, herdr=herdr, release_watcher=watcher, dry_run=True)
+            lane = ledger.create_lane(
+                lane_id="thinker-9",
+                issue_id="thinker-9",
+                repo_root=str(repo),
+                repo_name="thinker",
+                worktree_path=str(wt),
+                branch="factory/thinker-9",
+                base_branch="main",
+                base_sha="0" * 40,
+                delivery_mode="deliver",
+                delivery_style="pr_ci",
+                lane_count=2,
+                builder_model="gemini-helium-high",
+                workspace_id="ws-9",
+                orch_pane=None,
+                brain_pane="pane-b9",
+                build_pane="pane-u9",
+            )
+            ledger.update_lane(lane.lane_id, stage="closeout", status="RUN")
+            ctl.process_lane(ledger.get_lane(lane.lane_id), agent_statuses={})
+            self.assertTrue((wt / ".factory/hq_approved.json").is_file())
+
+    def test_auto_remediate_skips_non_beads_repo_without_infinite_loop(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_repo = root / "uploader"
+            _init_git_repo(app_repo)  # deliberately no .beads directory
+            ledger = FactoryLedger(root / "state.db")
+            herdr = _FakeHerdr()
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=herdr,
+                config_path=FACTORY_CFG_DIR / "deploy-targets.json",
+                releases_config=ReleasesConfig(auto_remediate_failures=True),
+                dry_run=True,
+            )
+            ctl = FactoryController(ledger=ledger, herdr=herdr, release_watcher=watcher, dry_run=True)
+            rel = _sample_release(
+                release_id="uploader-03c3bb72",
+                repo_root=str(app_repo),
+                repo_name="uploader",
+                status="ci_failed",
+                error_summary="Post-merge CI failed: ci / build (push)",
+            )
+            _seed_release(ledger, rel)
+
+            res1 = ctl._maybe_auto_remediate_failed_releases()
+            self.assertEqual(len(res1), 1)
+            self.assertEqual(res1[0]["action"], "skipped_no_beads")
+            self.assertEqual(len(ledger.list_events(kind="release_remediation_skipped")), 1)
+            self.assertEqual(len(ledger.list_events(kind="release_remediation_failed")), 0)
+
+            # Second tick must be cooled down (no repeated skip/fail spam)
+            res2 = ctl._maybe_auto_remediate_failed_releases()
+            self.assertEqual(res2, [])
+            self.assertEqual(len(ledger.list_events(kind="release_remediation_skipped")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

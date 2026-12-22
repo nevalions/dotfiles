@@ -215,6 +215,12 @@ export function laneStatusMeta(lane, c, nowSec = Date.now() / 1000) {
   if (raw === "DONE" && isCleanupHold(lane?.blocker_summary)) {
     return make("cleanup_hold", "Cleanup hold", "hold", "▲", "alert", 0, "attention");
   }
+  if (raw === "DONE" && String(lane?.blocker_summary ?? "").trim().startsWith("deploy_failed:")) {
+    return make("deploy_failed", "Deploy fail", "depfail", "▲", "alert", 0, "attention");
+  }
+  if (raw === "DONE" && String(lane?.blocker_summary ?? "").trim().startsWith("awaiting_deploy:")) {
+    return make("deploying", "Deploying", "deploy", "●", "working", 2, "waiting");
+  }
   if ((raw === "RUN" || raw === "RUNNING") && prog?.is_failed) {
     return make("failed", "Failed", "failed", "✗", "alert", 0, "attention");
   }

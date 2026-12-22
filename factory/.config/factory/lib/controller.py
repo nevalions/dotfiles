@@ -2174,6 +2174,15 @@ class FactoryController:
                 self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved")
             )
             if not hq_approved:
+                delivery = read_json(fdir / "delivery.json")
+                release_gate = self._assess_lane_release_gate(
+                    lane,
+                    fdir=fdir,
+                    delivery=delivery if isinstance(delivery, dict) else None,
+                    ensure_tracked=False,
+                )
+                if release_gate["state"] in ("waiting", "await_approval") or release_gate.get("reason") == "missing_release_record":
+                    return None
                 pkt = {
                     "event": "DONE",
                     "lane_id": lane.lane_id,
@@ -2183,6 +2192,10 @@ class FactoryController:
                     "closeout_path": str(fdir / "closeout.json"),
                     "repair_rounds": lane.repair_rounds,
                 }
+                if release_gate["state"] == "failed":
+                    pkt["release_gate"] = {
+                        k: v for k, v in release_gate.items() if k != "release"
+                    }
             elif is_cleanup_hold(lane):
                 wake_key = lane.last_ceo_wake_key or ""
                 suppress_hold = False
@@ -7646,8 +7659,16 @@ class FactoryController:
                             )
                             if rel is not None and rel.stages:
                                 self._ensure_deployments_visible_for_release()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            self.ledger.record_event(
+                                "release_track_failed",
+                                {
+                                    "repo_name": lane.repo_name,
+                                    "commit_sha": merged_sha,
+                                    "error": str(exc)[:300],
+                                },
+                                lane_id=lane.lane_id,
+                            )
                 self._clear_stale_stage_progress(fdir)
                 lane = self.ledger.update_lane(lane.lane_id, stage="closeout", status="RUN", blocker_summary=None)
                 self.ledger.record_event(
@@ -7989,11 +8010,20 @@ class FactoryController:
                     outcome=str(closeout.get("status")),
                 )
                 self._clear_stale_stage_progress(fdir)
+                release_gate = self._assess_lane_release_gate(
+                    lane,
+                    fdir=fdir,
+                    delivery=delivery if isinstance(delivery, dict) else None,
+                    ensure_tracked=True,
+                )
+                done_blocker: str | None = None
+                if release_gate["state"] in ("waiting", "await_approval", "failed"):
+                    done_blocker = self._format_release_gate_summary(release_gate)
                 lane = self.ledger.update_lane(
                     lane.lane_id,
                     stage="done",
                     status="DONE",
-                    blocker_summary=None,
+                    blocker_summary=done_blocker,
                     completed_at=time.time(),
                 )
                 self._collect_lane_tokens_best_effort(lane)
@@ -8006,6 +8036,15 @@ class FactoryController:
                         "closeout_status": closeout.get("status"),
                         "honcho_status": honcho_check["status"],
                         "reason": "closeout_complete",
+                        **(
+                            {
+                                "release_gate": release_gate["state"],
+                                "release_id": release_gate.get("release_id") or "",
+                                "release_status": release_gate.get("release_status") or "",
+                            }
+                            if release_gate["state"] != "not_required"
+                            else {}
+                        ),
                         **({"honcho_error": honcho_check["reason"]} if honcho_failed else {}),
                         **({
                             "wiki_receipt_id": wiki_enqueue_info["receipt_id"],
@@ -8015,12 +8054,16 @@ class FactoryController:
                     },
                     lane_id=lane.lane_id,
                 )
+                if release_gate["state"] in ("waiting", "await_approval"):
+                    self._ensure_deployments_visible_for_release()
+                    return self.ledger.get_lane(lane.lane_id) or lane
                 clean_done_ok = self._is_clean_auto_approvable_done(
                     lane,
                     delivery=delivery if isinstance(delivery, dict) else None,
                     closeout=closeout,
                     honcho_failed=honcho_failed,
                     wiki_enqueue_info=wiki_enqueue_info,
+                    release_gate=release_gate,
                 )
                 if clean_done_ok:
                     self.approve_done(lane.lane_id, approved_by="auto_done")
@@ -8034,6 +8077,14 @@ class FactoryController:
                     "honcho_status": honcho_check["status"],
                     "repair_rounds": lane.repair_rounds,
                 }
+                wake_key = f"done:{lane.last_candidate_sha or lane.lane_id}"
+                if release_gate["state"] == "failed":
+                    rel_id = str(release_gate.get("release_id") or lane.lane_id)
+                    rel_st = str(release_gate.get("release_status") or release_gate.get("reason") or "failed")
+                    wake_key = f"deploy_failed:{rel_id}:{rel_st}"
+                    done_packet["release_gate"] = {
+                        k: v for k, v in release_gate.items() if k != "release"
+                    }
                 if honcho_failed:
                     done_packet["honcho_error"] = honcho_check["reason"]
                 if wiki_enqueue_info.get("receipt_id"):
@@ -8043,12 +8094,248 @@ class FactoryController:
                     done_packet["wiki_delta_error"] = wiki_enqueue_info["error"]
                 self._wake_ceo(
                     lane,
-                    f"done:{lane.last_candidate_sha or lane.lane_id}",
+                    wake_key,
                     done_packet,
                 )
                 return self.ledger.get_lane(lane.lane_id) or lane
 
         return self._maybe_handle_stale_idle(lane, fdir=fdir, statuses=statuses)
+
+    @staticmethod
+    def _format_release_gate_summary(release_gate: Mapping[str, Any]) -> str:
+        state = str(release_gate.get("state") or "")
+        rid = str(release_gate.get("release_id") or "")
+        rst = str(release_gate.get("release_status") or release_gate.get("reason") or "")
+        label = f"{rid} ({rst})" if rid and rst else (rid or rst or "release")
+        if state == "failed":
+            return f"deploy_failed: {label}"
+        return f"awaiting_deploy: {label}"
+
+    @staticmethod
+    def _lane_skips_release_deploy(
+        lane: LaneRecord,
+        *,
+        fdir: Path,
+        delivery: Mapping[str, Any] | None,
+    ) -> bool:
+        if lane.delivery_mode != "deliver":
+            return True
+        if isinstance(delivery, Mapping) and (delivery.get("skip_deploy") or delivery.get("no_deploy")):
+            return True
+        hq_doc = read_json(fdir / "hq_approved.json")
+        if isinstance(hq_doc, Mapping) and hq_doc.get("skip_deploy"):
+            return True
+        task_doc = read_json(fdir / "task.json")
+        if isinstance(task_doc, Mapping):
+            if task_doc.get("skip_deploy") or task_doc.get("no_deploy"):
+                return True
+            note_text = " ".join(
+                str(task_doc.get(k) or "")
+                for k in ("user_note", "body", "title")
+            )
+            if re.search(
+                r"(?:\[(?:no[-_ ]?deploy|skip[-_ ]?deploy)\]|\b(?:no[-_ ]deploy|skip[-_ ]deploy|do\s+not\s+deploy|don't\s+deploy)\b)",
+                note_text,
+                re.IGNORECASE,
+            ):
+                return True
+        return False
+
+    def _find_lane_release(
+        self,
+        lane: LaneRecord,
+        *,
+        delivery: Mapping[str, Any] | None,
+    ) -> ReleaseRecord | None:
+        matched = [
+            r for r in self.ledger.list_releases(active_only=False)
+            if r.lane_id == lane.lane_id
+        ]
+        if matched:
+            matched.sort(key=lambda r: (float(r.created_at or 0.0), float(r.updated_at or 0.0)), reverse=True)
+            return matched[0]
+        if isinstance(delivery, Mapping):
+            merged_sha = str(delivery.get("merge_commit_sha") or delivery.get("commit_sha") or "").strip()
+            if merged_sha:
+                return self.ledger.find_release_by_commit(lane.repo_name, merged_sha)
+        return None
+
+    def _is_release_manually_skipped(self, rel: ReleaseRecord) -> bool:
+        for ev in reversed(self.ledger.list_events(lane_id=rel.lane_id, kind="release_skipped")):
+            if isinstance(ev.payload, dict) and ev.payload.get("release_id") == rel.release_id:
+                if ev.payload.get("manual") is True:
+                    return True
+                if str(ev.payload.get("reason") or "").strip().lower() == "skipped_by_user":
+                    return True
+        for ev in reversed(self.ledger.list_events(kind="release_skipped", limit=50)):
+            if isinstance(ev.payload, dict) and ev.payload.get("release_id") == rel.release_id:
+                if ev.payload.get("manual") is True:
+                    return True
+                if str(ev.payload.get("reason") or "").strip().lower() == "skipped_by_user":
+                    return True
+        return False
+
+    def _assess_superseded_release(self, rel: ReleaseRecord) -> tuple[str | None, str]:
+        detail_low = str(rel.rollout_detail or "").strip().lower()
+        superseded_by = ""
+        for ev in reversed(self.ledger.list_events(lane_id=rel.lane_id, kind="release_superseded")):
+            if isinstance(ev.payload, dict) and ev.payload.get("release_id") == rel.release_id:
+                superseded_by = str(ev.payload.get("superseded_by") or "").strip()
+                break
+        if superseded_by.startswith("overlay:") or "overlay already pinned at newer tag" in detail_low:
+            return ("satisfied", "superseded_by_newer_overlay")
+        is_superseded = bool(superseded_by) or ("superseded" in detail_low)
+        if not is_superseded:
+            return (None, "")
+        newer_same_repo = [
+            r
+            for r in self.ledger.list_releases(active_only=False)
+            if r.repo_name.strip().lower() == rel.repo_name.strip().lower()
+            and r.release_id != rel.release_id
+            and float(r.created_at or 0.0) >= float(rel.created_at or 0.0)
+        ]
+        if any(r.status == "deployed" for r in newer_same_repo):
+            return ("satisfied", "superseded_by_deployed")
+        if any(r.status in ("post_merge_ci", "watching_autodeploy", "deploying", "verifying_rollout") for r in newer_same_repo):
+            return ("waiting", "waiting_for_superseding_release")
+        if any(r.status == "await_deploy_approval" for r in newer_same_repo):
+            return ("await_approval", "superseding_await_deploy_approval")
+        return (None, "")
+
+    def _assess_lane_release_gate(
+        self,
+        lane: LaneRecord,
+        *,
+        fdir: Path,
+        delivery: Mapping[str, Any] | None,
+        ensure_tracked: bool = False,
+    ) -> dict[str, Any]:
+        if self._lane_skips_release_deploy(lane, fdir=fdir, delivery=delivery):
+            return {"state": "not_required", "reason": "deploy_opted_out", "release_id": "", "release_status": "", "release": None}
+        if not isinstance(delivery, Mapping) or delivery.get("status") != "delivered":
+            return {"state": "not_required", "reason": "not_delivered", "release_id": "", "release_status": "", "release": None}
+
+        target = resolve_deploy_target(
+            lane.repo_name,
+            config_path=self.releases.config_path,
+            kube_repo_override=self.releases.kube_repo_override,
+        )
+        rel = self._find_lane_release(lane, delivery=delivery)
+        if rel is None and not target.stages:
+            return {"state": "not_required", "reason": "no_deploy_target", "release_id": "", "release_status": "", "release": None}
+
+        if rel is None and ensure_tracked and target.stages:
+            merged_sha = str(delivery.get("merge_commit_sha") or delivery.get("commit_sha") or "").strip()
+            if merged_sha:
+                try:
+                    rel = self.releases.track_release(
+                        lane.repo_root,
+                        merged_sha,
+                        lane_id=lane.lane_id,
+                        issue_id=lane.issue_id,
+                        pr_number=int(delivery["pr_number"]) if delivery.get("pr_number") else None,
+                        pr_url=str(delivery.get("pr_url") or "") or None,
+                    )
+                except Exception as exc:
+                    return {
+                        "state": "failed",
+                        "reason": f"release_track_failed:{str(exc)[:120]}",
+                        "release_id": "",
+                        "release_status": "track_failed",
+                        "release": None,
+                    }
+
+        if rel is None:
+            if not target.stages:
+                return {"state": "not_required", "reason": "no_deploy_target", "release_id": "", "release_status": "", "release": None}
+            try:
+                policy = resolve_repo_policy(lane.repo_root)
+                if not policy.has_ci:
+                    return {"state": "not_required", "reason": "repo_has_no_ci", "release_id": "", "release_status": "", "release": None}
+            except Exception:
+                return {"state": "not_required", "reason": "policy_unavailable", "release_id": "", "release_status": "", "release": None}
+            return {
+                "state": "failed",
+                "reason": "missing_release_record",
+                "release_id": "",
+                "release_status": "missing",
+                "release": None,
+            }
+
+        has_stages = bool(rel.stages or target.stages)
+        if not has_stages:
+            return {
+                "state": "not_required",
+                "reason": "no_deploy_stages",
+                "release_id": rel.release_id,
+                "release_status": rel.status,
+                "release": rel,
+            }
+
+        if rel.status == "deployed":
+            return {
+                "state": "satisfied",
+                "reason": "deployed",
+                "release_id": rel.release_id,
+                "release_status": rel.status,
+                "release": rel,
+            }
+        if rel.status in ("post_merge_ci", "watching_autodeploy", "deploying", "verifying_rollout"):
+            return {
+                "state": "waiting",
+                "reason": f"release_{rel.status}",
+                "release_id": rel.release_id,
+                "release_status": rel.status,
+                "release": rel,
+            }
+        if rel.status == "await_deploy_approval":
+            return {
+                "state": "await_approval",
+                "reason": "await_deploy_approval",
+                "release_id": rel.release_id,
+                "release_status": rel.status,
+                "release": rel,
+            }
+        if rel.status in ("ci_failed", "deploy_failed", "rollout_failed"):
+            return {
+                "state": "failed",
+                "reason": f"release_{rel.status}",
+                "release_id": rel.release_id,
+                "release_status": rel.status,
+                "release": rel,
+            }
+        if rel.status == "skipped":
+            if self._is_release_manually_skipped(rel):
+                return {
+                    "state": "satisfied",
+                    "reason": "operator_skipped",
+                    "release_id": rel.release_id,
+                    "release_status": rel.status,
+                    "release": rel,
+                }
+            sup_state, sup_reason = self._assess_superseded_release(rel)
+            if sup_state is not None:
+                return {
+                    "state": sup_state,
+                    "reason": sup_reason,
+                    "release_id": rel.release_id,
+                    "release_status": rel.status,
+                    "release": rel,
+                }
+            return {
+                "state": "failed",
+                "reason": "release_skipped_undeployed",
+                "release_id": rel.release_id,
+                "release_status": rel.status,
+                "release": rel,
+            }
+        return {
+            "state": "waiting",
+            "reason": f"release_{rel.status}",
+            "release_id": rel.release_id,
+            "release_status": rel.status,
+            "release": rel,
+        }
 
     def _is_clean_auto_approvable_done(
         self,
@@ -8058,6 +8345,7 @@ class FactoryController:
         closeout: Mapping[str, Any] | None,
         honcho_failed: bool,
         wiki_enqueue_info: Mapping[str, Any],
+        release_gate: Mapping[str, Any] | None = None,
     ) -> bool:
         if not self._auto_approve_done_enabled():
             return False
@@ -8071,12 +8359,14 @@ class FactoryController:
             return False
         if honcho_failed or wiki_enqueue_info.get("error"):
             return False
+        if isinstance(release_gate, Mapping) and release_gate.get("state") not in ("not_required", "satisfied"):
+            return False
         open_alerts = self.ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
         if any(a.source not in LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES for a in open_alerts):
             return False
         return True
 
-    def approve_done(self, target: str, *, approved_by: str = "ceo") -> dict[str, Any]:
+    def approve_done(self, target: str, *, approved_by: str = "ceo", skip_deploy: bool = False) -> dict[str, Any]:
         """Record HQ approval for a DONE lane and nudge Orchestrator (or Brain in 2-pane) to close the Bead."""
         lane = self.find_lane(target)
         if lane is None:
@@ -8085,9 +8375,24 @@ class FactoryController:
             raise RuntimeError(f"Lane {lane.lane_id} is in {lane.stage}/{lane.status}; expected done/DONE.")
         wt = Path(lane.worktree_path)
         fdir = factory_dir(wt)
+        if not skip_deploy:
+            delivery = read_json(fdir / "delivery.json")
+            release_gate = self._assess_lane_release_gate(
+                lane,
+                fdir=fdir,
+                delivery=delivery if isinstance(delivery, dict) else None,
+                ensure_tracked=False,
+            )
+            if release_gate["state"] in ("waiting", "await_approval", "failed"):
+                raise RuntimeError(
+                    f"Lane {lane.lane_id} cannot be approved done while prod release "
+                    f"{release_gate.get('release_id') or lane.repo_name} is {release_gate.get('release_status') or release_gate['state']} "
+                    f"({release_gate['reason']}). Wait for deployment or pass --skip-deploy."
+                )
+        cur_summary = (lane.blocker_summary or "").strip()
         if (
             is_cleanup_hold(lane)
-            or (lane.blocker_summary or "").strip().startswith("cleanup_retry")
+            or cur_summary.startswith(("cleanup_retry", "awaiting_deploy:", "deploy_failed:"))
             or (fdir / "cleanup_audit.json").is_file()
         ):
             (fdir / "cleanup_audit.json").unlink(missing_ok=True)
@@ -8101,13 +8406,15 @@ class FactoryController:
             )
         elif lane.ceo_wake_pending or lane.ceo_wake_retries:
             lane = self.ledger.update_lane(lane.lane_id, ceo_wake_pending=0, ceo_wake_retries=0)
-        approval = {
+        approval: dict[str, Any] = {
             "approved": True,
             "approved_by": approved_by,
             "lane_id": lane.lane_id,
             "issue_id": lane.issue_id,
             "approved_at": time.time(),
         }
+        if skip_deploy:
+            approval["skip_deploy"] = True
         write_json(fdir / "hq_approved.json", approval)
         if not self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved"):
             self.ledger.record_event("hq_approved", approval, lane_id=lane.lane_id)
@@ -8303,17 +8610,91 @@ class FactoryController:
         if not wt.exists() or cwd == wt or wt in cwd.parents:
             return lane
         fdir = wt / FACTORY_DIR_NAME
+        delivery = read_json(fdir / "delivery.json") or {}
+        closeout = read_json(fdir / "closeout.json") or {}
         hq_approved = (fdir / "hq_approved.json").is_file() or bool(
             self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved")
         )
+
+        release_gate = self._assess_lane_release_gate(
+            lane,
+            fdir=fdir,
+            delivery=delivery if isinstance(delivery, dict) else None,
+            ensure_tracked=True,
+        )
+        if release_gate["state"] in ("waiting", "await_approval"):
+            self._done_idle_since.pop(lane.lane_id, None)
+            summary = self._format_release_gate_summary(release_gate)
+            if lane.blocker_summary != summary:
+                lane = self.ledger.update_lane(lane.lane_id, blocker_summary=summary)
+            return lane
+        if release_gate["state"] == "failed":
+            self._done_idle_since.pop(lane.lane_id, None)
+            summary = self._format_release_gate_summary(release_gate)
+            if lane.blocker_summary != summary:
+                lane = self.ledger.update_lane(lane.lane_id, blocker_summary=summary)
+            if not hq_approved:
+                rel_id = str(release_gate.get("release_id") or lane.lane_id)
+                rel_st = str(release_gate.get("release_status") or release_gate.get("reason") or "failed")
+                self._wake_ceo(
+                    lane,
+                    f"deploy_failed:{rel_id}:{rel_st}",
+                    {
+                        "event": "DONE",
+                        "lane_id": lane.lane_id,
+                        "issue_id": lane.issue_id,
+                        "delivery_mode": lane.delivery_mode,
+                        "closeout": closeout,
+                        "release_gate": {k: v for k, v in release_gate.items() if k != "release"},
+                        "repair_rounds": lane.repair_rounds,
+                    },
+                    notify_user=False,
+                )
+            return self.ledger.get_lane(lane.lane_id) or lane
+        if release_gate["state"] == "satisfied":
+            cur_sum = (lane.blocker_summary or "").strip()
+            if cur_sum.startswith(("awaiting_deploy:", "deploy_failed:")):
+                lane = self.ledger.update_lane(lane.lane_id, blocker_summary=None)
+            if not hq_approved:
+                honcho_check = assess_honcho_closeout(
+                    closeout if isinstance(closeout, dict) else {},
+                    delivery_mode=lane.delivery_mode,
+                )
+                honcho_failed = honcho_check["status"] == "failed" or (
+                    self._require_honcho_enabled() and honcho_check["status"] == "missing"
+                )
+                clean_done_ok = self._is_clean_auto_approvable_done(
+                    lane,
+                    delivery=delivery if isinstance(delivery, dict) else None,
+                    closeout=closeout if isinstance(closeout, dict) else None,
+                    honcho_failed=honcho_failed,
+                    wiki_enqueue_info={},
+                    release_gate=release_gate,
+                )
+                if clean_done_ok:
+                    self.approve_done(lane.lane_id, approved_by="auto_done")
+                    return self.ledger.get_lane(lane.lane_id) or lane
+                self._wake_ceo(
+                    lane,
+                    f"done:{lane.last_candidate_sha or lane.lane_id}:deployed",
+                    {
+                        "event": "DONE",
+                        "lane_id": lane.lane_id,
+                        "issue_id": lane.issue_id,
+                        "delivery_mode": lane.delivery_mode,
+                        "closeout": closeout,
+                        "release_gate": {k: v for k, v in release_gate.items() if k != "release"},
+                        "repair_rounds": lane.repair_rounds,
+                    },
+                )
+                return self.ledger.get_lane(lane.lane_id) or lane
+
         if not hq_approved:
             return self._maybe_escalate_stale_done(lane, reason="missing_hq_approval", statuses=agent_statuses)
         bead_closed = self._is_bead_closed(lane, fdir)
         if not bead_closed:
             return self._maybe_escalate_stale_done(lane, reason="bead_not_closed", statuses=agent_statuses)
 
-        delivery = read_json(fdir / "delivery.json") or {}
-        closeout = read_json(fdir / "closeout.json") or {}
         if delivery.get("status") != "delivered" or not bool(delivery.get("remote_verified")):
             return self._maybe_escalate_stale_done(lane, reason="delivery_unverified", statuses=agent_statuses)
         if closeout.get("status") not in ("done", "skipped"):
@@ -14163,6 +14544,31 @@ class FactoryController:
             )
             if not target_repo.is_dir():
                 raise RuntimeError(f"Remediation target repo does not exist on this host: {target_repo}")
+            if create_bead_fn is None and not has_onboarded_beads(target_repo):
+                skip_payload = {
+                    "action": "skipped_no_beads",
+                    "release_id": rel.release_id,
+                    "repo_name": rel.repo_name,
+                    "scope_key": scope_key,
+                    "status": rel.status,
+                    "target_repo": str(target_repo),
+                    "reason": "no_beads_database",
+                    "auto": bool(auto),
+                }
+                self.ledger.record_event("release_remediation_skipped", skip_payload, lane_id=rel.lane_id)
+                self.ledger.open_alert(
+                    f"Release remediation skipped (no Beads): {rel.repo_name}",
+                    body=(
+                        f"{rel.release_id} ({rel.status}) cannot auto-spawn a fix bead in {target_repo} "
+                        "because the repository has no onboarded .beads database."
+                    ),
+                    lane_id=rel.lane_id,
+                    issue_id=rel.issue_id,
+                    repo=rel.repo_name,
+                    source="release_remediation_skipped",
+                    dedupe_key=f"release_remediation_no_beads:{scope_key}",
+                )
+                return skip_payload
 
             spec = build_release_remediation_bead(
                 rel,
@@ -14237,6 +14643,20 @@ class FactoryController:
                 except Exception:
                     pass
 
+    def _has_recent_remediation_failure_or_skip(
+        self,
+        scope_key: str,
+        *,
+        cooldown_s: float = 3600.0,
+    ) -> bool:
+        cutoff = time.time() - max(60.0, float(cooldown_s))
+        for kind in ("release_remediation_skipped", "release_remediation_failed"):
+            for ev in reversed(self.ledger.list_events(kind=kind, since=cutoff, limit=200)):
+                p = ev.payload if isinstance(ev.payload, dict) else {}
+                if str(p.get("scope_key") or "").strip() == scope_key:
+                    return True
+        return False
+
     def _maybe_auto_remediate_failed_releases(
         self,
         *,
@@ -14277,6 +14697,8 @@ class FactoryController:
             if self._find_active_remediation_for_release(rel.release_id) is not None:
                 continue
             if self._has_prior_remediation_for_scope(scope_key) is not None:
+                continue
+            if self._has_recent_remediation_failure_or_skip(scope_key):
                 continue
             try:
                 res = self.remediate_release(

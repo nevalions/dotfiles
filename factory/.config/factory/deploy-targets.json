@@ -152,6 +152,71 @@
         }
       ]
     },
+    "statsboards-backend": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "dev-bay",
+          "overlay": "stats/overlays/dev",
+          "cluster": "bay",
+          "kustomization": "stats-dev",
+          "namespace": "stats-dev",
+          "images": [
+            "statsboards-backend"
+          ]
+        },
+        {
+          "name": "prod-bay",
+          "overlay": "stats/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "stats-prod",
+          "namespace": "stats-prod",
+          "images": [
+            "statsboards-backend"
+          ],
+          "also_verify": [
+            {
+              "cluster": "vas",
+              "kustomization": "stats-prod",
+              "namespace": "stats-prod"
+            }
+          ]
+        }
+      ]
+    },
+    "frontend-angular-signals": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "dev-bay",
+          "overlay": "stats/overlays/dev",
+          "cluster": "bay",
+          "kustomization": "stats-dev",
+          "namespace": "stats-dev",
+          "tag_prefix": "dev-",
+          "images": [
+            "statsboards-frontend"
+          ]
+        },
+        {
+          "name": "prod-bay",
+          "overlay": "stats/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "stats-prod",
+          "namespace": "stats-prod",
+          "images": [
+            "statsboards-frontend"
+          ],
+          "also_verify": [
+            {
+              "cluster": "vas",
+              "kustomization": "stats-prod",
+              "namespace": "stats-prod"
+            }
+          ]
+        }
+      ]
+    },
     "xls-bridge": {
       "tag_strategy": "describe",
       "stages": [
@@ -178,6 +243,171 @@
           "namespace": "portfolio",
           "images": [
             "portfolio"
+          ]
+        }
+      ]
+    },
+    "government-tenders": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "government-tenders/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "government-tenders",
+          "namespace": "government-tenders",
+          "images": [
+            "government-tenders"
+          ]
+        }
+      ]
+    },
+    "thinker": {
+      "tag_strategy": "release_tag",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "thinker/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "thinker",
+          "namespace": "thinker",
+          "images": [
+            "thinker"
+          ]
+        }
+      ]
+    },
+    "stream-cms": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "streaming",
+          "cluster": "bay",
+          "kustomization": "streaming",
+          "namespace": "streaming",
+          "images": [
+            "stream-cms"
+          ]
+        }
+      ]
+    },
+    "uploader": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "portal-media/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "portal-media",
+          "namespace": "portal-media",
+          "images": [
+            "portal-media-uploader"
+          ]
+        }
+      ]
+    },
+    "videosemka.su": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "videosemka-su/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "videosemka-su",
+          "namespace": "videosemka-su",
+          "images": [
+            "videosemka-su-frontend"
+          ]
+        }
+      ]
+    },
+    "videooperator.su": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "videooperator-su/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "videooperator-su",
+          "namespace": "videooperator-su",
+          "images": [
+            "videooperator-su-frontend"
+          ]
+        }
+      ]
+    },
+    "ochistka-musoroprovoda.ru": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "ochistka-musoroprovoda/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "ochistka-musoroprovoda",
+          "namespace": "ochistka-musoroprovoda",
+          "images": [
+            "ochistka-musoroprovoda-frontend"
+          ]
+        }
+      ]
+    },
+    "ochistka-musoroprovoda": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "ochistka-musoroprovoda/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "ochistka-musoroprovoda",
+          "namespace": "ochistka-musoroprovoda",
+          "images": [
+            "ochistka-musoroprovoda-frontend"
+          ]
+        }
+      ]
+    },
+    "portal-contact": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "videooperator-su-bay",
+          "overlay": "videooperator-su/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "videooperator-su",
+          "namespace": "videooperator-su",
+          "images": [
+            "portal-contact"
+          ]
+        },
+        {
+          "name": "videosemka-su-bay",
+          "overlay": "videosemka-su/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "videosemka-su",
+          "namespace": "videosemka-su",
+          "images": [
+            "portal-contact"
+          ]
+        },
+        {
+          "name": "lensignal-bay",
+          "overlay": "news/overlays/lensignal",
+          "cluster": "bay",
+          "kustomization": "lensignal",
+          "namespace": "lensignal-news",
+          "images": [
+            "portal-contact"
+          ]
+        },
+        {
+          "name": "portfolio-bay",
+          "overlay": "portfolio/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "portfolio",
+          "namespace": "portfolio",
+          "images": [
+            "portal-contact"
           ]
         }
       ]
