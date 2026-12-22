@@ -430,7 +430,7 @@ _agy_default_proxy() {
   emulate -L zsh
   local host=${HOST:-$(hostname 2>/dev/null)}
   host=${${host%%.*}:l}
-  local mesh_proxy=${AGY_MESH_PROXY_URL:-socks5h://100.64.0.32:1080}
+  local mesh_proxy=${AGY_MESH_PROXY_URL:-socks5h://100.64.0.16:1080}
   local local_proxy='socks5h://127.0.0.1:1080'
 
   # bay-claw uses local xray on 127.0.0.1:1080 and cannot reach the mesh proxy.

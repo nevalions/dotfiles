@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import Mapping
 
-DEFAULT_MESH_PROXY_URL = "socks5h://100.64.0.32:1080"
+DEFAULT_MESH_PROXY_URL = "socks5h://100.64.0.16:1080"
 DEFAULT_LOCAL_PROXY_URL = "socks5h://127.0.0.1:1080"
 DEFAULT_NO_PROXY_ENTRIES: tuple[str, ...] = (
     "localhost",

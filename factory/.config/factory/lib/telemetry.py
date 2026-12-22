@@ -187,6 +187,8 @@ def classify_failure_category(
         return "startup_blocked"
     if "agy_eligibility_error" in text or "eligibility check failed" in text or "loadcodeassist" in text:
         return "agy_eligibility_error"
+    if "agy_model_error" in text or "plan model not specified" in text:
+        return "agy_model_error"
     if "wiki lock" in text or "wait_wiki_lock" in text or st == "WAIT_WIKI_LOCK":
         return "wiki_lock_timeout"
     if "herdr_pane_blocked" in text or "pane_blocked" in text or "pane blocked" in text:

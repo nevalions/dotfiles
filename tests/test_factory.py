@@ -17719,6 +17719,241 @@ class TestStartupBlockedRecovery(unittest.TestCase):
             self.assertEqual(recovered.pipeline_meta.get("startup_model_error_retries"), 1)
             self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="startup_model_error_recovered")), 1)
 
+    def test_startup_and_stage_model_error_exhaustion_escalates_immediately(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-model-exhaust-") as td:
+            base = Path(td)
+            repo = base / "jarvis"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=True)
+
+            # 1) Plan stage exhaustion -> NEEDS_USER + alert + unrecovered agy_startup_errors + dedupe
+            lane_plan = ctl.spawn(repo, "jarvis-ex1", title="Startup exhaust", lanes_opt="2", worktree_base_dir=wt_dir)
+            lane_plan = ledger.update_lane(
+                lane_plan.lane_id,
+                pipeline_meta={
+                    "startup_model_error_retries": 3,
+                    "startup_model_error_last_at": time.time() - 60.0,
+                    "startup_model_error_last_sig": "prev-sig",
+                },
+            )
+            herdr.calls.clear()
+            ctl.dry_run = False
+            screen_err = (
+                "⚠ failed to construct executor: plan model not specified; you must specify a\n"
+                "valid model\n"
+                "Error ID: exhaust-plan-err-1\n"
+            )
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "FACTORY_STARTUP_RECOVERY_MAX_ATTEMPTS": "3",
+                        "FACTORY_STARTUP_RECOVERY_COOLDOWN_SECONDS": "0",
+                        "FACTORY_AGY_TRANSIENT_ERROR_PROBE_SECONDS": "0",
+                    },
+                ),
+                mock.patch.object(herdr, "agent_read", return_value=screen_err),
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    return_value={"ready": False, "log_readable": True, "model_permanently_failed": True},
+                ),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                esc_plan = ctl.process_lane(
+                    lane_plan, agent_statuses={lane_plan.brain_pane: "idle", lane_plan.build_pane: "idle"}
+                )
+                self.assertEqual(esc_plan.status, "NEEDS_USER")
+                self.assertEqual(esc_plan.failure_category, "agy_model_error")
+                self.assertIn("persisted after 3 recovery attempt", esc_plan.blocker_summary or "")
+                self.assertEqual(len(ledger.list_events(lane_id=lane_plan.lane_id, kind="startup_model_error_exhausted")), 1)
+                plan_errs = ledger.list_agy_startup_errors(lane_id=lane_plan.lane_id)
+                self.assertEqual(len(plan_errs), 1)
+                self.assertFalse(plan_errs[0].recovered)
+                self.assertEqual(plan_errs[0].error_kind, "plan_model_not_specified")
+                self.assertTrue(any(a.source == "agy_model_error" for a in ledger.list_alerts(open_only=True)))
+
+                # Repeat tick with same err_sig must not re-escalate
+                dedup_plan = ctl.process_lane(
+                    esc_plan, agent_statuses={esc_plan.brain_pane: "idle", esc_plan.build_pane: "idle"}
+                )
+                self.assertEqual(dedup_plan.status, "NEEDS_USER")
+                self.assertEqual(len(ledger.list_events(lane_id=lane_plan.lane_id, kind="startup_model_error_exhausted")), 1)
+
+            # 2) Implement stage exhaustion -> NEEDS_CEO + alert + unrecovered agy_startup_errors + dedupe
+            ctl.dry_run = True
+            lane_impl = ctl.spawn(repo, "jarvis-ex2", title="Stage exhaust", lanes_opt="2", worktree_base_dir=wt_dir)
+            fdir_impl = factory_dir(lane_impl.worktree_path)
+            (fdir_impl / "plan.md").write_text("# Plan\nDo work.\n", encoding="utf-8")
+            lane_impl = ledger.update_lane(
+                lane_impl.lane_id,
+                stage="implement",
+                status="RUN",
+                pipeline_meta={
+                    "stage_model_error_stage": "implement",
+                    "stage_model_error_retries": 3,
+                    "stage_model_error_last_at": time.time() - 60.0,
+                    "stage_model_error_last_sig": "prev-stage-sig",
+                },
+            )
+            herdr.calls.clear()
+            ctl.dry_run = False
+            stage_err = (
+                "⚠ failed to construct executor: plan model not specified; you must specify a\n"
+                "valid model\n"
+                "Error ID: exhaust-stage-err-1\n"
+            )
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "FACTORY_STARTUP_RECOVERY_MAX_ATTEMPTS": "3",
+                        "FACTORY_STARTUP_RECOVERY_COOLDOWN_SECONDS": "0",
+                        "FACTORY_AGY_TRANSIENT_ERROR_PROBE_SECONDS": "0",
+                    },
+                ),
+                mock.patch.object(herdr, "agent_read", return_value=stage_err),
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    return_value={"ready": False, "log_readable": True, "model_permanently_failed": True},
+                ),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                esc_impl = ctl.process_lane(
+                    lane_impl, agent_statuses={lane_impl.brain_pane: "done", lane_impl.build_pane: "idle"}
+                )
+                self.assertEqual(esc_impl.status, "NEEDS_CEO")
+                self.assertEqual(esc_impl.failure_category, "agy_model_error")
+                self.assertIn("persisted after 3 recovery attempt", esc_impl.blocker_summary or "")
+                self.assertEqual(len(ledger.list_events(lane_id=lane_impl.lane_id, kind="stage_model_error_exhausted")), 1)
+                impl_errs = ledger.list_agy_startup_errors(lane_id=lane_impl.lane_id)
+                self.assertEqual(len(impl_errs), 1)
+                self.assertFalse(impl_errs[0].recovered)
+
+                dedup_impl = ctl.process_lane(
+                    esc_impl, agent_statuses={esc_impl.brain_pane: "done", esc_impl.build_pane: "idle"}
+                )
+                self.assertEqual(dedup_impl.status, "NEEDS_CEO")
+                self.assertEqual(len(ledger.list_events(lane_id=lane_impl.lane_id, kind="stage_model_error_exhausted")), 1)
+
+    def test_singleton_ceo_and_proactive_agy_error_recovery_ladder_and_permanent(self) -> None:
+        from lib.fleet import FleetConfig
+        from lib.proactive import ProactiveConfig
+
+        with tempfile.TemporaryDirectory(prefix="factory-singleton-agy-") as td:
+            base = Path(td)
+            agy_home = base / "agy-home"
+            ceo_sid = "aaaaaaaa-1111-2222-3333-444444444444"
+            (agy_home / "brain" / ceo_sid).mkdir(parents=True, exist_ok=True)
+            (agy_home / "brain" / ceo_sid / "task.md").write_text("# ceo\n", encoding="utf-8")
+
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=False)
+            ctl.fleet_config = FleetConfig(role="master", host_name="bay-claw")
+            ctl._explicit_proactive_config = ProactiveConfig(enabled=True)
+            ctl._ceo_pane_id = "p-ceo"
+            ctl._last_ceo_status = "idle"
+            ctl._proactive_pane_id = "p-pro"
+            ctl._proactive_live_status = "idle"
+            ctl._write_hq_sessions({"ceo": ceo_sid})
+
+            elig_eof_screen = (
+                "⚠ Eligibility Check\n"
+                "  ⎿  Eligibility check failed: Post\n"
+                '     "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
+                "[hc] incomplete: older output may be missing\n"
+            )
+            model_err_screen = (
+                "⚠ failed to construct executor: plan model not specified; you must specify a\n"
+                "valid model\n"
+                "Error ID: pro-model-err-1\n"
+            )
+            perm_err_screen = (
+                "⚠ Eligibility Check\n"
+                "  ⎿  Eligibility check failed: Post\n"
+                '     "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": FAILED_PRECONDITION\n'
+            )
+            screens = {"p-ceo": elig_eof_screen, "p-pro": model_err_screen}
+            live_agents = [
+                {"name": "ceo", "pane_id": "p-ceo", "agent_status": "idle"},
+                {"name": "proactive", "pane_id": "p-pro", "agent_status": "idle"},
+            ]
+            rotate_calls: list[tuple[str, bool, str]] = []
+
+            def fake_rotate(role: str, *, force: bool = False, reason: str = "", **kwargs: Any) -> dict[str, Any]:
+                rotate_calls.append((role, force, reason))
+                return {"role": role, "rotated": True, "blocked": False, "reason": reason}
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "FACTORY_AGY_ELIGIBILITY_COOLDOWN_SECONDS": "0",
+                        "FACTORY_AGY_TRANSIENT_ERROR_PROBE_SECONDS": "0",
+                    },
+                ),
+                mock.patch.object(ctl, "_agy_home", return_value=agy_home),
+                mock.patch.object(herdr, "is_inside_herdr", return_value=True),
+                mock.patch.object(herdr, "agent_read", side_effect=lambda pid, **k: screens.get(pid, "")),
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    return_value={"ready": True, "log_readable": True, "network_timeouts": 0, "eligibility_errors": 0},
+                ),
+                mock.patch.object(herdr, "pane_is_shell", return_value=False),
+                mock.patch.object(herdr, "stop_pane_agent", return_value=True),
+                mock.patch.object(ctl, "_launch_ceo_in_pane", return_value=(False, [])) as mock_launch_ceo,
+                mock.patch.object(ctl, "rotate_singleton_agent", side_effect=fake_rotate),
+            ):
+                # Tick 1: ceo reprompts in place; proactive rotates cold immediately for plan_model_not_specified
+                out1 = ctl._maybe_recover_singleton_agy_errors(live_agents)
+                by_role1 = {r["role"]: r for r in out1}
+                self.assertEqual(by_role1["ceo"]["action"], "reprompt")
+                self.assertTrue(by_role1["ceo"]["recovered"])
+                self.assertEqual(by_role1["proactive"]["action"], "rotate_cold")
+                self.assertTrue(by_role1["proactive"]["recovered"])
+                self.assertEqual(rotate_calls, [("proactive", True, "agy_plan_model_not_specified")])
+
+                # Tick 2: ceo persists -> respawn_resume with ceo_sid; proactive now hits permanent eligibility error
+                screens["p-pro"] = perm_err_screen
+                out2 = ctl._maybe_recover_singleton_agy_errors(live_agents)
+                by_role2 = {r["role"]: r for r in out2}
+                self.assertEqual(by_role2["ceo"]["action"], "respawn_resume")
+                self.assertTrue(by_role2["ceo"]["recovered"])
+                mock_launch_ceo.assert_called_once()
+                self.assertEqual(mock_launch_ceo.call_args.kwargs.get("resume_session_id"), ceo_sid)
+                self.assertEqual(by_role2["proactive"]["action"], "escalate_permanent")
+                self.assertTrue(any(a.source == "singleton_proactive_agy_error" for a in ledger.list_alerts(open_only=True)))
+
+                # Tick 3: ceo persists -> rotate_cold; proactive permanent error deduped
+                out3 = ctl._maybe_recover_singleton_agy_errors(live_agents)
+                by_role3 = {r["role"]: r for r in out3}
+                self.assertEqual(by_role3["ceo"]["action"], "rotate_cold")
+                self.assertTrue(by_role3["ceo"]["recovered"])
+                self.assertNotIn("proactive", by_role3)
+
+                # Tick 4: ceo exhausted -> escalates + opens alert + persists unrecovered agy_startup_error
+                out4 = ctl._maybe_recover_singleton_agy_errors(live_agents)
+                by_role4 = {r["role"]: r for r in out4}
+                self.assertEqual(by_role4["ceo"]["action"], "exhausted")
+                self.assertTrue(any(a.source == "singleton_ceo_agy_error" for a in ledger.list_alerts(open_only=True)))
+
+                # Worker node skips singleton recovery entirely
+                ctl.fleet_config = FleetConfig(role="worker", host_name="archlinux", master="bay-claw")
+                self.assertEqual(ctl._maybe_recover_singleton_agy_errors(live_agents), [])
+
+            ceo_errs = [r for r in ledger.list_agy_startup_errors() if r.role == "ceo"]
+            self.assertEqual(len(ceo_errs), 4)
+            self.assertEqual(sum(1 for r in ceo_errs if r.recovered), 3)
+            self.assertEqual(sum(1 for r in ceo_errs if not r.recovered), 1)
+            pro_errs = [r for r in ledger.list_agy_startup_errors() if r.role == "proactive"]
+            self.assertEqual(len(pro_errs), 2)
+            self.assertEqual({r.error_kind for r in pro_errs}, {"plan_model_not_specified", "eligibility_permanent"})
+
 
 if __name__ == "__main__":
     unittest.main()

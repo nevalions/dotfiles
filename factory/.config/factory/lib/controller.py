@@ -1621,7 +1621,8 @@ class FactoryController:
         self._last_startup_bootstrap_pending: set[str] = set()
         self._startup_auto_mode_missing_since: dict[tuple[str, str], float] = {}
         self._startup_bootstrap_unhealthy_since: dict[tuple[str, str], float] = {}
-        self._pane_transient_error_last_probe: dict[tuple[str, str], float] = {}
+        self._pane_transient_error_last_probe: dict[tuple[str, ...], float] = {}
+        self._singleton_agy_error_state: dict[str, dict[str, Any]] = {}
         self._ceo_settled_at: float | None = None
         self._ignore_next_ceo_reply_clear: bool = False
         self._last_consumed_ceo_prompt_id: int = self._load_latest_ceo_prompt_event_id()
@@ -10501,8 +10502,6 @@ class FactoryController:
         max_attempts = self._env_int("FACTORY_STARTUP_RECOVERY_MAX_ATTEMPTS", STARTUP_RECOVERY_MAX_ATTEMPTS, minimum=1)
         cooldown_s = self._env_float("FACTORY_STARTUP_RECOVERY_COOLDOWN_SECONDS", STARTUP_RECOVERY_COOLDOWN_SECONDS, minimum=0.0)
         attempts = int(meta.get("startup_model_error_retries") or 0)
-        if attempts >= max_attempts:
-            return None
         last_at = meta.get("startup_model_error_last_at")
         if attempts > 0 and isinstance(last_at, (int, float)) and (time.time() - float(last_at)) < cooldown_s:
             return None
@@ -10528,10 +10527,79 @@ class FactoryController:
             return None
         err_sig = str(detected["err_sig"])
         excerpt = str(detected["excerpt"])
-        if err_sig and meta.get("startup_model_error_last_sig") == err_sig:
-            return None
         lead_role = "orch" if lane.orch_pane else "brain"
         lead_expected_model = self._expected_pane_model(lane, lead_role)
+        target_name = _agent_name(lead_role, lane.lane_id)
+        if attempts >= max_attempts:
+            if str(meta.get("startup_model_error_exhausted_sig") or "") == err_sig:
+                return None
+            st_exhausted = self._pane_agy_bootstrap_status(intake_pane, expected_model=lead_expected_model)
+            meta["startup_model_error_exhausted_sig"] = err_sig
+            meta["startup_model_error_last_sig"] = err_sig
+            meta["startup_model_error_last_at"] = time.time()
+            msg = (
+                f"AGY plan-model-not-specified error on {target_name} ({lane.stage}) "
+                f"persisted after {attempts} recovery attempt(s)"
+            )[:240]
+            updated_ex = self.ledger.update_lane(
+                lane.lane_id,
+                status="NEEDS_USER",
+                blocker_summary=msg,
+                failure_category="agy_model_error",
+                pipeline_meta=meta,
+            )
+            self.ledger.record_event(
+                "startup_model_error_exhausted",
+                {
+                    "stage": lane.stage,
+                    "role": lead_role,
+                    "pane_id": intake_pane,
+                    "target": target_name,
+                    "attempts": attempts,
+                    "err_sig": err_sig,
+                    "excerpt": excerpt,
+                },
+                lane_id=lane.lane_id,
+            )
+            self._record_agy_startup_error(
+                updated_ex,
+                role=lead_role,
+                pane_id=intake_pane,
+                error_kind="plan_model_not_specified",
+                status_dict=st_exhausted,
+                expected_model=lead_expected_model,
+                recovered=False,
+                attempts=attempts,
+                err_sig=err_sig,
+                excerpt=excerpt,
+                meta={"source": "startup_model_error_exhausted", "target": target_name},
+            )
+            self.ledger.open_alert(
+                f"AGY model error persisted: {lane.lane_id}",
+                body=msg,
+                lane_id=lane.lane_id,
+                source="agy_model_error",
+                sound="error",
+            )
+            self._wake_ceo(
+                updated_ex,
+                f"agy_model:{lane.stage}:{err_sig}",
+                {
+                    "event": "BLOCKED",
+                    "lane_id": lane.lane_id,
+                    "stage": lane.stage,
+                    "failure": msg,
+                    "needs_human": True,
+                },
+                notify_user=True,
+            )
+            try:
+                self._publish_sidebar_stats(agent_statuses=statuses)
+            except Exception:
+                pass
+            return updated_ex
+        if err_sig and meta.get("startup_model_error_last_sig") == err_sig:
+            return None
         if not self._is_pane_agy_bootstrap_ready(intake_pane, expected_model=lead_expected_model):
             st = self._pane_agy_bootstrap_status(intake_pane, expected_model=lead_expected_model)
             if st.get("log_readable") and (
@@ -10723,10 +10791,17 @@ class FactoryController:
             STARTUP_RECOVERY_COOLDOWN_SECONDS,
             minimum=0.0,
         )
-        attempts = int(meta.get("stage_model_error_retries") or 0)
-        if attempts >= max_attempts:
-            return None
-        last_at = meta.get("stage_model_error_last_at")
+        prev_stage = meta.get("stage_model_error_stage")
+        if prev_stage is not None and prev_stage != lane.stage:
+            attempts = 0
+            last_at = None
+            exhausted_sig = ""
+            last_sig = ""
+        else:
+            attempts = int(meta.get("stage_model_error_retries") or 0)
+            last_at = meta.get("stage_model_error_last_at")
+            exhausted_sig = str(meta.get("stage_model_error_exhausted_sig") or "")
+            last_sig = str(meta.get("stage_model_error_last_sig") or "")
         if attempts > 0 and isinstance(last_at, (int, float)) and (time.time() - float(last_at)) < cooldown_s:
             return None
         if pane_status not in ("error", "blocked"):
@@ -10750,9 +10825,79 @@ class FactoryController:
             return None
         err_sig = str(detected["err_sig"])
         excerpt = str(detected["excerpt"])
-        if err_sig and meta.get("stage_model_error_last_sig") == err_sig:
-            return None
         expected_model = self._expected_pane_model(lane, role)
+        target_name = _agent_name(role, lane.lane_id)
+        if attempts >= max_attempts:
+            if exhausted_sig == err_sig:
+                return None
+            st_exhausted = self._pane_agy_bootstrap_status(pane_id, expected_model=expected_model)
+            meta["stage_model_error_stage"] = lane.stage
+            meta["stage_model_error_exhausted_sig"] = err_sig
+            meta["stage_model_error_last_sig"] = err_sig
+            meta["stage_model_error_last_at"] = time.time()
+            msg = (
+                f"AGY plan-model-not-specified error on {target_name} ({lane.stage}) "
+                f"persisted after {attempts} recovery attempt(s)"
+            )[:240]
+            updated_ex = self.ledger.update_lane(
+                lane.lane_id,
+                status="NEEDS_CEO",
+                blocker_summary=msg,
+                failure_category="agy_model_error",
+                pipeline_meta=meta,
+            )
+            self.ledger.record_event(
+                "stage_model_error_exhausted",
+                {
+                    "stage": lane.stage,
+                    "role": role,
+                    "pane_id": pane_id,
+                    "target": target_name,
+                    "attempts": attempts,
+                    "err_sig": err_sig,
+                    "excerpt": excerpt,
+                },
+                lane_id=lane.lane_id,
+            )
+            self._record_agy_startup_error(
+                updated_ex,
+                role=role,
+                pane_id=pane_id,
+                error_kind="plan_model_not_specified",
+                status_dict=st_exhausted,
+                expected_model=expected_model,
+                recovered=False,
+                attempts=attempts,
+                err_sig=err_sig,
+                excerpt=excerpt,
+                meta={"source": "stage_model_error_exhausted", "target": target_name},
+            )
+            self.ledger.open_alert(
+                f"AGY model error persisted: {lane.lane_id}",
+                body=msg,
+                lane_id=lane.lane_id,
+                source="agy_model_error",
+                sound="error",
+            )
+            self._wake_ceo(
+                updated_ex,
+                f"agy_model:{lane.stage}:{err_sig}",
+                {
+                    "event": "BLOCKED",
+                    "lane_id": lane.lane_id,
+                    "stage": lane.stage,
+                    "failure": msg,
+                    "needs_human": False,
+                },
+                notify_user=False,
+            )
+            try:
+                self._publish_sidebar_stats(agent_statuses=statuses)
+            except Exception:
+                pass
+            return updated_ex
+        if err_sig and last_sig == err_sig:
+            return None
         rotated = False
         need_rotate = (
             not self._is_pane_agy_bootstrap_ready(pane_id, expected_model=expected_model)
@@ -10773,6 +10918,7 @@ class FactoryController:
                 self._pane_transient_error_last_probe.pop((lane.lane_id, pane_id, "stage_model_error"), None)
             if pane_id and not self._is_pane_agy_bootstrap_ready(pane_id, expected_model=expected_model):
                 meta = dict(lane.pipeline_meta or {})
+                meta["stage_model_error_stage"] = lane.stage
                 meta["stage_model_error_retries"] = attempts + 1
                 meta["stage_model_error_last_at"] = time.time()
                 meta["stage_model_error_last_sig"] = err_sig
@@ -10811,6 +10957,7 @@ class FactoryController:
         pane_id = lane.build_pane if role == "build" else lane.brain_pane
         delivered = not (isinstance(res, dict) and (res.get("started") is False or bool(res.get("skipped"))))
         meta = dict(lane.pipeline_meta or {})
+        meta["stage_model_error_stage"] = lane.stage
         meta["stage_model_error_retries"] = attempts + 1
         meta["stage_model_error_last_at"] = time.time()
         if not delivered:
@@ -10849,7 +10996,7 @@ class FactoryController:
             "ceo_wake_pending": 0,
             "ceo_wake_retries": 0,
         }
-        if prev_wake.startswith(("block:", "stale:", "agy_eligibility:")):
+        if prev_wake.startswith(("block:", "stale:", "agy_eligibility:", "agy_model:")):
             updates["last_ceo_wake_key"] = None
             updates["last_ceo_wake_at"] = None
         updated = self.ledger.update_lane(lane.lane_id, **updates)
@@ -11392,7 +11539,7 @@ class FactoryController:
             "ceo_wake_pending": 0,
             "ceo_wake_retries": 0,
         }
-        if prev_wake.startswith(("block:", "stale:", "agy_eligibility:")):
+        if prev_wake.startswith(("block:", "stale:", "agy_eligibility:", "agy_model:")):
             updates["last_ceo_wake_key"] = None
             updates["last_ceo_wake_at"] = None
         updated = self.ledger.update_lane(lane.lane_id, **updates)
@@ -12864,6 +13011,353 @@ class FactoryController:
         ]
         return {"roles": results, "rotated_count": sum(1 for r in results if r.get("rotated"))}
 
+    def _maybe_recover_singleton_agy_errors(
+        self,
+        live_agents: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Detect, persist, and auto-recover AGY eligibility or model errors on singleton ceo/proactive panes."""
+        if self.dry_run or self.fleet_config.is_worker() or not self.herdr.is_inside_herdr():
+            return []
+        proactive_cfg = self._explicit_proactive_config or load_proactive_config()
+        target_roles = ["ceo"]
+        if proactive_cfg.enabled:
+            target_roles.append("proactive")
+
+        agent_by_role: dict[str, dict[str, Any]] = {}
+        for ag in live_agents:
+            if not isinstance(ag, dict):
+                continue
+            name = str(ag.get("name") or "").strip().lower()
+            if name in ("ceo", "proactive"):
+                agent_by_role[name] = ag
+
+        probe_interval = self._env_float(
+            "FACTORY_AGY_TRANSIENT_ERROR_PROBE_SECONDS",
+            AGY_TRANSIENT_ERROR_PROBE_SECONDS,
+            minimum=0.0,
+        )
+        max_attempts = self._env_int(
+            "FACTORY_AGY_ELIGIBILITY_MAX_ATTEMPTS",
+            AGY_ELIGIBILITY_MAX_ATTEMPTS,
+            minimum=1,
+        )
+        cooldown_s = self._env_float(
+            "FACTORY_AGY_ELIGIBILITY_COOLDOWN_SECONDS",
+            AGY_ELIGIBILITY_COOLDOWN_SECONDS,
+            minimum=0.0,
+        )
+        outcomes: list[dict[str, Any]] = []
+        now_wall = time.time()
+        now_mono = time.monotonic()
+
+        for role in target_roles:
+            ag = agent_by_role.get(role) or {}
+            pane_id = (
+                self._ceo_pane_id if role == "ceo" else self._proactive_pane_id
+            ) or str(ag.get("pane_id") or "").strip() or None
+            status = (
+                self._last_ceo_status if role == "ceo" else self._proactive_live_status
+            ) or str(ag.get("agent_status") or ag.get("status") or "").strip().lower()
+            status = str(status or "").strip().lower()
+            if not pane_id:
+                continue
+
+            state = self._singleton_agy_error_state.setdefault(role, {})
+            if status == "working":
+                if state:
+                    state.clear()
+                    try:
+                        self.ledger.resolve_alerts(
+                            source=f"singleton_{role}_agy_error",
+                            resolved_by=f"singleton_{role}_working",
+                        )
+                    except Exception:
+                        pass
+                continue
+
+            probe_key = ("__singleton__", role, pane_id)
+            if status not in ("error", "blocked"):
+                last_probe = self._pane_transient_error_last_probe.get(probe_key)
+                if probe_interval > 0.0 and last_probe is not None and (now_mono - last_probe) < probe_interval:
+                    continue
+                self._pane_transient_error_last_probe[probe_key] = now_mono
+
+            try:
+                recent = self.herdr.agent_read(pane_id, lines=40)
+            except Exception:
+                recent = ""
+            model_det = _detect_pane_model_error(recent, pane_id=pane_id)
+            elig_det = _detect_pane_eligibility_error(recent, pane_id=pane_id)
+            if model_det is None and elig_det is None:
+                last_err_at = state.get("last_at")
+                if isinstance(last_err_at, (int, float)) and (now_wall - float(last_err_at)) >= 900.0:
+                    state.clear()
+                continue
+
+            if elig_det is not None and elig_det.get("error_kind") == "eligibility_permanent":
+                error_kind = "eligibility_permanent"
+                err_sig = str(elig_det["err_sig"])
+                excerpt = str(elig_det["excerpt"])
+            elif model_det is not None:
+                error_kind = "plan_model_not_specified"
+                err_sig = str(model_det["err_sig"])
+                excerpt = str(model_det["excerpt"])
+            else:
+                assert elig_det is not None
+                error_kind = str(elig_det["error_kind"])
+                err_sig = str(elig_det["err_sig"])
+                excerpt = str(elig_det["excerpt"])
+
+            expected_model = MODEL_CEO if role == "ceo" else proactive_cfg.model
+            st = self._pane_agy_bootstrap_status(pane_id, expected_model=expected_model)
+            st_for_log = dict(st)
+            if error_kind.startswith("eligibility_"):
+                st_for_log["eligibility_errors"] = max(1, int(st.get("eligibility_errors") or 0))
+            if error_kind == "eligibility_network_error":
+                st_for_log["network_timeouts"] = max(1, int(st.get("network_timeouts") or 0))
+            alert_source = f"singleton_{role}_agy_error"
+
+            if error_kind == "eligibility_permanent":
+                if state.get("exhausted_sig") == err_sig:
+                    continue
+                state["exhausted_sig"] = err_sig
+                state["last_sig"] = err_sig
+                state["last_at"] = now_wall
+                compact = " ".join(excerpt.split())[:140]
+                msg = f"AGY permanent eligibility failure on singleton {role}: {compact}"[:240]
+                self.ledger.record_event(
+                    "singleton_agy_error_permanent",
+                    {
+                        "role": role,
+                        "pane_id": pane_id,
+                        "err_sig": err_sig,
+                        "excerpt": excerpt,
+                    },
+                )
+                self._record_agy_startup_error(
+                    None,
+                    role=role,
+                    pane_id=pane_id,
+                    error_kind="eligibility_permanent",
+                    status_dict=st_for_log,
+                    expected_model=expected_model,
+                    recovered=False,
+                    attempts=1,
+                    err_sig=err_sig,
+                    excerpt=excerpt,
+                    meta={"source": f"singleton_{role}_permanent"},
+                )
+                self.ledger.open_alert(
+                    f"AGY eligibility error on {role}",
+                    body=msg,
+                    source=alert_source,
+                    sound="error",
+                )
+                try:
+                    self.herdr.notification_show(f"AGY eligibility error on {role}", body=msg, sound="error")
+                except Exception:
+                    pass
+                outcomes.append({"role": role, "error_kind": error_kind, "action": "escalate_permanent"})
+                continue
+
+            attempts = int(state.get("attempts") or 0)
+            last_at = state.get("last_at")
+            if attempts > 0 and isinstance(last_at, (int, float)) and (now_wall - float(last_at)) < cooldown_s:
+                continue
+            if attempts >= max_attempts:
+                if state.get("exhausted_sig") == err_sig:
+                    continue
+                state["exhausted_sig"] = err_sig
+                state["last_sig"] = err_sig
+                state["last_at"] = now_wall
+                msg = (
+                    f"AGY {error_kind} on singleton {role} persisted after {attempts} recovery attempt(s)"
+                )[:240]
+                self.ledger.record_event(
+                    "singleton_agy_error_exhausted",
+                    {
+                        "role": role,
+                        "pane_id": pane_id,
+                        "error_kind": error_kind,
+                        "attempts": attempts,
+                        "err_sig": err_sig,
+                        "excerpt": excerpt,
+                    },
+                )
+                self._record_agy_startup_error(
+                    None,
+                    role=role,
+                    pane_id=pane_id,
+                    error_kind=error_kind,
+                    status_dict=st_for_log,
+                    expected_model=expected_model,
+                    recovered=False,
+                    attempts=attempts,
+                    err_sig=err_sig,
+                    excerpt=excerpt,
+                    meta={"source": f"singleton_{role}_exhausted"},
+                )
+                self.ledger.open_alert(
+                    f"AGY error persisted on {role}",
+                    body=msg,
+                    source=alert_source,
+                    sound="error",
+                )
+                try:
+                    self.herdr.notification_show(f"AGY error persisted on {role}", body=msg, sound="error")
+                except Exception:
+                    pass
+                outcomes.append({"role": role, "error_kind": error_kind, "action": "exhausted", "attempts": attempts})
+                continue
+
+            next_attempt = attempts + 1
+            pane_ready = bool(st.get("ready")) or not bool(st.get("log_readable"))
+            resume_sid = (
+                self._resolve_singleton_resume_session(role, pane_id=pane_id)
+                if (next_attempt == 2 and error_kind == "eligibility_network_error")
+                else None
+            )
+            if next_attempt == 1 and error_kind == "eligibility_network_error" and pane_ready:
+                action = "reprompt"
+            elif next_attempt == 2 and error_kind == "eligibility_network_error" and resume_sid:
+                action = "respawn_resume"
+            else:
+                action = "rotate_cold"
+
+            continue_prompt = (
+                "Continue handling the previous FACTORY_EVENT or pending queue items that were interrupted by a transient AGY error."
+                if role == "ceo"
+                else "Continue handling the previous PROACTIVE_DIGEST or standby loop that was interrupted by a transient AGY error."
+            )
+            recovered = False
+            err_msg: str | None = None
+            try:
+                if action == "reprompt":
+                    if role == "ceo":
+                        self._prepare_ceo_prompt(source="singleton_agy_recovery")
+                    res = self.herdr.agent_prompt(role, continue_prompt, wait=False)
+                    recovered = not (
+                        isinstance(res, dict) and (res.get("started") is False or bool(res.get("skipped")))
+                    )
+                    if recovered:
+                        self._record_singleton_prompt(role)
+                    else:
+                        err_msg = str(res.get("reason") or "prompt_not_started") if isinstance(res, dict) else "prompt_not_started"
+                elif action == "respawn_resume":
+                    lock_name = f"hq_rotate:{role}"
+                    lock_holder = f"pid:{os.getpid()}:{int(now_wall)}"
+                    existing_lock = self.ledger.lock_status(lock_name)
+                    if (
+                        existing_lock
+                        and (now_wall - float(existing_lock.get("acquired_at") or 0.0)) >= HQ_ROTATE_LOCK_STALE_SECONDS
+                    ):
+                        self.ledger.release_lock(lock_name, str(existing_lock.get("holder") or ""))
+                    if not self.ledger.acquire_lock(lock_name, lock_holder):
+                        err_msg = "rotation_in_progress"
+                    else:
+                        try:
+                            stopped = True
+                            if not self.herdr.pane_is_shell(pane_id):
+                                stopped = bool(self.herdr.stop_pane_agent(pane_id))
+                            if not stopped:
+                                err_msg = "stop_failed"
+                            else:
+                                hq_dir = self.ledger.db_path.parent
+                                if role == "ceo":
+                                    settings_path = self._write_ceo_settings(hq_dir)
+                                    blocked, _replayed = self._launch_ceo_in_pane(
+                                        pane_id, settings_path, resume_session_id=resume_sid
+                                    )
+                                else:
+                                    settings_path = self._write_proactive_settings(hq_dir)
+                                    blocked = self._launch_proactive_in_pane(
+                                        pane_id, settings_path, resume_session_id=resume_sid
+                                    )
+                                if blocked:
+                                    err_msg = "launch_blocked"
+                                else:
+                                    if role == "ceo":
+                                        self._prepare_ceo_prompt(source="singleton_agy_recovery_resume")
+                                    res = self.herdr.agent_prompt(role, continue_prompt, wait=False)
+                                    recovered = not (
+                                        isinstance(res, dict)
+                                        and (res.get("started") is False or bool(res.get("skipped")))
+                                    )
+                                    if recovered:
+                                        self._record_singleton_prompt(role)
+                                    else:
+                                        err_msg = "prompt_not_started"
+                        finally:
+                            self.ledger.release_lock(lock_name, lock_holder)
+                else:
+                    rot = self.rotate_singleton_agent(
+                        role,
+                        force=True,
+                        reason=f"agy_{error_kind}",
+                        live_agents=live_agents,
+                    )
+                    recovered = bool(rot.get("rotated")) and not bool(rot.get("blocked"))
+                    if not recovered:
+                        err_msg = str(rot.get("reason") or ("launch_blocked" if rot.get("blocked") else "rotate_failed"))
+            except Exception as exc:
+                err_msg = str(exc)
+                recovered = False
+
+            state["attempts"] = next_attempt
+            state["last_at"] = now_wall
+            state["last_sig"] = err_sig
+            if action in ("respawn_resume", "rotate_cold"):
+                self._pane_transient_error_last_probe.pop(probe_key, None)
+
+            self.ledger.record_event(
+                "singleton_agy_error_recovered" if recovered else "singleton_agy_error_recovery_failed",
+                {
+                    "role": role,
+                    "pane_id": pane_id,
+                    "error_kind": error_kind,
+                    "action": action,
+                    "attempts": next_attempt,
+                    "err_sig": err_sig,
+                    **({"error": err_msg} if err_msg else {}),
+                },
+            )
+            self._record_agy_startup_error(
+                None,
+                role=role,
+                pane_id=pane_id,
+                error_kind=error_kind,
+                status_dict=st_for_log,
+                expected_model=expected_model,
+                recovered=recovered,
+                attempts=next_attempt,
+                err_sig=err_sig,
+                excerpt=excerpt,
+                meta={
+                    "source": f"singleton_{role}_recovery",
+                    "action": action,
+                    **({"error": err_msg} if err_msg else {}),
+                },
+            )
+            if recovered:
+                try:
+                    self.ledger.resolve_alerts(source=alert_source, resolved_by=f"singleton_{role}_agy_recovered")
+                except Exception:
+                    pass
+                if role == "ceo" and status in ("blocked", "error"):
+                    self._last_ceo_status = "idle"
+                elif role == "proactive" and status in ("blocked", "error"):
+                    self._proactive_live_status = "idle"
+            outcomes.append(
+                {
+                    "role": role,
+                    "error_kind": error_kind,
+                    "action": action,
+                    "recovered": recovered,
+                    "attempts": next_attempt,
+                }
+            )
+        return outcomes
+
     def _maybe_auto_rotate_singletons(self, live_agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if (
             self.dry_run
@@ -13920,6 +14414,12 @@ class FactoryController:
             statuses, ceo_pane, ceo_status = self._collect_herdr_agent_state()
             try:
                 self._maybe_restore_dead_agent_panes(self._last_collected_agents)
+            except Exception:
+                pass
+            try:
+                singleton_recoveries = self._maybe_recover_singleton_agy_errors(self._last_collected_agents)
+                if any(r.get("role") == "ceo" and r.get("recovered") for r in singleton_recoveries):
+                    ceo_status = self._last_ceo_status
             except Exception:
                 pass
             ceo_blocked = ceo_status == "blocked"

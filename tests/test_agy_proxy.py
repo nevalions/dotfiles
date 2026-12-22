@@ -67,6 +67,15 @@ class AgyProxyTests(unittest.TestCase):
 
         try:
             with mock.patch.object(agy_proxy, "_systemctl_check", return_value=False):
+                self.assertEqual(agy_proxy.DEFAULT_MESH_PROXY_URL, "socks5h://100.64.0.16:1080")
+                with mock.patch.object(agy_proxy, "_tcp_reachable", return_value=False):
+                    self.assertEqual(
+                        agy_proxy.resolve_agy_proxy_url(
+                            {"HOST": "archlinux"},
+                            zshrc_local_path=Path("/nonexistent/.zshrc.local"),
+                        ),
+                        "socks5h://100.64.0.16:1080",
+                    )
                 self.assertEqual(
                     agy_proxy.resolve_agy_proxy_url(
                         {"HOST": "bay-claw", "AGY_MESH_PROXY_URL": f"socks5h://127.0.0.1:{open_port}"},
