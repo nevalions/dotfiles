@@ -161,6 +161,7 @@ _AGY_PANE_CHROME_LINE_RE = re.compile(
     r"|^\s*Error\s+ID:\s*[A-Za-z0-9._-]+\s*$"
     r"|\b\d+(?:\.\d+)?[kKmM]/\d+(?:\.\d+)?[kKmM]\b"
     r"|(?:shift\+tab|ctrl\+[a-z]|esc\s+to\s+cancel|\?\s+for\s+shortcuts|accept\s+edits|bypass\s+permissions)"
+    r"|\|\s*(?:\[(?:auto|edits|accept-edits|plan|default|normal|insert)\]|(?:Gemini|Orchestrator)\b|sub:\d+|tasks:\d+|ERR\b)"
     r"|Σ\s*\d+(?:\.\d+)?[kKmM]\b"
     r"|↻\s*\d+[dhms]"
     r"|\b[57][hd]\s*\["

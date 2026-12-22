@@ -16872,6 +16872,20 @@ class TestStartupBlockedRecovery(unittest.TestCase):
         )
         self.assertIsNone(_detect_pane_eligibility_error(prose_mention, pane_id="t20h"))
 
+        live_two_line_statusline_screen = (
+            "⚠ Eligibility Check\n"
+            "  ⎿  Eligibility check failed: Post\n"
+            '     "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n\n'
+            "─────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "─────────────────────────────────────────────────────────────────────────────────\n"
+            "government-tenders-tenders-oyt | Gemini Helium (XHigh) | [auto]\n"
+            "[▓▓░░░░░░░░] 247k/1048k | Σ 140k | 5h [░░░░░] 9% ↻2h58m | 7d [▓▓▓▓░] 87% ↻18h27m\n"
+        )
+        live_det = _detect_pane_eligibility_error(live_two_line_statusline_screen, pane_id="t20h")
+        self.assertIsNotNone(live_det)
+        self.assertEqual(live_det["error_kind"], "eligibility_network_error")
+
     def test_plan_intake_recovers_idle_pane_eligibility_eof_and_persists_error(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-intake-eof-") as td:
             base = Path(td)
