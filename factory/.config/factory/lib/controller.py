@@ -129,10 +129,107 @@ AGY_PANE_STAGGER_SECONDS = 1.5
 AGY_ELIGIBILITY_MAX_ATTEMPTS = 3
 AGY_ELIGIBILITY_COOLDOWN_SECONDS = 15.0
 AGY_TRANSIENT_ERROR_PROBE_SECONDS = 10.0
+HUMAN_DECISION_RETRY_WINDOW_SECONDS = 7 * 86_400.0
+_AGY_AGENT_KINDS: frozenset[str] = frozenset({"antigravity", "antigravity-cli", "agy"})
+_AGY_SEPARATOR_LINE_RE = re.compile(r"^─{3,}$")
+_AGY_SPINNER_LINE_RE = re.compile(r"^\s*[\u2801-\u28FF]+\s+\S")
+_AGY_BG_TASK_OR_SUBAGENT_LINE_RE = re.compile(
+    r"(?:^●\s+\[\d{2}:\d{2}:\d{2}\].*\brunning\b|^●\s+Agent\(|^·\s*[1-9]\d*\s+tasks?\b)",
+    re.IGNORECASE,
+)
+_AGY_BG_INDICATOR_RE = re.compile(
+    r"(?:\b(?:tasks|sub):[1-9]\d*\b|^●\s+\[\d{2}:\d{2}:\d{2}\].*\brunning\b|^●\s+Agent\(|^·\s*[1-9]\d*\s+tasks?\b)",
+    re.IGNORECASE,
+)
+_AGY_EMPTY_PROMPT_LINE_RE = re.compile(r"^[>❯›]$")
+_AGY_ANY_PROMPT_START_RE = re.compile(r"^[>❯›](?:\s|$)")
+_AGY_MORE_TASKS_LINE_RE = re.compile(r"^↓\s*\d+\s+more$", re.IGNORECASE)
+_AGY_DISALLOWED_FOOTER_RE = re.compile(
+    r"(?:esc\s+to\s+cancel|tab\s+amend|esc\s+skip|navigate|eligibility\s+check)",
+    re.IGNORECASE,
+)
+_AGY_SAFE_STATUS_CHROME_RE = re.compile(
+    r"(?:"
+    r"\b(?:tasks|sub):\d+\b"
+    r"|\b\d+(?:\.\d+)?[kKmM]/\d+(?:\.\d+)?[kKmM]\b"
+    r"|Σ\s*\d+(?:\.\d+)?[kKmM]\b"
+    r"|↻\s*\d+[dhms]"
+    r"|\b[57][hd]\s*\["
+    r"|\|\s*(?:\[(?:auto|edits|accept-edits|plan|default|normal|insert)\]|(?:Gemini|Orchestrator)\b|ERR\b)"
+    r"|^\?\s+for\s+shortcuts\b"
+    r"|^shift\+tab\b"
+    r"|^accept\s+edits\b"
+    r"|^bypass\s+permissions\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _prompt_result_not_started(res: Any) -> bool:
     return isinstance(res, dict) and (res.get("started") is False or res.get("ok") is False)
+
+
+def is_agy_pane_idle_with_background_task(recent: str | None) -> bool:
+    if not isinstance(recent, str) or not recent.strip():
+        return False
+    cleaned = _ANSI_ESCAPE_RE.sub("", recent)
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if len(lines) < 4:
+        return False
+    bottom_2 = "\n".join(lines[-2:]).lower()
+    bottom_8 = "\n".join(lines[-8:]).lower()
+    whole_lower = cleaned.lower()
+    if "navigate" in bottom_2 and "tab amend" in bottom_2:
+        return False
+    if "navigate" in bottom_2 and "esc skip" in bottom_2:
+        return False
+    if (
+        "do you trust the contents of this project?" in bottom_8
+        and "yes, i trust this folder" in bottom_8
+        and "enter confirm" in bottom_8
+    ):
+        return False
+    if "requesting permission for:" in whole_lower and (
+        "do you want to proceed?" in whole_lower
+        or ("tab amend" in whole_lower and "edit command" in whole_lower)
+    ):
+        return False
+    if "esc to cancel" in bottom_8:
+        return False
+    if any(_AGY_SPINNER_LINE_RE.search(ln) for ln in lines[-12:]):
+        return False
+    prompt_idx: int | None = None
+    lower_bound = max(1, len(lines) - 12)
+    for idx in range(len(lines) - 1, lower_bound - 1, -1):
+        if _AGY_ANY_PROMPT_START_RE.search(lines[idx]):
+            prompt_idx = idx
+            break
+    if prompt_idx is None:
+        return False
+    if not _AGY_EMPTY_PROMPT_LINE_RE.fullmatch(lines[prompt_idx]):
+        return False
+    if not _AGY_SEPARATOR_LINE_RE.fullmatch(lines[prompt_idx - 1]):
+        return False
+    if prompt_idx + 1 >= len(lines) or not _AGY_SEPARATOR_LINE_RE.fullmatch(lines[prompt_idx + 1]):
+        return False
+    footer = lines[prompt_idx + 2 :]
+    if not footer:
+        return False
+    has_bg_indicator = False
+    for ln in footer:
+        if _AGY_DISALLOWED_FOOTER_RE.search(ln):
+            return False
+        if _AGY_SEPARATOR_LINE_RE.fullmatch(ln) or _AGY_MORE_TASKS_LINE_RE.fullmatch(ln):
+            continue
+        if _AGY_BG_TASK_OR_SUBAGENT_LINE_RE.search(ln):
+            has_bg_indicator = True
+            continue
+        if _AGY_SAFE_STATUS_CHROME_RE.search(ln):
+            if _AGY_BG_INDICATOR_RE.search(ln):
+                has_bg_indicator = True
+            continue
+        return False
+    return has_bg_indicator
 _STARTUP_PENDING_META_KEYS = (
     "startup_intake_pending",
     "startup_bootstrap_pending",
@@ -6006,17 +6103,63 @@ class FactoryController:
             )
             return {"delivered": False, "queued": True, "target": "none"}
 
+    def _is_singleton_idle_despite_working(self, role: str, *, agent_kind: str | None = None) -> bool:
+        norm_role = str(role or "").strip().lower()
+        if (
+            norm_role not in ("ceo", "proactive")
+            or self.dry_run
+            or getattr(self.herdr, "dry_run", False)
+        ):
+            return False
+        norm_kind = str(agent_kind or "").strip().lower()
+        if not norm_kind and self._last_collected_agents:
+            for ag in self._last_collected_agents:
+                if isinstance(ag, dict) and str(ag.get("name") or "").strip().lower() == norm_role:
+                    norm_kind = str(
+                        ag.get("agent_kind") or ag.get("kind") or ag.get("agent_type") or ag.get("agent") or ""
+                    ).strip().lower()
+                    break
+        if norm_kind and norm_kind not in _AGY_AGENT_KINDS:
+            return False
+        try:
+            recent = self.herdr.agent_read(norm_role, lines=30)
+        except Exception:
+            return False
+        return is_agy_pane_idle_with_background_task(recent)
+
     def _flush_proactive_inbox(self, proactive_status: str | None) -> int:
-        if not self._proactive_inbox or proactive_status in ("working", "blocked"):
+        if not self._proactive_inbox or proactive_status == "blocked":
+            return 0
+        delivered_ids = self._delivered_human_decision_ids()
+        for key in list(self._proactive_inbox.keys()):
+            dec_id = str(self._proactive_inbox[key].get("decision_id") or "")
+            if dec_id and dec_id in delivered_ids:
+                self._proactive_inbox.pop(key, None)
+        if not self._proactive_inbox:
+            return 0
+        working_idle_override = False
+        if proactive_status == "working":
+            has_decision = any(str(e.get("decision_id") or "") for e in self._proactive_inbox.values())
+            if not has_decision or not self._is_singleton_idle_despite_working("proactive"):
+                return 0
+            working_idle_override = True
+        candidates = (
+            [e for e in self._proactive_inbox.values() if str(e.get("decision_id") or "")]
+            if working_idle_override
+            else list(self._proactive_inbox.values())
+        )
+        if not candidates:
             return 0
         ordered = sorted(
-            self._proactive_inbox.values(),
+            candidates,
             key=lambda e: (int(e.get("priority", 2)), float(e.get("queued_at", 0.0))),
         )
         batch = ordered[:MAX_CEO_INBOX_BATCH]
         blob = "\n".join(str(item["message"]) for item in batch)
         try:
-            self.herdr.agent_prompt("proactive", blob, wait=False)
+            res = self.herdr.agent_prompt("proactive", blob, wait=False)
+            if _prompt_result_not_started(res):
+                return 0
             self._record_singleton_prompt("proactive")
         except HerdrError:
             return 0
@@ -6024,9 +6167,16 @@ class FactoryController:
             self._proactive_inbox.pop(str(item["key"]), None)
             dec_id = str(item.get("decision_id") or "")
             if dec_id:
+                ev_payload: dict[str, Any] = {
+                    "decision_id": dec_id,
+                    "via": "proactive_inbox",
+                    "target_agent": "proactive",
+                }
+                if working_idle_override:
+                    ev_payload["bg_task_override"] = True
                 self.ledger.record_event(
                     "human_decision_delivered",
-                    {"decision_id": dec_id, "via": "proactive_inbox", "target_agent": "proactive"},
+                    ev_payload,
                     lane_id=str(item.get("lane_id") or "") or None,
                 )
         return len(batch)
@@ -6089,14 +6239,28 @@ class FactoryController:
     def _flush_ceo_inbox(self, ceo_status: str | None) -> int:
         if (
             not self._ceo_inbox
-            or ceo_status in ("working", "blocked")
+            or ceo_status == "blocked"
             or (self._in_process_all and self._ceo_dispatched_this_tick)
         ):
             return 0
-        # Prune local lanes that progressed or were held/approved while queued.
+        working_idle_override = False
+        if ceo_status == "working":
+            has_human_decision = any(
+                str(e["packet"].get("event") or "").upper() == "HUMAN_DECISION"
+                for e in self._ceo_inbox.values()
+            )
+            if not has_human_decision or not self._is_singleton_idle_despite_working("ceo"):
+                return 0
+            working_idle_override = True
+        delivered_ids = self._delivered_human_decision_ids()
         for key in list(self._ceo_inbox.keys()):
             entry = self._ceo_inbox[key]
             if str(entry["packet"].get("event") or "").upper() == "HUMAN_DECISION":
+                dec_id = str(entry["packet"].get("decision_id") or "")
+                if dec_id and dec_id in delivered_ids:
+                    self._ceo_inbox.pop(key, None)
+                continue
+            if working_idle_override:
                 continue
             if not entry.get("machine") and entry.get("lane_id"):
                 ln = self.ledger.get_lane(str(entry["lane_id"]))
@@ -6114,8 +6278,19 @@ class FactoryController:
                         continue
         if not self._ceo_inbox:
             return 0
+        candidates = (
+            [
+                e
+                for e in self._ceo_inbox.values()
+                if str(e["packet"].get("event") or "").upper() == "HUMAN_DECISION"
+            ]
+            if working_idle_override
+            else list(self._ceo_inbox.values())
+        )
+        if not candidates:
+            return 0
         ordered = sorted(
-            self._ceo_inbox.values(),
+            candidates,
             key=lambda e: (int(e.get("priority", 2)), float(e.get("queued_at", 0.0))),
         )
         batch = ordered[:MAX_CEO_INBOX_BATCH]
@@ -6140,9 +6315,12 @@ class FactoryController:
             if str(item["packet"].get("event") or "").upper() == "HUMAN_DECISION":
                 dec_id = str(item["packet"].get("decision_id") or "")
                 if dec_id:
+                    ev_payload: dict[str, Any] = {"decision_id": dec_id, "via": "ceo_inbox"}
+                    if working_idle_override:
+                        ev_payload["bg_task_override"] = True
                     self.ledger.record_event(
                         "human_decision_delivered",
-                        {"decision_id": dec_id, "via": "ceo_inbox"},
+                        ev_payload,
                         lane_id=str(item.get("lane_id") or "") or None,
                     )
             elif item.get("is_fleet") and item.get("wake_key") and item.get("machine"):
@@ -13498,13 +13676,25 @@ class FactoryController:
                 return updated
         return lane
 
-    def _collect_undelivered_human_decisions(self, *, since_seconds: float = 86_400.0) -> list[dict[str, Any]]:
+    def _delivered_human_decision_ids(
+        self,
+        *,
+        since_seconds: float = HUMAN_DECISION_RETRY_WINDOW_SECONDS,
+    ) -> set[str]:
         since = time.time() - max(60.0, float(since_seconds))
-        delivered_ids = {
+        return {
             str(ev.payload.get("decision_id"))
             for ev in self.ledger.list_events(kind="human_decision_delivered", since=since)
             if isinstance(ev.payload, dict) and ev.payload.get("decision_id")
         }
+
+    def _collect_undelivered_human_decisions(
+        self,
+        *,
+        since_seconds: float = HUMAN_DECISION_RETRY_WINDOW_SECONDS,
+    ) -> list[dict[str, Any]]:
+        since = time.time() - max(60.0, float(since_seconds))
+        delivered_ids = self._delivered_human_decision_ids(since_seconds=since_seconds)
         pending: list[dict[str, Any]] = []
         for ev in self.ledger.list_events(kind="human_decision", since=since):
             if not isinstance(ev.payload, dict):
@@ -14376,6 +14566,7 @@ class FactoryController:
         delivery_detail = ""
         if notify_ceo:
             target_live_status: str | None = None
+            target_agent_kind: str | None = None
             target_found = False
             if not self.dry_run:
                 try:
@@ -14383,10 +14574,22 @@ class FactoryController:
                         if isinstance(ag, dict) and str(ag.get("name") or "").strip().lower() == resolved_target:
                             target_found = True
                             target_live_status = str(ag.get("agent_status") or ag.get("status") or "").strip().lower() or None
+                            target_agent_kind = str(
+                                ag.get("agent_kind") or ag.get("kind") or ag.get("agent_type") or ag.get("agent") or ""
+                            ).strip().lower() or None
                             break
                 except Exception:
                     target_live_status = None
-            if not self.dry_run and target_live_status in ("working", "blocked"):
+            bg_task_override = False
+            if not self.dry_run and target_live_status == "working":
+                bg_task_override = self._is_singleton_idle_despite_working(
+                    resolved_target,
+                    agent_kind=target_agent_kind,
+                )
+            if not self.dry_run and (
+                target_live_status == "blocked"
+                or (target_live_status == "working" and not bg_task_override)
+            ):
                 delivery = "queued_for_watch"
                 delivery_detail = f"{resolved_target} is {target_live_status}; factory-watch will deliver automatically when idle"
             else:
@@ -14397,30 +14600,41 @@ class FactoryController:
                         self._prepare_ceo_prompt(source="operator_decision")
                     else:
                         self._record_singleton_prompt(prompt_target)
-                    self.herdr.agent_prompt(prompt_target, f"FACTORY_EVENT {text}", wait=False)
-                    self.ledger.record_event(
-                        "human_decision_delivered",
-                        {
+                    res = self.herdr.agent_prompt(prompt_target, f"FACTORY_EVENT {text}", wait=False)
+                    if _prompt_result_not_started(res):
+                        delivery = "queued_for_watch"
+                        delivery_detail = f"{prompt_target} did not accept prompt; queued for factory-watch"
+                    else:
+                        ev_payload: dict[str, Any] = {
                             "decision_id": decision_id,
                             "via": "direct" if prompt_target == "ceo" else "direct:proactive",
                             "target_agent": prompt_target,
-                        },
-                        lane_id=local_lane.lane_id if local_lane is not None else (norm_lane_id or None),
-                    )
-                    delivery = f"sent_to_{prompt_target}"
-                    delivery_detail = f"delivered directly to {prompt_target.upper()}"
+                        }
+                        if bg_task_override:
+                            ev_payload["bg_task_override"] = True
+                        self.ledger.record_event(
+                            "human_decision_delivered",
+                            ev_payload,
+                            lane_id=local_lane.lane_id if local_lane is not None else (norm_lane_id or None),
+                        )
+                        delivery = f"sent_to_{prompt_target}"
+                        delivery_detail = f"delivered directly to {prompt_target.upper()}"
                 except Exception as exc:
                     if prompt_target == "proactive" and not target_found:
                         try:
                             self._prepare_ceo_prompt(source="operator_decision_fallback")
-                            self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
-                            self.ledger.record_event(
-                                "human_decision_delivered",
-                                {"decision_id": decision_id, "via": "direct:ceo_fallback", "target_agent": "ceo"},
-                                lane_id=local_lane.lane_id if local_lane is not None else (norm_lane_id or None),
-                            )
-                            delivery = "sent_to_ceo"
-                            delivery_detail = "proactive unavailable; delivered directly to CEO"
+                            res_fb = self.herdr.agent_prompt("ceo", f"FACTORY_EVENT {text}", wait=False)
+                            if _prompt_result_not_started(res_fb):
+                                delivery = "queued_for_watch"
+                                delivery_detail = "proactive unavailable; ceo did not accept prompt; queued for factory-watch"
+                            else:
+                                self.ledger.record_event(
+                                    "human_decision_delivered",
+                                    {"decision_id": decision_id, "via": "direct:ceo_fallback", "target_agent": "ceo"},
+                                    lane_id=local_lane.lane_id if local_lane is not None else (norm_lane_id or None),
+                                )
+                                delivery = "sent_to_ceo"
+                                delivery_detail = "proactive unavailable; delivered directly to CEO"
                         except Exception as exc2:
                             delivery = "queued_for_watch"
                             delivery_detail = f"queued for factory-watch ({exc2})"

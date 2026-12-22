@@ -303,7 +303,10 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
 
         # While CEO is working/blocked, flush does nothing.
         sent_prompts: list[str] = []
-        with mock.patch.object(herdr, "agent_prompt", side_effect=lambda tgt, msg, **kw: sent_prompts.append(msg)):
+        with (
+            mock.patch.object(herdr, "agent_read", return_value="⠋ Thinking..."),
+            mock.patch.object(herdr, "agent_prompt", side_effect=lambda tgt, msg, **kw: sent_prompts.append(msg)),
+        ):
             self.assertEqual(ctl._flush_ceo_inbox("working"), 0)
             self.assertEqual(ctl._flush_ceo_inbox("blocked"), 0)
             flushed = ctl._flush_ceo_inbox("done")
@@ -546,6 +549,7 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         busy_agents = [{"name": "ceo", "pane_id": "t37", "agent_status": "working"}]
         with (
             mock.patch.object(herdr, "agent_list", return_value=busy_agents),
+            mock.patch.object(herdr, "agent_read", return_value="⠋ Thinking..."),
             mock.patch.object(herdr, "agent_prompt") as prompt_mock,
             mock.patch.object(herdr, "is_inside_herdr", return_value=False),
         ):
@@ -560,7 +564,10 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         # Watch picks up undelivered decision into top-priority inbox and delivers once CEO is idle!
         self.assertEqual(ctl._enqueue_pending_human_decisions(), 1)
         sent: list[str] = []
-        with mock.patch.object(herdr, "agent_prompt", side_effect=lambda tgt, msg, **kw: sent.append(msg)):
+        with (
+            mock.patch.object(herdr, "agent_read", return_value="⠋ Thinking..."),
+            mock.patch.object(herdr, "agent_prompt", side_effect=lambda tgt, msg, **kw: sent.append(msg)),
+        ):
             self.assertEqual(ctl._flush_ceo_inbox("working"), 0)
             flushed = ctl._flush_ceo_inbox("done")
         self.assertEqual(flushed, 1)
@@ -1082,6 +1089,7 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         ]
         with (
             mock.patch.object(herdr, "agent_list", return_value=busy_agents),
+            mock.patch.object(herdr, "agent_read", return_value="⠋ Thinking..."),
             mock.patch.object(herdr, "agent_prompt") as prompt_mock,
             mock.patch.object(herdr, "is_inside_herdr", return_value=False),
         ):
@@ -1096,7 +1104,10 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertEqual(len(ctl._proactive_inbox), 2)
 
         sent: list[tuple[str, str]] = []
-        with mock.patch.object(herdr, "agent_prompt", side_effect=lambda tgt, msg, **kw: sent.append((tgt, msg))):
+        with (
+            mock.patch.object(herdr, "agent_read", return_value="⠋ Thinking..."),
+            mock.patch.object(herdr, "agent_prompt", side_effect=lambda tgt, msg, **kw: sent.append((tgt, msg))),
+        ):
             self.assertEqual(ctl._flush_proactive_inbox("working"), 0)
             flushed = ctl._flush_proactive_inbox("done")
         self.assertEqual(flushed, 2)
@@ -2942,6 +2953,267 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertEqual(after.ceo_wake_pending, 0)
         self.assertEqual(after.ceo_wake_retries, 1)
         self.assertEqual(after.ceo_wakes, 2)
+
+    def test_is_agy_pane_idle_with_background_task_cases(self) -> None:
+        from lib.controller import is_agy_pane_idle_with_background_task
+
+        bar = "─" * 60
+        idle_bg = (
+            "Waiting on task-425 to finish.\n"
+            f"{bar}\n"
+            ">\n"
+            f"{bar}\n"
+            "  ● [12:06:13] systemctl --user start openclaw-gateway.service running\n"
+            f"{bar}\n"
+            "factory | Gemini Neon (High) | [auto] tasks:1 | [▓▓▓▓▓░░░░░] 616k/1048k | Σ 375k | 5h [░░░░░] 12% ↻2h46m\n"
+        )
+        self.assertTrue(is_agy_pane_idle_with_background_task(idle_bg))
+
+        # Narrow pane with "↓ 1 more" background task overflow.
+        idle_narrow = (
+            "Waiting for task-39.\n"
+            "─────────────────────────\n"
+            ">\n"
+            "─────────────────────────\n"
+            "  ● [12:04:57] .. running\n"
+            "  ↓ 1 more\n"
+            "─────────────────────────\n"
+            "[▓░░░░░░░░░] 171k/1048k |\n"
+        )
+        self.assertTrue(is_agy_pane_idle_with_background_task(idle_narrow))
+
+        # Subagent idle at empty prompt.
+        idle_sub = (
+            "Checking repo state.\n"
+            f"{bar}\n"
+            "> \n"
+            f"{bar}\n"
+            "factory | Gemini Helium (Medium) | [auto] sub:1 | 120k/1048k\n"
+        )
+        self.assertTrue(is_agy_pane_idle_with_background_task(idle_sub))
+
+        # ANSI wrapped idle pane.
+        self.assertTrue(is_agy_pane_idle_with_background_task(f"\x1b[32m{idle_bg}\x1b[0m"))
+
+        # Reject empty/None.
+        self.assertFalse(is_agy_pane_idle_with_background_task(""))
+        self.assertFalse(is_agy_pane_idle_with_background_task(None))
+
+        # Reject active streaming (esc to cancel or braille spinner).
+        self.assertFalse(
+            is_agy_pane_idle_with_background_task(idle_bg + "─── esc to cancel ───\n")
+        )
+        self.assertFalse(
+            is_agy_pane_idle_with_background_task("⠋ Thinking...\n" + idle_bg)
+        )
+
+        # Reject blocked dialogs (permission, question, trust, legacy).
+        self.assertFalse(
+            is_agy_pane_idle_with_background_task(idle_bg + "↑/↓ navigate · tab amend\n")
+        )
+        self.assertFalse(
+            is_agy_pane_idle_with_background_task(idle_bg + "↑/↓ navigate · esc skip\n")
+        )
+        self.assertFalse(
+            is_agy_pane_idle_with_background_task(
+                f"{bar}\n>\n{bar}\nDo you trust the contents of this project?\nYes, I trust this folder\nenter confirm\n"
+            )
+        )
+        self.assertFalse(
+            is_agy_pane_idle_with_background_task(
+                "Requesting permission for: rm -rf /\nDo you want to proceed?\n" + idle_bg
+            )
+        )
+
+        # Reject non-empty user draft or multiline draft.
+        self.assertFalse(
+            is_agy_pane_idle_with_background_task(idle_bg.replace("\n>\n", "\n> wait stop\n"))
+        )
+        self.assertFalse(
+            is_agy_pane_idle_with_background_task(idle_bg.replace(f"\n>\n{bar}\n", "\n>\nsecond draft line\n"))
+        )
+
+        # Reject idle prompt without any background task/subagent indicator.
+        idle_plain = (
+            "Ready.\n"
+            f"{bar}\n"
+            ">\n"
+            f"{bar}\n"
+            "factory | Gemini Neon (High) | [auto] | 120k/1048k\n"
+        )
+        self.assertFalse(is_agy_pane_idle_with_background_task(idle_plain))
+
+        # Reject Eligibility Check widget in footer.
+        self.assertFalse(
+            is_agy_pane_idle_with_background_task(
+                f"{bar}\n>\n{bar}\n⚠ Eligibility Check failed\nfactory | [auto] tasks:1 | 120k/1048k\n"
+            )
+        )
+
+    def test_human_decision_flushes_when_agy_idle_with_background_task(self) -> None:
+        from lib.proactive import ProactiveConfig
+
+        bar = "─" * 60
+        idle_bg_pane = (
+            "Waiting on background task.\n"
+            f"{bar}\n"
+            ">\n"
+            f"{bar}\n"
+            "  ● [12:06:13] systemctl --user start openclaw-gateway.service running\n"
+            f"{bar}\n"
+            "factory | Gemini Neon (High) | [auto] tasks:1 | 616k/1048k\n"
+        )
+        ledger = FactoryLedger(db_path=self.tmp_path / "bg-dec.db")
+        herdr = HerdrClient(dry_run=False)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            dry_run=False,
+            proactive_config=ProactiveConfig(enabled=True),
+        )
+        al1, _ = ledger.open_alert("Portal decision", body="Options:\n1) Persist\n2) Manual", source="ceo_notify")
+        ceo_agents = [{"name": "ceo", "pane_id": "t37", "agent_status": "working", "kind": "antigravity"}]
+        with (
+            mock.patch.object(herdr, "agent_list", return_value=ceo_agents),
+            mock.patch.object(herdr, "agent_read", return_value=idle_bg_pane),
+            mock.patch.object(herdr, "agent_prompt", return_value={"started": True}) as prompt_mock,
+            mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+        ):
+            res1 = ctl.record_operator_decision(alert_id=al1.alert_id, option="1", decision="persist")
+        self.assertEqual(res1["delivery"], "sent_to_ceo")
+        prompt_mock.assert_called_once()
+        deliv_evs = [
+            e
+            for e in ledger.list_events(kind="human_decision_delivered")
+            if e.payload.get("decision_id") == res1["decision_id"]
+        ]
+        self.assertEqual(len(deliv_evs), 1)
+        self.assertTrue(deliv_evs[0].payload.get("bg_task_override"))
+
+        # Non-AGY agent kind must NOT override working status.
+        al_claude, _ = ledger.open_alert("Claude decision", body="Options:\n1) Yes", source="ceo_notify")
+        claude_agents = [{"name": "ceo", "pane_id": "t37", "agent_status": "working", "kind": "claude"}]
+        with (
+            mock.patch.object(herdr, "agent_list", return_value=claude_agents),
+            mock.patch.object(herdr, "agent_read", return_value=idle_bg_pane),
+            mock.patch.object(herdr, "agent_prompt") as prompt_mock,
+            mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+        ):
+            res_claude = ctl.record_operator_decision(alert_id=al_claude.alert_id, option="1", decision="yes")
+        self.assertEqual(res_claude["delivery"], "queued_for_watch")
+        prompt_mock.assert_not_called()
+
+        # _flush_ceo_inbox("working") flushes ONLY HUMAN_DECISION, leaving BLOCKED queued.
+        ctl._last_collected_agents = ceo_agents
+        ctl._enqueue_ceo_packet({"event": "BLOCKED", "lane_id": "lane-1"}, lane_id="lane-1", wake_key="b1")
+        ctl._enqueue_pending_human_decisions()
+        sent_ceo: list[str] = []
+        with (
+            mock.patch.object(herdr, "agent_read", return_value=idle_bg_pane),
+            mock.patch.object(herdr, "agent_prompt", side_effect=lambda tgt, msg, **kw: (sent_ceo.append(msg), {"started": True})[1]),
+        ):
+            flushed = ctl._flush_ceo_inbox("working")
+        self.assertEqual(flushed, 1)
+        self.assertEqual(len(sent_ceo), 1)
+        self.assertIn(res_claude["decision_id"], sent_ceo[0])
+        self.assertNotIn('"event": "BLOCKED"', sent_ceo[0])
+        self.assertIn("lane-1", ctl._ceo_inbox)
+
+        # _flush_proactive_inbox("working") flushes ONLY decision entries when idle with bg task.
+        al_pro, _ = ledger.open_alert("Proactive dec", body="Options:\n1) Run", source="proactive_notify")
+        with (
+            mock.patch.object(herdr, "agent_list", return_value=[{"name": "proactive", "pane_id": "t59", "agent_status": "working"}]),
+            mock.patch.object(herdr, "agent_read", return_value="⠋ Thinking..."),
+            mock.patch.object(herdr, "agent_prompt"),
+            mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+        ):
+            res_pro = ctl.record_operator_decision(alert_id=al_pro.alert_id, option="1", decision="run")
+        self.assertEqual(res_pro["delivery"], "queued_for_watch")
+        ctl._enqueue_proactive_message("proactive_digest", "PROACTIVE_DIGEST later", priority=2)
+        ctl._enqueue_pending_human_decisions()
+        sent_pro: list[str] = []
+        with (
+            mock.patch.object(herdr, "agent_read", return_value=idle_bg_pane),
+            mock.patch.object(herdr, "agent_prompt", side_effect=lambda tgt, msg, **kw: (sent_pro.append(msg), {"started": True})[1]),
+        ):
+            flushed_pro = ctl._flush_proactive_inbox("working")
+        self.assertEqual(flushed_pro, 1)
+        self.assertIn(res_pro["decision_id"], sent_pro[0])
+        self.assertNotIn("PROACTIVE_DIGEST later", sent_pro[0])
+        self.assertIn("proactive_digest", ctl._proactive_inbox)
+
+    def test_human_decision_not_started_dedupe_and_retention(self) -> None:
+        from lib.proactive import ProactiveConfig
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "dec-safe.db")
+        herdr = HerdrClient(dry_run=False)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            dry_run=False,
+            proactive_config=ProactiveConfig(enabled=True),
+        )
+        # Primary agent_prompt returns started=False -> stays queued, NO delivered event recorded.
+        al1, _ = ledger.open_alert("NS primary", body="Options:\n1) Go", source="ceo_notify")
+        with (
+            mock.patch.object(herdr, "agent_list", return_value=[{"name": "ceo", "pane_id": "t37", "agent_status": "done"}]),
+            mock.patch.object(herdr, "agent_prompt", return_value={"started": False}),
+            mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+        ):
+            res1 = ctl.record_operator_decision(alert_id=al1.alert_id, option="1", decision="go")
+        self.assertEqual(res1["delivery"], "queued_for_watch")
+        self.assertEqual(ledger.list_events(kind="human_decision_delivered"), [])
+
+        # Proactive->CEO fallback returns ok=False -> stays queued, NO delivered event recorded.
+        al_fb, _ = ledger.open_alert("NS fallback", body="Options:\n1) Go", source="proactive_notify")
+        with (
+            mock.patch.object(herdr, "agent_list", return_value=[]),
+            mock.patch.object(herdr, "agent_prompt", side_effect=[HerdrError("missing", returncode=1, stderr=""), {"ok": False}]),
+            mock.patch.object(herdr, "is_inside_herdr", return_value=False),
+        ):
+            res_fb = ctl.record_operator_decision(alert_id=al_fb.alert_id, option="1", decision="go")
+        self.assertEqual(res_fb["delivery"], "queued_for_watch")
+        self.assertEqual(ledger.list_events(kind="human_decision_delivered"), [])
+
+        # Cross-process dedupe: delivered event recorded between enqueue and flush drops packet without re-sending.
+        ctl._enqueue_pending_human_decisions()
+        self.assertIn(f"decision:{res1['decision_id']}", ctl._ceo_inbox)
+        self.assertIn(f"decision:{res_fb['decision_id']}", ctl._proactive_inbox)
+        ledger.record_event("human_decision_delivered", {"decision_id": res1["decision_id"], "via": "direct"})
+        with mock.patch.object(herdr, "agent_prompt", return_value={"started": True}) as prompt_mock:
+            self.assertEqual(ctl._flush_ceo_inbox("done"), 0)
+        prompt_mock.assert_not_called()
+        self.assertNotIn(f"decision:{res1['decision_id']}", ctl._ceo_inbox)
+        with mock.patch.object(herdr, "agent_prompt", return_value={"started": True}) as prompt_mock:
+            self.assertEqual(ctl._flush_proactive_inbox("done"), 1)
+        prompt_mock.assert_called_once()
+        self.assertIn(res_fb["decision_id"], prompt_mock.call_args.args[1])
+
+        # >24h retention: 3-day-old undelivered decision is still collected within 7-day window.
+        old_ts = time.time() - (3 * 86_400.0)
+        with ledger._connect() as conn:
+            conn.execute(
+                "INSERT INTO events (lane_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                (
+                    None,
+                    "human_decision",
+                    json.dumps(
+                        {
+                            "decision_id": "dec-old-3d",
+                            "target_agent": "ceo",
+                            "notify_ceo": True,
+                            "title": "Weekend decision",
+                            "decision": "proceed",
+                        }
+                    ),
+                    old_ts,
+                ),
+            )
+            conn.commit()
+        pending_ids = [d["decision_id"] for d in ctl._collect_undelivered_human_decisions()]
+        self.assertIn("dec-old-3d", pending_ids)
 
 
 if __name__ == "__main__":
