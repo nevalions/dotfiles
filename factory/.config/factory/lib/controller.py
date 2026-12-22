@@ -4079,6 +4079,7 @@ class FactoryController:
             subagent_tier_fn=_subagent_tier,
             fast_path_fn=_fast_path if (cfg.flash_fast_path and not dry_run and not self.dry_run) else None,
             dry_run=dry_run or self.dry_run,
+            persistent_queue=self._in_process_all,
         )
         exec_res["beads_sync"] = beads_sync_meta
         if reconcile_res.get("escalated"):
@@ -6068,6 +6069,12 @@ class FactoryController:
             self.herdr.agent_prompt("proactive", message, wait=False)
             self._record_singleton_prompt("proactive")
             self._proactive_inbox.pop(key, None)
+            if key == "proactive_digest":
+                self.ledger.resolve_alerts(
+                    all_open=True,
+                    source="proactive_undelivered",
+                    resolved_by="proactive_digest_delivered",
+                )
             return {"delivered": True, "queued": False, "target": "proactive"}
         except Exception as exc:
             if status is not None or not fallback_to_ceo:
@@ -6163,6 +6170,7 @@ class FactoryController:
             self._record_singleton_prompt("proactive")
         except HerdrError:
             return 0
+        flushed_digest = False
         for item in batch:
             self._proactive_inbox.pop(str(item["key"]), None)
             dec_id = str(item.get("decision_id") or "")
@@ -6179,6 +6187,14 @@ class FactoryController:
                     ev_payload,
                     lane_id=str(item.get("lane_id") or "") or None,
                 )
+            else:
+                flushed_digest = True
+        if flushed_digest:
+            self.ledger.resolve_alerts(
+                all_open=True,
+                source="proactive_undelivered",
+                resolved_by="proactive_inbox_delivered",
+            )
         return len(batch)
 
     def _rehydrate_pending_ceo_wakes(self) -> None:

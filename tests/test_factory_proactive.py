@@ -441,6 +441,98 @@ class TestExecuteProactivePlanMissingIssueRetry(unittest.TestCase):
                 sync_mock.assert_not_called()
                 self.assertEqual(len(res_err["errors"]), 1)
 
+    def test_queued_proactive_digest_alert_noise_and_auto_resolve(self) -> None:
+        from lib.controller import FactoryController
+        from lib.herdr_client import HerdrClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            cand = self._candidate(issue_id="thinker-q1")
+            plan = ProactiveTickPlan(
+                skipped=False,
+                skip_reason="",
+                execution_mode="workers",
+                active_lanes=0,
+                available_slots=2,
+                spawn_actions=(),
+                proposals=(cand,),
+                release_alerts=(),
+            )
+
+            # In watch mode (persistent_queue=True), queued for proactive does NOT open proactive_undelivered.
+            execute_proactive_plan(
+                plan,
+                ledger=ledger,
+                spawn_local_fn=lambda _p, _i: {},
+                notify_agent_fn=lambda _m: {"delivered": False, "queued": True, "target": "proactive"},
+                preflight_admission=False,
+                persistent_queue=True,
+            )
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            # Fallback to CEO still opens proactive_fallback even when queued with persistent_queue=True.
+            execute_proactive_plan(
+                plan,
+                ledger=ledger,
+                spawn_local_fn=lambda _p, _i: {},
+                notify_agent_fn=lambda _m: {"delivered": False, "queued": True, "target": "ceo"},
+                preflight_admission=False,
+                persistent_queue=True,
+            )
+            fb_alerts = [a for a in ledger.list_alerts(open_only=True) if a.source == "proactive_fallback"]
+            self.assertEqual(len(fb_alerts), 1)
+
+            # One-shot CLI (persistent_queue=False) still opens proactive_undelivered when queued.
+            cand2 = self._candidate(issue_id="thinker-q2")
+            plan2 = ProactiveTickPlan(
+                skipped=False,
+                skip_reason="",
+                execution_mode="workers",
+                active_lanes=0,
+                available_slots=2,
+                spawn_actions=(),
+                proposals=(cand2,),
+                release_alerts=(),
+            )
+            execute_proactive_plan(
+                plan2,
+                ledger=ledger,
+                spawn_local_fn=lambda _p, _i: {},
+                notify_agent_fn=lambda _m: {"delivered": False, "queued": True, "target": "proactive"},
+                preflight_admission=False,
+                persistent_queue=False,
+            )
+            undeliv = [a for a in ledger.list_alerts(open_only=True) if a.source == "proactive_undelivered"]
+            self.assertEqual(len(undeliv), 1)
+
+            # Flushing a queued digest resolves proactive_undelivered (but keeps proactive_fallback intact).
+            herdr = HerdrClient(dry_run=False)
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=Path(tmp),
+                dry_run=False,
+            )
+            ctl._enqueue_proactive_message("proactive_digest", "PROACTIVE_DIGEST fresh", priority=2)
+            with mock.patch.object(herdr, "agent_prompt", return_value={"started": True}):
+                self.assertEqual(ctl._flush_proactive_inbox("done"), 1)
+            open_sources = [a.source for a in ledger.list_alerts(open_only=True)]
+            self.assertNotIn("proactive_undelivered", open_sources)
+            self.assertIn("proactive_fallback", open_sources)
+
+            # Direct proactive_digest delivery also auto-resolves open proactive_undelivered alerts.
+            ledger.open_alert(
+                "Undelivered digest",
+                body="pending",
+                source="proactive_undelivered",
+                dedupe_key="test:undeliv",
+            )
+            ctl._last_collected_agents = [{"name": "proactive", "pane_id": "t59", "agent_status": "done"}]
+            with mock.patch.object(herdr, "agent_prompt", return_value={"started": True}):
+                res = ctl._dispatch_or_queue_proactive_message("PROACTIVE_DIGEST direct", key="proactive_digest")
+            self.assertTrue(res["delivered"])
+            self.assertNotIn("proactive_undelivered", [a.source for a in ledger.list_alerts(open_only=True)])
+
 
 if __name__ == "__main__":
     unittest.main()

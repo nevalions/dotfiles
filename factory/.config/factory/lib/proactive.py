@@ -3546,6 +3546,7 @@ def execute_proactive_plan(
     require_repo_exists: bool = False,
     allow_remote_bead_probe: bool = False,
     preflight_admission: bool = True,
+    persistent_queue: bool = False,
 ) -> dict[str, Any]:
     """Execute a `ProactiveTickPlan` safely, recording audit events in `ledger`."""
     if plan.skipped:
@@ -3790,12 +3791,14 @@ def execute_proactive_plan(
             "spawned": spawned,
         }
         delivered = False
+        queued = False
         notify_target = ""
         if not dry_run and notify_agent_fn is not None:
             try:
                 raw_notify = notify_agent_fn(f"PROACTIVE_DIGEST {json.dumps(digest, ensure_ascii=False, sort_keys=True)}")
                 if isinstance(raw_notify, Mapping):
                     delivered = bool(raw_notify.get("delivered"))
+                    queued = bool(raw_notify.get("queued"))
                     notify_target = str(raw_notify.get("target") or "")
                 else:
                     delivered = bool(raw_notify)
@@ -3806,7 +3809,10 @@ def execute_proactive_plan(
         should_open_alert = (
             not dry_run
             and notify_agent_fn is not None
-            and (not delivered or notify_target == "ceo")
+            and (
+                notify_target == "ceo"
+                or (not delivered and not (persistent_queue and queued and notify_target == "proactive"))
+            )
         )
         alert_source = "proactive_fallback" if notify_target == "ceo" else "proactive_undelivered"
         alert_reason = (
