@@ -779,6 +779,118 @@ def probe_bd_dolt_state(
     }
 
 
+_HOOK_SKIP_SUFFIXES: tuple[str, ...] = (".backup", ".bak", ".old", ".orig", ".sample")
+_BEADS_INTEGRATION_BEGIN_RE = re.compile(r"^#\s*---\s*BEGIN BEADS INTEGRATION\b", re.MULTILINE)
+_HOOK_READ_MAX_BYTES = 512 * 1024
+
+
+def inspect_beads_python_hooks(repo_path: str | Path) -> dict[str, Any]:
+    """Detect Python git hooks with an appended POSIX shell BEADS INTEGRATION block."""
+    raw = Path(repo_path).expanduser()
+    try:
+        root = raw.resolve()
+    except OSError:
+        root = raw
+
+    local_hooks_path = ""
+    resolved_hooks_path: Path | None = None
+    warnings: list[str] = []
+
+    if (root / ".git").exists():
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), "config", "--local", "--get", "core.hooksPath"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                local_hooks_path = proc.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            warnings.append(f"failed to read repo-local core.hooksPath: {exc}")
+
+    candidate_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+
+    if local_hooks_path:
+        raw_hooks = Path(local_hooks_path).expanduser()
+        cand = raw_hooks if raw_hooks.is_absolute() else (root / raw_hooks)
+        try:
+            resolved_cand = cand.resolve()
+        except OSError:
+            resolved_cand = cand
+        if resolved_cand.is_dir():
+            resolved_hooks_path = resolved_cand
+            key = str(resolved_cand)
+            if key not in seen_dirs:
+                seen_dirs.add(key)
+                candidate_dirs.append(resolved_cand)
+
+    beads_hooks_dir = root / ".beads" / "hooks"
+    try:
+        resolved_beads_hooks = beads_hooks_dir.resolve()
+    except OSError:
+        resolved_beads_hooks = beads_hooks_dir
+    if resolved_beads_hooks.is_dir():
+        key = str(resolved_beads_hooks)
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            candidate_dirs.append(resolved_beads_hooks)
+
+    corrupted_python_hooks: list[dict[str, Any]] = []
+    for cand_dir in candidate_dirs:
+        is_active = resolved_hooks_path is not None and cand_dir == resolved_hooks_path
+        try:
+            entries = sorted(cand_dir.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            warnings.append(f"failed to list hook directory {cand_dir}: {exc}")
+            continue
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            if entry.name.lower().endswith(_HOOK_SKIP_SUFFIXES):
+                continue
+            try:
+                if not entry.is_file():
+                    continue
+                with entry.open("rb") as fh:
+                    raw_bytes = fh.read(_HOOK_READ_MAX_BYTES)
+            except OSError as exc:
+                warnings.append(f"failed to read hook {entry}: {exc}")
+                continue
+            text = raw_bytes.decode("utf-8", errors="replace")
+            first_line = text.splitlines()[0] if text else ""
+            if not (first_line.startswith("#!") and "python" in first_line.lower()):
+                continue
+            if not _BEADS_INTEGRATION_BEGIN_RE.search(text):
+                continue
+            has_backup = (cand_dir / f"{entry.name}.backup").is_file()
+            corrupted_python_hooks.append(
+                {
+                    "name": entry.name,
+                    "path": str(entry),
+                    "directory": str(cand_dir),
+                    "is_active_hooks_path": is_active,
+                    "has_backup": has_backup,
+                }
+            )
+
+    if corrupted_python_hooks:
+        names = ", ".join(item["name"] for item in corrupted_python_hooks)
+        warnings.append(
+            f"Python git hook(s) contain appended POSIX shell BEADS INTEGRATION block: {names}"
+        )
+
+    return {
+        "local_hooks_path": local_hooks_path,
+        "resolved_hooks_path": str(resolved_hooks_path) if resolved_hooks_path is not None else None,
+        "scanned_dirs": [str(d) for d in candidate_dirs],
+        "corrupted_python_hooks": corrupted_python_hooks,
+        "warnings": warnings,
+    }
+
+
 def diagnose_beads_dolt(
     repo_path: str | Path,
     *,
@@ -794,6 +906,7 @@ def diagnose_beads_dolt(
 
     layout = inspect_embeddeddolt_layout(root)
     probe = probe_bd_dolt_state(root, timeout=timeout, run_fn=run_fn)
+    hooks = inspect_beads_python_hooks(root)
 
     issues: list[str] = []
     recommended_actions: list[str] = []
@@ -820,6 +933,15 @@ def diagnose_beads_dolt(
     if probe["has_uncommitted"]:
         issues.append("Dolt working set has uncommitted changes")
         recommended_actions.append(f"factory-ctl bead repair --repo {root}")
+    if hooks["corrupted_python_hooks"]:
+        hook_names = ", ".join(item["name"] for item in hooks["corrupted_python_hooks"])
+        issues.append(
+            f"Corrupted Python git hook(s) with appended POSIX shell BEGIN BEADS INTEGRATION block: {hook_names}"
+        )
+        recommended_actions.append(
+            "Strip '# --- BEGIN BEADS INTEGRATION ... ---' ... '# --- END BEADS INTEGRATION ... ---' "
+            "from affected Python hook(s) (or restore from .backup siblings) and verify with python3 -m py_compile"
+        )
     for err in probe["errors"]:
         issues.append(err)
 
@@ -829,7 +951,14 @@ def diagnose_beads_dolt(
         status = "conflicts"
     elif probe["errors"]:
         status = "error"
-    elif layout["incomplete_inactive_dirs"] or layout["warnings"] or probe["warnings"] or probe["has_uncommitted"]:
+    elif (
+        layout["incomplete_inactive_dirs"]
+        or layout["warnings"]
+        or probe["warnings"]
+        or probe["has_uncommitted"]
+        or hooks["corrupted_python_hooks"]
+        or hooks["warnings"]
+    ):
         status = "warning"
     else:
         status = "healthy"
@@ -842,6 +971,7 @@ def diagnose_beads_dolt(
         "recommended_actions": recommended_actions,
         "layout": layout,
         "probe": probe,
+        "hooks": hooks,
     }
 
 

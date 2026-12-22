@@ -58,6 +58,7 @@ from .beads import (
     discover_local_bead_repos,
     format_epoch_timestamp,
     has_onboarded_beads,
+    inspect_beads_python_hooks,
     is_missing_issue_error,
     parse_iso_timestamp,
 )
@@ -1158,6 +1159,25 @@ def _git_output(cwd: Path, *args: str) -> str:
     if proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout.strip()
+
+
+def _append_corrupted_python_hook_hint(repo_root: Path, message: str) -> str:
+    """Append an actionable hint when a Python git hook contains BEADS INTEGRATION."""
+    try:
+        hooks = inspect_beads_python_hooks(repo_root)
+    except Exception:
+        return message
+    corrupted = hooks.get("corrupted_python_hooks") or []
+    if not corrupted:
+        return message
+    names = ", ".join(str(item.get("name", "")) for item in corrupted if item.get("name"))
+    dirs = sorted({str(item.get("directory", "")) for item in corrupted if item.get("directory")})
+    dir_summary = ", ".join(dirs) if dirs else str(repo_root)
+    suffix = (
+        f" Detected Python git hook(s) with appended POSIX shell '# --- BEGIN BEADS INTEGRATION' block "
+        f"in {dir_summary}: {names}. Run 'factory-ctl bead doctor --repo {repo_root}' for details."
+    )
+    return f"{message}{suffix}"
 
 
 def _resolve_spawn_base(
@@ -4822,14 +4842,20 @@ class FactoryController:
         try:
             herdr_ready = self._herdr_ready_for_worktree(attach_if_reachable=attach_herdr_if_reachable)
             if use_herdr_worktree and not self.dry_run and herdr_ready:
-                wt_res = self.herdr.worktree_create(
-                    cwd=str(repo_root),
-                    branch=branch,
-                    base=base_ref,
-                    label=lane_id,
-                    path=str(wt_path),
-                    focus=focus,
-                )
+                try:
+                    wt_res = self.herdr.worktree_create(
+                        cwd=str(repo_root),
+                        branch=branch,
+                        base=base_ref,
+                        label=lane_id,
+                        path=str(wt_path),
+                        focus=focus,
+                    )
+                except HerdrError as exc:
+                    enriched = _append_corrupted_python_hook_hint(repo_root, str(exc))
+                    if enriched != str(exc):
+                        raise HerdrError(enriched, returncode=exc.returncode, stderr=exc.stderr) from exc
+                    raise
                 ws_id = _extract_workspace_id(wt_res)
                 root_pane = _extract_pane_id(wt_res)
             else:
@@ -4841,7 +4867,10 @@ class FactoryController:
                     check=False,
                 )
                 if proc.returncode != 0:
-                    raise RuntimeError(f"git worktree add failed: {proc.stderr.strip()}")
+                    detail = proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}"
+                    raise RuntimeError(
+                        _append_corrupted_python_hook_hint(repo_root, f"git worktree add failed: {detail}")
+                    )
                 if self.dry_run:
                     ws_res = self.herdr.worktree_create(
                         cwd=str(repo_root),

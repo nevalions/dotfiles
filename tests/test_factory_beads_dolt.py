@@ -23,6 +23,8 @@ if str(FACTORY_LIB_PARENT) not in sys.path:
 from lib import beads as beads_mod
 from lib import controller as controller_mod
 from lib import kube_watch as kube_watch_mod
+from lib.herdr_backends import HerdrError
+from lib.ledger import FactoryLedger
 
 
 def _load_factory_ctl_module() -> object:
@@ -764,6 +766,217 @@ print(json.dumps({{"id": "kube-new1", "title": "Created", "status": "open"}}))
             self.assertTrue(crt_out["ok"])
         finally:
             os.environ["PATH"] = old_path
+
+
+class TestBeadsPythonHooksDiagnostics(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+        self.repo = self.tmp_path / "uploader"
+        self.repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(self.repo), capture_output=True, text=True, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(self.repo), capture_output=True, text=True, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(self.repo), capture_output=True, text=True, check=True)
+        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=str(self.repo), capture_output=True, text=True, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(self.repo), capture_output=True, text=True, check=True)
+        beads_dir = self.repo / ".beads"
+        beads_dir.mkdir(parents=True)
+        (beads_dir / "metadata.json").write_text(
+            json.dumps({"dolt_mode": "embedded", "dolt_database": "uploader", "backend": "dolt"}),
+            encoding="utf-8",
+        )
+        _create_embedded_db(beads_dir, "uploader", valid_state=True, has_manifest=True)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _healthy_bd_run(self, cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "conflicts" in cmd and "list" in cmd:
+            return _make_cp(cmd, stdout=json.dumps({"conflicts": 0, "tables": []}))
+        if "vc" in cmd and "status" in cmd:
+            return _make_cp(cmd, stdout=json.dumps({"branch": "main", "commit": "abc"}))
+        return _make_cp(cmd, stdout="{}")
+
+    def test_detects_corrupted_python_hook_and_ignores_backups_and_shell_hooks(self) -> None:
+        hooks_dir = self.repo / ".beads" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        corrupted = (
+            "#!/usr/bin/env python3\n"
+            "print('freshness')\n"
+            "# --- BEGIN BEADS INTEGRATION v1.3.1 ---\n"
+            "case \"$x\" in *[!0-9]*|'') _bd_timeout_invalid=1 ;; esac\n"
+            "# --- END BEADS INTEGRATION v1.3.1 ---\n"
+        )
+        post_checkout = hooks_dir / "post-checkout"
+        post_checkout.write_text(corrupted, encoding="utf-8")
+        post_checkout.chmod(0o755)
+        (hooks_dir / "post-checkout.backup").write_text(corrupted, encoding="utf-8")
+        (hooks_dir / "post-merge").write_text(corrupted, encoding="utf-8")
+        (hooks_dir / "post-merge").chmod(0o755)
+        (hooks_dir / "pre-push").write_text("#!/bin/sh\n# --- BEGIN BEADS INTEGRATION v1.3.1 ---\nexit 0\n", encoding="utf-8")
+        (hooks_dir / "commit-msg").write_text("#!/usr/bin/env python3\nprint('clean')\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "config", "--local", "core.hooksPath", str(hooks_dir)],
+            cwd=str(self.repo),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        hooks = beads_mod.inspect_beads_python_hooks(self.repo)
+        names = [item["name"] for item in hooks["corrupted_python_hooks"]]
+        self.assertEqual(names, ["post-checkout", "post-merge"])
+        by_name = {item["name"]: item for item in hooks["corrupted_python_hooks"]}
+        self.assertTrue(by_name["post-checkout"]["is_active_hooks_path"])
+        self.assertTrue(by_name["post-checkout"]["has_backup"])
+        self.assertTrue(by_name["post-merge"]["is_active_hooks_path"])
+        self.assertFalse(by_name["post-merge"]["has_backup"])
+
+        diag = beads_mod.diagnose_beads_dolt(self.repo, run_fn=self._healthy_bd_run)
+        self.assertEqual(diag["status"], "warning")
+        self.assertEqual(diag["hooks"]["corrupted_python_hooks"], hooks["corrupted_python_hooks"])
+        self.assertTrue(any("BEGIN BEADS INTEGRATION" in issue and "post-checkout" in issue for issue in diag["issues"]))
+        self.assertTrue(any("py_compile" in action for action in diag["recommended_actions"]))
+
+    def test_detects_local_hooks_path_outside_beads_and_ignores_global_hooks_path(self) -> None:
+        global_hooks = self.tmp_path / "global-hooks"
+        global_hooks.mkdir()
+        (global_hooks / "post-checkout").write_text(
+            "#!/usr/bin/env python3\n# --- BEGIN BEADS INTEGRATION v1.3.1 ---\n",
+            encoding="utf-8",
+        )
+        global_cfg = self.tmp_path / "gitconfig"
+        global_cfg.write_text(f"[core]\n\thooksPath = {global_hooks}\n", encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_cfg)}, clear=False):
+            clean = beads_mod.inspect_beads_python_hooks(self.repo)
+        self.assertEqual(clean["local_hooks_path"], "")
+        self.assertEqual(clean["corrupted_python_hooks"], [])
+        self.assertEqual(clean["scanned_dirs"], [])
+
+        custom_hooks = self.repo / ".custom-hooks"
+        custom_hooks.mkdir()
+        (custom_hooks / "pre-commit").write_text(
+            "#!/usr/bin/python3\n# --- BEGIN BEADS INTEGRATION v1.3.1 ---\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["git", "config", "--local", "core.hooksPath", ".custom-hooks"],
+            cwd=str(self.repo),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        found = beads_mod.inspect_beads_python_hooks(self.repo)
+        self.assertEqual([item["name"] for item in found["corrupted_python_hooks"]], ["pre-commit"])
+        self.assertTrue(found["corrupted_python_hooks"][0]["is_active_hooks_path"])
+
+    def test_clean_python_hooks_report_healthy_status(self) -> None:
+        hooks_dir = self.repo / ".beads" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        (hooks_dir / "post-checkout").write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "config", "--local", "core.hooksPath", str(hooks_dir)],
+            cwd=str(self.repo),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        diag = beads_mod.diagnose_beads_dolt(self.repo, run_fn=self._healthy_bd_run)
+        self.assertEqual(diag["status"], "healthy")
+        self.assertEqual(diag["hooks"]["corrupted_python_hooks"], [])
+        self.assertEqual(diag["issues"], [])
+
+    def test_controller_hint_and_spawn_locked_enrichment(self) -> None:
+        hooks_dir = self.repo / ".beads" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        (hooks_dir / "post-checkout").write_text(
+            "#!/usr/bin/env python3\n"
+            "# --- BEGIN BEADS INTEGRATION v1.3.1 ---\n"
+            "*[!0-9]*|'') _bd_timeout_invalid=1 ;;\n"
+            "# --- END BEADS INTEGRATION v1.3.1 ---\n",
+            encoding="utf-8",
+        )
+        (hooks_dir / "post-checkout").chmod(0o755)
+        subprocess.run(
+            ["git", "config", "--local", "core.hooksPath", str(hooks_dir)],
+            cwd=str(self.repo),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        hinted = controller_mod._append_corrupted_python_hook_hint(self.repo, "worktree failed")
+        self.assertIn("post-checkout", hinted)
+        self.assertIn("BEGIN BEADS INTEGRATION", hinted)
+        self.assertIn(f"factory-ctl bead doctor --repo {self.repo.resolve()}", hinted)
+
+        with mock.patch("lib.controller.inspect_beads_python_hooks", side_effect=RuntimeError("boom")):
+            self.assertEqual(
+                controller_mod._append_corrupted_python_hook_hint(self.repo, "orig error"),
+                "orig error",
+            )
+
+        class FailingHerdr:
+            def worktree_create(self, **kwargs: object) -> dict[str, object]:
+                raise HerdrError("herdr worktree add failed: SyntaxError", returncode=2, stderr="SyntaxError")
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "factory.db")
+        ctl = controller_mod.FactoryController(
+            ledger=ledger,
+            herdr=FailingHerdr(),
+            prompts_dir=REPO_ROOT / "factory" / ".config" / "factory" / "prompts",
+            dry_run=False,
+        )
+        wt_base = self.tmp_path / "worktrees"
+        wt_base.mkdir()
+
+        with (
+            mock.patch.object(ctl, "_herdr_ready_for_worktree", return_value=True),
+            mock.patch.object(ctl, "_rollback_uncommitted_spawn"),
+            mock.patch("lib.controller._read_beads_issue", return_value={"id": "up-1", "title": "Test", "description": ""}),
+        ):
+            with self.assertRaises(HerdrError) as herdr_ctx:
+                ctl._spawn_locked(
+                    self.repo,
+                    "up-1",
+                    title="Test",
+                    worktree_base_dir=wt_base,
+                    use_herdr_worktree=True,
+                    focus=False,
+                )
+        self.assertEqual(herdr_ctx.exception.returncode, 2)
+        self.assertEqual(herdr_ctx.exception.stderr, "SyntaxError")
+        self.assertIn("post-checkout", str(herdr_ctx.exception))
+        self.assertIn("BEGIN BEADS INTEGRATION", str(herdr_ctx.exception))
+
+        (hooks_dir / "post-checkout").chmod(0o755)
+        with (
+            mock.patch.object(ctl, "_herdr_ready_for_worktree", return_value=False),
+            mock.patch.object(ctl, "_rollback_uncommitted_spawn"),
+            mock.patch("lib.controller._read_beads_issue", return_value={"id": "up-2", "title": "Test", "description": ""}),
+        ):
+            with self.assertRaises(RuntimeError) as rt_ctx:
+                ctl._spawn_locked(
+                    self.repo,
+                    "up-2",
+                    title="Test",
+                    worktree_base_dir=wt_base,
+                    use_herdr_worktree=False,
+                    focus=False,
+                )
+        self.assertIn("git worktree add failed:", str(rt_ctx.exception))
+        self.assertIn("post-checkout", str(rt_ctx.exception))
+        self.assertIn("BEGIN BEADS INTEGRATION", str(rt_ctx.exception))
+
+        (hooks_dir / "post-checkout").write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+        (hooks_dir / "post-checkout").chmod(0o755)
+        self.assertEqual(
+            controller_mod._append_corrupted_python_hook_hint(self.repo, "clean error"),
+            "clean error",
+        )
 
 
 if __name__ == "__main__":
