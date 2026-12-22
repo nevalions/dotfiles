@@ -190,6 +190,7 @@ def _agy_log_bootstrap_status(
             "model_flag_failed": 0,
             "experiments_failed": False,
             "model_permanently_failed": False,
+            "model_flag_network_induced": False,
             "network_timeouts": 0,
             "eligibility_errors": 0,
             "log_readable": False,
@@ -212,6 +213,9 @@ def _agy_log_bootstrap_status(
     model_permanently_failed = (not model_ok) and (model_flag_failed >= 2)
     network_timeouts = sum(1 for line in lines if AGY_NETWORK_TIMEOUT_RE.search(line))
     eligibility_errors = sum(1 for line in lines if AGY_ELIGIBILITY_ERROR_RE.search(line))
+    model_flag_network_induced = bool(
+        model_permanently_failed and (network_timeouts > 0 or eligibility_errors > 0)
+    )
     if AGY_AUTO_MODE_ACTIVE_MARKER in text:
         auto_mode = "active"
     elif AGY_AUTO_MODE_OVERRIDE_MARKER in text:
@@ -224,22 +228,55 @@ def _agy_log_bootstrap_status(
         auto_ok = True
     else:
         auto_ok = auto_mode != "missing"
-    excerpt_lines: list[str] = []
+    diag_lines: list[str] = []
+    elig_lines: list[str] = []
+    other_network_lines: list[str] = []
+    play_log_lines: list[str] = []
     for line in lines:
         stripped = line.strip()
         if not stripped:
             continue
-        if (
+        is_diag = bool(
             AGY_MODEL_FLAG_FAILED_RE.search(stripped)
             or AGY_MODEL_ERROR_RE.search(stripped)
             or AGY_EXPERIMENTS_FAILED_RE.search(stripped)
-            or AGY_NETWORK_TIMEOUT_RE.search(stripped)
-            or AGY_ELIGIBILITY_ERROR_RE.search(stripped)
             or AGY_CCPA_FALLBACK_MARKER in stripped
             or (model_mismatch and AGY_MODEL_PROPAGATED_MARKER in stripped)
-        ):
-            excerpt_lines.append(stripped)
-    excerpt = "\n".join(excerpt_lines[-6:])[-500:]
+        )
+        if is_diag:
+            diag_lines.append(stripped)
+        elif AGY_ELIGIBILITY_ERROR_RE.search(stripped):
+            elig_lines.append(stripped)
+        elif AGY_NETWORK_TIMEOUT_RE.search(stripped):
+            if "play.googleapis.com/log" in stripped.lower():
+                play_log_lines.append(stripped)
+            else:
+                other_network_lines.append(stripped)
+    net_lines = other_network_lines if (other_network_lines or elig_lines) else play_log_lines
+    selected: list[str] = []
+    if diag_lines:
+        selected.extend(diag_lines[-2:])
+    if elig_lines:
+        selected.extend(elig_lines[-2:])
+    remaining_slots = max(0, 6 - len(selected))
+    if remaining_slots and net_lines:
+        selected.extend(net_lines[-remaining_slots:])
+    excerpt = "\n".join(selected)
+    if len(excerpt) > 500:
+        if diag_lines and (elig_lines or net_lines):
+            d_part = "\n".join(diag_lines[-2:])
+            if len(d_part) > 249:
+                d_part = diag_lines[-1][:249]
+            tail_pool = (
+                (elig_lines[-2:] + net_lines[-2:])
+                if (elig_lines and net_lines)
+                else (elig_lines[-3:] or net_lines[-3:])
+            )
+            t_part = "\n".join(tail_pool)
+            rem = 500 - len(d_part) - 1
+            excerpt = f"{d_part}\n{t_part[-rem:]}" if rem > 0 else d_part[:500]
+        else:
+            excerpt = excerpt[-500:]
     return {
         "ready": exp_ok and (not require_model or (model_ok and not model_mismatch)) and auto_ok,
         "experiments_refreshed": exp_ok,
@@ -252,6 +289,7 @@ def _agy_log_bootstrap_status(
         "model_flag_failed": model_flag_failed,
         "experiments_failed": experiments_failed,
         "model_permanently_failed": model_permanently_failed,
+        "model_flag_network_induced": model_flag_network_induced,
         "network_timeouts": network_timeouts,
         "eligibility_errors": eligibility_errors,
         "log_readable": True,
@@ -863,7 +901,9 @@ class HerdrBackend(ABC):
             "model_flag_failed": 0,
             "experiments_failed": False,
             "model_permanently_failed": False,
+            "model_flag_network_induced": False,
             "network_timeouts": 0,
+            "eligibility_errors": 0,
             "log_readable": False,
             "log_path": "",
             "excerpt": "",
@@ -2589,6 +2629,7 @@ class HerdrAppBackend(HerdrBackend):
             "model_flag_failed": 0,
             "experiments_failed": False,
             "model_permanently_failed": False,
+            "model_flag_network_induced": False,
             "network_timeouts": 0,
             "eligibility_errors": 0,
             "log_readable": False,

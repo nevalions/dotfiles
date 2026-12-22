@@ -17068,6 +17068,275 @@ class TestStartupBlockedRecovery(unittest.TestCase):
             self.assertEqual(err_rows[0].error_kind, "eligibility_permanent")
             self.assertFalse(err_rows[0].recovered)
 
+    def test_classify_bootstrap_error_kind_precedence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-classify-kind-") as td:
+            ctl, _ledger, _herdr = self._make_ctl(Path(td), dry_run=True)
+            fn = ctl._classify_bootstrap_error_kind
+            self.assertEqual(
+                fn({"model_mismatch": True, "model_permanently_failed": True, "network_timeouts": 99}),
+                "model_mismatch",
+            )
+            self.assertEqual(
+                fn({"model_permanently_failed": True, "network_timeouts": 76, "eligibility_errors": 2}),
+                "network_timeout",
+            )
+            self.assertEqual(
+                fn({"model_permanently_failed": True, "network_timeouts": 0, "eligibility_errors": 1}),
+                "eligibility_network_error",
+            )
+            self.assertEqual(
+                fn({"model_permanently_failed": True, "network_timeouts": 0, "eligibility_errors": 0}),
+                "model_permanently_failed",
+            )
+            self.assertEqual(
+                fn({"auto_mode": "missing", "network_timeouts": 10}),
+                "auto_mode_missing",
+            )
+            self.assertEqual(fn({"network_timeouts": 50}), "network_timeout")
+            self.assertEqual(fn({}), "bootstrap_stalled")
+
+    def test_startup_bootstrap_network_backoff_max_restarts_and_ccpa_event(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-net-backoff-") as td:
+            base = Path(td)
+            repo = base / "dotfiles"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=True)
+            lane = ctl.spawn(repo, "dotfiles-net", title="Net storm test", lanes_opt="2", worktree_base_dir=wt_dir)
+            ctl.dry_run = False
+
+            net_perm_status = {
+                "ready": False,
+                "experiments_refreshed": False,
+                "model_propagated": False,
+                "model_mismatch": False,
+                "model_permanently_failed": True,
+                "model_flag_network_induced": True,
+                "model_flag_failed": 2,
+                "network_timeouts": 85,
+                "eligibility_errors": 1,
+                "ccpa_fallback": True,
+                "auto_mode": "not_requested",
+                "log_readable": True,
+                "excerpt": "Failed to resolve model flag gemini-helium-high",
+            }
+            rot_seq = {"n": 0}
+
+            def fake_rotate(cur_lane: Any, role: str, allow_bootstrap_incomplete: bool = False) -> tuple[Any, bool]:
+                rot_seq["n"] += 1
+                new_pane = f"p-net-rot-{rot_seq['n']}"
+                updated = ledger.update_lane(cur_lane.lane_id, brain_pane=new_pane)
+                return updated, True
+
+            env_clean = {
+                "FACTORY_AGY_MODEL_FAILURE_GRACE_SECONDS": "0",
+                "FACTORY_STARTUP_BOOTSTRAP_RESTART_COOLDOWN_SECONDS": "15",
+            }
+            with (
+                mock.patch.dict(os.environ, env_clean, clear=False),
+                mock.patch.object(ctl, "_pane_agy_bootstrap_status", return_value=net_perm_status),
+                mock.patch.object(ctl, "_rotate_pane", side_effect=fake_rotate),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+                mock.patch.object(ctl, "_wake_ceo", return_value=None),
+            ):
+                os.environ.pop("FACTORY_STARTUP_BOOTSTRAP_MAX_RESTARTS", None)
+                meta = dict(lane.pipeline_meta or {})
+                # Restart 1 succeeds immediately
+                l1 = ctl._handle_startup_auto_mode_missing(
+                    lane, role="brain", pane_id=lane.brain_pane, meta=meta, statuses={}
+                )
+                self.assertIsNotNone(l1)
+                self.assertEqual(meta["startup_bootstrap_restarts"], 1)
+                # Restart 2 blocked by cooldown=15*1=15s when elapsed=10s
+                meta["startup_bootstrap_last_at"] = time.time() - 10.0
+                self.assertIsNone(
+                    ctl._handle_startup_auto_mode_missing(
+                        l1, role="brain", pane_id=l1.brain_pane, meta=meta, statuses={}
+                    )
+                )
+                # Restart 2 allowed after 16s
+                meta["startup_bootstrap_last_at"] = time.time() - 16.0
+                l2 = ctl._handle_startup_auto_mode_missing(
+                    l1, role="brain", pane_id=l1.brain_pane, meta=meta, statuses={}
+                )
+                self.assertIsNotNone(l2)
+                self.assertEqual(meta["startup_bootstrap_restarts"], 2)
+                # Restart 3 blocked by progressive cooldown=15*2=30s when elapsed=20s
+                meta["startup_bootstrap_last_at"] = time.time() - 20.0
+                self.assertIsNone(
+                    ctl._handle_startup_auto_mode_missing(
+                        l2, role="brain", pane_id=l2.brain_pane, meta=meta, statuses={}
+                    )
+                )
+                # Restart 3 allowed after 31s (max_restarts defaults to STARTUP_NETWORK_MAX_RESTARTS=3)
+                meta["startup_bootstrap_last_at"] = time.time() - 31.0
+                l3 = ctl._handle_startup_auto_mode_missing(
+                    l2, role="brain", pane_id=l2.brain_pane, meta=meta, statuses={}
+                )
+                self.assertIsNotNone(l3)
+                self.assertEqual(meta["startup_bootstrap_restarts"], 3)
+                # 4th call escalates to NEEDS_USER after progressive cooldown=15*3=45s
+                meta["startup_bootstrap_last_at"] = time.time() - 46.0
+                failed = ctl._handle_startup_auto_mode_missing(
+                    l3, role="brain", pane_id=l3.brain_pane, meta=meta, statuses={}
+                )
+                self.assertIsNotNone(failed)
+                self.assertEqual(failed.status, "NEEDS_USER")
+
+            restart_evts = ledger.list_events(lane_id=lane.lane_id, kind="startup_bootstrap_restart")
+            self.assertEqual(len(restart_evts), 3)
+            self.assertEqual(restart_evts[0].payload["reason"], "network_timeout")
+            self.assertTrue(restart_evts[0].payload["ccpa_fallback"])
+            fail_evts = ledger.list_events(lane_id=lane.lane_id, kind="startup_bootstrap_failed")
+            self.assertEqual(len(fail_evts), 1)
+            self.assertEqual(fail_evts[0].payload["reason"], "network_timeout")
+            self.assertTrue(fail_evts[0].payload["ccpa_fallback"])
+
+            # Verify explicit FACTORY_STARTUP_BOOTSTRAP_MAX_RESTARTS and COOLDOWN=0 override
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "FACTORY_AGY_MODEL_FAILURE_GRACE_SECONDS": "0",
+                        "FACTORY_STARTUP_BOOTSTRAP_MAX_RESTARTS": "1",
+                        "FACTORY_STARTUP_BOOTSTRAP_RESTART_COOLDOWN_SECONDS": "0",
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(ctl, "_pane_agy_bootstrap_status", return_value=net_perm_status),
+                mock.patch.object(ctl, "_rotate_pane", side_effect=fake_rotate),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+                mock.patch.object(ctl, "_wake_ceo", return_value=None),
+            ):
+                lane2 = ctl.spawn(repo, "dotfiles-net2", title="Env override", lanes_opt="2", worktree_base_dir=wt_dir)
+                meta2: dict[str, Any] = {}
+                r1 = ctl._handle_startup_auto_mode_missing(
+                    lane2, role="brain", pane_id=lane2.brain_pane, meta=meta2, statuses={}
+                )
+                self.assertIsNotNone(r1)
+                self.assertEqual(meta2["startup_bootstrap_restarts"], 1)
+                r2 = ctl._handle_startup_auto_mode_missing(
+                    r1, role="brain", pane_id=r1.brain_pane, meta=meta2, statuses={}
+                )
+                self.assertIsNotNone(r2)
+                self.assertEqual(r2.status, "NEEDS_USER")
+
+    def test_preprompt_and_resume_retry_rotation_on_transient_tls_storm(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-retry-rot-") as td:
+            base = Path(td)
+            repo = base / "kube-lvl47"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=True)
+            lane = ctl.spawn(repo, "kube-retry", title="Retry rot test", lanes_opt="2", worktree_base_dir=wt_dir)
+            ctl.dry_run = False
+
+            unhealthy_net = {
+                "ready": False,
+                "experiments_refreshed": False,
+                "model_propagated": False,
+                "model_permanently_failed": True,
+                "model_flag_failed": 2,
+                "network_timeouts": 92,
+                "auto_mode": "not_requested",
+                "log_readable": True,
+            }
+            healthy = {
+                "ready": True,
+                "experiments_refreshed": True,
+                "model_propagated": True,
+                "propagated_model_label": "Gemini Helium (High)",
+                "model_mismatch": False,
+                "auto_mode": "active",
+                "log_readable": True,
+            }
+            brain_exp = ctl._expected_pane_model(lane, "brain")
+            brain_label = "Gemini Neon (High)" if "neon" in brain_exp else "Gemini Helium (High)"
+            pane_states: dict[str, dict[str, Any]] = {
+                lane.brain_pane: {**healthy, "propagated_model_label": brain_label},
+                lane.build_pane: dict(unhealthy_net),
+            }
+            split_seq = {"n": 0}
+
+            def fake_split(*args: Any, **kwargs: Any) -> dict[str, str]:
+                split_seq["n"] += 1
+                pid = f"p-retry-{split_seq['n']}"
+                # First rotated pane still hits TLS storm; 2nd recovers.
+                pane_states[pid] = dict(unhealthy_net if split_seq["n"] in (1, 3) else healthy)
+                return {"pane_id": pid}
+
+            sleep_calls: list[float] = []
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "FACTORY_PREPROMPT_BOOTSTRAP_MAX_ROTATIONS": "2",
+                        "FACTORY_PREPROMPT_BOOTSTRAP_RETRY_DELAY_SECONDS": "3.0",
+                        "FACTORY_RESUME_BOOTSTRAP_MAX_ROTATIONS": "2",
+                        "FACTORY_RESUME_BOOTSTRAP_RETRY_DELAY_SECONDS": "4.0",
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(herdr, "is_inside_herdr", return_value=True),
+                mock.patch.object(herdr, "pane_split", side_effect=fake_split),
+                mock.patch.object(herdr, "pane_close", return_value={"ok": True}),
+                mock.patch.object(herdr, "agent_start", return_value={"ok": True}),
+                mock.patch.object(ctl, "_wait_for_pane_ready", return_value="idle"),
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    side_effect=lambda p, **k: dict(pane_states[p]),
+                ),
+                mock.patch.object(
+                    herdr,
+                    "is_agy_bootstrap_ready",
+                    create=True,
+                    side_effect=lambda p, **k: bool(pane_states[p]["ready"]),
+                ),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+                mock.patch.object(time, "sleep", side_effect=lambda s: sleep_calls.append(s)),
+            ):
+                rotated_lane, ready = ctl._ensure_pane_bootstrap_ready_for_prompt(lane, "build")
+                self.assertTrue(ready)
+                self.assertEqual(rotated_lane.build_pane, "p-retry-2")
+                self.assertEqual(sleep_calls, [3.0])
+                pre_errs = [
+                    r for r in ledger.list_agy_startup_errors(lane_id=lane.lane_id)
+                    if r.meta.get("source") == "preprompt_rotate"
+                ]
+                self.assertEqual(len(pre_errs), 1)
+                self.assertTrue(pre_errs[0].recovered)
+                self.assertEqual(pre_errs[0].attempts, 2)
+                self.assertEqual(pre_errs[0].error_kind, "network_timeout")
+
+                # Resume retry: p-retry-2 goes unhealthy, attempt 1 (p-retry-3) still unhealthy, attempt 2 (p-retry-4) recovers
+                sleep_calls.clear()
+                pane_states["p-retry-2"] = dict(unhealthy_net)
+                with (
+                    mock.patch.object(
+                        herdr,
+                        "agent_list",
+                        return_value=[
+                            {"name": f"brain-{lane.lane_id}", "pane_id": rotated_lane.brain_pane},
+                            {"name": f"build-{lane.lane_id}", "pane_id": rotated_lane.build_pane},
+                        ],
+                    ),
+                    mock.patch.object(ctl, "ensure_watch_running_best_effort", return_value=None),
+                ):
+                    resumed = ctl.resume(lane.lane_id)
+                self.assertEqual(resumed["action"], "resumed_lane")
+                self.assertEqual(resumed["lane"]["build_pane"], "p-retry-4")
+                self.assertEqual(sleep_calls, [4.0])
+                res_errs = [
+                    r for r in ledger.list_agy_startup_errors(lane_id=lane.lane_id)
+                    if r.meta.get("source") == "resume"
+                ]
+                self.assertEqual(len(res_errs), 1)
+                self.assertTrue(res_errs[0].recovered)
+                self.assertEqual(res_errs[0].attempts, 2)
+                self.assertEqual(res_errs[0].error_kind, "network_timeout")
+
 
 if __name__ == "__main__":
     unittest.main()

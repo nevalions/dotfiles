@@ -1348,6 +1348,274 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
             self.assertEqual(models_calls["n"], 2)
             self.assertEqual(retry_res["checks"]["models"]["status"], "ok")
 
+    def test_watcher_suppresses_bead_filing_on_network_transient_startup_errors(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-watch-net-") as td:
+            root = Path(td)
+            ledger = FactoryLedger(db_path=root / "state.db")
+            repo = root / "dotfiles"
+            repo.mkdir()
+            now_val = [20_000.0]
+            open_beads: list[BeadIssue] = []
+            created_calls: list[dict[str, object]] = []
+
+            def fake_create(repo_root, title, **kwargs):
+                bid = f"dotfiles-net-{len(created_calls) + 1}"
+                created_calls.append({"repo_root": repo_root, "title": title, **kwargs})
+                return BeadIssue(id=bid, title=title, status="open", priority=kwargs.get("priority", 1))
+
+            watcher = aw_mod.AgyWatcher(
+                ledger,
+                host_name="archlinux",
+                local_version_fn=lambda: "1.6.2",
+                local_smoke_fn=lambda **kw: {
+                    "ok": True,
+                    "status": "ok",
+                    "host": "archlinux",
+                    "version": "1.6.2",
+                    "failed_checks": [],
+                    "warn_checks": [],
+                    "summary": "ok",
+                },
+                list_open_beads_fn=lambda _r: (list(open_beads), None),
+                create_bead_fn=fake_create,
+                dolt_push_fn=lambda _r: True,
+                now_fn=lambda: now_val[0],
+            )
+            cfg = aw_mod.AgyWatchConfig(
+                enabled=True,
+                mode="auto_fix",
+                dotfiles_repo=str(repo),
+                check_upstream=False,
+                check_fleet=False,
+                startup_error_window_s=3600.0,
+                startup_error_unrecovered_threshold=1,
+                startup_error_burst_threshold=3,
+                startup_error_post_upgrade_burst_threshold=2,
+            )
+
+            # 1) Legacy worker-style model_permanently_failed with network_timeouts=76..117 -> warn only, no bead
+            for idx, nt in enumerate((117, 85, 113, 76)):
+                ledger.record_agy_startup_error(
+                    error_kind="model_permanently_failed",
+                    machine="archlinux",
+                    agy_version="1.6.2",
+                    lane_id=f"kube-lane-{idx}",
+                    role="build",
+                    expected_model="gemini-helium-high",
+                    model_flag_failed=2,
+                    network_timeouts=nt,
+                    recovered=(idx >= 2),
+                    now=now_val[0] - 100.0 + idx,
+                )
+            # Also explicit network_timeout and eligibility_network_error
+            ledger.record_agy_startup_error(
+                error_kind="network_timeout",
+                machine="archlinux",
+                agy_version="1.6.2",
+                lane_id="kube-net-1",
+                role="brain",
+                network_timeouts=50,
+                recovered=False,
+                now=now_val[0] - 50.0,
+            )
+            ledger.record_agy_startup_error(
+                error_kind="eligibility_network_error",
+                machine="archlinux",
+                agy_version="1.6.2",
+                lane_id="kube-elig-1",
+                role="brain",
+                network_timeouts=1,
+                recovered=False,
+                now=now_val[0] - 40.0,
+            )
+
+            r1 = watcher.tick(cfg_override=cfg, force=True)
+            self.assertEqual(created_calls, [])
+            self.assertEqual(r1["beads_created"], [])
+            by_kind = {a["error_kind"]: a for a in r1["startup_error_alerts"]}
+            self.assertEqual(set(by_kind), {"model_permanently_failed", "network_timeout", "eligibility_network_error"})
+            for alert in by_kind.values():
+                self.assertTrue(alert["network_transient"])
+                self.assertFalse(alert["auto_spawn"])
+                self.assertEqual(alert["bead_id"], "")
+            warn_item = ledger.get_agy_watch_item("agy-startup-error:archlinux:1.6.2:model_permanently_failed")
+            self.assertIsNotNone(warn_item)
+            self.assertEqual(warn_item.status, "warn")
+            self.assertEqual(warn_item.bead_id, "")
+
+            # 2) Window clears -> status="warn" items auto-resolve
+            now_val[0] += 4000.0
+            watcher.tick(cfg_override=cfg)
+            for kind in ("model_permanently_failed", "network_timeout", "eligibility_network_error"):
+                item = ledger.get_agy_watch_item(f"agy-startup-error:archlinux:1.6.2:{kind}")
+                self.assertIsNotNone(item)
+                self.assertEqual(item.status, "resolved")
+                self.assertEqual(item.meta.get("resolved_by"), "window_cleared")
+
+            # 3) Mixed group: 2 network_timeouts>0 (recovered=False) + 1 recovered clean -> below thresholds (0 unrec, 1 total)
+            ledger.record_agy_startup_error(
+                error_kind="model_permanently_failed",
+                machine="archlinux",
+                agy_version="1.6.2",
+                lane_id="mix-net-1",
+                role="build",
+                model_flag_failed=2,
+                network_timeouts=90,
+                recovered=False,
+                now=now_val[0] - 10.0,
+            )
+            ledger.record_agy_startup_error(
+                error_kind="model_permanently_failed",
+                machine="archlinux",
+                agy_version="1.6.2",
+                lane_id="mix-net-2",
+                role="build",
+                model_flag_failed=2,
+                network_timeouts=80,
+                recovered=False,
+                now=now_val[0] - 9.0,
+            )
+            ledger.record_agy_startup_error(
+                error_kind="model_permanently_failed",
+                machine="archlinux",
+                agy_version="1.6.2",
+                lane_id="mix-clean-1",
+                role="build",
+                model_flag_failed=2,
+                network_timeouts=0,
+                recovered=True,
+                now=now_val[0] - 8.0,
+            )
+            now_val[0] += 400.0
+            r_mix_below = watcher.tick(cfg_override=cfg)
+            self.assertEqual(created_calls, [])
+            self.assertEqual(r_mix_below["startup_error_alerts"], [])
+
+            # 4) Clean unrecovered model_permanently_failed + model_mismatch (even with network_timeouts>0) DO file P1 beads
+            ledger.record_agy_startup_error(
+                error_kind="model_permanently_failed",
+                machine="archlinux",
+                agy_version="1.6.2",
+                lane_id="clean-unrec",
+                role="build",
+                model_flag_failed=2,
+                network_timeouts=0,
+                recovered=False,
+                now=now_val[0] - 5.0,
+            )
+            ledger.record_agy_startup_error(
+                error_kind="model_mismatch",
+                machine="archlinux",
+                agy_version="1.6.2",
+                lane_id="mismatch-with-tls",
+                role="brain",
+                network_timeouts=42,
+                recovered=False,
+                now=now_val[0] - 4.0,
+            )
+            now_val[0] += 400.0
+            r_action = watcher.tick(cfg_override=cfg)
+            self.assertEqual(len(created_calls), 2)
+            created_kinds = {b["error_kind"] for b in r_action["beads_created"]}
+            self.assertEqual(created_kinds, {"model_permanently_failed", "model_mismatch"})
+            for call in created_calls:
+                self.assertEqual(call["priority"], 1)
+                self.assertIn("auto-factory", call["labels"])
+
+    def test_run_agy_smoke_retries_network_induced_print_and_warns_not_fails(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-smoke-net-retry-") as td, mock.patch.dict(
+            os.environ,
+            {
+                "FACTORY_PROACTIVE_CONFIG": str(Path(td) / "proactive.json"),
+                "FACTORY_THINKER_WATCH_CONFIG": str(Path(td) / "thinker-watch.json"),
+                "FACTORY_EXPERIMENTS_CONFIG": str(Path(td) / "experiments.json"),
+            },
+        ):
+            net_perm_log = (
+                "W1222 17:38:01.000 759 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                "W1222 17:38:02.000 938 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                'W1222 17:38:03.000 1302 cache.go:303] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": net/http: TLS handshake timeout\n'
+            )
+            ok_log = (
+                f'I1222 17:39:00.000 1 model_config_manager.go:410] {AGY_MODEL_PROPAGATED_MARKER} label="Gemini Helium (High)"\n'
+                f"I1222 17:39:01.000 1 experiment_manager.go:118] {AGY_EXPERIMENTS_REFRESHED_MARKER}\n"
+            )
+            clean_perm_log = (
+                "W1222 17:38:01.000 759 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                "W1222 17:38:02.000 938 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                f"I1222 17:38:05.000 1 experiment_manager.go:118] {AGY_EXPERIMENTS_REFRESHED_MARKER}\n"
+            )
+
+            # 1) Attempt 1 hits network-induced model_permanently_failed, attempt 2 succeeds -> ok with attempts=2
+            calls1 = {"n": 0, "logs": []}
+            runner_a = _make_fake_agy_runner(log_text=net_perm_log)
+            runner_b = _make_fake_agy_runner(log_text=ok_log)
+
+            def flaky_print_runner(cmd, **kwargs):
+                if "--print" in cmd:
+                    calls1["n"] += 1
+                    idx = cmd.index("--log-file")
+                    calls1["logs"].append(Path(cmd[idx + 1]).name)
+                    return runner_a(cmd, **kwargs) if calls1["n"] == 1 else runner_b(cmd, **kwargs)
+                return runner_b(cmd, **kwargs)
+
+            res_recovered = aw_mod.run_agy_smoke(
+                host_name="archlinux",
+                model="gemini-helium-high",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=flaky_print_runner,
+            )
+            self.assertEqual(calls1["n"], 2)
+            self.assertEqual(calls1["logs"], ["smoke-cli-attempt1.log", "smoke-cli-attempt2.log"])
+            self.assertEqual(res_recovered["status"], "ok")
+            self.assertEqual(res_recovered["checks"]["print_stream_and_hook"]["attempts"], 2)
+
+            # 2) Persistent network-induced model_permanently_failed across both attempts -> warn, network_induced=True
+            calls2 = {"n": 0}
+            runner_net = _make_fake_agy_runner(log_text=net_perm_log)
+
+            def always_net_runner(cmd, **kwargs):
+                if "--print" in cmd:
+                    calls2["n"] += 1
+                return runner_net(cmd, **kwargs)
+
+            res_persist_net = aw_mod.run_agy_smoke(
+                host_name="archlinux",
+                model="gemini-helium-high",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=always_net_runner,
+            )
+            self.assertEqual(calls2["n"], 2)
+            self.assertEqual(res_persist_net["status"], "warn")
+            self.assertEqual(res_persist_net["failed_checks"], [])
+            cli_net = res_persist_net["checks"]["cli_log_markers"]
+            self.assertEqual(cli_net["status"], "warn")
+            self.assertTrue(cli_net["model_permanently_failed"])
+            self.assertTrue(cli_net["network_induced"])
+
+            # 3) Clean model_permanently_failed (0 network timeouts) -> NOT retried, stays fail
+            calls3 = {"n": 0}
+            runner_clean_perm = _make_fake_agy_runner(log_text=clean_perm_log)
+
+            def clean_perm_runner(cmd, **kwargs):
+                if "--print" in cmd:
+                    calls3["n"] += 1
+                return runner_clean_perm(cmd, **kwargs)
+
+            res_clean_perm = aw_mod.run_agy_smoke(
+                host_name="archlinux",
+                model="gemini-helium-high",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=clean_perm_runner,
+            )
+            self.assertEqual(calls3["n"], 1)
+            self.assertEqual(res_clean_perm["status"], "fail")
+            self.assertEqual(res_clean_perm["failed_checks"], ["cli_log_markers"])
+            self.assertFalse(res_clean_perm["checks"]["cli_log_markers"]["network_induced"])
+
 
 if __name__ == "__main__":
     unittest.main()

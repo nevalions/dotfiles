@@ -169,6 +169,7 @@ _MODELS_TIMEOUT_RE = re.compile(
     re.IGNORECASE,
 )
 _MODELS_MAX_ATTEMPTS = 2
+_PRINT_SMOKE_MAX_ATTEMPTS = 2
 
 
 def default_dotfiles_repo() -> Path:
@@ -533,6 +534,15 @@ def _is_models_timeout_output(stdout: str | None, stderr: str | None) -> bool:
     return bool(_MODELS_TIMEOUT_RE.search(combined))
 
 
+def _is_network_transient_startup_error(rec: AgyStartupErrorRecord) -> bool:
+    kind = (rec.error_kind or "").strip()
+    if kind in ("network_timeout", "eligibility_network_error"):
+        return True
+    if int(rec.network_timeouts or 0) > 0 and kind not in ("model_mismatch", "eligibility_permanent"):
+        return True
+    return False
+
+
 def run_agy_smoke(
     *,
     agy_bin: str = "agy",
@@ -729,7 +739,6 @@ def run_agy_smoke(
             global_cfg_dir.mkdir(parents=True, exist_ok=True)
             (global_cfg_dir / "hooks.json").write_text(hooks_payload, encoding="utf-8")
 
-            log_file = root / "smoke-cli.log"
             settings_payload = json.dumps(
                 {
                     "trustedWorkspaces": [str(ws_dir)],
@@ -740,134 +749,195 @@ def run_agy_smoke(
                 },
                 sort_keys=True,
             )
-            cmd = [
-                resolved_bin,
-                *agy_model_args(model, "low"),
-                "--no-server",
-                "--log-file",
-                str(log_file),
-                "--settings",
-                settings_payload,
-                "--disable-slash-commands",
-                "--output-format",
-                "stream-json",
-                "--print",
-                "Reply with only OK",
-            ]
             run_env = dict(base_env)
             run_env["HOME"] = str(home_dir)
-            try:
-                proc = runner(
-                    cmd,
-                    cwd=str(ws_dir),
-                    env=run_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                    check=False,
-                )
-                stdout = proc.stdout or ""
-                stderr = proc.stderr or ""
-                parsed = parse_agy_stream_json(stdout.splitlines(), {})
-                warnings = [
-                    line.strip()
-                    for line in stderr.splitlines()
-                    if line.strip() and _STDERR_WARNING_RE.search(line)
+            print_result: dict[str, Any] = {"status": "fail", "error": "print smoke check did not run", "attempts": 0}
+            log_result: dict[str, Any] = {
+                "status": "warn",
+                "experiments_refreshed": False,
+                "model_propagated": False,
+                "error": "smoke --log-file was not created",
+            }
+            for attempt in range(1, _PRINT_SMOKE_MAX_ATTEMPTS + 1):
+                if hook_seen_path.exists():
+                    try:
+                        hook_seen_path.unlink()
+                    except OSError:
+                        pass
+                log_file = root / f"smoke-cli-attempt{attempt}.log"
+                cmd = [
+                    resolved_bin,
+                    *agy_model_args(model, "low"),
+                    "--no-server",
+                    "--log-file",
+                    str(log_file),
+                    "--settings",
+                    settings_payload,
+                    "--disable-slash-commands",
+                    "--output-format",
+                    "stream-json",
+                    "--print",
+                    "Reply with only OK",
                 ]
-                hook_fired = hook_seen_path.is_file()
-                stream_ok = bool(parsed.get("conversation_id") and parsed.get("assistant_text"))
-                if proc.returncode != 0 or not stream_ok or not hook_fired:
-                    p_status = "fail"
-                elif warnings:
-                    p_status = "warn"
-                else:
-                    p_status = "ok"
-                checks["print_stream_and_hook"] = {
-                    "status": p_status,
-                    "returncode": proc.returncode,
-                    "model": parsed.get("model", "unknown"),
-                    "conversation_id": parsed.get("conversation_id", ""),
-                    "stream_ok": stream_ok,
-                    "hook_fired": hook_fired,
-                    "warnings": warnings[:10],
-                }
-            except (OSError, subprocess.SubprocessError) as exc:
-                checks["print_stream_and_hook"] = {"status": "fail", "error": str(exc)}
-
-            if log_file.is_file():
+                print_timed_out = False
+                last_stdout = ""
+                last_stderr = ""
                 try:
-                    log_text = log_file.read_text(encoding="utf-8", errors="replace")
-                except OSError as exc:
-                    checks["cli_log_markers"] = {"status": "warn", "error": str(exc)}
-                else:
-                    exp_ok = AGY_EXPERIMENTS_REFRESHED_MARKER in log_text
-                    model_ok = AGY_MODEL_PROPAGATED_MARKER in log_text
-                    propagated_labels = AGY_MODEL_PROPAGATED_LABEL_RE.findall(log_text)
-                    propagated_model_label = propagated_labels[-1].strip() if propagated_labels else None
-                    model_mismatch = bool(
-                        model
-                        and propagated_model_label
-                        and not agy_model_matches_label(model, propagated_model_label)
+                    proc = runner(
+                        cmd,
+                        cwd=str(ws_dir),
+                        env=run_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_s,
+                        check=False,
                     )
-                    lines = log_text.splitlines()
-                    model_flag_failed = sum(1 for line in lines if AGY_MODEL_FLAG_FAILED_RE.search(line))
-                    experiments_failed = bool(AGY_EXPERIMENTS_FAILED_RE.search(log_text))
-                    model_permanently_failed = (not model_ok) and (model_flag_failed >= 2)
-                    log_errors = [
+                    last_stdout = proc.stdout or ""
+                    last_stderr = proc.stderr or ""
+                    parsed = parse_agy_stream_json(last_stdout.splitlines(), {})
+                    warnings = [
                         line.strip()
-                        for line in lines
-                        if _LOG_HARD_ERROR_RE.search(line)
-                        or (not model_ok and AGY_MODEL_ERROR_RE.search(line))
+                        for line in last_stderr.splitlines()
+                        if line.strip() and _STDERR_WARNING_RE.search(line)
                     ]
-                    transient_model_errors = [
-                        line.strip()
-                        for line in lines
-                        if model_ok and AGY_MODEL_ERROR_RE.search(line)
-                    ]
-                    network_timeouts = [
-                        line.strip()
-                        for line in lines
-                        if AGY_NETWORK_TIMEOUT_RE.search(line)
-                    ]
-                    eligibility_errors = [
-                        line.strip()
-                        for line in lines
-                        if AGY_ELIGIBILITY_ERROR_RE.search(line)
-                    ]
-                    if log_errors or model_mismatch or model_permanently_failed:
-                        log_status = "fail"
-                    elif (
-                        not exp_ok
-                        or not model_ok
-                        or transient_model_errors
-                        or network_timeouts
-                        or eligibility_errors
-                        or experiments_failed
-                    ):
-                        log_status = "warn"
+                    hook_fired = hook_seen_path.is_file()
+                    stream_ok = bool(parsed.get("conversation_id") and parsed.get("assistant_text"))
+                    if proc.returncode != 0 or not stream_ok or not hook_fired:
+                        p_status = "fail"
+                    elif warnings:
+                        p_status = "warn"
                     else:
-                        log_status = "ok"
-                    checks["cli_log_markers"] = {
-                        "status": log_status,
-                        "experiments_refreshed": exp_ok,
-                        "model_propagated": model_ok,
-                        "propagated_model_label": propagated_model_label,
-                        "model_mismatch": model_mismatch,
-                        "model_flag_failed": model_flag_failed,
-                        "experiments_failed": experiments_failed,
-                        "model_permanently_failed": model_permanently_failed,
-                        "log_errors": log_errors[:10],
-                        "transient_model_errors": transient_model_errors[:10],
-                        "network_timeouts": network_timeouts[:10],
-                        "eligibility_errors": eligibility_errors[:10],
+                        p_status = "ok"
+                    print_result = {
+                        "status": p_status,
+                        "returncode": proc.returncode,
+                        "model": parsed.get("model", "unknown"),
+                        "conversation_id": parsed.get("conversation_id", ""),
+                        "stream_ok": stream_ok,
+                        "hook_fired": hook_fired,
+                        "warnings": warnings[:10],
+                        "attempts": attempt,
                     }
-            else:
-                checks["cli_log_markers"] = {
-                    "status": "warn",
-                    "experiments_refreshed": False,
-                    "model_propagated": False,
-                    "error": "smoke --log-file was not created",
-                }
+                except subprocess.TimeoutExpired as exc:
+                    print_timed_out = True
+                    print_result = {"status": "fail", "error": str(exc), "attempts": attempt}
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print_result = {"status": "fail", "error": str(exc), "attempts": attempt}
+
+                has_hard_log_failure = False
+                model_perm_flag = False
+                net_induced_flag = False
+                if log_file.is_file():
+                    try:
+                        log_text = log_file.read_text(encoding="utf-8", errors="replace")
+                    except OSError as exc:
+                        log_result = {"status": "warn", "error": str(exc)}
+                    else:
+                        exp_ok = AGY_EXPERIMENTS_REFRESHED_MARKER in log_text
+                        model_ok = AGY_MODEL_PROPAGATED_MARKER in log_text
+                        propagated_labels = AGY_MODEL_PROPAGATED_LABEL_RE.findall(log_text)
+                        propagated_model_label = propagated_labels[-1].strip() if propagated_labels else None
+                        model_mismatch = bool(
+                            model
+                            and propagated_model_label
+                            and not agy_model_matches_label(model, propagated_model_label)
+                        )
+                        lines = log_text.splitlines()
+                        model_flag_failed = sum(1 for line in lines if AGY_MODEL_FLAG_FAILED_RE.search(line))
+                        experiments_failed = bool(AGY_EXPERIMENTS_FAILED_RE.search(log_text))
+                        model_permanently_failed = (not model_ok) and (model_flag_failed >= 2)
+                        hard_log_errors = [
+                            line.strip()
+                            for line in lines
+                            if _LOG_HARD_ERROR_RE.search(line)
+                        ]
+                        log_errors = [
+                            line.strip()
+                            for line in lines
+                            if _LOG_HARD_ERROR_RE.search(line)
+                            or (not model_ok and AGY_MODEL_ERROR_RE.search(line))
+                        ]
+                        transient_model_errors = [
+                            line.strip()
+                            for line in lines
+                            if model_ok and AGY_MODEL_ERROR_RE.search(line)
+                        ]
+                        network_timeouts = [
+                            line.strip()
+                            for line in lines
+                            if AGY_NETWORK_TIMEOUT_RE.search(line)
+                        ]
+                        eligibility_errors = [
+                            line.strip()
+                            for line in lines
+                            if AGY_ELIGIBILITY_ERROR_RE.search(line)
+                        ]
+                        network_induced = bool(
+                            (network_timeouts or eligibility_errors)
+                            and not hard_log_errors
+                            and not model_mismatch
+                        )
+                        model_perm_flag = model_permanently_failed
+                        net_induced_flag = network_induced
+                        has_hard_log_failure = bool(
+                            hard_log_errors
+                            or model_mismatch
+                            or (log_errors and not network_induced)
+                            or (model_permanently_failed and not network_induced)
+                        )
+                        if has_hard_log_failure:
+                            log_status = "fail"
+                        elif (
+                            not exp_ok
+                            or not model_ok
+                            or transient_model_errors
+                            or network_timeouts
+                            or eligibility_errors
+                            or experiments_failed
+                            or (model_permanently_failed and network_induced)
+                        ):
+                            log_status = "warn"
+                        else:
+                            log_status = "ok"
+                        log_result = {
+                            "status": log_status,
+                            "experiments_refreshed": exp_ok,
+                            "model_propagated": model_ok,
+                            "propagated_model_label": propagated_model_label,
+                            "model_mismatch": model_mismatch,
+                            "model_flag_failed": model_flag_failed,
+                            "experiments_failed": experiments_failed,
+                            "model_permanently_failed": model_permanently_failed,
+                            "network_induced": network_induced,
+                            "log_errors": log_errors[:10],
+                            "transient_model_errors": transient_model_errors[:10],
+                            "network_timeouts": network_timeouts[:10],
+                            "eligibility_errors": eligibility_errors[:10],
+                        }
+                else:
+                    log_result = {
+                        "status": "warn",
+                        "experiments_refreshed": False,
+                        "model_propagated": False,
+                        "error": "smoke --log-file was not created",
+                    }
+
+                should_retry = (
+                    attempt < _PRINT_SMOKE_MAX_ATTEMPTS
+                    and not has_hard_log_failure
+                    and (
+                        print_timed_out
+                        or (
+                            print_result.get("status") == "fail"
+                            and (_is_models_timeout_output(last_stdout, last_stderr) or net_induced_flag)
+                        )
+                        or (model_perm_flag and net_induced_flag)
+                    )
+                )
+                if not should_retry:
+                    break
+            checks["print_stream_and_hook"] = print_result
+            checks["cli_log_markers"] = log_result
 
     failed_checks = sorted(name for name, res in checks.items() if res.get("status") == "fail")
     warn_checks = sorted(name for name, res in checks.items() if res.get("status") == "warn")
@@ -1434,6 +1504,7 @@ class AgyWatcher:
                     rec_kind = (rec.error_kind or "startup_blocked").strip() or "startup_blocked"
                     grouped_errors.setdefault((rec_host, rec_ver, rec_kind), []).append(rec)
 
+                active_group_fps: set[str] = set()
                 for (err_host, err_ver, err_kind), recs in sorted(grouped_errors.items()):
                     issue_fp = f"agy-startup-error:{err_host}:{err_ver}:{err_kind}"
                     existing_item = self.ledger.get_agy_watch_item(issue_fp)
@@ -1446,6 +1517,7 @@ class AgyWatcher:
                         active_recs = [r for r in active_recs if r.created_at > existing_item.resolved_at]
                     if not active_recs:
                         continue
+                    active_group_fps.add(issue_fp)
                     host_state = self.ledger.get_agy_watch_item(f"agy-host-state:{err_host}")
                     prev_ver = ""
                     ver_changed_at: float | None = None
@@ -1458,13 +1530,103 @@ class AgyWatcher:
                         ver_changed_at is not None
                         and (now - ver_changed_at) <= cfg.startup_error_post_upgrade_window_s
                     )
-                    total_count = len(active_recs)
-                    unrecovered_count = sum(1 for r in active_recs if not r.recovered)
                     burst_threshold = (
                         cfg.startup_error_post_upgrade_burst_threshold
                         if version_changed_recently
                         else cfg.startup_error_burst_threshold
                     )
+                    actionable_recs = [r for r in active_recs if not _is_network_transient_startup_error(r)]
+                    network_recs = [r for r in active_recs if _is_network_transient_startup_error(r)]
+                    if not actionable_recs:
+                        net_total = len(network_recs)
+                        net_unrecovered = sum(1 for r in network_recs if not r.recovered)
+                        if (
+                            net_unrecovered < cfg.startup_error_unrecovered_threshold
+                            and net_total < burst_threshold
+                        ):
+                            continue
+                        summary_text = (
+                            f"agy {err_ver} {err_kind} on {err_host}: "
+                            f"{net_total} transient network error(s) ({net_unrecovered} unrecovered)"
+                            + (" [post-upgrade]" if version_changed_recently else "")
+                        )
+                        startup_error_alerts.append(
+                            {
+                                "fingerprint": issue_fp,
+                                "host": err_host,
+                                "version": err_ver,
+                                "error_kind": err_kind,
+                                "total_count": net_total,
+                                "unrecovered_count": net_unrecovered,
+                                "version_changed_recently": version_changed_recently,
+                                "bead_id": "",
+                                "auto_spawn": False,
+                                "network_transient": True,
+                                "summary": summary_text,
+                            }
+                        )
+                        if not dry_run and not (
+                            existing_item is not None
+                            and existing_item.status == "open"
+                            and existing_item.bead_id
+                        ):
+                            latest_err_at = max(r.created_at for r in network_recs)
+                            prev_latest_err_at = (
+                                float(existing_item.meta.get("latest_error_at") or 0.0)
+                                if existing_item is not None and isinstance(existing_item.meta, Mapping)
+                                else 0.0
+                            )
+                            should_emit_signal = bool(
+                                existing_item is None
+                                or existing_item.status != "warn"
+                                or latest_err_at > prev_latest_err_at
+                            )
+                            self.ledger.upsert_agy_watch_item(
+                                issue_fp,
+                                source_type="agy_startup_error",
+                                host=err_host,
+                                version=err_ver,
+                                status="warn",
+                                bead_id="",
+                                repo_root=str(dotfiles_repo),
+                                title=f"Transient network agy {err_ver} {err_kind} on {err_host}",
+                                summary=summary_text,
+                                now=now,
+                                clear_bead_id=bool(existing_item is not None and existing_item.status == "resolved"),
+                                meta={
+                                    "error_kind": err_kind,
+                                    "total_count": net_total,
+                                    "unrecovered_count": net_unrecovered,
+                                    "network_transient": True,
+                                    "previous_version": prev_ver,
+                                    "version_changed_recently": version_changed_recently,
+                                    "auto_spawn": False,
+                                    "latest_error_at": latest_err_at,
+                                    "sample_lanes": sorted({r.lane_id for r in network_recs if r.lane_id})[:10],
+                                },
+                            )
+                            if should_emit_signal:
+                                self.ledger.record_event(
+                                    "agy_watch_signal",
+                                    {
+                                        "fingerprint": issue_fp,
+                                        "source_type": "agy_startup_error",
+                                        "host": err_host,
+                                        "version": err_ver,
+                                        "error_kind": err_kind,
+                                        "total_count": net_total,
+                                        "unrecovered_count": net_unrecovered,
+                                        "version_changed_recently": version_changed_recently,
+                                        "network_transient": True,
+                                        "status": "warn",
+                                        "bead_id": "",
+                                        "auto_spawn": False,
+                                    },
+                                )
+                        continue
+
+                    total_count = len(actionable_recs)
+                    unrecovered_count = sum(1 for r in actionable_recs if not r.recovered)
                     if (
                         unrecovered_count < cfg.startup_error_unrecovered_threshold
                         and total_count < burst_threshold
@@ -1478,7 +1640,7 @@ class AgyWatcher:
                         previous_version=prev_ver,
                         version_changed_recently=version_changed_recently,
                         error_kind=err_kind,
-                        records=active_recs,
+                        records=actionable_recs,
                         auto_spawn=auto_spawn,
                     )
                     open_match = self._find_open_bead(
@@ -1545,7 +1707,7 @@ class AgyWatcher:
                         }
                     )
                     if not dry_run:
-                        latest_err_at = max(r.created_at for r in active_recs)
+                        latest_err_at = max(r.created_at for r in actionable_recs)
                         prev_latest_err_at = (
                             float(existing_item.meta.get("latest_error_at") or 0.0)
                             if existing_item is not None and isinstance(existing_item.meta, Mapping)
@@ -1580,7 +1742,7 @@ class AgyWatcher:
                                 "version_changed_recently": version_changed_recently,
                                 "auto_spawn": auto_spawn,
                                 "latest_error_at": latest_err_at,
-                                "sample_lanes": sorted({r.lane_id for r in active_recs if r.lane_id})[:10],
+                                "sample_lanes": sorted({r.lane_id for r in actionable_recs if r.lane_id})[:10],
                             },
                         )
                         if should_emit_signal:
@@ -1599,6 +1761,15 @@ class AgyWatcher:
                                     "bead_id": bead_id,
                                     "auto_spawn": auto_spawn,
                                 },
+                            )
+
+                if not dry_run:
+                    for warn_se in self.ledger.list_agy_watch_items(status="warn", source_type="agy_startup_error"):
+                        if warn_se.fingerprint not in active_group_fps:
+                            self.ledger.mark_agy_watch_resolved(
+                                warn_se.fingerprint,
+                                now=now,
+                                meta_update={"resolved_by": "window_cleared"},
                             )
 
         upstream_info: dict[str, Any] | None = None

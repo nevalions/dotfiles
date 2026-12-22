@@ -2392,6 +2392,70 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
             self.assertEqual(st_perm["eligibility_errors"], 1)
             self.assertEqual(st_perm["network_timeouts"], 0)
 
+    def test_agy_bootstrap_network_induced_flag_and_excerpt_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_net = Path(td) / "cli-net-storm.log"
+            play_spam = "\n".join(
+                f'E1222 17:40:{i:02d}.180376 82 client.go:154] Post "https://play.googleapis.com/log": net/http: TLS handshake timeout'
+                for i in range(40)
+            )
+            log_net.write_text(
+                "W1222 17:38:01.000 759 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                "W1222 17:38:02.000 938 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                'W1222 17:38:03.000 1302 cache.go:303] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": net/http: TLS handshake timeout\n'
+                f"{play_spam}\n",
+                encoding="utf-8",
+            )
+            st_net = herdr_backends._agy_log_bootstrap_status(
+                log_net,
+                require_model=True,
+                expected_model="gemini-helium-high",
+            )
+            self.assertFalse(st_net["ready"])
+            self.assertTrue(st_net["model_permanently_failed"])
+            self.assertTrue(st_net["model_flag_network_induced"])
+            self.assertGreater(st_net["network_timeouts"], 0)
+            self.assertLessEqual(len(st_net["excerpt"]), 500)
+            self.assertIn("Failed to resolve model flag", st_net["excerpt"])
+            self.assertIn("loadCodeAssist", st_net["excerpt"])
+            self.assertNotIn("play.googleapis.com/log", st_net["excerpt"])
+
+            log_clean_perm = Path(td) / "cli-clean-perm.log"
+            log_clean_perm.write_text(
+                "W1222 17:38:01.000 759 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                "W1222 17:38:02.000 938 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n",
+                encoding="utf-8",
+            )
+            st_clean_perm = herdr_backends._agy_log_bootstrap_status(log_clean_perm, require_model=True)
+            self.assertTrue(st_clean_perm["model_permanently_failed"])
+            self.assertFalse(st_clean_perm["model_flag_network_induced"])
+
+            log_ok = Path(td) / "cli-ok-with-tls.log"
+            log_ok.write_text(
+                'I1222 17:38:01.000 1 model_config_manager.go:410] Propagating selected model override to backend: label="Gemini Helium (High)"\n'
+                "I1222 17:38:02.000 1 experiment_manager.go:118] Experiments refreshed after login\n"
+                "W1222 17:38:03.000 759 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                "W1222 17:38:04.000 938 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: unknown\n"
+                'W1222 17:38:05.000 82 client.go:154] Post "https://play.googleapis.com/log": net/http: TLS handshake timeout\n',
+                encoding="utf-8",
+            )
+            st_ok = herdr_backends._agy_log_bootstrap_status(log_ok, require_model=True)
+            self.assertFalse(st_ok["model_permanently_failed"])
+            self.assertFalse(st_ok["model_flag_network_induced"])
+            self.assertIn("play.googleapis.com/log", st_ok["excerpt"])
+
+            log_play_only = Path(td) / "cli-play-only.log"
+            log_play_only.write_text(
+                'E1222 17:40:13.180376 82 client.go:154] Post "https://play.googleapis.com/log": net/http: TLS handshake timeout\n',
+                encoding="utf-8",
+            )
+            st_play = herdr_backends._agy_log_bootstrap_status(log_play_only, require_model=True)
+            self.assertIn("play.googleapis.com/log", st_play["excerpt"])
+
+            base_st = herdr_backends.HerdrBackend.agy_bootstrap_status(object(), "p1")
+            self.assertEqual(base_st["eligibility_errors"], 0)
+            self.assertFalse(base_st["model_flag_network_induced"])
+
 
 if __name__ == "__main__":
     unittest.main()

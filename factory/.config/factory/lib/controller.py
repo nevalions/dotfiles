@@ -124,7 +124,11 @@ STARTUP_AUTO_MODE_MAX_RESTARTS = 2
 STARTUP_MODEL_FAILURE_GRACE_SECONDS = 5.0
 STARTUP_BOOTSTRAP_RESTART_GRACE_SECONDS = 35.0
 STARTUP_BOOTSTRAP_MAX_RESTARTS = 2
+STARTUP_NETWORK_MAX_RESTARTS = 3
 STARTUP_BOOTSTRAP_RESTART_COOLDOWN_SECONDS = 15.0
+PREPROMPT_BOOTSTRAP_RETRY_DELAY_SECONDS = 5.0
+RESUME_BOOTSTRAP_MAX_ROTATIONS = 2
+RESUME_BOOTSTRAP_RETRY_DELAY_SECONDS = 5.0
 AGY_PANE_STAGGER_SECONDS = 1.5
 AGY_ELIGIBILITY_MAX_ATTEMPTS = 3
 AGY_ELIGIBILITY_COOLDOWN_SECONDS = 15.0
@@ -3223,6 +3227,10 @@ class FactoryController:
         if st.get("model_mismatch"):
             return "model_mismatch"
         if st.get("model_permanently_failed"):
+            if st.get("network_timeouts"):
+                return "network_timeout"
+            if st.get("eligibility_errors"):
+                return "eligibility_network_error"
             return "model_permanently_failed"
         if st.get("auto_mode") == "missing":
             return "auto_mode_missing"
@@ -5621,46 +5629,84 @@ class FactoryController:
                     exp_model = self._expected_pane_model(lane, role_key)
                     st = self._pane_agy_bootstrap_status(pid, expected_model=exp_model)
                     if st.get("log_readable") and not st.get("ready"):
-                        lane, rotated_ok = self._rotate_pane(
-                            lane,
-                            role_key,
-                            allow_bootstrap_incomplete=True,
+                        max_rotations = self._env_int(
+                            "FACTORY_RESUME_BOOTSTRAP_MAX_ROTATIONS",
+                            RESUME_BOOTSTRAP_MAX_ROTATIONS,
+                            minimum=1,
                         )
-                        new_pid = (
-                            lane.build_pane
-                            if role_key == "build"
-                            else (lane.brain_pane if role_key == "brain" else lane.orch_pane)
+                        retry_delay_s = self._env_float(
+                            "FACTORY_RESUME_BOOTSTRAP_RETRY_DELAY_SECONDS",
+                            RESUME_BOOTSTRAP_RETRY_DELAY_SECONDS,
+                            minimum=0.0,
                         )
-                        self.ledger.record_event(
-                            "resume_unhealthy_pane_rotated",
-                            {
-                                "role": role_key,
-                                "old_pane": pid,
-                                "new_pane": new_pid,
-                                "rotated_ok": rotated_ok,
-                                "expected_model": exp_model,
-                                "propagated_model_label": st.get("propagated_model_label"),
-                                "model_mismatch": bool(st.get("model_mismatch")),
-                                "model_permanently_failed": bool(st.get("model_permanently_failed")),
-                                "auto_mode": st.get("auto_mode"),
-                            },
-                            lane_id=lane.lane_id,
-                        )
-                        if not rotated_ok or (
-                            new_pid and not self._is_pane_agy_bootstrap_ready(new_pid, expected_model=exp_model)
-                        ):
+                        cur_pid = pid
+                        cur_st = st
+                        last_unhealthy_st = st
+                        new_pid: str | None = None
+                        new_ready = False
+                        rotated_ok = False
+                        attempts = 0
+                        for attempt_idx in range(max_rotations):
+                            if attempt_idx > 0 and retry_delay_s > 0.0:
+                                time.sleep(retry_delay_s)
+                            attempts += 1
+                            lane, rotated_ok = self._rotate_pane(
+                                lane,
+                                role_key,
+                                allow_bootstrap_incomplete=True,
+                            )
+                            new_pid = (
+                                lane.build_pane
+                                if role_key == "build"
+                                else (lane.brain_pane if role_key == "brain" else lane.orch_pane)
+                            )
+                            self.ledger.record_event(
+                                "resume_unhealthy_pane_rotated",
+                                {
+                                    "role": role_key,
+                                    "old_pane": cur_pid,
+                                    "new_pane": new_pid,
+                                    "attempt": attempts,
+                                    "rotated_ok": rotated_ok,
+                                    "expected_model": exp_model,
+                                    "propagated_model_label": cur_st.get("propagated_model_label"),
+                                    "model_mismatch": bool(cur_st.get("model_mismatch")),
+                                    "model_permanently_failed": bool(cur_st.get("model_permanently_failed")),
+                                    "auto_mode": cur_st.get("auto_mode"),
+                                },
+                                lane_id=lane.lane_id,
+                            )
+                            if not rotated_ok:
+                                new_ready = False
+                                break
+                            if not new_pid:
+                                new_ready = True
+                                break
+                            new_st = self._pane_agy_bootstrap_status(new_pid, expected_model=exp_model)
+                            new_ready = bool(new_st.get("ready")) and self._is_pane_agy_bootstrap_ready(
+                                new_pid, expected_model=exp_model
+                            )
+                            if new_ready:
+                                break
+                            if not new_st.get("ready"):
+                                cur_st = new_st
+                                last_unhealthy_st = new_st
+                                cur_pid = new_pid
+                            if not (
+                                new_st.get("model_permanently_failed") or new_st.get("model_mismatch")
+                            ):
+                                break
+                        if not new_ready:
                             bootstrap_pending_names.append(_agent_name(role_key, lane.lane_id))
                         self._record_agy_startup_error(
                             lane,
                             role=role_key,
                             pane_id=pid,
-                            error_kind=self._classify_bootstrap_error_kind(st),
-                            status_dict=st,
+                            error_kind=self._classify_bootstrap_error_kind(last_unhealthy_st),
+                            status_dict=last_unhealthy_st,
                             expected_model=exp_model,
-                            recovered=bool(
-                                rotated_ok
-                                and (not new_pid or self._is_pane_agy_bootstrap_ready(new_pid, expected_model=exp_model))
-                            ),
+                            recovered=bool(new_ready),
+                            attempts=attempts,
                             meta={"source": "resume", "new_pane": new_pid or ""},
                         )
                 if bootstrap_pending_names and lane.stage == "plan" and not (wt_path / FACTORY_DIR_NAME / "plan.md").exists():
@@ -9609,7 +9655,9 @@ class FactoryController:
             "model_flag_failed": 0,
             "experiments_failed": False,
             "model_permanently_failed": False,
+            "model_flag_network_induced": False,
             "network_timeouts": 0,
+            "eligibility_errors": 0,
             "log_readable": False,
         }
         if not pane_id or self.dry_run:
@@ -9684,49 +9732,79 @@ class FactoryController:
         used = int(rot_map.get(rot_key) or 0)
         if used >= max_rotations:
             return lane, False
-        rotated_lane, ok = self._rotate_pane(lane, role, allow_bootstrap_incomplete=True)
-        rot_map[rot_key] = used + 1
-        meta = dict(rotated_lane.pipeline_meta or {})
-        meta["preprompt_bootstrap_rotations"] = rot_map
-        rotated_lane = self.ledger.update_lane(rotated_lane.lane_id, pipeline_meta=meta)
-        new_pane = (
-            rotated_lane.build_pane
-            if role == "build"
-            else (rotated_lane.brain_pane if role == "brain" else rotated_lane.orch_pane)
+        retry_delay_s = self._env_float(
+            "FACTORY_PREPROMPT_BOOTSTRAP_RETRY_DELAY_SECONDS",
+            PREPROMPT_BOOTSTRAP_RETRY_DELAY_SECONDS,
+            minimum=0.0,
         )
-        self.ledger.record_event(
-            "pane_bootstrap_preprompt_rotate",
-            {
-                "role": role,
-                "stage": lane.stage,
-                "old_pane": pane_id,
-                "new_pane": new_pane,
-                "attempt": used + 1,
-                "rotated_ok": ok,
-                "expected_model": expected_model,
-                "propagated_model_label": st.get("propagated_model_label"),
-                "model_mismatch": bool(st.get("model_mismatch")),
-                "model_permanently_failed": bool(st.get("model_permanently_failed")),
-                "model_propagated": bool(st.get("model_propagated")),
-                "experiments_refreshed": bool(st.get("experiments_refreshed")),
-                "auto_mode": st.get("auto_mode"),
-            },
-            lane_id=lane.lane_id,
-        )
-        if statuses is not None and new_pane and ok:
-            statuses[new_pane] = "idle"
-        new_ready = ok and (
-            not new_pane or self._is_pane_agy_bootstrap_ready(new_pane, expected_model=expected_model)
-        )
+        rotated_lane = lane
+        cur_pane = pane_id
+        cur_st = st
+        last_unhealthy_st = st
+        new_pane: str | None = None
+        new_ready = False
+        attempts_in_call = 0
+        while used < max_rotations:
+            if attempts_in_call > 0 and retry_delay_s > 0.0:
+                time.sleep(retry_delay_s)
+            rotated_lane, ok = self._rotate_pane(rotated_lane, role, allow_bootstrap_incomplete=True)
+            used += 1
+            attempts_in_call += 1
+            rot_map[rot_key] = used
+            meta = dict(rotated_lane.pipeline_meta or {})
+            meta["preprompt_bootstrap_rotations"] = rot_map
+            rotated_lane = self.ledger.update_lane(rotated_lane.lane_id, pipeline_meta=meta)
+            new_pane = (
+                rotated_lane.build_pane
+                if role == "build"
+                else (rotated_lane.brain_pane if role == "brain" else rotated_lane.orch_pane)
+            )
+            self.ledger.record_event(
+                "pane_bootstrap_preprompt_rotate",
+                {
+                    "role": role,
+                    "stage": lane.stage,
+                    "old_pane": cur_pane,
+                    "new_pane": new_pane,
+                    "attempt": used,
+                    "rotated_ok": ok,
+                    "expected_model": expected_model,
+                    "propagated_model_label": cur_st.get("propagated_model_label"),
+                    "model_mismatch": bool(cur_st.get("model_mismatch")),
+                    "model_permanently_failed": bool(cur_st.get("model_permanently_failed")),
+                    "model_propagated": bool(cur_st.get("model_propagated")),
+                    "experiments_refreshed": bool(cur_st.get("experiments_refreshed")),
+                    "auto_mode": cur_st.get("auto_mode"),
+                },
+                lane_id=lane.lane_id,
+            )
+            if statuses is not None and new_pane and ok:
+                statuses[new_pane] = "idle"
+            if not ok:
+                new_ready = False
+                break
+            if not new_pane:
+                new_ready = True
+                break
+            new_st = self._pane_agy_bootstrap_status(new_pane, expected_model=expected_model)
+            new_ready = bool(new_st.get("ready")) and self._is_pane_agy_bootstrap_ready(
+                new_pane, expected_model=expected_model
+            )
+            if new_ready:
+                break
+            if not new_st.get("ready"):
+                cur_st = new_st
+                last_unhealthy_st = new_st
+                cur_pane = new_pane
         self._record_agy_startup_error(
             rotated_lane,
             role=role,
             pane_id=pane_id,
-            error_kind=self._classify_bootstrap_error_kind(st),
-            status_dict=st,
+            error_kind=self._classify_bootstrap_error_kind(last_unhealthy_st),
+            status_dict=last_unhealthy_st,
             expected_model=expected_model,
             recovered=bool(new_ready),
-            attempts=used + 1,
+            attempts=used,
             meta={"source": "preprompt_rotate", "new_pane": new_pane or ""},
         )
         return rotated_lane, new_ready
@@ -9907,22 +9985,14 @@ class FactoryController:
             return updated
 
         self._startup_auto_mode_missing_since.pop(key, None)
-        if is_model_mismatch:
-            reason_code = "model_mismatch"
-            grace_s = self._env_float(
-                "FACTORY_AGY_MODEL_FAILURE_GRACE_SECONDS",
-                STARTUP_MODEL_FAILURE_GRACE_SECONDS,
-                minimum=0.0,
-            )
-        elif is_model_perm_failed:
-            reason_code = "model_permanently_failed"
+        reason_code = self._classify_bootstrap_error_kind(st, default="bootstrap_stalled")
+        if is_model_mismatch or is_model_perm_failed:
             grace_s = self._env_float(
                 "FACTORY_AGY_MODEL_FAILURE_GRACE_SECONDS",
                 STARTUP_MODEL_FAILURE_GRACE_SECONDS,
                 minimum=0.0,
             )
         else:
-            reason_code = "bootstrap_stalled"
             grace_s = self._env_float(
                 "FACTORY_AGY_BOOTSTRAP_RESTART_GRACE_SECONDS",
                 STARTUP_BOOTSTRAP_RESTART_GRACE_SECONDS,
@@ -9931,22 +10001,35 @@ class FactoryController:
         first_seen = self._startup_bootstrap_unhealthy_since.setdefault(key, time.monotonic())
         if (time.monotonic() - first_seen) < grace_s:
             return None
+        is_network_reason = reason_code in ("network_timeout", "eligibility_network_error")
         cooldown_s = self._env_float(
             "FACTORY_STARTUP_BOOTSTRAP_RESTART_COOLDOWN_SECONDS",
             STARTUP_BOOTSTRAP_RESTART_COOLDOWN_SECONDS,
             minimum=0.0,
         )
         restarts = int(meta.get("startup_bootstrap_restarts") or 0)
+        effective_cooldown_s = cooldown_s * max(1, restarts) if is_network_reason else cooldown_s
         last_at = meta.get("startup_bootstrap_last_at")
-        if restarts > 0 and isinstance(last_at, (int, float)) and (time.time() - float(last_at)) < cooldown_s:
+        if (
+            restarts > 0
+            and isinstance(last_at, (int, float))
+            and (time.time() - float(last_at)) < effective_cooldown_s
+        ):
             return None
         self._startup_bootstrap_unhealthy_since.pop(key, None)
         target_name = _agent_name(role, lane.lane_id)
-        max_restarts = self._env_int(
-            "FACTORY_STARTUP_BOOTSTRAP_MAX_RESTARTS",
-            STARTUP_BOOTSTRAP_MAX_RESTARTS,
-            minimum=1,
-        )
+        if is_network_reason and not os.environ.get("FACTORY_STARTUP_BOOTSTRAP_MAX_RESTARTS", "").strip():
+            max_restarts = self._env_int(
+                "FACTORY_STARTUP_NETWORK_MAX_RESTARTS",
+                STARTUP_NETWORK_MAX_RESTARTS,
+                minimum=1,
+            )
+        else:
+            max_restarts = self._env_int(
+                "FACTORY_STARTUP_BOOTSTRAP_MAX_RESTARTS",
+                STARTUP_BOOTSTRAP_MAX_RESTARTS,
+                minimum=1,
+            )
         if restarts >= max_restarts:
             detail_bits = [f"reason={reason_code}", f"expected={expected_model}"]
             if st.get("propagated_model_label"):
@@ -9979,6 +10062,7 @@ class FactoryController:
                     "propagated_model_label": st.get("propagated_model_label"),
                     "model_flag_failed": int(st.get("model_flag_failed") or 0),
                     "network_timeouts": int(st.get("network_timeouts") or 0),
+                    "ccpa_fallback": bool(st.get("ccpa_fallback")),
                     "restarts": restarts,
                 },
                 lane_id=lane.lane_id,
@@ -10080,6 +10164,7 @@ class FactoryController:
                 "propagated_model_label": st.get("propagated_model_label"),
                 "model_flag_failed": int(st.get("model_flag_failed") or 0),
                 "network_timeouts": int(st.get("network_timeouts") or 0),
+                "ccpa_fallback": bool(st.get("ccpa_fallback")),
                 "attempt": restarts + 1,
             },
             lane_id=lane.lane_id,
