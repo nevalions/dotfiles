@@ -35,6 +35,7 @@ from lib.dashboard import (
 from lib.flash_bumps import try_flash_pin_bump_fast_path
 from lib import git_freshness as gf_mod
 from lib.git_freshness import (
+    auto_pull_repo,
     discover_freshness_repos,
     ephemeral_origin_worktree,
     probe_local_repo_freshness,
@@ -318,30 +319,113 @@ class TestSpawnAndFreshnessAlerts(unittest.TestCase):
             sources = {a.source for a in all_lane_alerts}
             self.assertEqual(sources, {"git_freshness_fallback", "blocked"})
 
-    def test_sync_git_freshness_alerts_open_dedupe_resolve_and_dashboard_attention(self) -> None:
+    def test_sync_git_freshness_auto_pulls_clean_and_alerts_only_on_breaking(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gf-alerts-") as td:
             base = Path(td)
             df_origin, df_repo = _init_repo_with_origin(base, name="dotfiles")
             wk_origin, wk_repo = _init_repo_with_origin(base, name="linroot-wiki-code")
             app_origin, app_repo = _init_repo_with_origin(base, name="app-one")
-            _advance_origin(base, df_origin, filename="d.txt", peer_name="p-df")
-            _advance_origin(base, wk_origin, filename="w.txt", peer_name="p-wk")
-            _advance_origin(base, app_origin, filename="a.txt", peer_name="p-app")
+            df_up = _advance_origin(base, df_origin, filename="d.txt", peer_name="p-df")
+            wk_up = _advance_origin(base, wk_origin, filename="w.txt", peer_name="p-wk")
+            app_up = _advance_origin(base, app_origin, filename="a.txt", peer_name="p-app")
+
+            # Non-overlapping dirty files (e.g. .beads metadata) must not block safe FF auto-pull.
+            (app_repo / ".beads").mkdir(parents=True, exist_ok=True)
+            (app_repo / ".beads" / "config.yaml").write_text("local-beads\n", encoding="utf-8")
 
             ctl, ledger = self._make_controller(base / "state.db")
+            # Seed stale legacy alerts to verify auto-pull resolves them automatically.
+            ledger.open_alert(
+                "stale repos",
+                body="legacy",
+                source="git_freshness",
+                dedupe_key="hq:git_freshness:repos",
+            )
+            stow_calls: list[Path] = []
             repos_arg = [("dotfiles", df_repo), ("wiki", wk_repo), ("app-one", app_repo)]
-            res1 = ctl.sync_git_freshness_alerts(fetch=True, repos=repos_arg)
-            self.assertEqual(res1["alerts_opened"], 3)
+            res1 = ctl.sync_git_freshness_alerts(
+                fetch=True,
+                repos=repos_arg,
+                dotfiles_sync_fn=lambda p: (stow_calls.append(p) or {"ok": True, "conflicts": []}),
+            )
+            self.assertTrue(res1["auto_pull_enabled"])
+            self.assertEqual(res1["pulled_count"], 3)
+            self.assertEqual(res1["breaking_count"], 0)
+            self.assertEqual(res1["behind_count"], 0)
+            self.assertEqual(res1["alerts_opened"], 0)
+            self.assertEqual(res1["alerts_resolved"], 1)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+            self.assertEqual(_git(df_repo, "rev-parse", "HEAD"), df_up)
+            self.assertEqual(_git(wk_repo, "rev-parse", "HEAD"), wk_up)
+            self.assertEqual(_git(app_repo, "rev-parse", "HEAD"), app_up)
+            self.assertEqual((app_repo / ".beads" / "config.yaml").read_text(encoding="utf-8"), "local-beads\n")
+            self.assertEqual(len(stow_calls), 1)
+            auto_events = [e for e in ledger.list_events() if e.kind == "git_freshness_auto_pulled"]
+            self.assertEqual(len(auto_events), 1)
+            self.assertEqual(auto_events[0].payload["count"], 3)
+
+            # Now introduce breaking conditions on all 3 buckets:
+            # 1) dotfiles: clean pull succeeds, but post-pull stow reports a conflict
+            _advance_origin(base, df_origin, filename="d2.txt", peer_name="p-df")
+            # 2) wiki: diverged local commit vs upstream
+            (wk_repo / "local-wiki.md").write_text("local\n", encoding="utf-8")
+            _git(wk_repo, "add", "local-wiki.md")
+            _git(wk_repo, "commit", "-m", "local wiki diverge")
+            _advance_origin(base, wk_origin, filename="w2.txt", peer_name="p-wk")
+            # 3) app-one: dirty tracked file overlapping incoming commit
+            (app_repo / "app.py").write_text("local conflict edit\n", encoding="utf-8")
+            _advance_origin(base, app_origin, filename="app.py", content="upstream edit\n", peer_name="p-app")
+
+            res2 = ctl.sync_git_freshness_alerts(
+                fetch=True,
+                repos=repos_arg,
+                dotfiles_sync_fn=lambda _p: {
+                    "ok": False,
+                    "conflicts": [{"package": "agy", "error": "existing target ~/.gemini/x"}],
+                },
+            )
+            self.assertEqual(res2["breaking_count"], 3)
+            self.assertEqual(res2["alerts_opened"], 3)
             open_alerts = ledger.list_alerts(open_only=True)
             keys = {a.dedupe_key for a in open_alerts}
             self.assertEqual(keys, {"hq:git_freshness:dotfiles", "hq:git_freshness:wiki", "hq:git_freshness:repos"})
             df_alert = next(a for a in open_alerts if a.dedupe_key == "hq:git_freshness:dotfiles")
+            wk_alert = next(a for a in open_alerts if a.dedupe_key == "hq:git_freshness:wiki")
+            ap_alert = next(a for a in open_alerts if a.dedupe_key == "hq:git_freshness:repos")
+            self.assertIn("stow_conflict", df_alert.title)
             self.assertIn("sync-dotfiles", df_alert.body or "")
+            self.assertIn("diverged", wk_alert.title)
+            self.assertIn("factory-ctl wiki sync", wk_alert.body or "")
+            self.assertIn("dirty_conflict", ap_alert.body or "")
+            self.assertEqual((app_repo / "app.py").read_text(encoding="utf-8"), "local conflict edit\n")
 
-            res2 = ctl.sync_git_freshness_alerts(fetch=False, repos=repos_arg)
-            self.assertEqual(res2["alerts_opened"], 0)
+            # Re-running while stow conflict is STILL unresolved must keep dotfiles alert open
+            # even though HEAD is already up-to-date, and must dedupe (0 newly opened).
+            res_still_conflicted = ctl.sync_git_freshness_alerts(
+                fetch=False,
+                repos=repos_arg,
+                dotfiles_sync_fn=lambda _p: {
+                    "ok": False,
+                    "conflicts": [{"package": "agy", "error": "still conflicting"}],
+                },
+            )
+            self.assertEqual(res_still_conflicted["alerts_opened"], 0)
+            self.assertEqual(res_still_conflicted["alerts_resolved"], 0)
             self.assertEqual(len(ledger.list_alerts(open_only=True)), 3)
 
+            # Once the stow conflict is fixed, re-running resolves dotfiles alert via re-checked post_pull_fn.
+            recheck_calls: list[Path] = []
+            res_dedupe = ctl.sync_git_freshness_alerts(
+                fetch=False,
+                repos=repos_arg,
+                dotfiles_sync_fn=lambda p: (recheck_calls.append(p) or {"ok": True, "conflicts": []}),
+            )
+            self.assertEqual(len(recheck_calls), 1)
+            self.assertEqual(res_dedupe["alerts_opened"], 0)
+            self.assertEqual(res_dedupe["alerts_resolved"], 1)
+            self.assertEqual(len(ledger.list_alerts(open_only=True)), 2)
+
+            # Dashboard attention: open alerts take precedence over synthesized item.
             att = collect_attention(
                 lanes=[],
                 releases=[],
@@ -351,6 +435,25 @@ class TestSpawnAndFreshnessAlerts(unittest.TestCase):
             )
             self.assertTrue(all(a.severity == "warn" for a in att))
             self.assertFalse(any(a.kind == "git_freshness" for a in att))
+
+            # Without open alerts, breaking/diverged/offline freshness synthesizes a warn item,
+            # while plain non-diverged behind-only freshness does NOT nag in Dash.
+            plain_behind_summary = {
+                "behind_count": 2,
+                "diverged_count": 0,
+                "error_count": 0,
+                "offline_count": 0,
+                "breaking_count": 0,
+                "stale_repos": [{"repo_name": "clean-app", "behind_count": 2, "ahead_count": 0}],
+                "diverged_repos": [],
+                "error_repos": [],
+                "offline_repos": [],
+                "breaking_repos": [],
+            }
+            self.assertEqual(
+                collect_attention(lanes=[], releases=[], progress={}, alerts=[], git_freshness=plain_behind_summary),
+                [],
+            )
 
             att_no_alert = collect_attention(
                 lanes=[],
@@ -362,7 +465,7 @@ class TestSpawnAndFreshnessAlerts(unittest.TestCase):
             synth = [a for a in att_no_alert if a.kind == "git_freshness"]
             self.assertEqual(len(synth), 1)
             self.assertEqual(synth[0].severity, "warn")
-            detail_lines = _attention_detail_lines(synth[0], 80, git_freshness=res2)
+            detail_lines = _attention_detail_lines(synth[0], 100, git_freshness=res2)
             self.assertTrue(any("dotfiles" in "".join(s for s, _ in ln) for ln in detail_lines))
 
             frame = render_dashboard(
@@ -379,17 +482,17 @@ class TestSpawnAndFreshnessAlerts(unittest.TestCase):
                 expanded_attention=frozenset({attention_key(synth[0])}),
             )
             rendered_dash = "\n".join("".join(seg for seg, _ in ln) for ln in frame.lines)
-            self.assertIn("explicit update only", rendered_dash)
+            self.assertIn("auto-pull blocked", rendered_dash)
             self.assertIn("factory-ctl wiki sync", rendered_dash)
-            self.assertIn("app-one: behind 1", rendered_dash)
+            self.assertIn("app-one", rendered_dash)
 
             dedupe_summary = {
                 "behind_count": 1,
+                "diverged_count": 1,
                 "offline_count": 1,
-                "dotfiles": None,
-                "wiki": None,
-                "stale_repos": [{"repo_name": "dual-repo", "behind_count": 3}],
-                "offline_repos": [{"repo_name": "dual-repo", "fetch_error": "timeout"}],
+                "stale_repos": [{"repo_name": "dual-repo", "behind_count": 3, "ahead_count": 1}],
+                "diverged_repos": [{"repo_name": "dual-repo", "behind_count": 3, "ahead_count": 1}],
+                "offline_repos": [{"repo_name": "dual-repo", "fetch_error": "timeout", "behind_count": 3}],
             }
             dedupe_att = collect_attention(
                 lanes=[],
@@ -413,20 +516,102 @@ class TestSpawnAndFreshnessAlerts(unittest.TestCase):
                 stats_report=None,
                 git_freshness=res2,
             )
-            self.assertEqual(snap["git_freshness"]["behind_count"], 3)
+            self.assertEqual(snap["git_freshness"]["breaking_count"], 3)
 
             collected = collect_hq_snapshot(
                 beads_fn=lambda: {},
                 ledger=ledger,
                 git_freshness_fn=lambda: res2,
             )
-            self.assertEqual(collected["git_freshness"]["behind_count"], 3)
+            self.assertEqual(collected["git_freshness"]["breaking_count"], 3)
 
-            for r in (df_repo, wk_repo, app_repo):
-                _git(r, "pull", "--ff-only", "origin", "main")
+            # Fix the conflicts and verify auto-pull clears the remaining alerts.
+            _git(wk_repo, "reset", "--hard", "origin/main")
+            _git(app_repo, "checkout", "--", "app.py")
             res3 = ctl.sync_git_freshness_alerts(fetch=True, repos=repos_arg)
-            self.assertEqual(res3["alerts_resolved"], 3)
+            self.assertEqual(res3["breaking_count"], 0)
+            self.assertEqual(res3["alerts_resolved"], 2)
             self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+    def test_auto_pull_edge_cases_staged_in_progress_feature_branch_wiki_lock_offline_streak_and_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-edges-") as td:
+            base = Path(td)
+            ctl, ledger = self._make_controller(base / "state.db")
+
+            # 1) Feature branch checked out: fast-forwards local main ref without touching working tree.
+            fb_origin, fb_repo = _init_repo_with_origin(base, name="feat-app")
+            _git(fb_repo, "checkout", "-b", "feat/work")
+            (fb_repo / "wip.txt").write_text("wip\n", encoding="utf-8")
+            fb_up = _advance_origin(base, fb_origin, filename="upstream.txt", content="v2\n", peer_name="p-fb")
+            fb_entry = probe_repo_freshness(fb_repo, fetch=True, repo_name="feat-app")
+            fb_res = auto_pull_repo(fb_entry)
+            self.assertEqual(fb_res.action, "pulled")
+            self.assertFalse(fb_res.breaking)
+            self.assertEqual(_git(fb_repo, "rev-parse", "refs/heads/main"), fb_up)
+            self.assertEqual(_git(fb_repo, "branch", "--show-current"), "feat/work")
+            self.assertEqual((fb_repo / "wip.txt").read_text(encoding="utf-8"), "wip\n")
+
+            # 2) Staged changes block auto-pull as breaking.
+            st_origin, st_repo = _init_repo_with_origin(base, name="staged-app")
+            _advance_origin(base, st_origin, filename="u.txt", content="u\n", peer_name="p-st")
+            (st_repo / "staged.txt").write_text("staged\n", encoding="utf-8")
+            _git(st_repo, "add", "staged.txt")
+            st_entry = probe_repo_freshness(st_repo, fetch=True, repo_name="staged-app")
+            st_res = auto_pull_repo(st_entry)
+            self.assertEqual(st_res.action, "blocked")
+            self.assertTrue(st_res.breaking)
+            self.assertEqual(st_res.reason, "staged_changes")
+
+            # 3) In-progress git operation (MERGE_HEAD) blocks auto-pull as breaking.
+            op_origin, op_repo = _init_repo_with_origin(base, name="op-app")
+            _advance_origin(base, op_origin, filename="u.txt", content="u\n", peer_name="p-op")
+            (op_repo / ".git" / "MERGE_HEAD").write_text("deadbeef\n", encoding="utf-8")
+            op_entry = probe_repo_freshness(op_repo, fetch=True, repo_name="op-app")
+            op_res = auto_pull_repo(op_entry)
+            self.assertEqual(op_res.action, "blocked")
+            self.assertTrue(op_res.breaking)
+            self.assertEqual(op_res.reason, "git_operation_in_progress")
+            self.assertIn("merge", op_res.detail)
+
+            # 4) Wiki lock skips auto-pull without opening a breaking alert.
+            wk_origin, wk_repo = _init_repo_with_origin(base, name="linroot-wiki-code")
+            wk_local_sha = _git(wk_repo, "rev-parse", "HEAD")
+            wk_up = _advance_origin(base, wk_origin, filename="RW/new.md", content="# new\n", peer_name="p-wklock")
+            ledger.acquire_lock("wiki", holder="lane-1")
+            locked_res = ctl.sync_git_freshness_alerts(fetch=True, repos=[("wiki", wk_repo)])
+            self.assertEqual(locked_res["pulled_count"], 0)
+            self.assertEqual(locked_res["breaking_count"], 0)
+            self.assertEqual(locked_res["alerts_opened"], 0)
+            self.assertEqual(_git(wk_repo, "rev-parse", "HEAD"), wk_local_sha)
+            ledger.release_lock("wiki", holder="lane-1")
+            unlocked_res = ctl.sync_git_freshness_alerts(fetch=True, repos=[("wiki", wk_repo)])
+            self.assertEqual(unlocked_res["pulled_count"], 1)
+            self.assertEqual(_git(wk_repo, "rev-parse", "HEAD"), wk_up)
+
+            # 5) Transient offline fetch failures do not spam alerts until streak threshold is hit.
+            off_origin, off_repo = _init_repo_with_origin(base, name="off-app")
+            _git(off_repo, "remote", "set-url", "origin", str(base / "missing-remote.git"))
+            r_off1 = ctl.sync_git_freshness_alerts(fetch=True, repos=[("off-app", off_repo)], offline_alert_threshold=3)
+            r_off2 = ctl.sync_git_freshness_alerts(fetch=True, repos=[("off-app", off_repo)], offline_alert_threshold=3)
+            self.assertEqual(r_off1["alerts_opened"], 0)
+            self.assertEqual(r_off2["alerts_opened"], 0)
+            r_off3 = ctl.sync_git_freshness_alerts(fetch=True, repos=[("off-app", off_repo)], offline_alert_threshold=3)
+            self.assertEqual(r_off3["alerts_opened"], 1)
+            self.assertEqual(r_off3["breaking_count"], 1)
+            self.assertIn("offline_persistent", ledger.list_alerts(open_only=True)[0].body or "")
+            _git(off_repo, "remote", "set-url", "origin", str(off_origin))
+            r_rec = ctl.sync_git_freshness_alerts(fetch=True, repos=[("off-app", off_repo)], offline_alert_threshold=3)
+            self.assertEqual(r_rec["alerts_resolved"], 1)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            # 6) Explicit opt-out (auto_pull=False) preserves read-only alert-only behavior.
+            opt_origin, opt_repo = _init_repo_with_origin(base, name="opt-app")
+            opt_local = _git(opt_repo, "rev-parse", "HEAD")
+            _advance_origin(base, opt_origin, filename="x.txt", content="x\n", peer_name="p-opt")
+            opt_res = ctl.sync_git_freshness_alerts(fetch=True, auto_pull=False, repos=[("opt-app", opt_repo)])
+            self.assertFalse(opt_res["auto_pull_enabled"])
+            self.assertEqual(_git(opt_repo, "rev-parse", "HEAD"), opt_local)
+            self.assertEqual(opt_res["alerts_opened"], 1)
 
     def test_auto_approve_done_allows_protected_freshness_alert(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gf-approve-") as td:

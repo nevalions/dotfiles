@@ -1,4 +1,4 @@
-"""Read-only git freshness probing, origin/<default> base resolution, and ephemeral read worktrees."""
+"""Git freshness probing, safe fast-forward auto-pull, origin/<default> base resolution, and ephemeral read worktrees."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 
 def _git_env(*, non_interactive: bool = True) -> dict[str, str]:
@@ -79,6 +79,44 @@ def _git_is_dirty(repo_path: Path) -> bool:
         return proc.returncode == 0 and bool(proc.stdout.strip())
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _git_in_progress_op(repo_path: Path) -> str:
+    """Return active git state-machine op name if merge/rebase/cherry-pick/revert/bisect is in progress."""
+    try:
+        proc = _run_git(repo_path, "rev-parse", "--git-dir", timeout=5.0)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return ""
+        raw_dir = Path(proc.stdout.strip())
+        git_dir = raw_dir if raw_dir.is_absolute() else (repo_path / raw_dir)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    markers: tuple[tuple[str, str], ...] = (
+        ("MERGE_HEAD", "merge"),
+        ("REBASE_HEAD", "rebase"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+    )
+    for name, label in markers:
+        if (git_dir / name).exists():
+            return label
+    return ""
+
+
+def _git_has_staged_changes(repo_path: Path) -> bool:
+    """Return True when the git index has staged changes relative to HEAD."""
+    try:
+        proc = _run_git(repo_path, "diff", "--cached", "--quiet", timeout=5.0)
+        if proc.returncode == 0:
+            return False
+        if proc.returncode == 1:
+            return True
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return True
 
 
 def _git_ahead_behind(repo_path: Path, local_sha: str, remote_sha: str) -> tuple[int | None, int | None]:
@@ -185,6 +223,15 @@ class RepoFreshness:
     @property
     def is_behind(self) -> bool:
         return self.behind_count is not None and self.behind_count > 0
+
+    @property
+    def is_diverged(self) -> bool:
+        return (
+            self.behind_count is not None
+            and self.behind_count > 0
+            and self.ahead_count is not None
+            and self.ahead_count > 0
+        )
 
     @property
     def is_offline(self) -> bool:
@@ -637,7 +684,280 @@ def probe_local_repo_freshness(
     ]
 
 
-def summarize_repo_freshness(entries: Sequence[RepoFreshness]) -> dict[str, Any]:
+@dataclass(frozen=True)
+class RepoPullResult:
+    """Outcome of attempting a safe automatic fast-forward pull on a primary checkout."""
+
+    repo_name: str
+    repo_path: str
+    default_branch: str
+    current_branch: str
+    action: str
+    breaking: bool
+    reason: str
+    detail: str
+    before_sha: str
+    after_sha: str
+    behind_before: int | None
+    ahead_before: int | None
+    dirty: bool
+    freshness: RepoFreshness
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _classify_ff_error(err_text: str) -> str:
+    low = (err_text or "").lower()
+    if (
+        "would be overwritten by merge" in low
+        or "untracked working tree files" in low
+        or "local changes to the following files" in low
+    ):
+        return "dirty_conflict"
+    if "not possible to fast-forward" in low or "non-fast-forward" in low or "cannot fast-forward" in low:
+        return "diverged"
+    if "refusing to fetch into branch" in low or "checked out at" in low:
+        return "checked_out_in_worktree"
+    return "pull_failed"
+
+
+def _format_post_pull_failure(res: Mapping[str, Any]) -> tuple[str, str]:
+    conflicts = res.get("conflicts")
+    if isinstance(conflicts, list) and conflicts:
+        parts: list[str] = []
+        for item in conflicts[:5]:
+            if isinstance(item, Mapping):
+                pkg = str(item.get("package") or "package").strip()
+                err = str(item.get("error") or "conflict").strip().splitlines()[0][:160]
+                parts.append(f"{pkg}: {err}")
+            else:
+                parts.append(str(item)[:160])
+        return ("stow_conflict", "; ".join(parts))
+    err = str(res.get("error") or "post-pull sync failed").strip()
+    first_line = err.splitlines()[0][:240] if err else "post-pull sync failed"
+    return ("post_pull_failed", first_line)
+
+
+def auto_pull_repo(
+    entry: RepoFreshness,
+    *,
+    timeout: float = 20.0,
+    skip_reason: str = "",
+    post_pull_fn: Callable[[Path], Mapping[str, Any]] | None = None,
+    force_post_pull: bool = False,
+) -> RepoPullResult:
+    """Safely fast-forward a behind primary checkout without user approval; flag breaking states only."""
+    before_sha = entry.local_default_sha or entry.head_sha
+    repo_path = Path(entry.repo_path)
+
+    def _make(
+        *,
+        action: str,
+        breaking: bool,
+        reason: str = "",
+        detail: str = "",
+        freshness: RepoFreshness = entry,
+    ) -> RepoPullResult:
+        after_sha = freshness.local_default_sha or freshness.head_sha
+        return RepoPullResult(
+            repo_name=entry.repo_name,
+            repo_path=entry.repo_path,
+            default_branch=entry.default_branch,
+            current_branch=entry.current_branch,
+            action=action,
+            breaking=breaking,
+            reason=reason,
+            detail=detail,
+            before_sha=before_sha,
+            after_sha=after_sha,
+            behind_before=entry.behind_count,
+            ahead_before=entry.ahead_count,
+            dirty=freshness.dirty,
+            freshness=freshness,
+        )
+
+    def _run_post_pull(freshness: RepoFreshness) -> RepoPullResult | None:
+        if post_pull_fn is None:
+            return None
+        try:
+            post_res = post_pull_fn(repo_path)
+        except Exception as exc:
+            return _make(
+                action="failed",
+                breaking=True,
+                reason="post_pull_failed",
+                detail=f"{type(exc).__name__}: {exc}",
+                freshness=freshness,
+            )
+        if isinstance(post_res, Mapping) and post_res.get("ok") is False:
+            p_reason, p_detail = _format_post_pull_failure(post_res)
+            return _make(
+                action="failed",
+                breaking=True,
+                reason=p_reason,
+                detail=p_detail,
+                freshness=freshness,
+            )
+        return None
+
+    if entry.status == "no_remote":
+        return _make(action="up_to_date", breaking=False, reason="no_remote")
+    if entry.status == "error":
+        return _make(action="failed", breaking=True, reason="error", detail=entry.fetch_error or "git_error")
+    if entry.status == "offline":
+        return _make(action="skipped", breaking=False, reason="offline", detail=entry.fetch_error)
+    on_default = bool(entry.current_branch and entry.current_branch == entry.default_branch)
+    if not entry.is_behind:
+        if force_post_pull and on_default and post_pull_fn is not None:
+            post_err = _run_post_pull(entry)
+            if post_err is not None:
+                return post_err
+        return _make(action="up_to_date", breaking=False)
+    if skip_reason:
+        return _make(action="skipped", breaking=False, reason=skip_reason)
+    if not entry.remote_sha:
+        return _make(
+            action="failed",
+            breaking=True,
+            reason="error",
+            detail=f"missing ref {entry.remote}/{entry.default_branch}",
+        )
+
+    in_prog = _git_in_progress_op(repo_path)
+    if in_prog:
+        return _make(
+            action="blocked",
+            breaking=True,
+            reason="git_operation_in_progress",
+            detail=f"{in_prog} in progress",
+        )
+
+    if entry.ahead_count is not None and entry.ahead_count > 0:
+        return _make(
+            action="blocked",
+            breaking=True,
+            reason="diverged",
+            detail=(
+                f"local {entry.default_branch} diverged from {entry.remote}/{entry.default_branch} "
+                f"(ahead {entry.ahead_count}, behind {entry.behind_count})"
+            ),
+        )
+
+    if on_default:
+        if _git_has_staged_changes(repo_path):
+            return _make(
+                action="blocked",
+                breaking=True,
+                reason="staged_changes",
+                detail="staged changes in index block automatic fast-forward pull",
+            )
+        try:
+            proc = _run_git(
+                repo_path,
+                "merge",
+                "--ff-only",
+                f"{entry.remote}/{entry.default_branch}",
+                timeout=timeout,
+                non_interactive=True,
+            )
+        except subprocess.TimeoutExpired:
+            return _make(
+                action="failed",
+                breaking=True,
+                reason="pull_failed",
+                detail=f"git merge --ff-only timed out after {timeout:.0f}s",
+            )
+        except OSError as exc:
+            return _make(
+                action="failed",
+                breaking=True,
+                reason="pull_failed",
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+        if proc.returncode != 0:
+            raw_err = (proc.stderr or proc.stdout or f"git merge --ff-only exited {proc.returncode}").strip()
+            err_line = " | ".join(ln.strip() for ln in raw_err.splitlines()[:3] if ln.strip())[:240]
+            return _make(
+                action="failed",
+                breaking=True,
+                reason=_classify_ff_error(raw_err),
+                detail=err_line or f"git merge --ff-only exited {proc.returncode}",
+            )
+        updated = probe_repo_freshness(
+            repo_path,
+            default_branch=entry.default_branch,
+            remote=entry.remote,
+            fetch=False,
+            repo_name=entry.repo_name,
+        )
+        post_err = _run_post_pull(updated)
+        if post_err is not None:
+            return post_err
+        return _make(action="pulled", breaking=False, freshness=updated)
+
+    if not entry.local_default_sha:
+        return _make(
+            action="blocked",
+            breaking=True,
+            reason="detached_head",
+            detail=f"detached HEAD behind {entry.remote}/{entry.default_branch} with no local {entry.default_branch} branch",
+        )
+
+    try:
+        proc = _run_git(
+            repo_path,
+            "fetch",
+            "--quiet",
+            ".",
+            f"refs/remotes/{entry.remote}/{entry.default_branch}:refs/heads/{entry.default_branch}",
+            timeout=timeout,
+            non_interactive=True,
+        )
+    except subprocess.TimeoutExpired:
+        return _make(
+            action="failed",
+            breaking=True,
+            reason="pull_failed",
+            detail=f"fast-forward ref update timed out after {timeout:.0f}s",
+        )
+    except OSError as exc:
+        return _make(
+            action="failed",
+            breaking=True,
+            reason="pull_failed",
+            detail=f"{type(exc).__name__}: {exc}",
+        )
+    if proc.returncode != 0:
+        raw_err = (proc.stderr or proc.stdout or f"git fetch exited {proc.returncode}").strip()
+        err_line = " | ".join(ln.strip() for ln in raw_err.splitlines()[:3] if ln.strip())[:240]
+        return _make(
+            action="failed",
+            breaking=True,
+            reason=_classify_ff_error(raw_err),
+            detail=err_line or f"git fetch exited {proc.returncode}",
+        )
+    updated = probe_repo_freshness(
+        repo_path,
+        default_branch=entry.default_branch,
+        remote=entry.remote,
+        fetch=False,
+        repo_name=entry.repo_name,
+    )
+    branch_note = f"checked-out branch {entry.current_branch}" if entry.current_branch else "detached HEAD"
+    return _make(
+        action="pulled",
+        breaking=False,
+        detail=f"fast-forwarded local {entry.default_branch} without touching {branch_note}",
+        freshness=updated,
+    )
+
+
+def summarize_repo_freshness(
+    entries: Sequence[RepoFreshness],
+    *,
+    pull_results: Sequence[RepoPullResult] = (),
+) -> dict[str, Any]:
     """Summarize repo freshness entries into a compact JSON-serializable report."""
     dotfiles_entry: RepoFreshness | None = None
     wiki_entry: RepoFreshness | None = None
@@ -652,16 +972,27 @@ def summarize_repo_freshness(entries: Sequence[RepoFreshness]) -> dict[str, Any]
         [e for e in entries if e.is_behind],
         key=lambda e: (-(e.behind_count or 0), e.repo_name),
     )
+    diverged = sorted(
+        [e for e in entries if e.is_diverged],
+        key=lambda e: (-(e.behind_count or 0), e.repo_name),
+    )
+    errors = sorted([e for e in entries if e.status == "error"], key=lambda e: e.repo_name)
     dirty = sorted([e for e in entries if e.dirty], key=lambda e: e.repo_name)
     offline = sorted([e for e in entries if e.is_offline], key=lambda e: e.repo_name)
+    pulled = [r for r in pull_results if r.action == "pulled"]
+    breaking = [r for r in pull_results if r.breaking]
 
     return {
         "total": len(entries),
         "fresh_count": sum(1 for e in entries if e.status == "fresh"),
         "behind_count": len(stale),
+        "diverged_count": len(diverged),
+        "error_count": len(errors),
         "dirty_count": len(dirty),
         "offline_count": len(offline),
         "no_remote_count": sum(1 for e in entries if e.status == "no_remote"),
+        "pulled_count": len(pulled),
+        "breaking_count": len(breaking),
         "dotfiles": dotfiles_entry.to_dict() if dotfiles_entry is not None else None,
         "wiki": wiki_entry.to_dict() if wiki_entry is not None else None,
         "stale_repos": [
@@ -676,6 +1007,25 @@ def summarize_repo_freshness(entries: Sequence[RepoFreshness]) -> dict[str, Any]
             }
             for e in stale
         ],
+        "diverged_repos": [
+            {
+                "repo_name": e.repo_name,
+                "repo_path": e.repo_path,
+                "default_branch": e.default_branch,
+                "behind_count": e.behind_count,
+                "ahead_count": e.ahead_count,
+                "dirty": e.dirty,
+            }
+            for e in diverged
+        ],
+        "error_repos": [
+            {
+                "repo_name": e.repo_name,
+                "repo_path": e.repo_path,
+                "fetch_error": e.fetch_error,
+            }
+            for e in errors
+        ],
         "dirty_repos": [e.repo_name for e in dirty],
         "offline_repos": [
             {
@@ -686,5 +1036,7 @@ def summarize_repo_freshness(entries: Sequence[RepoFreshness]) -> dict[str, Any]
             }
             for e in offline
         ],
+        "pulled_repos": [r.to_dict() for r in pulled],
+        "breaking_repos": [r.to_dict() for r in breaking],
         "repos": [e.to_dict() for e in entries],
     }

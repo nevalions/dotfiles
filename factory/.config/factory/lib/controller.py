@@ -408,6 +408,9 @@ LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES: tuple[str, ...] = (
     "git_freshness_fallback",
 )
 from .git_freshness import (
+    RepoFreshness,
+    RepoPullResult,
+    auto_pull_repo,
     probe_local_repo_freshness,
     resolve_origin_base,
     summarize_repo_freshness,
@@ -1561,6 +1564,7 @@ class FactoryController:
         self._wiki_hub_thread: threading.Thread | None = None
         self._git_freshness_thread: threading.Thread | None = None
         self._git_freshness_last_check: float = 0.0
+        self._git_freshness_offline_streaks: dict[str, int] = {}
         self._kube_watch_thread: threading.Thread | None = None
         self._proactive_thread: threading.Thread | None = None
         self._watcher_state_lock = threading.Lock()
@@ -3576,35 +3580,213 @@ class FactoryController:
         self,
         *,
         fetch: bool = False,
+        auto_pull: bool | None = None,
         repos: Sequence[str | Path | tuple[str, Path]] | None = None,
         wiki_dir: str | Path | None = None,
+        dotfiles_sync_fn: Callable[[Path], Mapping[str, Any]] | None = None,
+        offline_alert_threshold: int | None = None,
     ) -> dict[str, Any]:
-        """Probe ~/dotfiles, ~/ansible, ~/code/*, and wiki read-only and reconcile HQ alerts."""
+        """Probe ~/dotfiles, ~/ansible, ~/code/*, and wiki; auto-pull safe FF updates and alert only on breaking states."""
         self._git_freshness_last_check = time.monotonic()
-        entries = probe_local_repo_freshness(repos=repos, wiki_dir=wiki_dir, fetch=fetch)
-        summary = summarize_repo_freshness(entries)
+        if auto_pull is None:
+            raw_ap = os.environ.get("FACTORY_GIT_AUTO_PULL", "1").strip().lower()
+            eff_auto_pull = raw_ap not in ("0", "false", "no", "off")
+        else:
+            eff_auto_pull = bool(auto_pull)
+
+        if offline_alert_threshold is None:
+            raw_thresh = os.environ.get("FACTORY_GIT_FRESHNESS_OFFLINE_ALERT_THRESHOLD", "3").strip()
+            try:
+                eff_offline_threshold = max(1, int(raw_thresh))
+            except ValueError:
+                eff_offline_threshold = 3
+        else:
+            eff_offline_threshold = max(1, int(offline_alert_threshold))
+
+        raw_entries = probe_local_repo_freshness(
+            repos=repos,
+            wiki_dir=wiki_dir,
+            fetch=fetch,
+            fetch_timeout=20.0,
+        )
+
+        dotfiles_post_pull_pending = False
+        try:
+            for existing_al in self.ledger.list_alerts(open_only=True):
+                if existing_al.dedupe_key == "hq:git_freshness:dotfiles" and existing_al.source == "git_freshness":
+                    al_title = str(existing_al.title or "")
+                    if "(stow_conflict)" in al_title or "(post_pull_failed)" in al_title:
+                        dotfiles_post_pull_pending = True
+                        break
+        except Exception:
+            dotfiles_post_pull_pending = False
+
+        try:
+            real_dotfiles_path = (Path.home() / "dotfiles").resolve()
+        except OSError:
+            real_dotfiles_path = Path.home() / "dotfiles"
+
+        def _is_dotfiles(entry: RepoFreshness) -> bool:
+            return entry.repo_name == "dotfiles" or Path(entry.repo_path).name == "dotfiles"
+
+        def _is_wiki(entry: RepoFreshness) -> bool:
+            return entry.repo_name == "wiki" or Path(entry.repo_path).name == "linroot-wiki-code"
+
+        def _default_dotfiles_sync(repo_dir: Path) -> Mapping[str, Any]:
+            from .fleet import sync_local_dotfiles
+
+            return sync_local_dotfiles(repo_dir=repo_dir, pull=False, ensure_services=False)
+
+        final_entries: list[RepoFreshness] = []
+        pull_results: list[RepoPullResult] = []
+        result_by_path: dict[str, RepoPullResult] = {}
+        streaks_by_path: dict[str, int] = {}
+
+        for entry in raw_entries:
+            with self._watcher_state_lock:
+                if entry.is_offline:
+                    streak = self._git_freshness_offline_streaks.get(entry.repo_path, 0) + 1
+                    self._git_freshness_offline_streaks[entry.repo_path] = streak
+                else:
+                    self._git_freshness_offline_streaks.pop(entry.repo_path, None)
+                    streak = 0
+            streaks_by_path[entry.repo_path] = streak
+
+            if eff_auto_pull:
+                is_df = _is_dotfiles(entry)
+                is_wk = _is_wiki(entry)
+                post_fn: Callable[[Path], Mapping[str, Any]] | None = None
+                if is_df:
+                    if dotfiles_sync_fn is not None:
+                        post_fn = dotfiles_sync_fn
+                    else:
+                        try:
+                            entry_resolved = Path(entry.repo_path).resolve()
+                        except OSError:
+                            entry_resolved = Path(entry.repo_path)
+                        if entry_resolved == real_dotfiles_path:
+                            post_fn = _default_dotfiles_sync
+
+                wiki_lock_acquired = False
+                skip_reason = ""
+                if is_wk and entry.is_behind:
+                    try:
+                        wiki_lock_acquired, _holder = self.ledger.acquire_lock("wiki", holder="git_freshness")
+                        if not wiki_lock_acquired:
+                            skip_reason = "wiki_locked"
+                    except Exception:
+                        skip_reason = "wiki_locked"
+                try:
+                    pull_res = auto_pull_repo(
+                        entry,
+                        skip_reason=skip_reason,
+                        post_pull_fn=post_fn,
+                        force_post_pull=bool(is_df and dotfiles_post_pull_pending),
+                    )
+                finally:
+                    if wiki_lock_acquired:
+                        try:
+                            self.ledger.release_lock("wiki", holder="git_freshness")
+                        except Exception:
+                            pass
+                if entry.is_offline and streak >= eff_offline_threshold:
+                    pull_res = RepoPullResult(
+                        repo_name=entry.repo_name,
+                        repo_path=entry.repo_path,
+                        default_branch=entry.default_branch,
+                        current_branch=entry.current_branch,
+                        action="failed",
+                        breaking=True,
+                        reason="offline_persistent",
+                        detail=f"fetch failed {streak} consecutive times: {entry.fetch_error or 'offline'}",
+                        before_sha=pull_res.before_sha,
+                        after_sha=pull_res.after_sha,
+                        behind_before=entry.behind_count,
+                        ahead_before=entry.ahead_count,
+                        dirty=entry.dirty,
+                        freshness=entry,
+                    )
+                pull_results.append(pull_res)
+                result_by_path[entry.repo_path] = pull_res
+                final_entries.append(pull_res.freshness)
+            else:
+                final_entries.append(entry)
+
+        summary = summarize_repo_freshness(final_entries, pull_results=pull_results)
+        pulled_results = [r for r in pull_results if r.action == "pulled"]
+        if pulled_results:
+            try:
+                self.ledger.record_event(
+                    "git_freshness_auto_pulled",
+                    {
+                        "count": len(pulled_results),
+                        "repos": [
+                            {
+                                "repo_name": r.repo_name,
+                                "repo_path": r.repo_path,
+                                "default_branch": r.default_branch,
+                                "before_sha": r.before_sha,
+                                "after_sha": r.after_sha,
+                                "behind_before": r.behind_before,
+                                "detail": r.detail,
+                            }
+                            for r in pulled_results
+                        ],
+                    },
+                )
+            except Exception:
+                pass
+
         alerts_opened = 0
         alerts_resolved = 0
 
-        dotfiles_entry = next(
-            (e for e in entries if e.repo_name == "dotfiles" or Path(e.repo_path).name == "dotfiles"),
-            None,
-        )
-        wiki_entry = next(
-            (e for e in entries if e.repo_name == "wiki" or Path(e.repo_path).name == "linroot-wiki-code"),
-            None,
-        )
-        if dotfiles_entry is not None and dotfiles_entry.needs_attention:
-            body = (
-                f"Primary checkout {dotfiles_entry.repo_path} ({dotfiles_entry.default_branch}) is "
-                f"{dotfiles_entry.summary_label()} vs {dotfiles_entry.remote}/{dotfiles_entry.default_branch}. "
-                "No automatic self-update is performed; run git pull + stow or "
-                "`factory-ctl fleet sync-dotfiles` explicitly when ready."
-            )
-            if dotfiles_entry.fetch_error:
-                body = f"{body} (fetch_error={dotfiles_entry.fetch_error})"
+        dotfiles_entry = next((e for e in final_entries if _is_dotfiles(e)), None)
+        wiki_entry = next((e for e in final_entries if _is_wiki(e)), None)
+
+        def _needs_manual_alert(entry: RepoFreshness) -> tuple[bool, str, str]:
+            if eff_auto_pull:
+                pr = result_by_path.get(entry.repo_path)
+                if pr is not None and pr.breaking:
+                    return (True, pr.reason or "pull_failed", pr.detail or entry.summary_label())
+                return (False, "", "")
+            streak = streaks_by_path.get(entry.repo_path, 0)
+            if entry.is_offline and streak < eff_offline_threshold:
+                return (False, "", "")
+            if entry.needs_attention:
+                return (True, entry.status, entry.fetch_error or entry.summary_label())
+            return (False, "", "")
+
+        def _was_pulled(entry: RepoFreshness | None) -> bool:
+            if entry is None:
+                return False
+            pr = result_by_path.get(entry.repo_path)
+            return pr is not None and pr.action == "pulled"
+
+        if dotfiles_entry is not None:
+            df_alert, df_reason, df_detail = _needs_manual_alert(dotfiles_entry)
+        else:
+            df_alert, df_reason, df_detail = (False, "", "")
+
+        if dotfiles_entry is not None and df_alert:
+            if eff_auto_pull:
+                title = f"dotfiles auto-pull blocked ({df_reason})"
+                body = (
+                    f"Automatic fast-forward pull of {dotfiles_entry.repo_path} "
+                    f"({dotfiles_entry.default_branch}) was blocked ({df_reason}): {df_detail}. "
+                    "Resolve the conflict or divergence, then run git pull --ff-only + stow or "
+                    "`factory-ctl fleet sync-dotfiles`."
+                )
+            else:
+                title = f"dotfiles primary checkout {dotfiles_entry.summary_label()}"
+                body = (
+                    f"Primary checkout {dotfiles_entry.repo_path} ({dotfiles_entry.default_branch}) is "
+                    f"{dotfiles_entry.summary_label()} vs {dotfiles_entry.remote}/{dotfiles_entry.default_branch}. "
+                    "Auto-pull is disabled; run git pull + stow or `factory-ctl fleet sync-dotfiles`."
+                )
+                if dotfiles_entry.fetch_error:
+                    body = f"{body} (fetch_error={dotfiles_entry.fetch_error})"
             _, created = self.ledger.open_alert(
-                f"dotfiles primary checkout {dotfiles_entry.summary_label()}",
+                title,
                 body=body,
                 source="git_freshness",
                 repo="dotfiles",
@@ -3617,20 +3799,33 @@ class FactoryController:
             alerts_resolved += self.ledger.resolve_alerts(
                 dedupe_key="hq:git_freshness:dotfiles",
                 source="git_freshness",
-                resolved_by="git_freshness_clean",
+                resolved_by="git_freshness_auto_pulled" if _was_pulled(dotfiles_entry) else "git_freshness_clean",
             )
 
-        if wiki_entry is not None and wiki_entry.needs_attention:
-            body = (
-                f"Wiki checkout {wiki_entry.repo_path} ({wiki_entry.default_branch}) is "
-                f"{wiki_entry.summary_label()} vs {wiki_entry.remote}/{wiki_entry.default_branch}. "
-                "Read-only analysis uses ephemeral origin worktrees when reachable; run "
-                "`factory-ctl wiki sync` to fast-forward the primary wiki checkout."
-            )
-            if wiki_entry.fetch_error:
-                body = f"{body} (fetch_error={wiki_entry.fetch_error})"
+        if wiki_entry is not None:
+            wk_alert, wk_reason, wk_detail = _needs_manual_alert(wiki_entry)
+        else:
+            wk_alert, wk_reason, wk_detail = (False, "", "")
+
+        if wiki_entry is not None and wk_alert:
+            if eff_auto_pull:
+                title = f"wiki auto-pull blocked ({wk_reason})"
+                body = (
+                    f"Automatic fast-forward pull of wiki checkout {wiki_entry.repo_path} "
+                    f"({wiki_entry.default_branch}) was blocked ({wk_reason}): {wk_detail}. "
+                    "Resolve the conflict or divergence, then run `factory-ctl wiki sync`."
+                )
+            else:
+                title = f"wiki primary checkout {wiki_entry.summary_label()}"
+                body = (
+                    f"Wiki checkout {wiki_entry.repo_path} ({wiki_entry.default_branch}) is "
+                    f"{wiki_entry.summary_label()} vs {wiki_entry.remote}/{wiki_entry.default_branch}. "
+                    "Auto-pull is disabled; run `factory-ctl wiki sync` to fast-forward."
+                )
+                if wiki_entry.fetch_error:
+                    body = f"{body} (fetch_error={wiki_entry.fetch_error})"
             _, created = self.ledger.open_alert(
-                f"wiki primary checkout {wiki_entry.summary_label()}",
+                title,
                 body=body,
                 source="git_freshness",
                 repo="wiki",
@@ -3643,25 +3838,42 @@ class FactoryController:
             alerts_resolved += self.ledger.resolve_alerts(
                 dedupe_key="hq:git_freshness:wiki",
                 source="git_freshness",
-                resolved_by="git_freshness_clean",
+                resolved_by="git_freshness_auto_pulled" if _was_pulled(wiki_entry) else "git_freshness_clean",
             )
 
-        other_stale = sorted(
-            [
-                e
-                for e in entries
-                if e is not dotfiles_entry and e is not wiki_entry and e.needs_attention
-            ],
-            key=lambda e: (0 if e.is_behind else 1, -(e.behind_count or 0), e.repo_name),
+        other_breaking: list[tuple[RepoFreshness, str, str]] = []
+        other_pulled = False
+        for entry in final_entries:
+            if entry is dotfiles_entry or entry is wiki_entry:
+                continue
+            if _was_pulled(entry):
+                other_pulled = True
+            needs, reason, detail = _needs_manual_alert(entry)
+            if needs:
+                other_breaking.append((entry, reason, detail))
+        other_breaking.sort(
+            key=lambda row: (0 if row[0].is_behind else 1, -(row[0].behind_count or 0), row[0].repo_name),
         )
-        if other_stale:
-            listing = ", ".join(f"{e.repo_name} ({e.summary_label()})" for e in other_stale)
-            body = (
-                f"Local primary checkouts behind/offline vs origin: {listing}. "
-                "Factory spawns branch from origin/<default> when reachable without mutating primary checkouts."
-            )
+        if other_breaking:
+            if eff_auto_pull:
+                listing = "; ".join(
+                    f"{e.repo_name} ({reason}: {detail})" if detail else f"{e.repo_name} ({reason})"
+                    for e, reason, detail in other_breaking
+                )
+                title = f"{len(other_breaking)} local repo(s) auto-pull blocked"
+                body = (
+                    f"Automatic fast-forward pull blocked on: {listing}. "
+                    "Non-breaking repos pull automatically; resolve these conflicts or divergences manually."
+                )
+            else:
+                listing = ", ".join(f"{e.repo_name} ({e.summary_label()})" for e, _, _ in other_breaking)
+                title = f"{len(other_breaking)} local repo(s) stale/offline vs origin"
+                body = (
+                    f"Local primary checkouts behind/offline vs origin: {listing}. "
+                    "Auto-pull is disabled; Factory spawns branch from origin/<default> when reachable."
+                )
             _, created = self.ledger.open_alert(
-                f"{len(other_stale)} local repo(s) stale/offline vs origin",
+                title,
                 body=body,
                 source="git_freshness",
                 dedupe_key="hq:git_freshness:repos",
@@ -3672,11 +3884,13 @@ class FactoryController:
             alerts_resolved += self.ledger.resolve_alerts(
                 dedupe_key="hq:git_freshness:repos",
                 source="git_freshness",
-                resolved_by="git_freshness_clean",
+                resolved_by="git_freshness_auto_pulled" if other_pulled else "git_freshness_clean",
             )
 
         return {
             **summary,
+            "auto_pull_enabled": eff_auto_pull,
+            "pull_results": [r.to_dict() for r in pull_results],
             "alerts_opened": alerts_opened,
             "alerts_resolved": alerts_resolved,
         }

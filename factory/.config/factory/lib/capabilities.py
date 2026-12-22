@@ -1261,7 +1261,7 @@ def format_capabilities_text(
             lines.append(f"  dotfiles: {dotfiles_entry.summary_label()} ({dotfiles_entry.default_branch})")
             if dotfiles_entry.is_behind or dotfiles_entry.is_offline:
                 lines.append(
-                    "    note: no automatic self-update; run git pull + stow (or factory-ctl fleet sync-dotfiles) explicitly"
+                    "    note: safe fast-forward pulls run automatically in watch (only conflicts/divergence alert); manual sync: factory-ctl fleet sync-dotfiles"
                 )
         if wiki_entry is not None:
             lines.append(f"  wiki:     {wiki_entry.summary_label()} ({wiki_entry.default_branch})")

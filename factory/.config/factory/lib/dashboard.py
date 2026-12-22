@@ -610,50 +610,83 @@ def collect_attention(
 
     has_open_freshness_alert = any(a.status == "open" and a.source == "git_freshness" for a in (alerts or ()))
     if isinstance(git_freshness, Mapping) and not has_open_freshness_alert:
-        behind_n = int(git_freshness.get("behind_count") or 0)
-        offline_n = int(git_freshness.get("offline_count") or 0)
-        if behind_n > 0 or offline_n > 0:
+        breaking_entries = [
+            entry
+            for entry in (git_freshness.get("breaking_repos") or ())
+            if isinstance(entry, Mapping)
+        ]
+        diverged_entries = [
+            entry
+            for entry in (git_freshness.get("diverged_repos") or ())
+            if isinstance(entry, Mapping)
+        ]
+        if not diverged_entries:
+            diverged_entries = [
+                entry
+                for entry in (git_freshness.get("stale_repos") or ())
+                if isinstance(entry, Mapping)
+                and int(entry.get("behind_count") or 0) > 0
+                and int(entry.get("ahead_count") or 0) > 0
+            ]
+        error_entries = [
+            entry
+            for entry in (git_freshness.get("error_repos") or ())
+            if isinstance(entry, Mapping)
+        ]
+        offline_entries = [
+            entry
+            for entry in (git_freshness.get("offline_repos") or ())
+            if isinstance(entry, Mapping)
+        ]
+        breaking_n = int(git_freshness.get("breaking_count") or len(breaking_entries))
+        diverged_n = len(diverged_entries)
+        error_n = int(git_freshness.get("error_count") or len(error_entries))
+        offline_n = int(git_freshness.get("offline_count") or len(offline_entries))
+        breaking_names = {str(e.get("repo_name") or "") for e in breaking_entries if e.get("repo_name")}
+        extra_diverged_n = sum(
+            1 for e in diverged_entries if str(e.get("repo_name") or "") not in breaking_names
+        )
+        if breaking_n > 0 or diverged_n > 0 or error_n > 0 or offline_n > 0:
             label_parts: list[str] = []
-            if behind_n > 0:
-                label_parts.append(f"{behind_n} behind")
+            if breaking_n > 0:
+                label_parts.append(f"{breaking_n} blocked")
+            if extra_diverged_n > 0:
+                label_parts.append(f"{extra_diverged_n} diverged")
+            if error_n > 0:
+                label_parts.append(f"{error_n} error")
             if offline_n > 0:
                 label_parts.append(f"{offline_n} offline")
             detail_parts: list[str] = []
-            dotfiles_info = git_freshness.get("dotfiles")
-            if isinstance(dotfiles_info, Mapping) and (
-                (dotfiles_info.get("behind_count") or 0) > 0 or dotfiles_info.get("status") == "offline"
-            ):
-                b = dotfiles_info.get("behind_count")
-                detail_parts.append(f"dotfiles={'offline' if dotfiles_info.get('status') == 'offline' else f'behind {b}'}")
-            wiki_info = git_freshness.get("wiki")
-            if isinstance(wiki_info, Mapping) and (
-                (wiki_info.get("behind_count") or 0) > 0 or wiki_info.get("status") == "offline"
-            ):
-                b = wiki_info.get("behind_count")
-                detail_parts.append(f"wiki={'offline' if wiki_info.get('status') == 'offline' else f'behind {b}'}")
-            seen_repos: set[str] = {"dotfiles", "wiki"}
-            offline_by_name: dict[str, Mapping[str, Any]] = {}
-            for entry in git_freshness.get("offline_repos") or ():
-                if isinstance(entry, Mapping):
-                    rn = str(entry.get("repo_name") or "")
-                    if rn:
-                        offline_by_name[rn] = entry
-            for entry in git_freshness.get("stale_repos") or ():
-                if not isinstance(entry, Mapping):
-                    continue
+            seen_repos: set[str] = set()
+            for entry in breaking_entries:
                 rname = str(entry.get("repo_name") or "")
                 if not rname or rname in seen_repos:
                     continue
                 seen_repos.add(rname)
-                if rname in offline_by_name:
-                    detail_parts.append(f"{rname}(offline, -{entry.get('behind_count')})")
-                else:
-                    detail_parts.append(f"{rname}(-{entry.get('behind_count')})")
-            for rname in offline_by_name:
-                if rname in seen_repos:
+                reason = str(entry.get("reason") or "blocked")
+                detail_parts.append(f"{rname}({reason})")
+            for entry in diverged_entries:
+                rname = str(entry.get("repo_name") or "")
+                if not rname or rname in seen_repos:
                     continue
                 seen_repos.add(rname)
-                detail_parts.append(f"{rname}(offline)")
+                detail_parts.append(f"{rname}(diverged +{entry.get('ahead_count')}/-{entry.get('behind_count')})")
+            for entry in error_entries:
+                rname = str(entry.get("repo_name") or "")
+                if not rname or rname in seen_repos:
+                    continue
+                seen_repos.add(rname)
+                detail_parts.append(f"{rname}(error)")
+            for entry in offline_entries:
+                rname = str(entry.get("repo_name") or "")
+                if not rname or rname in seen_repos:
+                    continue
+                seen_repos.add(rname)
+                b = entry.get("behind_count")
+                if isinstance(b, int) and b > 0:
+                    detail_parts.append(f"{rname}(offline, -{b})")
+                else:
+                    detail_parts.append(f"{rname}(offline)")
             items.append(
                 AttentionItem(
                     severity="warn",
@@ -721,48 +754,69 @@ def _attention_detail_lines(
             raw_lines.append(f"{repo_key}: {err_msg}")
     elif item.kind == "git_freshness":
         if isinstance(git_freshness, Mapping):
-            dotfiles_info = git_freshness.get("dotfiles")
-            if isinstance(dotfiles_info, Mapping) and (
-                (dotfiles_info.get("behind_count") or 0) > 0 or dotfiles_info.get("status") == "offline"
-            ):
-                b = dotfiles_info.get("behind_count")
-                raw_lines.append(
-                    f"dotfiles: {'offline' if dotfiles_info.get('status') == 'offline' else f'behind {b}'} "
-                    "(explicit update only: git pull + stow or factory-ctl fleet sync-dotfiles)"
-                )
-            wiki_info = git_freshness.get("wiki")
-            if isinstance(wiki_info, Mapping) and (
-                (wiki_info.get("behind_count") or 0) > 0 or wiki_info.get("status") == "offline"
-            ):
-                b = wiki_info.get("behind_count")
-                raw_lines.append(
-                    f"wiki: {'offline' if wiki_info.get('status') == 'offline' else f'behind {b}'} "
-                    "(factory-ctl wiki sync)"
-                )
-            seen_repos: set[str] = {"dotfiles", "wiki"}
-            offline_by_name: dict[str, Mapping[str, Any]] = {}
-            for entry in git_freshness.get("offline_repos") or ():
-                if isinstance(entry, Mapping):
-                    rn = str(entry.get("repo_name") or "")
-                    if rn:
-                        offline_by_name[rn] = entry
-            for entry in git_freshness.get("stale_repos") or ():
+            seen_repos: set[str] = set()
+            for entry in git_freshness.get("breaking_repos") or ():
                 if not isinstance(entry, Mapping):
                     continue
                 rname = str(entry.get("repo_name") or "")
                 if not rname or rname in seen_repos:
                     continue
                 seen_repos.add(rname)
-                if rname in offline_by_name:
-                    err = offline_by_name[rname].get("fetch_error") or "fetch failed"
-                    raw_lines.append(f"{rname}: offline (behind {entry.get('behind_count')}, {err})")
+                reason = str(entry.get("reason") or "blocked")
+                det = str(entry.get("detail") or "").strip()
+                suffix = f": {det}" if det else ""
+                if rname == "dotfiles":
+                    raw_lines.append(
+                        f"dotfiles: auto-pull blocked ({reason}{suffix}) — resolve then run factory-ctl fleet sync-dotfiles"
+                    )
+                elif rname == "wiki":
+                    raw_lines.append(
+                        f"wiki: auto-pull blocked ({reason}{suffix}) — resolve then run factory-ctl wiki sync"
+                    )
                 else:
-                    raw_lines.append(f"{rname}: behind {entry.get('behind_count')}")
-            for rname, entry in offline_by_name.items():
-                if rname in seen_repos:
+                    raw_lines.append(f"{rname}: auto-pull blocked ({reason}{suffix})")
+            diverged_entries = [
+                entry
+                for entry in (git_freshness.get("diverged_repos") or ())
+                if isinstance(entry, Mapping)
+            ]
+            if not diverged_entries:
+                diverged_entries = [
+                    entry
+                    for entry in (git_freshness.get("stale_repos") or ())
+                    if isinstance(entry, Mapping)
+                    and int(entry.get("behind_count") or 0) > 0
+                    and int(entry.get("ahead_count") or 0) > 0
+                ]
+            for entry in diverged_entries:
+                rname = str(entry.get("repo_name") or "")
+                if not rname or rname in seen_repos:
                     continue
                 seen_repos.add(rname)
-                raw_lines.append(f"{rname}: offline ({entry.get('fetch_error') or 'fetch failed'})")
+                raw_lines.append(
+                    f"{rname}: diverged (ahead {entry.get('ahead_count')}, behind {entry.get('behind_count')})"
+                )
+            for entry in git_freshness.get("error_repos") or ():
+                if not isinstance(entry, Mapping):
+                    continue
+                rname = str(entry.get("repo_name") or "")
+                if not rname or rname in seen_repos:
+                    continue
+                seen_repos.add(rname)
+                raw_lines.append(f"{rname}: error ({entry.get('fetch_error') or 'git error'})")
+            for entry in git_freshness.get("offline_repos") or ():
+                if not isinstance(entry, Mapping):
+                    continue
+                rname = str(entry.get("repo_name") or "")
+                if not rname or rname in seen_repos:
+                    continue
+                seen_repos.add(rname)
+                b = entry.get("behind_count")
+                err = entry.get("fetch_error") or "fetch failed"
+                if isinstance(b, int) and b > 0:
+                    raw_lines.append(f"{rname}: offline (behind {b}, {err})")
+                else:
+                    raw_lines.append(f"{rname}: offline ({err})")
     if not raw_lines:
         raw_lines.append(item.detail or item.label)
 
