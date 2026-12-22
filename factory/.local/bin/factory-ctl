@@ -95,7 +95,12 @@ from lib.capabilities import (  # noqa: E402
     format_capabilities_text,
     probe_host_capabilities,
 )
-from lib.git_freshness import RepoFreshness, probe_repo_freshness, summarize_repo_freshness  # noqa: E402
+from lib.git_freshness import (  # noqa: E402
+    RepoFreshness,
+    format_heal_repos_text,
+    probe_repo_freshness,
+    summarize_repo_freshness,
+)
 from lib.controller import (  # noqa: E402
     DEFAULT_MAX_LANES,
     FactoryController,
@@ -3572,6 +3577,24 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             print(format_capabilities_text(host_caps, repo_caps, freshness=freshness_entries))
         return 0
 
+    if action == "heal-repos":
+        ctl = _make_controller(args)
+        explicit_repos = list(args.repo) if getattr(args, "repo", None) else None
+        report = ctl.heal_repos(
+            repos=explicit_repos,
+            stash_conflicts=bool(getattr(args, "stash_conflicts", False)),
+            backup_diverged=bool(getattr(args, "backup_diverged", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            fetch=True,
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_heal_repos_text(report))
+        if args.dry_run or report.get("summary", {}).get("ok", True):
+            return 0
+        return 1
+
     raise RuntimeError(f"Unknown fleet subcommand: {action}")
 
 
@@ -6740,6 +6763,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_cap.add_argument("--config", default=None, help="Override path to fleet.json")
     p_fl_cap.set_defaults(func=cmd_fleet)
 
+    p_fl_hr = fl_sub.add_parser("heal-repos", help="Safely recover auto-pull blocked local git repositories")
+    p_fl_hr.add_argument("--repo", action="append", default=None, help="Target repo name or path (repeatable)")
+    p_fl_hr.add_argument("--stash-conflicts", action="store_true", help="Stash dirty/untracked conflict files and retry fast-forward pull")
+    p_fl_hr.add_argument("--backup-diverged", action="store_true", help="Back up clean diverged default branch to backup/auto-heal-* before resetting to origin")
+    p_fl_hr.add_argument("--dry-run", action="store_true", help="Plan recoveries without mutating repositories or alerts")
+    p_fl_hr.add_argument("--json", action="store_true")
+    p_fl_hr.add_argument("--config", default=None, help="Override path to fleet.json")
+    p_fl_hr.set_defaults(func=cmd_fleet)
+
     p_pr = sub.add_parser("proactive", help="Manage the Herdr-orchestrated proactive triage & dispatch agent")
     pr_sub = p_pr.add_subparsers(dest="proactive_cmd", required=True)
     p_pr_init = pr_sub.add_parser("init", help="Configure proactive policy in ~/.config/factory/proactive.json")
@@ -7584,14 +7616,15 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         sub_argv = _strip_leading_global_flags(forwarded_argv)
         is_flash_bump = bool(sub_argv) and sub_argv[0] == "flash-bump"
+        is_heal_repos = len(sub_argv) >= 2 and sub_argv[0] == "fleet" and sub_argv[1] == "heal-repos"
         is_long_remote_op = bool(sub_argv) and sub_argv[0] in ("flash-bump", "spawn", "resume", "up")
-        need_capture = is_flash_bump or (
+        need_capture = is_flash_bump or is_heal_repos or (
             len(sub_argv) >= 2
             and sub_argv[0] == "kube-watch"
             and sub_argv[1] == "verify"
             and "--auto-close" in forwarded_argv
         )
-        remote_timeout = 150.0 if is_long_remote_op else 60.0
+        remote_timeout = 180.0 if is_heal_repos else (150.0 if is_long_remote_op else 60.0)
         proc = run_remote_factory_ctl(
             remote_machine,
             forwarded_argv,

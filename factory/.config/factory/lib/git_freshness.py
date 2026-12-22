@@ -5,9 +5,12 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -81,15 +84,58 @@ def _git_is_dirty(repo_path: Path) -> bool:
         return False
 
 
-def _git_in_progress_op(repo_path: Path) -> str:
-    """Return active git state-machine op name if merge/rebase/cherry-pick/revert/bisect is in progress."""
+def _git_dir(repo_path: Path) -> Path | None:
     try:
         proc = _run_git(repo_path, "rev-parse", "--git-dir", timeout=5.0)
         if proc.returncode != 0 or not proc.stdout.strip():
-            return ""
+            return None
         raw_dir = Path(proc.stdout.strip())
-        git_dir = raw_dir if raw_dir.is_absolute() else (repo_path / raw_dir)
+        return raw_dir if raw_dir.is_absolute() else (repo_path / raw_dir)
     except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_has_unmerged_entries(repo_path: Path) -> bool | None:
+    try:
+        proc = _run_git(repo_path, "ls-files", "-u", timeout=5.0)
+        if proc.returncode != 0:
+            return None
+        return bool(proc.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _is_orphaned_rebase_head(repo_path: Path, git_dir: Path) -> bool:
+    rebase_head = git_dir / "REBASE_HEAD"
+    try:
+        if not os.path.lexists(rebase_head):
+            return False
+        st = os.lstat(rebase_head)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+    except OSError:
+        return False
+    active_markers = (
+        "MERGE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+    )
+    for name in active_markers:
+        if os.path.lexists(git_dir / name):
+            return False
+    if not _git_current_branch(repo_path):
+        return False
+    unmerged = _git_has_unmerged_entries(repo_path)
+    return unmerged is False
+
+
+def _git_in_progress_op(repo_path: Path) -> str:
+    """Return active git state-machine op name if merge/rebase/cherry-pick/revert/bisect is in progress."""
+    git_dir = _git_dir(repo_path)
+    if git_dir is None:
         return ""
     markers: tuple[tuple[str, str], ...] = (
         ("MERGE_HEAD", "merge"),
@@ -100,8 +146,12 @@ def _git_in_progress_op(repo_path: Path) -> str:
         ("BISECT_LOG", "bisect"),
     )
     for name, label in markers:
-        if (git_dir / name).exists():
+        if os.path.lexists(git_dir / name):
             return label
+    if os.path.lexists(git_dir / "REBASE_HEAD"):
+        if _is_orphaned_rebase_head(repo_path, git_dir):
+            return ""
+        return "rebase"
     return ""
 
 
@@ -590,12 +640,16 @@ def ephemeral_origin_worktree(
                 pass
 
 
-def _resolve_repo_hint(entry: str | Path, home: Path) -> Path:
+def _resolve_repo_hint(entry: str | Path, home: Path, *, wiki_dir: str | Path | None = None) -> Path:
     raw = str(entry or "").strip()
     if "/" in raw or raw.startswith("~") or raw.startswith("."):
         return Path(raw).expanduser()
     if raw in ("dotfiles", "ansible"):
         return home / raw
+    if raw == "wiki":
+        if wiki_dir is not None:
+            return Path(wiki_dir).expanduser()
+        return home / "vault" / "linroot-wiki-code"
     return home / "code" / raw
 
 
@@ -678,8 +732,17 @@ def probe_local_repo_freshness(
             if isinstance(entry, tuple) and len(entry) == 2:
                 name, p_raw = str(entry[0]), Path(entry[1]).expanduser()
             else:
-                p_raw = _resolve_repo_hint(entry, base_home)
-                name = p_raw.name or str(entry)
+                raw_entry = str(entry or "").strip()
+                eff_wiki_dir = wiki_dir
+                if raw_entry == "wiki" and eff_wiki_dir is None and home is None:
+                    try:
+                        from .wiki_hub import resolve_wiki_dir
+
+                        eff_wiki_dir = resolve_wiki_dir()
+                    except Exception:
+                        eff_wiki_dir = None
+                p_raw = _resolve_repo_hint(entry, base_home, wiki_dir=eff_wiki_dir)
+                name = "wiki" if raw_entry == "wiki" else (p_raw.name or raw_entry)
             try:
                 resolved = p_raw.resolve()
             except OSError:
@@ -1253,3 +1316,843 @@ def summarize_repo_freshness(
         "breaking_repos": [r.to_dict() for r in breaking],
         "repos": [e.to_dict() for e in entries],
     }
+
+
+def _utc_compact_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _truncate_git_error(raw_err: str, fallback: str) -> str:
+    cleaned = " | ".join(ln.strip() for ln in (raw_err or "").splitlines()[:3] if ln.strip())
+    return cleaned[:240] if cleaned else fallback
+
+
+@dataclass(frozen=True)
+class RepoHealResult:
+    """Outcome of attempting explicit recovery on a local primary checkout."""
+
+    repo_name: str
+    repo_path: str
+    default_branch: str
+    current_branch: str
+    action: str
+    reason: str
+    detail: str
+    dry_run: bool
+    before_sha: str
+    after_sha: str
+    actions_taken: tuple[str, ...]
+    chmod_dirs: tuple[str, ...]
+    non_owner_dirs: tuple[dict[str, Any], ...]
+    removed_rebase_head: bool
+    stash_ref: str
+    backup_branch: str
+    backup_sha: str
+    freshness: RepoFreshness
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["actions_taken"] = list(self.actions_taken)
+        data["chmod_dirs"] = list(self.chmod_dirs)
+        data["non_owner_dirs"] = [dict(item) for item in self.non_owner_dirs]
+        return data
+
+
+_PERM_QUOTED_RE = re.compile(
+    r"(?:unlink(?:\s+old)?|remove|create(?:\s+file|\s+directory(?:\s+at)?)?|open|write|rename)\s+['\"]([^'\"]+)['\"]",
+    re.IGNORECASE,
+)
+_PERM_UNQUOTED_RE = re.compile(
+    r"(?:create(?:\s+file|\s+directory(?:\s+at)?)|unlink(?:\s+old)?|remove|open|write)\s+([^:'\"]+?):\s*permission denied",
+    re.IGNORECASE,
+)
+_PERM_GENERIC_RE = re.compile(
+    r"^(?:error:\s*|fatal:\s*|warning:\s*)?['\"]?([^:'\"]+?)['\"]?:\s*permission denied",
+    re.IGNORECASE,
+)
+_PERM_FALLBACK_QUOTED_RE = re.compile(
+    r"['\"]([^'\"]+)['\"]:\s*permission denied",
+    re.IGNORECASE,
+)
+
+
+def _extract_permission_denied_paths(err_text: str) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for line in (err_text or "").splitlines():
+        if "permission denied" not in line.lower():
+            continue
+        stripped = line.strip()
+        cand = ""
+        for pat in (_PERM_QUOTED_RE, _PERM_UNQUOTED_RE, _PERM_GENERIC_RE, _PERM_FALLBACK_QUOTED_RE):
+            m = pat.search(stripped)
+            if m:
+                cand = m.group(1).strip()
+                break
+        if cand and cand not in seen:
+            seen.add(cand)
+            found.append(cand)
+    return found
+
+
+def _resolve_confined_subtree(repo_path: Path, raw_rel_path: str) -> tuple[Path, bool] | None:
+    if not raw_rel_path or "\x00" in raw_rel_path:
+        return None
+    try:
+        repo_root = repo_path.resolve()
+    except OSError:
+        return None
+    raw = Path(raw_rel_path)
+    if raw.is_absolute():
+        return None
+    parts = [p for p in raw.parts if p not in ("", ".")]
+    if not parts:
+        return None
+    if any(p == ".." or p == ".git" for p in parts):
+        return None
+    cur = repo_root
+    for part in parts:
+        cur = cur / part
+        try:
+            if os.path.islink(cur):
+                return None
+        except OSError:
+            return None
+    try:
+        target_resolved = cur.resolve()
+        if not target_resolved.is_relative_to(repo_root):
+            return None
+    except OSError:
+        return None
+    if len(parts) == 1:
+        return (repo_root, False)
+    subtree = repo_root / parts[0]
+    try:
+        if os.path.islink(subtree) or not subtree.is_dir():
+            return None
+        subtree_resolved = subtree.resolve()
+        if not subtree_resolved.is_relative_to(repo_root) or subtree_resolved == repo_root:
+            return None
+    except OSError:
+        return None
+    return (subtree_resolved, True)
+
+
+def _repair_permission_denied_subtrees(
+    repo_path: Path,
+    raw_paths: Sequence[str],
+    *,
+    dry_run: bool = False,
+) -> tuple[list[str], list[dict[str, Any]], list[str]]:
+    try:
+        repo_root = repo_path.resolve()
+    except OSError:
+        return ([], [], list(raw_paths))
+    euid = os.geteuid()
+    chmod_dirs: list[str] = []
+    seen_chmod: set[str] = set()
+    non_owner_dirs: list[dict[str, Any]] = []
+    seen_non_owner: set[str] = set()
+    rejected_paths: list[str] = []
+    seen_subtrees: set[tuple[Path, bool]] = set()
+
+    def _inspect_dir(dir_path: Path) -> None:
+        try:
+            st = os.lstat(dir_path)
+        except OSError:
+            return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return
+        try:
+            resolved_dir = dir_path.resolve()
+            if not resolved_dir.is_relative_to(repo_root):
+                return
+            rel_dir = "." if resolved_dir == repo_root else resolved_dir.relative_to(repo_root).as_posix()
+        except OSError:
+            return
+        if rel_dir == ".git" or rel_dir.startswith(".git/"):
+            return
+        if st.st_uid == euid:
+            if not (st.st_mode & stat.S_IWUSR):
+                if rel_dir not in seen_chmod:
+                    seen_chmod.add(rel_dir)
+                    chmod_dirs.append(rel_dir)
+                if not dry_run:
+                    try:
+                        os.chmod(dir_path, st.st_mode | stat.S_IWUSR)
+                    except OSError:
+                        if rel_dir not in seen_non_owner:
+                            seen_non_owner.add(rel_dir)
+                            non_owner_dirs.append({"path": rel_dir, "owner_uid": int(st.st_uid)})
+        elif not (st.st_mode & stat.S_IWOTH):
+            if rel_dir not in seen_non_owner:
+                seen_non_owner.add(rel_dir)
+                non_owner_dirs.append({"path": rel_dir, "owner_uid": int(st.st_uid)})
+
+    for raw_p in raw_paths:
+        resolved_item = _resolve_confined_subtree(repo_root, raw_p)
+        if resolved_item is None:
+            rejected_paths.append(raw_p)
+            continue
+        if resolved_item in seen_subtrees:
+            continue
+        seen_subtrees.add(resolved_item)
+        subtree, recursive = resolved_item
+        if not recursive:
+            _inspect_dir(subtree)
+            continue
+        for dirpath, dirnames, _filenames in os.walk(subtree, topdown=True, followlinks=False):
+            dp = Path(dirpath)
+            dirnames[:] = [
+                d
+                for d in sorted(dirnames)
+                if d != ".git" and not os.path.islink(dp / d)
+            ]
+            _inspect_dir(dp)
+
+    return (chmod_dirs, non_owner_dirs, rejected_paths)
+
+
+def _strip_porcelain_path(raw: str) -> str:
+    txt = raw.strip()
+    if len(txt) >= 2 and txt[0] == '"' and txt[-1] == '"':
+        txt = txt[1:-1]
+    return txt
+
+
+def _detect_dry_run_pull_blockers(repo_path: Path, entry: RepoFreshness) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "permission_paths": [],
+        "dirty_conflict": False,
+        "has_untracked_conflict": False,
+        "conflicting_paths": [],
+    }
+    if not entry.remote_sha or not entry.head_sha:
+        return result
+    try:
+        repo_root = repo_path.resolve()
+    except OSError:
+        return result
+    try:
+        diff_proc = _run_git(
+            repo_path,
+            "diff",
+            "--name-only",
+            f"HEAD..{entry.remote}/{entry.default_branch}",
+            timeout=10.0,
+        )
+        if diff_proc.returncode != 0:
+            return result
+        incoming_paths = [ln.strip() for ln in diff_proc.stdout.splitlines() if ln.strip()]
+    except (OSError, subprocess.SubprocessError):
+        return result
+
+    if not incoming_paths:
+        return result
+
+    euid = os.geteuid()
+    perm_paths: list[str] = []
+    seen_perm: set[str] = set()
+    for rel in incoming_paths:
+        raw = Path(rel)
+        if raw.is_absolute() or any(p in ("..", ".git") for p in raw.parts):
+            continue
+        cur = repo_root / raw
+        parent = cur.parent
+        while parent != repo_root and parent.is_relative_to(repo_root):
+            try:
+                if os.path.lexists(parent) and not os.path.islink(parent):
+                    st = os.lstat(parent)
+                    if stat.S_ISDIR(st.st_mode):
+                        unwritable = (
+                            (st.st_uid == euid and not (st.st_mode & stat.S_IWUSR))
+                            or (st.st_uid != euid and not (st.st_mode & stat.S_IWOTH))
+                        )
+                        if unwritable and rel not in seen_perm:
+                            seen_perm.add(rel)
+                            perm_paths.append(rel)
+                            break
+            except OSError:
+                break
+            parent = parent.parent
+    result["permission_paths"] = perm_paths
+
+    try:
+        st_proc = _run_git(repo_path, "status", "--porcelain", "--untracked-files=all", timeout=10.0)
+        if st_proc.returncode != 0:
+            return result
+    except (OSError, subprocess.SubprocessError):
+        return result
+
+    tracked_dirty: set[str] = set()
+    untracked: set[str] = set()
+    for line in st_proc.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        xy = line[:2]
+        rest = line[3:]
+        if " -> " in rest:
+            left, right = rest.split(" -> ", 1)
+            paths = (_strip_porcelain_path(left), _strip_porcelain_path(right))
+        else:
+            paths = (_strip_porcelain_path(rest),)
+        if xy == "??":
+            untracked.update(p for p in paths if p)
+        else:
+            tracked_dirty.update(p for p in paths if p)
+
+    incoming_set = set(incoming_paths)
+    tracked_hits = sorted(incoming_set & tracked_dirty)
+    untracked_hits = sorted(incoming_set & untracked)
+    if tracked_hits or untracked_hits:
+        result["dirty_conflict"] = True
+        result["has_untracked_conflict"] = bool(untracked_hits)
+        result["conflicting_paths"] = sorted(set(tracked_hits) | set(untracked_hits))
+    return result
+
+
+def _format_non_owner_dirs(non_owner_dirs: Sequence[Mapping[str, Any]]) -> str:
+    return ", ".join(f"{item['path']} (uid {item['owner_uid']})" for item in non_owner_dirs[:5])
+
+
+def heal_repo(
+    entry: RepoFreshness,
+    *,
+    stash_conflicts: bool = False,
+    backup_diverged: bool = False,
+    dry_run: bool = False,
+    timeout: float = 30.0,
+    post_pull_fn: Callable[[Path], Mapping[str, Any]] | None = None,
+) -> RepoHealResult:
+    """Attempt explicit, bounded recovery on a blocked local primary checkout."""
+    repo_path = Path(entry.repo_path)
+    before_sha = entry.local_default_sha or entry.head_sha
+    on_default = bool(entry.current_branch and entry.current_branch == entry.default_branch)
+
+    actions_taken: list[str] = []
+    chmod_dirs: list[str] = []
+    non_owner_dirs: list[dict[str, Any]] = []
+    removed_rebase_head = False
+    stash_ref = ""
+    backup_branch = ""
+    backup_sha = ""
+
+    def _make(
+        *,
+        action: str,
+        reason: str = "",
+        detail: str = "",
+        freshness: RepoFreshness = entry,
+    ) -> RepoHealResult:
+        after_sha = freshness.local_default_sha or freshness.head_sha
+        return RepoHealResult(
+            repo_name=entry.repo_name,
+            repo_path=entry.repo_path,
+            default_branch=entry.default_branch,
+            current_branch=entry.current_branch,
+            action=action,
+            reason=reason,
+            detail=detail,
+            dry_run=dry_run,
+            before_sha=before_sha,
+            after_sha=after_sha,
+            actions_taken=tuple(actions_taken),
+            chmod_dirs=tuple(chmod_dirs),
+            non_owner_dirs=tuple(non_owner_dirs),
+            removed_rebase_head=removed_rebase_head,
+            stash_ref=stash_ref,
+            backup_branch=backup_branch,
+            backup_sha=backup_sha,
+            freshness=freshness,
+        )
+
+    def _run_post_pull(freshness: RepoFreshness) -> RepoHealResult | None:
+        if post_pull_fn is None or dry_run:
+            return None
+        try:
+            post_res = post_pull_fn(repo_path)
+        except Exception as exc:
+            return _make(
+                action="failed",
+                reason="post_pull_failed",
+                detail=f"{type(exc).__name__}: {exc}",
+                freshness=freshness,
+            )
+        if isinstance(post_res, Mapping) and post_res.get("ok") is False:
+            p_reason, p_detail = _format_post_pull_failure(post_res)
+            return _make(
+                action="failed",
+                reason=p_reason,
+                detail=p_detail,
+                freshness=freshness,
+            )
+        return None
+
+    def _reprobe() -> RepoFreshness:
+        return probe_repo_freshness(
+            repo_path,
+            default_branch=entry.default_branch,
+            remote=entry.remote,
+            fetch=False,
+            repo_name=entry.repo_name,
+        )
+
+    if entry.status == "no_remote":
+        return _make(action="skipped", reason="no_remote")
+    if entry.status == "pinned":
+        return _make(action="skipped", reason="tag_pinned")
+    if entry.status == "offline":
+        return _make(action="skipped", reason="offline", detail=entry.fetch_error)
+    if entry.status == "error":
+        return _make(action="failed", reason="error", detail=entry.fetch_error or "git_error")
+
+    in_prog = _git_in_progress_op(repo_path)
+    if in_prog:
+        return _make(
+            action="skipped",
+            reason="git_operation_in_progress",
+            detail=f"{in_prog} in progress",
+        )
+    git_dir = _git_dir(repo_path)
+    if git_dir is not None and os.path.lexists(git_dir / "REBASE_HEAD"):
+        if not _is_orphaned_rebase_head(repo_path, git_dir):
+            return _make(
+                action="skipped",
+                reason="git_operation_in_progress",
+                detail="rebase in progress",
+            )
+        actions_taken.append("remove_orphaned_rebase_head")
+        if not dry_run:
+            try:
+                os.unlink(git_dir / "REBASE_HEAD")
+                removed_rebase_head = True
+            except OSError as exc:
+                return _make(
+                    action="failed",
+                    reason="rebase_head_remove_failed",
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
+        if not entry.is_behind:
+            if dry_run:
+                return _make(
+                    action="would_heal",
+                    reason="orphaned_rebase_head",
+                    detail="would remove orphaned .git/REBASE_HEAD",
+                )
+            return _make(
+                action="healed",
+                reason="orphaned_rebase_head",
+                detail="removed orphaned .git/REBASE_HEAD",
+                freshness=_reprobe(),
+            )
+
+    if not entry.is_behind:
+        return _make(action="up_to_date")
+    if not entry.remote_sha:
+        return _make(
+            action="failed",
+            reason="error",
+            detail=f"missing ref {entry.remote}/{entry.default_branch}",
+        )
+
+    if entry.ahead_count is not None and entry.ahead_count > 0:
+        if not backup_diverged:
+            return _make(
+                action="skipped",
+                reason="diverged",
+                detail=(
+                    f"local {entry.default_branch} diverged from {entry.remote}/{entry.default_branch} "
+                    f"(ahead {entry.ahead_count}, behind {entry.behind_count}); pass --backup-diverged to back up and reset"
+                ),
+            )
+        if not on_default:
+            return _make(
+                action="skipped",
+                reason="diverged_not_on_default",
+                detail=f"current branch {entry.current_branch or 'DETACHED'} is not {entry.default_branch}",
+            )
+        if entry.dirty or _git_is_dirty(repo_path) or _git_has_staged_changes(repo_path):
+            return _make(
+                action="skipped",
+                reason="diverged_dirty",
+                detail="working tree or index is dirty; refusing --backup-diverged reset",
+            )
+        target_head = _git_rev_parse(repo_path, "HEAD") or entry.head_sha
+        if not target_head:
+            return _make(action="failed", reason="error", detail="unable to resolve HEAD for backup branch")
+        safe_branch = entry.default_branch.replace("/", "-")
+        base_backup = f"backup/auto-heal-{safe_branch}-{target_head[:12]}"
+        candidate_backup = base_backup
+        existing_sha = _git_rev_parse(repo_path, f"refs/heads/{candidate_backup}")
+        if existing_sha and existing_sha != target_head:
+            candidate_backup = f"{base_backup}-{_utc_compact_stamp()}"
+            if _git_rev_parse(repo_path, f"refs/heads/{candidate_backup}") not in ("", target_head):
+                return _make(
+                    action="failed",
+                    reason="backup_branch_collision",
+                    detail=f"backup branch {candidate_backup} already points to a different commit",
+                )
+        backup_branch = candidate_backup
+        backup_sha = target_head
+        actions_taken.append(f"create_backup_branch:{backup_branch}")
+        actions_taken.append(f"reset_hard:{entry.remote}/{entry.default_branch}")
+        if dry_run:
+            return _make(
+                action="would_heal",
+                reason="diverged_backup_reset",
+                detail=f"would back up HEAD to {backup_branch} and reset to {entry.remote}/{entry.default_branch}",
+            )
+        if _git_rev_parse(repo_path, f"refs/heads/{backup_branch}") != target_head:
+            try:
+                br_proc = _run_git(repo_path, "branch", backup_branch, target_head, timeout=timeout)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return _make(
+                    action="failed",
+                    reason="backup_branch_failed",
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
+            if br_proc.returncode != 0:
+                raw_err = (br_proc.stderr or br_proc.stdout or f"git branch exited {br_proc.returncode}").strip()
+                return _make(
+                    action="failed",
+                    reason="backup_branch_failed",
+                    detail=_truncate_git_error(raw_err, "git branch failed"),
+                )
+        if _git_rev_parse(repo_path, f"refs/heads/{backup_branch}") != target_head:
+            return _make(
+                action="failed",
+                reason="backup_branch_verify_failed",
+                detail=f"backup branch {backup_branch} does not match HEAD {target_head[:12]}",
+            )
+        try:
+            rst_proc = _run_git(
+                repo_path,
+                "reset",
+                "--hard",
+                f"{entry.remote}/{entry.default_branch}",
+                timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return _make(
+                action="failed",
+                reason="reset_failed",
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+        if rst_proc.returncode != 0:
+            raw_err = (rst_proc.stderr or rst_proc.stdout or f"git reset exited {rst_proc.returncode}").strip()
+            return _make(
+                action="failed",
+                reason="reset_failed",
+                detail=_truncate_git_error(raw_err, "git reset --hard failed"),
+            )
+        updated = _reprobe()
+        post_err = _run_post_pull(updated)
+        if post_err is not None:
+            return post_err
+        return _make(
+            action="healed",
+            reason="diverged_backup_reset",
+            detail=f"backed up HEAD to {backup_branch} and reset to {entry.remote}/{entry.default_branch}",
+            freshness=updated,
+        )
+
+    if not on_default:
+        if not entry.local_default_sha:
+            return _make(
+                action="skipped",
+                reason="detached_head",
+                detail=f"detached HEAD behind {entry.remote}/{entry.default_branch} with no local {entry.default_branch} branch",
+            )
+        if dry_run:
+            actions_taken.append("ff_update_default_ref")
+            return _make(
+                action="would_heal" if removed_rebase_head or "remove_orphaned_rebase_head" in actions_taken else "would_pull",
+                reason="orphaned_rebase_head" if "remove_orphaned_rebase_head" in actions_taken else "behind",
+                detail=f"would fast-forward local {entry.default_branch} without touching checked-out branch",
+            )
+        pull_res = auto_pull_repo(entry, timeout=timeout)
+        if pull_res.action == "pulled":
+            healed = removed_rebase_head
+            return _make(
+                action="healed" if healed else "pulled",
+                reason="orphaned_rebase_head" if healed else "",
+                detail=pull_res.detail,
+                freshness=pull_res.freshness,
+            )
+        return _make(
+            action="failed",
+            reason=pull_res.reason,
+            detail=pull_res.detail,
+            freshness=pull_res.freshness,
+        )
+
+    if _git_has_staged_changes(repo_path):
+        return _make(
+            action="skipped",
+            reason="staged_changes",
+            detail="staged changes in index block fast-forward pull",
+        )
+
+    if dry_run:
+        blockers = _detect_dry_run_pull_blockers(repo_path, entry)
+        planned_reasons: list[str] = []
+        if "remove_orphaned_rebase_head" in actions_taken:
+            planned_reasons.append("orphaned_rebase_head")
+        perm_paths = blockers["permission_paths"]
+        if perm_paths:
+            planned_chmod, planned_non_owner, _rejected = _repair_permission_denied_subtrees(
+                repo_path,
+                perm_paths,
+                dry_run=True,
+            )
+            chmod_dirs.extend(planned_chmod)
+            non_owner_dirs.extend(planned_non_owner)
+            if non_owner_dirs:
+                return _make(
+                    action="failed",
+                    reason="permission_denied_non_owner",
+                    detail=f"non-user-owned directories block pull: {_format_non_owner_dirs(non_owner_dirs)}",
+                )
+            if chmod_dirs:
+                actions_taken.append("chmod_u_w")
+                planned_reasons.append("permission_denied")
+        if blockers["dirty_conflict"]:
+            if not stash_conflicts:
+                return _make(
+                    action="skipped",
+                    reason="dirty_conflict",
+                    detail="dirty/untracked files conflict with incoming changes; pass --stash-conflicts to stash and retry",
+                )
+            actions_taken.append("stash_conflicts_untracked" if blockers["has_untracked_conflict"] else "stash_conflicts")
+            planned_reasons.append("dirty_conflict")
+        actions_taken.append("pull_ff_only")
+        if planned_reasons:
+            return _make(
+                action="would_heal",
+                reason=planned_reasons[0],
+                detail=f"would run: {', '.join(actions_taken)}",
+            )
+        return _make(
+            action="would_pull",
+            reason="behind",
+            detail=f"would run git merge --ff-only {entry.remote}/{entry.default_branch}",
+        )
+
+    healed_reason = "orphaned_rebase_head" if removed_rebase_head else ""
+    stashed_once = False
+    stash_msg = ""
+    chmod_rounds = 0
+    for _attempt in range(5):
+        try:
+            proc = _run_git(
+                repo_path,
+                "merge",
+                "--ff-only",
+                f"{entry.remote}/{entry.default_branch}",
+                timeout=timeout,
+                non_interactive=True,
+            )
+        except subprocess.TimeoutExpired:
+            return _make(
+                action="failed",
+                reason="pull_failed",
+                detail=f"git merge --ff-only timed out after {timeout:.0f}s",
+            )
+        except OSError as exc:
+            return _make(
+                action="failed",
+                reason="pull_failed",
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+        if proc.returncode == 0:
+            updated = _reprobe()
+            post_err = _run_post_pull(updated)
+            if post_err is not None:
+                return post_err
+            if healed_reason or actions_taken:
+                detail_parts: list[str] = []
+                if removed_rebase_head:
+                    detail_parts.append("removed orphaned .git/REBASE_HEAD")
+                if chmod_dirs:
+                    detail_parts.append(f"chmod u+w on {len(chmod_dirs)} dir(s)")
+                if stash_msg:
+                    detail_parts.append(f"stashed conflicts as {stash_msg}")
+                return _make(
+                    action="healed",
+                    reason=healed_reason or "healed",
+                    detail="; ".join(detail_parts),
+                    freshness=updated,
+                )
+            return _make(action="pulled", freshness=updated)
+
+        raw_err = "\n".join(part for part in (proc.stderr, proc.stdout) if part).strip()
+        if not raw_err:
+            raw_err = f"git merge --ff-only exited {proc.returncode}"
+
+        if "permission denied" in raw_err.lower() and chmod_rounds < 3:
+            chmod_rounds += 1
+            perm_paths = _extract_permission_denied_paths(raw_err)
+            fixed_dirs, bad_owners, _rejected = _repair_permission_denied_subtrees(
+                repo_path,
+                perm_paths,
+                dry_run=False,
+            )
+            for d in fixed_dirs:
+                if d not in chmod_dirs:
+                    chmod_dirs.append(d)
+            for item in bad_owners:
+                if item not in non_owner_dirs:
+                    non_owner_dirs.append(item)
+            if bad_owners:
+                return _make(
+                    action="failed",
+                    reason="permission_denied_non_owner",
+                    detail=f"non-user-owned directories block pull: {_format_non_owner_dirs(non_owner_dirs)}",
+                )
+            if fixed_dirs:
+                if "chmod_u_w" not in actions_taken:
+                    actions_taken.append("chmod_u_w")
+                healed_reason = healed_reason or "permission_denied_chmod"
+                continue
+            return _make(
+                action="failed",
+                reason="permission_denied",
+                detail=_truncate_git_error(raw_err, "permission denied outside safe repo subtree"),
+            )
+
+        err_kind = _classify_ff_error(raw_err)
+        if err_kind == "dirty_conflict":
+            if not stash_conflicts:
+                return _make(
+                    action="skipped",
+                    reason="dirty_conflict",
+                    detail="dirty/untracked files conflict with incoming changes; pass --stash-conflicts to stash and retry",
+                )
+            if stashed_once:
+                return _make(
+                    action="failed",
+                    reason="dirty_conflict",
+                    detail=_truncate_git_error(raw_err, "dirty conflict persisted after stash"),
+                )
+            needs_untracked = "untracked working tree files" in raw_err.lower()
+            prev_stash = _git_rev_parse(repo_path, "stash@{0}")
+            stash_msg = f"factory-auto-heal-{_utc_compact_stamp()}"
+            stash_args = ["stash", "push"]
+            if needs_untracked:
+                stash_args.append("-u")
+            stash_args.extend(["-m", stash_msg])
+            try:
+                st_proc = _run_git(repo_path, *stash_args, timeout=timeout)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return _make(
+                    action="failed",
+                    reason="stash_failed",
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
+            st_out = "\n".join(part for part in (st_proc.stdout, st_proc.stderr) if part).strip()
+            if st_proc.returncode != 0:
+                return _make(
+                    action="failed",
+                    reason="stash_failed",
+                    detail=_truncate_git_error(st_out or f"git stash exited {st_proc.returncode}", "git stash push failed"),
+                )
+            new_stash = _git_rev_parse(repo_path, "stash@{0}")
+            if "no local changes to save" in st_out.lower() or not new_stash or new_stash == prev_stash:
+                return _make(
+                    action="failed",
+                    reason="stash_failed",
+                    detail=_truncate_git_error(
+                        st_out or "git stash push did not create a new stash entry",
+                        "git stash push did not create a new stash entry",
+                    ),
+                )
+            stashed_once = True
+            stash_ref = "stash@{0}"
+            actions_taken.append("stash_conflicts_untracked" if needs_untracked else "stash_conflicts")
+            healed_reason = healed_reason or "dirty_conflict_stashed"
+            continue
+
+        return _make(
+            action="failed",
+            reason=err_kind,
+            detail=_truncate_git_error(raw_err, f"git merge --ff-only exited {proc.returncode}"),
+        )
+
+    return _make(
+        action="failed",
+        reason="pull_failed",
+        detail="exceeded maximum heal retry attempts",
+    )
+
+
+def summarize_repo_heal(
+    results: Sequence[RepoHealResult],
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Summarize repo heal results into a JSON-serializable report."""
+    healed = [r for r in results if r.action == "healed"]
+    pulled = [r for r in results if r.action == "pulled"]
+    would_heal = [r for r in results if r.action in ("would_heal", "would_pull")]
+    up_to_date = [r for r in results if r.action == "up_to_date"]
+    skipped = [r for r in results if r.action == "skipped"]
+    failed = [r for r in results if r.action == "failed"]
+    return {
+        "summary": {
+            "ok": len(failed) == 0,
+            "dry_run": dry_run,
+            "total": len(results),
+            "healed_count": len(healed),
+            "pulled_count": len(pulled),
+            "would_heal_count": len(would_heal),
+            "up_to_date_count": len(up_to_date),
+            "skipped_count": len(skipped),
+            "failed_count": len(failed),
+        },
+        "results": [r.to_dict() for r in results],
+    }
+
+
+def format_heal_repos_text(report: Mapping[str, Any]) -> str:
+    """Format a fleet heal-repos report for terminal display."""
+    summary = report.get("summary") or {}
+    results = report.get("results") or []
+    lines: list[str] = []
+    mode = "DRY-RUN " if summary.get("dry_run") else ""
+    lines.append(
+        f"{mode}heal-repos: total={summary.get('total', 0)} "
+        f"healed={summary.get('healed_count', 0)} "
+        f"pulled={summary.get('pulled_count', 0)} "
+        f"would_heal={summary.get('would_heal_count', 0)} "
+        f"up_to_date={summary.get('up_to_date_count', 0)} "
+        f"skipped={summary.get('skipped_count', 0)} "
+        f"failed={summary.get('failed_count', 0)}"
+    )
+    for item in results:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("repo_name") or item.get("repo_path") or "?")
+        action = str(item.get("action") or "?")
+        reason = str(item.get("reason") or "")
+        detail = str(item.get("detail") or "")
+        header = f"  {name}: {action}"
+        if reason:
+            header = f"{header} ({reason})"
+        if detail:
+            header = f"{header} - {detail}"
+        lines.append(header)
+        chmod_dirs = item.get("chmod_dirs") or []
+        if chmod_dirs:
+            lines.append(f"    chmod u+w: {len(chmod_dirs)} dir(s)")
+        non_owner = item.get("non_owner_dirs") or []
+        if non_owner:
+            lines.append(f"    non-owner: {_format_non_owner_dirs(non_owner)}")
+        if item.get("stash_ref"):
+            lines.append(f"    stash: {item['stash_ref']}")
+        if item.get("backup_branch"):
+            lines.append(f"    backup: {item['backup_branch']}")
+    if "alerts_resolved" in report or "alerts_opened" in report:
+        lines.append(
+            f"  alerts: opened={report.get('alerts_opened', 0)} resolved={report.get('alerts_resolved', 0)}"
+        )
+    return "\n".join(lines)

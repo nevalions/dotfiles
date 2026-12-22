@@ -409,11 +409,14 @@ LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES: tuple[str, ...] = (
 )
 from .git_freshness import (
     RepoFreshness,
+    RepoHealResult,
     RepoPullResult,
     auto_pull_repo,
+    heal_repo,
     probe_local_repo_freshness,
     resolve_origin_base,
     summarize_repo_freshness,
+    summarize_repo_heal,
 )
 from .herdr_backends import (
     AGY_ELIGIBILITY_ERROR_RE,
@@ -3795,7 +3798,7 @@ class FactoryController:
             )
             if created:
                 alerts_opened += 1
-        else:
+        elif dotfiles_entry is not None or repos is None:
             alerts_resolved += self.ledger.resolve_alerts(
                 dedupe_key="hq:git_freshness:dotfiles",
                 source="git_freshness",
@@ -3834,7 +3837,7 @@ class FactoryController:
             )
             if created:
                 alerts_opened += 1
-        else:
+        elif wiki_entry is not None or repos is None:
             alerts_resolved += self.ledger.resolve_alerts(
                 dedupe_key="hq:git_freshness:wiki",
                 source="git_freshness",
@@ -3843,9 +3846,11 @@ class FactoryController:
 
         other_breaking: list[tuple[RepoFreshness, str, str]] = []
         other_pulled = False
+        other_entries_checked = False
         for entry in final_entries:
             if entry is dotfiles_entry or entry is wiki_entry:
                 continue
+            other_entries_checked = True
             if _was_pulled(entry):
                 other_pulled = True
             needs, reason, detail = _needs_manual_alert(entry)
@@ -3880,7 +3885,7 @@ class FactoryController:
             )
             if created:
                 alerts_opened += 1
-        else:
+        elif other_entries_checked or repos is None:
             alerts_resolved += self.ledger.resolve_alerts(
                 dedupe_key="hq:git_freshness:repos",
                 source="git_freshness",
@@ -3894,6 +3899,150 @@ class FactoryController:
             "alerts_opened": alerts_opened,
             "alerts_resolved": alerts_resolved,
         }
+
+    def heal_repos(
+        self,
+        *,
+        repos: Sequence[str | Path | tuple[str, Path]] | None = None,
+        wiki_dir: str | Path | None = None,
+        home: Path | None = None,
+        stash_conflicts: bool = False,
+        backup_diverged: bool = False,
+        dry_run: bool = False,
+        fetch: bool = True,
+        dotfiles_sync_fn: Callable[[Path], Mapping[str, Any]] | None = None,
+        refresh_alerts: bool = True,
+    ) -> dict[str, Any]:
+        raw_entries = probe_local_repo_freshness(
+            repos=repos,
+            wiki_dir=wiki_dir,
+            home=home,
+            fetch=fetch,
+            fetch_timeout=20.0,
+        )
+
+        try:
+            real_dotfiles_path = (Path.home() / "dotfiles").resolve()
+        except OSError:
+            real_dotfiles_path = Path.home() / "dotfiles"
+
+        def _is_dotfiles(entry: RepoFreshness) -> bool:
+            return entry.repo_name == "dotfiles" or Path(entry.repo_path).name == "dotfiles"
+
+        def _is_wiki(entry: RepoFreshness) -> bool:
+            return entry.repo_name == "wiki" or Path(entry.repo_path).name == "linroot-wiki-code"
+
+        def _default_dotfiles_sync(repo_dir: Path) -> Mapping[str, Any]:
+            from .fleet import sync_local_dotfiles
+
+            return sync_local_dotfiles(repo_dir=repo_dir, pull=False, ensure_services=False)
+
+        results: list[RepoHealResult] = []
+        for entry in raw_entries:
+            is_df = _is_dotfiles(entry)
+            is_wk = _is_wiki(entry)
+            post_fn: Callable[[Path], Mapping[str, Any]] | None = None
+            if is_df and not dry_run:
+                if dotfiles_sync_fn is not None:
+                    post_fn = dotfiles_sync_fn
+                else:
+                    try:
+                        entry_resolved = Path(entry.repo_path).resolve()
+                    except OSError:
+                        entry_resolved = Path(entry.repo_path)
+                    if entry_resolved == real_dotfiles_path:
+                        post_fn = _default_dotfiles_sync
+
+            wiki_lock_acquired = False
+            if is_wk and not dry_run:
+                try:
+                    wiki_lock_acquired, _holder = self.ledger.acquire_lock("wiki", holder="git_freshness_heal")
+                except Exception:
+                    wiki_lock_acquired = False
+                if not wiki_lock_acquired:
+                    sha = entry.local_default_sha or entry.head_sha
+                    results.append(
+                        RepoHealResult(
+                            repo_name=entry.repo_name,
+                            repo_path=entry.repo_path,
+                            default_branch=entry.default_branch,
+                            current_branch=entry.current_branch,
+                            action="skipped",
+                            reason="wiki_locked",
+                            detail="wiki lock is currently held",
+                            dry_run=dry_run,
+                            before_sha=sha,
+                            after_sha=sha,
+                            actions_taken=(),
+                            chmod_dirs=(),
+                            non_owner_dirs=(),
+                            removed_rebase_head=False,
+                            stash_ref="",
+                            backup_branch="",
+                            backup_sha="",
+                            freshness=entry,
+                        )
+                    )
+                    continue
+            try:
+                res = heal_repo(
+                    entry,
+                    stash_conflicts=stash_conflicts,
+                    backup_diverged=backup_diverged,
+                    dry_run=dry_run,
+                    post_pull_fn=post_fn,
+                )
+            finally:
+                if wiki_lock_acquired:
+                    try:
+                        self.ledger.release_lock("wiki", holder="git_freshness_heal")
+                    except Exception:
+                        pass
+            results.append(res)
+
+        report = summarize_repo_heal(results, dry_run=dry_run)
+        if not dry_run:
+            mutated = [r for r in results if r.action in ("healed", "pulled")]
+            if mutated:
+                try:
+                    self.ledger.record_event(
+                        "git_freshness_healed",
+                        {
+                            "count": len(mutated),
+                            "repos": [
+                                {
+                                    "repo_name": r.repo_name,
+                                    "repo_path": r.repo_path,
+                                    "action": r.action,
+                                    "reason": r.reason,
+                                    "before_sha": r.before_sha,
+                                    "after_sha": r.after_sha,
+                                    "actions_taken": list(r.actions_taken),
+                                    "stash_ref": r.stash_ref,
+                                    "backup_branch": r.backup_branch,
+                                }
+                                for r in mutated
+                            ],
+                        },
+                    )
+                except Exception:
+                    pass
+            if refresh_alerts:
+                target_repos = [(e.repo_name, Path(e.repo_path)) for e in raw_entries]
+                alert_res = self.sync_git_freshness_alerts(
+                    fetch=False,
+                    repos=target_repos,
+                    wiki_dir=wiki_dir,
+                    dotfiles_sync_fn=dotfiles_sync_fn,
+                )
+                report["alerts_opened"] = int(alert_res.get("alerts_opened") or 0)
+                report["alerts_resolved"] = int(alert_res.get("alerts_resolved") or 0)
+                report["alert_refresh"] = {
+                    "breaking_count": int(alert_res.get("breaking_count") or 0),
+                    "alerts_opened": report["alerts_opened"],
+                    "alerts_resolved": report["alerts_resolved"],
+                }
+        return report
 
     def _maybe_kick_git_freshness_async(self) -> bool:
         raw_interval = os.environ.get("FACTORY_GIT_FRESHNESS_INTERVAL_S", "600").strip()

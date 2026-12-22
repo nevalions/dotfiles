@@ -35,9 +35,14 @@ from lib.dashboard import (
 from lib.flash_bumps import try_flash_pin_bump_fast_path
 from lib import git_freshness as gf_mod
 from lib.git_freshness import (
+    _extract_permission_denied_paths,
+    _git_in_progress_op,
+    _repair_permission_denied_subtrees,
+    _resolve_confined_subtree,
     auto_pull_repo,
     discover_freshness_repos,
     ephemeral_origin_worktree,
+    heal_repo,
     probe_local_repo_freshness,
     probe_repo_freshness,
     summarize_repo_freshness,
@@ -1245,6 +1250,643 @@ class TestThinkerFlashProactiveCapabilities(unittest.TestCase):
             sf = subprocess.run([sys.executable, "-c", single_fetch_script], capture_output=True, text=True, check=True)
             sf_data = json.loads(sf.stdout)
             self.assertEqual(len(sf_data["calls"]), 1, msg=sf_data)
+
+
+class TestPinnedTagOrphanedRebaseAndHealRepos(unittest.TestCase):
+    def _make_controller(self, db_path: Path) -> tuple[FactoryController, FactoryLedger]:
+        ledger = FactoryLedger(db_path=db_path)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=_FakeHerdr(),
+            jev=FactoryJevRouter(jev_client=_StubJevClient(), sink=lambda _r: None),
+            prompts_dir=PROMPTS_DIR,
+            dry_run=True,
+        )
+        return ctl, ledger
+
+    def test_detached_single_tag_clone_is_pinned_and_negative_control(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-tag-") as td:
+            base = Path(td)
+            origin, seed = _init_repo_with_origin(base, name="shepherdr")
+            _git(seed, "tag", "v1.2.3")
+            _git(seed, "push", "origin", "v1.2.3")
+            _advance_origin(base, origin, filename="after-tag.txt", content="newer\n")
+
+            pinned = base / "shepherdr-pinned"
+            subprocess.run(
+                ["git", "clone", "--branch", "v1.2.3", "--single-branch", str(origin), str(pinned)],
+                check=True,
+                capture_output=True,
+            )
+            _git(pinned, "config", "remote.origin.fetch", "+refs/tags/v1.2.3:refs/tags/v1.2.3")
+            for ref in _git(pinned, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes").splitlines():
+                if ref:
+                    _git(pinned, "update-ref", "-d", ref)
+
+            res = probe_repo_freshness(pinned, fetch=True, repo_name="shepherdr")
+            self.assertEqual(res.status, "pinned")
+            self.assertEqual(res.summary_label(), "pinned")
+            self.assertFalse(res.fetch_attempted)
+            self.assertFalse(res.needs_attention)
+            self.assertFalse(res.is_behind)
+            self.assertFalse(res.is_offline)
+
+            summary = summarize_repo_freshness([res])
+            self.assertEqual(summary["pinned_count"], 1)
+            self.assertEqual(summary["behind_count"], 0)
+            self.assertEqual(summary["error_count"], 0)
+            self.assertEqual(summary["offline_count"], 0)
+
+            pull_res = auto_pull_repo(res)
+            self.assertEqual(pull_res.action, "skipped")
+            self.assertFalse(pull_res.breaking)
+            self.assertEqual(pull_res.reason, "tag_pinned")
+
+            heal_res = heal_repo(res)
+            self.assertEqual(heal_res.action, "skipped")
+            self.assertEqual(heal_res.reason, "tag_pinned")
+
+            ctl, ledger = self._make_controller(base / "state.db")
+            alert_res = ctl.sync_git_freshness_alerts(fetch=True, repos=[("shepherdr", pinned)])
+            self.assertEqual(alert_res["pinned_count"], 1)
+            self.assertEqual(alert_res["breaking_count"], 0)
+            self.assertEqual(alert_res["alerts_opened"], 0)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            att = collect_attention(lanes=[], releases=[], progress={}, alerts=[], git_freshness=alert_res)
+            self.assertEqual(att, [])
+            snap = build_hq_snapshot(
+                beads_snapshot={},
+                lanes=[],
+                releases=[],
+                events=[],
+                alerts=[],
+                stats_report=None,
+                git_freshness=alert_res,
+            )
+            self.assertEqual(snap["git_freshness"]["pinned_count"], 1)
+            self.assertEqual(snap["git_freshness"]["breaking_count"], 0)
+
+            normal = base / "shepherdr-normal"
+            subprocess.run(["git", "clone", str(origin), str(normal)], check=True, capture_output=True)
+            _git(normal, "checkout", "--detach", "v1.2.3")
+            normal_res = probe_repo_freshness(normal, fetch=True, repo_name="shepherdr-normal")
+            self.assertNotEqual(normal_res.status, "pinned")
+
+            detached_with_heads = base / "shepherdr-heads"
+            subprocess.run(["git", "clone", str(origin), str(detached_with_heads)], check=True, capture_output=True)
+            _git(detached_with_heads, "checkout", "--detach", "v1.2.3")
+            _git(detached_with_heads, "config", "--add", "remote.origin.fetch", "+refs/tags/v1.2.3:refs/tags/v1.2.3")
+            dh_res = probe_repo_freshness(detached_with_heads, fetch=False, repo_name="shepherdr-heads")
+            self.assertNotEqual(dh_res.status, "pinned")
+
+    def test_orphaned_rebase_head_vs_active_rebase_and_heal(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-rebase-") as td:
+            base = Path(td)
+            origin, repo = _init_repo_with_origin(base, name="yt-downloader")
+            upstream_sha = _advance_origin(base, origin, filename="new.txt", content="u\n")
+            rebase_head = repo / ".git" / "REBASE_HEAD"
+            rebase_head.write_text(_git(repo, "rev-parse", "HEAD") + "\n", encoding="utf-8")
+
+            self.assertEqual(_git_in_progress_op(repo), "")
+
+            ctl, ledger = self._make_controller(base / "state.db")
+            dry = ctl.heal_repos(repos=[("yt-downloader", repo)], dry_run=True)
+            self.assertTrue(rebase_head.exists())
+            self.assertEqual(dry["results"][0]["action"], "would_heal")
+            self.assertIn("remove_orphaned_rebase_head", dry["results"][0]["actions_taken"])
+            self.assertEqual(ledger.list_events(), [])
+
+            healed = ctl.heal_repos(repos=[("yt-downloader", repo)], dry_run=False)
+            self.assertTrue(healed["summary"]["ok"])
+            self.assertEqual(healed["results"][0]["action"], "healed")
+            self.assertTrue(healed["results"][0]["removed_rebase_head"])
+            self.assertFalse(rebase_head.exists())
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), upstream_sha)
+
+            for marker in ("rebase-merge", "rebase-apply"):
+                mpath = repo / ".git" / marker
+                mpath.mkdir(exist_ok=True)
+                rebase_head.write_text(upstream_sha + "\n", encoding="utf-8")
+                self.assertEqual(_git_in_progress_op(repo), "rebase")
+                active_res = ctl.heal_repos(repos=[("yt-downloader", repo)], dry_run=False)
+                self.assertEqual(active_res["results"][0]["action"], "skipped")
+                self.assertEqual(active_res["results"][0]["reason"], "git_operation_in_progress")
+                self.assertTrue(rebase_head.exists())
+                mpath.rmdir()
+                rebase_head.unlink()
+
+            rebase_head.write_text(upstream_sha + "\n", encoding="utf-8")
+            _git(repo, "checkout", "--detach", "HEAD")
+            self.assertEqual(_git_in_progress_op(repo), "rebase")
+            det_res = ctl.heal_repos(repos=[("yt-downloader", repo)], dry_run=False)
+            self.assertEqual(det_res["results"][0]["action"], "skipped")
+            self.assertTrue(rebase_head.exists())
+            _git(repo, "checkout", "main")
+            rebase_head.unlink()
+
+            sym_target = base / "fake-head"
+            sym_target.write_text(upstream_sha + "\n", encoding="utf-8")
+            rebase_head.symlink_to(sym_target)
+            self.assertEqual(_git_in_progress_op(repo), "rebase")
+            sym_res = ctl.heal_repos(repos=[("yt-downloader", repo)], dry_run=False)
+            self.assertEqual(sym_res["results"][0]["action"], "skipped")
+            self.assertTrue(os.path.lexists(rebase_head))
+            rebase_head.unlink()
+
+            _advance_origin(base, origin, filename="app.py", content="version = 2\n", peer_name="p-rb-c1")
+            _git(repo, "checkout", "-b", "side-conflict")
+            (repo / "app.py").write_text("version = 999\n", encoding="utf-8")
+            _git(repo, "add", "app.py")
+            _git(repo, "commit", "-m", "side edit")
+            _git(repo, "fetch", "origin", "main")
+            subprocess.run(["git", "merge", "origin/main"], cwd=str(repo), capture_output=True)
+            if (repo / ".git" / "MERGE_HEAD").exists():
+                (repo / ".git" / "MERGE_HEAD").unlink()
+            rebase_head.write_text(_git(repo, "rev-parse", "HEAD") + "\n", encoding="utf-8")
+            self.assertEqual(_git_in_progress_op(repo), "rebase")
+            unmerged_res = heal_repo(probe_repo_freshness(repo, fetch=False, repo_name="yt-downloader"))
+            self.assertEqual(unmerged_res.action, "skipped")
+            self.assertTrue(rebase_head.exists())
+            rebase_head.unlink()
+            _git(repo, "reset", "--hard", "HEAD")
+
+            rebase_head.write_text(_git(repo, "rev-parse", "HEAD") + "\n", encoding="utf-8")
+            self.assertEqual(_git_in_progress_op(repo), "")
+            up_to_date_entry = probe_repo_freshness(repo, default_branch="side-conflict", fetch=False, repo_name="yt-downloader")
+            up_heal = heal_repo(up_to_date_entry)
+            self.assertEqual(up_heal.action, "healed")
+            self.assertEqual(up_heal.reason, "orphaned_rebase_head")
+            self.assertFalse(rebase_head.exists())
+
+            _git(repo, "checkout", "main")
+            ap_origin_up = _advance_origin(base, origin, filename="ap.txt", content="ap\n", peer_name="p-rb-ap")
+            rebase_head.write_text(_git(repo, "rev-parse", "HEAD") + "\n", encoding="utf-8")
+            ap_entry = probe_repo_freshness(repo, fetch=True, repo_name="yt-downloader")
+            ap_res = auto_pull_repo(ap_entry)
+            self.assertEqual(ap_res.action, "pulled")
+            self.assertFalse(ap_res.breaking)
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), ap_origin_up)
+            rebase_head.unlink()
+
+    def test_permission_denied_vendor_chmod_dry_run_non_owner_and_confinement(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-perm-") as td:
+            base = Path(td)
+            origin, repo = _init_repo_with_origin(base, name="stream-ui")
+            vendor_sub = repo / "vendor" / "pkg"
+            vendor_sub.mkdir(parents=True)
+            vendor_file = vendor_sub / "lib.go"
+            vendor_file.write_text("package pkg\n", encoding="utf-8")
+            _git(repo, "add", "vendor")
+            _git(repo, "commit", "-m", "add vendor")
+            _git(repo, "push", "origin", "main")
+            upstream_sha = _advance_origin(
+                base,
+                origin,
+                filename="vendor/pkg/lib.go",
+                content="package pkg // v2\n",
+                peer_name="p-perm",
+            )
+            os.chmod(vendor_sub, 0o555)
+            os.chmod(repo / "vendor", 0o555)
+            try:
+                ctl, ledger = self._make_controller(base / "state.db")
+                outside = base / "outside"
+                outside.mkdir()
+                outside_link = base / "escape-link"
+                outside_link.symlink_to(outside)
+                self.assertIsNone(_resolve_confined_subtree(repo, "../outside/x.go"))
+                self.assertIsNone(_resolve_confined_subtree(repo, ".git/index"))
+                self.assertIsNone(_resolve_confined_subtree(repo, str(outside / "x.go")))
+
+                os.chmod(repo / "vendor", 0o755)
+                (repo / "vendor" / "sym").symlink_to(outside)
+                self.assertIsNone(_resolve_confined_subtree(repo, "vendor/sym/x.go"))
+                (repo / "vendor" / "sym").unlink()
+                os.chmod(repo / "vendor", 0o555)
+
+                dry = ctl.heal_repos(repos=[("stream-ui", repo)], dry_run=True)
+                self.assertEqual(dry["results"][0]["action"], "would_heal")
+                self.assertIn("chmod_u_w", dry["results"][0]["actions_taken"])
+                self.assertEqual(os.stat(vendor_sub).st_mode & 0o777, 0o555)
+                self.assertEqual(os.stat(repo / "vendor").st_mode & 0o777, 0o555)
+
+                real_uid = os.geteuid()
+                with mock.patch("lib.git_freshness.os.geteuid", return_value=real_uid + 12345):
+                    non_owner_dirs = _repair_permission_denied_subtrees(
+                        repo,
+                        ["vendor/pkg/lib.go"],
+                        dry_run=False,
+                    )
+                    self.assertEqual(len(non_owner_dirs[0]), 0)
+                    self.assertTrue(len(non_owner_dirs[1]) >= 1)
+                    self.assertEqual(non_owner_dirs[1][0]["owner_uid"], real_uid)
+                    self.assertEqual(os.stat(vendor_sub).st_mode & 0o777, 0o555)
+
+                with mock.patch("lib.git_freshness.os.geteuid", return_value=real_uid + 12345):
+                    non_owner_res = ctl.heal_repos(repos=[("stream-ui", repo)], dry_run=False)
+                self.assertFalse(non_owner_res["summary"]["ok"])
+                self.assertEqual(non_owner_res["results"][0]["action"], "failed")
+                self.assertEqual(non_owner_res["results"][0]["reason"], "permission_denied_non_owner")
+                self.assertTrue(non_owner_res["results"][0]["non_owner_dirs"])
+                self.assertEqual(os.stat(vendor_sub).st_mode & 0o777, 0o555)
+
+                if real_uid != 0:
+                    healed = ctl.heal_repos(repos=[("stream-ui", repo)], dry_run=False)
+                    self.assertTrue(healed["summary"]["ok"])
+                    self.assertEqual(healed["results"][0]["action"], "healed")
+                    self.assertEqual(healed["results"][0]["reason"], "permission_denied_chmod")
+                    self.assertIn("vendor/pkg", healed["results"][0]["chmod_dirs"])
+                    self.assertEqual(_git(repo, "rev-parse", "HEAD"), upstream_sha)
+                    self.assertEqual(ledger.list_alerts(open_only=True), [])
+            finally:
+                for d in (vendor_sub, repo / "vendor"):
+                    if d.exists():
+                        os.chmod(d, 0o755)
+
+            self.assertEqual(
+                _extract_permission_denied_paths(
+                    "fatal: cannot create directory at 'vendor/pkg/newdir': Permission denied"
+                ),
+                ["vendor/pkg/newdir"],
+            )
+            self.assertEqual(
+                _extract_permission_denied_paths(
+                    "fatal: cannot create directory at vendor/pkg/unquoted: Permission denied"
+                ),
+                ["vendor/pkg/unquoted"],
+            )
+            self.assertEqual(
+                _extract_permission_denied_paths(
+                    "error: something went wrong on 'vendor/pkg/alt': Permission denied"
+                ),
+                ["vendor/pkg/alt"],
+            )
+
+            origin_mk, repo_mk = _init_repo_with_origin(base, name="stream-controller")
+            mk_vendor_sub = repo_mk / "vendor" / "pkg"
+            mk_vendor_sub.mkdir(parents=True)
+            (mk_vendor_sub / "base.go").write_text("package pkg\n", encoding="utf-8")
+            _git(repo_mk, "add", "vendor")
+            _git(repo_mk, "commit", "-m", "add vendor base")
+            _git(repo_mk, "push", "origin", "main")
+            mk_up = _advance_origin(
+                base,
+                origin_mk,
+                filename="vendor/pkg/newdir/added.go",
+                content="package newdir\n",
+                peer_name="p-perm-mkdir",
+            )
+            os.chmod(mk_vendor_sub, 0o555)
+            os.chmod(repo_mk / "vendor", 0o555)
+            try:
+                if os.geteuid() != 0:
+                    mk_ctl, mk_ledger = self._make_controller(base / "state-mk.db")
+                    mk_healed = mk_ctl.heal_repos(repos=[("stream-controller", repo_mk)], dry_run=False)
+                    self.assertTrue(mk_healed["summary"]["ok"], msg=mk_healed)
+                    self.assertEqual(mk_healed["results"][0]["action"], "healed")
+                    self.assertEqual(mk_healed["results"][0]["reason"], "permission_denied_chmod")
+                    self.assertIn("vendor/pkg", mk_healed["results"][0]["chmod_dirs"])
+                    self.assertEqual(_git(repo_mk, "rev-parse", "HEAD"), mk_up)
+                    self.assertTrue((repo_mk / "vendor" / "pkg" / "newdir" / "added.go").exists())
+                    self.assertEqual(mk_ledger.list_alerts(open_only=True), [])
+            finally:
+                for d in (
+                    repo_mk / "vendor" / "pkg" / "newdir",
+                    mk_vendor_sub,
+                    repo_mk / "vendor",
+                ):
+                    if d.exists():
+                        os.chmod(d, 0o755)
+
+    def test_dirty_conflict_stash_tracked_and_untracked(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-stash-") as td:
+            base = Path(td)
+            ctl, ledger = self._make_controller(base / "state.db")
+
+            origin1, repo1 = _init_repo_with_origin(base, name="cluster-agent")
+            up1 = _advance_origin(base, origin1, filename="app.py", content="version = 2\n", peer_name="p-ca1")
+            (repo1 / "app.py").write_text("local edit\n", encoding="utf-8")
+
+            skip_res = ctl.heal_repos(repos=[("cluster-agent", repo1)], dry_run=False)
+            self.assertEqual(skip_res["results"][0]["action"], "skipped")
+            self.assertEqual(skip_res["results"][0]["reason"], "dirty_conflict")
+            self.assertEqual((repo1 / "app.py").read_text(encoding="utf-8"), "local edit\n")
+
+            dry_res = ctl.heal_repos(
+                repos=[("cluster-agent", repo1)],
+                stash_conflicts=True,
+                dry_run=True,
+            )
+            self.assertEqual(dry_res["results"][0]["action"], "would_heal")
+            self.assertIn("stash_conflicts", dry_res["results"][0]["actions_taken"])
+            self.assertEqual(_git(repo1, "stash", "list"), "")
+
+            live_res = ctl.heal_repos(
+                repos=[("cluster-agent", repo1)],
+                stash_conflicts=True,
+                dry_run=False,
+            )
+            self.assertTrue(live_res["summary"]["ok"])
+            self.assertEqual(live_res["results"][0]["action"], "healed")
+            self.assertEqual(live_res["results"][0]["stash_ref"], "stash@{0}")
+            self.assertIn("factory-auto-heal-", _git(repo1, "stash", "list"))
+            self.assertEqual(_git(repo1, "rev-parse", "HEAD"), up1)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            origin2, repo2 = _init_repo_with_origin(base, name="cluster-untracked")
+            up2 = _advance_origin(base, origin2, filename="newfile.txt", content="from origin\n", peer_name="p-ca2")
+            (repo2 / "newfile.txt").write_text("local untracked\n", encoding="utf-8")
+            dry2 = ctl.heal_repos(repos=[("cluster-untracked", repo2)], stash_conflicts=True, dry_run=True)
+            self.assertEqual(dry2["results"][0]["action"], "would_heal")
+            self.assertIn("stash_conflicts_untracked", dry2["results"][0]["actions_taken"])
+            self.assertTrue((repo2 / "newfile.txt").exists())
+
+            live2 = ctl.heal_repos(repos=[("cluster-untracked", repo2)], stash_conflicts=True, dry_run=False)
+            self.assertTrue(live2["summary"]["ok"])
+            self.assertEqual(live2["results"][0]["action"], "healed")
+            self.assertIn("factory-auto-heal-", _git(repo2, "stash", "list"))
+            self.assertEqual(_git(repo2, "rev-parse", "HEAD"), up2)
+            self.assertEqual((repo2 / "newfile.txt").read_text(encoding="utf-8"), "from origin\n")
+
+            origin3, repo3 = _init_repo_with_origin(base, name="cluster-preexisting")
+            (repo3 / "app.py").write_text("user wip\n", encoding="utf-8")
+            _git(repo3, "stash", "push", "-m", "user-preexisting-stash")
+            pre_sha = _git(repo3, "rev-parse", "stash@{0}")
+            up3 = _advance_origin(base, origin3, filename="app.py", content="version = 3\n", peer_name="p-ca3")
+            (repo3 / "app.py").write_text("conflicting edit\n", encoding="utf-8")
+
+            entry3 = probe_repo_freshness(repo3, fetch=True, repo_name="cluster-preexisting")
+            real_run_git = gf_mod._run_git
+
+            def _fake_noop_stash(rp: Path, *args: str, **kwargs):
+                if args and args[0] == "stash":
+                    return subprocess.CompletedProcess(
+                        ["git", *args],
+                        returncode=0,
+                        stdout="No local changes to save\n",
+                        stderr="",
+                    )
+                return real_run_git(rp, *args, **kwargs)
+
+            with mock.patch("lib.git_freshness._run_git", side_effect=_fake_noop_stash):
+                noop_res = heal_repo(entry3, stash_conflicts=True, dry_run=False)
+            self.assertEqual(noop_res.action, "failed")
+            self.assertEqual(noop_res.reason, "stash_failed")
+            self.assertEqual(noop_res.stash_ref, "")
+            self.assertEqual(_git(repo3, "rev-parse", "stash@{0}"), pre_sha)
+
+            live3 = ctl.heal_repos(
+                repos=[("cluster-preexisting", repo3)],
+                stash_conflicts=True,
+                dry_run=False,
+            )
+            self.assertTrue(live3["summary"]["ok"], msg=live3)
+            self.assertEqual(live3["results"][0]["action"], "healed")
+            self.assertEqual(live3["results"][0]["stash_ref"], "stash@{0}")
+            self.assertNotEqual(_git(repo3, "rev-parse", "stash@{0}"), pre_sha)
+            self.assertEqual(_git(repo3, "rev-parse", "stash@{1}"), pre_sha)
+            stash_log = _git(repo3, "stash", "list")
+            self.assertIn("factory-auto-heal-", stash_log.splitlines()[0])
+            self.assertIn("user-preexisting-stash", stash_log.splitlines()[1])
+            self.assertEqual(_git(repo3, "rev-parse", "HEAD"), up3)
+
+    def test_diverged_backup_branch_and_alert_refresh_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-div-") as td:
+            base = Path(td)
+            origin, repo = _init_repo_with_origin(base, name="uploader")
+            (repo / "local.txt").write_text("local\n", encoding="utf-8")
+            _git(repo, "add", "local.txt")
+            _git(repo, "commit", "-m", "local diverged commit")
+            local_head = _git(repo, "rev-parse", "HEAD")
+            upstream_sha = _advance_origin(base, origin, filename="remote.txt", content="remote\n", peer_name="p-up")
+
+            ctl, ledger = self._make_controller(base / "state.db")
+            ledger.open_alert(
+                "dotfiles auto-pull blocked",
+                body="keep me",
+                source="git_freshness",
+                repo="dotfiles",
+                dedupe_key="hq:git_freshness:dotfiles",
+            )
+            ledger.open_alert(
+                "wiki auto-pull blocked",
+                body="keep me",
+                source="git_freshness",
+                repo="wiki",
+                dedupe_key="hq:git_freshness:wiki",
+            )
+            ledger.open_alert(
+                "1 local repo(s) auto-pull blocked",
+                body="uploader diverged",
+                source="git_freshness",
+                dedupe_key="hq:git_freshness:repos",
+            )
+
+            no_flag = ctl.heal_repos(repos=[("uploader", repo)], dry_run=False)
+            self.assertEqual(no_flag["results"][0]["action"], "skipped")
+            self.assertEqual(no_flag["results"][0]["reason"], "diverged")
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), local_head)
+            self.assertEqual(len(ledger.list_alerts(open_only=True)), 3)
+
+            (repo / "dirty.tmp").write_text("dirty\n", encoding="utf-8")
+            dirty_div = ctl.heal_repos(repos=[("uploader", repo)], backup_diverged=True, dry_run=False)
+            self.assertEqual(dirty_div["results"][0]["action"], "skipped")
+            self.assertEqual(dirty_div["results"][0]["reason"], "diverged_dirty")
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), local_head)
+            (repo / "dirty.tmp").unlink()
+
+            dry_div = ctl.heal_repos(repos=[("uploader", repo)], backup_diverged=True, dry_run=True)
+            self.assertEqual(dry_div["results"][0]["action"], "would_heal")
+            expected_backup = f"backup/auto-heal-main-{local_head[:12]}"
+            self.assertEqual(dry_div["results"][0]["backup_branch"], expected_backup)
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), local_head)
+            self.assertEqual(
+                subprocess.run(
+                    ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{expected_backup}"],
+                    cwd=str(repo),
+                    capture_output=True,
+                ).returncode,
+                1,
+            )
+
+            healed = ctl.heal_repos(repos=[("uploader", repo)], backup_diverged=True, dry_run=False)
+            self.assertTrue(healed["summary"]["ok"])
+            self.assertEqual(healed["results"][0]["action"], "healed")
+            self.assertEqual(healed["results"][0]["backup_branch"], expected_backup)
+            self.assertEqual(_git(repo, "rev-parse", f"refs/heads/{expected_backup}"), local_head)
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), upstream_sha)
+            remaining_keys = {a.dedupe_key for a in ledger.list_alerts(open_only=True)}
+            self.assertEqual(remaining_keys, {"hq:git_freshness:dotfiles", "hq:git_freshness:wiki"})
+            self.assertGreaterEqual(healed["alerts_resolved"], 1)
+
+            df_origin, df_repo = _init_repo_with_origin(base, name="dotfiles")
+            df_up = _advance_origin(base, df_origin, filename="df.txt", content="ok\n", peer_name="p-df-scope")
+            ledger.open_alert(
+                "1 local repo(s) auto-pull blocked",
+                body="unrelated broken repo",
+                source="git_freshness",
+                dedupe_key="hq:git_freshness:repos",
+            )
+            df_heal = ctl.heal_repos(
+                repos=[("dotfiles", df_repo)],
+                dry_run=False,
+                dotfiles_sync_fn=lambda _p: {"ok": True},
+            )
+            self.assertTrue(df_heal["summary"]["ok"], msg=df_heal)
+            self.assertEqual(_git(df_repo, "rev-parse", "HEAD"), df_up)
+            after_df_keys = {a.dedupe_key for a in ledger.list_alerts(open_only=True)}
+            self.assertEqual(after_df_keys, {"hq:git_freshness:wiki", "hq:git_freshness:repos"})
+
+            wk_origin, wk_repo = _init_repo_with_origin(base, name="linroot-wiki-code")
+            wk_up = _advance_origin(base, wk_origin, filename="wk.md", content="# ok\n", peer_name="p-wk-scope")
+            wk_heal = ctl.heal_repos(repos=[("wiki", wk_repo)], wiki_dir=wk_repo, dry_run=False)
+            self.assertTrue(wk_heal["summary"]["ok"], msg=wk_heal)
+            self.assertEqual(_git(wk_repo, "rev-parse", "HEAD"), wk_up)
+            after_wk_keys = {a.dedupe_key for a in ledger.list_alerts(open_only=True)}
+            self.assertEqual(after_wk_keys, {"hq:git_freshness:repos"})
+
+            sl_origin = base / "slashed.git"
+            sl_repo = base / "slashed-repo"
+            subprocess.run(["git", "init", "--bare", "-b", "release/1.0", str(sl_origin)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(sl_origin), str(sl_repo)], check=True, capture_output=True)
+            _git(sl_repo, "config", "user.name", "Test")
+            _git(sl_repo, "config", "user.email", "test@example.com")
+            _git(sl_repo, "checkout", "-b", "release/1.0")
+            (sl_repo / "app.py").write_text("v1\n", encoding="utf-8")
+            _git(sl_repo, "add", "app.py")
+            _git(sl_repo, "commit", "-m", "init")
+            _git(sl_repo, "push", "-u", "origin", "release/1.0")
+            sl_peer = base / "sl-peer"
+            subprocess.run(["git", "clone", "-b", "release/1.0", str(sl_origin), str(sl_peer)], check=True, capture_output=True)
+            _git(sl_peer, "config", "user.name", "Peer")
+            _git(sl_peer, "config", "user.email", "peer@example.com")
+            (sl_peer / "remote.txt").write_text("r\n", encoding="utf-8")
+            _git(sl_peer, "add", "remote.txt")
+            _git(sl_peer, "commit", "-m", "remote advance")
+            _git(sl_peer, "push", "origin", "release/1.0")
+            sl_up = _git(sl_peer, "rev-parse", "HEAD")
+            (sl_repo / "local.txt").write_text("l\n", encoding="utf-8")
+            _git(sl_repo, "add", "local.txt")
+            _git(sl_repo, "commit", "-m", "local div")
+            sl_local = _git(sl_repo, "rev-parse", "HEAD")
+            sl_entry = probe_repo_freshness(sl_repo, default_branch="release/1.0", fetch=True, repo_name="slashed")
+            sl_heal = heal_repo(sl_entry, backup_diverged=True, dry_run=False)
+            self.assertEqual(sl_heal.action, "healed")
+            expected_sl_backup = f"backup/auto-heal-release-1.0-{sl_local[:12]}"
+            self.assertEqual(sl_heal.backup_branch, expected_sl_backup)
+            self.assertEqual(_git(sl_repo, "rev-parse", f"refs/heads/{expected_sl_backup}"), sl_local)
+            self.assertEqual(_git(sl_repo, "rev-parse", "HEAD"), sl_up)
+
+    def test_wiki_hint_and_wiki_lock_skip_during_heal(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-wkhint-") as td:
+            base = Path(td)
+            home = base / "home"
+            vault = home / "vault"
+            vault.mkdir(parents=True)
+            wk_origin, wk_repo = _init_repo_with_origin(vault, name="linroot-wiki-code")
+            wk_local = _git(wk_repo, "rev-parse", "HEAD")
+            wk_up = _advance_origin(base, wk_origin, filename="RW/a.md", content="# a\n", peer_name="p-wkh")
+
+            probed = probe_local_repo_freshness(repos=["wiki"], home=home, fetch=True)
+            self.assertEqual(len(probed), 1)
+            self.assertEqual(probed[0].repo_name, "wiki")
+            self.assertEqual(probed[0].repo_path, str(wk_repo.resolve()))
+
+            ctl, ledger = self._make_controller(base / "state.db")
+            ledger.acquire_lock("wiki", holder="lane-busy")
+            locked = ctl.heal_repos(repos=["wiki"], home=home, refresh_alerts=False)
+            self.assertEqual(locked["results"][0]["action"], "skipped")
+            self.assertEqual(locked["results"][0]["reason"], "wiki_locked")
+            self.assertEqual(_git(wk_repo, "rev-parse", "HEAD"), wk_local)
+            ledger.release_lock("wiki", holder="lane-busy")
+
+            unlocked = ctl.heal_repos(repos=["wiki"], home=home, refresh_alerts=False)
+            self.assertEqual(unlocked["results"][0]["action"], "pulled")
+            self.assertEqual(_git(wk_repo, "rev-parse", "HEAD"), wk_up)
+
+    def test_cli_heal_repos_and_remote_on_forwarding(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-cli-") as td:
+            base = Path(td)
+            origin, repo = _init_repo_with_origin(base, name="cli-repo")
+            upstream_sha = _advance_origin(base, origin, filename="u.txt", content="ok\n", peer_name="p-cli")
+            db_path = base / "state.db"
+
+            dry_cli = subprocess.run(
+                [
+                    sys.executable,
+                    str(FACTORY_CTL),
+                    "--db",
+                    str(db_path),
+                    "fleet",
+                    "heal-repos",
+                    "--repo",
+                    str(repo),
+                    "--dry-run",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dry_cli.returncode, 0, msg=dry_cli.stderr)
+            dry_payload = json.loads(dry_cli.stdout)
+            self.assertTrue(dry_payload["summary"]["dry_run"])
+            self.assertEqual(dry_payload["results"][0]["action"], "would_pull")
+
+            live_cli = subprocess.run(
+                [
+                    sys.executable,
+                    str(FACTORY_CTL),
+                    "--db",
+                    str(db_path),
+                    "fleet",
+                    "heal-repos",
+                    "--repo",
+                    str(repo),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(live_cli.returncode, 0, msg=live_cli.stderr)
+            live_payload = json.loads(live_cli.stdout)
+            self.assertTrue(live_payload["summary"]["ok"])
+            self.assertEqual(live_payload["results"][0]["action"], "pulled")
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), upstream_sha)
+
+            forward_script = "\n".join(
+                [
+                    "import contextlib, importlib.machinery, importlib.util, io, json, subprocess, sys",
+                    f"sys.path.insert(0, {str(FACTORY_DIR)!r})",
+                    f"loader = importlib.machinery.SourceFileLoader('fc', {str(FACTORY_CTL)!r})",
+                    "spec = importlib.util.spec_from_loader('fc', loader)",
+                    "mod = importlib.util.module_from_spec(spec)",
+                    "loader.exec_module(mod)",
+                    "seen = {}",
+                    "def fake_remote(machine, argv, timeout_s=60.0, capture_output=False):",
+                    "    seen['machine'] = machine",
+                    "    seen['argv'] = argv",
+                    "    seen['timeout_s'] = timeout_s",
+                    "    seen['capture_output'] = capture_output",
+                    "    return subprocess.CompletedProcess(['ssh'], returncode=3, stdout='{\"summary\":{\"ok\":false}}', stderr='boom\\n')",
+                    "mod.run_remote_factory_ctl = fake_remote",
+                    "out = io.StringIO()",
+                    "err = io.StringIO()",
+                    "with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):",
+                    "    rc = mod.main(['--on', 'vas-claw', 'fleet', 'heal-repos', '--dry-run', '--json'])",
+                    "assert rc == 3, rc",
+                    "assert seen['machine'] == 'vas-claw', seen",
+                    "assert seen['argv'] == ['fleet', 'heal-repos', '--dry-run', '--json'], seen",
+                    "assert seen['timeout_s'] == 180.0, seen",
+                    "assert seen['capture_output'] is True, seen",
+                    "assert 'boom' in err.getvalue()",
+                    "print('OK:' + out.getvalue())",
+                ]
+            )
+            fw = subprocess.run([sys.executable, "-c", forward_script], capture_output=True, text=True, check=True)
+            self.assertIn('OK:{"summary":{"ok":false}}', fw.stdout)
 
 
 if __name__ == "__main__":
