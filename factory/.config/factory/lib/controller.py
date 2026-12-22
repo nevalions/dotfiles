@@ -415,6 +415,7 @@ from .releases import (
     ReleaseWatcher,
     build_release_remediation_bead,
     classify_remediation_target,
+    commit_matches_trigger_paths,
     is_release_approval_stalled,
     is_release_auto_remediable,
     is_release_needs_operator_decision,
@@ -8296,11 +8297,24 @@ class FactoryController:
             kube_repo_override=self.releases.kube_repo_override,
         )
         rel = self._find_lane_release(lane, delivery=delivery)
+        merged_sha = str(delivery.get("merge_commit_sha") or delivery.get("commit_sha") or "").strip()
+        if (
+            target.trigger_paths
+            and merged_sha
+            and (rel is None or not rel.stages)
+            and not commit_matches_trigger_paths(Path(lane.repo_root), merged_sha, target.trigger_paths)
+        ):
+            return {
+                "state": "not_required",
+                "reason": "trigger_paths_not_matched",
+                "release_id": rel.release_id if rel is not None else "",
+                "release_status": rel.status if rel is not None else "",
+                "release": rel,
+            }
         if rel is None and not target.stages:
             return {"state": "not_required", "reason": "no_deploy_target", "release_id": "", "release_status": "", "release": None}
 
         if rel is None and ensure_tracked and target.stages:
-            merged_sha = str(delivery.get("merge_commit_sha") or delivery.get("commit_sha") or "").strip()
             if merged_sha:
                 try:
                     rel = self.releases.track_release(

@@ -604,9 +604,10 @@ class RolloutCheckResult:
 class ResolvedDeployTarget:
     repo_name: str
     kube_repo: Path
-    tag_strategy: str  # "release_tag" | "describe" | "none"
+    tag_strategy: str  # "release_tag" | "describe" | "commit_sha" | "none"
     stages: list[dict[str, Any]] = field(default_factory=list)
     deploy_mode: str = "none"  # "auto_watch" | "manual" | "none"
+    trigger_paths: tuple[str, ...] = ()
 
 
 def _run_cmd(
@@ -817,9 +818,13 @@ def resolve_deploy_target(
 
     stages: list[dict[str, Any]] = []
     tag_strategy = "none"
+    trigger_paths: tuple[str, ...] = ()
 
     if raw_target is not None:
         tag_strategy = str(raw_target.get("tag_strategy") or "release_tag")
+        raw_triggers = raw_target.get("trigger_paths") or []
+        if isinstance(raw_triggers, (list, tuple)):
+            trigger_paths = tuple(str(p).strip() for p in raw_triggers if str(p).strip())
         for st in raw_target.get("stages") or []:
             if not isinstance(st, Mapping):
                 continue
@@ -891,7 +896,35 @@ def resolve_deploy_target(
         tag_strategy=tag_strategy,
         stages=stages,
         deploy_mode=deploy_mode,
+        trigger_paths=trigger_paths,
     )
+
+
+def commit_matches_trigger_paths(
+    repo_root: Path,
+    commit_sha: str,
+    trigger_paths: Sequence[str],
+) -> bool:
+    patterns = [str(p).strip().lstrip("/") for p in (trigger_paths or ()) if str(p).strip()]
+    if not patterns:
+        return True
+    if not repo_root.is_dir() or not commit_sha:
+        return True
+    proc = _git(repo_root, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-m", "--first-parent", commit_sha)
+    if proc.returncode != 0:
+        return True
+    changed = [ln.strip().lstrip("/") for ln in proc.stdout.splitlines() if ln.strip()]
+    if not changed:
+        return False
+    for path in changed:
+        for pat in patterns:
+            norm = pat[:-2] if pat.endswith("/**") else pat
+            if norm.endswith("/"):
+                if path.startswith(norm):
+                    return True
+            elif path == norm or path.startswith(norm + "/"):
+                return True
+    return False
 
 
 def detect_risk_flags(repo_root: Path, commit_sha: str) -> list[str]:
@@ -1062,6 +1095,9 @@ def resolve_release_tag(
     """Resolve the release/describe tag pointing at commit_sha."""
     if strategy == "none":
         return None
+    if strategy == "commit_sha":
+        sha = (commit_sha or "").strip()
+        return f"{tag_prefix}{sha}" if sha else None
 
     tags_at_sha: list[str] = []
     if client is not None and repo_slug:
@@ -1643,17 +1679,23 @@ class ReleaseWatcher:
             config_path=self.config_path,
             kube_repo_override=self.kube_repo_override,
         )
+        trigger_matched = commit_matches_trigger_paths(repo_root, sha, target.trigger_paths)
+        effective_trigger_matched = force or trigger_matched
+        stages = list(target.stages) if effective_trigger_matched else []
+        deploy_mode = target.deploy_mode if effective_trigger_matched else "none"
         risk_flags = detect_risk_flags(repo_root, sha)
         release_id = _make_release_id(policy.repo_name, sha)
         if self.ledger.get_release(release_id) is not None:
             release_id = f"{release_id}-{int(time.time()) % 10000}"
 
+        skip_untriggered = bool(not force and target.trigger_paths and not trigger_matched)
         skip_pr_only = (
             not force
             and policy.has_ci
             and not policy.has_push_ci
-            and target.deploy_mode == "none"
+            and deploy_mode == "none"
         )
+        skip_release_wait = skip_pr_only or skip_untriggered
         rel = self.ledger.create_release(
             release_id=release_id,
             lane_id=lane_id,
@@ -1665,14 +1707,18 @@ class ReleaseWatcher:
             commit_sha=sha,
             pr_number=pr_number,
             pr_url=pr_url,
-            status="skipped" if skip_pr_only else "post_merge_ci",
-            ci_state="skipped" if skip_pr_only else "pending",
+            status="skipped" if skip_release_wait else "post_merge_ci",
+            ci_state="skipped" if skip_release_wait else "pending",
             risk_flags=risk_flags,
-            stages=target.stages,
-            deploy_mode=target.deploy_mode,
+            stages=stages,
+            deploy_mode=deploy_mode,
         )
-        if skip_pr_only:
-            detail = "PR-only CI repository (no push workflow); skipping post_merge_ci wait"
+        if skip_release_wait:
+            detail = (
+                f"Commit {sha[:10]} did not touch trigger_paths ({', '.join(target.trigger_paths)}); skipping deploy"
+                if skip_untriggered
+                else "PR-only CI repository (no push workflow); skipping post_merge_ci wait"
+            )
             rel = self.ledger.update_release(
                 rel.release_id,
                 rollout_detail=detail,
@@ -2357,7 +2403,9 @@ class ReleaseWatcher:
             config_path=self.config_path,
             kube_repo_override=self.kube_repo_override,
         )
-        stages = rel.stages or target.stages
+        stages = list(rel.stages)
+        if not stages and target.stages and commit_matches_trigger_paths(repo_root, rel.commit_sha, target.trigger_paths):
+            stages = list(target.stages)
         if not stages:
             return self.ledger.update_release(
                 rel.release_id,

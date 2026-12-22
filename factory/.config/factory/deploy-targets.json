@@ -411,6 +411,70 @@
           ]
         }
       ]
+    },
+    "lenobl-announces": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "lenobl-announces",
+          "cluster": "bay",
+          "kustomization": "lenobl-announces",
+          "namespace": "lenobl-announces",
+          "images": [
+            "lenobl-announces"
+          ]
+        }
+      ]
+    },
+    "stream-controller": {
+      "tag_strategy": "describe",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "streaming",
+          "cluster": "bay",
+          "kustomization": "streaming",
+          "namespace": "streaming",
+          "images": [
+            "stream-controller"
+          ]
+        }
+      ]
+    },
+    "portals": {
+      "tag_strategy": "describe",
+      "trigger_paths": [
+        "scripts/",
+        ".forgejo/workflows/encoder-image.yml"
+      ],
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "portal-media/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "portal-media",
+          "namespace": "portal-media",
+          "images": [
+            "portal-media-encoder"
+          ]
+        }
+      ]
+    },
+    "agent-ui": {
+      "tag_strategy": "commit_sha",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "agent-ui/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "agent-ui",
+          "namespace": "agent-ui",
+          "images": [
+            "agent-ui"
+          ]
+        }
+      ]
     }
   }
 }

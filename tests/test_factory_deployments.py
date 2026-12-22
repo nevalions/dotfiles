@@ -860,10 +860,19 @@ class FactoryDeploymentsTests(unittest.TestCase):
                 ("stream-cms", "streaming"),
                 ("uploader", "portal-media/overlays/prod"),
                 ("portal-contact", "videooperator-su/overlays/prod"),
+                ("lenobl-announces", "lenobl-announces"),
+                ("stream-controller", "streaming"),
+                ("portals", "portal-media/overlays/prod"),
+                ("agent-ui", "agent-ui/overlays/prod"),
             ]:
                 t = resolve_deploy_target(repo_name, config_path=cfg_path, kube_repo_override=kube_repo)
                 self.assertTrue(t.stages, f"{repo_name} should resolve deploy stages")
                 self.assertEqual(t.stages[0]["overlay"], expected_overlay)
+
+            t_agent = resolve_deploy_target("agent-ui", config_path=cfg_path, kube_repo_override=kube_repo)
+            self.assertEqual(t_agent.tag_strategy, "commit_sha")
+            t_portals = resolve_deploy_target("portals", config_path=cfg_path, kube_repo_override=kube_repo)
+            self.assertEqual(t_portals.trigger_paths, ("scripts/", ".forgejo/workflows/encoder-image.yml"))
 
             # Fallback domain normalization (dot -> dash and TLD stripping)
             t_custom = resolve_deploy_target("custom-site.su", config_path=cfg_path, kube_repo_override=kube_repo)
@@ -1193,6 +1202,158 @@ class FactoryDeploymentsTests(unittest.TestCase):
             res2 = ctl._maybe_auto_remediate_failed_releases()
             self.assertEqual(res2, [])
             self.assertEqual(len(ledger.list_events(kind="release_remediation_skipped")), 1)
+
+    def test_commit_sha_tag_strategy_and_trigger_paths_gating(self) -> None:
+        from lib.releases import ReleaseWatcher, commit_matches_trigger_paths, resolve_release_tag
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "portals"
+            _init_git_repo(repo)
+            (repo / ".forgejo/workflows").mkdir(parents=True)
+            (repo / ".forgejo/workflows/encoder-image.yml").write_text(
+                "on:\n  push:\n    paths:\n      - 'scripts/**'\n      - '.forgejo/workflows/encoder-image.yml'\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "add workflow"], check=True, capture_output=True)
+
+            (repo / "docs.md").write_text("docs change\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "docs.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "docs only"], check=True, capture_output=True)
+            docs_sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            (repo / "scripts").mkdir(exist_ok=True)
+            (repo / "scripts/Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "scripts/Dockerfile"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "update encoder"], check=True, capture_output=True)
+            encoder_sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            self.assertEqual(
+                resolve_release_tag(repo, encoder_sha, strategy="commit_sha"),
+                encoder_sha,
+            )
+            self.assertEqual(
+                resolve_release_tag(repo, encoder_sha, strategy="commit_sha", tag_prefix="sha-"),
+                f"sha-{encoder_sha}",
+            )
+
+            triggers = ("scripts/", ".forgejo/workflows/encoder-image.yml")
+            self.assertFalse(commit_matches_trigger_paths(repo, docs_sha, triggers))
+            self.assertTrue(commit_matches_trigger_paths(repo, encoder_sha, triggers))
+
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat-enc"], check=True, capture_output=True)
+            (repo / "scripts/run.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "scripts/run.sh"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "encoder helper"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "merge", "--no-ff", "feat-enc", "-m", "merge encoder helper"],
+                check=True,
+                capture_output=True,
+            )
+            merge_sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+            self.assertTrue(commit_matches_trigger_paths(repo, merge_sha, triggers))
+
+            ledger = FactoryLedger(root / "state.db")
+            herdr = _FakeHerdr()
+            watcher = ReleaseWatcher(ledger, herdr=herdr, config_path=FACTORY_CFG_DIR / "deploy-targets.json", dry_run=True)
+            ctl = FactoryController(ledger=ledger, herdr=herdr, release_watcher=watcher, dry_run=True)
+
+            rel_docs = watcher.track_release(repo, docs_sha)
+            assert rel_docs is not None
+            self.assertEqual(rel_docs.status, "skipped")
+            self.assertEqual(rel_docs.stages, [])
+            self.assertEqual(rel_docs.deploy_mode, "none")
+
+            ledger_force = FactoryLedger(root / "state-force.db")
+            watcher_force = ReleaseWatcher(
+                ledger_force, herdr=herdr, config_path=FACTORY_CFG_DIR / "deploy-targets.json", dry_run=True
+            )
+            rel_forced = watcher_force.track_release(repo, docs_sha, force=True)
+            assert rel_forced is not None
+            self.assertEqual(rel_forced.status, "post_merge_ci")
+            self.assertEqual(len(rel_forced.stages), 1)
+            self.assertEqual(rel_forced.deploy_mode, "manual")
+
+            rel_enc = watcher.track_release(repo, encoder_sha)
+            assert rel_enc is not None
+            self.assertEqual(rel_enc.status, "post_merge_ci")
+            self.assertEqual(len(rel_enc.stages), 1)
+            self.assertEqual(rel_enc.stages[0]["images"], ["portal-media-encoder"])
+
+            wt_docs = root / "wt-docs"
+            wt_docs.mkdir()
+            (wt_docs / ".factory").mkdir()
+            (wt_docs / ".factory/delivery.json").write_text(
+                json.dumps({"status": "delivered", "remote_verified": True, "merge_commit_sha": docs_sha}),
+                encoding="utf-8",
+            )
+            (wt_docs / ".factory/closeout.json").write_text(
+                json.dumps({"status": "done", "honcho": "saved", "wiki": "enqueued"}),
+                encoding="utf-8",
+            )
+            lane_docs = ledger.create_lane(
+                lane_id="portals-docs",
+                issue_id="portals-1",
+                repo_root=str(repo),
+                repo_name="portals",
+                worktree_path=str(wt_docs),
+                branch="factory/portals-1",
+                base_branch="main",
+                base_sha="0" * 40,
+                delivery_mode="deliver",
+                delivery_style="pr_ci",
+                lane_count=2,
+                builder_model="gemini-helium-high",
+                workspace_id="ws-p1",
+                orch_pane=None,
+                brain_pane="pane-pb1",
+                build_pane="pane-pu1",
+            )
+            ledger.update_lane(lane_docs.lane_id, stage="closeout", status="RUN")
+            ctl.process_lane(ledger.get_lane(lane_docs.lane_id), agent_statuses={})
+            self.assertTrue((wt_docs / ".factory/hq_approved.json").is_file())
+
+            wt_enc = root / "wt-enc"
+            wt_enc.mkdir()
+            (wt_enc / ".factory").mkdir()
+            (wt_enc / ".factory/delivery.json").write_text(
+                json.dumps({"status": "delivered", "remote_verified": True, "merge_commit_sha": encoder_sha}),
+                encoding="utf-8",
+            )
+            (wt_enc / ".factory/closeout.json").write_text(
+                json.dumps({"status": "done", "honcho": "saved", "wiki": "enqueued"}),
+                encoding="utf-8",
+            )
+            lane_enc = ledger.create_lane(
+                lane_id="portals-enc",
+                issue_id="portals-2",
+                repo_root=str(repo),
+                repo_name="portals",
+                worktree_path=str(wt_enc),
+                branch="factory/portals-2",
+                base_branch="main",
+                base_sha="0" * 40,
+                delivery_mode="deliver",
+                delivery_style="pr_ci",
+                lane_count=2,
+                builder_model="gemini-helium-high",
+                workspace_id="ws-p2",
+                orch_pane=None,
+                brain_pane="pane-pb2",
+                build_pane="pane-pu2",
+            )
+            ledger.update_lane(lane_enc.lane_id, stage="closeout", status="RUN")
+            updated_enc = ctl.process_lane(ledger.get_lane(lane_enc.lane_id), agent_statuses={})
+            self.assertFalse((wt_enc / ".factory/hq_approved.json").exists())
+            self.assertTrue((updated_enc.blocker_summary or "").startswith("awaiting_deploy:"))
 
 
 if __name__ == "__main__":
