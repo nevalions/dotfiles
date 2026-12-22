@@ -1286,6 +1286,68 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
             self.assertEqual(snap["agy_watch"]["startup_errors_24h"]["total"], 1)
             self.assertEqual(len(snap["agy_watch"]["host_states"]), 1)
 
+    def test_run_agy_smoke_surfaces_eligibility_eof_and_retries_models_on_eof(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-smoke-eof-") as td, mock.patch.dict(
+            os.environ,
+            {"HOME": td, "XDG_CONFIG_HOME": str(Path(td) / ".config")},
+            clear=False,
+        ):
+            eof_log = (
+                'W1222 11:10:01.100 100 cache.go:303] Eligibility check failed: '
+                'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
+                f'I1222 11:10:05.575 223 model_config_manager.go:410] {AGY_MODEL_PROPAGATED_MARKER} label="Gemini Helium (High)"\n'
+                f'I1222 11:10:05.576 173 experiment_manager.go:118] {AGY_EXPERIMENTS_REFRESHED_MARKER}\n'
+            )
+            eof_res = aw_mod.run_agy_smoke(
+                host_name="archlinux",
+                model="gemini-helium-high",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=_make_fake_agy_runner(log_text=eof_log),
+            )
+            self.assertEqual(eof_res["status"], "warn")
+            cli_markers = eof_res["checks"]["cli_log_markers"]
+            self.assertEqual(cli_markers["status"], "warn")
+            self.assertEqual(len(cli_markers["eligibility_errors"]), 1)
+            self.assertEqual(len(cli_markers["network_timeouts"]), 1)
+
+            stderr_eof = aw_mod.run_agy_smoke(
+                host_name="archlinux",
+                model="gemini-helium-high",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=_make_fake_agy_runner(
+                    print_stderr='Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
+                ),
+            )
+            self.assertEqual(stderr_eof["checks"]["print_stream_and_hook"]["status"], "warn")
+            self.assertEqual(len(stderr_eof["checks"]["print_stream_and_hook"]["warnings"]), 1)
+
+            base_runner = _make_fake_agy_runner()
+            models_calls = {"n": 0}
+
+            def flaky_models_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if len(cmd) >= 2 and cmd[1] == "models":
+                    models_calls["n"] += 1
+                    if models_calls["n"] == 1:
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            1,
+                            stdout="",
+                            stderr='Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n',
+                        )
+                return base_runner(cmd, **kwargs)
+
+            retry_res = aw_mod.run_agy_smoke(
+                host_name="archlinux",
+                model="gemini-helium-high",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=flaky_models_runner,
+            )
+            self.assertEqual(models_calls["n"], 2)
+            self.assertEqual(retry_res["checks"]["models"]["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

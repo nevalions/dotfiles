@@ -185,6 +185,8 @@ def classify_failure_category(
         return "review_blocked"
     if "startup prompt" in text or "workspace trust" in text or "agent_not_ready" in text or "blocked during startup" in text:
         return "startup_blocked"
+    if "agy_eligibility_error" in text or "eligibility check failed" in text or "loadcodeassist" in text:
+        return "agy_eligibility_error"
     if "wiki lock" in text or "wait_wiki_lock" in text or st == "WAIT_WIKI_LOCK":
         return "wiki_lock_timeout"
     if "herdr_pane_blocked" in text or "pane_blocked" in text or "pane blocked" in text:

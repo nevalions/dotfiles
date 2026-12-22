@@ -126,6 +126,9 @@ STARTUP_BOOTSTRAP_RESTART_GRACE_SECONDS = 35.0
 STARTUP_BOOTSTRAP_MAX_RESTARTS = 2
 STARTUP_BOOTSTRAP_RESTART_COOLDOWN_SECONDS = 15.0
 AGY_PANE_STAGGER_SECONDS = 1.5
+AGY_ELIGIBILITY_MAX_ATTEMPTS = 3
+AGY_ELIGIBILITY_COOLDOWN_SECONDS = 15.0
+AGY_TRANSIENT_ERROR_PROBE_SECONDS = 10.0
 
 
 def _prompt_result_not_started(res: Any) -> bool:
@@ -146,6 +149,76 @@ _AGY_STARTUP_MODEL_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 _AGY_ERROR_ID_RE = re.compile(r"Error\s+ID:\s*([A-Za-z0-9._-]+)", re.IGNORECASE)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_AGY_PANE_ASSISTANT_PROGRESS_RE = re.compile(
+    r"^\s*(?:[○▸]\s*Thought\b|●\s+(?:Ran|Read|Explored|Edited|Wrote|Called|Created|Updated|Searched|Agent|Listed|Checked)\b|…\s+\d+\s+more\s+actions\b)",
+    re.IGNORECASE,
+)
+_AGY_PANE_CHROME_LINE_RE = re.compile(
+    r"(?:"
+    r"^[\s─━═▀▄╭╮╰╯│├┤┬┴┼⎿⚠·•]+$"
+    r"|^\s*[>❯›]\s*$"
+    r"|^\s*Error\s+ID:\s*[A-Za-z0-9._-]+\s*$"
+    r"|\b\d+(?:\.\d+)?[kKmM]/\d+(?:\.\d+)?[kKmM]\b"
+    r"|(?:shift\+tab|ctrl\+[a-z]|esc\s+to\s+cancel|\?\s+for\s+shortcuts|accept\s+edits|bypass\s+permissions)"
+    r"|Σ\s*\d+(?:\.\d+)?[kKmM]\b"
+    r"|↻\s*\d+[dhms]"
+    r"|\b[57][hd]\s*\["
+    r")",
+    re.IGNORECASE,
+)
+
+
+_AGY_ELIGIBILITY_WIDGET_LINE_RE = re.compile(
+    r"(?:⚠\s*Eligibility\s+Check\b|^\s*[⎿⚠])",
+    re.IGNORECASE,
+)
+
+
+def _detect_pane_eligibility_error(recent: str | None, *, pane_id: str = "") -> dict[str, Any] | None:
+    """Detect an active AGY Eligibility Check / loadCodeAssist error at the tail of a pane."""
+    if not isinstance(recent, str) or not recent.strip():
+        return None
+    cleaned = _ANSI_ESCAPE_RE.sub("", recent)
+    matches = list(AGY_ELIGIBILITY_ERROR_RE.finditer(cleaned))
+    if not matches:
+        return None
+    last_match = matches[-1]
+    line_start = cleaned.rfind("\n", 0, last_match.start()) + 1
+    line_prefix = cleaned[line_start : last_match.start()]
+    prev_non_empty = [ln.strip() for ln in cleaned[:line_start].splitlines() if ln.strip()][-2:]
+    has_widget_marker = bool(
+        _AGY_ELIGIBILITY_WIDGET_LINE_RE.search(line_prefix)
+        or any(_AGY_ELIGIBILITY_WIDGET_LINE_RE.search(ln) for ln in prev_non_empty)
+    )
+    if not has_widget_marker:
+        return None
+    error_kind = classify_agy_eligibility_error(last_match.group(0))
+    if not error_kind:
+        return None
+    tail_after = cleaned[last_match.end() :]
+    for raw_line in tail_after.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _AGY_PANE_ASSISTANT_PROGRESS_RE.search(line):
+            return None
+        if not _AGY_PANE_CHROME_LINE_RE.search(line):
+            return None
+    excerpt = last_match.group(0).strip()[:500]
+    id_match = _AGY_ERROR_ID_RE.search(cleaned[last_match.start() :])
+    if id_match:
+        err_sig = f"{pane_id}:{error_kind}:{id_match.group(1)}"
+    else:
+        norm = _normalize_excerpt_for_hash(excerpt)
+        digest = hashlib.sha256(f"{pane_id}|{error_kind}|{len(matches)}|{norm}".encode("utf-8")).hexdigest()[:16]
+        err_sig = f"{error_kind}:{len(matches)}:{digest}"
+    return {
+        "error_kind": error_kind,
+        "match_count": len(matches),
+        "excerpt": excerpt,
+        "err_sig": err_sig,
+    }
 
 
 def _clear_startup_pending_meta(meta: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
@@ -175,7 +248,13 @@ LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES: tuple[str, ...] = (
     "honcho_closeout_failed",
     "honcho_not_configured",
 )
-from .herdr_backends import _probe_hc, agy_model_matches_label, with_user_local_path
+from .herdr_backends import (
+    AGY_ELIGIBILITY_ERROR_RE,
+    _probe_hc,
+    agy_model_matches_label,
+    classify_agy_eligibility_error,
+    with_user_local_path,
+)
 from .herdr_client import HerdrClient, HerdrError
 from .kube_watch import (
     KubeWatchConfig,
@@ -1358,6 +1437,7 @@ class FactoryController:
         self._last_startup_bootstrap_pending: set[str] = set()
         self._startup_auto_mode_missing_since: dict[tuple[str, str], float] = {}
         self._startup_bootstrap_unhealthy_since: dict[tuple[str, str], float] = {}
+        self._pane_transient_error_last_probe: dict[tuple[str, str], float] = {}
         self._ceo_settled_at: float | None = None
         self._ignore_next_ceo_reply_clear: bool = False
         self._last_consumed_ceo_prompt_id: int = self._load_latest_ceo_prompt_event_id()
@@ -3028,6 +3108,10 @@ class FactoryController:
             return "model_permanently_failed"
         if st.get("auto_mode") == "missing":
             return "auto_mode_missing"
+        if st.get("eligibility_errors"):
+            return "eligibility_network_error"
+        if st.get("network_timeouts"):
+            return "network_timeout"
         return default
 
     def _record_agy_startup_error(
@@ -5658,8 +5742,9 @@ class FactoryController:
         role: str,
         *,
         allow_bootstrap_incomplete: bool = False,
+        preserve_session: bool = False,
     ) -> tuple[LaneRecord, bool]:
-        """Rotate an orch, build, or brain pane into a fresh Herdr pane + cold AGY session."""
+        """Rotate an orch, build, or brain pane into a fresh Herdr pane + AGY session."""
         if role not in ("orch", "build", "brain"):
             return lane, False
         if not self.dry_run and not self.herdr.is_inside_herdr():
@@ -5667,6 +5752,7 @@ class FactoryController:
         old_pane = lane.build_pane if role == "build" else (lane.brain_pane if role == "brain" else lane.orch_pane)
         if not old_pane:
             return lane, False
+        resume_sid = self._resolve_lane_resume_session(lane, role, pane_id=old_pane) if preserve_session else None
         direction = "down" if (lane.lane_count == 3 and role == "build") else "right"
         wt_path = Path(lane.worktree_path)
         try:
@@ -5703,6 +5789,11 @@ class FactoryController:
                     settings_path=lane_settings,
                     add_dir_args=add_dir_args,
                 )
+            resumed_session: str | None = None
+            if resume_sid:
+                args = build_agy_resume_args(args, resume_sid, agy_home=self._agy_home())
+                if "--resume" in args:
+                    resumed_session = resume_sid
             bootstrap_incomplete = False
             try:
                 self.herdr.agent_start(_agent_name(role, lane.lane_id), kind="agy", pane_id=new_pane, args=args)
@@ -5723,6 +5814,7 @@ class FactoryController:
                     "old_pane": old_pane,
                     "new_pane": new_pane,
                     "repair_rounds": lane.repair_rounds,
+                    **({"resumed_session": resumed_session} if resumed_session else {}),
                     **({"bootstrap_incomplete": True} if bootstrap_incomplete else {}),
                 },
                 lane_id=lane.lane_id,
@@ -6427,6 +6519,14 @@ class FactoryController:
             )
             if model_err_lane is not None:
                 return model_err_lane
+            elig_err_lane = self._maybe_recover_pane_eligibility_error(
+                lane,
+                fdir=fdir,
+                statuses=statuses,
+                any_working_pane=any_working_pane,
+            )
+            if elig_err_lane is not None:
+                return elig_err_lane
             if blocked_pane:
                 plan_genuine_block = self.dry_run
                 if not self.dry_run:
@@ -6497,6 +6597,14 @@ class FactoryController:
             )
             if stage_model_err_lane is not None:
                 return stage_model_err_lane
+            stage_elig_err_lane = self._maybe_recover_pane_eligibility_error(
+                lane,
+                fdir=fdir,
+                statuses=statuses,
+                any_working_pane=any_working_pane,
+            )
+            if stage_elig_err_lane is not None:
+                return stage_elig_err_lane
         if blocker is not None or blocked_pane:
             if blocker is None and blocked_pane:
                 perm_info = self._detect_permission_block_info(lane, statuses)
@@ -9799,6 +9907,528 @@ class FactoryController:
             err_sig=err_sig,
             excerpt=tail_after_err.strip()[:500],
             meta={"source": "stage_model_error_recovered", "rotated": rotated},
+        )
+        try:
+            self._publish_sidebar_stats(agent_statuses=statuses)
+        except Exception:
+            pass
+        return updated
+
+    def _stage_artifact_ready_for_transition(self, lane: LaneRecord, fdir: Path) -> bool:
+        """Return True when the current stage already has an output artifact ready for normal transition."""
+        if read_json(fdir / "blocker.json") is not None:
+            return True
+        if lane.stage == "plan":
+            return (fdir / "plan.md").exists() or self._read_intake_questions(fdir)[0] is not None
+        if lane.stage == "implement":
+            return (fdir / "candidate.json").exists()
+        if lane.stage == "review":
+            cand_raw = read_json(fdir / "candidate.json") or {}
+            cand_sha = str(cand_raw.get("candidate_sha256") or "").strip().lower()
+            last_sha = (lane.last_candidate_sha or "").strip().lower()
+            if cand_sha and cand_sha != last_sha:
+                return True
+            verdict = parse_review(Path(lane.worktree_path))
+            if verdict is not None and (not cand_sha or (verdict.candidate_sha256 or "").strip().lower() == cand_sha):
+                return True
+            return False
+        if lane.stage == "deliver":
+            delivery = read_json(fdir / "delivery.json")
+            if isinstance(delivery, dict):
+                d_status = str(delivery.get("status") or "").strip().lower()
+                if d_status in ("delivered", "pr_open"):
+                    return True
+                if d_status in ("ci_failed", "ci_timeout") and not (fdir / "ci_failure.json").exists():
+                    return True
+            return False
+        if lane.stage == "closeout":
+            closeout = read_json(fdir / "closeout.json")
+            return isinstance(closeout, dict) and closeout.get("status") in ("done", "skipped")
+        return False
+
+    def _maybe_recover_pane_eligibility_error(
+        self,
+        lane: LaneRecord,
+        *,
+        fdir: Path,
+        statuses: dict[str, str],
+        any_working_pane: bool,
+    ) -> LaneRecord | None:
+        """Detect, persist, auto-retry, and respawn AGY panes stuck on Eligibility Check / loadCodeAssist errors."""
+        if self.dry_run or any_working_pane:
+            return None
+        if lane.stage not in ("plan", "implement", "review", "deliver", "closeout"):
+            return None
+        allowed_statuses = ("RUN", "AWAIT_INTAKE") if lane.stage == "plan" else ("RUN", "NEEDS_CEO", "BLOCKED_LANE")
+        if lane.status not in allowed_statuses:
+            return None
+        if self._stage_artifact_ready_for_transition(lane, fdir):
+            return None
+
+        task_data = read_json(fdir / "task.json")
+        if not isinstance(task_data, dict):
+            task_data = {}
+        raw_brief = task_data.get("clarified_brief")
+        has_clarified_brief = bool(raw_brief.strip()) if isinstance(raw_brief, str) else bool(raw_brief)
+
+        if lane.stage == "plan":
+            if lane.orch_pane and (has_clarified_brief or lane.lane_id in self._lane_plan_brain_seen_working):
+                role = "brain"
+                pane_id = lane.brain_pane
+            elif lane.orch_pane:
+                role = "orch"
+                pane_id = lane.orch_pane
+            else:
+                role = "brain"
+                pane_id = lane.brain_pane
+        elif lane.stage in ("implement", "deliver"):
+            role = "build"
+            pane_id = lane.build_pane
+        else:
+            role = "brain"
+            pane_id = lane.brain_pane
+
+        if not pane_id:
+            return None
+        pane_status = str(statuses.get(pane_id) or "").strip().lower()
+        if pane_status == "working":
+            return None
+        if any(
+            statuses.get(pid) == "blocked"
+            for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
+            if pid and pid != pane_id
+        ):
+            return None
+
+        probe_key = (lane.lane_id, pane_id)
+        if pane_status not in ("error", "blocked"):
+            probe_interval = self._env_float(
+                "FACTORY_AGY_TRANSIENT_ERROR_PROBE_SECONDS",
+                AGY_TRANSIENT_ERROR_PROBE_SECONDS,
+                minimum=0.0,
+            )
+            now_mono = time.monotonic()
+            last_probe = self._pane_transient_error_last_probe.get(probe_key)
+            if probe_interval > 0.0 and last_probe is not None and (now_mono - last_probe) < probe_interval:
+                return None
+            self._pane_transient_error_last_probe[probe_key] = now_mono
+
+        try:
+            recent = self.herdr.agent_read(pane_id, lines=40)
+        except Exception:
+            recent = ""
+        detected = _detect_pane_eligibility_error(recent, pane_id=pane_id)
+        if detected is None:
+            return None
+
+        error_kind = str(detected["error_kind"])
+        err_sig = str(detected["err_sig"])
+        excerpt = str(detected["excerpt"])
+        expected_model = self._expected_pane_model(lane, role)
+        target_name = _agent_name(role, lane.lane_id)
+        st = self._pane_agy_bootstrap_status(pane_id, expected_model=expected_model)
+        st_for_log = dict(st)
+        st_for_log["eligibility_errors"] = max(1, int(st.get("eligibility_errors") or 0))
+        if error_kind == "eligibility_network_error":
+            st_for_log["network_timeouts"] = max(1, int(st.get("network_timeouts") or 0))
+
+        meta = dict(lane.pipeline_meta or {})
+        if meta.get("agy_eligibility_error_stage") != lane.stage:
+            attempts = 0
+            last_at = None
+            exhausted_sig = ""
+        else:
+            attempts = int(meta.get("agy_eligibility_error_retries") or 0)
+            last_at = meta.get("agy_eligibility_error_last_at")
+            exhausted_sig = str(meta.get("agy_eligibility_error_exhausted_sig") or "")
+
+        if error_kind == "eligibility_permanent":
+            if exhausted_sig == err_sig:
+                return None
+            meta["agy_eligibility_error_stage"] = lane.stage
+            meta["agy_eligibility_error_exhausted_sig"] = err_sig
+            meta["agy_eligibility_error_last_sig"] = err_sig
+            meta["agy_eligibility_error_last_at"] = time.time()
+            compact_excerpt = " ".join(excerpt.split())[:140]
+            msg = f"AGY permanent eligibility failure on {target_name} ({lane.stage}): {compact_excerpt}"[:240]
+            updated = self.ledger.update_lane(
+                lane.lane_id,
+                status="NEEDS_USER",
+                blocker_summary=msg,
+                failure_category="agy_eligibility_error",
+                pipeline_meta=meta,
+            )
+            self.ledger.record_event(
+                "agy_eligibility_error_permanent",
+                {
+                    "stage": lane.stage,
+                    "role": role,
+                    "pane_id": pane_id,
+                    "target": target_name,
+                    "err_sig": err_sig,
+                    "excerpt": excerpt,
+                },
+                lane_id=lane.lane_id,
+            )
+            self._record_agy_startup_error(
+                updated,
+                role=role,
+                pane_id=pane_id,
+                error_kind="eligibility_permanent",
+                status_dict=st_for_log,
+                expected_model=expected_model,
+                recovered=False,
+                attempts=1,
+                err_sig=err_sig,
+                excerpt=excerpt,
+                meta={"source": "pane_eligibility_permanent", "target": target_name},
+            )
+            self.ledger.open_alert(
+                f"AGY eligibility error: {lane.lane_id}",
+                body=msg,
+                lane_id=lane.lane_id,
+                source="agy_eligibility_error",
+                sound="error",
+            )
+            self._wake_ceo(
+                updated,
+                f"agy_eligibility:{lane.stage}:{err_sig}",
+                {
+                    "event": "BLOCKED",
+                    "lane_id": lane.lane_id,
+                    "stage": lane.stage,
+                    "failure": msg,
+                    "needs_human": True,
+                },
+                notify_user=True,
+            )
+            try:
+                self._publish_sidebar_stats(agent_statuses=statuses)
+            except Exception:
+                pass
+            return updated
+
+        max_attempts = self._env_int("FACTORY_AGY_ELIGIBILITY_MAX_ATTEMPTS", AGY_ELIGIBILITY_MAX_ATTEMPTS, minimum=1)
+        cooldown_s = self._env_float(
+            "FACTORY_AGY_ELIGIBILITY_COOLDOWN_SECONDS",
+            AGY_ELIGIBILITY_COOLDOWN_SECONDS,
+            minimum=0.0,
+        )
+        if attempts > 0 and isinstance(last_at, (int, float)) and (time.time() - float(last_at)) < cooldown_s:
+            return None
+
+        if attempts >= max_attempts:
+            if exhausted_sig == err_sig:
+                return None
+            meta["agy_eligibility_error_stage"] = lane.stage
+            meta["agy_eligibility_error_exhausted_sig"] = err_sig
+            meta["agy_eligibility_error_last_sig"] = err_sig
+            meta["agy_eligibility_error_last_at"] = time.time()
+            notify_user = lane.stage == "plan"
+            new_status = "NEEDS_USER" if notify_user else "NEEDS_CEO"
+            msg = (
+                f"AGY Eligibility Check / loadCodeAssist network error on {target_name} ({lane.stage}) "
+                f"persisted after {attempts} recovery attempt(s)"
+            )[:240]
+            updated = self.ledger.update_lane(
+                lane.lane_id,
+                status=new_status,
+                blocker_summary=msg,
+                failure_category="agy_eligibility_error",
+                pipeline_meta=meta,
+            )
+            self.ledger.record_event(
+                "agy_eligibility_error_exhausted",
+                {
+                    "stage": lane.stage,
+                    "role": role,
+                    "pane_id": pane_id,
+                    "target": target_name,
+                    "attempts": attempts,
+                    "err_sig": err_sig,
+                    "excerpt": excerpt,
+                },
+                lane_id=lane.lane_id,
+            )
+            self._record_agy_startup_error(
+                updated,
+                role=role,
+                pane_id=pane_id,
+                error_kind="eligibility_network_error",
+                status_dict=st_for_log,
+                expected_model=expected_model,
+                recovered=False,
+                attempts=attempts,
+                err_sig=err_sig,
+                excerpt=excerpt,
+                meta={"source": "pane_eligibility_exhausted", "target": target_name},
+            )
+            self.ledger.open_alert(
+                f"AGY eligibility EOF persisted: {lane.lane_id}",
+                body=msg,
+                lane_id=lane.lane_id,
+                source="agy_eligibility_error",
+                sound="error",
+            )
+            self._wake_ceo(
+                updated,
+                f"agy_eligibility:{lane.stage}:{err_sig}",
+                {
+                    "event": "BLOCKED",
+                    "lane_id": lane.lane_id,
+                    "stage": lane.stage,
+                    "failure": msg,
+                    "needs_human": notify_user,
+                },
+                notify_user=notify_user,
+            )
+            try:
+                self._publish_sidebar_stats(agent_statuses=statuses)
+            except Exception:
+                pass
+            return updated
+
+        is_plan_intake = lane.stage == "plan" and not (
+            lane.orch_pane and (has_clarified_brief or lane.lane_id in self._lane_plan_brain_seen_working)
+        )
+        if is_plan_intake:
+            prompt_key = "orchestrator" if role == "orch" else "brain"
+            prompt_file = "orchestrator.md" if role == "orch" else "brain.md"
+            prompts_cfg = task_data.get("prompts") if isinstance(task_data.get("prompts"), dict) else {}
+            prompt_path = str(prompts_cfg.get(prompt_key) or "") or str(
+                resolve_prompt_path(self.prompts_dir, prompt_file, prompt_variant=lane.prompt_variant)
+            )
+            prompt_text = f"Load {prompt_path}. Read {fdir / 'task.json'} intake"
+        elif lane.stage == "plan":
+            prompt_path = str(resolve_prompt_path(self.prompts_dir, "brain.md", prompt_variant=lane.prompt_variant))
+            prompt_text = f"Load {prompt_path}. Read {fdir / 'task.json'} plan"
+        else:
+            _nudge_target, prompt_text = self._resume_nudge(lane)
+
+        if not prompt_text:
+            return None
+
+        next_attempt = attempts + 1
+        pane_ready = bool(st.get("ready")) or not bool(st.get("log_readable"))
+        if next_attempt == 1 and pane_ready:
+            action = "reprompt"
+        elif next_attempt == 1 and not pane_ready:
+            action = "rotate_cold"
+        elif next_attempt == 2:
+            action = "rotate_resume"
+        else:
+            action = "rotate_cold"
+
+        failed_pane = pane_id
+        rotated = False
+        if action in ("rotate_resume", "rotate_cold"):
+            rotated_lane, ok = self._rotate_pane(
+                lane,
+                role,
+                allow_bootstrap_incomplete=True,
+                preserve_session=(action == "rotate_resume"),
+            )
+            if not ok:
+                meta["agy_eligibility_error_stage"] = lane.stage
+                meta["agy_eligibility_error_retries"] = next_attempt
+                meta["agy_eligibility_error_last_at"] = time.time()
+                meta["agy_eligibility_error_last_sig"] = err_sig
+                updated_fail = self.ledger.update_lane(lane.lane_id, pipeline_meta=meta)
+                self.ledger.record_event(
+                    "agy_eligibility_error_recovery_failed",
+                    {
+                        "stage": lane.stage,
+                        "role": role,
+                        "pane_id": failed_pane,
+                        "target": target_name,
+                        "action": action,
+                        "attempts": next_attempt,
+                        "error": "pane_rotate_failed",
+                    },
+                    lane_id=lane.lane_id,
+                )
+                self._record_agy_startup_error(
+                    updated_fail,
+                    role=role,
+                    pane_id=failed_pane,
+                    error_kind="eligibility_network_error",
+                    status_dict=st_for_log,
+                    expected_model=expected_model,
+                    recovered=False,
+                    attempts=next_attempt,
+                    err_sig=err_sig,
+                    excerpt=excerpt,
+                    meta={"source": "pane_eligibility_rotate_failed", "action": action, "target": target_name},
+                )
+                return updated_fail
+            lane = rotated_lane
+            pane_id = lane.build_pane if role == "build" else (lane.brain_pane if role == "brain" else lane.orch_pane)
+            rotated = True
+            self._pane_transient_error_last_probe.pop((lane.lane_id, failed_pane), None)
+            if pane_id:
+                self._pane_transient_error_last_probe.pop((lane.lane_id, pane_id), None)
+            if pane_id and not self._is_pane_agy_bootstrap_ready(pane_id, expected_model=expected_model):
+                meta = dict(lane.pipeline_meta or {})
+                meta["agy_eligibility_error_stage"] = lane.stage
+                meta["agy_eligibility_error_retries"] = next_attempt
+                meta["agy_eligibility_error_last_at"] = time.time()
+                meta["agy_eligibility_error_last_sig"] = err_sig
+                if is_plan_intake:
+                    meta["startup_intake_pending"] = True
+                    meta["startup_bootstrap_pending"] = True
+                updated_rot = self.ledger.update_lane(
+                    lane.lane_id,
+                    status="RUN",
+                    blocker_summary=f"Respawned {target_name} ({action}) after AGY eligibility EOF; waiting for bootstrap"[:240],
+                    failure_category=None,
+                    pipeline_meta=meta,
+                )
+                self._record_agy_startup_error(
+                    updated_rot,
+                    role=role,
+                    pane_id=failed_pane,
+                    error_kind="eligibility_network_error",
+                    status_dict=st_for_log,
+                    expected_model=expected_model,
+                    recovered=True,
+                    attempts=next_attempt,
+                    err_sig=err_sig,
+                    excerpt=excerpt,
+                    meta={"source": "pane_eligibility_rotate_pending", "action": action, "new_pane": pane_id},
+                )
+                return updated_rot
+
+        delivered = False
+        err_msg: str | None = None
+        try:
+            res = self._prompt_pane(
+                lane,
+                role=role,
+                prompt=prompt_text,
+                wait_ready=False,
+                skip_bootstrap_check=rotated,
+            )
+            delivered = not (isinstance(res, dict) and (res.get("started") is False or bool(res.get("skipped"))))
+            if not delivered:
+                err_msg = str(res.get("reason") or "prompt_not_started") if isinstance(res, dict) else "prompt_not_started"
+        except HerdrError as exc:
+            err_msg = str(exc)
+            if pane_id:
+                try:
+                    fallback_res = self.herdr.agent_prompt(pane_id, prompt_text, wait=False)
+                    delivered = not (
+                        isinstance(fallback_res, dict)
+                        and (fallback_res.get("started") is False or bool(fallback_res.get("skipped")))
+                    )
+                    if delivered:
+                        err_msg = None
+                except Exception as fallback_exc:
+                    err_msg = str(fallback_exc)
+        except Exception as exc:
+            err_msg = str(exc)
+
+        lane = self.ledger.get_lane(lane.lane_id) or lane
+        pane_id = lane.build_pane if role == "build" else (lane.brain_pane if role == "brain" else lane.orch_pane)
+        meta = dict(lane.pipeline_meta or {})
+        meta["agy_eligibility_error_stage"] = lane.stage
+        meta["agy_eligibility_error_retries"] = next_attempt
+        meta["agy_eligibility_error_last_at"] = time.time()
+        meta["agy_eligibility_error_last_sig"] = err_sig
+        if not delivered:
+            updated_fail = self.ledger.update_lane(lane.lane_id, pipeline_meta=meta)
+            self.ledger.record_event(
+                "agy_eligibility_error_recovery_failed",
+                {
+                    "stage": lane.stage,
+                    "role": role,
+                    "pane_id": pane_id or failed_pane,
+                    "target": target_name,
+                    "action": action,
+                    "rotated": rotated,
+                    "attempts": next_attempt,
+                    "error": err_msg or "delivery_failed",
+                },
+                lane_id=lane.lane_id,
+            )
+            self._record_agy_startup_error(
+                updated_fail,
+                role=role,
+                pane_id=failed_pane,
+                error_kind="eligibility_network_error",
+                status_dict=st_for_log,
+                expected_model=expected_model,
+                recovered=False,
+                attempts=next_attempt,
+                err_sig=err_sig,
+                excerpt=excerpt,
+                meta={
+                    "source": "pane_eligibility_recovery_failed",
+                    "action": action,
+                    "rotated": rotated,
+                    "error": err_msg or "delivery_failed",
+                },
+            )
+            return updated_fail
+
+        if lane.stage == "plan":
+            cleaned_meta, _ = _clear_startup_pending_meta(meta)
+            cleaned_meta["agy_eligibility_error_stage"] = lane.stage
+            cleaned_meta["agy_eligibility_error_retries"] = next_attempt
+            cleaned_meta["agy_eligibility_error_last_at"] = meta["agy_eligibility_error_last_at"]
+            cleaned_meta["agy_eligibility_error_last_sig"] = err_sig
+            meta = cleaned_meta
+        prev_wake = lane.last_ceo_wake_key or ""
+        updates: dict[str, Any] = {
+            "status": "RUN",
+            "blocker_summary": None,
+            "failure_category": None,
+            "pipeline_meta": meta,
+            "ceo_wake_pending": 0,
+            "ceo_wake_retries": 0,
+        }
+        if prev_wake.startswith(("block:", "stale:", "agy_eligibility:")):
+            updates["last_ceo_wake_key"] = None
+            updates["last_ceo_wake_at"] = None
+        updated = self.ledger.update_lane(lane.lane_id, **updates)
+        self._drop_ceo_inbox_lane(lane.lane_id)
+        self._lane_idle_since.pop(lane.lane_id, None)
+        self._lane_watchdog_extensions.pop(lane.lane_id, None)
+        if lane.stage == "plan":
+            self._clear_intake_tracking(lane.lane_id)
+        self._resolve_lane_alerts(lane.lane_id, resolved_by="agy_eligibility_error_recovered")
+        self.ledger.record_event(
+            "agy_eligibility_error_recovered",
+            {
+                "previous_status": lane.status,
+                "stage": lane.stage,
+                "role": role,
+                "old_pane": failed_pane,
+                "pane_id": pane_id or failed_pane,
+                "target": target_name,
+                "action": action,
+                "rotated": rotated,
+                "expected_model": expected_model,
+                "attempts": next_attempt,
+            },
+            lane_id=lane.lane_id,
+        )
+        self._record_agy_startup_error(
+            updated,
+            role=role,
+            pane_id=failed_pane,
+            error_kind="eligibility_network_error",
+            status_dict=st_for_log,
+            expected_model=expected_model,
+            recovered=True,
+            attempts=next_attempt,
+            err_sig=err_sig,
+            excerpt=excerpt,
+            meta={
+                "source": "pane_eligibility_recovered",
+                "action": action,
+                "rotated": rotated,
+                "new_pane": pane_id or "",
+            },
         )
         try:
             self._publish_sidebar_stats(agent_statuses=statuses)

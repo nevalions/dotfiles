@@ -59,9 +59,33 @@ AGY_EXPERIMENTS_FAILED_RE = re.compile(
     re.IGNORECASE,
 )
 AGY_NETWORK_TIMEOUT_RE = re.compile(
-    r"(?:TLS handshake timeout|FetchAvailableModels failed|Failed to poll FetchAvailableModels|Failed to refresh experiments|loadCodeAssist.*context deadline exceeded)",
+    r"(?:TLS handshake timeout|FetchAvailableModels failed|Failed to poll FetchAvailableModels|Failed to refresh experiments|Eligibility check failed[^\n]*(?:\bEOF\b|unexpected EOF|context deadline exceeded|TLS handshake timeout|connection reset|i/o timeout|broken pipe)|loadCodeAssist[^\n]*(?:context deadline exceeded|\bEOF\b|unexpected EOF|connection reset|i/o timeout|broken pipe|TLS handshake timeout))",
     re.IGNORECASE,
 )
+AGY_ELIGIBILITY_ERROR_RE = re.compile(
+    r"(?:"
+    r"Eligibility\s+check\s+failed(?:[^\n]*(?:\n[ \t]+[^\n○▸●>❯›─━═⚠][^\n]*){0,4})?"
+    r"|Post\s+[\"']?https?://[^\s\"']*loadCodeAssist[\"']?:[^\n]*(?:\bEOF\b|unexpected\s+EOF|context\s+deadline\s+exceeded|TLS\s+handshake\s+timeout|connection\s+reset|i/o\s+timeout|broken\s+pipe)"
+    r")",
+    re.IGNORECASE,
+)
+AGY_PERMANENT_ELIGIBILITY_RE = re.compile(
+    r"(?:FAILED_PRECONDITION|PERMISSION_DENIED|UNAUTHENTICATED|unsupported\s+(?:region|location|country)|not\s+eligible|invalid_grant|\bstatus\s*40[13]\b|\b40[13]\s+(?:Unauthorized|Forbidden)\b)",
+    re.IGNORECASE,
+)
+
+
+def classify_agy_eligibility_error(text: str | None) -> str | None:
+    """Classify an AGY Eligibility Check / loadCodeAssist error snippet, or return None."""
+    if not text:
+        return None
+    matches = list(AGY_ELIGIBILITY_ERROR_RE.finditer(text))
+    if not matches:
+        return None
+    latest = matches[-1].group(0)
+    if AGY_PERMANENT_ELIGIBILITY_RE.search(latest):
+        return "eligibility_permanent"
+    return "eligibility_network_error"
 
 _MODEL_MATCH_IGNORE_TOKENS = frozenset({"gemini", "pro"})
 
@@ -167,6 +191,7 @@ def _agy_log_bootstrap_status(
             "experiments_failed": False,
             "model_permanently_failed": False,
             "network_timeouts": 0,
+            "eligibility_errors": 0,
             "log_readable": False,
             "log_path": str(log_path),
             "excerpt": "",
@@ -186,6 +211,7 @@ def _agy_log_bootstrap_status(
     experiments_failed = bool(AGY_EXPERIMENTS_FAILED_RE.search(text))
     model_permanently_failed = (not model_ok) and (model_flag_failed >= 2)
     network_timeouts = sum(1 for line in lines if AGY_NETWORK_TIMEOUT_RE.search(line))
+    eligibility_errors = sum(1 for line in lines if AGY_ELIGIBILITY_ERROR_RE.search(line))
     if AGY_AUTO_MODE_ACTIVE_MARKER in text:
         auto_mode = "active"
     elif AGY_AUTO_MODE_OVERRIDE_MARKER in text:
@@ -208,6 +234,7 @@ def _agy_log_bootstrap_status(
             or AGY_MODEL_ERROR_RE.search(stripped)
             or AGY_EXPERIMENTS_FAILED_RE.search(stripped)
             or AGY_NETWORK_TIMEOUT_RE.search(stripped)
+            or AGY_ELIGIBILITY_ERROR_RE.search(stripped)
             or AGY_CCPA_FALLBACK_MARKER in stripped
             or (model_mismatch and AGY_MODEL_PROPAGATED_MARKER in stripped)
         ):
@@ -226,6 +253,7 @@ def _agy_log_bootstrap_status(
         "experiments_failed": experiments_failed,
         "model_permanently_failed": model_permanently_failed,
         "network_timeouts": network_timeouts,
+        "eligibility_errors": eligibility_errors,
         "log_readable": True,
         "log_path": str(log_path),
         "excerpt": excerpt,
@@ -2562,6 +2590,7 @@ class HerdrAppBackend(HerdrBackend):
             "experiments_failed": False,
             "model_permanently_failed": False,
             "network_timeouts": 0,
+            "eligibility_errors": 0,
             "log_readable": False,
             "log_path": "",
             "excerpt": "",
@@ -2726,6 +2755,8 @@ class HerdrAppBackend(HerdrBackend):
                     diag_parts.append(f"model_errors={st['model_resolution_errors']}")
                 if st.get("network_timeouts"):
                     diag_parts.append(f"network_timeouts={st['network_timeouts']}")
+                elif st.get("eligibility_errors"):
+                    diag_parts.append(f"eligibility_errors={st['eligibility_errors']}")
                 if st.get("model_permanently_failed") and st.get("model_flag_failed"):
                     diag_parts.append(f"model_flag_failed={st['model_flag_failed']}")
                 if diag_parts:

@@ -24,6 +24,7 @@ from .beads import BeadIssue, _best_effort_bd_dolt_push, close_bead, create_bead
 from .capabilities import probe_agy_version
 from .experiments import load_experiments_config
 from .herdr_backends import (
+    AGY_ELIGIBILITY_ERROR_RE,
     AGY_EXPERIMENTS_FAILED_RE,
     AGY_EXPERIMENTS_REFRESHED_MARKER,
     AGY_MODEL_ERROR_RE,
@@ -156,14 +157,17 @@ _HELP_SUBCMD_RE = re.compile(r"^\s+([a-z][a-z0-9_-]*)\s{2,}\S")
 _MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._/@-]*[a-z0-9]$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _STDERR_WARNING_RE = re.compile(
-    r"(?:warning:|not supported|not recognized|ignoring the flag|deprecated|failed to construct executor|plan model not specified|tls\s+handshake\s+timeout)",
+    r"(?:warning:|not supported|not recognized|ignoring the flag|deprecated|failed to construct executor|plan model not specified|tls\s+handshake\s+timeout|eligibility\s+check\s+failed|loadcodeassist[^\n]*(?:\beof\b|unexpected\s+eof|connection\s+reset|context\s+deadline\s+exceeded))",
     re.IGNORECASE,
 )
 _LOG_HARD_ERROR_RE = re.compile(
     r"(?:--effort is not supported|plan model not specified|failed to construct executor|failed to parse hooks\.json)",
     re.IGNORECASE,
 )
-_MODELS_TIMEOUT_RE = re.compile(r"(?:timed?\s*out|timeout)", re.IGNORECASE)
+_MODELS_TIMEOUT_RE = re.compile(
+    r"(?:timed?\s*out|timeout|unexpected\s+eof|\beof\b|connection\s+reset|tls\s+handshake\s+timeout)",
+    re.IGNORECASE,
+)
 _MODELS_MAX_ATTEMPTS = 2
 
 
@@ -825,9 +829,21 @@ def run_agy_smoke(
                         for line in lines
                         if AGY_NETWORK_TIMEOUT_RE.search(line)
                     ]
+                    eligibility_errors = [
+                        line.strip()
+                        for line in lines
+                        if AGY_ELIGIBILITY_ERROR_RE.search(line)
+                    ]
                     if log_errors or model_mismatch or model_permanently_failed:
                         log_status = "fail"
-                    elif not exp_ok or not model_ok or transient_model_errors or network_timeouts or experiments_failed:
+                    elif (
+                        not exp_ok
+                        or not model_ok
+                        or transient_model_errors
+                        or network_timeouts
+                        or eligibility_errors
+                        or experiments_failed
+                    ):
                         log_status = "warn"
                     else:
                         log_status = "ok"
@@ -843,6 +859,7 @@ def run_agy_smoke(
                         "log_errors": log_errors[:10],
                         "transient_model_errors": transient_model_errors[:10],
                         "network_timeouts": network_timeouts[:10],
+                        "eligibility_errors": eligibility_errors[:10],
                     }
             else:
                 checks["cli_log_markers"] = {

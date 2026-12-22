@@ -16826,6 +16826,234 @@ class TestStartupBlockedRecovery(unittest.TestCase):
             ).stdout.strip()
             self.assertEqual(branches, "")
 
+    def test_detect_pane_eligibility_error_ignores_old_recovered_history(self) -> None:
+        from lib.controller import _detect_pane_eligibility_error
+
+        stuck_screen = (
+            "> Load /home/linroot/dotfiles/factory/.config/factory/prompts/brain.md. Read\n"
+            "    /home/linroot/.herdr/worktrees/government-tenders-tenders-oyt/.factory/task.js\n"
+            "    on\n"
+            "    intake\n\n"
+            "  ⚠ Eligibility Check\n"
+            "    ⎿  Eligibility check failed: Post\n"
+            '       "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n\n'
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────────────────────────────────────────────\n"
+            "  Gemini Neon (High) · auto · 247k/1048k · ? for shortcuts\n"
+        )
+        detected = _detect_pane_eligibility_error(stuck_screen, pane_id="t20h")
+        self.assertIsNotNone(detected)
+        self.assertEqual(detected["error_kind"], "eligibility_network_error")
+        self.assertEqual(detected["match_count"], 1)
+
+        recovered_screen = (
+            stuck_screen
+            + "\n○ Thought for 22.5s (Healthy metrics eliminate widespread failures)\n"
+            + "● Ran 3 commands (factory-ctl fleet status)\n"
+            + "Diagnosis complete.\n"
+        )
+        self.assertIsNone(_detect_pane_eligibility_error(recovered_screen, pane_id="t20h"))
+
+        perm_screen = (
+            "  ⚠ Eligibility Check\n"
+            "    ⎿  Eligibility check failed: Post\n"
+            '       "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": FAILED_PRECONDITION\n'
+            ">\n"
+        )
+        perm = _detect_pane_eligibility_error(perm_screen, pane_id="t20h")
+        self.assertIsNotNone(perm)
+        self.assertEqual(perm["error_kind"], "eligibility_permanent")
+
+        prose_mention = (
+            "Summary of fix:\n"
+            '- Patched `Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF`.\n'
+            ">\n"
+        )
+        self.assertIsNone(_detect_pane_eligibility_error(prose_mention, pane_id="t20h"))
+
+    def test_plan_intake_recovers_idle_pane_eligibility_eof_and_persists_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-intake-eof-") as td:
+            base = Path(td)
+            repo = base / "government-tenders"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=True)
+
+            lane = ctl.spawn(repo, "tenders-oyt", title="Fix tenders", lanes_opt="2", worktree_base_dir=wt_dir)
+            herdr.calls.clear()
+            ctl.dry_run = False
+            screen_err = (
+                "> Load brain.md. Read task.json intake\n\n"
+                "  ⚠ Eligibility Check\n"
+                "    ⎿  Eligibility check failed: Post\n"
+                '       "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
+                ">\n"
+            )
+            with (
+                mock.patch.object(herdr, "agent_read", return_value=screen_err),
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    return_value={"ready": True, "log_readable": True, "network_timeouts": 0, "eligibility_errors": 0},
+                ),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                recovered = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+
+            self.assertEqual(recovered.status, "RUN")
+            self.assertEqual(recovered.pipeline_meta.get("agy_eligibility_error_retries"), 1)
+            self.assertEqual(recovered.pipeline_meta.get("agy_eligibility_error_stage"), "plan")
+            prompts = [c for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertEqual(len(prompts), 1)
+            self.assertIn("task.json intake", prompts[0][1][1])
+            self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="agy_eligibility_error_recovered")), 1)
+            err_rows = ledger.list_agy_startup_errors(lane_id=lane.lane_id)
+            self.assertEqual(len(err_rows), 1)
+            self.assertEqual(err_rows[0].error_kind, "eligibility_network_error")
+            self.assertTrue(err_rows[0].recovered)
+            self.assertGreaterEqual(err_rows[0].network_timeouts, 1)
+            self.assertIn("loadCodeAssist", err_rows[0].excerpt)
+
+    def test_review_stage_eligibility_eof_ladder_reprompt_resume_cold_and_exhaust(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-review-eof-") as td:
+            base = Path(td)
+            repo = base / "government-tenders"
+            wt_dir = base / "worktrees"
+            agy_home = base / "agy-home"
+            sid = "11111111-2222-3333-4444-555555555555"
+            (agy_home / "brain" / sid).mkdir(parents=True, exist_ok=True)
+            (agy_home / "brain" / sid / "task.md").write_text("# brain session\n", encoding="utf-8")
+
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=True)
+            lane = ctl.spawn(repo, "tenders-oyt", title="Review handoff", lanes_opt="2", worktree_base_dir=wt_dir)
+            fdir = factory_dir(lane.worktree_path)
+            (fdir / "plan.md").write_text("# Plan\nDo work.\n", encoding="utf-8")
+            (fdir / "candidate.json").write_text(json.dumps({"candidate_sha256": "a11f8e9f"}), encoding="utf-8")
+            (fdir / "diff.patch").write_text("diff --git a/a b/a\n", encoding="utf-8")
+            lane = ledger.update_lane(
+                lane.lane_id,
+                stage="review",
+                status="RUN",
+                last_candidate_sha="a11f8e9f",
+                pipeline_meta={"sessions": {"brain": sid}},
+            )
+            herdr.calls.clear()
+            ctl.dry_run = False
+
+            screen_err = (
+                "  ⚠ Eligibility Check\n"
+                "    ⎿  Eligibility check failed: Post\n"
+                '       "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
+                "  Gemini Neon (High) · auto · 247k/1048k\n"
+            )
+            split_seq = iter(["p-brain-resumed", "p-brain-cold"])
+            start_calls: list[tuple[str, str, list[str]]] = []
+
+            def fake_start(name: str, kind: str, pane_id: str, args: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+                start_calls.append((name, pane_id, list(args or [])))
+                return {"ok": True}
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "FACTORY_AGY_ELIGIBILITY_COOLDOWN_SECONDS": "0",
+                        "FACTORY_AGY_TRANSIENT_ERROR_PROBE_SECONDS": "0",
+                    },
+                ),
+                mock.patch.object(ctl, "_agy_home", return_value=agy_home),
+                mock.patch.object(herdr, "is_inside_herdr", return_value=True),
+                mock.patch.object(herdr, "agent_read", return_value=screen_err),
+                mock.patch.object(herdr, "pane_split", side_effect=lambda *a, **k: {"pane_id": next(split_seq)}),
+                mock.patch.object(herdr, "pane_close", return_value={"ok": True}),
+                mock.patch.object(herdr, "agent_start", side_effect=fake_start),
+                mock.patch.object(ctl, "_wait_for_pane_ready", return_value="idle"),
+                mock.patch.object(herdr, "is_agy_bootstrap_ready", create=True, return_value=True),
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    return_value={"ready": True, "log_readable": True, "network_timeouts": 0, "eligibility_errors": 0},
+                ),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                # Attempt 1: in-place reprompt (no pane rotation)
+                orig_brain = lane.brain_pane
+                r1 = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "done"})
+                self.assertEqual(r1.status, "RUN")
+                self.assertEqual(r1.brain_pane, orig_brain)
+                self.assertEqual(r1.pipeline_meta.get("agy_eligibility_error_retries"), 1)
+                self.assertEqual(len(start_calls), 0)
+
+                # Attempt 2: session-preserving pane respawn (--resume <sid>)
+                r2 = ctl.process_lane(r1, agent_statuses={r1.brain_pane: "idle", r1.build_pane: "done"})
+                self.assertEqual(r2.status, "RUN")
+                self.assertEqual(r2.brain_pane, "p-brain-resumed")
+                self.assertEqual(r2.pipeline_meta.get("agy_eligibility_error_retries"), 2)
+                self.assertEqual(len(start_calls), 1)
+                self.assertIn("--resume", start_calls[0][2])
+                self.assertIn(sid, start_calls[0][2])
+
+                # Attempt 3: cold pane respawn (no --resume)
+                r3 = ctl.process_lane(r2, agent_statuses={r2.brain_pane: "idle", r2.build_pane: "done"})
+                self.assertEqual(r3.status, "RUN")
+                self.assertEqual(r3.brain_pane, "p-brain-cold")
+                self.assertEqual(r3.pipeline_meta.get("agy_eligibility_error_retries"), 3)
+                self.assertEqual(len(start_calls), 2)
+                self.assertNotIn("--resume", start_calls[1][2])
+
+                # Exhausted -> escalates to NEEDS_CEO + records unrecovered agy_startup_error
+                r4 = ctl.process_lane(r3, agent_statuses={r3.brain_pane: "idle", r3.build_pane: "done"})
+                self.assertEqual(r4.status, "NEEDS_CEO")
+                self.assertEqual(r4.failure_category, "agy_eligibility_error")
+                self.assertIn("persisted after 3 recovery attempt", r4.blocker_summary or "")
+
+            err_rows = ledger.list_agy_startup_errors(lane_id=lane.lane_id)
+            self.assertEqual(len(err_rows), 4)
+            self.assertEqual(sum(1 for r in err_rows if r.recovered), 3)
+            self.assertEqual(sum(1 for r in err_rows if not r.recovered), 1)
+
+    def test_permanent_eligibility_error_escalates_immediately(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-perm-elig-") as td:
+            base = Path(td)
+            repo = base / "government-tenders"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=True)
+            lane = ctl.spawn(repo, "tenders-geo", title="Geo check", lanes_opt="2", worktree_base_dir=wt_dir)
+            herdr.calls.clear()
+            ctl.dry_run = False
+            perm_err = (
+                "  ⚠ Eligibility Check\n"
+                "    ⎿  Eligibility check failed: Post\n"
+                '       "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": FAILED_PRECONDITION: unsupported region\n'
+            )
+            with (
+                mock.patch.object(herdr, "agent_read", return_value=perm_err),
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    return_value={"ready": True, "log_readable": True},
+                ),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                esc = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+            self.assertEqual(esc.status, "NEEDS_USER")
+            self.assertEqual(esc.failure_category, "agy_eligibility_error")
+            self.assertIn("FAILED_PRECONDITION", esc.blocker_summary or "")
+            lane_prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] != "ceo"]
+            ceo_prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and c[1][0] == "ceo"]
+            self.assertEqual(lane_prompts, [])
+            self.assertEqual(len(ceo_prompts), 1)
+            err_rows = ledger.list_agy_startup_errors(lane_id=lane.lane_id)
+            self.assertEqual(len(err_rows), 1)
+            self.assertEqual(err_rows[0].error_kind, "eligibility_permanent")
+            self.assertFalse(err_rows[0].recovered)
+
 
 if __name__ == "__main__":
     unittest.main()

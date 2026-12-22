@@ -2344,6 +2344,54 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
                 self.assertFalse(st_ok["model_permanently_failed"])
                 self.assertEqual(st_ok["propagated_model_label"], "Gemini Helium (High)")
 
+    def test_agy_eligibility_eof_regex_and_bootstrap_status(self) -> None:
+        wrapped_eof = (
+            "> Load /home/linroot/dotfiles/factory/.config/factory/prompts/brain.md. Read\n"
+            "    /home/linroot/.herdr/worktrees/demo/.factory/task.json\n"
+            "    intake\n\n"
+            "  ⚠ Eligibility Check\n"
+            "    ⎿  Eligibility check failed: Post\n"
+            '       "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
+        )
+        self.assertIsNotNone(herdr_backends.AGY_NETWORK_TIMEOUT_RE.search(wrapped_eof))
+        self.assertIsNotNone(herdr_backends.AGY_ELIGIBILITY_ERROR_RE.search(wrapped_eof))
+        self.assertEqual(
+            herdr_backends.classify_agy_eligibility_error(wrapped_eof),
+            "eligibility_network_error",
+        )
+        perm_err = (
+            "  ⚠ Eligibility Check\n"
+            "    ⎿  Eligibility check failed: Post\n"
+            '       "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": FAILED_PRECONDITION\n'
+        )
+        self.assertEqual(
+            herdr_backends.classify_agy_eligibility_error(perm_err),
+            "eligibility_permanent",
+        )
+        self.assertIsNone(herdr_backends.classify_agy_eligibility_error("all checks passed"))
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "cli-eof.log"
+            log_path.write_text(
+                'W1222 11:00:01.000 100 cache.go:303] Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n',
+                encoding="utf-8",
+            )
+            st = herdr_backends._agy_log_bootstrap_status(log_path, require_model=True)
+            self.assertFalse(st["ready"])
+            self.assertEqual(st["network_timeouts"], 1)
+            self.assertEqual(st["eligibility_errors"], 1)
+            self.assertIn("loadCodeAssist", st["excerpt"])
+            self.assertIn("EOF", st["excerpt"])
+
+            perm_log = Path(td) / "cli-perm.log"
+            perm_log.write_text(
+                'W1222 11:00:02.000 100 cache.go:303] Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": FAILED_PRECONDITION\n',
+                encoding="utf-8",
+            )
+            st_perm = herdr_backends._agy_log_bootstrap_status(perm_log, require_model=True)
+            self.assertEqual(st_perm["eligibility_errors"], 1)
+            self.assertEqual(st_perm["network_timeouts"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
