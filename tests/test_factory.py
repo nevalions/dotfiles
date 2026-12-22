@@ -17337,6 +17337,313 @@ class TestStartupBlockedRecovery(unittest.TestCase):
                 self.assertEqual(res_errs[0].attempts, 2)
                 self.assertEqual(res_errs[0].error_kind, "network_timeout")
 
+    def test_detect_pane_eligibility_and_model_errors_handle_promo_box_and_hc_footer(self) -> None:
+        from lib.controller import _detect_pane_eligibility_error, _detect_pane_model_error
+
+        stuck_jarvis_screen = (
+            '  ▄▀▀    ▀▀▄     ~/.herdr/worktrees/jarvis-1p7\n'
+            '  ▄▀▀      ▀▀▄\n\n'
+            '────────────────────────────────────────────────────────────\n'
+            '> <hc from="t22g">/home/linroot/.herdr/worktrees/jarvis-1p7/.factory/plan.md\n'
+            '  /home/linroot/.herdr/worktrees/jarvis-1p7/.factory/review.md\n'
+            '  /home/linroot/.herdr/worktrees/jarvis-1p7/.factory/checks.json repair</hc>\n\n'
+            '⚠ failed to construct executor: plan model not specified; you must specify a\n'
+            'valid model\n'
+            'Error ID: 0ccaf052-aa3d-4c63-b138-6b254cf8c250-1\n\n'
+            '⚠ Eligibility Check\n'
+            '  ⎿  Eligibility check failed: Post\n'
+            '     "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n\n'
+            ' ┃ Introducing Gemini Helium\n'
+            ' ┃ The next evolution of Gemini models for efficient, fast tasks.\n'
+            ' ┃ esc to dismiss\n'
+            '─────────────────────────────────────────────────────────────────────────────────\n'
+            '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n'
+            '─────────────────────────────────────────────────────────────────────────────────\n'
+            'jarvis-1p7 | Gemini Helium (XHigh) | [auto]\n'
+            '[░░░░░░░░░░] 0/1048k | 5h [░░░░░] 18% ↻2h51m | 7d [▓▓▓▓░] 95% ↻13h20m\n'
+            '[hc] incomplete: older output may be missing\n'
+        )
+        elig = _detect_pane_eligibility_error(stuck_jarvis_screen, pane_id="t22y")
+        self.assertIsNotNone(elig)
+        self.assertEqual(elig["error_kind"], "eligibility_network_error")
+
+        model_err = _detect_pane_model_error(stuck_jarvis_screen, pane_id="t22y")
+        self.assertIsNotNone(model_err)
+        self.assertEqual(model_err["err_sig"], "0ccaf052-aa3d-4c63-b138-6b254cf8c250-1")
+        self.assertTrue(model_err["has_eligibility_error"])
+
+        recovered_jarvis_screen = (
+            '⚠ failed to construct executor: plan model not specified; you must specify a\n'
+            'valid model\n'
+            'Error ID: 0ccaf052-aa3d-4c63-b138-6b254cf8c250-1\n\n'
+            '────────────────────────────────────────────────────────────\n'
+            '> Load /home/linroot/dotfiles/factory/.config/factory/prompts/builder.md. Read\n'
+            '  /home/linroot/.herdr/worktrees/jarvis-1p7/.factory/review.md repair\n\n'
+            '○ Thought for 1m 25s (Targeted regression tests must cover transport lease...)\n'
+            '● Edited 6 files (transport.py, app.py, remote.py, +3)\n'
+        )
+        self.assertIsNone(_detect_pane_model_error(recovered_jarvis_screen, pane_id="t22y"))
+        self.assertIsNone(_detect_pane_eligibility_error(recovered_jarvis_screen, pane_id="t22y"))
+
+    def test_implement_repair_round_recovers_idle_model_and_eligibility_errors_with_stale_candidate(self) -> None:
+        from lib.controller import _checks_digest
+
+        with tempfile.TemporaryDirectory(prefix="factory-repair-autofix-") as td:
+            base = Path(td)
+            repo = base / "jarvis"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=True)
+
+            lane = ctl.spawn(repo, "jarvis-1p7", title="Fix headless server", lanes_opt="3", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (fdir / "plan.md").write_text("# Plan\nImplement headless mode.\n", encoding="utf-8")
+            (wt / "README.md").write_text("round 1 changes\n", encoding="utf-8")
+            checks = [{"name": "pytest", "cmd": "pytest", "exit_code": 0}]
+            frozen = freeze_candidate(wt, lane.base_sha, checks=checks)
+            r1_sha = str(frozen["candidate_sha256"])
+            write_json(
+                fdir / "review_submission.json",
+                {
+                    "candidate_sha256": r1_sha,
+                    "prev_candidate_sha256": "",
+                    "checks_sha256": _checks_digest(checks),
+                    "submitted_at": time.time(),
+                },
+            )
+            (fdir / "review.md").write_text(
+                f"VERDICT: FIX\nCandidate: {r1_sha}\n\n## Required Defects\n- [KEY-LEASE-RACE] Fix lease\n",
+                encoding="utf-8",
+            )
+            lane = ledger.update_lane(
+                lane.lane_id,
+                stage="implement",
+                status="RUN",
+                repair_rounds=1,
+                last_candidate_sha=r1_sha,
+            )
+            self.assertFalse(ctl._stage_artifact_ready_for_transition(lane, fdir))
+
+            herdr.calls.clear()
+            ctl.dry_run = False
+
+            # Case 1: idle build pane hit plan-model-not-specified + Eligibility Check EOF on repair round 1
+            both_err_screen = (
+                "⚠ failed to construct executor: plan model not specified; you must specify a\n"
+                "valid model\n"
+                "Error ID: 0ccaf052-aa3d-4c63-b138-6b254cf8c250-1\n\n"
+                "⚠ Eligibility Check\n"
+                "  ⎿  Eligibility check failed: Post\n"
+                '     "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
+                "[hc] incomplete: older output may be missing\n"
+            )
+            with (
+                mock.patch.dict(os.environ, {"FACTORY_AGY_TRANSIENT_ERROR_PROBE_SECONDS": "0"}),
+                mock.patch.object(herdr, "is_inside_herdr", return_value=True),
+                mock.patch.object(herdr, "agent_read", return_value=both_err_screen),
+                mock.patch.object(herdr, "pane_split", return_value={"pane_id": "p-build-healed"}),
+                mock.patch.object(herdr, "pane_close", return_value={"ok": True}),
+                mock.patch.object(herdr, "agent_start", return_value={"ok": True}),
+                mock.patch.object(ctl, "_wait_for_pane_ready", return_value="idle"),
+                mock.patch.object(herdr, "is_agy_bootstrap_ready", create=True, return_value=True),
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    return_value={"ready": True, "log_readable": True, "network_timeouts": 0, "eligibility_errors": 0},
+                ),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                recovered1 = ctl.process_lane(
+                    lane,
+                    agent_statuses={lane.orch_pane: "idle", lane.brain_pane: "idle", lane.build_pane: "idle"},
+                )
+
+            self.assertEqual(recovered1.status, "RUN")
+            self.assertEqual(recovered1.build_pane, "p-build-healed")
+            self.assertEqual(recovered1.pipeline_meta.get("stage_model_error_retries"), 1)
+            self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="stage_model_error_recovered")), 1)
+            model_errs = [
+                r for r in ledger.list_agy_startup_errors(lane_id=lane.lane_id)
+                if r.error_kind == "plan_model_not_specified"
+            ]
+            self.assertEqual(len(model_errs), 1)
+            self.assertTrue(model_errs[0].recovered)
+
+            # Case 2: idle build pane hit Eligibility Check EOF alone during repair round 1 (with promo + [hc] footer)
+            elig_only_screen = (
+                "⚠ Eligibility Check\n"
+                "  ⎿  Eligibility check failed: Post\n"
+                '     "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
+                " ┃ Introducing Gemini Helium\n"
+                " ┃ esc to dismiss\n"
+                "jarvis-1p7 | Gemini Helium (XHigh) | [auto]\n"
+                "[hc] incomplete: older output may be missing\n"
+            )
+            herdr.calls.clear()
+            with (
+                mock.patch.dict(os.environ, {"FACTORY_AGY_TRANSIENT_ERROR_PROBE_SECONDS": "0"}),
+                mock.patch.object(herdr, "agent_read", return_value=elig_only_screen),
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    return_value={"ready": True, "log_readable": True, "network_timeouts": 0, "eligibility_errors": 0},
+                ),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                recovered2 = ctl.process_lane(
+                    recovered1,
+                    agent_statuses={
+                        recovered1.orch_pane: "idle",
+                        recovered1.brain_pane: "idle",
+                        recovered1.build_pane: "idle",
+                    },
+                )
+
+            self.assertEqual(recovered2.status, "RUN")
+            self.assertEqual(recovered2.pipeline_meta.get("agy_eligibility_error_retries"), 1)
+            self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="agy_eligibility_error_recovered")), 1)
+            elig_errs = [
+                r for r in ledger.list_agy_startup_errors(lane_id=lane.lane_id)
+                if r.error_kind == "eligibility_network_error"
+            ]
+            self.assertEqual(len(elig_errs), 1)
+            self.assertTrue(elig_errs[0].recovered)
+
+    def test_review_fix_rotation_keeps_new_pane_and_recovers_bootstrap_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-review-fix-rot-") as td:
+            base = Path(td)
+            repo = base / "jarvis"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=True)
+
+            lane = ctl.spawn(repo, "jarvis-1p7", title="Fix headless server", lanes_opt="3", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (fdir / "plan.md").write_text("# Plan\nImplement headless mode.\n", encoding="utf-8")
+            (wt / "README.md").write_text("round 1 changes\n", encoding="utf-8")
+            checks = [{"name": "pytest", "cmd": "pytest", "exit_code": 0}]
+            frozen = freeze_candidate(wt, lane.base_sha, checks=checks)
+            r1_sha = str(frozen["candidate_sha256"])
+            (fdir / "review.md").write_text(
+                f"VERDICT: FIX\nCandidate: {r1_sha}\n\n## Required Defects\n- [KEY-LEASE-RACE] Fix lease\n",
+                encoding="utf-8",
+            )
+            orig_build_pane = lane.build_pane
+            lane = ledger.update_lane(
+                lane.lane_id,
+                stage="review",
+                status="RUN",
+                builder_model="gemini-helium-high",
+                last_candidate_sha=r1_sha,
+            )
+            herdr.calls.clear()
+            ctl.dry_run = False
+
+            split_seq = {"n": 0}
+            pane_states: dict[str, dict[str, Any]] = {}
+
+            def fake_split(*args: Any, **kwargs: Any) -> dict[str, str]:
+                split_seq["n"] += 1
+                return {"pane_id": f"p-build-up-{split_seq['n']}"}
+
+            def fake_start(name: str, kind: str, pane_id: str, args: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+                if pane_id == "p-build-up-1":
+                    pane_states[pane_id] = {
+                        "ready": False,
+                        "experiments_refreshed": False,
+                        "model_propagated": False,
+                        "model_permanently_failed": True,
+                        "model_flag_failed": 2,
+                        "eligibility_errors": 1,
+                        "network_timeouts": 4,
+                        "auto_mode": "missing",
+                        "log_readable": True,
+                    }
+                    raise HerdrError(f"agent_not_ready: {name} agy bootstrap incomplete (loadCodeAssist EOF)")
+                pane_states[pane_id] = {
+                    "ready": True,
+                    "experiments_refreshed": True,
+                    "model_propagated": True,
+                    "propagated_model_label": "Gemini Helium (XHigh)",
+                    "model_mismatch": False,
+                    "auto_mode": "active",
+                    "log_readable": True,
+                }
+                return {"ok": True}
+
+            with (
+                mock.patch.dict(os.environ, {"FACTORY_PREPROMPT_BOOTSTRAP_RETRY_DELAY_SECONDS": "0"}),
+                mock.patch.object(herdr, "is_inside_herdr", return_value=True),
+                mock.patch.object(herdr, "pane_split", side_effect=fake_split),
+                mock.patch.object(herdr, "pane_close", return_value={"ok": True}),
+                mock.patch.object(herdr, "agent_start", side_effect=fake_start),
+                mock.patch.object(ctl, "_wait_for_pane_ready", return_value="idle"),
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    side_effect=lambda p, **k: dict(pane_states.get(p, {"ready": True, "log_readable": False})),
+                ),
+                mock.patch.object(
+                    herdr,
+                    "is_agy_bootstrap_ready",
+                    create=True,
+                    side_effect=lambda p, **k: bool(pane_states.get(p, {"ready": True})["ready"]),
+                ),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                updated = ctl.process_lane(
+                    lane,
+                    agent_statuses={lane.orch_pane: "idle", lane.brain_pane: "done", lane.build_pane: "done"},
+                )
+
+            self.assertEqual(updated.stage, "implement")
+            self.assertEqual(updated.repair_rounds, 1)
+            self.assertNotEqual(updated.build_pane, orig_build_pane)
+            self.assertEqual(updated.build_pane, "p-build-up-2")
+            prompts = [c for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertEqual(len(prompts), 1)
+            self.assertIn("builder.md", prompts[0][1][1])
+            self.assertIn("repair", prompts[0][1][1])
+            pre_errs = [
+                r for r in ledger.list_agy_startup_errors(lane_id=lane.lane_id)
+                if r.meta.get("source") == "preprompt_rotate"
+            ]
+            self.assertEqual(len(pre_errs), 1)
+            self.assertTrue(pre_errs[0].recovered)
+
+    def test_plan_startup_model_error_recovers_idle_pane(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-plan-idle-model-err-") as td:
+            base = Path(td)
+            repo = base / "jarvis"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=True)
+
+            lane = ctl.spawn(repo, "jarvis-idle", title="Idle startup error", lanes_opt="2", worktree_base_dir=wt_dir)
+            herdr.calls.clear()
+            ctl.dry_run = False
+            screen_err = (
+                "⚠ failed to construct executor: plan model not specified; you must specify a\n"
+                "valid model\n"
+                "Error ID: 12345678-aaaa-bbbb-cccc-000000000001-1\n"
+                "[hc] incomplete: older output may be missing\n"
+            )
+            with (
+                mock.patch.dict(os.environ, {"FACTORY_AGY_TRANSIENT_ERROR_PROBE_SECONDS": "0"}),
+                mock.patch.object(herdr, "agent_read", return_value=screen_err),
+                mock.patch.object(herdr, "is_agy_bootstrap_ready", create=True, return_value=True),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                recovered = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+            self.assertEqual(recovered.status, "RUN")
+            self.assertEqual(recovered.pipeline_meta.get("startup_model_error_retries"), 1)
+            self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="startup_model_error_recovered")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

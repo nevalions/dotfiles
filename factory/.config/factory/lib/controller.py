@@ -258,11 +258,17 @@ _AGY_PANE_ASSISTANT_PROGRESS_RE = re.compile(
 )
 _AGY_PANE_CHROME_LINE_RE = re.compile(
     r"(?:"
-    r"^[\s─━═▀▄╭╮╰╯│├┤┬┴┼⎿⚠·•]+$"
+    r"^[\s─━═▀▄╭╮╰╯│┃├┤┬┴┼⎿⚠·•]+$"
     r"|^\s*[>❯›]\s*$"
+    r"|^\s*┃"
+    r"|^\s*\[hc\]\s+incomplete\b"
     r"|^\s*Error\s+ID:\s*[A-Za-z0-9._-]+\s*$"
+    r"|^\s*⚠\s*(?:Warning|Eligibility\s+Check)\b"
+    r"|^\s*⎿\s*(?:model\s+\S+\s+is\s+not\s+recognized\b|Eligibility\s+check\s+failed\b)"
+    r"|^\s*model\s+in\s+settings\.\s*(?:Ignoring\s+the\s+flag\.?)?\s*$"
+    r"|^\s*[\"']?https?://[^\s\"']*loadCodeAssist[\"']?:"
     r"|\b\d+(?:\.\d+)?[kKmM]/\d+(?:\.\d+)?[kKmM]\b"
-    r"|(?:shift\+tab|ctrl\+[a-z]|esc\s+to\s+cancel|\?\s+for\s+shortcuts|accept\s+edits|bypass\s+permissions)"
+    r"|(?:shift\+tab|ctrl\+[a-z]|esc\s+to\s+(?:cancel|dismiss)|\?\s+for\s+shortcuts|accept\s+edits|bypass\s+permissions)"
     r"|\|\s*(?:\[(?:auto|edits|accept-edits|plan|default|normal|insert)\]|(?:Gemini|Orchestrator)\b|sub:\d+|tasks:\d+|ERR\b)"
     r"|Σ\s*\d+(?:\.\d+)?[kKmM]\b"
     r"|↻\s*\d+[dhms]"
@@ -270,6 +276,54 @@ _AGY_PANE_CHROME_LINE_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+
+_AGY_MODEL_ERROR_WIDGET_LINE_RE = re.compile(
+    r"(?:⚠|failed\s+to\s+construct\s+executor)",
+    re.IGNORECASE,
+)
+
+
+def _detect_pane_model_error(recent: str | None, *, pane_id: str = "") -> dict[str, Any] | None:
+    """Detect an active AGY plan-model-not-specified error at the tail of a pane."""
+    if not isinstance(recent, str) or not recent.strip():
+        return None
+    cleaned = _ANSI_ESCAPE_RE.sub("", recent)
+    matches = list(_AGY_STARTUP_MODEL_ERROR_RE.finditer(cleaned))
+    if not matches:
+        return None
+    last_match = matches[-1]
+    line_start = cleaned.rfind("\n", 0, last_match.start()) + 1
+    line_prefix = cleaned[line_start : last_match.start()]
+    prev_non_empty = [ln.strip() for ln in cleaned[:line_start].splitlines() if ln.strip()][-2:]
+    has_widget_marker = bool(
+        _AGY_MODEL_ERROR_WIDGET_LINE_RE.search(line_prefix)
+        or any(_AGY_MODEL_ERROR_WIDGET_LINE_RE.search(ln) for ln in prev_non_empty)
+    )
+    if not has_widget_marker:
+        return None
+    tail_after = cleaned[last_match.end() :]
+    for raw_line in tail_after.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _AGY_PANE_ASSISTANT_PROGRESS_RE.search(line):
+            return None
+        if not _AGY_PANE_CHROME_LINE_RE.search(line):
+            return None
+    tail_from_err = cleaned[last_match.start() :]
+    id_match = _AGY_ERROR_ID_RE.search(tail_from_err)
+    err_sig = (
+        id_match.group(1)
+        if id_match
+        else hashlib.sha256(f"{pane_id}|{tail_from_err.strip()}".encode("utf-8")).hexdigest()[:16]
+    )
+    elig_window = cleaned[max(0, last_match.start() - 400) :]
+    return {
+        "err_sig": err_sig,
+        "excerpt": tail_from_err.strip()[:500],
+        "has_eligibility_error": bool(AGY_ELIGIBILITY_ERROR_RE.search(elig_window)),
+    }
 
 
 _AGY_ELIGIBILITY_WIDGET_LINE_RE = re.compile(
@@ -7604,7 +7658,7 @@ class FactoryController:
                 )
                 rotated_build = False
                 if (new_rounds > ROTATE_AFTER_ROUND or builder_upgraded) and lane.build_pane:
-                    lane, rotated_build = self._rotate_pane(lane, "build")
+                    lane, rotated_build = self._rotate_pane(lane, "build", allow_bootstrap_incomplete=True)
                 self.ledger.start_agent_task(
                     lane_id=lane.lane_id,
                     role="build",
@@ -7627,6 +7681,7 @@ class FactoryController:
                         prompt=repair_prompt,
                         wait_ready=rotated_build,
                     )
+                    lane = self.ledger.get_lane(lane.lane_id) or lane
                 if format_exhausted:
                     self._wake_ceo(
                         lane,
@@ -9347,7 +9402,7 @@ class FactoryController:
         brain_upgrade_pending = bool((lane.pipeline_meta or {}).get("brain_upgrade_pending"))
         rotated_brain = False
         if (lane.repair_rounds >= ROTATE_AFTER_ROUND or brain_upgrade_pending) and lane.brain_pane:
-            lane, rotated_brain = self._rotate_pane(lane, "brain")
+            lane, rotated_brain = self._rotate_pane(lane, "brain", allow_bootstrap_incomplete=True)
             if brain_upgrade_pending:
                 meta = dict(lane.pipeline_meta or {})
                 meta.pop("brain_upgrade_pending", None)
@@ -9374,6 +9429,7 @@ class FactoryController:
                 prompt=prompt,
                 wait_ready=rotated_brain,
             )
+            lane = self.ledger.get_lane(lane.lane_id) or lane
         self._lane_idle_since.pop(lane.lane_id, None)
         self._lane_watchdog_extensions.pop(lane.lane_id, None)
         return lane, True
@@ -10425,7 +10481,7 @@ class FactoryController:
             return None
         if lane.lane_id in self._lane_plan_brain_seen_working:
             return None
-        if any_working_pane or not intake_pane or intake_status not in ("error", "blocked"):
+        if any_working_pane or not intake_pane or str(intake_status or "").strip().lower() == "working":
             return None
         if blocked_pane and any(
             statuses.get(pid) == "blocked"
@@ -10450,31 +10506,48 @@ class FactoryController:
         last_at = meta.get("startup_model_error_last_at")
         if attempts > 0 and isinstance(last_at, (int, float)) and (time.time() - float(last_at)) < cooldown_s:
             return None
+        norm_intake_status = str(intake_status or "").strip().lower()
+        if norm_intake_status not in ("error", "blocked"):
+            probe_key = (lane.lane_id, intake_pane, "startup_model_error")
+            probe_interval = self._env_float(
+                "FACTORY_AGY_TRANSIENT_ERROR_PROBE_SECONDS",
+                AGY_TRANSIENT_ERROR_PROBE_SECONDS,
+                minimum=0.0,
+            )
+            now_mono = time.monotonic()
+            last_probe = self._pane_transient_error_last_probe.get(probe_key)
+            if probe_interval > 0.0 and last_probe is not None and (now_mono - last_probe) < probe_interval:
+                return None
+            self._pane_transient_error_last_probe[probe_key] = now_mono
         try:
             recent = self.herdr.agent_read(intake_pane, lines=40)
         except Exception:
             recent = ""
-        if not isinstance(recent, str):
+        detected = _detect_pane_model_error(recent, pane_id=intake_pane)
+        if detected is None:
             return None
-        matches = list(_AGY_STARTUP_MODEL_ERROR_RE.finditer(recent))
-        if not matches:
-            return None
-        tail_after_err = recent[matches[-1].start() :]
-        id_match = _AGY_ERROR_ID_RE.search(tail_after_err)
-        err_sig = id_match.group(1) if id_match else hashlib.sha256(tail_after_err.strip().encode("utf-8")).hexdigest()[:16]
+        err_sig = str(detected["err_sig"])
+        excerpt = str(detected["excerpt"])
         if err_sig and meta.get("startup_model_error_last_sig") == err_sig:
             return None
         lead_role = "orch" if lane.orch_pane else "brain"
         lead_expected_model = self._expected_pane_model(lane, lead_role)
         if not self._is_pane_agy_bootstrap_ready(intake_pane, expected_model=lead_expected_model):
             st = self._pane_agy_bootstrap_status(intake_pane, expected_model=lead_expected_model)
-            if st.get("log_readable") and (st.get("model_permanently_failed") or st.get("model_mismatch")):
+            if st.get("log_readable") and (
+                st.get("model_permanently_failed")
+                or st.get("model_mismatch")
+                or int(st.get("eligibility_errors") or 0) > 0
+            ):
                 failed_pane = intake_pane
                 rotated_lane, ok = self._rotate_pane(lane, lead_role, allow_bootstrap_incomplete=True)
                 if not ok:
                     return None
                 lane = rotated_lane
                 intake_pane = lane.orch_pane if lead_role == "orch" else lane.brain_pane
+                self._pane_transient_error_last_probe.pop((lane.lane_id, failed_pane, "startup_model_error"), None)
+                if intake_pane:
+                    self._pane_transient_error_last_probe.pop((lane.lane_id, intake_pane, "startup_model_error"), None)
                 if not self._is_pane_agy_bootstrap_ready(intake_pane, expected_model=lead_expected_model):
                     meta = dict(lane.pipeline_meta or {})
                     meta["startup_intake_pending"] = True
@@ -10499,7 +10572,7 @@ class FactoryController:
                         recovered=True,
                         attempts=attempts + 1,
                         err_sig=err_sig,
-                        excerpt=tail_after_err.strip()[:500],
+                        excerpt=excerpt,
                         meta={"source": "startup_model_error_rotate", "new_pane": intake_pane or ""},
                     )
                     return updated_rot
@@ -10539,6 +10612,9 @@ class FactoryController:
         except Exception as exc:
             err_msg = str(exc)
 
+        lane = self.ledger.get_lane(lane.lane_id) or lane
+        lead_pane = lane.orch_pane if lead_role == "orch" else lane.brain_pane
+        meta = dict(lane.pipeline_meta or {})
         meta["startup_model_error_retries"] = attempts + 1
         meta["startup_model_error_last_at"] = time.time()
         if not delivered:
@@ -10565,7 +10641,7 @@ class FactoryController:
                 recovered=False,
                 attempts=attempts + 1,
                 err_sig=err_sig,
-                excerpt=tail_after_err.strip()[:500],
+                excerpt=excerpt,
                 meta={"source": "startup_model_error_recovery_failed", "error": err_msg or "delivery_failed"},
             )
             return updated
@@ -10605,7 +10681,7 @@ class FactoryController:
             recovered=True,
             attempts=attempts + 1,
             err_sig=err_sig,
-            excerpt=tail_after_err.strip()[:500],
+            excerpt=excerpt,
             meta={"source": "startup_model_error_recovered"},
         )
         try:
@@ -10625,9 +10701,20 @@ class FactoryController:
         """Auto-rotate and re-prompt an implement/review/deliver/closeout pane that hit AGY plan-model-not-specified."""
         if self.dry_run or any_working_pane or lane.status not in ("RUN", "NEEDS_CEO", "BLOCKED_LANE"):
             return None
+        if self._stage_artifact_ready_for_transition(lane, fdir):
+            return None
         role = "build" if lane.stage in ("implement", "deliver") else "brain"
         pane_id = lane.build_pane if role == "build" else lane.brain_pane
-        if not pane_id or statuses.get(pane_id) not in ("error", "blocked"):
+        if not pane_id:
+            return None
+        pane_status = str(statuses.get(pane_id) or "").strip().lower()
+        if pane_status == "working":
+            return None
+        if any(
+            statuses.get(pid) == "blocked"
+            for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
+            if pid and pid != pane_id
+        ):
             return None
         meta = dict(lane.pipeline_meta or {})
         max_attempts = self._env_int("FACTORY_STARTUP_RECOVERY_MAX_ATTEMPTS", STARTUP_RECOVERY_MAX_ATTEMPTS, minimum=1)
@@ -10642,27 +10729,37 @@ class FactoryController:
         last_at = meta.get("stage_model_error_last_at")
         if attempts > 0 and isinstance(last_at, (int, float)) and (time.time() - float(last_at)) < cooldown_s:
             return None
+        if pane_status not in ("error", "blocked"):
+            probe_key = (lane.lane_id, pane_id, "stage_model_error")
+            probe_interval = self._env_float(
+                "FACTORY_AGY_TRANSIENT_ERROR_PROBE_SECONDS",
+                AGY_TRANSIENT_ERROR_PROBE_SECONDS,
+                minimum=0.0,
+            )
+            now_mono = time.monotonic()
+            last_probe = self._pane_transient_error_last_probe.get(probe_key)
+            if probe_interval > 0.0 and last_probe is not None and (now_mono - last_probe) < probe_interval:
+                return None
+            self._pane_transient_error_last_probe[probe_key] = now_mono
         try:
             recent = self.herdr.agent_read(pane_id, lines=40)
         except Exception:
             recent = ""
-        if not isinstance(recent, str):
+        detected = _detect_pane_model_error(recent, pane_id=pane_id)
+        if detected is None:
             return None
-        matches = list(_AGY_STARTUP_MODEL_ERROR_RE.finditer(recent))
-        if not matches:
-            return None
-        tail_after_err = recent[matches[-1].start() :]
-        id_match = _AGY_ERROR_ID_RE.search(tail_after_err)
-        err_sig = (
-            id_match.group(1)
-            if id_match
-            else hashlib.sha256(tail_after_err.strip().encode("utf-8")).hexdigest()[:16]
-        )
+        err_sig = str(detected["err_sig"])
+        excerpt = str(detected["excerpt"])
         if err_sig and meta.get("stage_model_error_last_sig") == err_sig:
             return None
         expected_model = self._expected_pane_model(lane, role)
         rotated = False
-        if not self._is_pane_agy_bootstrap_ready(pane_id, expected_model=expected_model):
+        need_rotate = (
+            not self._is_pane_agy_bootstrap_ready(pane_id, expected_model=expected_model)
+            or attempts > 0
+            or bool(detected.get("has_eligibility_error"))
+        )
+        if need_rotate:
             failed_stage_pane = pane_id
             stage_st = self._pane_agy_bootstrap_status(failed_stage_pane, expected_model=expected_model)
             rotated_lane, ok = self._rotate_pane(lane, role, allow_bootstrap_incomplete=True)
@@ -10671,6 +10768,9 @@ class FactoryController:
             lane = rotated_lane
             pane_id = lane.build_pane if role == "build" else lane.brain_pane
             rotated = True
+            self._pane_transient_error_last_probe.pop((lane.lane_id, failed_stage_pane, "stage_model_error"), None)
+            if pane_id:
+                self._pane_transient_error_last_probe.pop((lane.lane_id, pane_id, "stage_model_error"), None)
             if pane_id and not self._is_pane_agy_bootstrap_ready(pane_id, expected_model=expected_model):
                 meta = dict(lane.pipeline_meta or {})
                 meta["stage_model_error_retries"] = attempts + 1
@@ -10693,7 +10793,7 @@ class FactoryController:
                     recovered=False,
                     attempts=attempts + 1,
                     err_sig=err_sig,
-                    excerpt=tail_after_err.strip()[:500],
+                    excerpt=excerpt,
                     meta={"source": "stage_model_error_rotate", "new_pane": pane_id or ""},
                 )
                 return updated_stage_rot
@@ -10735,22 +10835,27 @@ class FactoryController:
                 recovered=False,
                 attempts=attempts + 1,
                 err_sig=err_sig,
-                excerpt=tail_after_err.strip()[:500],
+                excerpt=excerpt,
                 meta={"source": "stage_model_error_recovery_failed", "rotated": rotated},
             )
             return updated
         meta["stage_model_error_last_sig"] = err_sig
-        updated = self.ledger.update_lane(
-            lane.lane_id,
-            status="RUN",
-            blocker_summary=None,
-            failure_category=None,
-            pipeline_meta=meta,
-            ceo_wake_pending=0,
-            ceo_wake_retries=0,
-        )
+        prev_wake = lane.last_ceo_wake_key or ""
+        updates: dict[str, Any] = {
+            "status": "RUN",
+            "blocker_summary": None,
+            "failure_category": None,
+            "pipeline_meta": meta,
+            "ceo_wake_pending": 0,
+            "ceo_wake_retries": 0,
+        }
+        if prev_wake.startswith(("block:", "stale:", "agy_eligibility:")):
+            updates["last_ceo_wake_key"] = None
+            updates["last_ceo_wake_at"] = None
+        updated = self.ledger.update_lane(lane.lane_id, **updates)
         self._drop_ceo_inbox_lane(lane.lane_id)
         self._lane_idle_since.pop(lane.lane_id, None)
+        self._lane_watchdog_extensions.pop(lane.lane_id, None)
         self._resolve_lane_alerts(lane.lane_id, resolved_by="stage_model_error_recovered")
         self.ledger.record_event(
             "stage_model_error_recovered",
@@ -10773,7 +10878,7 @@ class FactoryController:
             recovered=True,
             attempts=attempts + 1,
             err_sig=err_sig,
-            excerpt=tail_after_err.strip()[:500],
+            excerpt=excerpt,
             meta={"source": "stage_model_error_recovered", "rotated": rotated},
         )
         try:
@@ -10789,7 +10894,36 @@ class FactoryController:
         if lane.stage == "plan":
             return (fdir / "plan.md").exists() or self._read_intake_questions(fdir)[0] is not None
         if lane.stage == "implement":
-            return (fdir / "candidate.json").exists()
+            cand_path = fdir / "candidate.json"
+            if not cand_path.exists():
+                return False
+            cand_raw = read_json(cand_path) or {}
+            checks = cand_raw.get("checks") if isinstance(cand_raw.get("checks"), list) else []
+            checks_all_passed = bool(checks) and all(
+                isinstance(c, dict) and c.get("exit_code") == 0 for c in checks
+            )
+            if (fdir / "checks_rejected.json").is_file() and not checks_all_passed:
+                return False
+            cand_sha = str(cand_raw.get("candidate_sha256") or "").strip().lower()
+            last_sha = (lane.last_candidate_sha or "").strip().lower()
+            if not last_sha:
+                return True
+            if cand_sha and cand_sha != last_sha:
+                return True
+            prev_sub = read_json(fdir / "review_submission.json") or {}
+            prev_sub_checks = str(prev_sub.get("checks_sha256") or "")
+            checks_sha = _checks_digest(checks)
+            if checks_all_passed and prev_sub_checks and checks_sha != prev_sub_checks:
+                return True
+            if (
+                not prev_sub_checks
+                and lane.repair_rounds > 0
+                and cand_sha == last_sha
+                and checks_all_passed
+                and (fdir / "review.md").is_file()
+            ):
+                return True
+            return False
         if lane.stage == "review":
             cand_raw = read_json(fdir / "candidate.json") or {}
             cand_sha = str(cand_raw.get("candidate_sha256") or "").strip().lower()
@@ -10803,6 +10937,10 @@ class FactoryController:
         if lane.stage == "deliver":
             delivery = read_json(fdir / "delivery.json")
             if isinstance(delivery, dict):
+                delivery_sha = str(delivery.get("candidate_sha256") or "").strip().lower()
+                last_sha = (lane.last_candidate_sha or "").strip().lower()
+                if delivery_sha and last_sha and delivery_sha != last_sha:
+                    return False
                 d_status = str(delivery.get("status") or "").strip().lower()
                 if d_status in ("delivered", "pr_open"):
                     return True
