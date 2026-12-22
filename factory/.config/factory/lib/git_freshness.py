@@ -758,78 +758,81 @@ def _try_ff_identical_dirty_conflict(
     remote: str,
     default_branch: str,
     timeout: float = 20.0,
-) -> tuple[bool, str]:
-    """Losslessly fast-forward when every dirty/untracked colliding path already matches remote/<default>."""
+) -> tuple[bool, str, str]:
+    """Losslessly fast-forward when every dirty/untracked colliding path already matches remote/<default>.
+
+    Returns ``(recovered, success_detail, underlying_merge_error)``.
+    """
     target_ref = f"{remote}/{default_branch}"
     changed_remote = _git_paths_z(repo_path, "diff", "--name-only", "-z", "HEAD", target_ref, timeout=timeout)
     modified_tracked = _git_paths_z(repo_path, "diff", "--name-only", "-z", "HEAD", timeout=timeout)
     untracked = _git_paths_z(repo_path, "ls-files", "--others", "--exclude-standard", "-z", timeout=timeout)
     if changed_remote is None or modified_tracked is None or untracked is None:
-        return (False, "")
+        return (False, "", "")
 
     changed_set = set(changed_remote)
     colliding_tracked = sorted(set(modified_tracked) & changed_set)
     colliding_untracked = sorted(set(untracked) & changed_set)
     colliding = sorted(set(colliding_tracked) | set(colliding_untracked))
     if not colliding:
-        return (False, "")
+        return (False, "", "")
 
     try:
         repo_resolved = repo_path.resolve()
     except OSError:
-        return (False, "")
+        return (False, "", "")
 
     existing_paths: list[str] = []
     deleted_paths: list[str] = []
     for rel in colliding:
         rel_path = Path(rel)
         if rel_path.is_absolute() or ".." in rel_path.parts:
-            return (False, "")
+            return (False, "", "")
         full = repo_path / rel_path
         if full.is_symlink():
-            return (False, "")
+            return (False, "", "")
         try:
             ls_proc = _run_git(repo_path, "--literal-pathspecs", "ls-tree", "-z", target_ref, "--", rel, timeout=10.0)
         except (OSError, subprocess.SubprocessError):
-            return (False, "")
+            return (False, "", "")
         if ls_proc.returncode != 0:
-            return (False, "")
+            return (False, "", "")
         ls_entries = [item for item in ls_proc.stdout.split("\0") if item]
 
         if not full.exists():
             if ls_entries:
-                return (False, "")
+                return (False, "", "")
             deleted_paths.append(rel)
             continue
 
         if not full.is_file():
-            return (False, "")
+            return (False, "", "")
         try:
             if not full.resolve().is_relative_to(repo_resolved):
-                return (False, "")
+                return (False, "", "")
         except OSError:
-            return (False, "")
+            return (False, "", "")
         if len(ls_entries) != 1 or "\t" not in ls_entries[0]:
-            return (False, "")
+            return (False, "", "")
         meta, _tree_path = ls_entries[0].split("\t", 1)
         meta_parts = meta.split()
         if len(meta_parts) != 3:
-            return (False, "")
+            return (False, "", "")
         remote_mode, objtype, remote_blob_sha = meta_parts
         if objtype != "blob" or remote_mode not in ("100644", "100755"):
-            return (False, "")
+            return (False, "", "")
         try:
             st_mode = full.stat().st_mode
         except OSError:
-            return (False, "")
+            return (False, "", "")
         if bool(st_mode & 0o111) != (remote_mode == "100755"):
-            return (False, "")
+            return (False, "", "")
         try:
             hash_proc = _run_git(repo_path, "hash-object", "--", rel, timeout=10.0)
         except (OSError, subprocess.SubprocessError):
-            return (False, "")
+            return (False, "", "")
         if hash_proc.returncode != 0 or hash_proc.stdout.strip() != remote_blob_sha:
-            return (False, "")
+            return (False, "", "")
         existing_paths.append(rel)
 
     backed_up: list[tuple[str, Path, int]] = []
@@ -861,7 +864,7 @@ def _try_ff_identical_dirty_conflict(
                 shutil.copy2(src, bak)
                 backed_up.append((rel, bak, orig_mode))
         except OSError:
-            return (False, "")
+            return (False, "", "")
 
         try:
             for start in range(0, len(colliding_tracked), 200):
@@ -869,7 +872,7 @@ def _try_ff_identical_dirty_conflict(
                 chk = _run_git(repo_path, "--literal-pathspecs", "checkout", "HEAD", "--", *chunk, timeout=timeout)
                 if chk.returncode != 0:
                     _rollback()
-                    return (False, "")
+                    return (False, "", (chk.stderr or chk.stdout or "").strip())
             for rel in colliding_untracked:
                 target_file = repo_path / rel
                 if target_file.exists() and not target_file.is_symlink():
@@ -877,16 +880,22 @@ def _try_ff_identical_dirty_conflict(
             merge_proc = _run_git(repo_path, "merge", "--ff-only", target_ref, timeout=timeout)
             if merge_proc.returncode != 0:
                 _rollback()
-                return (False, "")
-        except (OSError, subprocess.SubprocessError):
+                return (False, "", (merge_proc.stderr or merge_proc.stdout or "").strip())
+        except (OSError, subprocess.SubprocessError) as exc:
             _rollback()
-            return (False, "")
+            return (False, "", f"{type(exc).__name__}: {exc}")
 
-    return (True, f"cleared {len(colliding)} upstream-identical dirty file(s) before fast-forward")
+    return (True, f"cleared {len(colliding)} upstream-identical dirty file(s) before fast-forward", "")
 
 
 def _classify_ff_error(err_text: str) -> str:
     low = (err_text or "").lower()
+    if (
+        "permission denied" in low
+        or "unable to unlink" in low
+        or "unable to create file" in low
+    ):
+        return "permission_denied"
     if (
         "would be overwritten by merge" in low
         or "untracked working tree files" in low
@@ -1059,7 +1068,7 @@ def auto_pull_repo(
             raw_err = (proc.stderr or proc.stdout or f"git merge --ff-only exited {proc.returncode}").strip()
             err_reason = _classify_ff_error(raw_err)
             if err_reason == "dirty_conflict":
-                recovered, recovery_detail = _try_ff_identical_dirty_conflict(
+                recovered, recovery_detail, underlying_err = _try_ff_identical_dirty_conflict(
                     repo_path,
                     remote=entry.remote,
                     default_branch=entry.default_branch,
@@ -1077,6 +1086,9 @@ def auto_pull_repo(
                     if post_err is not None:
                         return post_err
                     return _make(action="pulled", breaking=False, detail=recovery_detail, freshness=updated)
+                if underlying_err:
+                    raw_err = underlying_err
+                    err_reason = _classify_ff_error(raw_err)
             err_line = " | ".join(ln.strip() for ln in raw_err.splitlines()[:3] if ln.strip())[:240]
             return _make(
                 action="failed",

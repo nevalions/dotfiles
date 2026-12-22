@@ -643,6 +643,32 @@ class TestSpawnAndFreshnessAlerts(unittest.TestCase):
             self.assertEqual(diff_res.reason, "dirty_conflict")
             self.assertEqual((id_repo / "app.py").read_text(encoding="utf-8"), "version = 3-local\n")
 
+            # Upstream-identical dirty conflict whose retry merge fails with Permission denied surfaces
+            # `permission_denied` (not misleading `dirty_conflict`) and rolls back the file cleanly.
+            (id_repo / "app.py").write_text("version = 3\n", encoding="utf-8")
+            real_run_git = gf_mod._run_git
+            merge_calls = 0
+
+            def fake_perm_denied(rp, *args, **kwargs):
+                nonlocal merge_calls
+                if len(args) >= 2 and args[0] == "merge" and args[1] == "--ff-only":
+                    merge_calls += 1
+                    if merge_calls == 2:
+                        return subprocess.CompletedProcess(
+                            ["git", *args],
+                            returncode=128,
+                            stdout="",
+                            stderr="warning: unable to unlink 'vendor/foo.go': Permission denied\n",
+                        )
+                return real_run_git(rp, *args, **kwargs)
+
+            with mock.patch.object(gf_mod, "_run_git", side_effect=fake_perm_denied):
+                perm_res = auto_pull_repo(probe_repo_freshness(id_repo, fetch=False, repo_name="identical-dirty"))
+            self.assertTrue(perm_res.breaking)
+            self.assertEqual(perm_res.reason, "permission_denied")
+            self.assertIn("Permission denied", perm_res.detail)
+            self.assertEqual((id_repo / "app.py").read_text(encoding="utf-8"), "version = 3\n")
+
             # 2) Stale .git/REBASE_HEAD without rebase-merge/rebase-apply does NOT block auto-pull,
             #    while real rebase-merge directory DOES block.
             rb_origin, rb_repo = _init_repo_with_origin(base, name="stale-rebase")
