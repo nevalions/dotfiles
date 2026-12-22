@@ -427,6 +427,7 @@ def collect_attention(
     proactive_proposals: Sequence[ProactiveProposalRecord] | None = None,
     agent_statuses: Mapping[str, str] | None = None,
     beads_errors: Mapping[str, str] | None = None,
+    git_freshness: Mapping[str, Any] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
     ceo_ts: float | None = None,
@@ -508,9 +509,10 @@ def collect_attention(
                 )
             continue
         is_perm_alert = alert.source in ("permission_blocked", "ceo_permission", "proactive_permission")
+        is_freshness_warn = alert.source in ("git_freshness", "git_freshness_fallback")
         items.append(
             AttentionItem(
-                severity="perm" if is_perm_alert else "alert",
+                severity="perm" if is_perm_alert else ("warn" if is_freshness_warn else "alert"),
                 kind="permission" if is_perm_alert else "alert",
                 target_id=alert.alert_id,
                 tab="dash",
@@ -606,6 +608,64 @@ def collect_attention(
             )
         )
 
+    has_open_freshness_alert = any(a.status == "open" and a.source == "git_freshness" for a in (alerts or ()))
+    if isinstance(git_freshness, Mapping) and not has_open_freshness_alert:
+        behind_n = int(git_freshness.get("behind_count") or 0)
+        offline_n = int(git_freshness.get("offline_count") or 0)
+        if behind_n > 0 or offline_n > 0:
+            label_parts: list[str] = []
+            if behind_n > 0:
+                label_parts.append(f"{behind_n} behind")
+            if offline_n > 0:
+                label_parts.append(f"{offline_n} offline")
+            detail_parts: list[str] = []
+            dotfiles_info = git_freshness.get("dotfiles")
+            if isinstance(dotfiles_info, Mapping) and (
+                (dotfiles_info.get("behind_count") or 0) > 0 or dotfiles_info.get("status") == "offline"
+            ):
+                b = dotfiles_info.get("behind_count")
+                detail_parts.append(f"dotfiles={'offline' if dotfiles_info.get('status') == 'offline' else f'behind {b}'}")
+            wiki_info = git_freshness.get("wiki")
+            if isinstance(wiki_info, Mapping) and (
+                (wiki_info.get("behind_count") or 0) > 0 or wiki_info.get("status") == "offline"
+            ):
+                b = wiki_info.get("behind_count")
+                detail_parts.append(f"wiki={'offline' if wiki_info.get('status') == 'offline' else f'behind {b}'}")
+            seen_repos: set[str] = {"dotfiles", "wiki"}
+            offline_by_name: dict[str, Mapping[str, Any]] = {}
+            for entry in git_freshness.get("offline_repos") or ():
+                if isinstance(entry, Mapping):
+                    rn = str(entry.get("repo_name") or "")
+                    if rn:
+                        offline_by_name[rn] = entry
+            for entry in git_freshness.get("stale_repos") or ():
+                if not isinstance(entry, Mapping):
+                    continue
+                rname = str(entry.get("repo_name") or "")
+                if not rname or rname in seen_repos:
+                    continue
+                seen_repos.add(rname)
+                if rname in offline_by_name:
+                    detail_parts.append(f"{rname}(offline, -{entry.get('behind_count')})")
+                else:
+                    detail_parts.append(f"{rname}(-{entry.get('behind_count')})")
+            for rname in offline_by_name:
+                if rname in seen_repos:
+                    continue
+                seen_repos.add(rname)
+                detail_parts.append(f"{rname}(offline)")
+            items.append(
+                AttentionItem(
+                    severity="warn",
+                    kind="git_freshness",
+                    target_id="git_freshness",
+                    tab="dash",
+                    label=f"GIT FRESHNESS {', '.join(label_parts)}",
+                    detail=", ".join(detail_parts) or "run factory-ctl fleet capabilities --fetch",
+                    sort_ts=ref_now,
+                )
+            )
+
     items.sort(key=lambda it: (0 if it.severity == "alert" else 1, it.sort_ts, it.target_id))
     return items
 
@@ -617,6 +677,7 @@ def _attention_detail_lines(
     alerts: Sequence[AlertRecord] | None = None,
     proactive_proposals: Sequence[ProactiveProposalRecord] | None = None,
     beads_errors: Mapping[str, str] | None = None,
+    git_freshness: Mapping[str, Any] | None = None,
     ceo_detail: str = "",
 ) -> list[DashLine]:
     raw_lines: list[str] = []
@@ -658,6 +719,50 @@ def _attention_detail_lines(
     elif item.kind == "beads":
         for repo_key, err_msg in sorted((beads_errors or {}).items()):
             raw_lines.append(f"{repo_key}: {err_msg}")
+    elif item.kind == "git_freshness":
+        if isinstance(git_freshness, Mapping):
+            dotfiles_info = git_freshness.get("dotfiles")
+            if isinstance(dotfiles_info, Mapping) and (
+                (dotfiles_info.get("behind_count") or 0) > 0 or dotfiles_info.get("status") == "offline"
+            ):
+                b = dotfiles_info.get("behind_count")
+                raw_lines.append(
+                    f"dotfiles: {'offline' if dotfiles_info.get('status') == 'offline' else f'behind {b}'} "
+                    "(explicit update only: git pull + stow or factory-ctl fleet sync-dotfiles)"
+                )
+            wiki_info = git_freshness.get("wiki")
+            if isinstance(wiki_info, Mapping) and (
+                (wiki_info.get("behind_count") or 0) > 0 or wiki_info.get("status") == "offline"
+            ):
+                b = wiki_info.get("behind_count")
+                raw_lines.append(
+                    f"wiki: {'offline' if wiki_info.get('status') == 'offline' else f'behind {b}'} "
+                    "(factory-ctl wiki sync)"
+                )
+            seen_repos: set[str] = {"dotfiles", "wiki"}
+            offline_by_name: dict[str, Mapping[str, Any]] = {}
+            for entry in git_freshness.get("offline_repos") or ():
+                if isinstance(entry, Mapping):
+                    rn = str(entry.get("repo_name") or "")
+                    if rn:
+                        offline_by_name[rn] = entry
+            for entry in git_freshness.get("stale_repos") or ():
+                if not isinstance(entry, Mapping):
+                    continue
+                rname = str(entry.get("repo_name") or "")
+                if not rname or rname in seen_repos:
+                    continue
+                seen_repos.add(rname)
+                if rname in offline_by_name:
+                    err = offline_by_name[rname].get("fetch_error") or "fetch failed"
+                    raw_lines.append(f"{rname}: offline (behind {entry.get('behind_count')}, {err})")
+                else:
+                    raw_lines.append(f"{rname}: behind {entry.get('behind_count')}")
+            for rname, entry in offline_by_name.items():
+                if rname in seen_repos:
+                    continue
+                seen_repos.add(rname)
+                raw_lines.append(f"{rname}: offline ({entry.get('fetch_error') or 'fetch failed'})")
     if not raw_lines:
         raw_lines.append(item.detail or item.label)
 
@@ -684,6 +789,7 @@ def _attention_section(
     alerts: Sequence[AlertRecord] | None = None,
     proactive_proposals: Sequence[ProactiveProposalRecord] | None = None,
     beads_errors: Mapping[str, str] | None = None,
+    git_freshness: Mapping[str, Any] | None = None,
     ceo_detail: str = "",
 ) -> tuple[list[DashLine], int | None]:
     lines: list[DashLine] = []
@@ -736,6 +842,7 @@ def _attention_section(
                     alerts=alerts,
                     proactive_proposals=proactive_proposals,
                     beads_errors=beads_errors,
+                    git_freshness=git_freshness,
                     ceo_detail=ceo_detail,
                 )
             )
@@ -1199,6 +1306,7 @@ def render_dashboard(
     alerts: Sequence[AlertRecord] | None = None,
     proactive_proposals: Sequence[ProactiveProposalRecord] | None = None,
     fleet_hosts: Sequence[Mapping[str, Any]] | None = None,
+    git_freshness: Mapping[str, Any] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
     since_label: str = "all",
@@ -1226,6 +1334,7 @@ def render_dashboard(
         proactive_proposals=proactive_proposals,
         agent_statuses=statuses,
         beads_errors=beads_snapshot.get("errors") or None,
+        git_freshness=git_freshness,
         ceo_blocked=ceo_blocked,
         ceo_detail=ceo_detail,
         now=ref_now,
@@ -1246,6 +1355,7 @@ def render_dashboard(
         alerts=alerts,
         proactive_proposals=proactive_proposals,
         beads_errors=beads_snapshot.get("errors") or None,
+        git_freshness=git_freshness,
         ceo_detail=ceo_detail,
     )
     offset = len(lines)

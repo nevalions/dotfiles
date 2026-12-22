@@ -404,6 +404,13 @@ LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES: tuple[str, ...] = (
     "wiki_queue_failed",
     "honcho_closeout_failed",
     "honcho_not_configured",
+    "git_freshness",
+    "git_freshness_fallback",
+)
+from .git_freshness import (
+    probe_local_repo_freshness,
+    resolve_origin_base,
+    summarize_repo_freshness,
 )
 from .herdr_backends import (
     AGY_ELIGIBILITY_ERROR_RE,
@@ -1243,51 +1250,13 @@ def _resolve_spawn_base(
     fetch_timeout: float = 20.0,
 ) -> tuple[str, str]:
     """Fetch origin/<default_branch> and return (base_ref, base_sha), falling back locally if offline."""
-    remote_check = subprocess.run(
-        ["git", "remote", "get-url", remote],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=False,
+    res = resolve_origin_base(
+        repo_root,
+        default_branch,
+        remote=remote,
+        fetch_timeout=fetch_timeout,
     )
-    if remote_check.returncode == 0 and remote_check.stdout.strip():
-        try:
-            fetch_proc = subprocess.run(
-                ["git", "fetch", "--quiet", remote, default_branch],
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                check=False,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-                timeout=fetch_timeout,
-            )
-            if fetch_proc.returncode == 0:
-                remote_ref = f"refs/remotes/{remote}/{default_branch}"
-                rev_proc = subprocess.run(
-                    ["git", "rev-parse", "--verify", "--quiet", remote_ref],
-                    cwd=str(repo_root),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                sha = rev_proc.stdout.strip()
-                if rev_proc.returncode == 0 and sha:
-                    return f"{remote}/{default_branch}", sha
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-
-    local_ref = f"refs/heads/{default_branch}"
-    local_proc = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", local_ref],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    local_sha = local_proc.stdout.strip()
-    if local_proc.returncode == 0 and local_sha:
-        return default_branch, local_sha
-    return "HEAD", _git_output(repo_root, "rev-parse", "HEAD")
+    return (res.base_ref, res.base_sha)
 
 
 def _probe_beads_issue(repo_root: Path, issue_id: str) -> tuple[dict[str, Any], str | None, bool]:
@@ -1590,6 +1559,8 @@ class FactoryController:
         self._thinker_watch_thread: threading.Thread | None = None
         self.async_slow_watchers: bool = bool(async_slow_watchers)
         self._wiki_hub_thread: threading.Thread | None = None
+        self._git_freshness_thread: threading.Thread | None = None
+        self._git_freshness_last_check: float = 0.0
         self._kube_watch_thread: threading.Thread | None = None
         self._proactive_thread: threading.Thread | None = None
         self._watcher_state_lock = threading.Lock()
@@ -3601,6 +3572,141 @@ class FactoryController:
         t.start()
         return True
 
+    def sync_git_freshness_alerts(
+        self,
+        *,
+        fetch: bool = False,
+        repos: Sequence[str | Path | tuple[str, Path]] | None = None,
+        wiki_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Probe ~/dotfiles, ~/ansible, ~/code/*, and wiki read-only and reconcile HQ alerts."""
+        self._git_freshness_last_check = time.monotonic()
+        entries = probe_local_repo_freshness(repos=repos, wiki_dir=wiki_dir, fetch=fetch)
+        summary = summarize_repo_freshness(entries)
+        alerts_opened = 0
+        alerts_resolved = 0
+
+        dotfiles_entry = next(
+            (e for e in entries if e.repo_name == "dotfiles" or Path(e.repo_path).name == "dotfiles"),
+            None,
+        )
+        wiki_entry = next(
+            (e for e in entries if e.repo_name == "wiki" or Path(e.repo_path).name == "linroot-wiki-code"),
+            None,
+        )
+        if dotfiles_entry is not None and dotfiles_entry.needs_attention:
+            body = (
+                f"Primary checkout {dotfiles_entry.repo_path} ({dotfiles_entry.default_branch}) is "
+                f"{dotfiles_entry.summary_label()} vs {dotfiles_entry.remote}/{dotfiles_entry.default_branch}. "
+                "No automatic self-update is performed; run git pull + stow or "
+                "`factory-ctl fleet sync-dotfiles` explicitly when ready."
+            )
+            if dotfiles_entry.fetch_error:
+                body = f"{body} (fetch_error={dotfiles_entry.fetch_error})"
+            _, created = self.ledger.open_alert(
+                f"dotfiles primary checkout {dotfiles_entry.summary_label()}",
+                body=body,
+                source="git_freshness",
+                repo="dotfiles",
+                repo_path=dotfiles_entry.repo_path,
+                dedupe_key="hq:git_freshness:dotfiles",
+            )
+            if created:
+                alerts_opened += 1
+        else:
+            alerts_resolved += self.ledger.resolve_alerts(
+                dedupe_key="hq:git_freshness:dotfiles",
+                source="git_freshness",
+                resolved_by="git_freshness_clean",
+            )
+
+        if wiki_entry is not None and wiki_entry.needs_attention:
+            body = (
+                f"Wiki checkout {wiki_entry.repo_path} ({wiki_entry.default_branch}) is "
+                f"{wiki_entry.summary_label()} vs {wiki_entry.remote}/{wiki_entry.default_branch}. "
+                "Read-only analysis uses ephemeral origin worktrees when reachable; run "
+                "`factory-ctl wiki sync` to fast-forward the primary wiki checkout."
+            )
+            if wiki_entry.fetch_error:
+                body = f"{body} (fetch_error={wiki_entry.fetch_error})"
+            _, created = self.ledger.open_alert(
+                f"wiki primary checkout {wiki_entry.summary_label()}",
+                body=body,
+                source="git_freshness",
+                repo="wiki",
+                repo_path=wiki_entry.repo_path,
+                dedupe_key="hq:git_freshness:wiki",
+            )
+            if created:
+                alerts_opened += 1
+        else:
+            alerts_resolved += self.ledger.resolve_alerts(
+                dedupe_key="hq:git_freshness:wiki",
+                source="git_freshness",
+                resolved_by="git_freshness_clean",
+            )
+
+        other_stale = sorted(
+            [
+                e
+                for e in entries
+                if e is not dotfiles_entry and e is not wiki_entry and e.needs_attention
+            ],
+            key=lambda e: (0 if e.is_behind else 1, -(e.behind_count or 0), e.repo_name),
+        )
+        if other_stale:
+            listing = ", ".join(f"{e.repo_name} ({e.summary_label()})" for e in other_stale)
+            body = (
+                f"Local primary checkouts behind/offline vs origin: {listing}. "
+                "Factory spawns branch from origin/<default> when reachable without mutating primary checkouts."
+            )
+            _, created = self.ledger.open_alert(
+                f"{len(other_stale)} local repo(s) stale/offline vs origin",
+                body=body,
+                source="git_freshness",
+                dedupe_key="hq:git_freshness:repos",
+            )
+            if created:
+                alerts_opened += 1
+        else:
+            alerts_resolved += self.ledger.resolve_alerts(
+                dedupe_key="hq:git_freshness:repos",
+                source="git_freshness",
+                resolved_by="git_freshness_clean",
+            )
+
+        return {
+            **summary,
+            "alerts_opened": alerts_opened,
+            "alerts_resolved": alerts_resolved,
+        }
+
+    def _maybe_kick_git_freshness_async(self) -> bool:
+        raw_interval = os.environ.get("FACTORY_GIT_FRESHNESS_INTERVAL_S", "600").strip()
+        try:
+            interval_s = float(raw_interval)
+        except ValueError:
+            interval_s = 600.0
+        if interval_s <= 0.0:
+            return False
+        if self._git_freshness_thread is not None and self._git_freshness_thread.is_alive():
+            return False
+        mono_now = time.monotonic()
+        if self._git_freshness_last_check > 0.0 and (mono_now - self._git_freshness_last_check) < interval_s:
+            return False
+        self._git_freshness_last_check = mono_now
+
+        def _runner() -> None:
+            try:
+                self.sync_git_freshness_alerts(fetch=True)
+            except Exception as exc:
+                self._record_async_watcher_error("git_freshness", f"{type(exc).__name__}: {exc}")
+
+        t = threading.Thread(target=_runner, name="factory-git-freshness", daemon=True)
+        self._git_freshness_thread = t
+        t.start()
+        return True
+
     def _maybe_kick_kube_watch_async(self) -> bool:
         cfg = self._explicit_kube_watch_config or load_kube_watch_config()
         if not cfg.enabled or cfg.paused:
@@ -4762,7 +4868,9 @@ class FactoryController:
                 f"Lane {existing_active.lane_id} already exists for {issue_id} in {policy.repo_name}."
             )
         delivery_mode = effective_delivery_mode(policy, requested_mode)
-        base_ref, base_sha = _resolve_spawn_base(repo_root, policy.default_branch)
+        spawn_base = resolve_origin_base(repo_root, policy.default_branch)
+        base_ref = spawn_base.base_ref
+        base_sha = spawn_base.base_sha
 
         if not title:
             beads = _read_beads_issue(repo_root, issue_id)
@@ -4863,6 +4971,7 @@ class FactoryController:
             "initial_builder_model": builder_model,
             "experiment_jev_gates": jev_gate_overrides,
             "experiment_details": exp_res["details"],
+            "git_freshness": spawn_base.to_dict(),
         }
 
         wt_root = worktree_base_dir or (Path.home() / ".herdr/worktrees")
@@ -4962,7 +5071,9 @@ class FactoryController:
                 "worktree_path": str(wt_path),
                 "branch": branch,
                 "base_branch": policy.default_branch,
+                "base_ref": spawn_base.base_ref,
                 "base_sha": base_sha,
+                "git_freshness": spawn_base.to_dict(),
                 "delivery_mode": delivery_mode,
                 "repo_policy": policy.to_dict(),
                 "lanes": lane_count,
@@ -5160,6 +5271,23 @@ class FactoryController:
                 pane_id=lead_pane,
             )
         self.ledger.record_event("lane_spawned", {**task_payload, "startup_blocked": startup_blocked}, lane_id=lane_id)
+        if spawn_base.fallback_used:
+            self.ledger.record_event(
+                "spawn_base_fallback",
+                {
+                    "lane_id": lane_id,
+                    "issue_id": issue_id,
+                    "repo": policy.repo_name,
+                    "base_ref": spawn_base.base_ref,
+                    "base_sha": spawn_base.base_sha,
+                    "source": spawn_base.source,
+                    "fetch_error": spawn_base.fetch_error,
+                    "primary_behind_count": spawn_base.primary_behind_count,
+                    "primary_dirty": spawn_base.primary_dirty,
+                    "warning": spawn_base.warning,
+                },
+                lane_id=lane_id,
+            )
         self.ledger.resolve_proactive_proposals(
             issue_id=issue_id,
             repo=policy.repo_name,
@@ -5172,6 +5300,17 @@ class FactoryController:
             exclude_sources=LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES,
             resolved_by="lane_spawned",
         )
+        if spawn_base.fetch_attempted and spawn_base.fetch_ok is False:
+            self.ledger.open_alert(
+                f"Spawn base fallback for {policy.repo_name}/{lane_id}",
+                body=spawn_base.warning,
+                lane_id=lane_id,
+                source="git_freshness_fallback",
+                issue_id=issue_id,
+                repo=policy.repo_name,
+                repo_path=str(repo_root),
+                dedupe_key=f"git_freshness:fallback:{policy.repo_name}:{lane_id}",
+            )
         self.ledger.record_event(
             "stage_transition",
             {"from_stage": None, "to_stage": "plan", "status": lane.status, "reason": "spawn"},
@@ -14504,6 +14643,11 @@ class FactoryController:
                         self._maybe_kick_wiki_hub_async()
                     else:
                         self.tick_wiki_hub()
+                except Exception:
+                    pass
+                try:
+                    if self.async_slow_watchers:
+                        self._maybe_kick_git_freshness_async()
                 except Exception:
                     pass
             if not self.dry_run and (self._explicit_kube_watch_config or load_kube_watch_config()).enabled:

@@ -1,0 +1,917 @@
+"""Offline unit tests for Option A git freshness policy across Factory components."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FACTORY_DIR = REPO_ROOT / "factory" / ".config" / "factory"
+FACTORY_CTL = REPO_ROOT / "factory" / ".local" / "bin" / "factory-ctl"
+PROMPTS_DIR = FACTORY_DIR / "prompts"
+
+if str(FACTORY_DIR) not in sys.path:
+    sys.path.insert(0, str(FACTORY_DIR))
+
+from lib.capabilities import (
+    HostCapabilities,
+    check_repo_capability,
+    evaluate_local_repo_capabilities,
+    format_capabilities_text,
+)
+from lib.controller import FactoryController, LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES
+from lib.dashboard import (
+    _attention_detail_lines,
+    attention_key,
+    collect_attention,
+    render_dashboard,
+)
+from lib.flash_bumps import try_flash_pin_bump_fast_path
+from lib import git_freshness as gf_mod
+from lib.git_freshness import (
+    discover_freshness_repos,
+    ephemeral_origin_worktree,
+    probe_local_repo_freshness,
+    probe_repo_freshness,
+    summarize_repo_freshness,
+)
+from lib.herdr_client import HerdrClient
+from lib.hq_snapshot import build_hq_snapshot, collect_hq_snapshot
+from lib.jev_questions import FactoryJevRouter, load_jevgate
+from lib.ledger import FactoryLedger
+from lib.llm_router import FlashRouter, LLMProviderSpec
+from lib.proactive import ProactiveCandidate, ProactiveConfig, evaluate_proactive_tick, execute_proactive_plan
+from lib.thinker_watch import ThinkerApiClient, ThinkerWatchConfig, ThinkerWatcher
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo_with_origin(
+    base: Path,
+    *,
+    name: str = "demo",
+    branch: str = "main",
+    with_beads: bool = False,
+) -> tuple[Path, Path]:
+    origin = base / f"{name}-origin.git"
+    repo = base / name
+    subprocess.run(["git", "init", "--bare", "-b", branch, str(origin)], check=True, capture_output=True)
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", branch)
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "app.py").write_text("version = 1\n", encoding="utf-8")
+    (repo / "requirements.txt").write_text("certifi==2026.10.1\n", encoding="utf-8")
+    if with_beads:
+        (repo / ".beads").mkdir(parents=True, exist_ok=True)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-u", "origin", branch)
+    return origin, repo
+
+
+def _advance_origin(
+    base: Path,
+    origin: Path,
+    *,
+    filename: str = "upstream.txt",
+    content: str = "new\n",
+    message: str = "upstream commit",
+    branch: str = "main",
+    peer_name: str = "peer",
+) -> str:
+    peer = base / peer_name
+    if not peer.exists():
+        subprocess.run(["git", "clone", str(origin), str(peer)], check=True, capture_output=True)
+        _git(peer, "config", "user.email", "peer@example.com")
+        _git(peer, "config", "user.name", "Peer")
+    target = peer / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    _git(peer, "add", ".")
+    _git(peer, "commit", "-m", message)
+    _git(peer, "push", "origin", branch)
+    return _git(peer, "rev-parse", "HEAD")
+
+
+class _StubJevClient:
+    def __init__(self) -> None:
+        self.jg = load_jevgate()
+        self.model = "jev-stub"
+
+    def ask(self, state: str, questions: dict, **kwargs):
+        return self.jg.Verdict(
+            answers={k: self.jg.Unsure("stub") for k in questions},
+            meta={},
+        )
+
+
+class _FakeHerdr(HerdrClient):
+    def __init__(self) -> None:
+        super().__init__(dry_run=True)
+        self.calls: list[list[str]] = []
+
+    def worktree_create(self, **kwargs):
+        self.calls.append(["worktree_create", str(kwargs.get("base") or "")])
+        return {"workspace": {"id": "ws-1"}, "pane": {"id": "pane-1"}}
+
+    def agent_prompt(self, target: str, text: str, wait: bool = False):
+        self.calls.append(["agent_prompt", target, text])
+        return {"ok": True}
+
+    def run_json(self, args, **kwargs):
+        self.calls.append(list(args))
+        return {"ok": True}
+
+
+class TestGitFreshnessCore(unittest.TestCase):
+    def test_probe_fresh_behind_ahead_dirty_offline_no_remote_and_non_git(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-core-") as td:
+            base = Path(td)
+            origin, repo = _init_repo_with_origin(base, name="alpha")
+            init_sha = _git(repo, "rev-parse", "HEAD")
+
+            fresh = probe_repo_freshness(repo, fetch=True)
+            self.assertEqual(fresh.status, "fresh")
+            self.assertEqual(fresh.behind_count, 0)
+            self.assertEqual(fresh.ahead_count, 0)
+            self.assertFalse(fresh.dirty)
+            self.assertFalse(fresh.needs_attention)
+            self.assertEqual(fresh.summary_label(), "fresh")
+
+            upstream_sha = _advance_origin(base, origin, filename="u1.txt", content="u1\n")
+            behind = probe_repo_freshness(repo, fetch=True)
+            self.assertEqual(behind.status, "behind")
+            self.assertEqual(behind.behind_count, 1)
+            self.assertEqual(behind.ahead_count, 0)
+            self.assertEqual(behind.remote_sha, upstream_sha)
+            self.assertTrue(behind.is_behind)
+            self.assertTrue(behind.needs_attention)
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), init_sha)
+
+            (repo / "local.txt").write_text("local\n", encoding="utf-8")
+            _git(repo, "add", "local.txt")
+            _git(repo, "commit", "-m", "local commit")
+            (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+            diverged = probe_repo_freshness(repo, fetch=False)
+            self.assertEqual(diverged.status, "behind")
+            self.assertEqual(diverged.ahead_count, 1)
+            self.assertEqual(diverged.behind_count, 1)
+            self.assertTrue(diverged.dirty)
+            self.assertEqual(diverged.summary_label(), "behind 1, ahead 1, dirty")
+            self.assertTrue((repo / "untracked.txt").exists())
+
+            _git(repo, "remote", "set-url", "origin", str(base / "does-not-exist.git"))
+            offline = probe_repo_freshness(repo, fetch=True)
+            self.assertEqual(offline.status, "offline")
+            self.assertTrue(offline.is_offline)
+            self.assertTrue(offline.fetch_attempted)
+            self.assertFalse(offline.fetch_ok)
+            self.assertTrue(bool(offline.fetch_error))
+            self.assertEqual(offline.behind_count, 1)
+            self.assertTrue(offline.dirty)
+
+            no_remote = base / "local-only"
+            no_remote.mkdir()
+            _git(no_remote, "init", "-b", "main")
+            _git(no_remote, "config", "user.email", "t@example.com")
+            _git(no_remote, "config", "user.name", "T")
+            (no_remote / "a.txt").write_text("a\n", encoding="utf-8")
+            _git(no_remote, "add", "a.txt")
+            _git(no_remote, "commit", "-m", "init")
+            nr_res = probe_repo_freshness(no_remote, fetch=True)
+            self.assertEqual(nr_res.status, "no_remote")
+            self.assertFalse(nr_res.fetch_attempted)
+            self.assertEqual(nr_res.summary_label(), "no-remote")
+
+            non_git = base / "plain-dir"
+            non_git.mkdir()
+            err_res = probe_repo_freshness(non_git, fetch=True)
+            self.assertEqual(err_res.status, "error")
+            self.assertEqual(err_res.fetch_error, "not_a_git_repo")
+
+    def test_discover_and_summarize_repos(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-disc-") as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            _init_repo_with_origin(home, name="dotfiles")
+            _init_repo_with_origin(home, name="ansible")
+            code_dir = home / "code"
+            code_dir.mkdir()
+            origin_app, repo_app = _init_repo_with_origin(code_dir, name="svc-a")
+            _advance_origin(Path(td), origin_app, filename="x.txt", content="x\n")
+            _advance_origin(Path(td), origin_app, filename="y.txt", content="y\n")
+            vault_dir = home / "vault"
+            vault_dir.mkdir()
+            _init_repo_with_origin(vault_dir, name="linroot-wiki-code")
+            (code_dir / "not-a-git").mkdir()
+
+            discovered = discover_freshness_repos(home=home)
+            names = [n for n, _ in discovered]
+            self.assertEqual(names, ["dotfiles", "ansible", "svc-a", "wiki"])
+
+            entries = probe_local_repo_freshness(home=home, fetch=True)
+            summary = summarize_repo_freshness(entries)
+            self.assertEqual(summary["total"], 4)
+            self.assertEqual(summary["behind_count"], 1)
+            self.assertEqual(summary["fresh_count"], 3)
+            self.assertIsNotNone(summary["dotfiles"])
+            self.assertIsNotNone(summary["wiki"])
+            self.assertEqual(summary["stale_repos"][0]["repo_name"], "svc-a")
+            self.assertEqual(summary["stale_repos"][0]["behind_count"], 2)
+            self.assertTrue((repo_app / "app.py").exists())
+
+
+class TestSpawnAndFreshnessAlerts(unittest.TestCase):
+    def _make_controller(self, db_path: Path) -> tuple[FactoryController, FactoryLedger]:
+        ledger = FactoryLedger(db_path=db_path)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=_FakeHerdr(),
+            jev=FactoryJevRouter(jev_client=_StubJevClient(), sink=lambda _r: None),
+            prompts_dir=PROMPTS_DIR,
+            dry_run=True,
+        )
+        return ctl, ledger
+
+    def test_spawn_uses_origin_on_behind_and_dirty_primary_without_mutating(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-spawn-") as td:
+            base = Path(td)
+            origin, repo = _init_repo_with_origin(base, name="dotfiles")
+            local_sha = _git(repo, "rev-parse", "HEAD")
+            upstream_sha = _advance_origin(base, origin, filename="fresh.txt", content="from origin\n")
+            (repo / "app.py").write_text("dirty edit\n", encoding="utf-8")
+            (repo / "scratch.tmp").write_text("untracked\n", encoding="utf-8")
+
+            ctl, ledger = self._make_controller(base / "state.db")
+            lane = ctl.spawn(repo, "df-1", title="Fresh spawn", worktree_base_dir=base / "wts")
+            wt = Path(lane.worktree_path)
+            task = json.loads((wt / ".factory" / "task.json").read_text(encoding="utf-8"))
+
+            self.assertEqual(lane.base_sha, upstream_sha)
+            self.assertEqual(task["base_ref"], "origin/main")
+            self.assertEqual(task["git_freshness"]["source"], "origin_fresh")
+            self.assertEqual(task["git_freshness"]["primary_behind_count"], 1)
+            self.assertTrue(task["git_freshness"]["primary_dirty"])
+            self.assertEqual((wt / "fresh.txt").read_text(encoding="utf-8"), "from origin\n")
+
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), local_sha)
+            self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "dirty edit\n")
+            self.assertEqual((repo / "scratch.tmp").read_text(encoding="utf-8"), "untracked\n")
+            self.assertFalse((repo / "fresh.txt").exists())
+
+            events = ledger.list_events(lane_id=lane.lane_id)
+            self.assertFalse(any(e.kind == "spawn_base_fallback" for e in events))
+            self.assertFalse(any(a.source == "git_freshness_fallback" for a in ledger.list_alerts(open_only=True)))
+
+    def test_spawn_offline_fallback_records_event_and_protected_alert_and_does_not_collide(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-offline-") as td:
+            base = Path(td)
+            _origin, repo = _init_repo_with_origin(base, name="svc")
+            local_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "remote", "set-url", "origin", str(base / "missing-origin.git"))
+
+            ctl, ledger = self._make_controller(base / "state.db")
+            lane = ctl.spawn(repo, "svc-1", title="Offline spawn", worktree_base_dir=base / "wts")
+            wt = Path(lane.worktree_path)
+            task = json.loads((wt / ".factory" / "task.json").read_text(encoding="utf-8"))
+
+            self.assertEqual(lane.base_sha, local_sha)
+            self.assertEqual(task["base_ref"], "main")
+            self.assertTrue(task["git_freshness"]["fallback_used"])
+            self.assertTrue(task["git_freshness"]["fetch_attempted"])
+            self.assertFalse(task["git_freshness"]["fetch_ok"])
+
+            fallback_events = [e for e in ledger.list_events(lane_id=lane.lane_id) if e.kind == "spawn_base_fallback"]
+            self.assertEqual(len(fallback_events), 1)
+            self.assertEqual(fallback_events[0].payload["source"], "local_default")
+
+            alerts = ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0].source, "git_freshness_fallback")
+            self.assertIn("git_freshness_fallback", LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES)
+            self.assertIn("git_freshness", LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES)
+
+            ledger.open_alert(
+                "Normal lane blocker",
+                body="real issue",
+                lane_id=lane.lane_id,
+                source="blocked",
+            )
+            all_lane_alerts = ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+            sources = {a.source for a in all_lane_alerts}
+            self.assertEqual(sources, {"git_freshness_fallback", "blocked"})
+
+    def test_sync_git_freshness_alerts_open_dedupe_resolve_and_dashboard_attention(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-alerts-") as td:
+            base = Path(td)
+            df_origin, df_repo = _init_repo_with_origin(base, name="dotfiles")
+            wk_origin, wk_repo = _init_repo_with_origin(base, name="linroot-wiki-code")
+            app_origin, app_repo = _init_repo_with_origin(base, name="app-one")
+            _advance_origin(base, df_origin, filename="d.txt", peer_name="p-df")
+            _advance_origin(base, wk_origin, filename="w.txt", peer_name="p-wk")
+            _advance_origin(base, app_origin, filename="a.txt", peer_name="p-app")
+
+            ctl, ledger = self._make_controller(base / "state.db")
+            repos_arg = [("dotfiles", df_repo), ("wiki", wk_repo), ("app-one", app_repo)]
+            res1 = ctl.sync_git_freshness_alerts(fetch=True, repos=repos_arg)
+            self.assertEqual(res1["alerts_opened"], 3)
+            open_alerts = ledger.list_alerts(open_only=True)
+            keys = {a.dedupe_key for a in open_alerts}
+            self.assertEqual(keys, {"hq:git_freshness:dotfiles", "hq:git_freshness:wiki", "hq:git_freshness:repos"})
+            df_alert = next(a for a in open_alerts if a.dedupe_key == "hq:git_freshness:dotfiles")
+            self.assertIn("sync-dotfiles", df_alert.body or "")
+
+            res2 = ctl.sync_git_freshness_alerts(fetch=False, repos=repos_arg)
+            self.assertEqual(res2["alerts_opened"], 0)
+            self.assertEqual(len(ledger.list_alerts(open_only=True)), 3)
+
+            att = collect_attention(
+                lanes=[],
+                releases=[],
+                progress={},
+                alerts=open_alerts,
+                git_freshness=res2,
+            )
+            self.assertTrue(all(a.severity == "warn" for a in att))
+            self.assertFalse(any(a.kind == "git_freshness" for a in att))
+
+            att_no_alert = collect_attention(
+                lanes=[],
+                releases=[],
+                progress={},
+                alerts=[],
+                git_freshness=res2,
+            )
+            synth = [a for a in att_no_alert if a.kind == "git_freshness"]
+            self.assertEqual(len(synth), 1)
+            self.assertEqual(synth[0].severity, "warn")
+            detail_lines = _attention_detail_lines(synth[0], 80, git_freshness=res2)
+            self.assertTrue(any("dotfiles" in "".join(s for s, _ in ln) for ln in detail_lines))
+
+            frame = render_dashboard(
+                width=120,
+                height=40,
+                lanes=[],
+                releases=[],
+                progress={},
+                beads_snapshot={},
+                stats_report=None,
+                events=[],
+                alerts=[],
+                git_freshness=res2,
+                expanded_attention=frozenset({attention_key(synth[0])}),
+            )
+            rendered_dash = "\n".join("".join(seg for seg, _ in ln) for ln in frame.lines)
+            self.assertIn("explicit update only", rendered_dash)
+            self.assertIn("factory-ctl wiki sync", rendered_dash)
+            self.assertIn("app-one: behind 1", rendered_dash)
+
+            dedupe_summary = {
+                "behind_count": 1,
+                "offline_count": 1,
+                "dotfiles": None,
+                "wiki": None,
+                "stale_repos": [{"repo_name": "dual-repo", "behind_count": 3}],
+                "offline_repos": [{"repo_name": "dual-repo", "fetch_error": "timeout"}],
+            }
+            dedupe_att = collect_attention(
+                lanes=[],
+                releases=[],
+                progress={},
+                alerts=[],
+                git_freshness=dedupe_summary,
+            )
+            dual_item = next(a for a in dedupe_att if a.kind == "git_freshness")
+            self.assertEqual(dual_item.detail.count("dual-repo"), 1)
+            dual_lines = _attention_detail_lines(dual_item, 100, git_freshness=dedupe_summary)
+            dual_text = "\n".join("".join(s for s, _ in ln) for ln in dual_lines)
+            self.assertEqual(dual_text.count("dual-repo"), 1)
+
+            snap = build_hq_snapshot(
+                beads_snapshot={},
+                lanes=[],
+                releases=[],
+                events=[],
+                alerts=open_alerts,
+                stats_report=None,
+                git_freshness=res2,
+            )
+            self.assertEqual(snap["git_freshness"]["behind_count"], 3)
+
+            collected = collect_hq_snapshot(
+                beads_fn=lambda: {},
+                ledger=ledger,
+                git_freshness_fn=lambda: res2,
+            )
+            self.assertEqual(collected["git_freshness"]["behind_count"], 3)
+
+            for r in (df_repo, wk_repo, app_repo):
+                _git(r, "pull", "--ff-only", "origin", "main")
+            res3 = ctl.sync_git_freshness_alerts(fetch=True, repos=repos_arg)
+            self.assertEqual(res3["alerts_resolved"], 3)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+    def test_auto_approve_done_allows_protected_freshness_alert(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-approve-") as td:
+            base = Path(td)
+            ctl, ledger = self._make_controller(base / "state.db")
+            lane = ledger.create_lane(
+                lane_id="dotfiles-99",
+                issue_id="dotfiles-99",
+                repo_root=str(base),
+                repo_name="dotfiles",
+                worktree_path=str(base),
+                branch="factory/dotfiles-99",
+                base_branch="main",
+                base_sha="abc123",
+                delivery_mode="deliver",
+                delivery_style="local_squash_no_ci",
+                lane_count=2,
+                builder_model="gemini-helium-high",
+            )
+            ledger.open_alert(
+                "Spawn fallback",
+                body="offline",
+                lane_id=lane.lane_id,
+                source="git_freshness_fallback",
+                issue_id=lane.issue_id,
+                repo="dotfiles",
+                dedupe_key=f"git_freshness:fallback:dotfiles:{lane.lane_id}",
+            )
+            with mock.patch.object(ctl, "_auto_approve_done_enabled", return_value=True):
+                allowed = ctl._is_clean_auto_approvable_done(
+                    lane,
+                    delivery={"status": "delivered", "remote_verified": True},
+                    closeout={"status": "done"},
+                    honcho_failed=False,
+                    wiki_enqueue_info={},
+                    release_gate={"state": "not_required"},
+                )
+            self.assertTrue(allowed)
+
+
+class TestThinkerFlashProactiveCapabilities(unittest.TestCase):
+    def test_ephemeral_origin_worktree_reads_fresh_and_cleans_up_and_non_git(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-eph-") as td:
+            base = Path(td)
+            origin, repo = _init_repo_with_origin(base, name="notes")
+            _advance_origin(base, origin, filename="RW/topics/new.md", content="# fresh\n")
+            (repo / "dirty.txt").write_text("keep\n", encoding="utf-8")
+
+            with ephemeral_origin_worktree(repo, prefix="gf-test-") as (eff_path, res):
+                self.assertIsNotNone(res)
+                assert res is not None
+                self.assertEqual(res.source, "origin_fresh")
+                self.assertNotEqual(eff_path, repo.resolve())
+                self.assertTrue((eff_path / "RW" / "topics" / "new.md").exists())
+                self.assertFalse((eff_path / "dirty.txt").exists())
+                temp_wt = eff_path
+            self.assertFalse(temp_wt.exists())
+            self.assertTrue((repo / "dirty.txt").exists())
+
+            plain = base / "plain"
+            plain.mkdir()
+            with ephemeral_origin_worktree(plain) as (eff_plain, res_plain):
+                self.assertEqual(eff_plain, plain)
+                self.assertIsNone(res_plain)
+
+    def test_ephemeral_origin_worktree_fallback_and_exception_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-eph-fb-") as td:
+            base = Path(td)
+            origin, repo = _init_repo_with_origin(base, name="notes")
+            _advance_origin(base, origin, filename="u.md", content="# u\n")
+
+            real_run_git = gf_mod._run_git
+
+            def fail_wt_add(repo_path, *args, **kwargs):
+                if len(args) >= 2 and args[0] == "worktree" and args[1] == "add":
+                    return subprocess.CompletedProcess(
+                        ["git", *args],
+                        returncode=128,
+                        stdout="",
+                        stderr="fatal: worktree add denied\n",
+                    )
+                return real_run_git(repo_path, *args, **kwargs)
+
+            with mock.patch.object(gf_mod, "_run_git", side_effect=fail_wt_add):
+                with ephemeral_origin_worktree(repo, prefix="gf-wt-fail-") as (eff_path, res):
+                    self.assertEqual(eff_path, repo.resolve())
+                    self.assertIsNotNone(res)
+                    assert res is not None
+                    self.assertEqual(res.source, "primary_fallback")
+                    self.assertTrue(res.fallback_used)
+                    self.assertIn("ephemeral read worktree", res.warning)
+
+            captured_wt: list[Path] = []
+            with self.assertRaises(RuntimeError):
+                with ephemeral_origin_worktree(repo, prefix="gf-wt-exc-") as (eff_path, res):
+                    self.assertIsNotNone(res)
+                    assert res is not None
+                    self.assertEqual(res.source, "origin_fresh")
+                    captured_wt.append(eff_path)
+                    raise RuntimeError("boom")
+            self.assertEqual(len(captured_wt), 1)
+            self.assertFalse(captured_wt[0].exists())
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            seen_prompts: list[str] = []
+
+            def fake_run_agy(prompt, *, model, settings_json, timeout_s, cwd=None):
+                seen_prompts.append(prompt)
+                payload = {
+                    "verdict_type": "ready_for_action",
+                    "summary": "ok",
+                    "analysis_markdown": "ok",
+                    "options": [],
+                    "existing_matches": [],
+                    "recommended_bead": None,
+                    "decision_statement": None,
+                }
+                return (0, json.dumps(payload), "")
+
+            def transport(method, url, headers, body, timeout):
+                if url.endswith("/api/factory/claim"):
+                    return {
+                        "organize_batch": [],
+                        "analyze_batch": [
+                            {
+                                "thought": {
+                                    "id": "th-fb",
+                                    "title": "Check worktree fallback",
+                                    "summary": "fallback",
+                                    "entry_kind": "task",
+                                    "resolved_repo": "notes",
+                                    "work_mode": "idea_and_solution",
+                                },
+                                "candidates": [],
+                            }
+                        ],
+                        "bead_actions": [],
+                    }
+                return {"ok": True}
+
+            watcher = ThinkerWatcher(
+                ledger,
+                api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+                agy_runner=fake_run_agy,
+                discover_repos_fn=lambda: [repo],
+                wiki_dir=base / "no-wiki",
+            )
+            cfg = ThinkerWatchConfig(enabled=True, paused=False, use_jev=False, catalog_sync_interval_s=0)
+            with mock.patch.object(gf_mod, "_run_git", side_effect=fail_wt_add):
+                watcher.tick(cfg_override=cfg, force=True)
+            fb_events = [e for e in ledger.list_events() if e.kind == "thinker_freshness_fallback"]
+            self.assertTrue(any(e.payload.get("source") == "primary_fallback" for e in fb_events))
+            self.assertTrue(any("freshness_notes" in p and "ephemeral read worktree" in p for p in seen_prompts))
+            item = ledger.get_thinker_watch_item("thought:th-fb")
+            self.assertIsNotNone(item)
+            assert item is not None
+            item_meta = json.loads(item.meta_json)
+            self.assertEqual(item_meta["freshness"]["repo"]["source"], "primary_fallback")
+            self.assertTrue(item_meta["freshness"]["repo"]["fallback_used"])
+
+    def test_thinker_watch_uses_ephemeral_worktree_and_logs_offline_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-thinker-") as td:
+            base = Path(td)
+            wiki_origin, wiki_repo = _init_repo_with_origin(base, name="wiki")
+            (wiki_repo / "RW" / "topics").mkdir(parents=True)
+            (wiki_repo / "RW" / "topics" / "base.md").write_text("# base\n", encoding="utf-8")
+            _git(wiki_repo, "add", ".")
+            _git(wiki_repo, "commit", "-m", "add wiki")
+            _git(wiki_repo, "push", "origin", "main")
+            _advance_origin(
+                base,
+                wiki_origin,
+                filename="RW/topics/remote.md",
+                content="# remote topic\n",
+                peer_name="p-wiki",
+            )
+
+            app_origin, app_repo = _init_repo_with_origin(base, name="thinker-app")
+            _advance_origin(
+                base,
+                app_origin,
+                filename="remote_code.py",
+                content="VALUE = 42\n",
+                peer_name="p-app",
+            )
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            seen_cwds: list[Path] = []
+            seen_prompts: list[str] = []
+            saw_remote_wiki_file = False
+            saw_remote_repo_file = False
+
+            def fake_run_agy(prompt, *, model, settings_json, timeout_s, cwd=None):
+                nonlocal saw_remote_wiki_file, saw_remote_repo_file
+                seen_prompts.append(prompt)
+                if cwd is not None:
+                    seen_cwds.append(Path(cwd))
+                    saw_remote_repo_file = (Path(cwd) / "remote_code.py").exists()
+                wiki_root_idx = prompt.find('"wiki_rw": "')
+                if wiki_root_idx != -1:
+                    rest = prompt[wiki_root_idx + 12:]
+                    wpath = Path(rest.split('"', 1)[0])
+                    saw_remote_wiki_file = (wpath / "topics" / "remote.md").exists()
+                payload = {
+                    "verdict_type": "ready_for_action",
+                    "summary": "ok",
+                    "analysis_markdown": "ok",
+                    "options": [],
+                    "existing_matches": [],
+                    "recommended_bead": None,
+                    "decision_statement": None,
+                }
+                stream = json.dumps(payload)
+                return (0, stream, "")
+
+            def transport(method, url, headers, body, timeout):
+                if url.endswith("/api/factory/claim"):
+                    return {
+                        "organize_batch": [],
+                        "analyze_batch": [
+                            {
+                                "thought": {
+                                    "id": "th-1",
+                                    "title": "Check remote",
+                                    "summary": "remote topic",
+                                    "entry_kind": "task",
+                                    "resolved_repo": "thinker-app",
+                                    "work_mode": "idea_and_solution",
+                                },
+                                "candidates": [],
+                            }
+                        ],
+                        "bead_actions": [],
+                    }
+                return {"ok": True}
+
+            client = ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport)
+            cfg = ThinkerWatchConfig(enabled=True, paused=False, use_jev=False, catalog_sync_interval_s=0)
+            watcher = ThinkerWatcher(
+                ledger,
+                api_client=client,
+                agy_runner=fake_run_agy,
+                discover_repos_fn=lambda: [app_repo],
+                wiki_dir=wiki_repo,
+            )
+            watcher.tick(cfg_override=cfg, force=True)
+            self.assertTrue(saw_remote_wiki_file)
+            self.assertTrue(saw_remote_repo_file)
+            self.assertTrue(seen_cwds and seen_cwds[0] != app_repo.resolve())
+            self.assertFalse(seen_cwds[0].exists())
+
+            _git(app_repo, "remote", "set-url", "origin", str(base / "offline-app.git"))
+            watcher.tick(cfg_override=cfg, force=True)
+            fb_events = [e for e in ledger.list_events() if e.kind == "thinker_freshness_fallback"]
+            self.assertTrue(any(e.payload.get("scope") == "repo" for e in fb_events))
+            self.assertTrue(any("freshness_notes" in p for p in seen_prompts[1:]))
+
+    def test_flash_pin_bump_fails_closed_when_origin_fetch_fails(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-flash-") as td:
+            base = Path(td)
+            _origin, repo = _init_repo_with_origin(base, name="bump-repo")
+            (repo / ".factory").mkdir(parents=True, exist_ok=True)
+            (repo / ".factory" / "validation.json").write_text(
+                json.dumps({"validation_commands": ["true"]}),
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".factory/validation.json")
+            _git(repo, "commit", "-m", "add validation")
+            _git(repo, "push", "origin", "main")
+            _git(repo, "remote", "set-url", "origin", str(base / "dead-origin.git"))
+            ledger = FactoryLedger(db_path=base / "state.db")
+
+            def fake_post(_u, _h, payload, _t):
+                return {
+                    "model": "deepseek-v4.1-flash",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "can_apply": True,
+                                        "reason": "bump",
+                                        "commit_subject": "chore: bump certifi",
+                                        "edits": [
+                                            {
+                                                "path": "requirements.txt",
+                                                "old_text": "certifi==2026.10.1",
+                                                "new_text": "certifi==2026.11.1",
+                                            }
+                                        ],
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+                }
+
+            spec = LLMProviderSpec(
+                provider="opencode-go",
+                model="deepseek-v4.1-flash",
+                base_url="https://opencode.ai/zen/go/v1",
+                api_key_env="OPENCODE_GO_API_KEY",
+                runtime="opencode_go",
+                usage_source="opencode_api",
+                extra_headers=(("User-Agent", "opencode/1.0"),),
+                requires_opencode_session=True,
+                api_key_override="test-key",
+            )
+            router = FlashRouter(providers=(spec,), ledger=ledger, transport=fake_post)
+            res = try_flash_pin_bump_fast_path(
+                repo,
+                "bump-1",
+                ledger=ledger,
+                flash_router=router,
+                title="Bump certifi 2026.10.1 -> 2026.11.1",
+                description="Update `requirements.txt` certifi pin to 2026.11.1",
+            )
+            self.assertFalse(res.handled)
+            self.assertTrue(res.reason.startswith("origin_fetch_failed:"), msg=res.reason)
+
+    def test_capabilities_proactive_and_cli_are_non_blocking(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-cap-") as td:
+            base = Path(td)
+            origin, repo = _init_repo_with_origin(base, name="dotfiles", with_beads=True)
+            _advance_origin(base, origin, filename="u.txt", content="u\n")
+            _git(repo, "fetch", "--quiet", "origin", "main")
+            (repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+
+            host_caps = HostCapabilities(
+                host_name="bay-claw",
+                capable=True,
+                reasons=(),
+                hc_reachable=True,
+                tools={"agy": True, "git": True, "bd": True, "python3": True, "stow": True},
+                free_ram_gb=16.0,
+                free_disk_gb=100.0,
+                cpu_count=8,
+                forgejo_token_present=True,
+                kube_contexts=(),
+                kube_watch_ready={},
+            )
+            rc = check_repo_capability(
+                repo,
+                host_caps,
+                git_auth_fn=lambda _p, _u, _f: (True, ""),
+                probe_freshness=True,
+                fetch_freshness=False,
+            )
+            self.assertTrue(rc.capable)
+            self.assertIsNotNone(rc.freshness)
+            assert rc.freshness is not None
+            self.assertEqual(rc.freshness["behind_count"], 1)
+            self.assertTrue(rc.freshness["dirty"])
+
+            entries = probe_local_repo_freshness(repos=[("dotfiles", repo)], fetch=False)
+            rendered = format_capabilities_text(host_caps, [rc], freshness=entries)
+            self.assertIn("FRESHNESS", rendered)
+            self.assertIn("behind 1, dirty", rendered)
+            self.assertIn("sync-dotfiles", rendered)
+
+            cfg = ProactiveConfig(
+                enabled=True,
+                paused=False,
+                mode="auto_spawn",
+                allow_repos=("dotfiles",),
+                master_allow_repos=("dotfiles",),
+                master_spawn_policy="always",
+                preflight_admission=False,
+            )
+            cand = ProactiveCandidate(
+                issue_id="df-10",
+                title="Fix thing",
+                status="open",
+                priority=2,
+                issue_type="task",
+                repo="dotfiles",
+                repo_path=str(repo),
+                labels=("auto-factory",),
+            )
+            plan = evaluate_proactive_tick(
+                cfg,
+                candidates=[cand],
+                lanes=[],
+                releases=[],
+                host_capabilities=host_caps,
+                repo_capability_fn=lambda _c: rc,
+                fleet_role="master",
+            )
+            self.assertEqual(len(plan.spawn_actions), 1)
+            self.assertEqual(len(plan.freshness_warnings), 1)
+            self.assertEqual(plan.freshness_warnings[0]["behind_count"], 1)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=_FakeHerdr(),
+                jev=FactoryJevRouter(jev_client=_StubJevClient(), sink=lambda _r: None),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            spawn_res = ctl.spawn(
+                repo,
+                "df-10",
+                title="Fix thing",
+                worktree_base_dir=base / "wts",
+            ).to_dict()
+            self.assertIn("git_freshness", spawn_res["pipeline_meta"])
+            self.assertEqual(spawn_res["pipeline_meta"]["git_freshness"]["primary_behind_count"], 1)
+            execute_proactive_plan(
+                plan,
+                cfg=cfg,
+                ledger=ledger,
+                spawn_local_fn=lambda _rp, _iid: spawn_res,
+                bead_status_fn=lambda _c: "open",
+                preflight_admission=False,
+            )
+            ev = next(e for e in ledger.list_events() if e.kind == "proactive_spawn")
+            self.assertEqual(ev.payload["git_freshness"]["primary_behind_count"], 1)
+
+            seen_freshness_calls: list[Path] = []
+
+            def fake_lookup(p: Path, _b: str):
+                seen_freshness_calls.append(p.resolve())
+                return probe_repo_freshness(p, fetch=False, repo_name=p.name)
+
+            reused_caps = evaluate_local_repo_capabilities(
+                host_caps,
+                repos=[repo],
+                git_auth_fn=lambda _p, _u, _f: (True, ""),
+                fetch_freshness=True,
+                freshness_fn=fake_lookup,
+            )
+            self.assertEqual(seen_freshness_calls, [repo.resolve()])
+            self.assertEqual(reused_caps[0].freshness["behind_count"], 1)
+
+            cli = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "fleet", "capabilities", "--repo", str(repo), "--fetch", "--json"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            data = json.loads(cli.stdout)
+            self.assertIn("freshness", data)
+            self.assertIn("freshness_summary", data)
+            self.assertEqual(data["freshness_summary"]["behind_count"], 1)
+            self.assertEqual(data["repos"][0]["freshness"], data["freshness"][0])
+            self.assertTrue(data["repos"][0]["freshness"]["dirty"])
+            self.assertFalse(
+                any(
+                    tok in str(r).lower()
+                    for r in data["repos"][0]["reasons"]
+                    for tok in ("fresh", "behind", "dirty", "offline")
+                ),
+                msg=data["repos"][0]["reasons"],
+            )
+
+            single_fetch_script = "\n".join(
+                [
+                    "import contextlib, importlib.machinery, importlib.util, io, json, sys",
+                    f"sys.path.insert(0, {str(FACTORY_DIR)!r})",
+                    "import lib.git_freshness as gf",
+                    "orig = gf.probe_repo_freshness",
+                    "calls = []",
+                    "def wrapped(repo_path, **kw):",
+                    "    calls.append(str(repo_path))",
+                    "    return orig(repo_path, **kw)",
+                    "gf.probe_repo_freshness = wrapped",
+                    f"loader = importlib.machinery.SourceFileLoader('fc', {str(FACTORY_CTL)!r})",
+                    "spec = importlib.util.spec_from_loader('fc', loader)",
+                    "mod = importlib.util.module_from_spec(spec)",
+                    "loader.exec_module(mod)",
+                    "buf = io.StringIO()",
+                    "with contextlib.redirect_stdout(buf):",
+                    f"    rc = mod.main(['fleet', 'capabilities', '--repo', {str(repo)!r}, '--fetch', '--json'])",
+                    "assert rc == 0, rc",
+                    "payload = json.loads(buf.getvalue())",
+                    "assert payload['repos'][0]['freshness'] == payload['freshness'][0]",
+                    "print(json.dumps({'calls': calls}))",
+                ]
+            )
+            sf = subprocess.run([sys.executable, "-c", single_fetch_script], capture_output=True, text=True, check=True)
+            sf_data = json.loads(sf.stdout)
+            self.assertEqual(len(sf_data["calls"]), 1, msg=sf_data)
+
+
+if __name__ == "__main__":
+    unittest.main()

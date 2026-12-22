@@ -29,6 +29,7 @@ from .forgejo_pr import (
     load_forgejo_token,
     parse_forgejo_remote,
 )
+from .git_freshness import resolve_origin_base
 from .kube_watch import (
     DEFAULT_RENOVATE_BLOCKED_PATHS,
     DEFAULT_RENOVATE_SAFE_PATHS,
@@ -779,13 +780,18 @@ def try_flash_pin_bump_fast_path(
             reason="flash_empty_edits",
         )
 
-    base_ref = f"origin/{policy.default_branch}"
-    _git(root, "fetch", "--quiet", "origin", policy.default_branch)
-    base_proc = _git(root, "rev-parse", "--verify", base_ref)
-    if base_proc.returncode != 0:
-        base_ref = policy.default_branch
-        base_proc = _git(root, "rev-parse", "--verify", base_ref)
-    base_sha = base_proc.stdout.strip()
+    base_res = resolve_origin_base(root, policy.default_branch)
+    if base_res.fetch_attempted and base_res.fetch_ok is False:
+        return FlashBumpResult(
+            handled=False,
+            kind="pin_bump",
+            issue_id=issue_id,
+            repo_root=str(root),
+            model=full_model,
+            reason=f"origin_fetch_failed:{base_res.fetch_error[:100]}",
+        )
+    base_ref = base_res.base_ref
+    base_sha = base_res.base_sha
     if not base_sha:
         return FlashBumpResult(
             handled=False,

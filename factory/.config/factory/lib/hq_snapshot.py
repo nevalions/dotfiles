@@ -1082,6 +1082,7 @@ def build_hq_snapshot(
     wiki_lock: Mapping[str, Any] | None = None,
     wiki_queue: Mapping[str, Any] | None = None,
     wiki_hub: Mapping[str, Any] | None = None,
+    git_freshness: Mapping[str, Any] | None = None,
     gates: Mapping[str, bool] | None = None,
     fleet_hosts: Sequence[Mapping[str, Any]] | None = None,
     proactive_summary: Mapping[str, Any] | None = None,
@@ -1140,6 +1141,7 @@ def build_hq_snapshot(
         proactive_proposals=active_proposals,
         agent_statuses=statuses,
         beads_errors=beads_errors,
+        git_freshness=git_freshness,
         ceo_blocked=ceo_blocked,
         ceo_detail=ceo_detail,
         approval_reminder_seconds=reminder_s,
@@ -1309,6 +1311,7 @@ def build_hq_snapshot(
         "wiki_lock": _jsonable(wiki_lock) if wiki_lock else None,
         "wiki_queue": _jsonable(wiki_queue) if wiki_queue is not None else None,
         "wiki_hub": _jsonable(wiki_hub) if wiki_hub is not None else None,
+        "git_freshness": _jsonable(git_freshness) if git_freshness is not None else None,
         "gates": dict(gates or {}),
         "fleet": [_jsonable(h) for h in (fleet_hosts or ())],
         "agy_watch": {
@@ -1361,6 +1364,7 @@ def collect_hq_snapshot(
     config_fn: Callable[[Sequence[RemoteHostSnapshot], Sequence[LaneRecord], Mapping[str, bool]], Mapping[str, Any] | None] | None = None,
     wiki_queue_fn: Callable[[], Mapping[str, Any] | None] | None = None,
     wiki_hub_fn: Callable[[], Mapping[str, Any] | None] | None = None,
+    git_freshness_fn: Callable[[], Mapping[str, Any] | None] | None = None,
     parse_since_fn: Callable[[str], float | None] | None = None,
     max_lanes: int = DEFAULT_MAX_LANES,
     is_master: bool = False,
@@ -1389,10 +1393,12 @@ def collect_hq_snapshot(
         async_tasks["live_agents"] = lambda: list(live_agents_fn() or [])
     if wiki_hub_fn is not None:
         async_tasks["wiki_hub"] = wiki_hub_fn
+    if git_freshness_fn is not None:
+        async_tasks["git_freshness"] = git_freshness_fn
 
     async_results: dict[str, Any] = {}
     if len(async_tasks) > 1:
-        with ThreadPoolExecutor(max_workers=min(5, len(async_tasks))) as pool:
+        with ThreadPoolExecutor(max_workers=min(6, len(async_tasks))) as pool:
             futs = {name: pool.submit(_try, name, fn, None) for name, fn in async_tasks.items()}
             for name, fut in futs.items():
                 async_results[name] = fut.result()
@@ -1424,6 +1430,8 @@ def collect_hq_snapshot(
     wiki_lock = _try("wiki_lock", lambda: ledger.lock_status("wiki"), None)
     wiki_queue = _try("wiki_queue", wiki_queue_fn, None) if wiki_queue_fn is not None else _try("wiki_queue", ledger.wiki_queue_summary, None)
     wiki_hub = async_results.get("wiki_hub") if wiki_hub_fn is not None else None
+    git_freshness_raw = async_results.get("git_freshness") if git_freshness_fn is not None else None
+    git_freshness = git_freshness_raw if isinstance(git_freshness_raw, Mapping) else None
     gates = _try("gates", gates_fn, {}) if gates_fn is not None else {}
     agents_res = async_results.get("agents")
     if isinstance(agents_res, tuple) and len(agents_res) == 3:
@@ -1573,6 +1581,7 @@ def collect_hq_snapshot(
         wiki_lock=wiki_lock,
         wiki_queue=wiki_queue,
         wiki_hub=wiki_hub,
+        git_freshness=git_freshness,
         gates=gates,
         fleet_hosts=fleet_hosts,
         proactive_summary=proactive_summary,

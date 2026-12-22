@@ -345,6 +345,7 @@ class ProactiveTickPlan:
     host_block_reasons: tuple[str, ...] = ()
     skipped_incapable: tuple[dict[str, Any], ...] = ()
     admission_deferred: tuple[dict[str, Any], ...] = ()
+    freshness_warnings: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -359,6 +360,7 @@ class ProactiveTickPlan:
             "host_block_reasons": list(self.host_block_reasons),
             "skipped_incapable": list(self.skipped_incapable),
             "admission_deferred": list(self.admission_deferred),
+            "freshness_warnings": list(self.freshness_warnings),
             "spawn_actions": [c.to_dict() for c in self.spawn_actions],
             "proposals": [c.to_dict() for c in self.proposals],
             "release_alerts": list(self.release_alerts),
@@ -1086,6 +1088,15 @@ def _extract_capability_verdict(raw: Any) -> tuple[bool, tuple[str, ...]]:
         reasons = tuple(str(r).strip() for r in (raw.get("reasons") or ()) if str(r or "").strip())
         return (capable, reasons)
     return (bool(raw), ())
+
+
+def _extract_capability_freshness(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, RepoCapability):
+        return dict(raw.freshness) if isinstance(raw.freshness, Mapping) else None
+    if isinstance(raw, Mapping):
+        f = raw.get("freshness")
+        return dict(f) if isinstance(f, Mapping) else None
+    return None
 
 
 _RELEASE_ALERT_STATUSES: frozenset[str] = frozenset(
@@ -2234,6 +2245,8 @@ def evaluate_proactive_tick(
     spawn_actions: list[ProactiveCandidate] = []
     spawned_keys: set[str] = set()
     skipped_incapable: list[dict[str, Any]] = []
+    freshness_warnings: list[dict[str, Any]] = []
+    seen_freshness_repos: set[str] = set()
     admission_deferred: list[dict[str, Any]] = []
     admission_deferred_keys: set[str] = set()
     verified_easy_fix_keys: set[str] = set()
@@ -2323,7 +2336,28 @@ def evaluate_proactive_tick(
                 )
             return False
         if repo_capability_fn is not None:
-            cap_ok, cap_reasons = _extract_capability_verdict(repo_capability_fn(local_cand))
+            raw_cap = repo_capability_fn(local_cand)
+            cap_fresh = _extract_capability_freshness(raw_cap)
+            if cap_fresh is not None:
+                f_status = str(cap_fresh.get("status") or "")
+                f_behind = cap_fresh.get("behind_count")
+                f_dirty = bool(cap_fresh.get("dirty"))
+                if f_status in ("behind", "offline", "error") or (isinstance(f_behind, int) and f_behind > 0) or f_dirty:
+                    fkey = str(cap_fresh.get("repo_path") or local_cand.repo_path or local_cand.repo)
+                    if fkey not in seen_freshness_repos:
+                        seen_freshness_repos.add(fkey)
+                        freshness_warnings.append(
+                            {
+                                "repo": str(cap_fresh.get("repo_name") or local_cand.repo),
+                                "repo_path": str(cap_fresh.get("repo_path") or local_cand.repo_path),
+                                "default_branch": str(cap_fresh.get("default_branch") or ""),
+                                "status": f_status,
+                                "behind_count": f_behind,
+                                "dirty": f_dirty,
+                                "fetch_error": str(cap_fresh.get("fetch_error") or ""),
+                            }
+                        )
+            cap_ok, cap_reasons = _extract_capability_verdict(raw_cap)
             if not cap_ok:
                 if record_skip:
                     skipped_incapable.append(
@@ -2907,6 +2941,7 @@ def evaluate_proactive_tick(
         host_block_reasons=host_block_reasons,
         skipped_incapable=tuple(skipped_incapable),
         admission_deferred=tuple(admission_deferred),
+        freshness_warnings=tuple(freshness_warnings),
     )
 
 
@@ -3718,6 +3753,13 @@ def execute_proactive_plan(
             }
             if beads_sync_retried:
                 spawn_payload["beads_sync_retried"] = True
+            if isinstance(res, Mapping):
+                pmeta = res.get("pipeline_meta")
+                freshness_info = res.get("git_freshness") or (
+                    pmeta.get("git_freshness") if isinstance(pmeta, Mapping) else None
+                )
+                if freshness_info:
+                    spawn_payload["git_freshness"] = freshness_info
             ledger.record_event("proactive_spawn", spawn_payload)
             lane_id = str((res or {}).get("lane_id") or "") if isinstance(res, Mapping) else ""
             ledger.resolve_proactive_proposals(

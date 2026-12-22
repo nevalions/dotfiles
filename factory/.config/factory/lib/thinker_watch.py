@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -30,6 +31,7 @@ from .beads import (
     has_onboarded_beads,
     list_open_beads,
 )
+from .git_freshness import ephemeral_origin_worktree
 from .jev_questions import (
     DEFAULT_CONFIG_DIR,
     FactoryJevRouter,
@@ -1739,8 +1741,9 @@ def _stage2_prompt(
     *,
     wiki_dir: Path | None,
     resolved_repo_path: Path | None,
+    freshness_notes: Sequence[str] | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "thought": {
             "id": str(thought.get("id") or ""),
             "title": str(thought.get("title") or ""),
@@ -1759,6 +1762,9 @@ def _stage2_prompt(
             "repo": str(resolved_repo_path.resolve()) if resolved_repo_path is not None and resolved_repo_path.is_dir() else None,
         },
     }
+    clean_notes = [str(n).strip() for n in (freshness_notes or ()) if str(n or "").strip()]
+    if clean_notes:
+        payload["freshness_notes"] = clean_notes
     return (
         "Read-only analysis task (single-agent headless mode). Do NOT edit files, run shell commands, "
         "spawn subagents, or call MCP tools. Never read any `RO/` directory. "
@@ -2136,6 +2142,37 @@ class ThinkerWatcher:
             "matched_candidate_key": matched_candidate_key,
         }
 
+    def _record_freshness_fallback(
+        self,
+        *,
+        scope: str,
+        path: Path,
+        resolution: Any,
+        thought_id: str = "",
+    ) -> str:
+        note = str(getattr(resolution, "warning", "") or f"offline fallback for {scope} at {path}")
+        if (
+            self.ledger is not None
+            and not getattr(self.ledger, "read_only", False)
+            and hasattr(self.ledger, "record_event")
+        ):
+            self.ledger.record_event(
+                "thinker_freshness_fallback",
+                {
+                    "scope": scope,
+                    "path": str(path),
+                    "thought_id": thought_id,
+                    "base_ref": str(getattr(resolution, "base_ref", "")),
+                    "base_sha": str(getattr(resolution, "base_sha", "")),
+                    "source": str(getattr(resolution, "source", "")),
+                    "fetch_error": str(getattr(resolution, "fetch_error", "")),
+                    "primary_behind_count": getattr(resolution, "primary_behind_count", None),
+                    "primary_dirty": bool(getattr(resolution, "primary_dirty", False)),
+                    "warning": note,
+                },
+            )
+        return note
+
     def _process_analyze_item(
         self,
         bundle: Mapping[str, Any],
@@ -2145,6 +2182,8 @@ class ThinkerWatcher:
         worker_id: str,
         repos: Sequence[Path],
         wiki_dir: Path | None,
+        wiki_freshness_note: str = "",
+        wiki_freshness_meta: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         thought = bundle.get("thought") if isinstance(bundle.get("thought"), Mapping) else {}
         thought_id = str(thought.get("id") or "").strip()
@@ -2198,21 +2237,53 @@ class ThinkerWatcher:
 
         resolved_repo_name = str(thought.get("resolved_repo") or "").strip()
         resolved_repo_path = _resolve_repo_for_analyze(resolved_repo_name, repos)
-        settings_json = _build_stage2_settings(wiki_dir=wiki_dir, resolved_repo_path=resolved_repo_path)
-        prompt = _stage2_prompt(
-            thought,
-            merged_cands,
-            wiki_dir=wiki_dir,
-            resolved_repo_path=resolved_repo_path,
-        )
+        freshness_notes: list[str] = []
+        freshness_meta: dict[str, Any] = {}
+        if wiki_freshness_note:
+            freshness_notes.append(f"wiki: {wiki_freshness_note}")
+        if wiki_freshness_meta:
+            freshness_meta["wiki"] = dict(wiki_freshness_meta)
 
-        rc, stdout, stderr = self._run_agy(
-            prompt,
-            model=effective_model,
-            settings_json=settings_json,
-            timeout_s=cfg.stage2_timeout_s,
-            cwd=resolved_repo_path,
-        )
+        with contextlib.ExitStack() as stack:
+            effective_repo_path = resolved_repo_path
+            if resolved_repo_path is not None:
+                effective_repo_path, repo_res = stack.enter_context(
+                    ephemeral_origin_worktree(resolved_repo_path, prefix="factory-thinker-repo-")
+                )
+                if repo_res is not None:
+                    freshness_meta["repo"] = {
+                        "source": repo_res.source,
+                        "base_ref": repo_res.base_ref,
+                        "base_sha": repo_res.base_sha,
+                        "fetch_ok": repo_res.fetch_ok,
+                        "fallback_used": repo_res.fallback_used,
+                        "primary_behind_count": repo_res.primary_behind_count,
+                        "primary_dirty": repo_res.primary_dirty,
+                    }
+                    if (repo_res.fetch_attempted and repo_res.fetch_ok is False) or repo_res.source == "primary_fallback":
+                        note = self._record_freshness_fallback(
+                            scope="repo",
+                            path=resolved_repo_path,
+                            resolution=repo_res,
+                            thought_id=thought_id,
+                        )
+                        freshness_notes.append(f"repo({resolved_repo_name or resolved_repo_path.name}): {note}")
+            settings_json = _build_stage2_settings(wiki_dir=wiki_dir, resolved_repo_path=effective_repo_path)
+            prompt = _stage2_prompt(
+                thought,
+                merged_cands,
+                wiki_dir=wiki_dir,
+                resolved_repo_path=effective_repo_path,
+                freshness_notes=freshness_notes,
+            )
+
+            rc, stdout, stderr = self._run_agy(
+                prompt,
+                model=effective_model,
+                settings_json=settings_json,
+                timeout_s=cfg.stage2_timeout_s,
+                cwd=effective_repo_path,
+            )
         parsed_stream = _parse_agy_output(stdout) if stdout.strip() else {"text": "", "model": "", "usage": None, "api_calls": 0, "conversation_id": ""}
         resp_model = str(parsed_stream["model"])
         self._record_agy_token_usage(
@@ -2287,13 +2358,16 @@ class ThinkerWatcher:
             jev_stage2=jev_stage2,
             outcome_status=outcome_status,
         )
+        meta_update: dict[str, Any] = {"stage2_model": stage2.get("model_used", ""), "model_tier": model_tier}
+        if freshness_meta:
+            meta_update["freshness"] = freshness_meta
         self.ledger.mark_thinker_watch_completed(
             item_key,
             stage="completed",
             outcome_status=outcome_status,
             resolved_repo=resolved_repo_name,
             now=now,
-            meta_update={"stage2_model": stage2.get("model_used", ""), "model_tier": model_tier},
+            meta_update=meta_update,
         )
         return {
             "thought_id": thought_id,
@@ -3350,44 +3424,71 @@ class ThinkerWatcher:
         beads_executed: list[dict[str, Any]] = []
         errors: list[str] = []
 
-        for thought in organize_batch:
-            if not isinstance(thought, Mapping) or not str(thought.get("id") or "").strip():
-                continue
-            try:
-                res = self._process_organize_item(
-                    thought,
-                    client=client,
-                    cfg=cfg,
-                    worker_id=worker_id,
-                    repos=repos,
-                    wiki_dir=wiki_dir,
+        with contextlib.ExitStack() as wiki_stack:
+            effective_wiki_dir = wiki_dir
+            wiki_freshness_note = ""
+            wiki_freshness_meta: dict[str, Any] | None = None
+            if (organize_batch or analyze_batch) and wiki_dir is not None:
+                effective_wiki_dir, wiki_res = wiki_stack.enter_context(
+                    ephemeral_origin_worktree(wiki_dir, prefix="factory-thinker-wiki-")
                 )
-                organized.append(res)
-                if not res.get("ok"):
-                    errors.append(str(res.get("error") or "stage1_failed"))
-            except Exception as exc:
-                errors.append(f"organize_error:{type(exc).__name__}:{exc}")
+                if wiki_res is not None:
+                    wiki_freshness_meta = {
+                        "source": wiki_res.source,
+                        "base_ref": wiki_res.base_ref,
+                        "base_sha": wiki_res.base_sha,
+                        "fetch_ok": wiki_res.fetch_ok,
+                        "fallback_used": wiki_res.fallback_used,
+                        "primary_behind_count": wiki_res.primary_behind_count,
+                        "primary_dirty": wiki_res.primary_dirty,
+                    }
+                    if (wiki_res.fetch_attempted and wiki_res.fetch_ok is False) or wiki_res.source == "primary_fallback":
+                        wiki_freshness_note = self._record_freshness_fallback(
+                            scope="wiki",
+                            path=wiki_dir,
+                            resolution=wiki_res,
+                        )
 
-        for bundle in analyze_batch:
-            if not isinstance(bundle, Mapping):
-                continue
-            thought = bundle.get("thought")
-            if not isinstance(thought, Mapping) or not str(thought.get("id") or "").strip():
-                continue
-            try:
-                res = self._process_analyze_item(
-                    bundle,
-                    client=client,
-                    cfg=cfg,
-                    worker_id=worker_id,
-                    repos=repos,
-                    wiki_dir=wiki_dir,
-                )
-                analyzed.append(res)
-                if not res.get("ok"):
-                    errors.append(str(res.get("error") or "stage2_failed"))
-            except Exception as exc:
-                errors.append(f"analyze_error:{type(exc).__name__}:{exc}")
+            for thought in organize_batch:
+                if not isinstance(thought, Mapping) or not str(thought.get("id") or "").strip():
+                    continue
+                try:
+                    res = self._process_organize_item(
+                        thought,
+                        client=client,
+                        cfg=cfg,
+                        worker_id=worker_id,
+                        repos=repos,
+                        wiki_dir=effective_wiki_dir,
+                    )
+                    organized.append(res)
+                    if not res.get("ok"):
+                        errors.append(str(res.get("error") or "stage1_failed"))
+                except Exception as exc:
+                    errors.append(f"organize_error:{type(exc).__name__}:{exc}")
+
+            for bundle in analyze_batch:
+                if not isinstance(bundle, Mapping):
+                    continue
+                thought = bundle.get("thought")
+                if not isinstance(thought, Mapping) or not str(thought.get("id") or "").strip():
+                    continue
+                try:
+                    res = self._process_analyze_item(
+                        bundle,
+                        client=client,
+                        cfg=cfg,
+                        worker_id=worker_id,
+                        repos=repos,
+                        wiki_dir=effective_wiki_dir,
+                        wiki_freshness_note=wiki_freshness_note,
+                        wiki_freshness_meta=wiki_freshness_meta,
+                    )
+                    analyzed.append(res)
+                    if not res.get("ok"):
+                        errors.append(str(res.get("error") or "stage2_failed"))
+                except Exception as exc:
+                    errors.append(f"analyze_error:{type(exc).__name__}:{exc}")
 
         dispatched_action_ids: set[str] = set()
         for action in bead_actions:

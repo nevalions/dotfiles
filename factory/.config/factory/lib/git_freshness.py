@@ -1,0 +1,690 @@
+"""Read-only git freshness probing, origin/<default> base resolution, and ephemeral read worktrees."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+from dataclasses import asdict, dataclass, replace
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+from typing import Any, Iterator, Sequence
+
+
+def _git_env(*, non_interactive: bool = True) -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    if non_interactive:
+        env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _run_git(
+    repo_path: Path,
+    *args: str,
+    timeout: float = 10.0,
+    non_interactive: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo_path),
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_git_env(non_interactive=non_interactive),
+        timeout=timeout,
+    )
+
+
+def _is_git_repo(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    try:
+        proc = _run_git(path, "rev-parse", "--is-inside-work-tree", timeout=5.0)
+        return proc.returncode == 0 and proc.stdout.strip() == "true"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _git_rev_parse(repo_path: Path, ref: str) -> str:
+    try:
+        proc = _run_git(repo_path, "rev-parse", "--verify", "--quiet", ref, timeout=5.0)
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _git_remote_url(repo_path: Path, remote: str) -> str:
+    try:
+        proc = _run_git(repo_path, "remote", "get-url", remote, timeout=5.0)
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _git_current_branch(repo_path: Path) -> str:
+    try:
+        proc = _run_git(repo_path, "branch", "--show-current", timeout=5.0)
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _git_is_dirty(repo_path: Path) -> bool:
+    try:
+        proc = _run_git(repo_path, "status", "--porcelain", "--untracked-files=normal", timeout=5.0)
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _git_ahead_behind(repo_path: Path, local_sha: str, remote_sha: str) -> tuple[int | None, int | None]:
+    if not local_sha or not remote_sha:
+        return (None, None)
+    if local_sha == remote_sha:
+        return (0, 0)
+    try:
+        proc = _run_git(
+            repo_path,
+            "rev-list",
+            "--left-right",
+            "--count",
+            f"{local_sha}...{remote_sha}",
+            timeout=5.0,
+        )
+        if proc.returncode != 0:
+            return (None, None)
+        parts = proc.stdout.strip().split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            return (int(parts[0]), int(parts[1]))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return (None, None)
+
+
+def _detect_default_branch(repo_path: Path, *, remote: str = "origin", current_branch: str = "") -> str:
+    try:
+        proc = _run_git(
+            repo_path,
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            f"refs/remotes/{remote}/HEAD",
+            timeout=5.0,
+        )
+        if proc.returncode == 0:
+            sym = proc.stdout.strip()
+            prefix = f"{remote}/"
+            if sym.startswith(prefix) and len(sym) > len(prefix):
+                return sym[len(prefix):]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for cand in ("main", "master"):
+        if _git_rev_parse(repo_path, f"refs/heads/{cand}"):
+            return cand
+    for cand in ("main", "master"):
+        if _git_rev_parse(repo_path, f"refs/remotes/{remote}/{cand}"):
+            return cand
+    if current_branch:
+        return current_branch
+    return "main"
+
+
+def _fetch_origin_branch(
+    repo_path: Path,
+    default_branch: str,
+    *,
+    remote: str = "origin",
+    fetch_timeout: float = 15.0,
+) -> tuple[bool, str]:
+    try:
+        proc = _run_git(
+            repo_path,
+            "fetch",
+            "--quiet",
+            remote,
+            default_branch,
+            timeout=fetch_timeout,
+            non_interactive=True,
+        )
+    except subprocess.TimeoutExpired:
+        return (False, f"fetch timed out after {fetch_timeout:.0f}s")
+    except OSError as exc:
+        return (False, f"{type(exc).__name__}: {exc}")
+    if proc.returncode == 0:
+        return (True, "")
+    err = (proc.stderr or proc.stdout or f"git fetch exited {proc.returncode}").strip()
+    return (False, err.splitlines()[0][:240] if err else f"git fetch exited {proc.returncode}")
+
+
+@dataclass(frozen=True)
+class RepoFreshness:
+    """Read-only freshness status for a local primary git checkout."""
+
+    repo_name: str
+    repo_path: str
+    default_branch: str
+    current_branch: str
+    remote: str
+    remote_url: str
+    head_sha: str
+    local_default_sha: str
+    remote_sha: str
+    behind_count: int | None
+    ahead_count: int | None
+    dirty: bool
+    fetch_attempted: bool
+    fetch_ok: bool | None
+    fetch_error: str
+    status: str
+    checked_at: float
+
+    @property
+    def is_behind(self) -> bool:
+        return self.behind_count is not None and self.behind_count > 0
+
+    @property
+    def is_offline(self) -> bool:
+        return self.status == "offline"
+
+    @property
+    def needs_attention(self) -> bool:
+        return self.is_behind or self.is_offline or self.status == "error"
+
+    def summary_label(self) -> str:
+        parts: list[str] = []
+        if self.status == "offline":
+            if self.is_behind:
+                parts.append(f"offline(behind {self.behind_count})")
+            else:
+                parts.append("offline")
+        elif self.status == "no_remote":
+            parts.append("no-remote")
+        elif self.status == "error":
+            parts.append("error")
+        elif self.is_behind:
+            parts.append(f"behind {self.behind_count}")
+            if self.ahead_count:
+                parts.append(f"ahead {self.ahead_count}")
+        elif self.ahead_count:
+            parts.append(f"ahead {self.ahead_count}")
+        else:
+            parts.append("fresh")
+        if self.dirty:
+            parts.append("dirty")
+        return ", ".join(parts)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class SpawnBaseResolution:
+    """Result of resolving a worktree base ref from origin/<default> with explicit fallback details."""
+
+    base_ref: str
+    base_sha: str
+    default_branch: str
+    remote: str
+    source: str
+    fetch_attempted: bool
+    fetch_ok: bool | None
+    fetch_error: str
+    fallback_used: bool
+    primary_branch: str
+    primary_behind_count: int | None
+    primary_ahead_count: int | None
+    primary_dirty: bool
+    warning: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def probe_repo_freshness(
+    repo_path: str | Path,
+    *,
+    default_branch: str | None = None,
+    remote: str = "origin",
+    fetch: bool = False,
+    fetch_timeout: float = 15.0,
+    repo_name: str = "",
+) -> RepoFreshness:
+    """Inspect a primary git checkout without modifying its working tree or local branches."""
+    raw = Path(repo_path).expanduser()
+    try:
+        resolved = raw.resolve()
+    except OSError:
+        resolved = raw
+    name = repo_name.strip() or resolved.name or str(resolved)
+    checked_at = time.time()
+
+    if not _is_git_repo(resolved):
+        return RepoFreshness(
+            repo_name=name,
+            repo_path=str(resolved),
+            default_branch=default_branch or "",
+            current_branch="",
+            remote=remote,
+            remote_url="",
+            head_sha="",
+            local_default_sha="",
+            remote_sha="",
+            behind_count=None,
+            ahead_count=None,
+            dirty=False,
+            fetch_attempted=False,
+            fetch_ok=None,
+            fetch_error="not_a_git_repo",
+            status="error",
+            checked_at=checked_at,
+        )
+
+    current_branch = _git_current_branch(resolved)
+    eff_branch = (default_branch or "").strip() or _detect_default_branch(
+        resolved,
+        remote=remote,
+        current_branch=current_branch,
+    )
+    remote_url = _git_remote_url(resolved, remote)
+    dirty = _git_is_dirty(resolved)
+    head_sha = _git_rev_parse(resolved, "HEAD")
+    local_default_sha = _git_rev_parse(resolved, f"refs/heads/{eff_branch}")
+
+    fetch_attempted = False
+    fetch_ok: bool | None = None
+    fetch_error = ""
+    if fetch and remote_url:
+        fetch_attempted = True
+        fetch_ok, fetch_error = _fetch_origin_branch(
+            resolved,
+            eff_branch,
+            remote=remote,
+            fetch_timeout=fetch_timeout,
+        )
+
+    remote_sha = _git_rev_parse(resolved, f"refs/remotes/{remote}/{eff_branch}") if remote_url else ""
+    compare_local_sha = local_default_sha or head_sha
+    ahead_count, behind_count = _git_ahead_behind(resolved, compare_local_sha, remote_sha)
+
+    if not remote_url:
+        status = "no_remote"
+    elif fetch_attempted and fetch_ok is False:
+        status = "offline"
+    elif fetch_attempted and fetch_ok is True and not remote_sha:
+        status = "error"
+        if not fetch_error:
+            fetch_error = f"missing_ref:{remote}/{eff_branch}"
+    elif behind_count is not None and behind_count > 0:
+        status = "behind"
+    else:
+        status = "fresh"
+
+    return RepoFreshness(
+        repo_name=name,
+        repo_path=str(resolved),
+        default_branch=eff_branch,
+        current_branch=current_branch,
+        remote=remote,
+        remote_url=remote_url,
+        head_sha=head_sha,
+        local_default_sha=local_default_sha,
+        remote_sha=remote_sha,
+        behind_count=behind_count,
+        ahead_count=ahead_count,
+        dirty=dirty,
+        fetch_attempted=fetch_attempted,
+        fetch_ok=fetch_ok,
+        fetch_error=fetch_error,
+        status=status,
+        checked_at=checked_at,
+    )
+
+
+def resolve_origin_base(
+    repo_root: str | Path,
+    default_branch: str,
+    *,
+    remote: str = "origin",
+    fetch_timeout: float = 20.0,
+) -> SpawnBaseResolution:
+    """Fetch remote/<default_branch> and return base ref/SHA with explicit fallback metadata."""
+    resolved = Path(repo_root).expanduser().resolve()
+    eff_branch = (default_branch or "").strip() or _detect_default_branch(resolved, remote=remote)
+    primary_branch = _git_current_branch(resolved)
+    primary_dirty = _git_is_dirty(resolved)
+    head_sha = _git_rev_parse(resolved, "HEAD")
+    local_default_sha = _git_rev_parse(resolved, f"refs/heads/{eff_branch}")
+    remote_url = _git_remote_url(resolved, remote)
+
+    fetch_attempted = False
+    fetch_ok: bool | None = None
+    fetch_error = ""
+
+    if remote_url:
+        fetch_attempted = True
+        fetch_ok, fetch_error = _fetch_origin_branch(
+            resolved,
+            eff_branch,
+            remote=remote,
+            fetch_timeout=fetch_timeout,
+        )
+        remote_sha = _git_rev_parse(resolved, f"refs/remotes/{remote}/{eff_branch}")
+        compare_local_sha = local_default_sha or head_sha
+        ahead_count, behind_count = _git_ahead_behind(resolved, compare_local_sha, remote_sha)
+        if fetch_ok and remote_sha:
+            return SpawnBaseResolution(
+                base_ref=f"{remote}/{eff_branch}",
+                base_sha=remote_sha,
+                default_branch=eff_branch,
+                remote=remote,
+                source="origin_fresh",
+                fetch_attempted=True,
+                fetch_ok=True,
+                fetch_error="",
+                fallback_used=False,
+                primary_branch=primary_branch,
+                primary_behind_count=behind_count,
+                primary_ahead_count=ahead_count,
+                primary_dirty=primary_dirty,
+                warning="",
+            )
+        if fetch_ok and not fetch_error:
+            fetch_ok = False
+            fetch_error = f"missing_ref:{remote}/{eff_branch}"
+    else:
+        ahead_count, behind_count = (None, None)
+
+    if local_default_sha:
+        base_ref = eff_branch
+        base_sha = local_default_sha
+        source = "local_default"
+    else:
+        base_ref = "HEAD"
+        base_sha = head_sha
+        source = "local_head"
+
+    notes: list[str] = []
+    if behind_count is not None and behind_count > 0:
+        notes.append(f"primary behind {behind_count}")
+    if primary_dirty:
+        notes.append("primary dirty")
+    suffix = f" [{', '.join(notes)}]" if notes else ""
+    if fetch_attempted:
+        warning = (
+            f"Failed to fetch {remote}/{eff_branch} ({fetch_error}); "
+            f"falling back to {source} ({base_ref} @ {base_sha[:8]}){suffix}"
+        )
+    else:
+        warning = (
+            f"No remote '{remote}' configured; "
+            f"using {source} ({base_ref} @ {base_sha[:8]}){suffix}"
+        )
+
+    return SpawnBaseResolution(
+        base_ref=base_ref,
+        base_sha=base_sha,
+        default_branch=eff_branch,
+        remote=remote,
+        source=source,
+        fetch_attempted=fetch_attempted,
+        fetch_ok=fetch_ok,
+        fetch_error=fetch_error,
+        fallback_used=True,
+        primary_branch=primary_branch,
+        primary_behind_count=behind_count,
+        primary_ahead_count=ahead_count,
+        primary_dirty=primary_dirty,
+        warning=warning,
+    )
+
+
+@contextlib.contextmanager
+def ephemeral_origin_worktree(
+    repo_root: str | Path,
+    *,
+    default_branch: str | None = None,
+    remote: str = "origin",
+    fetch_timeout: float = 15.0,
+    prefix: str = "factory-read-",
+) -> Iterator[tuple[Path, SpawnBaseResolution | None]]:
+    """Yield a detached read-only worktree at origin/<default>, degrading gracefully when offline or non-git."""
+    raw = Path(repo_root).expanduser()
+    if not raw.is_dir() or not _is_git_repo(raw):
+        yield (raw, None)
+        return
+    resolved = raw.resolve()
+    eff_branch = (default_branch or "").strip() or _detect_default_branch(resolved, remote=remote)
+    res = resolve_origin_base(resolved, eff_branch, remote=remote, fetch_timeout=fetch_timeout)
+    if res.source != "origin_fresh" or not res.base_sha:
+        yield (resolved, res)
+        return
+
+    tmp_dir: Path | None = None
+    wt_path: Path | None = None
+    wt_added = False
+    try:
+        tmp_dir = Path(tempfile.mkdtemp(prefix=prefix))
+        wt_path = tmp_dir / "wt"
+        proc = _run_git(
+            resolved,
+            "worktree",
+            "add",
+            "--detach",
+            str(wt_path),
+            res.base_sha,
+            timeout=20.0,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[0][:200]
+            fallback_res = replace(
+                res,
+                source="primary_fallback",
+                fallback_used=True,
+                warning=f"Failed to create ephemeral read worktree ({err}); using primary checkout",
+            )
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            tmp_dir = None
+            wt_path = None
+            yield (resolved, fallback_res)
+            return
+        wt_added = True
+        yield (wt_path, res)
+    finally:
+        if wt_added and wt_path is not None:
+            try:
+                _run_git(resolved, "worktree", "remove", "--force", str(wt_path), timeout=15.0)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        if wt_added and wt_path is not None and wt_path.exists():
+            try:
+                _run_git(resolved, "worktree", "prune", timeout=10.0)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+
+def _resolve_repo_hint(entry: str | Path, home: Path) -> Path:
+    raw = str(entry or "").strip()
+    if "/" in raw or raw.startswith("~") or raw.startswith("."):
+        return Path(raw).expanduser()
+    if raw in ("dotfiles", "ansible"):
+        return home / raw
+    return home / "code" / raw
+
+
+def discover_freshness_repos(
+    *,
+    home: Path | None = None,
+    wiki_dir: str | Path | None = None,
+    extra_repos: Sequence[str | Path] = (),
+) -> list[tuple[str, Path]]:
+    """Discover ~/dotfiles, ~/ansible, ~/code/* git repos, and wiki without mutating any checkout."""
+    base_home = (home or Path.home()).expanduser()
+    out: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+
+    def _add(name: str, path: Path) -> None:
+        if not path.is_dir():
+            return
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved in seen:
+            return
+        if not _is_git_repo(resolved):
+            return
+        seen.add(resolved)
+        out.append((name, resolved))
+
+    _add("dotfiles", base_home / "dotfiles")
+    _add("ansible", base_home / "ansible")
+
+    code_dir = base_home / "code"
+    if code_dir.is_dir():
+        try:
+            children = sorted(code_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            children = []
+        for child in children:
+            if child.is_dir() and not child.name.startswith("."):
+                _add(child.name, child)
+
+    resolved_wiki: Path | None = None
+    if wiki_dir is not None:
+        resolved_wiki = Path(wiki_dir).expanduser()
+    elif home is not None:
+        resolved_wiki = base_home / "vault" / "linroot-wiki-code"
+    else:
+        try:
+            from .wiki_hub import resolve_wiki_dir
+
+            resolved_wiki = resolve_wiki_dir()
+        except Exception:
+            resolved_wiki = base_home / "vault" / "linroot-wiki-code"
+    if resolved_wiki is not None:
+        _add("wiki", resolved_wiki)
+
+    for extra in extra_repos:
+        cand = _resolve_repo_hint(extra, base_home)
+        _add(cand.name or str(extra), cand)
+
+    return out
+
+
+def probe_local_repo_freshness(
+    *,
+    repos: Sequence[str | Path | tuple[str, Path]] | None = None,
+    extra_repos: Sequence[str | Path] = (),
+    wiki_dir: str | Path | None = None,
+    fetch: bool = False,
+    fetch_timeout: float = 15.0,
+    home: Path | None = None,
+    max_workers: int = 4,
+) -> list[RepoFreshness]:
+    """Probe freshness for discovered or explicit local repositories."""
+    base_home = (home or Path.home()).expanduser()
+    targets: list[tuple[str, Path]] = []
+    if repos is not None:
+        seen: set[Path] = set()
+        for entry in repos:
+            if isinstance(entry, tuple) and len(entry) == 2:
+                name, p_raw = str(entry[0]), Path(entry[1]).expanduser()
+            else:
+                p_raw = _resolve_repo_hint(entry, base_home)
+                name = p_raw.name or str(entry)
+            try:
+                resolved = p_raw.resolve()
+            except OSError:
+                resolved = p_raw
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            targets.append((name, resolved))
+    else:
+        targets = discover_freshness_repos(home=home, wiki_dir=wiki_dir, extra_repos=extra_repos)
+
+    if not targets:
+        return []
+
+    if fetch and len(targets) > 1:
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(targets)))) as pool:
+            futs = [
+                pool.submit(
+                    probe_repo_freshness,
+                    path,
+                    fetch=True,
+                    fetch_timeout=fetch_timeout,
+                    repo_name=name,
+                )
+                for name, path in targets
+            ]
+            return [fut.result() for fut in futs]
+
+    return [
+        probe_repo_freshness(
+            path,
+            fetch=fetch,
+            fetch_timeout=fetch_timeout,
+            repo_name=name,
+        )
+        for name, path in targets
+    ]
+
+
+def summarize_repo_freshness(entries: Sequence[RepoFreshness]) -> dict[str, Any]:
+    """Summarize repo freshness entries into a compact JSON-serializable report."""
+    dotfiles_entry: RepoFreshness | None = None
+    wiki_entry: RepoFreshness | None = None
+    for entry in entries:
+        leaf = Path(entry.repo_path).name
+        if dotfiles_entry is None and (entry.repo_name == "dotfiles" or leaf == "dotfiles"):
+            dotfiles_entry = entry
+        if wiki_entry is None and (entry.repo_name == "wiki" or leaf == "linroot-wiki-code"):
+            wiki_entry = entry
+
+    stale = sorted(
+        [e for e in entries if e.is_behind],
+        key=lambda e: (-(e.behind_count or 0), e.repo_name),
+    )
+    dirty = sorted([e for e in entries if e.dirty], key=lambda e: e.repo_name)
+    offline = sorted([e for e in entries if e.is_offline], key=lambda e: e.repo_name)
+
+    return {
+        "total": len(entries),
+        "fresh_count": sum(1 for e in entries if e.status == "fresh"),
+        "behind_count": len(stale),
+        "dirty_count": len(dirty),
+        "offline_count": len(offline),
+        "no_remote_count": sum(1 for e in entries if e.status == "no_remote"),
+        "dotfiles": dotfiles_entry.to_dict() if dotfiles_entry is not None else None,
+        "wiki": wiki_entry.to_dict() if wiki_entry is not None else None,
+        "stale_repos": [
+            {
+                "repo_name": e.repo_name,
+                "repo_path": e.repo_path,
+                "default_branch": e.default_branch,
+                "behind_count": e.behind_count,
+                "ahead_count": e.ahead_count,
+                "dirty": e.dirty,
+                "status": e.status,
+            }
+            for e in stale
+        ],
+        "dirty_repos": [e.repo_name for e in dirty],
+        "offline_repos": [
+            {
+                "repo_name": e.repo_name,
+                "repo_path": e.repo_path,
+                "fetch_error": e.fetch_error,
+                "behind_count": e.behind_count,
+            }
+            for e in offline
+        ],
+        "repos": [e.to_dict() for e in entries],
+    }

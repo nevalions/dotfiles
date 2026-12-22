@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 
 from .beads import discover_local_bead_repos
+from .git_freshness import RepoFreshness, probe_local_repo_freshness, probe_repo_freshness
 from .herdr_backends import _probe_hc
 from .repo_policy import RepoPolicy, effective_delivery_mode, resolve_repo_policy
 
@@ -114,6 +115,7 @@ class RepoCapability:
     remote_url: str = ""
     remote_host: str = ""
     missing_tools: tuple[str, ...] = ()
+    freshness: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -956,6 +958,9 @@ def check_repo_capability(
     policy_resolver: Callable[[str | Path], RepoPolicy] | None = None,
     git_auth_fn: Callable[[Path, str, bool], tuple[bool, str]] | None = None,
     require_beads: bool = True,
+    probe_freshness: bool = True,
+    fetch_freshness: bool = False,
+    freshness_fn: Callable[[Path, str], RepoFreshness] | None = None,
 ) -> RepoCapability:
     """Check whether `host_caps` can execute and deliver Factory lanes for `repo_path`."""
     raw_path = Path(repo_path).expanduser()
@@ -1050,6 +1055,23 @@ def check_repo_capability(
     ):
         reasons.append("missing_semgrep_pysocks")
 
+    freshness_dict: dict[str, Any] | None = None
+    if probe_freshness:
+        try:
+            rf = (
+                freshness_fn(resolved, policy.default_branch)
+                if freshness_fn is not None
+                else probe_repo_freshness(
+                    resolved,
+                    default_branch=policy.default_branch,
+                    fetch=fetch_freshness,
+                    repo_name=repo_name,
+                )
+            )
+            freshness_dict = rf.to_dict() if hasattr(rf, "to_dict") else dict(rf)
+        except Exception:
+            freshness_dict = None
+
     deduped_reasons = tuple(dict.fromkeys(reasons))
     return RepoCapability(
         repo_name=repo_name,
@@ -1062,6 +1084,7 @@ def check_repo_capability(
         remote_url=remote_url,
         remote_host=remote_host,
         missing_tools=tuple(missing_tools),
+        freshness=freshness_dict,
     )
 
 
@@ -1083,6 +1106,9 @@ def evaluate_local_repo_capabilities(
     repo_requirements: Mapping[str, Mapping[str, Any]] | None = None,
     policy_resolver: Callable[[str | Path], RepoPolicy] | None = None,
     git_auth_fn: Callable[[Path, str, bool], tuple[bool, str]] | None = None,
+    probe_freshness: bool = True,
+    fetch_freshness: bool = False,
+    freshness_fn: Callable[[Path, str], RepoFreshness] | None = None,
 ) -> list[RepoCapability]:
     """Evaluate capability for all discovered (or explicitly listed) local repositories."""
     if repos is not None:
@@ -1107,14 +1133,69 @@ def evaluate_local_repo_capabilities(
             repo_requirements=repo_requirements,
             policy_resolver=policy_resolver,
             git_auth_fn=git_auth_fn,
+            probe_freshness=probe_freshness,
+            fetch_freshness=fetch_freshness,
+            freshness_fn=freshness_fn,
         )
         for repo_path in targets
     ]
 
 
+def evaluate_local_freshness(
+    *,
+    repos: Sequence[str | Path | tuple[str, Path]] | None = None,
+    extra_repos: Sequence[str | Path] = (),
+    wiki_dir: str | Path | None = None,
+    fetch: bool = False,
+    home: Path | None = None,
+) -> list[RepoFreshness]:
+    """Probe read-only git freshness for ~/dotfiles, ~/ansible, ~/code/*, and wiki."""
+    return probe_local_repo_freshness(
+        repos=repos,
+        extra_repos=extra_repos,
+        wiki_dir=wiki_dir,
+        fetch=fetch,
+        home=home,
+    )
+
+
+def _format_freshness_dict_label(raw: Mapping[str, Any] | None) -> str:
+    if not isinstance(raw, Mapping):
+        return "-"
+    status = str(raw.get("status") or "")
+    behind = raw.get("behind_count")
+    ahead = raw.get("ahead_count")
+    dirty = bool(raw.get("dirty"))
+    parts: list[str] = []
+    if status == "offline":
+        if isinstance(behind, int) and behind > 0:
+            parts.append(f"offline(behind {behind})")
+        else:
+            parts.append("offline")
+    elif status == "no_remote":
+        parts.append("no-remote")
+    elif status == "error":
+        parts.append("error")
+    elif isinstance(behind, int) and behind > 0:
+        parts.append(f"behind {behind}")
+        if isinstance(ahead, int) and ahead > 0:
+            parts.append(f"ahead {ahead}")
+    elif isinstance(ahead, int) and ahead > 0:
+        parts.append(f"ahead {ahead}")
+    elif status:
+        parts.append(status)
+    else:
+        parts.append("-")
+    if dirty:
+        parts.append("dirty")
+    return ", ".join(parts)
+
+
 def format_capabilities_text(
     host_caps: HostCapabilities,
     repo_caps: Sequence[RepoCapability],
+    *,
+    freshness: Sequence[RepoFreshness] | None = None,
 ) -> str:
     """Render a compact human-readable report for `factory-ctl fleet capabilities`."""
     status = "READY" if host_caps.capable else f"BLOCKED ({', '.join(host_caps.reasons)})"
@@ -1134,8 +1215,8 @@ def format_capabilities_text(
         f"Tools present: {', '.join(present_tools) or 'none'}",
         f"Tools missing: {', '.join(missing_tools) or 'none'}",
         "",
-        f"{'REPO':<22} {'READY':<8} {'STYLE':<20} {'BEADS':<6} DETAIL",
-        "-" * 88,
+        f"{'REPO':<22} {'READY':<8} {'STYLE':<20} {'BEADS':<6} {'FRESHNESS':<24} DETAIL",
+        "-" * 114,
     ]
     if not repo_caps:
         lines.append("(no local repositories found)")
@@ -1143,8 +1224,50 @@ def format_capabilities_text(
         for rc in repo_caps:
             ready = "yes" if rc.capable else "no"
             beads_s = "yes" if rc.has_beads else "no"
+            fresh_s = _format_freshness_dict_label(rc.freshness)
             detail = "ok" if rc.capable else ", ".join(rc.reasons)
             lines.append(
-                f"{rc.repo_name[:22]:<22} {ready:<8} {(rc.delivery_style or '-')[:20]:<20} {beads_s:<6} {detail}"
+                f"{rc.repo_name[:22]:<22} {ready:<8} {(rc.delivery_style or '-')[:20]:<20} {beads_s:<6} {fresh_s[:24]:<24} {detail}"
             )
+    if freshness:
+        dotfiles_entry = next(
+            (e for e in freshness if e.repo_name == "dotfiles" or Path(e.repo_path).name == "dotfiles"),
+            None,
+        )
+        wiki_entry = next(
+            (e for e in freshness if e.repo_name == "wiki" or Path(e.repo_path).name == "linroot-wiki-code"),
+            None,
+        )
+        stale_other = sorted(
+            [
+                e
+                for e in freshness
+                if e is not dotfiles_entry
+                and e is not wiki_entry
+                and (e.needs_attention or e.dirty)
+            ],
+            key=lambda e: (0 if e.is_behind else 1, -(e.behind_count or 0), e.repo_name),
+        )
+        behind_total = sum(1 for e in freshness if e.is_behind)
+        dirty_total = sum(1 for e in freshness if e.dirty)
+        offline_total = sum(1 for e in freshness if e.is_offline)
+        lines.extend(
+            [
+                "",
+                f"Git Freshness (~/dotfiles, ~/code/*, wiki): {len(freshness)} repos | behind={behind_total}, dirty={dirty_total}, offline={offline_total}",
+            ]
+        )
+        if dotfiles_entry is not None:
+            lines.append(f"  dotfiles: {dotfiles_entry.summary_label()} ({dotfiles_entry.default_branch})")
+            if dotfiles_entry.is_behind or dotfiles_entry.is_offline:
+                lines.append(
+                    "    note: no automatic self-update; run git pull + stow (or factory-ctl fleet sync-dotfiles) explicitly"
+                )
+        if wiki_entry is not None:
+            lines.append(f"  wiki:     {wiki_entry.summary_label()} ({wiki_entry.default_branch})")
+        if stale_other:
+            other_summary = ", ".join(f"{e.repo_name}={e.summary_label()}" for e in stale_other)
+            lines.append(f"  repos:    {other_summary}")
+        else:
+            lines.append("  repos:    all clean & fresh")
     return "\n".join(lines)

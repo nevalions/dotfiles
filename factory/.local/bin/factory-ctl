@@ -90,10 +90,12 @@ from lib.beads import (  # noqa: E402
     render_beads_board,
 )
 from lib.capabilities import (  # noqa: E402
+    evaluate_local_freshness,
     evaluate_local_repo_capabilities,
     format_capabilities_text,
     probe_host_capabilities,
 )
+from lib.git_freshness import RepoFreshness, probe_repo_freshness, summarize_repo_freshness  # noqa: E402
 from lib.controller import (  # noqa: E402
     DEFAULT_MAX_LANES,
     FactoryController,
@@ -1699,6 +1701,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         config_fn=_config_summary,
         wiki_queue_fn=ro_ledger.wiki_queue_summary,
         wiki_hub_fn=None if fast_core_only else (lambda: inspect_wiki_hub(load_wiki_config())),
+        git_freshness_fn=None if fast_core_only else (lambda: summarize_repo_freshness(evaluate_local_freshness(fetch=False))),
         parse_since_fn=parse_since,
         max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
         is_master=fleet_cfg.is_master() and not local_only,
@@ -3489,11 +3492,42 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         )
         explicit_repos = list(args.repo) if getattr(args, "repo", None) else None
         extra_allow = pcfg.master_allow_repos or pcfg.allow_repos
+        fetch_fresh = bool(getattr(args, "fetch", False))
+        freshness_entries = evaluate_local_freshness(
+            repos=explicit_repos,
+            extra_repos=() if explicit_repos is not None else extra_allow,
+            fetch=fetch_fresh,
+        )
+        freshness_by_path: dict[Path, RepoFreshness] = {}
+        for entry in freshness_entries:
+            try:
+                freshness_by_path[Path(entry.repo_path).resolve()] = entry
+            except OSError:
+                freshness_by_path[Path(entry.repo_path)] = entry
+
+        def _lookup_freshness(repo_path: Path, default_branch: str) -> RepoFreshness:
+            try:
+                key = repo_path.resolve()
+            except OSError:
+                key = repo_path
+            hit = freshness_by_path.get(key)
+            if hit is not None:
+                return hit
+            return probe_repo_freshness(
+                repo_path,
+                default_branch=default_branch,
+                fetch=fetch_fresh,
+                repo_name=repo_path.name,
+            )
+
         repo_caps = evaluate_local_repo_capabilities(
             host_caps,
             repos=explicit_repos,
             extra_repos=() if explicit_repos is not None else extra_allow,
+            fetch_freshness=fetch_fresh,
+            freshness_fn=_lookup_freshness,
         )
+        freshness_summary = summarize_repo_freshness(freshness_entries)
         if args.json:
             print(
                 json.dumps(
@@ -3501,12 +3535,14 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                         "fleet_role": cfg.role,
                         "host": host_caps.to_dict(),
                         "repos": [rc.to_dict() for rc in repo_caps],
+                        "freshness": [e.to_dict() for e in freshness_entries],
+                        "freshness_summary": freshness_summary,
                     },
                     indent=2,
                 )
             )
         else:
-            print(format_capabilities_text(host_caps, repo_caps))
+            print(format_capabilities_text(host_caps, repo_caps, freshness=freshness_entries))
         return 0
 
     raise RuntimeError(f"Unknown fleet subcommand: {action}")
@@ -6663,6 +6699,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fl_cap = fl_sub.add_parser("capabilities", help="Probe local host and per-repo Factory execution capabilities")
     p_fl_cap.add_argument("--repo", action="append", default=None, help="Explicit repo path to check (repeatable)")
+    p_fl_cap.add_argument("--fetch", action="store_true", help="Fetch origin/<default> (read-only against working trees) before reporting freshness")
     p_fl_cap.add_argument("--min-free-ram", type=float, default=None, help="Override minimum free RAM GiB threshold")
     p_fl_cap.add_argument("--min-free-disk", type=float, default=None, help="Override minimum free disk GiB threshold")
     p_fl_cap.add_argument("--json", action="store_true")

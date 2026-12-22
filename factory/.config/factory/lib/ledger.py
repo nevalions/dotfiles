@@ -3224,14 +3224,14 @@ class FactoryLedger:
         eff_machine = (machine or "").strip()
         eff_dedupe = (dedupe_key or "").strip()
         with self._connect() as conn:
-            if source == "wiki_queue_failed" and eff_dedupe:
+            if source in ("wiki_queue_failed", "git_freshness_fallback") and eff_dedupe:
                 existing = conn.execute(
                     "SELECT * FROM alerts WHERE status = 'open' AND dedupe_key = ? ORDER BY created_at ASC, alert_id ASC LIMIT 1",
                     (eff_dedupe,),
                 ).fetchone()
-            elif lane_id is not None and source != "wiki_queue_failed":
+            elif lane_id is not None and source not in ("wiki_queue_failed", "git_freshness_fallback"):
                 existing = conn.execute(
-                    "SELECT * FROM alerts WHERE status = 'open' AND lane_id = ? AND source != 'wiki_queue_failed' ORDER BY created_at ASC, alert_id ASC LIMIT 1",
+                    "SELECT * FROM alerts WHERE status = 'open' AND lane_id = ? AND source NOT IN ('wiki_queue_failed', 'git_freshness_fallback') ORDER BY created_at ASC, alert_id ASC LIMIT 1",
                     (lane_id,),
                 ).fetchone()
             elif eff_dedupe:
