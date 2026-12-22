@@ -1231,7 +1231,7 @@ def _make_hq_tui_hooks(
         full_argv = ["spawn", *[str(a) for a in sub_argv]]
         target_machine = str(machine or "").strip()
         if target_machine:
-            payload = run_remote_factory_json(target_machine, full_argv, timeout_s=90.0)
+            payload = run_remote_factory_json(target_machine, full_argv, timeout_s=150.0)
         else:
             local_argv: list[str] = []
             if getattr(args, "db", None):
@@ -7357,13 +7357,14 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         sub_argv = _strip_leading_global_flags(forwarded_argv)
         is_flash_bump = bool(sub_argv) and sub_argv[0] == "flash-bump"
+        is_long_remote_op = bool(sub_argv) and sub_argv[0] in ("flash-bump", "spawn", "resume", "up")
         need_capture = is_flash_bump or (
             len(sub_argv) >= 2
             and sub_argv[0] == "kube-watch"
             and sub_argv[1] == "verify"
             and "--auto-close" in forwarded_argv
         )
-        remote_timeout = 150.0 if is_flash_bump else 60.0
+        remote_timeout = 150.0 if is_long_remote_op else 60.0
         proc = run_remote_factory_ctl(
             remote_machine,
             forwarded_argv,

@@ -16544,6 +16544,288 @@ class TestStartupBlockedRecovery(unittest.TestCase):
                 self.assertEqual(deduped.pipeline_meta.get("startup_model_error_retries"), 1)
                 self.assertEqual(len([c for c in herdr.calls if c[0] == "agent_prompt"]), 1)
 
+    def test_startup_recovery_rotates_pane_on_permanent_model_failure_and_neon_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-model-bootstrap-restart-") as td:
+            base = Path(td)
+            repo = base / "kube-lvl47"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=False)
+            pane_states: dict[str, dict[str, Any]] = {}
+
+            def fake_start(name: str, kind: str, pane_id: str, args: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+                if name.startswith("build-") and pane_id == "p-build-1":
+                    pane_states[pane_id] = {
+                        "ready": False,
+                        "experiments_refreshed": False,
+                        "model_propagated": False,
+                        "propagated_model_label": None,
+                        "model_mismatch": False,
+                        "auto_mode": "missing",
+                        "ccpa_fallback": False,
+                        "model_resolution_errors": 3,
+                        "model_flag_failed": 2,
+                        "experiments_failed": True,
+                        "model_permanently_failed": True,
+                        "network_timeouts": 80,
+                        "log_readable": True,
+                    }
+                    raise HerdrError(
+                        f"agent_not_ready: {name} agy bootstrap incomplete (model flag permanently failed)"
+                    )
+                pane_states[pane_id] = {
+                    "ready": True,
+                    "experiments_refreshed": True,
+                    "model_propagated": True,
+                    "propagated_model_label": "Gemini Helium (High)",
+                    "model_mismatch": False,
+                    "auto_mode": "active",
+                    "ccpa_fallback": False,
+                    "model_resolution_errors": 1,
+                    "model_flag_failed": 0,
+                    "experiments_failed": False,
+                    "model_permanently_failed": False,
+                    "network_timeouts": 0,
+                    "log_readable": True,
+                }
+                return {"ok": True}
+
+            def fake_status(pane_id: str, *, require_model: bool = True, expected_model: str | None = None) -> dict[str, Any]:
+                return dict(pane_states[pane_id])
+
+            split_counter = {"n": 0}
+
+            def fake_split(*args: Any, **kwargs: Any) -> dict[str, str]:
+                split_counter["n"] += 1
+                return {"pane_id": f"p-build-{split_counter['n']}"}
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "FACTORY_AGY_MODEL_FAILURE_GRACE_SECONDS": "0",
+                        "FACTORY_STARTUP_BOOTSTRAP_RESTART_COOLDOWN_SECONDS": "0",
+                        "FACTORY_STARTUP_BOOTSTRAP_MAX_RESTARTS": "2",
+                    },
+                ),
+                mock.patch.object(ctl, "_herdr_ready_for_worktree", return_value=True),
+                mock.patch.object(herdr, "is_inside_herdr", return_value=True),
+                mock.patch.object(
+                    herdr,
+                    "worktree_open",
+                    return_value={"workspace": {"workspace_id": "w-mf"}, "root_pane": {"pane_id": "p-brain"}},
+                ),
+                mock.patch.object(herdr, "agent_list", return_value=[]),
+                mock.patch.object(herdr, "pane_list", return_value=[]),
+                mock.patch.object(herdr, "pane_split", side_effect=fake_split),
+                mock.patch.object(herdr, "pane_close", return_value={"ok": True}),
+                mock.patch.object(herdr, "agent_start", side_effect=fake_start),
+                mock.patch.object(herdr, "is_agy_bootstrap_ready", create=True, side_effect=lambda p, **k: fake_status(p)["ready"]),
+                mock.patch.object(herdr, "agy_bootstrap_status", create=True, side_effect=fake_status),
+                mock.patch.object(ctl, "_pane_agent_status", return_value="idle"),
+                mock.patch.object(ctl, "ensure_watch_running_best_effort", return_value=None),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                lane = ctl.spawn(repo, "kube-tdggc", title="Fix pyyaml bump", lanes_opt="2", worktree_base_dir=wt_dir)
+                self.assertEqual(lane.build_pane, "p-build-1")
+                self.assertTrue(lane.pipeline_meta.get("startup_bootstrap_pending"))
+
+                restarted = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"})
+                self.assertEqual(restarted.build_pane, "p-build-2")
+                self.assertEqual(restarted.pipeline_meta.get("startup_bootstrap_restarts"), 1)
+                self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="startup_bootstrap_restart")), 1)
+
+                # Now p-build-2 is healthy on Helium; next tick sends intake cleanly.
+                recovered = ctl.process_lane(restarted, agent_statuses={restarted.brain_pane: "idle", restarted.build_pane: "idle"})
+                self.assertFalse(recovered.pipeline_meta.get("startup_bootstrap_pending"))
+                intake_prompts = [c for c in herdr.calls if c[0] == "agent_prompt" and "task.json intake" in c[1][1]]
+                self.assertEqual(len(intake_prompts), 1)
+
+    def test_preprompt_and_resume_rotate_unhydrated_or_neon_build_pane(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-preprompt-rotate-") as td:
+            base = Path(td)
+            repo = base / "kube-lvl47"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=True)
+            lane = ctl.spawn(repo, "kube-tdggc", title="Fix pyyaml bump", lanes_opt="2", worktree_base_dir=wt_dir)
+            herdr.calls.clear()
+            ctl.dry_run = False
+
+            brain_exp = ctl._expected_pane_model(lane, "brain")
+            brain_label = "Gemini Neon (High)" if "neon" in brain_exp else "Gemini Helium (High)"
+            pane_states: dict[str, dict[str, Any]] = {
+                lane.brain_pane: {
+                    "ready": True,
+                    "experiments_refreshed": True,
+                    "model_propagated": True,
+                    "propagated_model_label": brain_label,
+                    "model_mismatch": False,
+                    "auto_mode": "active",
+                    "log_readable": True,
+                },
+                lane.build_pane: {
+                    "ready": False,
+                    "experiments_refreshed": True,
+                    "model_propagated": True,
+                    "propagated_model_label": "Gemini Neon (High)",
+                    "model_mismatch": True,
+                    "auto_mode": "active",
+                    "log_readable": True,
+                },
+            }
+            split_seq = {"n": 0}
+
+            def fake_split(*args: Any, **kwargs: Any) -> dict[str, str]:
+                split_seq["n"] += 1
+                new_id = f"p-build-rot-{split_seq['n']}"
+                pane_states[new_id] = {
+                    "ready": True,
+                    "experiments_refreshed": True,
+                    "model_propagated": True,
+                    "propagated_model_label": "Gemini Helium (High)",
+                    "model_mismatch": False,
+                    "auto_mode": "active",
+                    "log_readable": True,
+                }
+                return {"pane_id": new_id}
+
+            fdir = factory_dir(lane.worktree_path)
+            (fdir / "plan.md").write_text("# Plan\nUpdate pyyaml.\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(herdr, "is_inside_herdr", return_value=True),
+                mock.patch.object(herdr, "pane_split", side_effect=fake_split),
+                mock.patch.object(herdr, "pane_close", return_value={"ok": True}),
+                mock.patch.object(herdr, "agent_start", return_value={"ok": True}),
+                mock.patch.object(ctl, "_wait_for_pane_ready", return_value="idle"),
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    side_effect=lambda p, **k: dict(pane_states[p]),
+                ),
+                mock.patch.object(
+                    herdr,
+                    "is_agy_bootstrap_ready",
+                    create=True,
+                    side_effect=lambda p, **k: bool(pane_states[p]["ready"]),
+                ),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                impl_lane = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "done", lane.build_pane: "idle"})
+                self.assertEqual(impl_lane.stage, "implement")
+                self.assertEqual(impl_lane.build_pane, "p-build-rot-1")
+                self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="pane_bootstrap_preprompt_rotate")), 1)
+                prompts = [c for c in herdr.calls if c[0] == "agent_prompt"]
+                self.assertEqual(len(prompts), 1)
+                self.assertIn("plan.md implement", prompts[0][1][1])
+
+                # Also verify resume() rotates an unhealthy live pane before nudging.
+                pane_states["p-build-rot-1"] = {
+                    "ready": False,
+                    "experiments_refreshed": False,
+                    "model_propagated": False,
+                    "model_permanently_failed": True,
+                    "model_flag_failed": 2,
+                    "auto_mode": "missing",
+                    "log_readable": True,
+                }
+                with (
+                    mock.patch.object(
+                        herdr,
+                        "agent_list",
+                        return_value=[
+                            {"name": f"brain-{lane.lane_id}", "pane_id": impl_lane.brain_pane},
+                            {"name": f"build-{lane.lane_id}", "pane_id": impl_lane.build_pane},
+                        ],
+                    ),
+                    mock.patch.object(ctl, "ensure_watch_running_best_effort", return_value=None),
+                ):
+                    resumed = ctl.resume(lane.lane_id)
+                self.assertEqual(resumed["action"], "resumed_lane")
+                self.assertEqual(resumed["lane"]["build_pane"], "p-build-rot-2")
+                self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="resume_unhealthy_pane_rotated")), 1)
+
+    def test_stage_implement_recovers_plan_model_not_specified_by_rotating_build_pane(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-stage-model-err-") as td:
+            base = Path(td)
+            repo = base / "kube-lvl47"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=True)
+            lane = ctl.spawn(repo, "kube-tdggc", title="Fix pyyaml bump", lanes_opt="2", worktree_base_dir=wt_dir)
+            fdir = factory_dir(lane.worktree_path)
+            (fdir / "plan.md").write_text("# Plan\nUpdate pyyaml.\n", encoding="utf-8")
+            lane = ledger.update_lane(lane.lane_id, stage="implement", status="RUN")
+            herdr.calls.clear()
+            ctl.dry_run = False
+
+            screen_err = (
+                "⚠ failed to construct executor: plan model not specified; you must specify a valid model\n"
+                "Error ID: f1a06e9a-5f76-41bb-8520-3b51f30a2458-1\n"
+            )
+            pane_ready = {lane.build_pane: False, "p-build-fresh": True}
+
+            with (
+                mock.patch.object(herdr, "is_inside_herdr", return_value=True),
+                mock.patch.object(herdr, "agent_read", return_value=screen_err),
+                mock.patch.object(herdr, "pane_split", return_value={"pane_id": "p-build-fresh"}),
+                mock.patch.object(herdr, "pane_close", return_value={"ok": True}),
+                mock.patch.object(herdr, "agent_start", return_value={"ok": True}),
+                mock.patch.object(ctl, "_wait_for_pane_ready", return_value="idle"),
+                mock.patch.object(herdr, "is_agy_bootstrap_ready", create=True, side_effect=lambda p, **k: pane_ready.get(p, True)),
+                mock.patch.object(
+                    herdr,
+                    "agy_bootstrap_status",
+                    create=True,
+                    side_effect=lambda p, **k: {"ready": pane_ready.get(p, True), "log_readable": True},
+                ),
+                mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+            ):
+                recovered = ctl.process_lane(lane, agent_statuses={lane.brain_pane: "done", lane.build_pane: "error"})
+            self.assertEqual(recovered.status, "RUN")
+            self.assertEqual(recovered.build_pane, "p-build-fresh")
+            self.assertEqual(recovered.pipeline_meta.get("stage_model_error_retries"), 1)
+            self.assertEqual(len(ledger.list_events(lane_id=lane.lane_id, kind="stage_model_error_recovered")), 1)
+            prompts = [c for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertEqual(len(prompts), 1)
+            self.assertIn("plan.md implement", prompts[0][1][1])
+
+    def test_spawn_rolls_back_worktree_and_workspace_on_abort(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-spawn-rollback-") as td:
+            base = Path(td)
+            repo = base / "kube-lvl47"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base, dry_run=False)
+            closed_workspaces: list[str] = []
+
+            def fake_wt_create(*, cwd: str, branch: str, base: str, label: str, path: str, focus: bool) -> dict[str, Any]:
+                subprocess.run(["git", "worktree", "add", path, "-b", branch, base], cwd=cwd, check=True, capture_output=True)
+                return {"workspace": {"workspace_id": "ws-abort-1"}, "root_pane": {"pane_id": "p-root-1"}}
+
+            with (
+                mock.patch.object(ctl, "_herdr_ready_for_worktree", return_value=True),
+                mock.patch.object(herdr, "worktree_create", side_effect=fake_wt_create),
+                mock.patch.object(herdr, "workspace_close", side_effect=lambda ws: closed_workspaces.append(ws)),
+                mock.patch.object(ctl, "_start_lane_panes", side_effect=SystemExit(143)),
+            ):
+                with self.assertRaises(SystemExit):
+                    ctl.spawn(repo, "kube-abort", title="Simulated SIGTERM", lanes_opt="2", worktree_base_dir=wt_dir)
+
+            self.assertEqual(closed_workspaces, ["ws-abort-1"])
+            self.assertFalse((wt_dir / "kube-lvl47-kube-abort").exists())
+            self.assertIsNone(ledger.get_lane("kube-lvl47-kube-abort"))
+            branches = subprocess.run(
+                ["git", "branch", "--list", "factory/kube-abort"],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(branches, "")
+
 
 if __name__ == "__main__":
     unittest.main()

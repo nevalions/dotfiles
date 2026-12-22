@@ -2230,6 +2230,120 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
 
         self.assertEqual(killed, [(2000, herdr_backends.signal.SIGTERM)])
 
+    def test_agy_model_matches_label_and_extract_args(self) -> None:
+        self.assertTrue(herdr_backends.agy_model_matches_label("gemini-helium-high", "Gemini Helium (High)"))
+        self.assertTrue(herdr_backends.agy_model_matches_label("gemini-helium-xhigh", "Gemini Helium (XHigh)"))
+        self.assertFalse(herdr_backends.agy_model_matches_label("gemini-helium-high", "Gemini Neon (High)"))
+        self.assertFalse(herdr_backends.agy_model_matches_label("gemini-helium-high", "Gemini Helium (XHigh)"))
+        self.assertTrue(herdr_backends.agy_model_matches_label("gemini-4-neon-high", "Gemini Neon (High)"))
+        self.assertTrue(herdr_backends.agy_model_matches_label("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"))
+        self.assertTrue(herdr_backends.agy_model_matches_label("gemini-pro-orchestrator", "Orchestrator (Carbon)"))
+        self.assertFalse(herdr_backends.agy_model_matches_label("gemini-pro-orchestrator", "Orchestrator (Neon)"))
+        self.assertTrue(herdr_backends.agy_model_matches_label("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"))
+        self.assertTrue(herdr_backends.agy_model_matches_label("claude-opus-5-5-high", "Claude Opus 5.5 (High)"))
+        self.assertFalse(herdr_backends.agy_model_matches_label("gemini-3-pro", "Gemini Neon (High)"))
+        self.assertEqual(
+            herdr_backends._extract_model_from_agy_args(["--mode", "auto", "--model", "gemini-helium-high"]),
+            "gemini-helium-high",
+        )
+        self.assertEqual(
+            herdr_backends._extract_model_from_agy_args(["--model=gemini-helium-xhigh", "--sandbox"]),
+            "gemini-helium-xhigh",
+        )
+        self.assertIsNone(herdr_backends._extract_model_from_agy_args(["--mode", "auto"]))
+
+    def test_agy_bootstrap_detects_model_mismatch_and_permanent_flag_failure(self) -> None:
+        backend = herdr_backends.HerdrAppBackend()
+        raw_idle = {
+            "address": "t4",
+            "pid": 1000,
+            "foreground": {"name": "agy", "pid": os.getpid(), "argv": ["agy", "--model", "gemini-helium-high"]},
+            "status": {"app": "antigravity", "state": "idle"},
+            "state": "live",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "cli-20261222_101547.log"
+
+            # 1) Wrong model propagated (Neon instead of Helium)
+            log_path.write_text(
+                "I1222 10:15:47.701 1 overrides.go:92] --mode: overriding agent mode to auto\n"
+                'I1222 10:15:49.000 400 model_config_manager.go:504] Propagating selected model override to backend: label="Gemini Neon (High)"\n'
+                "I1222 10:15:49.500 260 experiment_manager.go:118] Experiments refreshed after login\n"
+                "I1222 10:15:49.600 260 admin_controls_manager.go:156] SetCycleMode called: auto\n",
+                encoding="utf-8",
+            )
+            mismatch_clock = iter([0.0, 0.0, 0.0, 0.5, 1.0, 1.5])
+            with (
+                mock.patch.object(backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+                mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(mismatch_clock, 2.0)),
+                mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+            ):
+                st = backend.agy_bootstrap_status("t4", require_model=True, expected_model="gemini-helium-high")
+                self.assertFalse(st["ready"])
+                self.assertTrue(st["model_mismatch"])
+                self.assertEqual(st["propagated_model_label"], "Gemini Neon (High)")
+                with self.assertRaisesRegex(HerdrError, r"agent_not_ready.*model mismatch.*gemini-helium-high.*Gemini Neon"):
+                    backend._wait_for_agent_ready(
+                        "build-1",
+                        "t4",
+                        30000,
+                        agent_kind="agy",
+                        experiment_timeout_s=1.0,
+                        require_model=True,
+                        expected_model="gemini-helium-high",
+                    )
+
+            # 2) Permanent post-auth model flag failure (2x model_config_manager.go:126, no propagation) fails fast
+            log_path.write_text(
+                "E1222 10:15:47.701 1 common.go:373] failed to apply model override: model gemini-helium-high is not recognized as a known model or custom model in settings\n"
+                'W1222 10:15:57.720 758 cache.go:303] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": net/http: TLS handshake timeout\n'
+                "W1222 10:15:57.721 759 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: model gemini-helium-high is not recognized\n"
+                "W1222 10:17:05.734 938 model_config_manager.go:126] Failed to resolve model flag gemini-helium-high: model gemini-helium-high is not recognized\n",
+                encoding="utf-8",
+            )
+            perm_clock = iter([0.0, 0.0, 0.0, 0.5, 1.0])
+            with (
+                mock.patch.object(backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+                mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(perm_clock, 1.0)),
+                mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+            ):
+                st_perm = backend.agy_bootstrap_status("t4", require_model=True, expected_model="gemini-helium-high")
+                self.assertFalse(st_perm["ready"])
+                self.assertEqual(st_perm["model_flag_failed"], 2)
+                self.assertTrue(st_perm["model_permanently_failed"])
+                with self.assertRaisesRegex(HerdrError, r"agent_not_ready.*model flag permanently failed"):
+                    backend._wait_for_agent_ready(
+                        "build-1",
+                        "t4",
+                        30000,
+                        agent_kind="agy",
+                        experiment_timeout_s=20.0,
+                        require_model=True,
+                        expected_model="gemini-helium-high",
+                    )
+
+            # 3) Clean Helium match
+            log_path.write_text(
+                "I1222 10:18:00.823 447 model_config_manager.go:504] Propagating selected model override to backend: label=\"Gemini Helium (High)\"\n"
+                "I1222 10:18:02.598 260 experiment_manager.go:118] Experiments refreshed after login\n"
+                "I1222 10:18:02.600 260 admin_controls_manager.go:156] SetCycleMode called: auto\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=log_path),
+            ):
+                st_ok = backend.agy_bootstrap_status("t4", require_model=True, expected_model="gemini-helium-high")
+                self.assertTrue(st_ok["ready"])
+                self.assertFalse(st_ok["model_mismatch"])
+                self.assertFalse(st_ok["model_permanently_failed"])
+                self.assertEqual(st_ok["propagated_model_label"], "Gemini Helium (High)")
+
 
 if __name__ == "__main__":
     unittest.main()

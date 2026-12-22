@@ -3668,7 +3668,7 @@ def execute_proactive_plan(
                 return run_remote_factory_json(
                     target_machine,
                     ["spawn", "--repo", raw_path or cand.repo_path, cand.issue_id, "--no-focus"],
-                    timeout_s=45.0,
+                    timeout_s=150.0,
                 )
             return spawn_local_fn(cand.repo_path, cand.issue_id)
 

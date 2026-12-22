@@ -19,7 +19,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Callable, Mapping, TypeVar
+from typing import Any, Callable, Mapping, Sequence, TypeVar
 
 try:
     from .dashboard import summarize_blocked_pane_output
@@ -40,6 +40,9 @@ SUBSCRIBE_TARGET_REFRESH_S = 5.0
 
 AGY_EXPERIMENTS_REFRESHED_MARKER = "Experiments refreshed after login"
 AGY_MODEL_PROPAGATED_MARKER = "Propagating selected model override to backend:"
+AGY_MODEL_PROPAGATED_LABEL_RE = re.compile(
+    r'Propagating selected model override to backend:\s*label="([^"]+)"'
+)
 AGY_AUTO_MODE_OVERRIDE_MARKER = "--mode: overriding agent mode to auto"
 AGY_AUTO_MODE_ACTIVE_MARKER = "SetCycleMode called: auto"
 AGY_CCPA_FALLBACK_MARKER = "falling back to CCPA"
@@ -47,10 +50,63 @@ AGY_MODEL_ERROR_RE = re.compile(
     r"(?:failed to apply model override|Failed to resolve model flag)",
     re.IGNORECASE,
 )
+AGY_MODEL_FLAG_FAILED_RE = re.compile(
+    r"Failed to resolve model flag\b",
+    re.IGNORECASE,
+)
+AGY_EXPERIMENTS_FAILED_RE = re.compile(
+    r"Failed to refresh experiments:",
+    re.IGNORECASE,
+)
 AGY_NETWORK_TIMEOUT_RE = re.compile(
     r"(?:TLS handshake timeout|FetchAvailableModels failed|Failed to poll FetchAvailableModels|Failed to refresh experiments|loadCodeAssist.*context deadline exceeded)",
     re.IGNORECASE,
 )
+
+_MODEL_MATCH_IGNORE_TOKENS = frozenset({"gemini", "pro"})
+
+
+def _extract_model_from_agy_args(args: Sequence[str] | None) -> str | None:
+    if not args:
+        return None
+    items = [str(a) for a in args]
+    for i, tok in enumerate(items):
+        if tok == "--model" and i + 1 < len(items):
+            val = items[i + 1].strip()
+            return val or None
+        if tok.startswith("--model="):
+            val = tok.split("=", 1)[1].strip()
+            return val or None
+    return None
+
+
+def agy_model_matches_label(expected_model: str | None, propagated_label: str | None) -> bool:
+    """Return True when AGY's propagated display label matches the requested CLI --model ID."""
+    exp = str(expected_model or "").strip().lower()
+    lbl = str(propagated_label or "").strip().lower()
+    if not exp or not lbl:
+        return True
+    exp_tokens = [t for t in re.findall(r"[a-z0-9]+", exp) if t]
+    lbl_tokens = [t for t in re.findall(r"[a-z0-9]+", lbl) if t]
+    if not exp_tokens or not lbl_tokens:
+        return True
+    lbl_set = set(lbl_tokens)
+    if exp == "gemini-pro-orchestrator":
+        return "orchestrator" in lbl_set and "neon" not in lbl_set
+    if exp == "gemini-pro-orchestrator-neon":
+        return "orchestrator" in lbl_set and "neon" in lbl_set
+    sig_tokens: list[str] = []
+    for idx, tok in enumerate(exp_tokens):
+        if tok == "gemini":
+            continue
+        if idx == 1 and exp_tokens[0] == "gemini" and tok.isdigit():
+            continue
+        sig_tokens.append(tok)
+    if len(sig_tokens) > 1 and "pro" in sig_tokens:
+        sig_tokens = [tok for tok in sig_tokens if tok != "pro"]
+    if not sig_tokens:
+        return True
+    return all(tok in lbl_set for tok in sig_tokens)
 
 
 def _extract_agy_pid_from_hc_raw(raw: Mapping[str, Any] | None) -> int | None:
@@ -93,6 +149,7 @@ def _agy_log_bootstrap_status(
     *,
     require_model: bool = False,
     require_auto_mode: bool | None = None,
+    expected_model: str | None = None,
 ) -> dict[str, Any]:
     try:
         text = log_path.read_text(encoding="utf-8", errors="ignore")
@@ -101,16 +158,32 @@ def _agy_log_bootstrap_status(
             "ready": False,
             "experiments_refreshed": False,
             "model_propagated": False,
+            "propagated_model_label": None,
+            "model_mismatch": False,
             "auto_mode": "unknown",
             "ccpa_fallback": False,
             "model_resolution_errors": 0,
+            "model_flag_failed": 0,
+            "experiments_failed": False,
+            "model_permanently_failed": False,
             "network_timeouts": 0,
             "log_readable": False,
         }
+    lines = text.splitlines()
     exp_ok = AGY_EXPERIMENTS_REFRESHED_MARKER in text
     model_ok = AGY_MODEL_PROPAGATED_MARKER in text
-    model_resolution_errors = sum(1 for line in text.splitlines() if AGY_MODEL_ERROR_RE.search(line))
-    network_timeouts = sum(1 for line in text.splitlines() if AGY_NETWORK_TIMEOUT_RE.search(line))
+    propagated_labels = AGY_MODEL_PROPAGATED_LABEL_RE.findall(text)
+    propagated_model_label = propagated_labels[-1].strip() if propagated_labels else None
+    model_mismatch = bool(
+        expected_model
+        and propagated_model_label
+        and not agy_model_matches_label(expected_model, propagated_model_label)
+    )
+    model_resolution_errors = sum(1 for line in lines if AGY_MODEL_ERROR_RE.search(line))
+    model_flag_failed = sum(1 for line in lines if AGY_MODEL_FLAG_FAILED_RE.search(line))
+    experiments_failed = bool(AGY_EXPERIMENTS_FAILED_RE.search(text))
+    model_permanently_failed = (not model_ok) and (model_flag_failed >= 2)
+    network_timeouts = sum(1 for line in lines if AGY_NETWORK_TIMEOUT_RE.search(line))
     if AGY_AUTO_MODE_ACTIVE_MARKER in text:
         auto_mode = "active"
     elif AGY_AUTO_MODE_OVERRIDE_MARKER in text:
@@ -124,12 +197,17 @@ def _agy_log_bootstrap_status(
     else:
         auto_ok = auto_mode != "missing"
     return {
-        "ready": exp_ok and (not require_model or model_ok) and auto_ok,
+        "ready": exp_ok and (not require_model or (model_ok and not model_mismatch)) and auto_ok,
         "experiments_refreshed": exp_ok,
         "model_propagated": model_ok,
+        "propagated_model_label": propagated_model_label,
+        "model_mismatch": model_mismatch,
         "auto_mode": auto_mode,
         "ccpa_fallback": AGY_CCPA_FALLBACK_MARKER in text,
         "model_resolution_errors": model_resolution_errors,
+        "model_flag_failed": model_flag_failed,
+        "experiments_failed": experiments_failed,
+        "model_permanently_failed": model_permanently_failed,
         "network_timeouts": network_timeouts,
         "log_readable": True,
     }
@@ -140,12 +218,14 @@ def _agy_log_is_bootstrap_ready(
     *,
     require_model: bool = False,
     require_auto_mode: bool | None = None,
+    expected_model: str | None = None,
 ) -> bool:
     return bool(
         _agy_log_bootstrap_status(
             log_path,
             require_model=require_model,
             require_auto_mode=require_auto_mode,
+            expected_model=expected_model,
         )["ready"]
     )
 
@@ -721,20 +801,32 @@ class HerdrBackend(ABC):
         *,
         require_model: bool = True,
         require_auto_mode: bool | None = None,
+        expected_model: str | None = None,
     ) -> dict[str, Any]:
         """Return AGY cli-*.log bootstrap markers (defaults to ready when uninspectable)."""
         return {
             "ready": True,
             "experiments_refreshed": True,
             "model_propagated": True,
+            "propagated_model_label": None,
+            "model_mismatch": False,
             "auto_mode": "not_requested",
             "ccpa_fallback": False,
             "model_resolution_errors": 0,
+            "model_flag_failed": 0,
+            "experiments_failed": False,
+            "model_permanently_failed": False,
             "network_timeouts": 0,
             "log_readable": False,
         }
 
-    def is_agy_bootstrap_ready(self, target: str, *, require_model: bool = True) -> bool:
+    def is_agy_bootstrap_ready(
+        self,
+        target: str,
+        *,
+        require_model: bool = True,
+        expected_model: str | None = None,
+    ) -> bool:
         """Return True if an AGY pane's startup model and experiment bootstrap is complete (or uninspectable)."""
         return True
 
@@ -2433,15 +2525,21 @@ class HerdrAppBackend(HerdrBackend):
         *,
         require_model: bool = True,
         require_auto_mode: bool | None = None,
+        expected_model: str | None = None,
     ) -> dict[str, Any]:
         """Return AGY cli-*.log bootstrap markers (experiments, model, and --mode auto activation)."""
         default_ready = {
             "ready": True,
             "experiments_refreshed": True,
             "model_propagated": True,
+            "propagated_model_label": None,
+            "model_mismatch": False,
             "auto_mode": "not_requested",
             "ccpa_fallback": False,
             "model_resolution_errors": 0,
+            "model_flag_failed": 0,
+            "experiments_failed": False,
+            "model_permanently_failed": False,
             "network_timeouts": 0,
             "log_readable": False,
         }
@@ -2464,11 +2562,24 @@ class HerdrAppBackend(HerdrBackend):
             log_path,
             require_model=require_model,
             require_auto_mode=require_auto_mode,
+            expected_model=expected_model,
         )
 
-    def is_agy_bootstrap_ready(self, target: str, *, require_model: bool = True) -> bool:
+    def is_agy_bootstrap_ready(
+        self,
+        target: str,
+        *,
+        require_model: bool = True,
+        expected_model: str | None = None,
+    ) -> bool:
         """Return True if a local AGY pane's cli-*.log shows model propagation, experiment refresh, and active auto mode."""
-        return bool(self.agy_bootstrap_status(target, require_model=require_model)["ready"])
+        return bool(
+            self.agy_bootstrap_status(
+                target,
+                require_model=require_model,
+                expected_model=expected_model,
+            )["ready"]
+        )
 
     def _wait_for_agy_experiments_ready(
         self,
@@ -2479,6 +2590,7 @@ class HerdrAppBackend(HerdrBackend):
         deadline: float,
         experiment_timeout_s: float | None = None,
         require_model: bool = False,
+        expected_model: str | None = None,
     ) -> None:
         if not isinstance(initial_raw, Mapping):
             return
@@ -2517,7 +2629,12 @@ class HerdrAppBackend(HerdrBackend):
             return
 
         exp_deadline = min(deadline, now + eff_timeout_s)
-        discovery_deadline = min(exp_deadline, now + 2.0)
+        discovery_s = self._resolve_grace_seconds(
+            None,
+            "FACTORY_AGY_LOG_DISCOVERY_TIMEOUT_SECONDS",
+            6.0,
+        )
+        discovery_deadline = min(exp_deadline, now + discovery_s)
         raw: Mapping[str, Any] = initial_raw
         agy_pid: int | None = None
         log_path: Path | None = None
@@ -2533,8 +2650,15 @@ class HerdrAppBackend(HerdrBackend):
                 if log_path is None and time.monotonic() >= discovery_deadline:
                     return
             if log_path is not None:
-                if _agy_log_is_bootstrap_ready(log_path, require_model=require_model):
+                st_poll = _agy_log_bootstrap_status(
+                    log_path,
+                    require_model=require_model,
+                    expected_model=expected_model,
+                )
+                if st_poll["ready"]:
                     return
+                if require_model and (st_poll.get("model_permanently_failed") or st_poll.get("model_mismatch")):
+                    break
                 if agy_pid is not None and not os.path.exists(f"/proc/{agy_pid}"):
                     return
             step = min(0.25, max(0.0, exp_deadline - time.monotonic()))
@@ -2558,18 +2682,29 @@ class HerdrAppBackend(HerdrBackend):
                 agy_pid = cand_pid
                 log_path = _resolve_agy_cli_log_path(agy_pid)
         if log_path is not None and (agy_pid is None or os.path.exists(f"/proc/{agy_pid}")):
-            st = _agy_log_bootstrap_status(log_path, require_model=require_model)
+            st = _agy_log_bootstrap_status(
+                log_path,
+                require_model=require_model,
+                expected_model=expected_model,
+            )
             if not st["ready"]:
-                reason = (
-                    "auto mode not active after experiment refresh"
-                    if st["experiments_refreshed"] and st["auto_mode"] == "missing"
-                    else "model/experiments not ready"
-                )
+                if st.get("model_mismatch"):
+                    reason = (
+                        f"model mismatch (expected={expected_model}, got={st.get('propagated_model_label')})"
+                    )
+                elif require_model and st.get("model_permanently_failed"):
+                    reason = "model flag permanently failed"
+                elif st["experiments_refreshed"] and st["auto_mode"] == "missing":
+                    reason = "auto mode not active after experiment refresh"
+                else:
+                    reason = "model/experiments not ready"
                 diag_parts: list[str] = []
                 if st.get("model_resolution_errors"):
                     diag_parts.append(f"model_errors={st['model_resolution_errors']}")
                 if st.get("network_timeouts"):
                     diag_parts.append(f"network_timeouts={st['network_timeouts']}")
+                if st.get("model_permanently_failed") and st.get("model_flag_failed"):
+                    diag_parts.append(f"model_flag_failed={st['model_flag_failed']}")
                 if diag_parts:
                     reason = f"{reason} [{', '.join(diag_parts)}]"
                 raise HerdrError(f"agent_not_ready: {name} agy bootstrap incomplete ({reason})")
@@ -2585,6 +2720,7 @@ class HerdrAppBackend(HerdrBackend):
         agent_kind: str = "",
         experiment_timeout_s: float | None = None,
         require_model: bool = False,
+        expected_model: str | None = None,
     ) -> None:
         if timeout_ms <= 0:
             return
@@ -2636,6 +2772,7 @@ class HerdrAppBackend(HerdrBackend):
                         deadline=deadline,
                         experiment_timeout_s=experiment_timeout_s,
                         require_model=require_model,
+                        expected_model=expected_model,
                     )
                 return
             else:
@@ -2690,10 +2827,20 @@ class HerdrAppBackend(HerdrBackend):
             is_transient=_is_app_transient_error,
             exhaustion_msg=f"hc agent start {name} exhausted retries",
         )
-        require_model = str(kind or "").strip().lower() == "agy" and any(
-            str(a) == "--model" or str(a).startswith("--model=") for a in (args or ())
+        expected_model = (
+            _extract_model_from_agy_args(args)
+            if str(kind or "").strip().lower() == "agy"
+            else None
         )
-        self._wait_for_agent_ready(name, term_id, timeout_ms, agent_kind=kind, require_model=require_model)
+        require_model = bool(expected_model)
+        self._wait_for_agent_ready(
+            name,
+            term_id,
+            timeout_ms,
+            agent_kind=kind,
+            require_model=require_model,
+            expected_model=expected_model,
+        )
         return {
             "type": "agent_started",
             "agent": {

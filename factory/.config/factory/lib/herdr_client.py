@@ -619,32 +619,66 @@ class HerdrClient:
         *,
         require_model: bool = True,
         require_auto_mode: bool | None = None,
+        expected_model: str | None = None,
     ) -> dict[str, Any]:
         """Return AGY cli-*.log bootstrap markers from the active backend."""
         default_ready = {
             "ready": True,
             "experiments_refreshed": True,
             "model_propagated": True,
+            "propagated_model_label": None,
+            "model_mismatch": False,
             "auto_mode": "not_requested",
             "ccpa_fallback": False,
+            "model_resolution_errors": 0,
+            "model_flag_failed": 0,
+            "experiments_failed": False,
+            "model_permanently_failed": False,
+            "network_timeouts": 0,
             "log_readable": False,
         }
         if self.dry_run:
             return default_ready
         fn = getattr(self._backend, "agy_bootstrap_status", None)
         if not callable(fn):
-            ready = self.is_agy_bootstrap_ready(target, require_model=require_model)
+            ready = self.is_agy_bootstrap_ready(
+                target,
+                require_model=require_model,
+                expected_model=expected_model,
+            )
             return {**default_ready, "ready": ready}
-        res = fn(target, require_model=require_model, require_auto_mode=require_auto_mode)
+        if expected_model is not None:
+            try:
+                res = fn(
+                    target,
+                    require_model=require_model,
+                    require_auto_mode=require_auto_mode,
+                    expected_model=expected_model,
+                )
+            except TypeError:
+                res = fn(target, require_model=require_model, require_auto_mode=require_auto_mode)
+        else:
+            res = fn(target, require_model=require_model, require_auto_mode=require_auto_mode)
         return dict(res) if isinstance(res, dict) else default_ready
 
-    def is_agy_bootstrap_ready(self, target: str, *, require_model: bool = True) -> bool:
+    def is_agy_bootstrap_ready(
+        self,
+        target: str,
+        *,
+        require_model: bool = True,
+        expected_model: str | None = None,
+    ) -> bool:
         """Return True if an AGY pane's startup model and experiment bootstrap is complete."""
         if self.dry_run:
             return True
         fn = getattr(self._backend, "is_agy_bootstrap_ready", None)
         if not callable(fn):
             return True
+        if expected_model is not None:
+            try:
+                return bool(fn(target, require_model=require_model, expected_model=expected_model))
+            except TypeError:
+                return bool(fn(target, require_model=require_model))
         return bool(fn(target, require_model=require_model))
 
     def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:

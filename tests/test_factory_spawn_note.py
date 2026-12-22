@@ -378,7 +378,7 @@ class TestFactoryCtlSpawnNoteAndHooks(unittest.TestCase):
         mock_remote.assert_called_once_with(
             "archlinux",
             ["spawn", "--repo", "/home/linroot/code/demo", "--new", "Remote item", "--note", "Check CI"],
-            timeout_s=90.0,
+            timeout_s=150.0,
         )
 
     def test_cmd_spawn_existing_lane_forwards_note_and_no_focus(self) -> None:
