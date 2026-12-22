@@ -1074,7 +1074,7 @@ def evaluate_push_ci(combined: Mapping[str, Any]) -> tuple[str, dict[str, str], 
     push_only = {k: v for k, v in all_statuses.items() if "(push)" in k.lower()}
     relevant = push_only if push_only else all_statuses
     failed = [k for k, v in relevant.items() if v in ("failure", "error")]
-    pending = [k for k, v in relevant.items() if v not in ("success", "failure", "error")]
+    pending = [k for k, v in relevant.items() if v not in ("success", "skipped", "failure", "error")]
     if failed or combined_state in ("failure", "error"):
         failed_fmt = [f"{c} ({urls[c]})" if c in urls else c for c in (failed or ["combined_status"])]
         return "failure", relevant, failed_fmt
@@ -2383,7 +2383,7 @@ class ReleaseWatcher:
                     ci_state="pending",
                     ci_checks=checks_map,
                 )
-            pending_cnt = sum(1 for v in checks_map.values() if v not in ("success", "failure", "error"))
+            pending_cnt = sum(1 for v in checks_map.values() if v not in ("success", "skipped", "failure", "error"))
             detail = (
                 f"Waiting for push CI ({len(checks_map) - pending_cnt}/{len(checks_map)} green)"
                 if checks_map

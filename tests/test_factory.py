@@ -8104,6 +8104,81 @@ apps:
             self.assertEqual(ledger.get_release("demo-auto-risky").status, "deploying")
             self.assertEqual(launched[-1], ("demo-auto-risky", "prod-bay"))
 
+    def test_evaluate_push_ci_and_pr_checks_accept_skipped_status(self) -> None:
+        from lib.forgejo_pr import _evaluate_checks
+        from lib.releases import evaluate_push_ci
+
+        # Post-merge push CI: mix of success + skipped (e.g. conditional image-build) is green.
+        state, checks, failed = evaluate_push_ci(
+            {
+                "state": "success",
+                "statuses": [
+                    {"context": "CI / test (push)", "status": "success"},
+                    {"context": "CI / image-build (push)", "status": "skipped"},
+                    {"context": "CI / publish-image (push)", "status": "success"},
+                ],
+            }
+        )
+        self.assertEqual(state, "success")
+        self.assertEqual(checks["CI / image-build (push)"], "skipped")
+        self.assertEqual(failed, [])
+
+        # Failure/error takes precedence over skipped.
+        state, _, failed = evaluate_push_ci(
+            {
+                "state": "failure",
+                "statuses": [
+                    {"context": "CI / image-build (push)", "status": "skipped"},
+                    {"context": "CI / test (push)", "status": "failure"},
+                ],
+            }
+        )
+        self.assertEqual(state, "failure")
+        self.assertEqual(failed, ["CI / test (push)"])
+
+        # Real pending check or pending combined_state still waits.
+        state, _, _ = evaluate_push_ci(
+            {
+                "state": "pending",
+                "statuses": [
+                    {"context": "CI / image-build (push)", "status": "skipped"},
+                    {"context": "CI / test (push)", "status": "pending"},
+                ],
+            }
+        )
+        self.assertEqual(state, "pending")
+        state, _, _ = evaluate_push_ci(
+            {
+                "state": "pending",
+                "statuses": [
+                    {"context": "CI / image-build (push)", "status": "skipped"},
+                    {"context": "CI / test (push)", "status": "success"},
+                ],
+            }
+        )
+        self.assertEqual(state, "pending")
+
+        # PR check evaluator: skipped is non-blocking in both fallback and required-context modes.
+        pr_combined = {
+            "state": "success",
+            "statuses": [
+                {"context": "open-webui-build / build (pull_request)", "status": "skipped"},
+                {"context": "forgejo-ci / static-checks (pull_request)", "status": "success"},
+            ],
+        }
+        verdict, _, pr_failed, pr_pending, _ = _evaluate_checks(pr_combined, [])
+        self.assertEqual(verdict, "success")
+        self.assertEqual(pr_failed, [])
+        self.assertEqual(pr_pending, [])
+
+        verdict, _, pr_failed, pr_pending, _ = _evaluate_checks(
+            pr_combined,
+            ["forgejo-ci / static-checks (pull_request)", "open-webui-build / build (pull_request)"],
+        )
+        self.assertEqual(verdict, "success")
+        self.assertEqual(pr_failed, [])
+        self.assertEqual(pr_pending, [])
+
 
 class TestStaleIdleAndDeliverDeadEnds(unittest.TestCase):
     def _init_repo(self, root: Path) -> None:

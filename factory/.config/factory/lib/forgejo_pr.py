@@ -400,7 +400,7 @@ def _evaluate_checks(
     if required_contexts:
         evaluated = {ctx: all_statuses.get(ctx, "missing") for ctx in required_contexts}
         failed = [ctx for ctx, st in evaluated.items() if st in ("failure", "error")]
-        pending = [ctx for ctx, st in evaluated.items() if st not in ("success", "failure", "error")]
+        pending = [ctx for ctx, st in evaluated.items() if st not in ("success", "skipped", "failure", "error")]
         if failed:
             return "failed", evaluated, failed, pending, urls
         if pending:
@@ -414,7 +414,7 @@ def _evaluate_checks(
 
     relevant = _select_pr_contexts(all_statuses)
     failed = [ctx for ctx, st in relevant.items() if st in ("failure", "error")]
-    pending = [ctx for ctx, st in relevant.items() if st not in ("success", "failure", "error")]
+    pending = [ctx for ctx, st in relevant.items() if st not in ("success", "skipped", "failure", "error")]
     if failed or combined_state in ("failure", "error"):
         return "failed", relevant, failed or ["combined_status"], pending, urls
     if pending or combined_state == "pending":
