@@ -13,6 +13,8 @@ PACKAGES = {
         'expected_links': (
             '.gemini/antigravity-cli/osc7577.py',
             '.gemini/config/plugins/workflow/plugin.json',
+            '.gemini/config/plugins/workflow/hooks.json',
+            '.gemini/config/plugins/workflow/model_guard.py',
         ),
     },
     'factory': {

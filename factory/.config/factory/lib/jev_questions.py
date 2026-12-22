@@ -88,6 +88,8 @@ MODEL_BRAIN_STANDARD = "gemini-helium-xhigh"
 MODEL_BRAIN_FAST = "gemini-helium-high"
 MODEL_BUILDER_DEFAULT = "gemini-helium-high"
 MODEL_BUILDER_FAST = "gemini-helium-high"
+SUBAGENT_MODEL_FAST = "Gemini Helium (Low)"
+SUBAGENT_MODEL_STANDARD = "Gemini Helium (Medium)"
 
 BRAIN_TIER_LADDER: tuple[str, ...] = (MODEL_BRAIN_FAST, MODEL_BRAIN_STANDARD, MODEL_BRAIN)
 BUILDER_TIER_LADDER: tuple[str, ...] = (MODEL_BUILDER_FAST, MODEL_BUILDER_DEFAULT, MODEL_ORCHESTRATOR)
@@ -1778,13 +1780,13 @@ class FactoryJevRouter:
     ) -> GateResult:
         comp = dict(computed or {})
         incumbent = lambda: {
-            "subagent_model": "flash_lite",
-            "reason": "incumbent_flash_lite",
+            "subagent_model": SUBAGENT_MODEL_FAST,
+            "reason": "incumbent_helium_low",
         }
 
         def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
             if comp.get("has_exact_title_duplicate") or comp.get("mentions_future_date"):
-                return {"subagent_model": "flash_lite", "reason": "deterministic_fast_check"}, (), {}
+                return {"subagent_model": SUBAGENT_MODEL_FAST, "reason": "deterministic_fast_check"}, (), {}
             qs = _questions_subagent_tier(self.jg)
             state = {
                 "issue": {
@@ -1804,13 +1806,13 @@ class FactoryJevRouter:
             routine = v["is_routine_or_clearly_bounded"].at(0.7)
 
             if deep is True:
-                cand = {"subagent_model": "flash", "reason": "jev_deep_investigation_flash"}
+                cand = {"subagent_model": SUBAGENT_MODEL_STANDARD, "reason": "jev_deep_investigation_helium_medium"}
             elif deep is False and routine is True:
-                cand = {"subagent_model": "flash_lite", "reason": "jev_routine_flash_lite"}
+                cand = {"subagent_model": SUBAGENT_MODEL_FAST, "reason": "jev_routine_helium_low"}
             elif deep is False:
-                cand = {"subagent_model": "flash_lite", "reason": "jev_non_deep_flash_lite"}
+                cand = {"subagent_model": SUBAGENT_MODEL_FAST, "reason": "jev_non_deep_helium_low"}
             else:
-                cand = {"subagent_model": "flash", "reason": "jev_unsure_safe_flash"}
+                cand = {"subagent_model": SUBAGENT_MODEL_STANDARD, "reason": "jev_unsure_safe_helium_medium"}
             return cand, unsure, probs
 
         return self._apply_mode(

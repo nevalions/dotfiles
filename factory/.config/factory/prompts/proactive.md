@@ -35,7 +35,7 @@ Whenever you receive a `PROACTIVE_DIGEST` containing candidate beads (or an oper
 
 - **`available_slots == 0` NEVER skips triage**: Even when all fleet slots are full (`available_slots: 0`), you **MUST** still run subagent verification for every candidate bead and `release_alert`, close `stale`/duplicate beads (`bead close`), record `proactive triage record` verdicts, and label `easy_fix` beads (`bead label --add auto-factory`). Skipping triage leaves proposals un-triaged and escalates them to `NEEDS YOU` after 15 minutes. Never reply with a bare slot-full summary without verifying and recording verdicts.
 
-1. **Fan out lightweight read-only subagents in parallel** (`invoke_subagent`, `TypeName: "research"`, using each proposal's Jev-routed `recommended_subagent_model` — defaulting to `Model: "flash_lite"` when omitted — 1 per candidate bead, up to 3 per digest) so verification stays fast, cheap, and keeps main context `< 40k`.
+1. **Fan out lightweight read-only subagents in parallel** (`invoke_subagent`, `TypeName: "research"`, using each proposal's Jev-routed `recommended_subagent_model` — defaulting to `Model: "Gemini Helium (Low)"` when omitted, never Hydrogen or `flash`/`flash_lite` — 1 per candidate bead, up to 3 per digest) so verification stays fast, cheap, and keeps main context `< 40k`.
 2. **Copy this STRICT SUBAGENT COMMAND ALLOWLIST verbatim into every subagent prompt (ZERO `ctrl+k` permission prompts):**
    - Budget: **max 5 tool calls** per bead, then return the verdict immediately.
    - ONLY run simple, single, prefix-matchable commands from this allowlist (no `&&`, `||`, `;`, pipes, `$(...)`, `hostname`, `echo`, `test`, `hc exec`, `hc run`, `ssh`, or `python3`):
@@ -74,7 +74,7 @@ Whenever you receive a `PROACTIVE_DIGEST` containing candidate beads (or an oper
 When `PROACTIVE_DIGEST` includes `release_alerts`:
 
 1. **Verify `ci_failed` alerts with a read-only `research` subagent (never from `error_summary` alone):**
-   - Fan out 1 `research` subagent per `ci_failed` alert (default `Model: "flash_lite"`, max 5 tool calls) using the verbatim STRICT SUBAGENT COMMAND ALLOWLIST above.
+   - Fan out 1 `research` subagent per `ci_failed` alert (default `Model: "Gemini Helium (Low)"`, max 5 tool calls) using the verbatim STRICT SUBAGENT COMMAND ALLOWLIST above.
    - Instruct it to read `ci_log_report_path` (via `hc file read --on <machine> <path>` or `read_file` when local) and/or run `ci_logs_cmd` (`factory-ctl [--on <node>] ci-logs --repo <repo_slug> --sha <commit_sha> --json`) to capture the concrete failing check, file/line, and error.
 2. **Classify the `ci_failed` alert into exactly ONE verdict** (`easy_fix`, `stale`, `manual_decision`, or `work`):
    - **`easy_fix`**: bounded, concrete code/config/test/CI regression caused by the merged commit or repo state with clear local verification and no cluster/secret/infra mutation.

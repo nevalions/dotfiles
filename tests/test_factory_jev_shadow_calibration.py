@@ -406,15 +406,15 @@ class TestShadowAgreeRateAndBackfill(unittest.TestCase):
         self.assertTrue(
             shadow_decisions_agree(
                 "factory.subagent_tier",
-                {"subagent_model": "flash_lite", "reason": "incumbent_flash_lite"},
-                {"subagent_model": "flash_lite", "reason": "jev_routine_flash_lite"},
+                {"subagent_model": "Gemini Helium (Low)", "reason": "incumbent_helium_low"},
+                {"subagent_model": "Gemini Helium (Low)", "reason": "jev_routine_helium_low"},
             )
         )
         self.assertFalse(
             shadow_decisions_agree(
                 "subagent_tier",
-                {"subagent_model": "flash_lite", "reason": "incumbent_flash_lite"},
-                {"subagent_model": "flash", "reason": "jev_deep_investigation_flash"},
+                {"subagent_model": "Gemini Helium (Low)", "reason": "incumbent_helium_low"},
+                {"subagent_model": "Gemini Helium (Medium)", "reason": "jev_deep_investigation_helium_medium"},
             )
         )
         # intake
@@ -687,8 +687,8 @@ class TestShadowAgreeRateAndBackfill(unittest.TestCase):
                     "kind": "shadow",
                     "key": "factory.subagent_tier",
                     "issue_id": "i1",
-                    "incumbent": {"subagent_model": "flash_lite", "reason": "incumbent_flash_lite"},
-                    "candidate": {"subagent_model": "flash_lite", "reason": "jev_routine_flash_lite"},
+                    "incumbent": {"subagent_model": "Gemini Helium (Low)", "reason": "incumbent_helium_low"},
+                    "candidate": {"subagent_model": "Gemini Helium (Low)", "reason": "jev_routine_helium_low"},
                     "agree": False,
                     "error": None,
                 },
@@ -696,7 +696,7 @@ class TestShadowAgreeRateAndBackfill(unittest.TestCase):
                     "kind": "shadow",
                     "key": "factory.subagent_tier",
                     "issue_id": "i2",
-                    "incumbent": {"subagent_model": "flash_lite", "reason": "incumbent_flash_lite"},
+                    "incumbent": {"subagent_model": "Gemini Helium (Low)", "reason": "incumbent_helium_low"},
                     "candidate": None,
                     "agree": None,
                     "error": "RuntimeError: exploded",

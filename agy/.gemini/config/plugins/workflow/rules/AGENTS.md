@@ -5,8 +5,10 @@ These user rules apply in every `agy` session and override default tendencies to
 ## 1. Mandatory Subagent Delegation (Top-Level Sessions)
 
 - For every non-trivial user request requiring repo inspection, multi-file reading, external research, multi-slice edits, or post-edit verification/review, **proactively spawn `invoke_subagent`** (or `run_workflow` for >= 3 independent files, modules, or review angles) without waiting for the user to ask:
-  - `TypeName: "research"` (`Model: "flash"`, or `"flash_lite"` for small grep/status/log reads): codebase mapping, diff/CI/log triage, Honcho + Wiki `RW/` lookup synthesis, and targeted verification checks returning concise structured findings.
-  - `TypeName: "self"` (`Model: "inherit"` for complex edits/architecture, `"flash"` for bounded mechanical slices): isolated implementation slices (`Workspace: "branch"` or `"share"` when parallelizing writes).
+  - **Never use `Gemini Hydrogen` or the `flash` / `flash_lite` aliases** (in AGY, `flash`/`flash_lite` resolve to Hydrogen; Helium is better, faster, and cheaper, and the global `no-hydrogen-guard` hook rewrites them to Helium).
+  - `TypeName: "research"` (`Model: "Gemini Helium (Medium)"`, or `"Gemini Helium (Low)"` for small grep/status/log reads): codebase mapping, diff/CI/log triage, Honcho + Wiki `RW/` lookup synthesis, and targeted verification checks returning concise structured findings.
+  - `TypeName: "self"` (`Model: "inherit"` for complex edits/architecture, `"Gemini Helium (Medium)"` or `"Gemini Helium (High)"` for bounded mechanical slices): isolated implementation slices (`Workspace: "branch"` or `"share"` when parallelizing writes).
+  - In `run_workflow`, pass `model="Gemini Helium (Medium)"`, `model="Gemini Helium (Low)"`, or `model="inherit"` (never `"flash"`, `"flash_lite"`, or Hydrogen).
 - Work directly without subagents ONLY for pure conversational replies, existing-context answers, or single-file trivial lookups already in context.
 - **Recursion guard:** `invoke_subagent` children execute their assigned task directly without spawning further subagents unless explicitly appointed as coordinators.
 - **Factory roles:** Inside Factory HQ or task lanes (`ceo`, `proactive`, `brain`, `orch`, `build`), keep that role's stricter write/prompt boundaries (e.g., `ceo` and `proactive` never spawn write-capable subagents).

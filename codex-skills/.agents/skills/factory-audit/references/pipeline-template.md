@@ -1,16 +1,16 @@
 # Factory Audit — Multi-Subagent Pipeline Template
 
-Use this template to launch a repeatable 4-track Factory pipeline audit with lower-model subagents (`flash` / `flash_lite`) and a coordinator model (`inherit`).
+Use this template to launch a repeatable 4-track Factory pipeline audit with lower-model subagents (`Gemini Helium (Medium)` / `Gemini Helium (Low)`) and a coordinator model (`inherit`). Never use Hydrogen or `flash`/`flash_lite` aliases.
 
 ## Topology
 
 ```text
 Coordinator (inherit / strong reasoning)
   |-- Honcho recall: dotfiles + linroot peers (parallel)
-  |-- Track 1 [research / flash]:       Factory Pipeline & Model Mapper
-  |-- Track 2 [research / flash]:       Skills & Packaging Auditor
-  |-- Track 3 [research / flash_lite]:  Docs & Wiki Context Collector
-  `-- Track 4 [self / flash, RO]:       Live Stats & Telemetry Collector
+  |-- Track 1 [research / Gemini Helium (Medium)]: Factory Pipeline & Model Mapper
+  |-- Track 2 [research / Gemini Helium (Medium)]: Skills & Packaging Auditor
+  |-- Track 3 [research / Gemini Helium (Low)]:    Docs & Wiki Context Collector
+  `-- Track 4 [self / Gemini Helium (Medium), RO]: Live Stats & Telemetry Collector
         |
         v
 Coordinator synthesizes cross-correlated report + Tier A/B/C backlog
@@ -21,7 +21,7 @@ Coordinator synthesizes cross-correlated report + Tier A/B/C backlog
 ### Track 1 — Pipeline, Model Routing & Gate Mapper
 
 - **TypeName:** `research`
-- **Model:** `flash`
+- **Model:** `Gemini Helium (Medium)`
 - **Role:** `Factory Pipeline & Model Mapper`
 - **Prompt template:**
 
@@ -39,7 +39,7 @@ Return a concise, structured report with exact file paths, line numbers, and com
 ### Track 2 — Skills & Packaging Auditor
 
 - **TypeName:** `research`
-- **Model:** `flash`
+- **Model:** `Gemini Helium (Medium)`
 - **Role:** `Skills & Packaging Auditor`
 - **Prompt template:**
 
@@ -57,7 +57,7 @@ Return a concise, structured report with exact file paths, counts, and safe impr
 ### Track 3 — Docs & Wiki Collector
 
 - **TypeName:** `research`
-- **Model:** `flash_lite`
+- **Model:** `Gemini Helium (Low)`
 - **Role:** `Docs & Wiki Collector`
 - **Prompt template:**
 
@@ -75,7 +75,7 @@ Read-only; do not edit any files.
 ### Track 4 — Live Stats & Telemetry Collector
 
 - **TypeName:** `self`
-- **Model:** `flash`
+- **Model:** `Gemini Helium (Medium)`
 - **Role:** `Live Stats & Telemetry Collector`
 - **Prompt template:**
 

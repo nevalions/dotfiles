@@ -307,7 +307,7 @@ class TestRolePrompts(unittest.TestCase):
             self.assertLess(len(lines), 80, f"{name} exceeds 80-line anti-bloat cap ({len(lines)} lines)")
             lower = text.lower()
             self.assertIn("invoke_subagent", lower, f"{name} should document subagent delegation")
-            self.assertIn("flash", lower, f"{name} should specify flash/flash_lite subagent tiering")
+            self.assertIn("gemini helium", lower, f"{name} should specify Gemini Helium subagent tiering")
             for forbidden in ("codex", "opencode", "deepseek"):
                 self.assertNotIn(forbidden, lower, f"{name} should not mention {forbidden} in v1")
         ceo_text = (PROMPTS_DIR / "ceo.md").read_text(encoding="utf-8").lower()

@@ -455,7 +455,7 @@
         }
       },
       "expected_hint": {
-        "subagent_model": "flash_lite"
+        "subagent_model": "Gemini Helium (Low)"
       }
     },
     {
@@ -475,7 +475,7 @@
         }
       },
       "expected_hint": {
-        "subagent_model": "flash"
+        "subagent_model": "Gemini Helium (Medium)"
       }
     },
     {

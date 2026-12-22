@@ -303,8 +303,12 @@ class UnifiedTests(unittest.TestCase):
         apply_res = self.run_install(*args)
         self.assertEqual(apply_res.returncode, 0, apply_res.stdout + apply_res.stderr)
         workflow_rules = self.home / '.gemini/config/plugins/workflow/rules/AGENTS.md'
+        workflow_hooks = self.home / '.gemini/config/plugins/workflow/hooks.json'
+        workflow_guard = self.home / '.gemini/config/plugins/workflow/model_guard.py'
         honcho_rules = self.home / '.gemini/config/plugins/honcho/rules/AGENTS.md'
         self.assertTrue(workflow_rules.is_symlink())
+        self.assertTrue(workflow_hooks.is_symlink())
+        self.assertTrue(workflow_guard.is_symlink())
         self.assertTrue(honcho_rules.is_symlink())
         self.assertFalse((self.home / '.gemini/config/plugins').is_symlink())
         self.assertFalse((self.home / '.gemini/antigravity-cli').is_symlink())

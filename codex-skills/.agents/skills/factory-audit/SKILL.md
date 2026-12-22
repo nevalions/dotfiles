@@ -22,15 +22,15 @@ Use `references/pipeline-template.md` for copy-ready subagent briefs and exact r
 
 Launch four independent collection tracks in parallel so raw diffs, inventories, docs, and CLI tables stay out of the coordinator's main context:
 
-1. **Track 1 — Pipeline, Model Routing & Gate Mapper (`research`, `flash`):**
+1. **Track 1 — Pipeline, Model Routing & Gate Mapper (`research`, `Gemini Helium (Medium)`):**
    - Inspect recent `dotfiles` git commits touching `factory/`, `agy/`, and `herdr-app/`.
    - Map model constants, tier ladders, effort handling, `FlashRouter` chains, all Jev gates, watchers, and permission allowlists across `factory/.config/factory/lib/jev_questions.py`, `factory/.config/factory/lib/llm_router.py`, `factory/.config/factory/lib/controller.py`, `factory/.config/factory/permissions.json`, `factory/.config/factory/lib/agy_watch.py`, `factory/.config/factory/lib/thinker_watch.py`, `factory/.config/factory/lib/telemetry.py`, and both `osc7577` modules (`agy/.gemini/antigravity-cli/osc7577.py` and `factory/.config/factory/lib/osc7577.py`).
-2. **Track 2 — Skills & Packaging Auditor (`research`, `flash`):**
+2. **Track 2 — Skills & Packaging Auditor (`research`, `Gemini Helium (Medium)`):**
    - Inventory all skill roots (`codex-skills/.agents/skills/`, `claude-skills/.claude/skills/`, `hermes/`, `pi/`, `kimi/`), recent skill commits, and symlink parity.
    - Check `dotfiles/validate.py`, `factory/.config/factory/lib/fleet.py` package sync lists, `factory/.config/factory/skills.json`, and Tier 1–3 eval wiring in `factory/.config/factory/lib/skills_eval.py` and `factory/.local/bin/factory-ctl`.
-3. **Track 3 — Docs & Wiki Collector (`research`, `flash_lite`):**
+3. **Track 3 — Docs & Wiki Collector (`research`, `Gemini Helium (Low)`):**
    - Summarize `docs/factory-*.md`, `AGENTS.md`, `AGENT-INSTALL.md`, and `~/vault/linroot-wiki-code/RW/index.md` + recent `RW/log.md` entries (report cleanly if the wiki vault is outside sandbox access).
-4. **Track 4 — Live Stats & Telemetry Collector (`self`, `flash`, strictly read-only):**
+4. **Track 4 — Live Stats & Telemetry Collector (`self`, `Gemini Helium (Medium)`, strictly read-only):**
    - Run read-only `factory-ctl` status/stats commands (`stats --no-sync-tokens` across all-time/7d/24h, `fleet status`, `hq-snapshot`, `skills inventory` & `report`, `permissions stats` & `candidates`, `release list`, and watcher `status` commands for `proactive`, `kube-watch`, `agy-watch`, `thinker-watch`, `wiki`).
    - Run read-only SQLite aggregation queries on `~/.local/state/factory/state.db` and summarize `jev-calibration.jsonl` counts/margins.
 

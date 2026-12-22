@@ -18,8 +18,8 @@ Runtime: `agy` (`gemini-helium-high` default, auto-upgrades to `gemini-helium-xh
 
 ## Subagent Delegation (Context Hygiene)
 
-- Use `invoke_subagent` (`TypeName: "research"`, `Model: "flash"`) for multi-file codebase discovery or pattern lookups instead of pulling full reference files into your implementation context.
-- Delegate mechanical/noisy subtasks—verbose test/lint failure triage, repetitive test fixtures/boilerplate, or artifact sanity checks—to a `Model: "flash_lite"` or `"flash"` subagent returning only `file:line` diagnostics.
+- Use `invoke_subagent` (`TypeName: "research"`, `Model: "Gemini Helium (Medium)"` — never Hydrogen or `flash`/`flash_lite`) for multi-file codebase discovery or pattern lookups instead of pulling full reference files into your implementation context.
+- Delegate mechanical/noisy subtasks—verbose test/lint failure triage, repetitive test fixtures/boilerplate, or artifact sanity checks—to a `Model: "Gemini Helium (Low)"` or `"Gemini Helium (Medium)"` subagent returning only `file:line` diagnostics.
 - Keep your main Builder context focused on core implementation edits, slice integration, and final candidate verification.
 
 ## 1. Implement Stage

@@ -2514,11 +2514,11 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
 
         # Deterministic pre-screen avoids calling Jev for exact duplicates and future dates
         r_dup = router.gate10_subagent_tier(issue_id=c_dup1.issue_id, title=c_dup1.title, repo=c_dup1.repo, computed=f_dup)
-        self.assertEqual(r_dup.decision["subagent_model"], "flash_lite")
+        self.assertEqual(r_dup.decision["subagent_model"], "Gemini Helium (Low)")
         self.assertEqual(stub.calls, 0)
 
         r_deep = router.gate10_subagent_tier(issue_id=c_deep.issue_id, title=c_deep.title, repo=c_deep.repo, computed={"has_exact_title_duplicate": False, "mentions_future_date": False})
-        self.assertEqual(r_deep.decision["subagent_model"], "flash")
+        self.assertEqual(r_deep.decision["subagent_model"], "Gemini Helium (Medium)")
         self.assertEqual(stub.calls, 1)
 
         # execute_proactive_plan embeds recommended_subagent_model in PROACTIVE_DIGEST
@@ -2530,14 +2530,14 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
             ledger=ledger,
             spawn_local_fn=lambda _r, _i: {},
             notify_agent_fn=lambda msg: (sent.append(msg), True)[1],
-            subagent_tier_fn=lambda c: {"subagent_model": "flash" if c.issue_id == "kube-d" else "flash_lite", "reason": "test"},
+            subagent_tier_fn=lambda c: {"subagent_model": "Gemini Helium (Medium)" if c.issue_id == "kube-d" else "Gemini Helium (Low)", "reason": "test"},
         )
         self.assertEqual(len(sent), 1)
         payload = json.loads(sent[0].split(" ", 1)[1])
         by_id = {p["issue_id"]: p for p in payload["proposals"]}
-        self.assertEqual(by_id["kube-a"]["recommended_subagent_model"], "flash_lite")
-        self.assertEqual(by_id["kube-d"]["recommended_subagent_model"], "flash")
-        self.assertEqual(res["proposed"][1]["recommended_subagent_model"], "flash")
+        self.assertEqual(by_id["kube-a"]["recommended_subagent_model"], "Gemini Helium (Low)")
+        self.assertEqual(by_id["kube-d"]["recommended_subagent_model"], "Gemini Helium (Medium)")
+        self.assertEqual(res["proposed"][1]["recommended_subagent_model"], "Gemini Helium (Medium)")
 
 
 class TestMasterFallbackAndCapabilities(unittest.TestCase):

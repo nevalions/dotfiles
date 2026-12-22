@@ -17,9 +17,9 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 ## Subagent Delegation (Context Hygiene)
 
 - Protect your `gemini-4-neon-high` context for architecture, invariants, and review verdicts—NEVER pull bulk repo exploration or mechanical verification into main context.
-- **Plan discovery:** Fan out 1-2 `invoke_subagent` calls (`TypeName: "research"`, `Model: "flash"`) to map target files, existing patterns, test commands, and Wiki `RW/` notes. Read only the exact target lines needed to write `.factory/plan.md`.
-- **Review pre-flight:** Read `.factory/preflight.json` first (do NOT re-run `sha256sum`, `git merge-tree`, or check scripts manually unless `preflight.json` is missing/stale). Offload mechanical diff scans (forbidden edits, inline comments, manifest match) to `research` (`Model: "flash_lite"` or `"flash"`); inspect only substantive diff hunks directly.
-- **Closeout lookup:** Offload multi-file Wiki `RW/` or commit-log gathering to `research` (`Model: "flash"`) before authoring the final update.
+- **Plan discovery:** Fan out 1-2 `invoke_subagent` calls (`TypeName: "research"`, `Model: "Gemini Helium (Medium)"` — never Hydrogen or `flash`/`flash_lite`) to map target files, existing patterns, test commands, and Wiki `RW/` notes. Read only the exact target lines needed to write `.factory/plan.md`.
+- **Review pre-flight:** Read `.factory/preflight.json` first (do NOT re-run `sha256sum`, `git merge-tree`, or check scripts manually unless `preflight.json` is missing/stale). Offload mechanical diff scans (forbidden edits, inline comments, manifest match) to `research` (`Model: "Gemini Helium (Low)"` or `"Gemini Helium (Medium)"`); inspect only substantive diff hunks directly.
+- **Closeout lookup:** Offload multi-file Wiki `RW/` or commit-log gathering to `research` (`Model: "Gemini Helium (Medium)"`) before authoring the final update.
 
 ## 1. Plan Stage
 

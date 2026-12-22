@@ -63,7 +63,7 @@ For hosts where `statusLine` is disabled, you can optionally register `osc7577.p
 `stow --no-folding agy` also links:
 
 - `~/.gemini/config/plugins/honcho/` (`plugin.json`, `rules/AGENTS.md`, `mcp_config.json`, `mcp_server.py`), exposing `honcho_honcho/{honcho_profile,honcho_context,honcho_search,honcho_reasoning,honcho_conclude}` to `agy`.
-- `~/.gemini/config/plugins/workflow/` (`plugin.json`, `rules/AGENTS.md`), enforcing proactive subagent delegation (`invoke_subagent` / `run_workflow`) on non-trivial chats, pre-task Honcho/Wiki recall, and standing user-out-of-loop closeout (validate, commit, squash-merge, push, `factory-ctl fleet sync-dotfiles` across nodes, Wiki `RW/` update, and Honcho readback-verified conclude).
+- `~/.gemini/config/plugins/workflow/` (`plugin.json`, `hooks.json`, `model_guard.py`, `rules/AGENTS.md`), enforcing proactive subagent delegation (`invoke_subagent` / `run_workflow`) on non-trivial chats, globally blocking/rewriting `Gemini Hydrogen` and `flash`/`flash_lite` subagent/swarm/workflow aliases to `Gemini Helium` via a `PreToolUse` hook, pre-task Honcho/Wiki recall, and standing user-out-of-loop closeout (validate, commit, squash-merge, push, `factory-ctl fleet sync-dotfiles` across nodes, Wiki `RW/` update, and Honcho readback-verified conclude).
 
 `mcp_config.json` is secret-free and defaults to `http://100.64.0.16:18000` (bypassing `HTTP_PROXY`/`HTTPS_PROXY` for `100.64.0.0/10`, RFC1918, and loopback hosts). At runtime, `mcp_server.py` resolves `HONCHO_API_KEY` from:
 

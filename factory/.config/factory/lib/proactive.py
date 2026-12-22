@@ -3762,15 +3762,15 @@ def execute_proactive_plan(
         enriched_proposals: list[dict[str, Any]] = []
         for prop in plan.proposals:
             prop_dict = prop.to_dict()
-            rec_model = "flash_lite"
-            rec_reason = "default_flash_lite"
+            rec_model = "Gemini Helium (Low)"
+            rec_reason = "default_helium_low"
             if subagent_tier_fn is not None:
                 try:
                     tier_info = subagent_tier_fn(prop) or {}
-                    rec_model = str(tier_info.get("subagent_model") or "flash_lite")
+                    rec_model = str(tier_info.get("subagent_model") or "Gemini Helium (Low)")
                     rec_reason = str(tier_info.get("reason") or rec_reason)
                 except Exception:
-                    rec_model = "flash_lite"
+                    rec_model = "Gemini Helium (Low)"
                     rec_reason = "tier_error_fallback"
             prop_dict["recommended_subagent_model"] = rec_model
             prop_dict["subagent_tier_reason"] = rec_reason

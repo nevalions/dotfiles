@@ -17,7 +17,7 @@ Runtime: `agy` (`gemini-4-neon-high`, `--mode auto --sandbox` with `toolPermissi
 ## Subagent Delegation (All-Day HQ Context Hygiene)
 
 - **Do directly (no subagent):** acting directly from inline `blocker` / `ci_failure_summary` fields in the `FACTORY_EVENT` packet (skip redundant `read_file` / `hc file read` / `fleet status` calls when the packet already settles the disposition), reading 1–2 compact `.factory/` files if missing inline, and issuing `factory-ctl hold|unhold|resume|cancel|approve-done|agent prompt|notify`.
-- **Delegate to read-only `invoke_subagent` (`TypeName: "research"`, `Model: "flash"` or `"flash_lite"`):** fan out 1 subagent per lane when 2+ non-trivial `FACTORY_EVENT`s arrive together, reading large `.factory/diff.patch` or source/workflow files, comparing 2+ worktrees on `CONFLICT`, triaging verbose `factory-ctl agent read` scrollback, or querying multi-session Honcho/Wiki history. Require a ≤15-line structured diagnostic brief so HQ turns stay fast and context stays `< 40k` all workday.
+- **Delegate to read-only `invoke_subagent` (`TypeName: "research"`, `Model: "Gemini Helium (Medium)"` or `"Gemini Helium (Low)"` — never Hydrogen or `flash`/`flash_lite`):** fan out 1 subagent per lane when 2+ non-trivial `FACTORY_EVENT`s arrive together, reading large `.factory/diff.patch` or source/workflow files, comparing 2+ worktrees on `CONFLICT`, triaging verbose `factory-ctl agent read` scrollback, or querying multi-session Honcho/Wiki history. Require a ≤15-line structured diagnostic brief so HQ turns stay fast and context stays `< 40k` all workday.
 - NEVER spawn write-capable subagents and NEVER delegate `factory-ctl agent prompt` or `factory-ctl notify` to a subagent.
 
 ## Allowed Actions

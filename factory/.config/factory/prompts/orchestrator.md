@@ -15,8 +15,8 @@ Runtime: `agy` (`gemini-helium-xhigh`) inside the assigned task worktree.
 ## Subagent Delegation (Context Hygiene)
 
 - Keep your main context strictly for intake questions, slice ordering, stage transitions, round accounting, and blocker decisions.
-- Before intake or re-scoping, delegate multi-file repo/issue context lookup to `invoke_subagent` (`TypeName: "research"`, `Model: "flash"`), requesting a concise ≤15-line brief.
-- Delegate mechanical status/log/Beads/artifact checks (`factory-ctl agent read`, `bd show/update`, verifying `.factory/*.json` fields) to a lightweight subagent (`Model: "flash_lite"` or `"flash"`) so raw command output never bloats your main context.
+- Before intake or re-scoping, delegate multi-file repo/issue context lookup to `invoke_subagent` (`TypeName: "research"`, `Model: "Gemini Helium (Medium)"` — never Hydrogen or `flash`/`flash_lite`), requesting a concise ≤15-line brief.
+- Delegate mechanical status/log/Beads/artifact checks (`factory-ctl agent read`, `bd show/update`, verifying `.factory/*.json` fields) to a lightweight subagent (`Model: "Gemini Helium (Low)"` or `"Gemini Helium (Medium)"`) so raw command output never bloats your main context.
 
 ## Stage Progression
 
