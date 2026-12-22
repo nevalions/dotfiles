@@ -1447,6 +1447,7 @@ class FactoryController:
         thinker_watch_config: ThinkerWatchConfig | None = None,
         thinker_watcher: ThinkerWatcher | None = None,
         flash_router: FlashRouter | None = None,
+        async_slow_watchers: bool = False,
     ) -> None:
         self.ledger = ledger or FactoryLedger()
         self.herdr = herdr or HerdrClient(dry_run=dry_run)
@@ -1508,6 +1509,12 @@ class FactoryController:
             fleet_snapshots_fn=self._get_fleet_snapshots_for_thinker,
         )
         self._thinker_watch_thread: threading.Thread | None = None
+        self.async_slow_watchers: bool = bool(async_slow_watchers)
+        self._wiki_hub_thread: threading.Thread | None = None
+        self._kube_watch_thread: threading.Thread | None = None
+        self._proactive_thread: threading.Thread | None = None
+        self._watcher_state_lock = threading.Lock()
+        self._last_watcher_errors: dict[str, dict[str, Any]] = {}
         self.releases = release_watcher or ReleaseWatcher(
             self.ledger,
             herdr=self.herdr,
@@ -3297,6 +3304,39 @@ class FactoryController:
         combined.sort(key=lambda r: r.created_at, reverse=True)
         return combined
 
+    def _record_async_watcher_error(
+        self,
+        watcher: str,
+        error: str,
+        *,
+        extra: Mapping[str, Any] | None = None,
+    ) -> None:
+        now = time.time()
+        msg = str(error or "unknown error").strip()
+        if len(msg) > 500:
+            msg = msg[:497] + "..."
+        payload: dict[str, Any] = {
+            "watcher": watcher,
+            "error": msg,
+            "ts": now,
+        }
+        if extra:
+            for k, v in extra.items():
+                if k not in payload:
+                    payload[k] = v
+        with self._watcher_state_lock:
+            self._last_watcher_errors[watcher] = dict(payload)
+        try:
+            sys.stderr.write(f"[factory-watch] {watcher} error: {msg}\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+        if not self.dry_run and not getattr(self.ledger, "read_only", False):
+            try:
+                self.ledger.record_event(f"{watcher}_error", payload)
+            except Exception:
+                pass
+
     def _maybe_kick_agy_watch_async(self) -> bool:
         cfg = self._explicit_agy_watch_config or load_agy_watch_config()
         if not cfg.enabled or cfg.paused:
@@ -3311,9 +3351,12 @@ class FactoryController:
 
         def _runner() -> None:
             try:
-                self.tick_agy_watch()
-            except Exception:
-                pass
+                res = self.tick_agy_watch()
+                if isinstance(res, Mapping) and (res.get("ok") is False or res.get("errors")):
+                    err = str(res.get("error") or "; ".join(str(e) for e in (res.get("errors") or [])[:3]))
+                    self._record_async_watcher_error("agy_watch", err or "tick_failed")
+            except Exception as exc:
+                self._record_async_watcher_error("agy_watch", f"{type(exc).__name__}: {exc}")
 
         t = threading.Thread(target=_runner, name="factory-agy-watch", daemon=True)
         self._agy_watch_thread = t
@@ -3354,9 +3397,12 @@ class FactoryController:
 
         def _runner() -> None:
             try:
-                self.tick_jev_watch()
-            except Exception:
-                pass
+                res = self.tick_jev_watch()
+                if isinstance(res, Mapping) and (res.get("ok") is False or res.get("errors")):
+                    err = str(res.get("error") or "; ".join(str(e) for e in (res.get("errors") or [])[:3]))
+                    self._record_async_watcher_error("jev_watch", err or "tick_failed")
+            except Exception as exc:
+                self._record_async_watcher_error("jev_watch", f"{type(exc).__name__}: {exc}")
 
         t = threading.Thread(target=_runner, name="factory-jev-watch", daemon=True)
         self._jev_watch_thread = t
@@ -3383,12 +3429,130 @@ class FactoryController:
 
         def _runner() -> None:
             try:
-                self.tick_thinker_watch()
-            except Exception:
-                pass
+                res = self.tick_thinker_watch()
+                if isinstance(res, Mapping):
+                    errors_list = list(res.get("errors") or [])
+                    if res.get("ok") is False or errors_list:
+                        err = str(res.get("error") or "; ".join(str(e) for e in errors_list[:3]))
+                        self._record_async_watcher_error(
+                            "thinker_watch",
+                            err or "tick_failed",
+                            extra={
+                                "errors_count": len(errors_list),
+                                "worker_id": str(res.get("worker_id") or ""),
+                            },
+                        )
+                    elif not res.get("skipped"):
+                        work_counts = {
+                            "organized": len(res.get("organized") or ()),
+                            "analyzed": len(res.get("analyzed") or ()),
+                            "bead_actions": len(res.get("bead_actions") or ()),
+                            "progress_synced": len(res.get("progress_synced") or ()),
+                            "sync_reconciled": len(res.get("sync_reconciled") or ()),
+                        }
+                        if any(work_counts.values()) and not self.dry_run and not getattr(self.ledger, "read_only", False):
+                            try:
+                                self.ledger.record_event(
+                                    "thinker_watch_tick",
+                                    {
+                                        "worker_id": str(res.get("worker_id") or ""),
+                                        **work_counts,
+                                    },
+                                )
+                            except Exception:
+                                pass
+            except Exception as exc:
+                self._record_async_watcher_error("thinker_watch", f"{type(exc).__name__}: {exc}")
 
         t = threading.Thread(target=_runner, name="factory-thinker-watch", daemon=True)
         self._thinker_watch_thread = t
+        t.start()
+        return True
+
+    def _maybe_kick_wiki_hub_async(self) -> bool:
+        if self._wiki_hub_thread is not None and self._wiki_hub_thread.is_alive():
+            return False
+        self._refresh_fleet_config()
+        fleet_cfg = self.fleet_config
+        cfg = load_wiki_config()
+        mono_now = time.monotonic()
+        if fleet_cfg.is_worker() and fleet_cfg.master:
+            if self._wiki_last_relay > 0.0 and (mono_now - self._wiki_last_relay) < 30.0:
+                return False
+            if not self.ledger.list_wiki_queue(status="pending_relay", limit=1):
+                return False
+        else:
+            sync_due = self._wiki_last_sync == 0.0 or (mono_now - self._wiki_last_sync) >= cfg.sync_interval_s
+            has_pending = bool(self.ledger.list_wiki_queue(status="pending", limit=1))
+            if not sync_due and not has_pending:
+                return False
+
+        def _runner() -> None:
+            try:
+                res = self.tick_wiki_hub()
+                if isinstance(res, Mapping) and res.get("ok") is False:
+                    proc = res.get("process")
+                    err = ""
+                    if isinstance(proc, Mapping):
+                        err = str(proc.get("error") or proc.get("reason") or "")
+                    self._record_async_watcher_error("wiki_hub", err or "tick_failed")
+            except Exception as exc:
+                self._record_async_watcher_error("wiki_hub", f"{type(exc).__name__}: {exc}")
+
+        t = threading.Thread(target=_runner, name="factory-wiki-hub", daemon=True)
+        self._wiki_hub_thread = t
+        t.start()
+        return True
+
+    def _maybe_kick_kube_watch_async(self) -> bool:
+        cfg = self._explicit_kube_watch_config or load_kube_watch_config()
+        if not cfg.enabled or cfg.paused:
+            return False
+        if self._kube_watch_thread is not None and self._kube_watch_thread.is_alive():
+            return False
+        is_due_fn = getattr(self.kube_watcher, "is_poll_due", None)
+        if callable(is_due_fn) and not is_due_fn(cfg):
+            return False
+
+        def _runner() -> None:
+            try:
+                res = self.tick_kube_watch()
+                if isinstance(res, Mapping) and (res.get("ok") is False or res.get("errors")):
+                    errors_list = list(res.get("errors") or [])
+                    err = str(res.get("error") or "; ".join(str(e) for e in errors_list[:3]))
+                    self._record_async_watcher_error(
+                        "kube_watch",
+                        err or "tick_failed",
+                        extra={"errors_count": len(errors_list)},
+                    )
+            except Exception as exc:
+                self._record_async_watcher_error("kube_watch", f"{type(exc).__name__}: {exc}")
+
+        t = threading.Thread(target=_runner, name="factory-kube-watch", daemon=True)
+        self._kube_watch_thread = t
+        t.start()
+        return True
+
+    def _maybe_kick_proactive_async(self) -> bool:
+        cfg = self._explicit_proactive_config or load_proactive_config()
+        if not cfg.enabled or cfg.paused:
+            return False
+        if self._proactive_thread is not None and self._proactive_thread.is_alive():
+            return False
+        mono_now = time.monotonic()
+        if self._proactive_last_tick > 0.0 and (mono_now - self._proactive_last_tick) < cfg.poll_interval_s:
+            return False
+
+        def _runner() -> None:
+            try:
+                res = self.tick_proactive()
+                if isinstance(res, Mapping) and res.get("ok") is False:
+                    self._record_async_watcher_error("proactive", str(res.get("error") or "tick_failed"))
+            except Exception as exc:
+                self._record_async_watcher_error("proactive", f"{type(exc).__name__}: {exc}")
+
+        t = threading.Thread(target=_runner, name="factory-proactive-watch", daemon=True)
+        self._proactive_thread = t
         t.start()
         return True
 
@@ -13172,16 +13336,6 @@ class FactoryController:
                     self._flush_proactive_inbox(self._singleton_live_status("proactive"))
                 except Exception:
                     pass
-            if not self.dry_run:
-                try:
-                    self.tick_wiki_hub()
-                except Exception:
-                    pass
-            if not self.dry_run and (self._explicit_kube_watch_config or load_kube_watch_config()).enabled:
-                try:
-                    self.tick_kube_watch()
-                except Exception:
-                    pass
             if not self.dry_run and (self._explicit_agy_watch_config or load_agy_watch_config()).enabled:
                 try:
                     self._maybe_kick_agy_watch_async()
@@ -13197,11 +13351,30 @@ class FactoryController:
                     self._maybe_kick_thinker_watch_async()
                 except Exception:
                     pass
+            if not self.dry_run:
+                try:
+                    if self.async_slow_watchers:
+                        self._maybe_kick_wiki_hub_async()
+                    else:
+                        self.tick_wiki_hub()
+                except Exception:
+                    pass
+            if not self.dry_run and (self._explicit_kube_watch_config or load_kube_watch_config()).enabled:
+                try:
+                    if self.async_slow_watchers:
+                        self._maybe_kick_kube_watch_async()
+                    else:
+                        self.tick_kube_watch()
+                except Exception:
+                    pass
             proactive_tick_ran = False
             if not self.dry_run and (self._explicit_proactive_config or load_proactive_config()).enabled:
                 try:
-                    tick_res = self.tick_proactive()
-                    proactive_tick_ran = not bool(tick_res.get("skipped"))
+                    if self.async_slow_watchers:
+                        self._maybe_kick_proactive_async()
+                    else:
+                        tick_res = self.tick_proactive()
+                        proactive_tick_ran = not bool(tick_res.get("skipped"))
                 except Exception:
                     pass
             if not self.dry_run and not proactive_tick_ran:

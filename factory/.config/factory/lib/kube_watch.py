@@ -2243,6 +2243,25 @@ class KubeWatcher:
         eff_action = self._effective_action_for_mode(cfg.mode, raw_action, signal)
         return eff_action, jev_meta
 
+    def is_poll_due(
+        self,
+        cfg_override: KubeWatchConfig | None = None,
+        *,
+        sources: Sequence[str] | None = None,
+    ) -> bool:
+        cfg = cfg_override or load_kube_watch_config(config_path=self.config_path)
+        if not cfg.enabled or cfg.paused:
+            return False
+        now = float(self._now())
+        requested = set(sources) if sources else {"alerts", "renovate", "cves"}
+        if "alerts" in requested and cfg.watch_alerts and (now - self._last_alert_poll >= cfg.alert_poll_interval_s):
+            return True
+        if "renovate" in requested and cfg.watch_renovate and (now - self._last_renovate_poll >= cfg.renovate_poll_interval_s):
+            return True
+        if "cves" in requested and cfg.watch_cves and (now - self._last_cve_poll >= cfg.cve_poll_interval_s):
+            return True
+        return False
+
     def tick(
         self,
         *,

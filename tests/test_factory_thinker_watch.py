@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import urllib.error
@@ -2881,6 +2882,220 @@ class TestThinkerDtcCatalogSyncAndClosedBeads(unittest.TestCase):
         self.assertEqual(filed, [("thinker", "Moved task")])
         self.assertEqual(completed[0]["bead_id"], "thinker-new")
         self.assertEqual(completed[0]["repo"], "thinker")
+
+
+class TestAsyncSlowWatchersAndObservability(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.db_path = self.root / "state.db"
+        self.ledger = FactoryLedger(db_path=self.db_path)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_async_slow_watchers_do_not_starve_thinker_watch_in_process_all(self) -> None:
+        from lib.kube_watch import KubeWatchConfig, KubeWatcher
+        from lib.proactive import ProactiveConfig
+
+        proactive_entered = threading.Event()
+        kube_entered = threading.Event()
+        wiki_entered = threading.Event()
+        thinker_entered = threading.Event()
+        release_slow = threading.Event()
+
+        thinker_watcher = mock.MagicMock()
+        thinker_watcher.now_fn = lambda: 2000.0
+        thinker_watcher._last_poll_at = 0.0
+
+        def fast_thinker_tick(**_kwargs):
+            thinker_entered.set()
+            return {
+                "ok": True,
+                "skipped": False,
+                "worker_id": "factory-test",
+                "organized": [{"thought_id": "th-1"}],
+                "analyzed": [],
+                "bead_actions": [],
+                "progress_synced": [],
+                "sync_reconciled": [],
+                "errors": [],
+            }
+
+        thinker_watcher.tick.side_effect = fast_thinker_tick
+
+        kube_watcher = KubeWatcher(self.ledger, now_fn=lambda: 2000.0)
+        kube_cfg = KubeWatchConfig(enabled=True, paused=False)
+        proactive_cfg = ProactiveConfig(enabled=True, paused=False, poll_interval_s=300.0)
+        thinker_cfg = ThinkerWatchConfig(enabled=True, paused=False, poll_interval_s=60.0)
+
+        ctl = FactoryController(
+            ledger=self.ledger,
+            herdr=HerdrClient(dry_run=True),
+            thinker_watch_config=thinker_cfg,
+            thinker_watcher=thinker_watcher,
+            kube_watch_config=kube_cfg,
+            kube_watcher=kube_watcher,
+            proactive_config=proactive_cfg,
+            dry_run=False,
+            async_slow_watchers=True,
+        )
+
+        def slow_proactive(**_kwargs):
+            proactive_entered.set()
+            release_slow.wait(timeout=5.0)
+            return {"skipped": False}
+
+        def slow_kube(**_kwargs):
+            kube_entered.set()
+            release_slow.wait(timeout=5.0)
+            return {"ok": True, "errors": []}
+
+        def slow_wiki(**_kwargs):
+            wiki_entered.set()
+            release_slow.wait(timeout=5.0)
+            return {"ok": True}
+
+        with (
+            mock.patch.object(ctl, "tick_proactive", side_effect=slow_proactive),
+            mock.patch.object(ctl, "tick_kube_watch", side_effect=slow_kube),
+            mock.patch.object(ctl, "tick_wiki_hub", side_effect=slow_wiki),
+            mock.patch.object(ctl, "_collect_herdr_agent_state", return_value=(None, False, None)),
+            mock.patch.object(ctl, "_publish_sidebar_stats"),
+            mock.patch.object(ctl.releases, "tick_all"),
+        ):
+            t0 = time.monotonic()
+            ctl.process_all()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5, f"process_all blocked for {elapsed:.2f}s")
+            self.assertTrue(thinker_entered.wait(timeout=1.5))
+            self.assertTrue(proactive_entered.wait(timeout=1.5))
+            self.assertTrue(kube_entered.wait(timeout=1.5))
+            self.assertTrue(wiki_entered.wait(timeout=1.5))
+            self.assertFalse(ctl._maybe_kick_proactive_async())
+            self.assertFalse(ctl._maybe_kick_kube_watch_async())
+            self.assertFalse(ctl._maybe_kick_wiki_hub_async())
+            release_slow.set()
+            for th in (
+                ctl._thinker_watch_thread,
+                ctl._proactive_thread,
+                ctl._kube_watch_thread,
+                ctl._wiki_hub_thread,
+            ):
+                if th is not None:
+                    th.join(timeout=2.0)
+
+        events = self.ledger.list_events(kind="thinker_watch_tick")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].payload.get("organized"), 1)
+
+    def test_thinker_watch_async_logs_errors_and_exceptions_instead_of_swallowing(self) -> None:
+        watcher = mock.MagicMock()
+        watcher.now_fn = lambda: 3000.0
+        watcher._last_poll_at = 0.0
+        watcher.tick.return_value = {
+            "ok": False,
+            "skipped": False,
+            "worker_id": "factory-test",
+            "error": "http_502",
+            "errors": ["claim failed"],
+        }
+        ctl = FactoryController(
+            ledger=self.ledger,
+            herdr=HerdrClient(dry_run=True),
+            thinker_watch_config=ThinkerWatchConfig(enabled=True, paused=False, poll_interval_s=60.0),
+            thinker_watcher=watcher,
+            dry_run=False,
+        )
+        self.assertTrue(ctl._maybe_kick_thinker_watch_async())
+        assert ctl._thinker_watch_thread is not None
+        ctl._thinker_watch_thread.join(timeout=2.0)
+
+        watcher.tick.side_effect = RuntimeError("boom")
+        self.assertTrue(ctl._maybe_kick_thinker_watch_async())
+        assert ctl._thinker_watch_thread is not None
+        ctl._thinker_watch_thread.join(timeout=2.0)
+
+        err_events = self.ledger.list_events(kind="thinker_watch_error")
+        self.assertEqual(len(err_events), 2)
+        self.assertIn("http_502", err_events[0].payload.get("error", ""))
+        self.assertIn("RuntimeError: boom", err_events[1].payload.get("error", ""))
+
+    def test_thinker_watch_idle_tick_does_not_spam_events(self) -> None:
+        watcher = mock.MagicMock()
+        watcher.now_fn = lambda: 3000.0
+        watcher._last_poll_at = 0.0
+        watcher.tick.return_value = {
+            "ok": True,
+            "skipped": False,
+            "worker_id": "factory-test",
+            "organized": [],
+            "analyzed": [],
+            "bead_actions": [],
+            "progress_synced": [],
+            "sync_reconciled": [],
+            "errors": [],
+        }
+        ctl = FactoryController(
+            ledger=self.ledger,
+            herdr=HerdrClient(dry_run=True),
+            thinker_watch_config=ThinkerWatchConfig(enabled=True, paused=False, poll_interval_s=60.0),
+            thinker_watcher=watcher,
+            dry_run=False,
+        )
+        self.assertTrue(ctl._maybe_kick_thinker_watch_async())
+        assert ctl._thinker_watch_thread is not None
+        ctl._thinker_watch_thread.join(timeout=2.0)
+        self.assertEqual(self.ledger.list_events(kind="thinker_watch_tick"), [])
+        self.assertEqual(self.ledger.list_events(kind="thinker_watch_error"), [])
+
+    def test_kube_watcher_is_poll_due_respects_intervals_and_pause(self) -> None:
+        from lib.kube_watch import KubeWatchConfig, KubeWatcher
+
+        now = [1000.0]
+        kw = KubeWatcher(self.ledger, now_fn=lambda: now[0])
+        cfg = KubeWatchConfig(
+            enabled=True,
+            paused=False,
+            watch_alerts=True,
+            watch_renovate=True,
+            watch_cves=False,
+            alert_poll_interval_s=60.0,
+            renovate_poll_interval_s=300.0,
+        )
+        self.assertTrue(kw.is_poll_due(cfg))
+        kw._last_alert_poll = 1000.0
+        kw._last_renovate_poll = 1000.0
+        self.assertFalse(kw.is_poll_due(cfg))
+        now[0] = 1061.0
+        self.assertTrue(kw.is_poll_due(cfg))
+        self.assertFalse(kw.is_poll_due(KubeWatchConfig(enabled=True, paused=True)))
+
+    def test_claim_scales_effective_lease_for_multi_item_stage2_batches(self) -> None:
+        captured_payloads: list[dict] = []
+
+        def transport(method, url, headers, body, timeout):
+            payload = json.loads(body.decode("utf-8")) if body else {}
+            if url.endswith("/api/factory/claim"):
+                captured_payloads.append(payload)
+                return {"organize_batch": [], "analyze_batch": [], "bead_actions": []}
+            return {"ok": True}
+
+        watcher = ThinkerWatcher(
+            self.ledger,
+            api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+        )
+        cfg = ThinkerWatchConfig(
+            enabled=True,
+            lease_seconds=480,
+            max_analyze=3,
+            stage2_timeout_s=300.0,
+            catalog_sync_interval_s=0.0,
+        )
+        res = watcher.tick(cfg_override=cfg, force=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(captured_payloads), 1)
+        self.assertEqual(captured_payloads[0]["lease_seconds"], 1080)
 
 
 if __name__ == "__main__":

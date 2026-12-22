@@ -1694,16 +1694,18 @@ class FactoryLedger:
             if not self.db_path.exists():
                 raise FileNotFoundError(str(self.db_path))
             uri = f"file:{urllib.parse.quote(str(self.db_path.resolve()))}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+            conn = sqlite3.connect(uri, uri=True, timeout=20.0)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=20000")
             conn.execute("PRAGMA query_only=ON")
             try:
                 yield conn
             finally:
                 conn.close()
             return
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=20.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=20000")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=FULL")
         try:

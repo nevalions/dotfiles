@@ -3302,13 +3302,25 @@ class ThinkerWatcher:
                 }
 
         worker_id = cfg.resolved_worker_id()
+        effective_lease_seconds = min(
+            3600,
+            max(
+                30,
+                max(
+                    int(cfg.lease_seconds),
+                    int(cfg.max_analyze * cfg.stage2_timeout_s) + 180
+                    if cfg.max_analyze > 0 and cfg.stage2_timeout_s > 0
+                    else 0,
+                ),
+            ),
+        )
         try:
             batch = client.claim(
                 worker_id=worker_id,
                 max_organize=cfg.max_organize,
                 max_analyze=cfg.max_analyze,
                 max_bead_actions=cfg.max_bead_actions,
-                lease_seconds=cfg.lease_seconds,
+                lease_seconds=effective_lease_seconds,
             )
         except ThinkerApiError as exc:
             return {"ok": False, "skipped": False, "dry_run": False, "ts": now, "error": str(exc)}

@@ -843,6 +843,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             )
         return 0
 
+    ctl.async_slow_watchers = True
     safe_fp_fn = _make_safe_reload_fingerprint_fn()
     initial_fp = safe_fp_fn()
     stop = threading.Event()
