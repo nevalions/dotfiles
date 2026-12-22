@@ -15,10 +15,12 @@ import time
 import uuid
 from typing import Any, Callable
 
-from lib.beads import collect_local_beads, create_bead
+from lib.artifacts import factory_dir, freeze_candidate, preflight_candidate, write_json
+from lib.beads import collect_local_beads, create_bead, get_bead_detail
 from lib.forgejo_pr import deliver_pr
 from lib.jev_questions import FactoryJevRouter
 from lib.ledger import FactoryLedger
+from lib.repo_policy import resolve_repo_policy
 
 DEFAULT_MANIFEST_PATH = Path.home() / ".config" / "factory" / "portfolio-manifest.yaml"
 DEFAULT_PORTFOLIO_DIR = Path.home() / "code" / "portfolio"
@@ -28,6 +30,7 @@ DEFAULT_FORGEJO_URL = "https://git.butakov.su"
 DEFAULT_FORGEJO_TOKEN_FILE = Path.home() / ".config" / "forgejo" / "token"
 PORTFOLIO_SYNC_LABEL = "portfolio-sync"
 AUTO_FACTORY_LABEL = "auto-factory"
+TIER_A_ALLOWED_PATHS = frozenset({"src/data/telemetry.generated.json", "CV.md"})
 
 
 def get_fleet_role(home: Path | None = None) -> str:
@@ -120,14 +123,25 @@ def _build_collector_command(
 
 
 def _find_open_sync_bead(portfolio_dir: Path) -> str | None:
-    issues, _warnings = collect_local_beads([portfolio_dir], include_closed=False)
+    result = collect_local_beads([portfolio_dir], use_cache=False)
+    issues = result.get("issues") or []
+    errors = result.get("errors") or {}
+    if errors and not issues:
+        raise RuntimeError(f"Failed to list open beads in {portfolio_dir}: {errors}")
     for issue in issues:
-        status = str(issue.status or "").strip().lower()
-        if status in ("closed", "cancelled", "done"):
+        status = str(getattr(issue, "status", "") or "").strip().lower()
+        if status in ("closed", "cancelled", "done", "tombstone"):
             continue
-        labels = {str(lbl).strip().lower() for lbl in (issue.labels or ())}
-        if PORTFOLIO_SYNC_LABEL in labels or issue.title.lower().startswith("portfolio-sync:"):
-            return issue.issue_id
+        issue_id = str(getattr(issue, "id", "") or "").strip()
+        if not issue_id:
+            continue
+        if str(getattr(issue, "title", "") or "").strip().lower().startswith("portfolio-sync:"):
+            return issue_id
+        detail, _err = get_bead_detail(portfolio_dir, issue_id)
+        if detail is not None:
+            labels = {str(lbl).strip().lower() for lbl in (getattr(detail, "labels", None) or ())}
+            if PORTFOLIO_SYNC_LABEL in labels:
+                return str(getattr(detail, "id", "") or issue_id)
     return None
 
 
@@ -184,6 +198,16 @@ def _execute_tier_a_metrics_pr(
         if fetch.returncode != 0:
             raise RuntimeError(f"git fetch origin main failed: {fetch.stderr.strip()}")
 
+        base_sha_proc = run_cmd(
+            ["git", "-C", str(portfolio_dir), "rev-parse", "origin/main"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        base_sha = base_sha_proc.stdout.strip() if base_sha_proc.returncode == 0 else ""
+        if not base_sha:
+            raise RuntimeError(f"git rev-parse origin/main failed: {base_sha_proc.stderr.strip()}")
+
         add_wt = run_cmd(
             [
                 "git",
@@ -203,16 +227,17 @@ def _execute_tier_a_metrics_pr(
         if add_wt.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {add_wt.stderr.strip()}")
 
+        apply_cmd = [
+            sys.executable,
+            "-B",
+            str(worktree_dir / "scripts" / "portfolio_sync" / "apply_metrics.py"),
+            "--digest",
+            str(digest_path),
+            "--telemetry",
+            str(worktree_dir / "src" / "data" / "telemetry.generated.json"),
+        ]
         apply_proc = run_cmd(
-            [
-                sys.executable,
-                "-B",
-                str(worktree_dir / "scripts" / "portfolio_sync" / "apply_metrics.py"),
-                "--digest",
-                str(digest_path),
-                "--telemetry",
-                str(worktree_dir / "src" / "data" / "telemetry.generated.json"),
-            ],
+            apply_cmd,
             cwd=worktree_dir,
             capture_output=True,
             text=True,
@@ -221,8 +246,9 @@ def _execute_tier_a_metrics_pr(
         if apply_proc.returncode != 0:
             raise RuntimeError(f"apply_metrics.py failed: {apply_proc.stderr.strip()}")
 
+        val_cmd = [sys.executable, "-B", str(worktree_dir / "validate.py"), "--sync-cv"]
         val_proc = run_cmd(
-            [sys.executable, "-B", str(worktree_dir / "validate.py"), "--sync-cv"],
+            val_cmd,
             cwd=worktree_dir,
             capture_output=True,
             text=True,
@@ -232,36 +258,101 @@ def _execute_tier_a_metrics_pr(
             raise RuntimeError(f"validate.py --sync-cv failed: {val_proc.stderr.strip() or val_proc.stdout[-500:]}")
 
         status_proc = run_cmd(
-            ["git", "-C", str(worktree_dir), "status", "--porcelain"],
+            ["git", "-C", str(worktree_dir), "status", "--porcelain", "-uall"],
             capture_output=True,
             text=True,
             check=False,
         )
-        if not status_proc.stdout.strip():
+        if status_proc.returncode != 0:
+            raise RuntimeError(f"git status failed: {status_proc.stderr.strip()}")
+
+        changed_paths: set[str] = set()
+        touched_paths: set[str] = set()
+        for line in status_proc.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            rel = line[3:].strip()
+            if " -> " in rel:
+                old_rel, new_rel = (part.strip() for part in rel.split(" -> ", 1))
+                for candidate in (old_rel, new_rel):
+                    if candidate and candidate != ".factory" and not candidate.startswith(".factory/"):
+                        touched_paths.add(candidate)
+                        changed_paths.add(candidate)
+            elif rel and rel != ".factory" and not rel.startswith(".factory/"):
+                touched_paths.add(rel)
+                changed_paths.add(rel)
+
+        if not changed_paths:
             return {"outcome": "no_diff", "pr_url": "", "branch": branch}
 
+        disallowed = sorted(path for path in touched_paths if path not in TIER_A_ALLOWED_PATHS)
+        if disallowed:
+            raise RuntimeError(f"Tier-A portfolio-sync modified disallowed paths: {disallowed}")
+
+        sorted_changed = sorted(changed_paths)
+        title = f"chore(telemetry): refresh verified metrics ({as_of_date})"
         for cmd in (
-            ["git", "-C", str(worktree_dir), "add", "src/data/telemetry.generated.json", "CV.md"],
-            [
-                "git",
-                "-C",
-                str(worktree_dir),
-                "commit",
-                "-m",
-                f"chore(telemetry): refresh verified metrics ({as_of_date})",
-            ],
-            ["git", "-C", str(worktree_dir), "push", "-u", "origin", branch],
+            ["git", "-C", str(worktree_dir), "add", "--", *sorted_changed],
+            ["git", "-C", str(worktree_dir), "commit", "-m", title],
         ):
             proc = run_cmd(cmd, capture_output=True, text=True, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(f"{' '.join(cmd)} failed: {proc.stderr.strip()}")
 
+        policy = resolve_repo_policy(portfolio_dir)
+        fdir = factory_dir(worktree_dir)
+        write_json(
+            fdir / "task.json",
+            {
+                "lane_id": f"portfolio-sync-{as_of_date}",
+                "issue_id": f"portfolio-sync-{as_of_date}",
+                "title": title,
+                "repo_root": str(portfolio_dir.resolve()),
+                "repo_name": policy.repo_name,
+                "worktree_path": str(worktree_dir.resolve()),
+                "branch": branch,
+                "base_branch": "main",
+                "base_sha": base_sha,
+                "delivery_mode": "deliver",
+                "repo_policy": policy.to_dict(),
+            },
+        )
+        checks = [
+            {"command": " ".join(apply_cmd), "exit_code": apply_proc.returncode},
+            {"command": " ".join(val_cmd), "exit_code": val_proc.returncode},
+        ]
+        frozen = freeze_candidate(worktree_dir, base_sha, checks=checks, summary=title)
+        cand_sha = str(frozen["candidate_sha256"])
+        pf = preflight_candidate(
+            worktree_dir,
+            expected_sha=cand_sha,
+            base_branch="main",
+            write_artifact=True,
+        )
+        if not pf.get("sha_consistent") or not pf.get("all_checks_passed") or pf.get("dirty_non_factory"):
+            raise RuntimeError(
+                f"Tier-A preflight failed: sha_consistent={pf.get('sha_consistent')}, "
+                f"all_checks_passed={pf.get('all_checks_passed')}, "
+                f"dirty_non_factory={pf.get('dirty_non_factory')}"
+            )
+        (fdir / "review.md").write_text(
+            f"candidate_sha256: {cand_sha}\nVERDICT: PASS\n\n"
+            "Automated Tier-A quantitative telemetry refresh verified against Wall 4 allowlist "
+            "and passing apply_metrics.py + validate.py --sync-cv.\n",
+            encoding="utf-8",
+        )
+        body_file = fdir / "pr_body.md"
+        body_file.write_text(
+            "Automated Tier-A quantitative telemetry refresh generated from verified repo counters.\n\n"
+            f"- Date: `{as_of_date}`\n"
+            f"- Changed paths: {', '.join(f'`{path}`' for path in sorted_changed)}\n",
+            encoding="utf-8",
+        )
+
         pr_result = deliver_pr_fn(
             worktree_dir,
-            branch=branch,
-            base_branch="main",
-            title=f"chore(telemetry): refresh verified metrics ({as_of_date})",
-            body="Automated Tier-A quantitative telemetry refresh generated from verified repo counters.",
+            title=title,
+            body_file=body_file,
         )
         pr_url = ""
         if isinstance(pr_result, dict):
@@ -395,7 +486,7 @@ def run_portfolio_sync(
                         labels=(AUTO_FACTORY_LABEL, PORTFOLIO_SYNC_LABEL),
                         actor="factory:portfolio-sync",
                     )
-                    bead_id = str(getattr(created, "issue_id", "") or "")
+                    bead_id = str(getattr(created, "id", "") or getattr(created, "issue_id", "") or "")
                     outcome = "narrative_bead_created"
 
         record = active_ledger.record_portfolio_sync_run(

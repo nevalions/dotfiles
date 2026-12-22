@@ -47,6 +47,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
   - **Re-review of an unchanged `candidate_sha256`:** emit `PASS` iff every prior required `[KEY-*]` is resolved AND the required checks are green for that exact SHA; never re-FIX on new advisory items (put those in Advisory Notes).
 - NEVER emit `VERDICT: PASS` without green required checks recorded for the exact `candidate_sha256`.
 - If `.factory/checks.json` has `checks_count == 0` or any failed check, emit a `[KEY-CHECKS]` FIX citing `.factory/checks.json` — even when the diff otherwise looks correct (backstop for missing checks).
+- **Wall 5 (`portfolio-sync/*` OpSec & `review_pr`):** reject (`FIX`) any secrets/tokens, `@butakov.su` emails, `mailto:`, Tailscale/RFC1918 IPs, `.svc.cluster.local` FQDNs, internal hostnames, private client/repo names, or excluded clones; require every claim to trace to the scrubbed digest, Swiss datasheet editorial standard preserved, and paths restricted to `src/data/telemetry.generated.json`, `src/data/*.ts`, `CV.md`, `SKILLS_EVIDENCE_MATRIX.md`. Enforce `merge_mode: review_pr` on Tier-B narrative PRs (open PR, wait for PR CI, notify operator; never auto-merge).
 - After writing `.factory/review.md`, run `factory-ctl advance .` so `PASS`/`FIX`/`BLOCKED` transitions and nudges execute immediately.
 
 ## 3. Closeout Stage (Broad Factory Grant)
@@ -64,16 +65,6 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 
 When blocked at intake or review, write a compact JSON file with exact keys:
 ```json
-{
-  "goal": "<task goal>",
-  "stage": "<plan|implement|review|deliver>",
-  "files_changed": ["<path>"],
-  "tests_run": ["<cmd: exit_code>"],
-  "failure": "<concise root failure>",
-  "options": ["<option A>", "<option B>"],
-  "recommended": "<option>",
-  "risk": "<concise risk>",
-  "needs_human": false
-}
+{"goal":"<task goal>","stage":"<plan|implement|review|deliver>","files_changed":["<path>"],"tests_run":["<cmd: exit_code>"],"failure":"<concise root failure>","options":["<option A>","<option B>"],"recommended":"<option>","risk":"<concise risk>","needs_human":false}
 ```
 Set `"needs_human": false` by default so Factory HQ (`ceo`) triages and resolves policy, scope, deploy-approval (per `releases.json` auto-deploy settings), or cross-repo blockers first. Use `"needs_human": true` ONLY for real human-only decisions (product ambiguity unsettled by Honcho/Wiki/docs, destructive op, or secret rotation).
