@@ -183,7 +183,7 @@ const SNAPSHOT = {
 const TABS = ["dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config", "agents"];
 const snapshotFile = process.env.HQ_SNAPSHOT;
 const snapshots = { synthetic: SNAPSHOT, ...(snapshotFile ? { live: JSON.parse(readFileSync(snapshotFile, "utf8")) } : {}), empty: { schema: 1 } };
-const { default: FactoryHq } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
+const { default: FactoryHq, parseCfgNumber } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
 
 async function boot(snapshot, overrides) {
   const h = harness(snapshot, overrides);
@@ -2449,4 +2449,350 @@ test("findRepoTarget and BEADS SCAN target remote machine:repo strictly without 
   view3.openSpawnFromAlert(localMissingSnap.attention[0], cx3);
   assert.equal(view3.spawnDraft, null, "local portfolio error fails closed when only archlinux/portfolio is in catalog");
   assert.ok(view3.expanded.has("attention:beads:0"), "expands BEADS SCAN row on local/remote mismatch fail-closed");
+});
+
+test("parseCfgNumber validates integers, floats, bounds, empty values, and invalid text", () => {
+  assert.deepEqual(parseCfgNumber("12", { min: 1 }), { ok: true, empty: false, value: 12, error: null });
+  assert.deepEqual(parseCfgNumber(" 0 ", { min: 0 }), { ok: true, empty: false, value: 0, error: null });
+  assert.deepEqual(parseCfgNumber("-0", { min: 0 }), { ok: true, empty: false, value: 0, error: null });
+  assert.deepEqual(parseCfgNumber("250", { min: 0 }), { ok: true, empty: false, value: 250, error: null });
+  assert.deepEqual(parseCfgNumber("4.5", { min: 0, allowFloat: true }), { ok: true, empty: false, value: 4.5, error: null });
+  assert.deepEqual(parseCfgNumber("4,5", { min: 0, allowFloat: true }), { ok: true, empty: false, value: 4.5, error: null });
+  assert.deepEqual(parseCfgNumber("3.0", { min: 0, allowFloat: true }), { ok: true, empty: false, value: 3, error: null });
+  assert.deepEqual(parseCfgNumber("", { min: 0 }), { ok: false, empty: true, value: null, error: "empty" });
+  assert.deepEqual(parseCfgNumber("   ", { min: 0 }), { ok: false, empty: true, value: null, error: "empty" });
+  assert.deepEqual(parseCfgNumber("1.5", { min: 0, allowFloat: false }), { ok: false, empty: false, value: null, error: "integer" });
+  assert.deepEqual(parseCfgNumber("abc", { min: 0, allowFloat: false }), { ok: false, empty: false, value: null, error: "integer" });
+  assert.deepEqual(parseCfgNumber("abc", { min: 0, allowFloat: true }), { ok: false, empty: false, value: null, error: "number" });
+  assert.deepEqual(parseCfgNumber("1e3", { min: 0, allowFloat: true }), { ok: false, empty: false, value: null, error: "number" });
+  assert.deepEqual(parseCfgNumber("0", { min: 1 }), { ok: false, empty: false, value: null, error: "min 1" });
+  assert.deepEqual(parseCfgNumber("-1", { min: 0 }), { ok: false, empty: false, value: null, error: "min 0" });
+  assert.deepEqual(parseCfgNumber("21", { min: 0, max: 20 }), { ok: false, empty: false, value: null, error: "max 20" });
+});
+
+test("config tab numeric inputs support direct entry, apply button, focus guard, validation, refresh safety, and offline gating", async () => {
+  const makeSnap = (overrides = {}) => ({
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    proactive: {
+      enabled: true,
+      paused: false,
+      mode: "propose_and_labeled",
+      auto_spawn_work: true,
+      auto_spawn_work_max_priority: 2,
+      max_auto_lanes: 3,
+      ...(overrides.proactive ?? {}),
+    },
+    config: {
+      proactive: {
+        enabled: true,
+        paused: false,
+        mode: "propose_and_labeled",
+        auto_spawn_work: true,
+        auto_spawn_work_max_priority: 2,
+        max_auto_lanes: 3,
+        master_spawn_policy: "always",
+        master_max_auto_lanes: 2,
+        master_max_work_lanes: 1,
+        worker_max_auto_lanes: 1,
+        worker_max_work_lanes: null,
+        worker_auto_lanes: { archlinux: 2 },
+        worker_work_lanes: { archlinux: 1 },
+        preferred_worker: "archlinux",
+        max_proposals_per_tick: 3,
+        max_release_alerts_per_tick: 3,
+        poll_interval_s: 300,
+        cooldown_seconds: 3600,
+        proposal_escalation_seconds: 900,
+        min_free_ram_gb: 3,
+        min_free_disk_gb: 10,
+        max_held_lanes: null,
+        ...(overrides.proactive ?? {}),
+      },
+      fleet: { role: "master", host_name: "bay-claw", auto_discover_hc: false, poll_timeout_s: 25, max_lanes: 2, resolved_max_lanes: 2 },
+      kube_watch: {
+        enabled: true,
+        paused: false,
+        mode: "propose_and_renovate",
+        clusters: ["bay", "vas"],
+        watch_alerts: true,
+        watch_renovate: true,
+        watch_cves: true,
+        auto_close_resolved_alerts: false,
+        use_jev: true,
+        use_flash: true,
+        max_beads_per_tick: 5,
+        ...(overrides.kube_watch ?? {}),
+      },
+      releases: { auto_deploy_dev: true, auto_deploy_prod: false, bypass_risk_gates: false },
+      gates: { intake: true },
+      hosts: overrides.hosts ?? [
+        {
+          host: "archlinux",
+          role: "worker",
+          is_local: false,
+          online: true,
+          state: "connected",
+          active_lanes: 1,
+          held_lanes: 1,
+          max_lanes: 3,
+          max_held_lanes: 0,
+          max_held_lanes_override: 0,
+          auto_lanes: 2,
+          auto_lanes_override: 2,
+          work_lanes: 1,
+          work_lanes_override: 1,
+        },
+        {
+          host: "offline-box",
+          role: "worker",
+          is_local: false,
+          online: false,
+          state: "offline",
+          active_lanes: 0,
+          held_lanes: 0,
+          max_lanes: 2,
+          max_held_lanes: 2,
+          max_held_lanes_override: null,
+          auto_lanes: 1,
+          auto_lanes_override: null,
+          work_lanes: null,
+          work_lanes_override: null,
+        },
+      ],
+    },
+  });
+
+  const countInputs = (node) => {
+    if (typeof node === "string") return 0;
+    return (node.kind === "input" ? 1 : 0) + node.children.reduce((acc, ch) => acc + countInputs(ch), 0);
+  };
+
+  let currentSnap = makeSnap();
+  let failConfigExec = false;
+  const { view, cx, sink, settle } = await boot(currentSnap, { props: { tab: "config" } });
+  globalThis.__hq.herdr.exec = async (cmd, args, opts) => {
+    sink.execs.push({ cmd, args, opts });
+    if (args[0] === "hq-snapshot") return { code: 0, stdout: JSON.stringify(currentSnap), stderr: "" };
+    if (failConfigExec && args.includes("config")) return { code: 1, stdout: "", stderr: "rejected" };
+    return { code: 0, stdout: "ok", stderr: "" };
+  };
+
+  sink.handlers.length = 0;
+  const root = view.render(cx)[ELEMENT];
+  const expectedIds = [
+    "host-archlinux-max",
+    "host-archlinux-auto",
+    "host-archlinux-work",
+    "host-archlinux-held",
+    "host-offline-box-max",
+    "host-offline-box-auto",
+    "host-offline-box-work",
+    "host-offline-box-held",
+    "cfg-max-auto",
+    "cfg-def-w-auto",
+    "cfg-def-w-work",
+    "cfg-held-ov",
+    "cfg-props",
+    "cfg-rel-al",
+    "cfg-ram",
+    "cfg-disk",
+    "cfg-kw-beads",
+  ];
+  for (const id of expectedIds) {
+    assert.ok(view.cfgInputs.has(id), `expected InputState for ${id}`);
+  }
+  assert.equal(view.cfgInputs.get("host-archlinux-held").state.value(), "0", "held cap 0 populates numeric 0");
+  assert.equal(view.cfgInputs.get("cfg-def-w-work").state.value(), "", "nullable auto field keeps empty value for placeholder");
+  assert.equal(view.cfgInputs.get("cfg-held-ov").state.value(), "", "nullable global held cap keeps empty value for placeholder");
+  assert.equal(countInputs(root), 15, "offline host disables max and held inputs while keeping auto/work editable");
+
+  const maxAuto = view.cfgInputs.get("cfg-max-auto");
+  maxAuto.state.emit("focus", {}, cx);
+  maxAuto.state.set_value("8");
+  maxAuto.state.emit("change", {}, cx);
+  assert.equal(view.cfgFocusedId, "cfg-max-auto");
+  assert.equal(maxAuto.dirty, true);
+
+  for (const k of ["1", "2", "r", "h", "l", "tab"]) {
+    view.onKey({ key: k }, cx);
+    assert.equal(view.tab, "config", `key ${k} must not switch tabs while cfg input is focused`);
+  }
+
+  view.onKey({ key: "escape" }, cx);
+  assert.equal(view.cfgFocusedId, null);
+  assert.equal(maxAuto.dirty, false);
+  assert.equal(maxAuto.state.value(), "3");
+
+  view.onKey({ key: "1" }, cx);
+  assert.equal(view.tab, "beads", "escape restores normal tab shortcuts");
+  view.onKey({ key: "9" }, cx);
+  assert.equal(view.tab, "config");
+
+  sink.execs.length = 0;
+  maxAuto.state.emit("focus", {}, cx);
+  maxAuto.state.set_value("3");
+  maxAuto.state.emit("change", {}, cx);
+  maxAuto.state.emit("submit", {}, cx);
+  await settle();
+  assert.equal(sink.execs.filter((e) => e.args.includes("config")).length, 0, "no-op submit skips exec");
+
+  const defWork = view.cfgInputs.get("cfg-def-w-work");
+  defWork.state.emit("focus", {}, cx);
+  defWork.state.set_value("");
+  defWork.state.emit("submit", {}, cx);
+  await settle();
+  assert.equal(sink.execs.filter((e) => e.args.includes("config")).length, 0, "empty submit skips exec");
+
+  const hostMax = view.cfgInputs.get("host-archlinux-max");
+  hostMax.state.emit("focus", {}, cx);
+  hostMax.state.set_value("0");
+  hostMax.state.emit("change", {}, cx);
+  hostMax.state.emit("submit", {}, cx);
+  await settle();
+  assert.equal(hostMax.error, "min 1");
+  assert.equal(view.flash.ok, false);
+  assert.equal(sink.execs.filter((e) => e.args.includes("config")).length, 0, "below-min submit skips exec");
+
+  hostMax.state.set_value("1.5");
+  hostMax.state.emit("change", {}, cx);
+  hostMax.state.emit("submit", {}, cx);
+  await settle();
+  assert.equal(hostMax.error, "integer");
+  assert.equal(sink.execs.filter((e) => e.args.includes("config")).length, 0, "float on int field skips exec");
+
+  hostMax.state.set_value("6");
+  hostMax.state.emit("change", {}, cx);
+  hostMax.state.emit("submit", {}, cx);
+  await settle();
+  const hostMaxCall = sink.execs.find((e) => e.args.includes("--max-lanes"));
+  assert.deepEqual(hostMaxCall.args, ["--on", "bay-claw", "config", "host", "archlinux", "--max-lanes", "6"]);
+
+  sink.execs.length = 0;
+  const ramInput = view.cfgInputs.get("cfg-ram");
+  ramInput.state.emit("focus", {}, cx);
+  ramInput.state.set_value("4,5");
+  ramInput.state.emit("change", {}, cx);
+  ramInput.state.emit("submit", {}, cx);
+  await settle();
+  const ramCall = sink.execs.find((e) => e.args.includes("--min-free-ram"));
+  assert.deepEqual(ramCall.args, ["--on", "bay-claw", "config", "proactive", "--min-free-ram", "4.5"]);
+
+  sink.execs.length = 0;
+  const diskInput = view.cfgInputs.get("cfg-disk");
+  diskInput.state.emit("focus", {}, cx);
+  diskInput.state.set_value("250");
+  diskInput.state.emit("change", {}, cx);
+  diskInput.state.emit("submit", {}, cx);
+  await settle();
+  const diskCall = sink.execs.find((e) => e.args.includes("--min-free-disk"));
+  assert.deepEqual(diskCall.args, ["--on", "bay-claw", "config", "proactive", "--min-free-disk", "250"]);
+
+  sink.execs.length = 0;
+  const kwInput = view.cfgInputs.get("cfg-kw-beads");
+  kwInput.state.emit("focus", {}, cx);
+  kwInput.state.set_value("12");
+  kwInput.state.emit("change", {}, cx);
+  kwInput.state.emit("blur", {}, cx);
+  assert.equal(view.cfgFocusedId, null, "blur releases keyboard focus guard");
+  assert.equal(kwInput.dirty, true, "blur preserves dirty draft for inline apply button");
+  sink.handlers.length = 0;
+  view.render(cx);
+  const applyBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node) === "✓");
+  assert.ok(applyBtn, "expected inline ✓ apply button while dirty");
+  applyBtn.fn({}, cx);
+  await settle();
+  const kwCall = sink.execs.find((e) => e.args.includes("--max-beads"));
+  assert.deepEqual(kwCall.args, ["--on", "bay-claw", "config", "kube-watch", "--max-beads", "12"]);
+
+  maxAuto.state.emit("focus", {}, cx);
+  maxAuto.state.set_value("9");
+  maxAuto.state.emit("change", {}, cx);
+  maxAuto.state.emit("blur", {}, cx);
+  currentSnap = makeSnap({ proactive: { max_auto_lanes: 5, max_proposals_per_tick: 7 } });
+  view.refresh(cx, { fresh: true });
+  await settle();
+  view.render(cx);
+  assert.equal(maxAuto.state.value(), "9", "refresh does not clobber dirty draft");
+  assert.equal(view.cfgInputs.get("cfg-props").state.value(), "7", "refresh updates clean unfocused inputs");
+
+  sink.execs.length = 0;
+  sink.handlers.length = 0;
+  view.render(cx);
+  const decBtns = sink.handlers.filter((h) => h.kind === "on_click" && text(h.node) === "−");
+  assert.ok(decBtns[0], "expected cfg-max-auto − button");
+  decBtns[0].fn({}, cx);
+  await settle();
+  assert.equal(maxAuto.dirty, false, "clicking − clears pending dirty draft");
+  assert.deepEqual(sink.execs.find((e) => e.args.includes("config")).args, ["--on", "bay-claw", "config", "proactive", "--max-auto-lanes", "4"]);
+
+  const propsInput = view.cfgInputs.get("cfg-props");
+  propsInput.state.emit("focus", {}, cx);
+  propsInput.state.set_value("99");
+  propsInput.state.emit("change", {}, cx);
+  view.setTab("dash", cx);
+  assert.equal(view.cfgFocusedId, null, "setTab blurs active config input");
+  view.setTab("config", cx);
+
+  sink.execs.length = 0;
+  view.render(cx);
+  const stepMaxAuto = view.cfgInputs.get("cfg-max-auto");
+  stepMaxAuto.state.emit("focus", {}, cx);
+  stepMaxAuto.state.set_value("14");
+  stepMaxAuto.state.emit("change", {}, cx);
+  failConfigExec = true;
+  stepMaxAuto.state.emit("submit", {}, cx);
+  await settle();
+  view.render(cx);
+  assert.equal(stepMaxAuto.state.value(), "5", "failed commit reverts input to refreshed snapshot value");
+
+  hostMax.state.emit("focus", {}, cx);
+  hostMax.state.set_value("15");
+  hostMax.state.emit("change", {}, cx);
+  currentSnap = makeSnap({
+    proactive: { max_auto_lanes: 5, min_free_ram_gb: 4.5, min_free_disk_gb: 12.5 },
+    hosts: [
+      {
+        host: "archlinux",
+        role: "worker",
+        is_local: false,
+        online: false,
+        state: "offline",
+        active_lanes: 0,
+        held_lanes: 0,
+        max_lanes: 4,
+        max_held_lanes: 2,
+        max_held_lanes_override: null,
+        auto_lanes: 2,
+        auto_lanes_override: 2,
+        work_lanes: 1,
+        work_lanes_override: 1,
+      },
+    ],
+  });
+  view.refresh(cx, { fresh: true });
+  await settle();
+  view.busyAction = "test-busy";
+  const busyText = text(view.render(cx)[ELEMENT]);
+  view.busyAction = null;
+  assert.equal(hostMax.dirty, false, "going offline clears stale dirty draft");
+  assert.equal(hostMax.state.value(), "4", "going offline syncs refreshed value");
+  assert.match(busyText, /4\.5/, "float RAM fallback text preserves decimal");
+  assert.match(busyText, /12\.5/, "float Disk fallback text preserves decimal");
+
+  sink.execs.length = 0;
+  failConfigExec = false;
+  sink.handlers.length = 0;
+  view.render(cx);
+  const allInc = sink.handlers.filter((h) => h.kind === "on_click" && text(h.node) === "+");
+  const maxAutoInc = allInc[0];
+  assert.ok(maxAutoInc);
+  stepMaxAuto.state.emit("focus", {}, cx);
+  stepMaxAuto.state.set_value("17");
+  stepMaxAuto.state.emit("change", {}, cx);
+  maxAutoInc.fn({}, cx);
+  await settle();
+  assert.equal(stepMaxAuto.dirty, false, "clicking + clears pending dirty draft");
+  assert.equal(sink.execs.filter((e) => e.args.includes("config")).length, 1, "clicking + fires only one config exec");
+  assert.deepEqual(sink.execs.find((e) => e.args.includes("config")).args, ["--on", "bay-claw", "config", "proactive", "--max-auto-lanes", "6"]);
 });

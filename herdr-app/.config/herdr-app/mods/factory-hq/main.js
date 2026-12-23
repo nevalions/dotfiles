@@ -30,6 +30,28 @@ const LANE_SORTS = ["urgency", "updated", "created", "stage", "elapsed", "lane"]
 const BEAD_STATUSES = ["all", "open", "in_progress", "blocked", "closed"];
 const REPO_FILTERS = ["all", "enabled", "prioritized", "disabled"];
 
+export function parseCfgNumber(raw, { min = 0, max = null, allowFloat = false } = {}) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return { ok: false, empty: true, value: null, error: "empty" };
+  const normalized = allowFloat ? trimmed.replace(",", ".") : trimmed;
+  const re = allowFloat ? /^-?\d+(?:\.\d+)?$/ : /^-?\d+$/;
+  if (!re.test(normalized)) {
+    return { ok: false, empty: false, value: null, error: allowFloat ? "number" : "integer" };
+  }
+  const n = Number(normalized);
+  if (!Number.isFinite(n)) {
+    return { ok: false, empty: false, value: null, error: "number" };
+  }
+  if (min !== null && min !== undefined && n < min) {
+    return { ok: false, empty: false, value: null, error: `min ${min}` };
+  }
+  if (max !== null && max !== undefined && n > max) {
+    return { ok: false, empty: false, value: null, error: `max ${max}` };
+  }
+  const value = n === 0 ? 0 : allowFloat ? n : Math.trunc(n);
+  return { ok: true, empty: false, value, error: null };
+}
+
 export function palette(t) {
   return {
     perm: "#fab387",
@@ -756,6 +778,8 @@ export default class FactoryHq extends View {
     this.spawnNoteFocused = false;
     this.spawnTitleInput = null;
     this.spawnNoteInput = null;
+    this.cfgInputs = new Map();
+    this.cfgFocusedId = null;
     this.focus = cx.focus_handle();
     if (checking()) return;
     if (typeof InputState?.new === "function") {
@@ -1003,6 +1027,14 @@ export default class FactoryHq extends View {
   }
 
   setTab(id, cx = null) {
+    if (id !== "config" && this.cfgFocusedId) {
+      const entry = this.cfgInputs.get(this.cfgFocusedId);
+      if (entry) {
+        entry.focused = false;
+        entry.state?.blur?.();
+      }
+      this.cfgFocusedId = null;
+    }
     this.tab = id;
     this.pending = null;
     if (!cx || !this.data) return;
@@ -1475,6 +1507,15 @@ export default class FactoryHq extends View {
           this.spawnNoteInput?.blur?.();
           this.spawnNoteFocused = false;
         }
+        this.focus?.focus();
+        cx.stop_propagation();
+        cx.notify();
+      }
+      return;
+    }
+    if (this.cfgFocusedId) {
+      if (key === "escape") {
+        this.revertCfgInput(this.cfgFocusedId, { blur: true });
         this.focus?.focus();
         cx.stop_propagation();
         cx.notify();
@@ -5358,35 +5399,248 @@ export default class FactoryHq extends View {
     };
   }
 
-  cfgStepper(t, c, id, label, valueText, { onDec, onInc, onReset = null, decDisabled = false, incDisabled = false, sub = "", tone = null } = {}) {
+  formatCfgNumber(v, allowFloat = false) {
+    if (v === null || v === undefined || !Number.isFinite(Number(v))) return "";
+    const n = Number(v);
+    return allowFloat ? String(n === 0 ? 0 : n) : String(Math.round(n === 0 ? 0 : n));
+  }
+
+  revertCfgInput(id, { blur = false } = {}) {
+    const entry = this.cfgInputs.get(id);
+    if (!entry) return;
+    const restored = entry.lastSynced ?? "";
+    entry.suppressChange = true;
+    try {
+      entry.state?.set_value?.(restored);
+    } finally {
+      entry.suppressChange = false;
+    }
+    entry.draft = restored;
+    entry.dirty = false;
+    entry.error = null;
+    if (blur) {
+      entry.focused = false;
+      if (this.cfgFocusedId === id) this.cfgFocusedId = null;
+      entry.state?.blur?.();
+    }
+  }
+
+  commitCfgInput(id, cx) {
+    const entry = this.cfgInputs.get(id);
+    if (!entry || entry.disabled || this.busyAction) return;
+    const raw = String(entry.state?.value?.() ?? entry.draft ?? "");
+    const parsed = parseCfgNumber(raw, { min: entry.min, max: entry.max, allowFloat: entry.allowFloat });
+    if (parsed.empty) {
+      this.revertCfgInput(id, { blur: true });
+      this.focus?.focus();
+      cx.notify();
+      return;
+    }
+    if (!parsed.ok) {
+      entry.error = parsed.error;
+      this.flash = { ok: false, text: `${entry.label}: ${parsed.error}`, at: Date.now() };
+      cx.notify();
+      return;
+    }
+    if (entry.numericValue !== null && parsed.value === entry.numericValue) {
+      this.revertCfgInput(id, { blur: true });
+      this.focus?.focus();
+      cx.notify();
+      return;
+    }
+    const formatted = this.formatCfgNumber(parsed.value, entry.allowFloat);
+    entry.dirty = false;
+    entry.error = null;
+    entry.focused = false;
+    if (this.cfgFocusedId === id) this.cfgFocusedId = null;
+    entry.draft = formatted;
+    entry.lastSynced = formatted;
+    entry.suppressChange = true;
+    try {
+      entry.state?.set_value?.(formatted);
+    } finally {
+      entry.suppressChange = false;
+    }
+    entry.state?.blur?.();
+    this.focus?.focus();
+    entry.onCommit(parsed.value, cx);
+    cx.notify();
+  }
+
+  ensureCfgInput(id, { label, numericValue, placeholder, min = 0, max = null, allowFloat = false, disabled = false, onCommit = null }) {
+    if (checking() || typeof InputState?.new !== "function" || typeof onCommit !== "function") return null;
+    let entry = this.cfgInputs.get(id);
+    if (!entry) {
+      const state = InputState.new({ placeholder: String(placeholder ?? "") });
+      entry = {
+        id,
+        state,
+        focused: false,
+        dirty: false,
+        draft: "",
+        lastSynced: null,
+        suppressChange: false,
+        error: null,
+        label,
+        numericValue: null,
+        min,
+        max,
+        allowFloat,
+        disabled,
+        onCommit,
+      };
+      state.on("change", (_e, cx) => {
+        if (entry.suppressChange) return;
+        const val = String(entry.state.value() ?? "");
+        entry.draft = val;
+        entry.dirty = val !== (entry.lastSynced ?? "");
+        entry.error = null;
+        cx.notify();
+      });
+      state.on("focus", (_e, cx) => {
+        entry.focused = true;
+        this.cfgFocusedId = id;
+        cx.notify();
+      });
+      state.on("blur", (_e, cx) => {
+        entry.focused = false;
+        if (this.cfgFocusedId === id) this.cfgFocusedId = null;
+        cx.notify();
+      });
+      state.on("submit", (_e, cx) => {
+        this.commitCfgInput(id, cx);
+      });
+      this.cfgInputs.set(id, entry);
+    }
+    entry.label = label;
+    entry.min = min;
+    entry.max = max;
+    entry.allowFloat = allowFloat;
+    entry.disabled = disabled;
+    entry.onCommit = onCommit;
+    entry.numericValue =
+      numericValue !== null && numericValue !== undefined && Number.isFinite(Number(numericValue)) ? Number(numericValue) : null;
+    if (disabled) {
+      if (entry.focused) {
+        entry.focused = false;
+        if (this.cfgFocusedId === id) this.cfgFocusedId = null;
+        entry.state?.blur?.();
+      }
+      if (entry.dirty || entry.error) {
+        entry.dirty = false;
+        entry.error = null;
+      }
+    }
+    if (!entry.focused && !entry.dirty) {
+      const syncedText = this.formatCfgNumber(entry.numericValue, allowFloat);
+      if (entry.lastSynced !== syncedText) {
+        entry.suppressChange = true;
+        try {
+          entry.state.set_value(syncedText);
+        } finally {
+          entry.suppressChange = false;
+        }
+        entry.draft = syncedText;
+        entry.lastSynced = syncedText;
+        entry.error = null;
+      }
+    }
+    return entry;
+  }
+
+  cfgStepper(
+    t,
+    c,
+    id,
+    label,
+    valueText,
+    {
+      onDec,
+      onInc,
+      onReset = null,
+      onCommit = null,
+      inputValue = undefined,
+      placeholder = null,
+      min = 0,
+      max = null,
+      allowFloat = false,
+      inputDisabled = false,
+      decDisabled = false,
+      incDisabled = false,
+      sub = "",
+      tone = null,
+    } = {},
+  ) {
     const busy = Boolean(this.busyAction);
     const accent = tone ?? t.foreground;
+    const rawNum =
+      inputValue !== undefined
+        ? inputValue
+        : typeof valueText === "number"
+          ? valueText
+          : /^-?\d+(?:\.\d+)?$/.test(String(valueText))
+            ? Number(valueText)
+            : null;
+    const entry = this.ensureCfgInput(id, {
+      label,
+      numericValue: rawNum,
+      placeholder: placeholder ?? (rawNum === null ? String(valueText) : ""),
+      min,
+      max,
+      allowFloat,
+      disabled: inputDisabled,
+      onCommit,
+    });
+    const editable = Boolean(entry && !inputDisabled && !busy);
+    const statusText = entry?.error ? entry.error : entry?.focused ? "enter ↵" : entry?.dirty ? "unsaved" : sub;
+    const statusTone = entry?.error ? c.alert : entry?.focused ? t.accent : entry?.dirty ? c.warn : t.muted;
+    const wrapStep = (fn) => (e, cx) => {
+      this.revertCfgInput(id, { blur: true });
+      fn?.(e, cx);
+    };
     return v_flex()
-      .min_w(132)
+      .min_w(156)
       .px(10)
       .py(7)
       .gap(4)
       .rounded(8)
       .bg(t.raised)
       .border_1()
-      .border_color(t.border)
+      .border_color(entry?.error ? alpha(c.alert, 0.7) : entry?.dirty ? alpha(c.warn, 0.65) : t.border)
       .child(
         h_flex()
           .justify_between()
           .items_center()
           .gap(6)
           .child(div().text_size(10).font_medium().text_color(t.dim).child(label.toUpperCase()))
-          .when(Boolean(sub), (el) => el.child(div().text_size(9).text_color(t.muted).child(sub))),
+          .when(Boolean(statusText), (el) => el.child(div().text_size(9).text_color(statusTone).child(statusText))),
       )
       .child(
         h_flex()
           .gap(4)
           .items_center()
-          .child(this.button(t, `${id}-dec`, "−", { tone: t.muted, disabled: busy || decDisabled, onClick: onDec }))
-          .child(div().flex_1().min_w(36).text_center().text_size(12).font_semibold().text_color(accent).child(String(valueText)))
-          .child(this.button(t, `${id}-inc`, "+", { tone: c.info, disabled: busy || incDisabled, onClick: onInc }))
+          .child(this.button(t, `${id}-dec`, "−", { tone: t.muted, disabled: busy || decDisabled, onClick: wrapStep(onDec) }))
+          .child(
+            editable
+              ? Input.new(entry.state)
+                  .flex_1()
+                  .min_w(44)
+                  .h(24)
+                  .px(6)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(entry.error ? c.alert : entry.focused ? t.accent : entry.dirty ? c.warn : t.border)
+                  .bg(t.background)
+                  .text_size(12)
+                  .text_color(entry.error ? c.alert : accent)
+              : div().flex_1().min_w(44).text_center().text_size(12).font_semibold().text_color(accent).child(String(valueText)),
+          )
+          .child(this.button(t, `${id}-inc`, "+", { tone: c.info, disabled: busy || incDisabled, onClick: wrapStep(onInc) }))
+          .when(editable && entry.dirty, (el) =>
+            el.child(this.button(t, `${id}-apply`, "✓", { tone: c.ok, disabled: busy, onClick: (_e, cx) => this.commitCfgInput(id, cx) })),
+          )
           .when(typeof onReset === "function", (el) =>
-            el.child(this.button(t, `${id}-rst`, "×", { tone: t.dim, disabled: busy, onClick: onReset })),
+            el.child(this.button(t, `${id}-rst`, "×", { tone: t.dim, disabled: busy, onClick: wrapStep(onReset) })),
           ),
       );
   }
@@ -5445,8 +5699,19 @@ export default class FactoryHq extends View {
             this.cfgStepper(t, c, `host-${h.host}-max`, "Total lanes", totalText, {
               sub: remoteOffline ? "offline" : "fleet.json",
               tone: c.info,
+              inputValue: maxLanes,
+              placeholder: "?",
+              min: 1,
+              inputDisabled: remoteOffline,
               decDisabled: remoteOffline || maxLanes === null || maxLanes <= 1,
               incDisabled: remoteOffline || (maxLanes !== null && maxLanes >= 16),
+              onCommit: (v, cx) =>
+                this.cfgAction(
+                  `host-${h.host}-max-set`,
+                  `${h.host} max_lanes ${v}`,
+                  ["config", "host", h.host, "--max-lanes", String(v)],
+                  cx,
+                ),
               onDec: (_e, cx) =>
                 this.cfgAction(
                   `host-${h.host}-max-dec`,
@@ -5467,8 +5732,13 @@ export default class FactoryHq extends View {
             this.cfgStepper(t, c, `host-${h.host}-auto`, "Auto lanes", autoText, {
               sub: autoSub,
               tone: c.ok,
+              inputValue: autoLanes,
+              placeholder: "∞",
+              min: 0,
               decDisabled: autoLanes !== null && autoLanes <= 0,
               incDisabled: autoLanes !== null && autoLanes >= 16,
+              onCommit: (v, cx) =>
+                this.cfgAction(`host-${h.host}-auto-set`, `${h.host} auto_lanes ${v}`, ["config", "host", h.host, "--auto-lanes", String(v)], cx),
               onDec: (_e, cx) => {
                 const next = autoLanes === null ? 1 : Math.max(0, autoLanes - 1);
                 this.cfgAction(`host-${h.host}-auto-dec`, `${h.host} auto_lanes ${next}`, ["config", "host", h.host, "--auto-lanes", String(next)], cx);
@@ -5486,8 +5756,13 @@ export default class FactoryHq extends View {
             this.cfgStepper(t, c, `host-${h.host}-work`, "Work lanes", workText, {
               sub: workSub,
               tone: workLanes === 0 ? c.warn : c.violet,
+              inputValue: workLanes,
+              placeholder: "∞",
+              min: 0,
               decDisabled: workLanes !== null && workLanes <= 0,
               incDisabled: workLanes !== null && workLanes >= 16,
+              onCommit: (v, cx) =>
+                this.cfgAction(`host-${h.host}-work-set`, `${h.host} work_lanes ${v}`, ["config", "host", h.host, "--work-lanes", String(v)], cx),
               onDec: (_e, cx) => {
                 const base = workLanes !== null ? workLanes : autoLanes !== null ? autoLanes : 1;
                 const next = Math.max(0, base - 1);
@@ -5507,8 +5782,14 @@ export default class FactoryHq extends View {
             this.cfgStepper(t, c, `host-${h.host}-held`, "Held cap", heldText, {
               sub: remoteOffline ? "offline" : heldSub,
               tone: heldOver === 0 ? t.dim : c.warn,
+              inputValue: heldOver === 0 ? 0 : heldCap,
+              placeholder: "auto",
+              min: 0,
+              inputDisabled: remoteOffline,
               decDisabled: remoteOffline || heldOver === 0,
               incDisabled: remoteOffline || (heldCap !== null && heldCap >= 16),
+              onCommit: (v, cx) =>
+                this.cfgAction(`host-${h.host}-held-set`, `${h.host} max_held_lanes ${v}`, ["config", "host", h.host, "--max-held-lanes", String(v)], cx),
               onDec: (_e, cx) => {
                 const base = heldOver !== null && heldOver !== undefined ? heldOver : heldCap ?? 2;
                 const next = Math.max(0, base - 1);
@@ -5716,8 +5997,11 @@ export default class FactoryHq extends View {
                   this.cfgStepper(t, c, "cfg-max-auto", "Fleet auto lanes", pMaxAuto, {
                     sub: "total",
                     tone: c.ok,
+                    inputValue: pMaxAuto,
+                    min: 0,
                     decDisabled: pMaxAuto <= 0,
                     incDisabled: pMaxAuto >= 20,
+                    onCommit: (v, cx) => this.cfgAction("cfg-max-auto-set", `Fleet max auto lanes ${v}`, ["config", "proactive", "--max-auto-lanes", String(v)], cx),
                     onDec: (_e, cx) => this.cfgAction("cfg-max-auto-dec", `Fleet max auto lanes ${Math.max(0, pMaxAuto - 1)}`, ["config", "proactive", "--max-auto-lanes", String(Math.max(0, pMaxAuto - 1))], cx),
                     onInc: (_e, cx) => this.cfgAction("cfg-max-auto-inc", `Fleet max auto lanes ${pMaxAuto + 1}`, ["config", "proactive", "--max-auto-lanes", String(pMaxAuto + 1)], cx),
                   }),
@@ -5726,8 +6010,12 @@ export default class FactoryHq extends View {
                   this.cfgStepper(t, c, "cfg-def-w-auto", "Def worker auto", pWorkerAuto === null ? "∞" : pWorkerAuto, {
                     sub: "fallback",
                     tone: c.info,
+                    inputValue: pWorkerAuto,
+                    placeholder: "∞",
+                    min: 0,
                     decDisabled: pWorkerAuto !== null && pWorkerAuto <= 0,
                     incDisabled: pWorkerAuto !== null && pWorkerAuto >= 16,
+                    onCommit: (v, cx) => this.cfgAction("cfg-def-w-auto-set", `Default worker auto ${v}`, ["config", "proactive", "--worker-max-lanes", String(v)], cx),
                     onDec: (_e, cx) => {
                       const next = pWorkerAuto === null ? 1 : Math.max(0, pWorkerAuto - 1);
                       this.cfgAction("cfg-def-w-auto-dec", `Default worker auto ${next}`, ["config", "proactive", "--worker-max-lanes", String(next)], cx);
@@ -5745,8 +6033,12 @@ export default class FactoryHq extends View {
                   this.cfgStepper(t, c, "cfg-def-w-work", "Def worker work", pWorkerWork === null ? "auto" : pWorkerWork, {
                     sub: "fallback",
                     tone: c.violet,
+                    inputValue: pWorkerWork,
+                    placeholder: "auto",
+                    min: 0,
                     decDisabled: pWorkerWork !== null && pWorkerWork <= 0,
                     incDisabled: pWorkerWork !== null && pWorkerWork >= 16,
+                    onCommit: (v, cx) => this.cfgAction("cfg-def-w-work-set", `Default worker work ${v}`, ["config", "proactive", "--worker-work-lanes", String(v)], cx),
                     onDec: (_e, cx) => {
                       const next = pWorkerWork === null ? Math.max(0, (pWorkerAuto ?? 1) - 1) : Math.max(0, pWorkerWork - 1);
                       this.cfgAction("cfg-def-w-work-dec", `Default worker work ${next}`, ["config", "proactive", "--worker-work-lanes", String(next)], cx);
@@ -5762,10 +6054,14 @@ export default class FactoryHq extends View {
                 )
                 .child(
                   this.cfgStepper(t, c, "cfg-held-ov", "Global held cap", pMaxHeld === null ? "auto" : pMaxHeld === 0 ? "off" : pMaxHeld, {
-                    sub: pMaxHeld === null ? "per-host" : "override",
+                    sub: pMaxHeld === null ? "per-host" : pMaxHeld === 0 ? "off" : "override",
                     tone: c.warn,
+                    inputValue: pMaxHeld,
+                    placeholder: "auto",
+                    min: 0,
                     decDisabled: pMaxHeld === 0,
                     incDisabled: pMaxHeld !== null && pMaxHeld >= 16,
+                    onCommit: (v, cx) => this.cfgAction("cfg-held-ov-set", `Global held cap ${v}`, ["config", "proactive", "--max-held-lanes", String(v)], cx),
                     onDec: (_e, cx) => {
                       const next = pMaxHeld === null ? 2 : Math.max(0, pMaxHeld - 1);
                       this.cfgAction("cfg-held-ov-dec", `Global held cap ${next}`, ["config", "proactive", "--max-held-lanes", String(next)], cx);
@@ -5781,34 +6077,48 @@ export default class FactoryHq extends View {
                 )
                 .child(
                   this.cfgStepper(t, c, "cfg-props", "Proposals/tick", pProposals, {
+                    inputValue: pProposals,
+                    min: 0,
                     decDisabled: pProposals <= 0,
                     incDisabled: pProposals >= 10,
+                    onCommit: (v, cx) => this.cfgAction("cfg-props-set", `Proposals/tick ${v}`, ["config", "proactive", "--max-proposals", String(v)], cx),
                     onDec: (_e, cx) => this.cfgAction("cfg-props-dec", `Proposals/tick ${Math.max(0, pProposals - 1)}`, ["config", "proactive", "--max-proposals", String(Math.max(0, pProposals - 1))], cx),
                     onInc: (_e, cx) => this.cfgAction("cfg-props-inc", `Proposals/tick ${pProposals + 1}`, ["config", "proactive", "--max-proposals", String(pProposals + 1)], cx),
                   }),
                 )
                 .child(
                   this.cfgStepper(t, c, "cfg-rel-al", "Rel alerts/tick", pRelAlerts, {
+                    inputValue: pRelAlerts,
+                    min: 0,
                     decDisabled: pRelAlerts <= 0,
                     incDisabled: pRelAlerts >= 10,
+                    onCommit: (v, cx) => this.cfgAction("cfg-rel-al-set", `Release alerts/tick ${v}`, ["config", "proactive", "--max-release-alerts", String(v)], cx),
                     onDec: (_e, cx) => this.cfgAction("cfg-rel-al-dec", `Release alerts/tick ${Math.max(0, pRelAlerts - 1)}`, ["config", "proactive", "--max-release-alerts", String(Math.max(0, pRelAlerts - 1))], cx),
                     onInc: (_e, cx) => this.cfgAction("cfg-rel-al-inc", `Release alerts/tick ${pRelAlerts + 1}`, ["config", "proactive", "--max-release-alerts", String(pRelAlerts + 1)], cx),
                   }),
                 )
                 .child(
-                  this.cfgStepper(t, c, "cfg-ram", "Min RAM GiB", pMinRam.toFixed(0), {
+                  this.cfgStepper(t, c, "cfg-ram", "Min RAM GiB", this.formatCfgNumber(pMinRam, true), {
                     sub: "master",
+                    inputValue: pMinRam,
+                    min: 0,
+                    allowFloat: true,
                     decDisabled: pMinRam <= 0,
                     incDisabled: pMinRam >= 32,
+                    onCommit: (v, cx) => this.cfgAction("cfg-ram-set", `Min RAM ${v} GiB`, ["config", "proactive", "--min-free-ram", String(v)], cx),
                     onDec: (_e, cx) => this.cfgAction("cfg-ram-dec", `Min RAM ${Math.max(0, pMinRam - 1)} GiB`, ["config", "proactive", "--min-free-ram", String(Math.max(0, pMinRam - 1))], cx),
                     onInc: (_e, cx) => this.cfgAction("cfg-ram-inc", `Min RAM ${pMinRam + 1} GiB`, ["config", "proactive", "--min-free-ram", String(pMinRam + 1)], cx),
                   }),
                 )
                 .child(
-                  this.cfgStepper(t, c, "cfg-disk", "Min Disk GiB", pMinDisk.toFixed(0), {
+                  this.cfgStepper(t, c, "cfg-disk", "Min Disk GiB", this.formatCfgNumber(pMinDisk, true), {
                     sub: "master",
+                    inputValue: pMinDisk,
+                    min: 0,
+                    allowFloat: true,
                     decDisabled: pMinDisk <= 0,
                     incDisabled: pMinDisk >= 100,
+                    onCommit: (v, cx) => this.cfgAction("cfg-disk-set", `Min Disk ${v} GiB`, ["config", "proactive", "--min-free-disk", String(v)], cx),
                     onDec: (_e, cx) => this.cfgAction("cfg-disk-dec", `Min Disk ${Math.max(0, pMinDisk - 5)} GiB`, ["config", "proactive", "--min-free-disk", String(Math.max(0, pMinDisk - 5))], cx),
                     onInc: (_e, cx) => this.cfgAction("cfg-disk-inc", `Min Disk ${pMinDisk + 5} GiB`, ["config", "proactive", "--min-free-disk", String(pMinDisk + 5)], cx),
                   }),
@@ -5958,8 +6268,12 @@ export default class FactoryHq extends View {
                         .child(div().w(8))
                         .child(
                           this.cfgStepper(t, c, "cfg-kw-beads", "Max beads/tick", num(kw.max_beads_per_tick, 5), {
+                            inputValue: num(kw.max_beads_per_tick, 5),
+                            min: 1,
                             decDisabled: num(kw.max_beads_per_tick, 5) <= 1,
                             incDisabled: num(kw.max_beads_per_tick, 5) >= 20,
+                            onCommit: (v, cx) =>
+                              this.cfgAction("cfg-kw-beads-set", `Kube-watch max beads ${v}`, ["config", "kube-watch", "--max-beads", String(v)], cx),
                             onDec: (_e, cx) =>
                               this.cfgAction("cfg-kw-beads-dec", `Kube-watch max beads ${Math.max(1, num(kw.max_beads_per_tick, 5) - 1)}`, ["config", "kube-watch", "--max-beads", String(Math.max(1, num(kw.max_beads_per_tick, 5) - 1))], cx),
                             onInc: (_e, cx) =>
