@@ -122,6 +122,7 @@ DEFAULT_NEEDS_CEO_RETRY_BASE_SECONDS = 300.0
 DEFAULT_NEEDS_CEO_MAX_RETRIES = 3
 DEFAULT_NEEDS_CEO_RETRY_MAX_BACKOFF_SECONDS = 1800.0
 DEFAULT_CEO_WAKE_PENDING_RETRY_SECONDS = 30.0
+DEFAULT_LOCAL_ONLY_CLOSE_BEAD_GRACE_SECONDS = 120.0
 STARTUP_RECOVERY_MAX_ATTEMPTS = 3
 STARTUP_RECOVERY_COOLDOWN_SECONDS = 30.0
 STARTUP_AUTO_MODE_GRACE_SECONDS = 10.0
@@ -2250,39 +2251,199 @@ class FactoryController:
         except ValueError:
             return DEFAULT_CEO_WAKE_PENDING_RETRY_SECONDS
 
+    @staticmethod
+    def _local_only_close_bead_grace_seconds() -> float:
+        raw = os.environ.get("FACTORY_LOCAL_ONLY_CLOSE_BEAD_GRACE_SECONDS", "").strip()
+        if not raw:
+            return DEFAULT_LOCAL_ONLY_CLOSE_BEAD_GRACE_SECONDS
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return DEFAULT_LOCAL_ONLY_CLOSE_BEAD_GRACE_SECONDS
+
+    def _assess_local_only_worktree_safety(self, lane: LaneRecord, *, wt: Path) -> dict[str, Any]:
+        if not wt.is_dir() or not (wt / ".git").exists():
+            return {
+                "safe": False,
+                "reason": "not_a_git_worktree",
+                "head_sha": "",
+                "dirty_files": [],
+                "has_unique_commits": False,
+                "contained_in_ref": "",
+            }
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=str(wt),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if status_proc.returncode != 0:
+            return {
+                "safe": False,
+                "reason": "git_status_failed",
+                "head_sha": "",
+                "dirty_files": [],
+                "has_unique_commits": False,
+                "contained_in_ref": "",
+            }
+        dirty_files: list[str] = []
+        for ln in status_proc.stdout.splitlines():
+            if not ln.strip():
+                continue
+            path = ln[3:].strip()
+            if len(path) >= 2 and path.startswith('"') and path.endswith('"'):
+                path = path[1:-1]
+            if path == FACTORY_DIR_NAME or (path.startswith(f"{FACTORY_DIR_NAME}/") and " -> " not in path):
+                continue
+            dirty_files.append(path)
+        if dirty_files:
+            return {
+                "safe": False,
+                "reason": "dirty_worktree",
+                "head_sha": "",
+                "dirty_files": dirty_files,
+                "has_unique_commits": False,
+                "contained_in_ref": "",
+            }
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=str(wt),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+        if not head_sha:
+            return {
+                "safe": False,
+                "reason": "missing_head_sha",
+                "head_sha": "",
+                "dirty_files": [],
+                "has_unique_commits": False,
+                "contained_in_ref": "",
+            }
+        raw_candidates = [
+            lane.base_sha.strip() if lane.base_sha else "",
+            f"origin/{lane.base_branch}" if lane.base_branch else "",
+            f"refs/heads/{lane.base_branch}" if lane.base_branch else "",
+        ]
+        candidate_refs: list[str] = []
+        for ref in raw_candidates:
+            if ref and ref not in candidate_refs:
+                candidate_refs.append(ref)
+        resolved_any = False
+        for ref in candidate_refs:
+            verify_proc = subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                cwd=str(wt),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if verify_proc.returncode != 0:
+                continue
+            resolved_any = True
+            anc_proc = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", head_sha, ref],
+                cwd=str(wt),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if anc_proc.returncode == 0:
+                return {
+                    "safe": True,
+                    "reason": "clean_no_diff",
+                    "head_sha": head_sha,
+                    "dirty_files": [],
+                    "has_unique_commits": False,
+                    "contained_in_ref": ref,
+                }
+        if not resolved_any:
+            return {
+                "safe": False,
+                "reason": "missing_base_ref",
+                "head_sha": head_sha,
+                "dirty_files": [],
+                "has_unique_commits": True,
+                "contained_in_ref": "",
+            }
+        return {
+            "safe": False,
+            "reason": "unmerged_commits",
+            "head_sha": head_sha,
+            "dirty_files": [],
+            "has_unique_commits": True,
+            "contained_in_ref": "",
+        }
+
     def _build_pending_ceo_packet_for_lane(self, lane: LaneRecord) -> dict[str, Any] | None:
         if lane.status in ("CLEANED", "CANCELLED", "HELD"):
             return None
         wt = Path(lane.worktree_path)
         fdir = wt / FACTORY_DIR_NAME
         pkt: dict[str, Any] | None = None
-        if lane.stage == "done" and lane.status == "DONE" and lane.delivery_mode != "local-only" and wt.exists():
+        if lane.stage == "done" and lane.status == "DONE" and wt.exists():
             hq_approved = (fdir / "hq_approved.json").is_file() or bool(
                 self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved")
             )
             if not hq_approved:
-                delivery = read_json(fdir / "delivery.json")
-                release_gate = self._assess_lane_release_gate(
-                    lane,
-                    fdir=fdir,
-                    delivery=delivery if isinstance(delivery, dict) else None,
-                    ensure_tracked=False,
-                )
-                if release_gate["state"] in ("waiting", "await_approval") or release_gate.get("reason") == "missing_release_record":
-                    return None
-                pkt = {
-                    "event": "DONE",
-                    "lane_id": lane.lane_id,
-                    "issue_id": lane.issue_id,
-                    "delivery_mode": lane.delivery_mode,
-                    "delivery_path": str(fdir / "delivery.json"),
-                    "closeout_path": str(fdir / "closeout.json"),
-                    "repair_rounds": lane.repair_rounds,
-                }
-                if release_gate["state"] == "failed":
-                    pkt["release_gate"] = {
-                        k: v for k, v in release_gate.items() if k != "release"
+                if lane.delivery_mode == "local-only":
+                    bead_closed = self._is_bead_closed(lane, fdir)
+                    closeout = read_json(fdir / "closeout.json") or {}
+                    closeout_complete = isinstance(closeout, Mapping) and closeout.get("status") in ("done", "skipped")
+                    honcho_check = assess_honcho_closeout(
+                        closeout if isinstance(closeout, dict) else {},
+                        delivery_mode=lane.delivery_mode,
+                    )
+                    honcho_failed = honcho_check["status"] == "failed" or (
+                        self._require_honcho_enabled() and honcho_check["status"] == "missing"
+                    )
+                    safety = self._assess_local_only_worktree_safety(lane, wt=wt)
+                    if safety["safe"] and (bead_closed or closeout_complete) and not honcho_failed:
+                        return None
+                    pkt = {
+                        "event": "DONE",
+                        "lane_id": lane.lane_id,
+                        "issue_id": lane.issue_id,
+                        "delivery_mode": lane.delivery_mode,
+                        "candidate_sha256": lane.last_candidate_sha,
+                        "repair_rounds": lane.repair_rounds,
+                        "worktree_clean": bool(safety["safe"]),
+                        "bead_closed": bead_closed,
                     }
+                    if (fdir / "closeout.json").is_file():
+                        pkt["closeout_path"] = str(fdir / "closeout.json")
+                    if honcho_failed:
+                        pkt["honcho_error"] = honcho_check["reason"]
+                    if not safety["safe"]:
+                        pkt["local_changes_reason"] = safety["reason"]
+                        if safety["dirty_files"]:
+                            pkt["dirty_files"] = safety["dirty_files"][:10]
+                else:
+                    delivery = read_json(fdir / "delivery.json")
+                    release_gate = self._assess_lane_release_gate(
+                        lane,
+                        fdir=fdir,
+                        delivery=delivery if isinstance(delivery, dict) else None,
+                        ensure_tracked=False,
+                    )
+                    if release_gate["state"] in ("waiting", "await_approval") or release_gate.get("reason") == "missing_release_record":
+                        return None
+                    pkt = {
+                        "event": "DONE",
+                        "lane_id": lane.lane_id,
+                        "issue_id": lane.issue_id,
+                        "delivery_mode": lane.delivery_mode,
+                        "delivery_path": str(fdir / "delivery.json"),
+                        "closeout_path": str(fdir / "closeout.json"),
+                        "repair_rounds": lane.repair_rounds,
+                    }
+                    if release_gate["state"] == "failed":
+                        pkt["release_gate"] = {
+                            k: v for k, v in release_gate.items() if k != "release"
+                        }
             elif is_cleanup_hold(lane):
                 wake_key = lane.last_ceo_wake_key or ""
                 suppress_hold = False
@@ -8326,18 +8487,43 @@ class FactoryController:
                         lane_id=lane.lane_id,
                     )
                     self._resolve_lane_alerts(lane.lane_id, resolved_by="lane_done")
-                    self._wake_ceo(
-                        lane,
-                        f"done:{lane.last_candidate_sha}",
-                        {
-                            "event": "DONE",
-                            "lane_id": lane.lane_id,
-                            "issue_id": lane.issue_id,
-                            "delivery_mode": lane.delivery_mode,
-                            "candidate_sha256": lane.last_candidate_sha,
-                            "repair_rounds": lane.repair_rounds,
-                        },
+                    closeout_doc = read_json(fdir / "closeout.json")
+                    honcho_check = assess_honcho_closeout(
+                        closeout_doc if isinstance(closeout_doc, dict) else {},
+                        delivery_mode=lane.delivery_mode,
                     )
+                    honcho_failed = honcho_check["status"] == "failed" or (
+                        self._require_honcho_enabled() and honcho_check["status"] == "missing"
+                    )
+                    if self._is_clean_auto_approvable_done(
+                        lane,
+                        delivery=None,
+                        closeout=closeout_doc if isinstance(closeout_doc, dict) else None,
+                        honcho_failed=honcho_failed,
+                        wiki_enqueue_info={},
+                        release_gate=None,
+                    ):
+                        self.approve_done(lane.lane_id, approved_by="auto_done")
+                        return self.ledger.get_lane(lane.lane_id) or lane
+                    safety = self._assess_local_only_worktree_safety(lane, wt=wt)
+                    bead_closed = self._is_bead_closed(lane, fdir)
+                    done_packet: dict[str, Any] = {
+                        "event": "DONE",
+                        "lane_id": lane.lane_id,
+                        "issue_id": lane.issue_id,
+                        "delivery_mode": lane.delivery_mode,
+                        "candidate_sha256": lane.last_candidate_sha,
+                        "repair_rounds": lane.repair_rounds,
+                        "worktree_clean": bool(safety["safe"]),
+                        "bead_closed": bead_closed,
+                    }
+                    if honcho_failed:
+                        done_packet["honcho_error"] = honcho_check["reason"]
+                    if not safety["safe"]:
+                        done_packet["local_changes_reason"] = safety["reason"]
+                        if safety["dirty_files"]:
+                            done_packet["dirty_files"] = safety["dirty_files"][:10]
+                    self._wake_ceo(lane, f"done:{lane.last_candidate_sha}", done_packet)
                     return self.ledger.get_lane(lane.lane_id) or lane
                 self._clear_stale_stage_progress(fdir)
                 lane = self.ledger.update_lane(
@@ -9355,20 +9541,28 @@ class FactoryController:
     ) -> bool:
         if not self._auto_approve_done_enabled():
             return False
-        if lane.delivery_mode == "local-only":
-            return False
-        if not isinstance(delivery, Mapping):
-            return False
-        if delivery.get("status") != "delivered" or not bool(delivery.get("remote_verified")):
-            return False
-        if not isinstance(closeout, Mapping) or closeout.get("status") not in ("done", "skipped"):
-            return False
         if honcho_failed or wiki_enqueue_info.get("error"):
             return False
         if isinstance(release_gate, Mapping) and release_gate.get("state") not in ("not_required", "satisfied"):
             return False
         open_alerts = self.ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
         if any(a.source not in LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES for a in open_alerts):
+            return False
+        if lane.delivery_mode == "local-only":
+            wt = Path(lane.worktree_path)
+            if not wt.exists():
+                return False
+            if not self._assess_local_only_worktree_safety(lane, wt=wt)["safe"]:
+                return False
+            fdir = factory_dir(wt)
+            bead_closed = self._is_bead_closed(lane, fdir)
+            closeout_complete = isinstance(closeout, Mapping) and closeout.get("status") in ("done", "skipped")
+            return bool(bead_closed or closeout_complete)
+        if not isinstance(delivery, Mapping):
+            return False
+        if delivery.get("status") != "delivered" or not bool(delivery.get("remote_verified")):
+            return False
+        if not isinstance(closeout, Mapping) or closeout.get("status") not in ("done", "skipped"):
             return False
         return True
 
@@ -9412,12 +9606,24 @@ class FactoryController:
             )
         elif lane.ceo_wake_pending or lane.ceo_wake_retries:
             lane = self.ledger.update_lane(lane.lane_id, ceo_wake_pending=0, ceo_wake_retries=0)
+        bead_closed = self._is_bead_closed(lane, fdir)
+        nudged: str | None = None
+        role_prompt: Path | None = None
+        if not bead_closed:
+            if lane.orch_pane:
+                nudged = _agent_name("orch", lane.lane_id)
+                role_prompt = self.prompts_dir / "orchestrator.md"
+            elif lane.brain_pane:
+                nudged = _agent_name("brain", lane.lane_id)
+                role_prompt = self.prompts_dir / "brain.md"
         approval: dict[str, Any] = {
             "approved": True,
             "approved_by": approved_by,
             "lane_id": lane.lane_id,
             "issue_id": lane.issue_id,
             "approved_at": time.time(),
+            "bead_closed": bead_closed,
+            "close_bead_nudged": bool(nudged),
         }
         if skip_deploy:
             approval["skip_deploy"] = True
@@ -9430,14 +9636,6 @@ class FactoryController:
             self._publish_sidebar_stats()
         except Exception:
             pass
-        nudged: str | None = None
-        role_prompt: Path | None = None
-        if lane.orch_pane:
-            nudged = _agent_name("orch", lane.lane_id)
-            role_prompt = self.prompts_dir / "orchestrator.md"
-        elif lane.brain_pane:
-            nudged = _agent_name("brain", lane.lane_id)
-            role_prompt = self.prompts_dir / "brain.md"
         if nudged and role_prompt:
             self.herdr.agent_prompt(
                 _lane_prompt_target(lane, nudged),
@@ -9449,6 +9647,7 @@ class FactoryController:
             "issue_id": lane.issue_id,
             "approved": True,
             "nudged": nudged,
+            "bead_closed": bead_closed,
         }
 
     def _is_bead_closed(self, lane: LaneRecord, fdir: Path) -> bool:
@@ -9599,6 +9798,107 @@ class FactoryController:
             )
         return self.ledger.get_lane(lane.lane_id) or lane
 
+    def _process_local_only_done_cleanup(
+        self,
+        lane: LaneRecord,
+        *,
+        agent_statuses: dict[str, str] | None = None,
+    ) -> LaneRecord:
+        wt = Path(lane.worktree_path).resolve()
+        cwd = Path.cwd().resolve()
+        if not wt.exists() or cwd == wt or wt in cwd.parents:
+            return lane
+        safety = self._assess_local_only_worktree_safety(lane, wt=wt)
+        if not safety["safe"]:
+            self._done_idle_since.pop(lane.lane_id, None)
+            return lane
+        wiki_lock = self.ledger.lock_status("wiki")
+        if wiki_lock and wiki_lock.get("holder") == lane.lane_id:
+            return self._maybe_escalate_stale_done(lane, reason="wiki_lock_held", statuses=agent_statuses)
+        if agent_statuses is not None:
+            pane_sts = [
+                agent_statuses[pid]
+                for pid in (lane.orch_pane, lane.brain_pane, lane.build_pane)
+                if pid and pid in agent_statuses
+            ]
+            if any(st in ("working", "blocked") for st in pane_sts):
+                self._done_idle_since.pop(lane.lane_id, None)
+                return lane
+        fdir = wt / FACTORY_DIR_NAME
+        bead_closed = self._is_bead_closed(lane, fdir)
+        hq_doc = read_json(fdir / "hq_approved.json") or {}
+        hq_approved = (fdir / "hq_approved.json").is_file() or bool(
+            self.ledger.list_events(lane_id=lane.lane_id, kind="hq_approved")
+        )
+        closeout = read_json(fdir / "closeout.json") or {}
+        closeout_complete = isinstance(closeout, Mapping) and closeout.get("status") in ("done", "skipped")
+        close_target_pane = lane.orch_pane if lane.orch_pane else lane.brain_pane
+
+        if bead_closed:
+            cleanup_reason = "local_only_bead_closed_no_diff"
+        elif hq_approved or closeout_complete:
+            if not hq_approved and closeout_complete:
+                honcho_check = assess_honcho_closeout(
+                    closeout if isinstance(closeout, dict) else {},
+                    delivery_mode=lane.delivery_mode,
+                )
+                honcho_failed = honcho_check["status"] == "failed" or (
+                    self._require_honcho_enabled() and honcho_check["status"] == "missing"
+                )
+                if not self._is_clean_auto_approvable_done(
+                    lane,
+                    delivery=None,
+                    closeout=closeout if isinstance(closeout, dict) else None,
+                    honcho_failed=honcho_failed,
+                    wiki_enqueue_info={},
+                    release_gate=None,
+                ):
+                    return lane
+                app = self.approve_done(lane.lane_id, approved_by="auto_done")
+                hq_doc = read_json(fdir / "hq_approved.json") or {}
+                hq_approved = True
+                if app.get("nudged") and agent_statuses and close_target_pane and close_target_pane in agent_statuses:
+                    return self.ledger.get_lane(lane.lane_id) or lane
+            if hq_approved and not bead_closed:
+                approved_at = float(hq_doc.get("approved_at") or 0.0) if isinstance(hq_doc, Mapping) else 0.0
+                close_bead_nudged = bool(hq_doc.get("close_bead_nudged")) if isinstance(hq_doc, Mapping) else False
+                if (
+                    agent_statuses
+                    and close_target_pane
+                    and close_target_pane in agent_statuses
+                    and close_bead_nudged
+                    and (time.time() - approved_at) < self._local_only_close_bead_grace_seconds()
+                ):
+                    return lane
+            cleanup_reason = "local_only_hq_approved_no_diff" if hq_approved else "local_only_closeout_complete_no_diff"
+        else:
+            self._done_idle_since.pop(lane.lane_id, None)
+            return lane
+
+        self._done_idle_since.pop(lane.lane_id, None)
+        audit_doc = {
+            "audit_version": CLEANUP_AUDIT_VERSION,
+            "audited_at": time.time(),
+            "head_sha": safety["head_sha"],
+            "verdict": "APPROVE",
+            "reason": cleanup_reason,
+            "delivery_mode": "local-only",
+            "bead_closed": bead_closed,
+            "hq_approved": hq_approved,
+            "closeout_complete": closeout_complete,
+            "contained_in_ref": safety["contained_in_ref"],
+        }
+        write_json(fdir / "cleanup_audit.json", audit_doc)
+        self.ledger.record_event("local_only_cleanup_approved", audit_doc, lane_id=lane.lane_id)
+        self.cleanup(lane.lane_id, expected_source_sha=safety["head_sha"])
+        self._done_idle_since.pop(lane.lane_id, None)
+        self.herdr.notification_show(
+            f"Factory cleaned: {lane.lane_id}",
+            body=f"Local-only lane {lane.issue_id} cleaned (zero unmerged diff).",
+            sound="done",
+        )
+        return self.ledger.get_lane(lane.lane_id) or lane
+
     def _process_done_cleanup(
         self,
         lane: LaneRecord,
@@ -9609,8 +9909,7 @@ class FactoryController:
             self._done_idle_since.pop(lane.lane_id, None)
             return lane
         if lane.delivery_mode == "local-only":
-            self._done_idle_since.pop(lane.lane_id, None)
-            return lane
+            return self._process_local_only_done_cleanup(lane, agent_statuses=agent_statuses)
         wt = Path(lane.worktree_path).resolve()
         cwd = Path.cwd().resolve()
         if not wt.exists() or cwd == wt or wt in cwd.parents:

@@ -3215,6 +3215,267 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         pending_ids = [d["decision_id"] for d in ctl._collect_undelivered_human_decisions()]
         self.assertIn("dec-old-3d", pending_ids)
 
+    def _spawn_local_only_done_lane(
+        self,
+        ctl: FactoryController,
+        ledger: FactoryLedger,
+        repo: Path,
+        wt_dir: Path,
+        issue_id: str,
+        *,
+        candidate_sha: str = "cand-sha",
+    ):
+        lane = ctl.spawn(repo, issue_id, title=f"Local {issue_id}", requested_mode="local-only", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        ledger.update_lane(
+            lane.lane_id,
+            stage="done",
+            status="DONE",
+            completed_at=time.time() - 600.0,
+            last_candidate_sha=candidate_sha,
+            brain_pane=f"p-brain-{issue_id}",
+        )
+        return ledger.get_lane(lane.lane_id)
+
+    def test_local_only_readonly_done_with_bead_closed_auto_cleans(self) -> None:
+        repo = self.tmp_path / "lo-clean-repo"
+        wt_dir = self.tmp_path / "lo-clean-wt"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "lo-clean.db")
+        herdr = HerdrClient(dry_run=True)
+        audit_calls = {"count": 0}
+
+        def _forbid_audit(*_a, **_kw):
+            audit_calls["count"] += 1
+            return {"verdict": "HOLD", "reason": "should_not_run"}
+
+        ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=True, cleanup_auditor=_forbid_audit)
+        lane = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-1")
+        wt = Path(lane.worktree_path)
+        fdir = factory_dir(wt)
+        write_json(fdir / "bead_closed.json", {"status": "closed", "issue_id": "lo-1"})
+
+        with mock.patch.object(herdr, "notification_show") as notify_mock:
+            updated = ctl._process_done_cleanup(lane, agent_statuses={lane.brain_pane: "done"})
+
+        self.assertEqual(updated.status, "CLEANED")
+        self.assertFalse(wt.exists())
+        self.assertEqual(audit_calls["count"], 0)
+        branches = subprocess.run(["git", "branch", "--list", lane.branch], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(branches, "")
+        self.assertTrue(any(ev.kind == "local_only_cleanup_approved" for ev in ledger.list_events(lane_id=lane.lane_id)))
+        notify_mock.assert_called_once()
+
+    def test_local_only_done_respects_working_panes_close_bead_grace_and_wiki_lock(self) -> None:
+        repo = self.tmp_path / "lo-grace-repo"
+        wt_dir = self.tmp_path / "lo-grace-wt"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "lo-grace.db")
+        herdr = HerdrClient(dry_run=True)
+        ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=True)
+
+        lane = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-grace")
+        wt = Path(lane.worktree_path)
+        fdir = factory_dir(wt)
+        write_json(fdir / "closeout.json", {"status": "done", "honcho": "Persisted"})
+
+        ledger.acquire_lock("wiki", lane.lane_id)
+        kept = ctl._process_done_cleanup(lane, agent_statuses={lane.brain_pane: "done"})
+        self.assertEqual(kept.status, "DONE")
+        self.assertTrue(wt.exists())
+        ledger.release_lock("wiki", lane.lane_id)
+
+        kept = ctl._process_done_cleanup(lane, agent_statuses={lane.brain_pane: "working"})
+        self.assertEqual(kept.status, "DONE")
+        self.assertTrue(wt.exists())
+        self.assertFalse((fdir / "hq_approved.json").exists())
+
+        with mock.patch.object(herdr, "agent_prompt") as prompt_mock:
+            kept = ctl._process_done_cleanup(lane, agent_statuses={lane.brain_pane: "done"})
+        self.assertEqual(kept.status, "DONE")
+        self.assertTrue(wt.exists())
+        self.assertTrue((fdir / "hq_approved.json").is_file())
+        prompt_mock.assert_called_once()
+
+        kept = ctl._process_done_cleanup(lane, agent_statuses={lane.brain_pane: "done"})
+        self.assertEqual(kept.status, "DONE")
+        self.assertTrue(wt.exists())
+
+        hq_doc = json.loads((fdir / "hq_approved.json").read_text(encoding="utf-8"))
+        hq_doc["approved_at"] = time.time() - 300.0
+        write_json(fdir / "hq_approved.json", hq_doc)
+        cleaned = ctl._process_done_cleanup(ledger.get_lane(lane.lane_id), agent_statuses={lane.brain_pane: "done"})
+        self.assertEqual(cleaned.status, "CLEANED")
+        self.assertFalse(wt.exists())
+
+        lane_nolive = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-nolive")
+        wt2 = Path(lane_nolive.worktree_path)
+        write_json(factory_dir(wt2) / "closeout.json", {"status": "skipped"})
+        cleaned2 = ctl._process_done_cleanup(lane_nolive, agent_statuses={})
+        self.assertEqual(cleaned2.status, "CLEANED")
+        self.assertFalse(wt2.exists())
+
+    def test_local_only_dirty_or_unmerged_done_is_always_preserved(self) -> None:
+        repo = self.tmp_path / "lo-dirty-repo"
+        wt_dir = self.tmp_path / "lo-dirty-wt"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "lo-dirty.db")
+        herdr = HerdrClient(dry_run=True)
+        ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=True)
+
+        lane_untracked = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-untracked")
+        wt_u = Path(lane_untracked.worktree_path)
+        (wt_u / "docs").mkdir(parents=True, exist_ok=True)
+        (wt_u / "docs" / "research-dotfiles-3p2.md").write_text("# Draft\n", encoding="utf-8")
+        write_json(factory_dir(wt_u) / "hq_approved.json", {"approved": True, "approved_at": 1.0})
+        write_json(factory_dir(wt_u) / "bead_closed.json", {"status": "closed"})
+        self.assertFalse(ctl._is_clean_auto_approvable_done(lane_untracked, delivery=None, closeout={"status": "done"}, honcho_failed=False, wiki_enqueue_info={}))
+        self.assertEqual(ctl._process_done_cleanup(lane_untracked).status, "DONE")
+        self.assertTrue(wt_u.exists())
+
+        lane_mod = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-mod")
+        wt_m = Path(lane_mod.worktree_path)
+        (wt_m / "README.md").write_text("# edited\n", encoding="utf-8")
+        write_json(factory_dir(wt_m) / "hq_approved.json", {"approved": True, "approved_at": 1.0})
+        write_json(factory_dir(wt_m) / "bead_closed.json", {"status": "closed"})
+        self.assertFalse(ctl._is_clean_auto_approvable_done(lane_mod, delivery=None, closeout={"status": "done"}, honcho_failed=False, wiki_enqueue_info={}))
+        self.assertEqual(ctl._process_done_cleanup(lane_mod).status, "DONE")
+        self.assertTrue(wt_m.exists())
+
+        lane_commit = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-commit")
+        wt_c = Path(lane_commit.worktree_path)
+        (wt_c / "draft.txt").write_text("unmerged commit\n", encoding="utf-8")
+        subprocess.run(["git", "add", "draft.txt"], cwd=str(wt_c), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "wip: research"], cwd=str(wt_c), check=True, capture_output=True)
+        write_json(factory_dir(wt_c) / "hq_approved.json", {"approved": True, "approved_at": 1.0})
+        write_json(factory_dir(wt_c) / "bead_closed.json", {"status": "closed"})
+        self.assertFalse(ctl._is_clean_auto_approvable_done(lane_commit, delivery=None, closeout={"status": "done"}, honcho_failed=False, wiki_enqueue_info={}))
+        self.assertEqual(ctl._process_done_cleanup(lane_commit).status, "DONE")
+        self.assertTrue(wt_c.exists())
+
+    def test_local_only_pending_ceo_packet_and_auto_approve_guardrails(self) -> None:
+        repo = self.tmp_path / "lo-pkt-repo"
+        wt_dir = self.tmp_path / "lo-pkt-wt"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "lo-pkt.db")
+        herdr = HerdrClient(dry_run=True)
+        ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=True)
+
+        lane_dirty = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-pkt-dirty")
+        (Path(lane_dirty.worktree_path) / "notes.md").write_text("draft\n", encoding="utf-8")
+        pkt_dirty = ctl._build_pending_ceo_packet_for_lane(lane_dirty)
+        self.assertIsNotNone(pkt_dirty)
+        self.assertEqual(pkt_dirty["event"], "DONE")
+        self.assertFalse(pkt_dirty["worktree_clean"])
+        self.assertEqual(pkt_dirty["local_changes_reason"], "dirty_worktree")
+        self.assertIn("notes.md", pkt_dirty["dirty_files"])
+
+        lane_open = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-pkt-open")
+        pkt_open = ctl._build_pending_ceo_packet_for_lane(lane_open)
+        self.assertIsNotNone(pkt_open)
+        self.assertTrue(pkt_open["worktree_clean"])
+        self.assertFalse(pkt_open["bead_closed"])
+        self.assertEqual(ctl._process_done_cleanup(lane_open).status, "DONE")
+
+        lane_sup = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-pkt-sup")
+        write_json(factory_dir(lane_sup.worktree_path) / "bead_closed.json", {"status": "closed"})
+        self.assertIsNone(ctl._build_pending_ceo_packet_for_lane(lane_sup))
+
+        lane_sup_co = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-pkt-sup-co")
+        write_json(factory_dir(lane_sup_co.worktree_path) / "closeout.json", {"status": "done", "honcho": "ok"})
+        self.assertIsNone(ctl._build_pending_ceo_packet_for_lane(lane_sup_co))
+
+        lane_honcho = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-pkt-honcho")
+        write_json(factory_dir(lane_honcho.worktree_path) / "closeout.json", {"status": "done", "honcho": "failed: timeout"})
+        self.assertFalse(ctl._is_clean_auto_approvable_done(lane_honcho, delivery=None, closeout={"status": "done", "honcho": "failed: timeout"}, honcho_failed=True, wiki_enqueue_info={}))
+        pkt_honcho = ctl._build_pending_ceo_packet_for_lane(lane_honcho)
+        self.assertIsNotNone(pkt_honcho)
+        self.assertIn("honcho_error", pkt_honcho)
+
+        lane_alert = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-pkt-alert")
+        write_json(factory_dir(lane_alert.worktree_path) / "closeout.json", {"status": "done", "honcho": "ok"})
+        ledger.open_alert("Unexpected failure", body="boom", source="blocker", lane_id=lane_alert.lane_id)
+        self.assertFalse(ctl._is_clean_auto_approvable_done(lane_alert, delivery=None, closeout={"status": "done"}, honcho_failed=False, wiki_enqueue_info={}))
+
+        lane_review_dirty = ctl.spawn(repo, "lo-rev-dirty", title="Review dirty", requested_mode="local-only", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        wt_rd = Path(lane_review_dirty.worktree_path)
+        fdir_rd = factory_dir(wt_rd)
+        (wt_rd / "draft.md").write_text("local edit\n", encoding="utf-8")
+        (fdir_rd / "review.md").write_text("VERDICT: PASS\ncandidate_sha256: sha-rd\n", encoding="utf-8")
+        ledger.update_lane(lane_review_dirty.lane_id, stage="review", status="RUN", last_candidate_sha="sha-rd")
+        with mock.patch.object(ctl, "_wake_ceo") as wake_mock:
+            res_rd = ctl.process_lane(ledger.get_lane(lane_review_dirty.lane_id))
+        self.assertEqual(res_rd.stage, "done")
+        self.assertEqual(res_rd.status, "DONE")
+        self.assertFalse((fdir_rd / "hq_approved.json").exists())
+        wake_mock.assert_called_once()
+        self.assertFalse(wake_mock.call_args.args[2]["worktree_clean"])
+        self.assertEqual(wake_mock.call_args.args[2]["local_changes_reason"], "dirty_worktree")
+
+        lane_review_clean = ctl.spawn(repo, "lo-rev-clean", title="Review clean", requested_mode="local-only", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        fdir_rc = factory_dir(lane_review_clean.worktree_path)
+        write_json(fdir_rc / "closeout.json", {"status": "done", "honcho": "ok"})
+        (fdir_rc / "review.md").write_text("VERDICT: PASS\ncandidate_sha256: sha-rc\n", encoding="utf-8")
+        ledger.update_lane(lane_review_clean.lane_id, stage="review", status="RUN", last_candidate_sha="sha-rc")
+        with mock.patch.object(ctl, "_wake_ceo") as wake_mock:
+            res_rc = ctl.process_lane(ledger.get_lane(lane_review_clean.lane_id))
+        self.assertEqual(res_rc.stage, "done")
+        self.assertEqual(res_rc.status, "DONE")
+        self.assertTrue((fdir_rc / "hq_approved.json").is_file())
+        wake_mock.assert_not_called()
+
+    def test_local_only_approve_done_suppresses_duplicate_close_bead_nudge(self) -> None:
+        repo = self.tmp_path / "lo-nudge-repo"
+        wt_dir = self.tmp_path / "lo-nudge-wt"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "lo-nudge.db")
+        herdr = HerdrClient(dry_run=True)
+        ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=True)
+
+        lane_closed = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-closed")
+        fdir_closed = factory_dir(lane_closed.worktree_path)
+        write_json(fdir_closed / "bead_closed.json", {"status": "closed", "issue_id": "lo-closed"})
+        with mock.patch.object(herdr, "agent_prompt") as prompt_mock:
+            res_closed = ctl.approve_done(lane_closed.lane_id)
+        self.assertTrue(res_closed["approved"])
+        self.assertTrue(res_closed["bead_closed"])
+        self.assertIsNone(res_closed["nudged"])
+        prompt_mock.assert_not_called()
+        doc_closed = json.loads((fdir_closed / "hq_approved.json").read_text(encoding="utf-8"))
+        self.assertFalse(doc_closed["close_bead_nudged"])
+        self.assertTrue(doc_closed["bead_closed"])
+
+        lane_open = self._spawn_local_only_done_lane(ctl, ledger, repo, wt_dir, "lo-open")
+        fdir_open = factory_dir(lane_open.worktree_path)
+        with mock.patch.object(herdr, "agent_prompt") as prompt_mock:
+            res_open = ctl.approve_done(lane_open.lane_id)
+        self.assertTrue(res_open["approved"])
+        self.assertFalse(res_open["bead_closed"])
+        self.assertEqual(res_open["nudged"], f"brain-{lane_open.lane_id}")
+        prompt_mock.assert_called_once()
+        doc_open = json.loads((fdir_open / "hq_approved.json").read_text(encoding="utf-8"))
+        self.assertTrue(doc_open["close_bead_nudged"])
+        self.assertFalse(doc_open["bead_closed"])
+
+    def test_deliver_lane_does_not_use_local_only_cleanup_shortcut(self) -> None:
+        repo = self.tmp_path / "deliv-parity-repo"
+        wt_dir = self.tmp_path / "deliv-parity-wt"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "deliv-parity.db")
+        herdr = HerdrClient(dry_run=True)
+        ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=True)
+
+        lane = ctl.spawn(repo, "dl-1", title="Deliver parity", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        wt = Path(lane.worktree_path)
+        fdir = factory_dir(wt)
+        ledger.update_lane(lane.lane_id, stage="done", status="DONE", completed_at=1000.0)
+        write_json(fdir / "bead_closed.json", {"status": "closed", "issue_id": "dl-1"})
+
+        with mock.patch.object(ctl, "_process_local_only_done_cleanup") as local_mock:
+            res = ctl._process_done_cleanup(ledger.get_lane(lane.lane_id))
+        local_mock.assert_not_called()
+        self.assertEqual(res.status, "DONE")
+        self.assertTrue(wt.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1461,6 +1461,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             lane_local = ctl.spawn(repo, "ac-2", title="Local keep", requested_mode="local-only", worktree_base_dir=wt_dir)
             wt_local = Path(lane_local.worktree_path)
             fdir_local = factory_dir(wt_local)
+            (wt_local / "notes.md").write_text("unmerged research draft\n", encoding="utf-8")
             write_json(fdir_local / "delivery.json", {"status": "delivered", "remote_verified": True})
             write_json(fdir_local / "closeout.json", {"status": "skipped"})
             ledger.update_lane(lane_local.lane_id, stage="done", status="DONE", completed_at=1000.0)
@@ -1470,6 +1471,15 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
             ctl.process_all()
             self.assertEqual(ledger.get_lane(lane_local.lane_id).status, "DONE")
             self.assertTrue(wt_local.exists())
+
+            lane_local_clean = ctl.spawn(repo, "ac-3", title="Local read-only clean", requested_mode="local-only", worktree_base_dir=wt_dir)
+            wt_local_clean = Path(lane_local_clean.worktree_path)
+            fdir_local_clean = factory_dir(wt_local_clean)
+            ledger.update_lane(lane_local_clean.lane_id, stage="done", status="DONE", completed_at=1000.0)
+            write_json(fdir_local_clean / "bead_closed.json", {"status": "closed", "issue_id": "ac-3"})
+            ctl.process_all()
+            self.assertEqual(ledger.get_lane(lane_local_clean.lane_id).status, "CLEANED")
+            self.assertFalse(wt_local_clean.exists())
 
     def test_hq_up_replays_pending_done_and_gate3_deduplicates_jev_calls(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-replay-") as td:
