@@ -216,6 +216,7 @@ class RemoteHostSnapshot:
     permission_requests: list[PermissionRequestRecord] = field(default_factory=list)
     agy_startup_errors: list[AgyStartupErrorRecord] = field(default_factory=list)
     agy_version: str = ""
+    host_resources: dict[str, Any] = field(default_factory=dict)
 
     def summary_dict(self) -> dict[str, Any]:
         active_lanes = sum(1 for ln in self.lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED", "HELD"))
@@ -254,6 +255,7 @@ class RemoteHostSnapshot:
             "agent_tasks_total": len(self.agent_tasks),
             "agy_version": self.agy_version,
             "agy_startup_errors": len(self.agy_startup_errors),
+            "host_resources": dict(self.host_resources),
             "ts": self.ts,
         }
 
@@ -1049,6 +1051,7 @@ def build_local_snapshot(
     watch_running: bool | None = None,
     max_lanes: int | None = None,
     now: float | None = None,
+    host_resources: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Serialize this machine's Factory state into a compact JSON snapshot for Master HQ."""
     active_cfg = cfg or load_fleet_config()
@@ -1149,12 +1152,23 @@ def build_local_snapshot(
     except Exception:
         local_agy_version = ""
 
+    if host_resources is not None:
+        local_host_resources: dict[str, Any] = dict(host_resources)
+    else:
+        try:
+            from .capabilities import probe_host_resources
+
+            local_host_resources = probe_host_resources().to_dict()
+        except Exception:
+            local_host_resources = {}
+
     return {
         "version": 1,
         "host": active_cfg.resolved_host_name(),
         "role": active_cfg.role,
         "ts": ref_now,
         "agy_version": local_agy_version,
+        "host_resources": local_host_resources,
         "lanes": [ln.to_dict() for ln in lanes],
         "releases": [rel.to_dict() for rel in releases],
         "open_alerts": [a.to_dict() for a in open_alerts],
@@ -1343,6 +1357,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         permission_requests=permission_requests,
         agy_startup_errors=agy_startup_errors,
         agy_version=str(payload.get("agy_version") or "").strip(),
+        host_resources=dict(payload.get("host_resources") or {}) if isinstance(payload.get("host_resources"), Mapping) else {},
     )
 
 

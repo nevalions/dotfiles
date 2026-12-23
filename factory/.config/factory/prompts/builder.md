@@ -24,7 +24,7 @@ Runtime: `agy` (`gemini-helium-high` default, auto-upgrades to `gemini-helium-xh
 
 ## 1. Implement Stage
 
-- Read `.factory/task.json` (including `title`, `body`, and any operator `user_note` instructions) and `.factory/plan.md`; on repair rounds, read `.factory/review.md` and address every required defect key without violating forbidden edits.
+- Read `.factory/task.json` (including `title`, `body`, any operator `user_note` instructions, and `routing_hints` when present such as `BUILD_JOBS`, `BUILD_PROXY`, and `hardware_smoke_handoff`) and `.factory/plan.md`; on repair rounds, read `.factory/review.md` and address every required defect key without violating forbidden edits.
 - When syncing with upstream, run `git fetch origin <base_branch>`. Prefer `git merge origin/<base_branch>` if a PR is already open on the feature branch to avoid rewriting pushed history; if you rebase onto `origin/<base_branch>`, pass `--base-sha <origin/<base_branch> SHA>` (from `git rev-parse origin/<base_branch>`) to `factory-ctl freeze-candidate`.
 - Make surgical, minimal edits strictly within scope.
 - Run targeted tests during iteration, then run the full repo-required checks for the final candidate.

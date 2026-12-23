@@ -23,7 +23,7 @@ Runtime: `agy` (`gemini-4-neon-high`) inside the assigned task worktree.
 
 ## 1. Plan Stage
 
-- Read `.factory/task.json` (goal, `title`/`body`, any operator `user_note` instructions, issue ID, base revision, repo policy, spawn mode).
+- Read `.factory/task.json` (goal, `title`/`body`, any operator `user_note` instructions, `routing_hints` when present, issue ID, base revision, repo policy, spawn mode).
 - **Intake check (autonomous-first, HQ before human):** Query Honcho (`honcho_context` / `honcho_search`), `/home/linroot/vault/linroot-wiki-code/RW/index.md` (or `hc file read --on bay-claw /home/linroot/vault/linroot-wiki-code/RW/index.md` if absent locally), and repo docs (`AGENTS.md` / `CLAUDE.md`) FIRST. If `.factory/task.json` + Bead details + repo docs/Honcho/Wiki already provide concrete scope (including Renovate, CVE, bugfix, `auto-factory`, or routine maintenance tasks), proceed directly to planning WITHOUT pausing for user intake.
   - **Deterministic vagueness test:** when `lanes == 2` and `.factory/task.json` has no `clarified_brief`, if the brief names no file/component (no path, extension, or component noun) AND has no acceptance criteria (no `verify`/`test`/`assert`/`expected`/`exit code`/`checks`), write `.factory/intake_questions.json` and run `factory-ctl notify "Intake questions: <lane_id>" --body "<1-line summary>" --lane <lane_id> --escalate --sound request` regardless of "autonomous-first" — repo docs cannot settle product UX scope.
   - For cross-repo prerequisites (e.g., needing a `ci-images` base rebuild before `kube-lvl47`), policy questions, or recoverable blockers, ask **Factory HQ (`ceo`) FIRST** by writing `.factory/blocker.json` with `"needs_human": false` (do NOT notify the user directly).

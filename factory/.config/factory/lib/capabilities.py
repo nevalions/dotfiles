@@ -72,6 +72,127 @@ DEFAULT_REPO_REQUIREMENTS: dict[str, dict[str, Any]] = {
 }
 
 
+_DRM_VENDOR_NAMES: dict[str, str] = {
+    "0x8086": "intel",
+    "0x10de": "nvidia",
+    "0x1002": "amd",
+}
+
+
+def probe_drm_gpus(drm_dir: Path = Path("/sys/class/drm")) -> dict[str, Any]:
+    """Inspect sysfs DRM render nodes without subprocesses to identify GPU vendors and Intel QSV."""
+    render_nodes: list[dict[str, str]] = []
+    vendors: list[str] = []
+    try:
+        entries = sorted(drm_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {
+            "render_nodes": [],
+            "gpu_vendors": [],
+            "intel_qsv_capable": False,
+            "nvidia_gpu": False,
+        }
+    for entry in entries:
+        if not re.fullmatch(r"renderD\d+", entry.name):
+            continue
+        vendor_raw = ""
+        device_raw = ""
+        try:
+            vendor_raw = (entry / "device" / "vendor").read_text(encoding="utf-8", errors="replace").strip().lower()
+        except OSError:
+            vendor_raw = ""
+        try:
+            device_raw = (entry / "device" / "device").read_text(encoding="utf-8", errors="replace").strip().lower()
+        except OSError:
+            device_raw = ""
+        vendor_name = _DRM_VENDOR_NAMES.get(vendor_raw, vendor_raw)
+        if vendor_name and vendor_name not in vendors:
+            vendors.append(vendor_name)
+        render_nodes.append(
+            {
+                "node": entry.name,
+                "vendor_id": vendor_raw,
+                "vendor": vendor_name,
+                "device_id": device_raw,
+            }
+        )
+    vendor_set = set(vendors)
+    return {
+        "render_nodes": render_nodes,
+        "gpu_vendors": vendors,
+        "intel_qsv_capable": "intel" in vendor_set,
+        "nvidia_gpu": "nvidia" in vendor_set,
+    }
+
+
+@dataclass(frozen=True)
+class HostResources:
+    """Compact host compute and container readiness summary propagated in fleet snapshots."""
+
+    cpu_count: int = 1
+    free_ram_gb: float | None = None
+    free_disk_gb: float | None = None
+    docker_daemon_ok: bool | None = None
+    docker_registry_auth: bool | None = None
+    gpu_vendors: tuple[str, ...] = ()
+    intel_qsv_capable: bool = False
+    nvidia_gpu: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cpu_count": int(self.cpu_count),
+            "free_ram_gb": self.free_ram_gb,
+            "free_disk_gb": self.free_disk_gb,
+            "docker_daemon_ok": self.docker_daemon_ok,
+            "docker_registry_auth": self.docker_registry_auth,
+            "gpu_vendors": list(self.gpu_vendors),
+            "intel_qsv_capable": bool(self.intel_qsv_capable),
+            "nvidia_gpu": bool(self.nvidia_gpu),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> HostResources | None:
+        if not isinstance(raw, Mapping) or not raw:
+            return None
+        try:
+            cpu_count = max(1, int(raw.get("cpu_count") or 1))
+        except (TypeError, ValueError):
+            cpu_count = 1
+
+        def _opt_float(val: Any) -> float | None:
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return None
+
+        def _opt_bool(val: Any) -> bool | None:
+            if isinstance(val, bool):
+                return val
+            return None
+
+        raw_vendors = raw.get("gpu_vendors")
+        vendors: list[str] = []
+        if isinstance(raw_vendors, Sequence) and not isinstance(raw_vendors, (str, bytes)):
+            for item in raw_vendors:
+                v = str(item or "").strip().lower()
+                if v and v not in vendors:
+                    vendors.append(v)
+        intel_qsv = _opt_bool(raw.get("intel_qsv_capable"))
+        nvidia_gpu = _opt_bool(raw.get("nvidia_gpu"))
+        return cls(
+            cpu_count=cpu_count,
+            free_ram_gb=_opt_float(raw.get("free_ram_gb")),
+            free_disk_gb=_opt_float(raw.get("free_disk_gb")),
+            docker_daemon_ok=_opt_bool(raw.get("docker_daemon_ok")),
+            docker_registry_auth=_opt_bool(raw.get("docker_registry_auth")),
+            gpu_vendors=tuple(vendors),
+            intel_qsv_capable=("intel" in vendors) if intel_qsv is None else intel_qsv,
+            nvidia_gpu=("nvidia" in vendors) if nvidia_gpu is None else nvidia_gpu,
+        )
+
+
 @dataclass(frozen=True)
 class HostCapabilities:
     """Deterministic host-level runtime and resource readiness snapshot."""
@@ -96,9 +217,86 @@ class HostCapabilities:
     semgrep_socks_ok: bool = True
     sops_age_key_present: bool = False
     agy_version: str = ""
+    gpu_vendors: tuple[str, ...] = ()
+    intel_qsv_capable: bool = False
+    nvidia_gpu: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def host_resources_from_capabilities(caps: HostCapabilities | None) -> HostResources | None:
+    """Build a `HostResources` summary from an existing `HostCapabilities` snapshot."""
+    if caps is None:
+        return None
+    return HostResources(
+        cpu_count=max(1, int(caps.cpu_count or 1)),
+        free_ram_gb=caps.free_ram_gb,
+        free_disk_gb=caps.free_disk_gb,
+        docker_daemon_ok=caps.docker_daemon_ok,
+        docker_registry_auth=caps.docker_registry_auth,
+        gpu_vendors=tuple(caps.gpu_vendors),
+        intel_qsv_capable=bool(caps.intel_qsv_capable),
+        nvidia_gpu=bool(caps.nvidia_gpu),
+    )
+
+
+def probe_host_resources(
+    *,
+    worktrees_dir: Path | None = None,
+    docker_config_file: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    check_docker: bool = True,
+    which_fn: Callable[[str], str | None] | None = None,
+    cpu_count_fn: Callable[[], int | None] | None = None,
+    ram_gb_fn: Callable[[], float | None] | None = None,
+    disk_gb_fn: Callable[[Path | None], float | None] | None = None,
+    drm_probe_fn: Callable[[], Mapping[str, Any]] | None = None,
+    docker_probe_fn: Callable[[], bool] | None = None,
+    docker_registry_auth_fn: Callable[[], bool] | None = None,
+) -> HostResources:
+    """Collect a lightweight local `HostResources` snapshot for routing and fleet discovery."""
+    finder = which_fn or shutil.which
+    active_env = env if env is not None else os.environ
+    raw_cpu = cpu_count_fn() if cpu_count_fn is not None else os.cpu_count()
+    try:
+        cpu_count = max(1, int(raw_cpu or 1))
+    except (TypeError, ValueError):
+        cpu_count = 1
+    free_ram = ram_gb_fn() if ram_gb_fn is not None else read_available_ram_gb()
+    free_disk = disk_gb_fn(worktrees_dir) if disk_gb_fn is not None else read_free_disk_gb(worktrees_dir)
+    drm_info = drm_probe_fn() if drm_probe_fn is not None else probe_drm_gpus()
+    raw_vendors = drm_info.get("gpu_vendors") if isinstance(drm_info, Mapping) else ()
+    vendors: list[str] = []
+    if isinstance(raw_vendors, Sequence) and not isinstance(raw_vendors, (str, bytes)):
+        for item in raw_vendors:
+            v = str(item or "").strip().lower()
+            if v and v not in vendors:
+                vendors.append(v)
+    intel_qsv = bool(drm_info.get("intel_qsv_capable", "intel" in vendors)) if isinstance(drm_info, Mapping) else False
+    nvidia_gpu = bool(drm_info.get("nvidia_gpu", "nvidia" in vendors)) if isinstance(drm_info, Mapping) else False
+
+    docker_ok: bool | None = None
+    if docker_probe_fn is not None:
+        docker_ok = bool(docker_probe_fn())
+    elif check_docker:
+        docker_ok = bool(finder("docker")) and probe_docker_daemon(which_fn=finder)
+
+    if docker_registry_auth_fn is not None:
+        docker_auth_ok: bool | None = bool(docker_registry_auth_fn())
+    else:
+        docker_auth_ok = has_docker_registry_auth(docker_config_file=docker_config_file, env=active_env)
+
+    return HostResources(
+        cpu_count=cpu_count,
+        free_ram_gb=free_ram,
+        free_disk_gb=free_disk,
+        docker_daemon_ok=docker_ok,
+        docker_registry_auth=docker_auth_ok,
+        gpu_vendors=tuple(vendors),
+        intel_qsv_capable=intel_qsv,
+        nvidia_gpu=nvidia_gpu,
+    )
 
 
 @dataclass(frozen=True)
@@ -829,6 +1027,7 @@ def probe_host_capabilities(
     sops_age_key_file: Path | None = None,
     sops_age_key_fn: Callable[[], bool] | None = None,
     agy_version_fn: Callable[[], str] | None = None,
+    drm_probe_fn: Callable[[], Mapping[str, Any]] | None = None,
 ) -> HostCapabilities:
     """Probe local host runtime, tools, resources, and credentials for Master fallback."""
     active_env = os.environ if env is None else env
@@ -911,6 +1110,25 @@ def probe_host_capabilities(
         "cves": bool(tools.get("python3") and has_cve_script and (tools.get("kubectl") and contexts)),
     }
 
+    drm_info = drm_probe_fn() if drm_probe_fn is not None else probe_drm_gpus()
+    raw_gpu_vendors = drm_info.get("gpu_vendors") if isinstance(drm_info, Mapping) else ()
+    gpu_vendors: list[str] = []
+    if isinstance(raw_gpu_vendors, Sequence) and not isinstance(raw_gpu_vendors, (str, bytes)):
+        for item in raw_gpu_vendors:
+            v = str(item or "").strip().lower()
+            if v and v not in gpu_vendors:
+                gpu_vendors.append(v)
+    intel_qsv_capable = (
+        bool(drm_info.get("intel_qsv_capable", "intel" in gpu_vendors))
+        if isinstance(drm_info, Mapping)
+        else False
+    )
+    nvidia_gpu = (
+        bool(drm_info.get("nvidia_gpu", "nvidia" in gpu_vendors))
+        if isinstance(drm_info, Mapping)
+        else False
+    )
+
     return HostCapabilities(
         host_name=host_name.strip() or socket.gethostname(),
         capable=len(reasons) == 0,
@@ -932,6 +1150,9 @@ def probe_host_capabilities(
         semgrep_socks_ok=semgrep_socks_ok,
         sops_age_key_present=sops_age_key_ok,
         agy_version=agy_ver,
+        gpu_vendors=tuple(gpu_vendors),
+        intel_qsv_capable=intel_qsv_capable,
+        nvidia_gpu=nvidia_gpu,
     )
 
 
@@ -1206,10 +1427,22 @@ def format_capabilities_text(
     kw = host_caps.kube_watch_ready
     kw_str = ", ".join(f"{k}:{'ok' if v else 'no'}" for k, v in sorted(kw.items()))
 
+    gpu_tokens: list[str] = []
+    for vendor in host_caps.gpu_vendors:
+        if vendor == "intel" and host_caps.intel_qsv_capable:
+            gpu_tokens.append("intel(qsv)")
+        else:
+            gpu_tokens.append(vendor)
+    if host_caps.intel_qsv_capable and "intel(qsv)" not in gpu_tokens:
+        gpu_tokens.append("intel(qsv)")
+    if host_caps.nvidia_gpu and "nvidia" not in gpu_tokens:
+        gpu_tokens.append("nvidia")
+    gpu_str = ",".join(gpu_tokens) if gpu_tokens else "none"
+
     agy_str = f", agy={host_caps.agy_version}" if host_caps.agy_version else ""
     lines = [
         f"Host: {host_caps.host_name}  |  Status: {status}",
-        f"Resources: {host_caps.cpu_count} vCPU, RAM avail {ram_str} (min {host_caps.min_free_ram_gb:.1f}), Disk free {disk_str} (min {host_caps.min_free_disk_gb:.1f})",
+        f"Resources: {host_caps.cpu_count} vCPU, RAM avail {ram_str} (min {host_caps.min_free_ram_gb:.1f}), Disk free {disk_str} (min {host_caps.min_free_disk_gb:.1f}), gpu={gpu_str}",
         f"Runtime: hc={'ok' if host_caps.hc_reachable else 'unreachable'}{agy_str}, docker_daemon={'ok' if host_caps.docker_daemon_ok else 'no'}, harbor_auth={'yes' if host_caps.docker_registry_auth else 'no'}, forgejo_token={'yes' if host_caps.forgejo_token_present else 'no'}, honcho_plugin={'yes' if host_caps.honcho_plugin_present else 'no'}, honcho_key={'yes' if host_caps.honcho_key_present else 'no'}, semgrep_socks={'ok' if host_caps.semgrep_socks_ok else 'missing_pysocks'}, sops_age_key={'yes' if host_caps.sops_age_key_present else 'no'}, kube_contexts={','.join(host_caps.kube_contexts) or 'none'}",
         f"Kube-Watch readiness: {kw_str}",
         f"Tools present: {', '.join(present_tools) or 'none'}",

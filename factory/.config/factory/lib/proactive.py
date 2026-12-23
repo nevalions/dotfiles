@@ -30,7 +30,9 @@ from .capabilities import (
     DEFAULT_MIN_FREE_DISK_GB,
     DEFAULT_MIN_FREE_RAM_GB,
     HostCapabilities,
+    HostResources,
     RepoCapability,
+    host_resources_from_capabilities,
 )
 from .fleet import RemoteHostSnapshot, _normalize_closed_map, run_remote_factory_json, split_machine_key
 from .ledger import (
@@ -166,6 +168,8 @@ class ProactiveConfig:
     preflight_admission: bool = True
     host_desktop_capabilities: dict[str, bool] = field(default_factory=dict)
     unknown_desktop_host_policy: str = "allow"
+    heavy_build_routing: bool = True
+    build_node_rules: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -203,6 +207,8 @@ class ProactiveConfig:
             "preflight_admission": self.preflight_admission,
             "host_desktop_capabilities": dict(sorted(self.host_desktop_capabilities.items())),
             "unknown_desktop_host_policy": self.unknown_desktop_host_policy,
+            "heavy_build_routing": self.heavy_build_routing,
+            "build_node_rules": [dict(rule) for rule in self.build_node_rules],
         }
 
 
@@ -346,6 +352,7 @@ class ProactiveTickPlan:
     skipped_incapable: tuple[dict[str, Any], ...] = ()
     admission_deferred: tuple[dict[str, Any], ...] = ()
     freshness_warnings: tuple[dict[str, Any], ...] = ()
+    routing_decisions: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -361,6 +368,7 @@ class ProactiveTickPlan:
             "skipped_incapable": list(self.skipped_incapable),
             "admission_deferred": list(self.admission_deferred),
             "freshness_warnings": list(self.freshness_warnings),
+            "routing_decisions": list(self.routing_decisions),
             "spawn_actions": [c.to_dict() for c in self.spawn_actions],
             "proposals": [c.to_dict() for c in self.proposals],
             "release_alerts": list(self.release_alerts),
@@ -611,6 +619,13 @@ def load_proactive_config(
     unknown_desktop_host_policy = (
         raw_unknown_desktop if raw_unknown_desktop in VALID_UNKNOWN_DESKTOP_HOST_POLICIES else "allow"
     )
+    heavy_build_routing = bool(data.get("heavy_build_routing", True))
+    env_heavy = active_env.get("FACTORY_PROACTIVE_HEAVY_BUILD_ROUTING", "").strip().lower()
+    if env_heavy in ("1", "true", "yes", "on"):
+        heavy_build_routing = True
+    elif env_heavy in ("0", "false", "no", "off"):
+        heavy_build_routing = False
+    build_node_rules = _norm_build_node_rules(data.get("build_node_rules"))
 
     return ProactiveConfig(
         enabled=enabled,
@@ -647,6 +662,8 @@ def load_proactive_config(
         preflight_admission=preflight_admission,
         host_desktop_capabilities=host_desktop_capabilities,
         unknown_desktop_host_policy=unknown_desktop_host_policy,
+        heavy_build_routing=heavy_build_routing,
+        build_node_rules=build_node_rules,
     )
 
 
@@ -1507,6 +1524,529 @@ def _lookup_repo_catalog_entry(
     return (False, None)
 
 
+DEFAULT_HEAVY_BUILD_MIN_CPU = 8
+DEFAULT_HEAVY_BUILD_MIN_RAM_GB = 16.0
+DEFAULT_HEAVY_BUILD_MIN_DISK_GB = 15.0
+DEFAULT_FFMPEG_QSV_SMOKE_HOST = "bay-claw"
+DEFAULT_WOLFI_PROXY_URL = "http://127.0.0.1:3128"
+DEFAULT_WOLFI_PROXY_NOTE = (
+    "BUILD_PROXY=http://127.0.0.1:3128 via SSH tunnel to ex_swiss running "
+    "~/code/build-host/wolfi-proxy.py (direct packages.wolfi.dev returns 403)"
+)
+_HEAVY_BUILD_LABELS: frozenset[str] = frozenset(
+    {"heavy-build", "heavy-docker", "wolfi-native", "native-build"}
+)
+_FFMPEG_QSV_PATTERN = re.compile(
+    r"(?:docker/)?ffmpeg[-_]qsv|\bmedia[-_]driver\b|\bvpl[-_]gpu[-_]rt\b|\bonevpl\b",
+    re.IGNORECASE,
+)
+_WOLFI_DOCKERFILE_PATTERN = re.compile(
+    r"\bdockerfile\.wolfi\b|\bapko\b|\bmelange\b|\bheavy[\s_-]+native\b|\bnative[\s_-]+docker[\s_-]+build\b",
+    re.IGNORECASE,
+)
+_WOLFI_TOKEN_PATTERN = re.compile(r"\bwolfi\b", re.IGNORECASE)
+_NATIVE_COMPILE_PATTERN = re.compile(
+    r"\b(?:build|compile|rebuild|cmake|meson|ninja|gcc|clang|llvm|rust|cargo|native)\b",
+    re.IGNORECASE,
+)
+_BUILD_HOST_LABEL_PREFIXES: tuple[str, ...] = ("build-host:", "build_host:")
+
+
+@dataclass(frozen=True)
+class HeavyBuildRequirement:
+    """Detected heavy native Docker/Wolfi build requirement and routing metadata."""
+
+    profile: str
+    rule_name: str
+    matched_reasons: tuple[str, ...]
+    prefer_hosts: tuple[str, ...] = ()
+    min_cpu: int = DEFAULT_HEAVY_BUILD_MIN_CPU
+    min_free_ram_gb: float = DEFAULT_HEAVY_BUILD_MIN_RAM_GB
+    min_free_disk_gb: float = DEFAULT_HEAVY_BUILD_MIN_DISK_GB
+    require_docker: bool = True
+    require_harbor_auth: bool = False
+    prevent_master_steal: bool = True
+    fallback_to_master: bool = True
+    requires_intel_qsv_smoke: bool = False
+    hardware_smoke_host: str = ""
+    extra_hints: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "profile": self.profile,
+            "rule_name": self.rule_name,
+            "matched_reasons": list(self.matched_reasons),
+            "prefer_hosts": list(self.prefer_hosts),
+            "min_cpu": int(self.min_cpu),
+            "min_free_ram_gb": float(self.min_free_ram_gb),
+            "min_free_disk_gb": float(self.min_free_disk_gb),
+            "require_docker": bool(self.require_docker),
+            "require_harbor_auth": bool(self.require_harbor_auth),
+            "prevent_master_steal": bool(self.prevent_master_steal),
+            "fallback_to_master": bool(self.fallback_to_master),
+            "requires_intel_qsv_smoke": bool(self.requires_intel_qsv_smoke),
+            "hardware_smoke_host": self.hardware_smoke_host,
+            "extra_hints": dict(self.extra_hints),
+        }
+
+
+def _norm_str_list(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return ()
+    out: list[str] = []
+    for item in raw:
+        val = str(item or "").strip()
+        if val and val not in out:
+            out.append(val)
+    return tuple(out)
+
+
+def _norm_build_node_rules(raw: Any) -> tuple[dict[str, Any], ...]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return ()
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("name") or f"rule-{idx + 1}").strip() or f"rule-{idx + 1}"
+        repos = [canonical_repo_entry(r) for r in _norm_str_list(entry.get("repos"))]
+        repos = [r for r in dict.fromkeys(repos) if r]
+        patterns = list(_norm_str_list(entry.get("patterns")))
+        labels = [lbl.lower() for lbl in _norm_str_list(entry.get("labels"))]
+        prefer_hosts = list(_norm_str_list(entry.get("prefer_hosts")))
+        try:
+            min_cpu = max(1, int(entry.get("min_cpu", DEFAULT_HEAVY_BUILD_MIN_CPU)))
+        except (TypeError, ValueError):
+            min_cpu = DEFAULT_HEAVY_BUILD_MIN_CPU
+        try:
+            min_free_ram_gb = max(0.0, float(entry.get("min_free_ram_gb", DEFAULT_HEAVY_BUILD_MIN_RAM_GB)))
+        except (TypeError, ValueError):
+            min_free_ram_gb = DEFAULT_HEAVY_BUILD_MIN_RAM_GB
+        try:
+            min_free_disk_gb = max(0.0, float(entry.get("min_free_disk_gb", DEFAULT_HEAVY_BUILD_MIN_DISK_GB)))
+        except (TypeError, ValueError):
+            min_free_disk_gb = DEFAULT_HEAVY_BUILD_MIN_DISK_GB
+        hints = dict(entry.get("hints")) if isinstance(entry.get("hints"), Mapping) else {}
+        out.append(
+            {
+                "name": name,
+                "repos": repos,
+                "patterns": patterns,
+                "labels": labels,
+                "prefer_hosts": prefer_hosts,
+                "min_cpu": min_cpu,
+                "min_free_ram_gb": min_free_ram_gb,
+                "min_free_disk_gb": min_free_disk_gb,
+                "require_docker": bool(entry.get("require_docker", True)),
+                "require_harbor_auth": bool(entry.get("require_harbor_auth", False)),
+                "prevent_master_steal": bool(entry.get("prevent_master_steal", True)),
+                "fallback_to_master": bool(entry.get("fallback_to_master", True)),
+                "requires_intel_qsv_smoke": bool(entry.get("requires_intel_qsv_smoke", False)),
+                "hardware_smoke_host": str(entry.get("hardware_smoke_host") or "").strip(),
+                "hints": hints,
+            }
+        )
+    return tuple(out)
+
+
+def _pattern_matches_text(pattern: str, text: str) -> bool:
+    pat = str(pattern or "").strip()
+    if not pat:
+        return False
+    try:
+        return re.search(pat, text, re.IGNORECASE) is not None
+    except re.error:
+        return pat.lower() in text.lower()
+
+
+def detect_heavy_build_requirements(
+    cand_or_title: ProactiveCandidate | str,
+    *,
+    repo: str = "",
+    description: str = "",
+    labels: Sequence[str] = (),
+    build_node_rules: Sequence[Mapping[str, Any]] = (),
+) -> HeavyBuildRequirement | None:
+    """Detect heavy native Docker/Wolfi build workloads and explicit build-host directives."""
+    if isinstance(cand_or_title, ProactiveCandidate):
+        title = cand_or_title.title or ""
+        desc = description or cand_or_title.description or ""
+        raw_labels = list(cand_or_title.labels or ()) + list(labels or ())
+        canon_repo = canonical_repo_name(
+            repo or cand_or_title.repo,
+            cand_or_title.repo_path,
+            cand_or_title.machine,
+        )
+        repo_raw = repo or cand_or_title.repo or ""
+        repo_path = cand_or_title.repo_path or ""
+        machine = cand_or_title.machine or ""
+    else:
+        title = str(cand_or_title or "")
+        desc = str(description or "")
+        raw_labels = list(labels or ())
+        canon_repo = canonical_repo_entry(repo) if repo else ""
+        repo_raw = repo or ""
+        repo_path = ""
+        machine = ""
+
+    clean_labels = [str(lbl or "").strip() for lbl in raw_labels if str(lbl or "").strip()]
+    lower_labels = {lbl.lower() for lbl in clean_labels}
+    text = f"{title}\n{desc}"
+
+    explicit_hosts: list[str] = []
+    for lbl in clean_labels:
+        lbl_l = lbl.lower()
+        for prefix in _BUILD_HOST_LABEL_PREFIXES:
+            if lbl_l.startswith(prefix):
+                host = lbl[len(prefix):].strip()
+                if host and host not in explicit_hosts:
+                    explicit_hosts.append(host)
+    if explicit_hosts:
+        is_ffmpeg = bool(_FFMPEG_QSV_PATTERN.search(text)) or any(
+            _FFMPEG_QSV_PATTERN.search(lbl) for lbl in clean_labels
+        )
+        return HeavyBuildRequirement(
+            profile="explicit-build-host",
+            rule_name="label:build-host",
+            matched_reasons=tuple(f"label:build-host:{h}" for h in explicit_hosts),
+            prefer_hosts=tuple(explicit_hosts),
+            min_cpu=DEFAULT_HEAVY_BUILD_MIN_CPU,
+            min_free_ram_gb=DEFAULT_HEAVY_BUILD_MIN_RAM_GB,
+            min_free_disk_gb=DEFAULT_HEAVY_BUILD_MIN_DISK_GB,
+            require_docker=True,
+            require_harbor_auth=is_ffmpeg,
+            prevent_master_steal=True,
+            fallback_to_master=True,
+            requires_intel_qsv_smoke=is_ffmpeg,
+            hardware_smoke_host=DEFAULT_FFMPEG_QSV_SMOKE_HOST if is_ffmpeg else "",
+        )
+
+    for rule in _norm_build_node_rules(build_node_rules):
+        rule_repos = tuple(rule.get("repos") or ())
+        if rule_repos:
+            if not canon_repo and not repo_raw:
+                continue
+            if not _repo_matches_entries(repo_raw or canon_repo, rule_repos, repo_path=repo_path, machine=machine):
+                continue
+        rule_labels = set(rule.get("labels") or ())
+        rule_patterns = list(rule.get("patterns") or ())
+        matched_reasons: list[str] = []
+        if rule_repos:
+            matched_reasons.append(f"repo:{canon_repo or repo_raw}")
+        if rule_labels or rule_patterns:
+            label_hits = sorted(rule_labels & lower_labels)
+            if label_hits:
+                matched_reasons.extend(f"label:{h}" for h in label_hits)
+            pat_hits = [p for p in rule_patterns if _pattern_matches_text(p, text)]
+            if pat_hits:
+                matched_reasons.extend(f"pattern:{p}" for p in pat_hits)
+            if not label_hits and not pat_hits:
+                continue
+        return HeavyBuildRequirement(
+            profile="custom-rule",
+            rule_name=str(rule.get("name") or "custom-rule"),
+            matched_reasons=tuple(matched_reasons or [f"rule:{rule.get('name')}"]),
+            prefer_hosts=tuple(rule.get("prefer_hosts") or ()),
+            min_cpu=int(rule.get("min_cpu", DEFAULT_HEAVY_BUILD_MIN_CPU)),
+            min_free_ram_gb=float(rule.get("min_free_ram_gb", DEFAULT_HEAVY_BUILD_MIN_RAM_GB)),
+            min_free_disk_gb=float(rule.get("min_free_disk_gb", DEFAULT_HEAVY_BUILD_MIN_DISK_GB)),
+            require_docker=bool(rule.get("require_docker", True)),
+            require_harbor_auth=bool(rule.get("require_harbor_auth", False)),
+            prevent_master_steal=bool(rule.get("prevent_master_steal", True)),
+            fallback_to_master=bool(rule.get("fallback_to_master", True)),
+            requires_intel_qsv_smoke=bool(rule.get("requires_intel_qsv_smoke", False)),
+            hardware_smoke_host=str(rule.get("hardware_smoke_host") or ""),
+            extra_hints=dict(rule.get("hints") or {}),
+        )
+
+    ffmpeg_match = _FFMPEG_QSV_PATTERN.search(text)
+    ffmpeg_label_match = next((lbl for lbl in clean_labels if _FFMPEG_QSV_PATTERN.search(lbl)), None)
+    if ffmpeg_match or ffmpeg_label_match:
+        reasons = []
+        if ffmpeg_match:
+            reasons.append(f"pattern:{ffmpeg_match.group(0).lower()}")
+        if ffmpeg_label_match:
+            reasons.append(f"label:{ffmpeg_label_match.lower()}")
+        return HeavyBuildRequirement(
+            profile="ffmpeg-qsv",
+            rule_name="builtin:ffmpeg-qsv",
+            matched_reasons=tuple(reasons),
+            min_cpu=DEFAULT_HEAVY_BUILD_MIN_CPU,
+            min_free_ram_gb=DEFAULT_HEAVY_BUILD_MIN_RAM_GB,
+            min_free_disk_gb=DEFAULT_HEAVY_BUILD_MIN_DISK_GB,
+            require_docker=True,
+            require_harbor_auth=True,
+            prevent_master_steal=True,
+            fallback_to_master=True,
+            requires_intel_qsv_smoke=True,
+            hardware_smoke_host=DEFAULT_FFMPEG_QSV_SMOKE_HOST,
+        )
+
+    heavy_label_hits = sorted(_HEAVY_BUILD_LABELS & lower_labels)
+    if heavy_label_hits:
+        return HeavyBuildRequirement(
+            profile="heavy-native-build",
+            rule_name="builtin:heavy-native-build",
+            matched_reasons=tuple(f"label:{h}" for h in heavy_label_hits),
+            min_cpu=DEFAULT_HEAVY_BUILD_MIN_CPU,
+            min_free_ram_gb=DEFAULT_HEAVY_BUILD_MIN_RAM_GB,
+            min_free_disk_gb=DEFAULT_HEAVY_BUILD_MIN_DISK_GB,
+            require_docker=True,
+            require_harbor_auth=False,
+            prevent_master_steal=True,
+            fallback_to_master=True,
+        )
+
+    wolfi_df_match = _WOLFI_DOCKERFILE_PATTERN.search(text)
+    if wolfi_df_match:
+        return HeavyBuildRequirement(
+            profile="heavy-native-build",
+            rule_name="builtin:heavy-native-build",
+            matched_reasons=(f"pattern:{wolfi_df_match.group(0).lower()}",),
+            min_cpu=DEFAULT_HEAVY_BUILD_MIN_CPU,
+            min_free_ram_gb=DEFAULT_HEAVY_BUILD_MIN_RAM_GB,
+            min_free_disk_gb=DEFAULT_HEAVY_BUILD_MIN_DISK_GB,
+            require_docker=True,
+            require_harbor_auth=False,
+            prevent_master_steal=True,
+            fallback_to_master=True,
+        )
+
+    comp_m = _NATIVE_COMPILE_PATTERN.search(text)
+    if _WOLFI_TOKEN_PATTERN.search(text) and comp_m:
+        return HeavyBuildRequirement(
+            profile="heavy-native-build",
+            rule_name="builtin:heavy-native-build",
+            matched_reasons=("pattern:wolfi", f"pattern:{comp_m.group(0).lower()}"),
+            min_cpu=DEFAULT_HEAVY_BUILD_MIN_CPU,
+            min_free_ram_gb=DEFAULT_HEAVY_BUILD_MIN_RAM_GB,
+            min_free_disk_gb=DEFAULT_HEAVY_BUILD_MIN_DISK_GB,
+            require_docker=True,
+            require_harbor_auth=False,
+            prevent_master_steal=True,
+            fallback_to_master=True,
+        )
+
+    return None
+
+
+def coerce_host_resources(
+    raw: HostResources | Mapping[str, Any] | HostCapabilities | None,
+) -> HostResources | None:
+    """Coerce `HostResources`, `HostCapabilities`, or a raw mapping into `HostResources`."""
+    if raw is None:
+        return None
+    if isinstance(raw, HostResources):
+        return raw
+    if isinstance(raw, HostCapabilities):
+        return host_resources_from_capabilities(raw)
+    if isinstance(raw, Mapping):
+        return HostResources.from_dict(raw)
+    return None
+
+
+def _resources_meet_thresholds(res: HostResources | None, heavy_req: HeavyBuildRequirement) -> bool:
+    if res is None:
+        return False
+    if res.cpu_count < heavy_req.min_cpu:
+        return False
+    if res.free_ram_gb is not None and res.free_ram_gb < heavy_req.min_free_ram_gb:
+        return False
+    if res.free_disk_gb is not None and res.free_disk_gb < heavy_req.min_free_disk_gb:
+        return False
+    if heavy_req.require_docker and res.docker_daemon_ok is False:
+        return False
+    if heavy_req.require_harbor_auth and res.docker_registry_auth is False:
+        return False
+    return True
+
+
+def _worker_rank_key(
+    worker: str,
+    *,
+    orig_idx: int,
+    heavy_req: HeavyBuildRequirement,
+    worker_res: HostResources | None,
+    preferred_worker: str = "",
+) -> tuple[Any, ...]:
+    prefer_match = (
+        len(heavy_req.prefer_hosts) - heavy_req.prefer_hosts.index(worker)
+        if worker in heavy_req.prefer_hosts
+        else 0
+    )
+    if heavy_req.require_docker:
+        if worker_res is not None and worker_res.docker_daemon_ok is True:
+            docker_score = 2
+        elif worker_res is None or worker_res.docker_daemon_ok is None:
+            docker_score = 1
+        else:
+            docker_score = 0
+    else:
+        docker_score = 2
+    if heavy_req.require_harbor_auth:
+        if worker_res is not None and worker_res.docker_registry_auth is True:
+            harbor_score = 2
+        elif worker_res is None or worker_res.docker_registry_auth is None:
+            harbor_score = 1
+        else:
+            harbor_score = 0
+    else:
+        harbor_score = 1
+    meets_thresholds = 1 if _resources_meet_thresholds(worker_res, heavy_req) else 0
+    cpu_count = int(worker_res.cpu_count) if worker_res is not None else 0
+    free_ram = float(worker_res.free_ram_gb) if (worker_res is not None and worker_res.free_ram_gb is not None) else -1.0
+    free_disk = float(worker_res.free_disk_gb) if (worker_res is not None and worker_res.free_disk_gb is not None) else -1.0
+    pref_score = 1 if (preferred_worker and worker == preferred_worker) else 0
+    return (
+        prefer_match,
+        docker_score,
+        harbor_score,
+        meets_thresholds,
+        cpu_count,
+        free_ram,
+        free_disk,
+        pref_score,
+        -orig_idx,
+    )
+
+
+def worker_beats_local_for_heavy_build(
+    worker: str,
+    *,
+    heavy_req: HeavyBuildRequirement,
+    worker_res: HostResources | None,
+    local_res: HostResources | None,
+) -> bool:
+    """Return True when `worker` is strictly preferred over local Master HQ for `heavy_req`."""
+    if heavy_req.require_docker and worker_res is not None and worker_res.docker_daemon_ok is False:
+        if not (local_res is not None and local_res.docker_daemon_ok is False and worker in heavy_req.prefer_hosts):
+            return False
+    if worker in heavy_req.prefer_hosts:
+        return True
+    if worker_res is None or local_res is None:
+        return True
+    if heavy_req.require_docker and worker_res.docker_daemon_ok is True and local_res.docker_daemon_ok is False:
+        return True
+    if heavy_req.require_harbor_auth and worker_res.docker_registry_auth is True and local_res.docker_registry_auth is False:
+        return True
+    worker_meets = _resources_meet_thresholds(worker_res, heavy_req)
+    local_meets = _resources_meet_thresholds(local_res, heavy_req)
+    if worker_meets and not local_meets:
+        return True
+    if worker_res.cpu_count > local_res.cpu_count:
+        return True
+    if worker_res.cpu_count == local_res.cpu_count:
+        if (
+            worker_res.free_ram_gb is not None
+            and local_res.free_ram_gb is not None
+            and worker_res.free_ram_gb >= local_res.free_ram_gb + 4.0
+        ):
+            return True
+    return False
+
+
+def rank_workers_for_heavy_build(
+    workers: Sequence[str],
+    *,
+    heavy_req: HeavyBuildRequirement,
+    worker_resources: Mapping[str, HostResources | Mapping[str, Any]] | None = None,
+    preferred_worker: str = "",
+) -> tuple[str, ...]:
+    """Deterministically rank candidate workers for `heavy_req` highest-fit first."""
+    deduped = list(dict.fromkeys(w for w in workers if w))
+    res_map = worker_resources or {}
+    scored = [
+        (
+            _worker_rank_key(
+                w,
+                orig_idx=idx,
+                heavy_req=heavy_req,
+                worker_res=coerce_host_resources(res_map.get(w)),
+                preferred_worker=preferred_worker,
+            ),
+            w,
+        )
+        for idx, w in enumerate(deduped)
+    ]
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return tuple(w for _key, w in scored)
+
+
+def build_routing_hints(
+    heavy_req: HeavyBuildRequirement,
+    *,
+    target_host: str = "",
+    host_resources: HostResources | Mapping[str, Any] | HostCapabilities | None = None,
+    fallback_used: bool = False,
+    fallback_reason: str = "",
+    routed_by: str = "",
+) -> dict[str, Any]:
+    """Build actionable `.factory/task.json` `routing_hints` aligned with `kube-6hzgm` (`58721457`)."""
+    res = coerce_host_resources(host_resources)
+    cpu_count = int(res.cpu_count) if res is not None else 0
+    if cpu_count >= 12:
+        recommended_build_jobs: int | None = min(12, max(8, cpu_count // 2))
+        build_jobs_note = f"Pass BUILD_JOBS={recommended_build_jobs} on {target_host or 'build host'} ({cpu_count} vCPU)."
+    elif cpu_count >= 8:
+        recommended_build_jobs = max(4, cpu_count // 2)
+        build_jobs_note = f"Pass BUILD_JOBS={recommended_build_jobs} on {target_host or 'build host'} ({cpu_count} vCPU)."
+    else:
+        recommended_build_jobs = None
+        build_jobs_note = (
+            "Omit BUILD_JOBS to preserve docker/ffmpeg-qsv/build.sh default (2) and BuildKit cache keys."
+            if heavy_req.profile == "ffmpeg-qsv"
+            else "Use default build parallelism on low-CPU host."
+        )
+
+    hints: dict[str, Any] = {
+        "profile": heavy_req.profile,
+        "rule_name": heavy_req.rule_name,
+        "matched_reasons": list(heavy_req.matched_reasons),
+        "target_host": target_host,
+        "routed_by": routed_by,
+        "fallback_used": bool(fallback_used),
+        "fallback_reason": fallback_reason,
+        "recommended_build_jobs": recommended_build_jobs,
+        "build_jobs_note": build_jobs_note,
+    }
+    if res is not None:
+        hints["target_resources"] = res.to_dict()
+
+    is_wolfi_related = heavy_req.profile == "ffmpeg-qsv" or any(
+        "wolfi" in r.lower() or "apko" in r.lower() or "melange" in r.lower()
+        for r in heavy_req.matched_reasons
+    )
+    if is_wolfi_related:
+        hints["wolfi_proxy_url"] = DEFAULT_WOLFI_PROXY_URL
+        hints["wolfi_proxy"] = DEFAULT_WOLFI_PROXY_NOTE
+
+    if heavy_req.requires_intel_qsv_smoke:
+        smoke_host = heavy_req.hardware_smoke_host or DEFAULT_FFMPEG_QSV_SMOKE_HOST
+        hints["hardware_smoke_host"] = smoke_host
+        target_qsv = res.intel_qsv_capable if res is not None else None
+        if target_qsv is True:
+            hints["hardware_smoke_handoff"] = (
+                f"Target host {target_host or smoke_host} exposes Intel QSV (/dev/dri/renderD128); "
+                "run hardware_smoke.py locally before updating streaming/ deploy pins."
+            )
+        elif target_qsv is False or (target_host and target_host != smoke_host):
+            hints["hardware_smoke_handoff"] = (
+                f"Target host {target_host or 'build-host'} lacks Intel QSV (/dev/dri/renderD128 is non-Intel or absent); "
+                f"run build + static smoke + unfiltered Trivy here, then validate Intel QSV hardware_smoke.py on "
+                f"{smoke_host} /dev/dri/renderD128 via `docker save | ssh {smoke_host} docker load` "
+                "(or immutable pre-pin publish) before updating streaming/ deploy pins (kube-lvl47 58721457)."
+            )
+        else:
+            hints["hardware_smoke_handoff"] = (
+                f"Verify Intel QSV availability before hardware_smoke.py; run on {smoke_host} /dev/dri/renderD128 "
+                "if target host lacks Intel QSV (kube-lvl47 58721457)."
+            )
+
+    if heavy_req.extra_hints:
+        hints.update(heavy_req.extra_hints)
+    return hints
+
+
 def check_repo_readiness(
     cand: ProactiveCandidate,
     *,
@@ -1514,6 +2054,7 @@ def check_repo_readiness(
     repo_catalog: Mapping[str, Any] | Sequence[str] | set[str] | frozenset[str] | None = None,
     local_issue_paths: Mapping[tuple[str, str], str] | None = None,
     worker_issue_paths: Mapping[str, Mapping[tuple[str, str], str]] | None = None,
+    worker_repo_paths: Mapping[str, Mapping[str, str]] | None = None,
     require_beads: bool = True,
     require_local_exists: bool = True,
     repo_readiness_fn: Callable[[ProactiveCandidate], AdmissionCheckResult | RepoCapability | Mapping[str, Any] | bool] | None = None,
@@ -1618,10 +2159,13 @@ def check_repo_readiness(
             )
 
     if eff_machine:
-        if worker_issue_paths is not None and eff_machine in worker_issue_paths:
-            worker_map = worker_issue_paths.get(eff_machine) or {}
-            if worker_map and (canon_repo, cand.issue_id) not in worker_map:
-                worker_repos = {k[0] for k in worker_map}
+        has_issue_map = worker_issue_paths is not None and eff_machine in worker_issue_paths
+        has_repo_map = worker_repo_paths is not None and eff_machine in worker_repo_paths
+        if has_issue_map or has_repo_map:
+            worker_map = (worker_issue_paths.get(eff_machine) or {}) if has_issue_map else {}
+            repo_map = (worker_repo_paths.get(eff_machine) or {}) if has_repo_map else {}
+            if (worker_map or repo_map) and (canon_repo, cand.issue_id) not in worker_map:
+                worker_repos = {k[0] for k in worker_map} | set(repo_map.keys())
                 if canon_repo not in worker_repos:
                     return AdmissionCheckResult(
                         admitted=False,
@@ -2033,6 +2577,9 @@ def evaluate_proactive_tick(
     repo_readiness_fn: Callable[[ProactiveCandidate], AdmissionCheckResult | RepoCapability | Mapping[str, Any] | bool] | None = None,
     host_desktop_capabilities: Mapping[str, bool] | None = None,
     require_repo_exists: bool = False,
+    worker_resources: Mapping[str, HostResources | Mapping[str, Any]] | None = None,
+    local_resources: HostResources | Mapping[str, Any] | None = None,
+    worker_repo_paths: Mapping[str, Mapping[str, str]] | None = None,
 ) -> ProactiveTickPlan:
     """Pure policy evaluation selecting bounded auto-spawns and proposals."""
     ref_now = time.time() if now is None else float(now)
@@ -2249,6 +2796,7 @@ def evaluate_proactive_tick(
     seen_freshness_repos: set[str] = set()
     admission_deferred: list[dict[str, Any]] = []
     admission_deferred_keys: set[str] = set()
+    routing_decisions: list[dict[str, Any]] = []
     verified_easy_fix_keys: set[str] = set()
     verified_work_keys: set[str] = set()
     for cand in eligible:
@@ -2281,6 +2829,26 @@ def evaluate_proactive_tick(
     )
     local_issue_map = local_issue_paths or {}
     worker_issue_map = worker_issue_paths or {}
+    worker_repo_map = worker_repo_paths or {}
+    local_res_obj = coerce_host_resources(local_resources) or host_resources_from_capabilities(host_capabilities)
+    worker_res_map = {
+        k: res
+        for k, v in (worker_resources or {}).items()
+        if (res := coerce_host_resources(v)) is not None
+    }
+
+    def _resolve_worker_repo_path(w_mach: str, c_repo: str, c_issue_id: str) -> str:
+        w_issues = worker_issue_map.get(w_mach) or {}
+        direct = w_issues.get((c_repo, c_issue_id))
+        if direct:
+            return direct
+        repo_direct = (worker_repo_map.get(w_mach) or {}).get(c_repo)
+        if repo_direct:
+            return repo_direct
+        for (r_name, _iid), r_path in w_issues.items():
+            if r_name == c_repo and r_path:
+                return r_path
+        return ""
 
     def _worker_has_slot(mach: str, *, work_pass: bool = False) -> bool:
         if is_master and mach not in workers_set:
@@ -2463,11 +3031,213 @@ def evaluate_proactive_tick(
                 hw_reqs = detect_desktop_hardware_requirements(cand) if cfg.preflight_admission else ()
                 eligible_workers = _worker_list_for_hw(hw_reqs)
                 has_online_desktop_worker = any(_host_desktop_cap(w) is True for w in ordered_workers)
+                heavy_req = (
+                    detect_heavy_build_requirements(cand, build_node_rules=cfg.build_node_rules)
+                    if cfg.heavy_build_routing
+                    else None
+                )
+                heavy_ranked_workers: tuple[str, ...] = ()
+                heavy_decision_meta: dict[str, Any] | None = None
 
                 routed_cand = cand
                 routed_local = cand_is_local
 
-                if is_master and cand_is_local and allow_remote_spawn and eligible_workers and worker_issue_map:
+                if heavy_req is not None:
+                    heavy_ranked_workers = rank_workers_for_heavy_build(
+                        eligible_workers,
+                        heavy_req=heavy_req,
+                        worker_resources=worker_res_map,
+                        preferred_worker=cfg.preferred_worker,
+                    )
+                    if is_master and allow_remote_spawn and heavy_ranked_workers and canon_issue_key not in terminal_canon_keys:
+                        cand_mach_now = (cand.machine or "").strip()
+                        cand_w_res = worker_res_map.get(cand_mach_now) if cand_mach_now else None
+                        cand_w_docker_ok = not (
+                            heavy_req.require_docker
+                            and cand_w_res is not None
+                            and cand_w_res.docker_daemon_ok is False
+                        )
+                        cand_w_rpath = (
+                            _resolve_worker_repo_path(cand_mach_now, canon_repo, cand.issue_id)
+                            if cand_mach_now
+                            else ""
+                        )
+                        cand_w_eligible = (
+                            bool(cand_mach_now)
+                            and cand_mach_now in heavy_ranked_workers
+                            and cand_w_docker_ok
+                            and _worker_has_slot(cand_mach_now, work_pass=work_pass)
+                            and bool(cand_w_rpath)
+                            and is_repo_autospawn_enabled(
+                                cfg,
+                                f"{cand_mach_now}/{canon_repo}",
+                                repo_path=cand_w_rpath,
+                                machine=cand_mach_now,
+                                for_master_local=False,
+                            )
+                        )
+                        m_cap_now = effective_master_work_lanes(cfg) if work_pass else cfg.master_max_auto_lanes
+                        local_master_fallback_allowed = (
+                            allow_local_spawn
+                            and heavy_req.fallback_to_master
+                            and bool(local_issue_map.get(canon_issue_key))
+                            and local_active_count + local_spawned_count < m_cap_now
+                            and (local_res_obj is None or local_res_obj.docker_daemon_ok is not False)
+                        )
+                        chosen_heavy_worker = ""
+                        chosen_heavy_rpath = ""
+                        for w_mach in heavy_ranked_workers:
+                            w_res = worker_res_map.get(w_mach)
+                            if (
+                                heavy_req.require_docker
+                                and w_res is not None
+                                and w_res.docker_daemon_ok is False
+                            ):
+                                continue
+                            if not _worker_has_slot(w_mach, work_pass=work_pass):
+                                continue
+                            w_rpath = _resolve_worker_repo_path(w_mach, canon_repo, cand.issue_id)
+                            if not w_rpath:
+                                continue
+                            if cand_is_local:
+                                if not worker_beats_local_for_heavy_build(
+                                    w_mach,
+                                    heavy_req=heavy_req,
+                                    worker_res=w_res,
+                                    local_res=local_res_obj,
+                                ):
+                                    continue
+                            elif w_mach != cand_mach_now:
+                                if cand_w_eligible:
+                                    cand_idx = heavy_ranked_workers.index(cand_mach_now)
+                                    if heavy_ranked_workers.index(w_mach) >= cand_idx:
+                                        continue
+                                elif local_master_fallback_allowed:
+                                    if not worker_beats_local_for_heavy_build(
+                                        w_mach,
+                                        heavy_req=heavy_req,
+                                        worker_res=w_res,
+                                        local_res=local_res_obj,
+                                    ):
+                                        continue
+                            remote_try = replace(cand, machine=w_mach, repo=f"{w_mach}/{canon_repo}", repo_path=w_rpath)
+                            if not is_repo_autospawn_enabled(
+                                cfg,
+                                remote_try.repo,
+                                repo_path=remote_try.repo_path,
+                                machine=remote_try.machine,
+                                for_master_local=False,
+                            ):
+                                continue
+                            chosen_heavy_worker = w_mach
+                            chosen_heavy_rpath = w_rpath
+                            break
+                        if chosen_heavy_worker:
+                            routed_cand = replace(
+                                cand,
+                                machine=chosen_heavy_worker,
+                                repo=f"{chosen_heavy_worker}/{canon_repo}",
+                                repo_path=chosen_heavy_rpath,
+                            )
+                            routed_local = False
+                            heavy_decision_meta = {
+                                "dedupe_key": dkey,
+                                "issue_id": cand.issue_id,
+                                "repo": canon_repo,
+                                "profile": heavy_req.profile,
+                                "rule_name": heavy_req.rule_name,
+                                "target_host": chosen_heavy_worker,
+                                "routed_by": "proactive_heavy_build",
+                                "fallback_used": False,
+                                "fallback_reason": "",
+                                "ranked_workers": list(heavy_ranked_workers),
+                            }
+                        elif cand_is_local and not heavy_req.fallback_to_master:
+                            if not work_pass:
+                                skipped_incapable.append(
+                                    {
+                                        "issue_id": cand.issue_id,
+                                        "repo": cand.repo,
+                                        "repo_path": cand.repo_path,
+                                        "reasons": ["heavy_build_worker_unavailable"],
+                                    }
+                                )
+                            continue
+                        elif cand_is_local:
+                            heavy_decision_meta = {
+                                "dedupe_key": dkey,
+                                "issue_id": cand.issue_id,
+                                "repo": canon_repo,
+                                "profile": heavy_req.profile,
+                                "rule_name": heavy_req.rule_name,
+                                "target_host": "local",
+                                "routed_by": "proactive_heavy_build",
+                                "fallback_used": True,
+                                "fallback_reason": "no_eligible_high_cpu_worker_available",
+                                "ranked_workers": list(heavy_ranked_workers),
+                            }
+                        elif (
+                            heavy_req.require_docker
+                            and worker_res_map.get(cand_mach_now) is not None
+                            and worker_res_map[cand_mach_now].docker_daemon_ok is False
+                        ):
+                            local_rpath = local_issue_map.get(canon_issue_key)
+                            if (
+                                allow_local_spawn
+                                and heavy_req.fallback_to_master
+                                and local_rpath
+                                and (local_res_obj is None or local_res_obj.docker_daemon_ok is not False)
+                            ):
+                                routed_cand = replace(cand, machine="", repo=canon_repo, repo_path=local_rpath)
+                                routed_local = True
+                                heavy_decision_meta = {
+                                    "dedupe_key": dkey,
+                                    "issue_id": cand.issue_id,
+                                    "repo": canon_repo,
+                                    "profile": heavy_req.profile,
+                                    "rule_name": heavy_req.rule_name,
+                                    "target_host": "local",
+                                    "routed_by": "proactive_heavy_build",
+                                    "fallback_used": True,
+                                    "fallback_reason": "candidate_worker_missing_docker",
+                                    "ranked_workers": list(heavy_ranked_workers),
+                                }
+                            else:
+                                if not work_pass:
+                                    skipped_incapable.append(
+                                        {
+                                            "issue_id": cand.issue_id,
+                                            "repo": cand.repo,
+                                            "repo_path": cand.repo_path,
+                                            "reasons": ["heavy_build_worker_missing_docker"],
+                                        }
+                                    )
+                                continue
+                    elif is_master and cand_is_local and not heavy_req.fallback_to_master:
+                        if not work_pass:
+                            skipped_incapable.append(
+                                {
+                                    "issue_id": cand.issue_id,
+                                    "repo": cand.repo,
+                                    "repo_path": cand.repo_path,
+                                    "reasons": ["heavy_build_worker_unavailable"],
+                                }
+                            )
+                        continue
+                    elif is_master and cand_is_local:
+                        heavy_decision_meta = {
+                            "dedupe_key": dkey,
+                            "issue_id": cand.issue_id,
+                            "repo": canon_repo,
+                            "profile": heavy_req.profile,
+                            "rule_name": heavy_req.rule_name,
+                            "target_host": "local",
+                            "routed_by": "proactive_heavy_build",
+                            "fallback_used": True,
+                            "fallback_reason": "no_eligible_high_cpu_worker_available",
+                            "ranked_workers": list(heavy_ranked_workers),
+                        }
+                elif is_master and cand_is_local and allow_remote_spawn and eligible_workers and worker_issue_map:
                     if canon_issue_key not in terminal_canon_keys:
                         for w_mach in eligible_workers:
                             if not _worker_has_slot(w_mach, work_pass=work_pass):
@@ -2629,6 +3399,7 @@ def evaluate_proactive_tick(
                             target_machine=cand_mach,
                             repo_catalog=repo_catalog,
                             worker_issue_paths=worker_issue_paths if worker_issue_paths else None,
+                            worker_repo_paths=worker_repo_paths if worker_repo_paths else None,
                             require_beads=True,
                             require_local_exists=False,
                             repo_readiness_fn=repo_readiness_fn,
@@ -2638,6 +3409,17 @@ def evaluate_proactive_tick(
                                 _record_admission_defer(routed_cand, repo_res, target_machine=cand_mach, dkey=dkey)
                             continue
                     if not _worker_has_slot(cand_mach, work_pass=work_pass):
+                        if heavy_req is not None and not heavy_req.fallback_to_master:
+                            if not work_pass:
+                                skipped_incapable.append(
+                                    {
+                                        "issue_id": routed_cand.issue_id,
+                                        "repo": routed_cand.repo,
+                                        "repo_path": routed_cand.repo_path,
+                                        "reasons": ["heavy_build_worker_unavailable"],
+                                    }
+                                )
+                            continue
                         local_rpath = local_issue_map.get(canon_issue_key)
                         if is_master and local_rpath and canon_issue_key not in terminal_canon_keys:
                             local_try = replace(routed_cand, machine="", repo=canon_repo, repo_path=local_rpath)
@@ -2671,6 +3453,19 @@ def evaluate_proactive_tick(
                                 routed_cand = local_try
                                 routed_local = True
                                 local_spawned_count += 1
+                                if heavy_req is not None:
+                                    heavy_decision_meta = {
+                                        "dedupe_key": dkey,
+                                        "issue_id": cand.issue_id,
+                                        "repo": canon_repo,
+                                        "profile": heavy_req.profile,
+                                        "rule_name": heavy_req.rule_name,
+                                        "target_host": "local",
+                                        "routed_by": "proactive_heavy_build",
+                                        "fallback_used": True,
+                                        "fallback_reason": f"worker_full:{cand_mach}",
+                                        "ranked_workers": list(heavy_ranked_workers),
+                                    }
                             else:
                                 continue
                         else:
@@ -2688,6 +3483,8 @@ def evaluate_proactive_tick(
 
                 spawn_actions.append(routed_cand)
                 spawned_keys.add(dkey)
+                if heavy_decision_meta is not None:
+                    routing_decisions.append(heavy_decision_meta)
                 if norm_t:
                     spawned_norm_titles.add((canon_repo, norm_t))
 
@@ -2942,7 +3739,50 @@ def evaluate_proactive_tick(
         skipped_incapable=tuple(skipped_incapable),
         admission_deferred=tuple(admission_deferred),
         freshness_warnings=tuple(freshness_warnings),
+        routing_decisions=tuple(routing_decisions),
     )
+
+
+def gather_proactive_worker_repo_paths(
+    remote_snapshots: Sequence[RemoteHostSnapshot] = (),
+) -> dict[str, dict[str, str]]:
+    """Map worker machine -> {canonical_repo: raw_repo_path} from fleet snapshots."""
+    out: dict[str, dict[str, str]] = {}
+    for snap in remote_snapshots:
+        if not snap.ok or snap.role != "worker" or not snap.machine:
+            continue
+        rb = snap.beads_snapshot or {}
+        repo_map = out.setdefault(snap.machine, {})
+        for raw_path in rb.get("repo_paths") or []:
+            path_str = str(raw_path or "").strip()
+            if not path_str:
+                continue
+            raw_p = split_machine_key(path_str)[1] if not path_str.startswith("/") else path_str
+            clean_p = raw_p.strip()
+            if not clean_p:
+                continue
+            canon_repo = canonical_repo_name("", path_str, snap.machine)
+            if canon_repo and canon_repo not in repo_map:
+                repo_map[canon_repo] = clean_p
+        for raw_issue in rb.get("issues") or []:
+            if isinstance(raw_issue, BeadIssue):
+                issue_repo = raw_issue.repo or ""
+                path_str = str(raw_issue.repo_path or "").strip()
+            elif isinstance(raw_issue, Mapping):
+                issue_repo = str(raw_issue.get("repo") or "")
+                path_str = str(raw_issue.get("repo_path") or "").strip()
+            else:
+                continue
+            if not path_str:
+                continue
+            raw_p = split_machine_key(path_str)[1] if not path_str.startswith("/") else path_str
+            clean_p = raw_p.strip()
+            if not clean_p:
+                continue
+            canon_repo = canonical_repo_name(issue_repo, path_str, snap.machine)
+            if canon_repo and canon_repo not in repo_map:
+                repo_map[canon_repo] = clean_p
+    return out
 
 
 def gather_proactive_host_issue_paths(
@@ -3616,6 +4456,11 @@ def execute_proactive_plan(
             )
 
     preflight_enabled = preflight_admission and (cfg.preflight_admission if cfg is not None else True)
+    routing_by_key = {
+        str(entry.get("dedupe_key") or ""): dict(entry)
+        for entry in (plan.routing_decisions or ())
+        if isinstance(entry, Mapping) and str(entry.get("dedupe_key") or "")
+    }
 
     for cand in plan.spawn_actions:
         remote_machine, raw_path = split_machine_key(cand.repo_path)
@@ -3751,6 +4596,9 @@ def execute_proactive_plan(
                 "execution_mode": plan.execution_mode,
                 "result": res,
             }
+            routing_decision = routing_by_key.get(cand.dedupe_key())
+            if routing_decision:
+                spawn_payload["routing_decision"] = routing_decision
             if beads_sync_retried:
                 spawn_payload["beads_sync_retried"] = True
             if isinstance(res, Mapping):

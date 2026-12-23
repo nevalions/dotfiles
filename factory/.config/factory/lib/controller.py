@@ -64,13 +64,16 @@ from .beads import (
 )
 from .capabilities import (
     HostCapabilities,
+    HostResources,
     RepoCapability,
     check_repo_capability,
     has_honcho_api_key,
     has_honcho_plugin,
     has_remote_factory_branch,
+    host_resources_from_capabilities,
     probe_agy_version,
     probe_host_capabilities,
+    probe_host_resources,
 )
 from .dashboard import (
     describe_lane_status,
@@ -439,14 +442,19 @@ from .osc7577 import (
 )
 from .proactive import (
     ProactiveConfig,
+    build_routing_hints,
     compute_candidate_tier_facts,
+    detect_heavy_build_requirements,
     evaluate_proactive_tick,
     execute_proactive_plan,
     gather_proactive_candidates,
     gather_proactive_host_issue_paths,
+    gather_proactive_worker_repo_paths,
     load_proactive_config,
+    rank_workers_for_heavy_build,
     reconcile_proactive_proposals,
     reconcile_stale_alerts,
+    worker_beats_local_for_heavy_build,
 )
 from .jev_questions import (
     MODEL_BRAIN,
@@ -4691,6 +4699,7 @@ class FactoryController:
             repo_cap_fn = _repo_cap
 
         worker_max_held: dict[str, int | None] = {}
+        worker_resources: dict[str, dict[str, Any]] = {}
         for snap in remote_snaps:
             if not snap.ok or snap.role != "worker":
                 continue
@@ -4698,6 +4707,15 @@ class FactoryController:
                 worker_max_held[snap.machine] = snap.max_held_lanes
             elif snap.max_lanes is not None and snap.max_lanes > 0:
                 worker_max_held[snap.machine] = max(2, int(snap.max_lanes))
+            if snap.host_resources:
+                worker_resources[snap.machine] = dict(snap.host_resources)
+        worker_repo_paths = gather_proactive_worker_repo_paths(remote_snaps)
+        local_resources: HostResources | None = host_resources_from_capabilities(host_caps)
+        if local_resources is None and self.fleet_config.is_master():
+            try:
+                local_resources = probe_host_resources()
+            except Exception:
+                local_resources = None
 
         plan = evaluate_proactive_tick(
             cfg,
@@ -4715,6 +4733,9 @@ class FactoryController:
             worker_issue_paths=worker_issue_paths,
             local_max_held_lanes=self.max_held_lanes,
             worker_max_held_lanes=worker_max_held,
+            worker_resources=worker_resources,
+            local_resources=local_resources,
+            worker_repo_paths=worker_repo_paths,
         )
 
         def _spawn_local(repo_path: str, issue_id: str) -> dict[str, Any]:
@@ -5151,6 +5172,185 @@ class FactoryController:
             except Exception:
                 pass
 
+    def resolve_spawn_build_host(
+        self,
+        repo_root: Path,
+        issue_id: str,
+        *,
+        title: str = "",
+        body: str = "",
+        labels: Sequence[str] = (),
+        build_host: str = "auto",
+        proactive_cfg: ProactiveConfig | None = None,
+        remote_snapshots: Sequence[RemoteHostSnapshot] | None = None,
+        local_resources: HostResources | None = None,
+    ) -> dict[str, Any]:
+        """Resolve local vs remote build-host routing for `factory-ctl spawn`."""
+        policy = resolve_repo_policy(repo_root)
+        cfg = proactive_cfg or self._explicit_proactive_config or load_proactive_config()
+        requested = str(build_host or "auto").strip() or "auto"
+        requested_l = requested.lower()
+        local_host_name = self.fleet_config.resolved_host_name()
+
+        heavy_req = (
+            detect_heavy_build_requirements(
+                title or issue_id,
+                repo=policy.repo_name,
+                description=body,
+                labels=labels,
+                build_node_rules=cfg.build_node_rules,
+            )
+            if (cfg.heavy_build_routing or requested_l not in ("auto", "local"))
+            else None
+        )
+
+        if requested_l == "local":
+            return {
+                "route": "local",
+                "target_machine": "",
+                "heavy_req": heavy_req,
+                "fallback_used": False,
+                "fallback_reason": "",
+                "routed_by": "spawn_explicit_local",
+            }
+
+        if requested_l != "auto":
+            if requested_l == local_host_name.lower():
+                return {
+                    "route": "local",
+                    "target_machine": "",
+                    "heavy_req": heavy_req,
+                    "fallback_used": False,
+                    "fallback_reason": "",
+                    "routed_by": "spawn_explicit_local",
+                }
+            remote_repo_path = str(repo_root)
+            snaps = list(remote_snapshots) if remote_snapshots is not None else []
+            if not snaps and self.fleet_config.is_master():
+                try:
+                    snaps = collect_fleet_snapshots(
+                        self.fleet_config,
+                        include_beads=True,
+                        include_skills=False,
+                        include_tokens=False,
+                        hc_binary=self.herdr.hc_binary,
+                    )
+                except Exception:
+                    snaps = []
+            repo_paths_map = gather_proactive_worker_repo_paths(snaps)
+            resolved_rpath = (repo_paths_map.get(requested) or {}).get(policy.repo_name)
+            if resolved_rpath:
+                remote_repo_path = resolved_rpath
+            return {
+                "route": "remote",
+                "target_machine": requested,
+                "remote_repo_path": remote_repo_path,
+                "heavy_req": heavy_req,
+                "fallback_used": False,
+                "fallback_reason": "",
+                "routed_by": "spawn_explicit_remote",
+            }
+
+        if (
+            heavy_req is None
+            or not cfg.heavy_build_routing
+            or not self.fleet_config.is_master()
+            or os.environ.get("FACTORY_REMOTE_EXEC") == "1"
+        ):
+            return {
+                "route": "local",
+                "target_machine": "",
+                "heavy_req": heavy_req,
+                "fallback_used": False,
+                "fallback_reason": "",
+                "routed_by": "spawn_local",
+            }
+
+        snaps = list(remote_snapshots) if remote_snapshots is not None else []
+        if remote_snapshots is None:
+            try:
+                snaps = collect_fleet_snapshots(
+                    self.fleet_config,
+                    include_beads=True,
+                    include_skills=False,
+                    include_tokens=False,
+                    hc_binary=self.herdr.hc_binary,
+                )
+            except Exception:
+                snaps = []
+
+        online_workers = [s for s in snaps if s.ok and s.role == "worker" and s.machine]
+        worker_names = [s.machine for s in online_workers]
+        worker_res_map: dict[str, dict[str, Any]] = {
+            s.machine: dict(s.host_resources) for s in online_workers if s.host_resources
+        }
+        worker_repo_paths = gather_proactive_worker_repo_paths(online_workers)
+        snap_by_machine = {s.machine: s for s in online_workers}
+
+        if local_resources is not None:
+            local_res: HostResources | None = local_resources
+        else:
+            try:
+                local_res = probe_host_resources()
+            except Exception:
+                local_res = None
+
+        ranked = rank_workers_for_heavy_build(
+            worker_names,
+            heavy_req=heavy_req,
+            worker_resources=worker_res_map,
+            preferred_worker=cfg.preferred_worker,
+        )
+        for w_mach in ranked:
+            snap = snap_by_machine[w_mach]
+            active_count = sum(
+                1 for ln in snap.lanes if ln.status not in ("DONE", "CLEANED", "CANCELLED", "HELD")
+            )
+            held_count = sum(1 for ln in snap.lanes if ln.status == "HELD")
+            if snap.max_lanes is not None and snap.max_lanes > 0 and active_count >= snap.max_lanes:
+                continue
+            if snap.max_held_lanes is not None and held_count >= snap.max_held_lanes:
+                continue
+            w_rpath = (worker_repo_paths.get(w_mach) or {}).get(policy.repo_name)
+            if not w_rpath:
+                continue
+            w_res_raw = worker_res_map.get(w_mach)
+            w_res = HostResources.from_dict(w_res_raw) if w_res_raw else None
+            if not worker_beats_local_for_heavy_build(
+                w_mach,
+                heavy_req=heavy_req,
+                worker_res=w_res,
+                local_res=local_res,
+            ):
+                continue
+            return {
+                "route": "remote",
+                "target_machine": w_mach,
+                "remote_repo_path": w_rpath,
+                "heavy_req": heavy_req,
+                "ranked_workers": list(ranked),
+                "fallback_used": False,
+                "fallback_reason": "",
+                "routed_by": "spawn_auto",
+            }
+
+        if not heavy_req.fallback_to_master:
+            return {
+                "route": "blocked",
+                "reason": "heavy_build_worker_unavailable",
+                "heavy_req": heavy_req,
+                "ranked_workers": list(ranked),
+            }
+        return {
+            "route": "local",
+            "target_machine": "",
+            "heavy_req": heavy_req,
+            "ranked_workers": list(ranked),
+            "fallback_used": True,
+            "fallback_reason": "no_eligible_high_cpu_worker_available",
+            "routed_by": "spawn_auto",
+        }
+
     def spawn(
         self,
         repo_path: str | Path,
@@ -5159,6 +5359,8 @@ class FactoryController:
         title: str = "",
         body: str = "",
         user_note: str = "",
+        labels: Sequence[str] = (),
+        routing_meta: Mapping[str, Any] | None = None,
         requested_mode: str = "auto",
         lanes_opt: str = "auto",
         worktree_base_dir: Path | None = None,
@@ -5180,6 +5382,8 @@ class FactoryController:
                 title=title,
                 body=body,
                 user_note=user_note,
+                labels=labels,
+                routing_meta=routing_meta,
                 requested_mode=requested_mode,
                 lanes_opt=lanes_opt,
                 worktree_base_dir=worktree_base_dir,
@@ -5203,6 +5407,8 @@ class FactoryController:
         title: str = "",
         body: str = "",
         user_note: str = "",
+        labels: Sequence[str] = (),
+        routing_meta: Mapping[str, Any] | None = None,
         requested_mode: str = "auto",
         lanes_opt: str = "auto",
         worktree_base_dir: Path | None = None,
@@ -5235,6 +5441,7 @@ class FactoryController:
         base_ref = spawn_base.base_ref
         base_sha = spawn_base.base_sha
 
+        effective_labels: list[str] = [str(lbl).strip() for lbl in (labels or ()) if str(lbl or "").strip()]
         if not title:
             beads = _read_beads_issue(repo_root, issue_id)
             if not beads and has_onboarded_beads(repo_root):
@@ -5273,9 +5480,57 @@ class FactoryController:
             title = str(beads.get("title") or issue_id)
             if not body:
                 body = str(beads.get("description") or "")
+            raw_beads_labels = beads.get("labels")
+            if isinstance(raw_beads_labels, Sequence) and not isinstance(raw_beads_labels, (str, bytes)):
+                for lbl in raw_beads_labels:
+                    lbl_s = str(lbl or "").strip()
+                    if lbl_s and lbl_s not in effective_labels:
+                        effective_labels.append(lbl_s)
+        elif not effective_labels and has_onboarded_beads(repo_root):
+            beads = _read_beads_issue(repo_root, issue_id)
+            raw_beads_labels = beads.get("labels")
+            if isinstance(raw_beads_labels, Sequence) and not isinstance(raw_beads_labels, (str, bytes)):
+                for lbl in raw_beads_labels:
+                    lbl_s = str(lbl or "").strip()
+                    if lbl_s and lbl_s not in effective_labels:
+                        effective_labels.append(lbl_s)
 
         clean_note = str(user_note or "").strip()
         effective_body = merge_body_with_user_note(body, clean_note)
+        try:
+            proactive_cfg_for_routing = self._explicit_proactive_config or load_proactive_config()
+            heavy_build_routing_enabled = bool(proactive_cfg_for_routing.heavy_build_routing)
+            build_node_rules_for_routing = proactive_cfg_for_routing.build_node_rules
+        except Exception:
+            heavy_build_routing_enabled = True
+            build_node_rules_for_routing = ()
+        heavy_req = (
+            detect_heavy_build_requirements(
+                title,
+                repo=policy.repo_name,
+                description=effective_body,
+                labels=effective_labels,
+                build_node_rules=build_node_rules_for_routing,
+            )
+            if heavy_build_routing_enabled
+            else None
+        )
+        routing_hints: dict[str, Any] | None = None
+        if heavy_req is not None:
+            local_res_for_hints: HostResources | None = None
+            try:
+                local_res_for_hints = probe_host_resources()
+            except Exception:
+                local_res_for_hints = None
+            rm = routing_meta if isinstance(routing_meta, Mapping) else {}
+            routing_hints = build_routing_hints(
+                heavy_req,
+                target_host=self.fleet_config.resolved_host_name(),
+                host_resources=local_res_for_hints,
+                fallback_used=bool(rm.get("fallback_used", False)),
+                fallback_reason=str(rm.get("fallback_reason") or ""),
+                routed_by=str(rm.get("routed_by") or "local_spawn"),
+            )
 
         experiments_config = load_experiments_config(self.experiments_config_path)
         exp_res = assign_experiments(
@@ -5336,6 +5591,8 @@ class FactoryController:
             "experiment_details": exp_res["details"],
             "git_freshness": spawn_base.to_dict(),
         }
+        if routing_hints is not None:
+            pipeline_meta["routing_hints"] = routing_hints
 
         wt_root = worktree_base_dir or (Path.home() / ".herdr/worktrees")
         wt_root.mkdir(parents=True, exist_ok=True)
@@ -5461,6 +5718,8 @@ class FactoryController:
             }
             if clean_note:
                 task_payload["user_note"] = clean_note
+            if routing_hints is not None:
+                task_payload["routing_hints"] = routing_hints
             write_json(fdir / "task.json", task_payload)
 
             orch_pane: str | None = None

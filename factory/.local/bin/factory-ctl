@@ -104,6 +104,7 @@ from lib.git_freshness import (  # noqa: E402
 from lib.controller import (  # noqa: E402
     DEFAULT_MAX_LANES,
     FactoryController,
+    _read_beads_issue,
     acquire_watch_lock,
     is_watch_running,
     merge_body_with_user_note,
@@ -476,12 +477,13 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     body = args.body or ""
     note = (getattr(args, "note", None) or "").strip()
     new_title = (getattr(args, "new", None) or "").strip()
+    labels: list[str] = list(getattr(args, "label", None) or ())
+    created_new_bead = False
 
     if new_title:
         if issue:
             raise ValueError("Cannot combine --new/--create with an existing issue ID")
         prio = max(0, min(4, int(getattr(args, "priority", 2))))
-        labels = list(getattr(args, "label", None) or ())
         bead_description = merge_body_with_user_note(body, note)
         created = create_bead(
             repo_root,
@@ -493,6 +495,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         issue = created.id
         title = title or created.title
         body = bead_description or created.description
+        created_new_bead = True
 
     if not issue:
         beads = list_beads(repo_root)
@@ -562,6 +565,138 @@ def cmd_spawn(args: argparse.Namespace) -> int:
 
     wt_base = Path(args.worktree_dir) if args.worktree_dir else None
     exp_overrides = _parse_experiment_overrides(getattr(args, "experiment", None))
+    build_host = str(getattr(args, "build_host", "auto") or "auto").strip() or "auto"
+
+    route_meta: dict[str, Any] = {
+        "route": "local",
+        "target_machine": "",
+        "heavy_req": None,
+        "fallback_used": False,
+        "fallback_reason": "",
+        "routed_by": "spawn_local",
+    }
+    if build_host.lower() != "local" and (
+        build_host.lower() != "auto"
+        or (ctl.fleet_config.is_master() and os.environ.get("FACTORY_REMOTE_EXEC") != "1")
+    ):
+        if not created_new_bead:
+            beads_meta = _read_beads_issue(repo_root, issue)
+            if not title:
+                title = str(beads_meta.get("title") or "")
+            if not body:
+                body = str(beads_meta.get("description") or "")
+            raw_lbls = beads_meta.get("labels")
+            if isinstance(raw_lbls, list):
+                for lbl in raw_lbls:
+                    lbl_s = str(lbl or "").strip()
+                    if lbl_s and lbl_s not in labels:
+                        labels.append(lbl_s)
+        route_meta = ctl.resolve_spawn_build_host(
+            repo_root,
+            issue,
+            title=title,
+            body=body,
+            labels=labels,
+            build_host=build_host,
+        )
+
+    if route_meta.get("route") == "blocked":
+        raise RuntimeError(
+            f"No eligible high-CPU build host available for {issue} in {policy.repo_name} "
+            f"({route_meta.get('reason') or 'heavy_build_worker_unavailable'}). "
+            "Pass --build-host local to force local execution."
+        )
+
+    if route_meta.get("route") == "remote":
+        target_machine = str(route_meta["target_machine"])
+        remote_repo_path = str(route_meta.get("remote_repo_path") or repo_root)
+        heavy_req = route_meta.get("heavy_req")
+        if created_new_bead and not args.dry_run:
+            try:
+                sync_fleet_beads(
+                    ctl.fleet_config,
+                    local_repos=[repo_root],
+                    repo_filter=[policy.repo_name],
+                    machine_filter=[target_machine],
+                    hc_binary=ctl.herdr.hc_binary,
+                    timeout_s=30.0,
+                )
+            except Exception as sync_exc:
+                print(
+                    f"[factory] WARNING: targeted beads sync to {target_machine} failed: {sync_exc}",
+                    file=sys.stderr,
+                )
+        forwarded: list[str] = (["--dry-run"] if args.dry_run else []) + [
+            "spawn",
+            "--repo",
+            remote_repo_path,
+            issue,
+            "--build-host",
+            "local",
+        ]
+        if args.mode and args.mode != "auto":
+            forwarded.extend(["--mode", str(args.mode)])
+        if args.lanes and args.lanes != "auto":
+            forwarded.extend(["--lanes", str(args.lanes)])
+        if args.no_focus:
+            forwarded.append("--no-focus")
+        if note:
+            forwarded.extend(["--note", note])
+        if title:
+            forwarded.extend(["--title", title])
+        if body:
+            forwarded.extend(["--body", body])
+        for lbl in labels:
+            if lbl:
+                forwarded.extend(["--label", str(lbl)])
+        for exp in getattr(args, "experiment", None) or ():
+            forwarded.extend(["--experiment", str(exp)])
+        if bool(getattr(args, "require_honcho", False)):
+            forwarded.append("--require-honcho")
+        try:
+            remote_res = run_remote_factory_json(
+                target_machine,
+                forwarded,
+                hc_binary=ctl.herdr.hc_binary,
+                timeout_s=150.0,
+            )
+            if not args.dry_run:
+                dkey = canonical_dedupe_key(f"{policy.repo_name}:{issue}", repo=policy.repo_name, issue_id=issue)
+                lane_id = str(remote_res.get("lane_id") or "") if isinstance(remote_res, dict) else ""
+                ctl.ledger.resolve_proactive_proposals(dedupe_key=dkey, status="spawned", lane_id=lane_id)
+                ctl.ledger.resolve_alerts(
+                    dedupe_key=dkey,
+                    issue_id=issue,
+                    repo=policy.repo_name,
+                    resolved_by="spawn_remote_route",
+                )
+            out_payload = dict(remote_res) if isinstance(remote_res, dict) else {"result": remote_res}
+            out_payload["routed_to"] = target_machine
+            out_payload["routing"] = {
+                "route": "remote",
+                "target_machine": target_machine,
+                "routed_by": str(route_meta.get("routed_by") or "spawn_auto"),
+                "profile": heavy_req.profile if heavy_req is not None else "",
+                "rule_name": heavy_req.rule_name if heavy_req is not None else "",
+            }
+            print(json.dumps(out_payload, indent=2))
+            return 0
+        except Exception as exc:
+            if build_host.lower() != "auto" or (heavy_req is not None and not heavy_req.fallback_to_master):
+                raise
+            print(
+                f"[factory] WARNING: remote build-host dispatch to {target_machine} failed ({exc}); falling back locally",
+                file=sys.stderr,
+            )
+            route_meta = {
+                "route": "local",
+                "target_machine": "",
+                "heavy_req": heavy_req,
+                "fallback_used": True,
+                "fallback_reason": f"remote_dispatch_failed:{target_machine}",
+                "routed_by": "spawn_auto",
+            }
+
     honcho_status = ctl.check_honcho_readiness(open_alert=not args.dry_run)
     if not honcho_status["ok"]:
         if bool(getattr(args, "require_honcho", False)) or ctl._require_honcho_enabled():
@@ -576,6 +711,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         title=title,
         body=body,
         user_note=note,
+        labels=labels,
+        routing_meta=route_meta,
         requested_mode=args.mode,
         lanes_opt=args.lanes,
         worktree_base_dir=wt_base,
@@ -3698,6 +3835,11 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 if getattr(args, "flash_fast_path", None) is not None
                 else existing.flash_fast_path
             ),
+            preflight_admission=existing.preflight_admission,
+            host_desktop_capabilities=dict(existing.host_desktop_capabilities),
+            unknown_desktop_host_policy=existing.unknown_desktop_host_policy,
+            heavy_build_routing=existing.heavy_build_routing,
+            build_node_rules=tuple(dict(rule) for rule in existing.build_node_rules),
         )
         saved = save_proactive_config(cfg, config_path=cfg_path)
         print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
@@ -6066,6 +6208,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--experiment", action="append", help="Override experiment assignment (EXP=VARIANT)")
     p_sp.add_argument("--experiments-config", help="Override path to experiments.json")
     p_sp.add_argument("--require-honcho", action="store_true", help="Fail spawn immediately if Honcho plugin or HONCHO_API_KEY is missing")
+    p_sp.add_argument(
+        "--build-host",
+        default="auto",
+        help="Build host routing policy: auto (route heavy native/Docker/Wolfi builds to high-CPU online workers), local, or <machine>",
+    )
     p_sp.set_defaults(func=cmd_spawn)
 
     p_hc = sub.add_parser("honcho-check", help="Check local Honcho MCP plugin and HONCHO_API_KEY readiness")
