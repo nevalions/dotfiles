@@ -3476,6 +3476,192 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertEqual(res.status, "DONE")
         self.assertTrue(wt.exists())
 
+    def test_remote_lane_progress_preserves_done_stage_ceo_notify_until_cleaned(self) -> None:
+        from lib.fleet import RemoteHostSnapshot
+        from lib.ledger import LaneRecord
+
+        tmp = self.tmp_path / "remote-alert-persist"
+        tmp.mkdir()
+        ledger = FactoryLedger(tmp / "state.db")
+        ctl = FactoryController(ledger=ledger, herdr=HerdrClient(dry_run=True), dry_run=True)
+
+        now = time.time()
+        done_lane = LaneRecord(
+            lane_id="archlinux:ansible-ppyu",
+            issue_id="ansible-ppyu",
+            repo_root="/home/linroot/ansible",
+            repo_name="ansible",
+            worktree_path="/home/linroot/.herdr/worktrees/ansible-ppyu",
+            branch="factory/ansible-ppyu",
+            base_branch="main",
+            base_sha="a" * 40,
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=3,
+            builder_model="gemini-helium-high",
+            workspace_id="ws-ppyu",
+            orch_pane="p1",
+            brain_pane="p2",
+            build_pane="p3",
+            pi_run_id=None,
+            stage="done",
+            status="DONE",
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=1,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=True,
+            last_candidate_sha=None,
+            last_ceo_wake_key=None,
+            blocker_summary=None,
+            created_at=now - 3600.0,
+            updated_at=now + 60.0,
+            completed_at=now - 600.0,
+        )
+        run_lane = LaneRecord(
+            lane_id="archlinux:repo-run1",
+            issue_id="repo-run1",
+            repo_root="/home/linroot/code/repo",
+            repo_name="repo",
+            worktree_path="/home/linroot/.herdr/worktrees/repo-run1",
+            branch="factory/repo-run1",
+            base_branch="main",
+            base_sha="b" * 40,
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="gemini-helium-high",
+            workspace_id="ws-run1",
+            orch_pane=None,
+            brain_pane="p4",
+            build_pane="p5",
+            pi_run_id=None,
+            stage="implement",
+            status="RUN",
+            repair_rounds=0,
+            finding_counts={},
+            ceo_wakes=0,
+            human_escalations=0,
+            jev_overrides=0,
+            first_pass_accept=None,
+            last_candidate_sha=None,
+            last_ceo_wake_key=None,
+            blocker_summary=None,
+            created_at=now - 600.0,
+            updated_at=now - 60.0,
+            completed_at=None,
+        )
+
+        done_lane_op = LaneRecord(**{**done_lane.__dict__, "lane_id": "archlinux:repo-done-op", "issue_id": "repo-done-op"})
+
+        # 1. CEO decision alert opened while remote lane is already DONE must persist.
+        dec_alert, _ = ledger.open_alert(
+            "ansible-ppyu: Close gate for live db-prod stalwart_v1 execution",
+            body="Decision: Option A/B/C",
+            lane_id="ansible-ppyu",
+            issue_id="ansible-ppyu",
+            repo="ansible",
+            source="ceo_notify",
+            dedupe_key="ansible-ppyu-live-db-close-gate",
+        )
+        # 2. Pre-DONE operational alert (created before completed_at) should auto-resolve on DONE.
+        old_op_alert, _ = ledger.open_alert(
+            "Permission needed: repo-done-op",
+            body="old prompt",
+            lane_id="repo-done-op",
+            source="permission_blocked",
+        )
+        with ledger._connect() as conn:
+            conn.execute("UPDATE alerts SET created_at = ? WHERE alert_id = ?", (now - 1200.0, old_op_alert.alert_id))
+        # 3. CEO decision alert on a RUN lane that was already RUN before alert creation must persist.
+        run_alert, _ = ledger.open_alert(
+            "repo-run1: Decision needed",
+            body="Decision while running",
+            lane_id="repo-run1",
+            source="ceo_notify",
+        )
+
+        snap = RemoteHostSnapshot(machine="archlinux", state="online", ok=True, lanes=[done_lane, done_lane_op, run_lane])
+        resolved_count = ctl._reconcile_remote_lane_alerts([snap])
+        self.assertEqual(resolved_count, 1)
+        open_ids = {a.alert_id for a in ledger.list_alerts(open_only=True)}
+        self.assertIn(dec_alert.alert_id, open_ids)
+        self.assertIn(run_alert.alert_id, open_ids)
+        self.assertNotIn(old_op_alert.alert_id, open_ids)
+
+        # 4. Once RUN lane genuinely advances past alert creation (>5s), run_alert resolves;
+        #    DONE lane's dec_alert still persists until CLEANED/CANCELLED.
+        run_lane_progressed = LaneRecord(**{**run_lane.__dict__, "updated_at": float(run_alert.created_at) + 30.0})
+        snap2 = RemoteHostSnapshot(machine="archlinux", state="online", ok=True, lanes=[done_lane, run_lane_progressed])
+        self.assertEqual(ctl._reconcile_remote_lane_alerts([snap2]), 1)
+        open_ids2 = {a.alert_id for a in ledger.list_alerts(open_only=True)}
+        self.assertEqual(open_ids2, {dec_alert.alert_id})
+
+        # 5. Once DONE lane is CLEANED, dec_alert auto-resolves cleanly.
+        cleaned_lane = LaneRecord(**{**done_lane.__dict__, "status": "CLEANED"})
+        snap3 = RemoteHostSnapshot(machine="archlinux", state="online", ok=True, lanes=[cleaned_lane])
+        self.assertEqual(ctl._reconcile_remote_lane_alerts([snap3]), 1)
+        self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+    def test_done_stage_blocker_json_after_hq_approved_escalates_immediately(self) -> None:
+        tmp = self.tmp_path / "done-blocker"
+        tmp.mkdir()
+        repo = tmp / "ansible"
+        repo.mkdir()
+        _init_git_repo(repo)
+        wt = tmp / "wt-ppyu"
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-b", "factory/ansible-ppyu", str(wt), "HEAD"], check=True, capture_output=True)
+        head_sha = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
+
+        ledger = FactoryLedger(tmp / "state.db")
+        ctl = FactoryController(ledger=ledger, herdr=HerdrClient(dry_run=True), dry_run=True)
+        lane = ledger.create_lane(
+            lane_id="ansible-ppyu",
+            issue_id="ansible-ppyu",
+            repo_root=str(repo),
+            repo_name="ansible",
+            worktree_path=str(wt),
+            branch="factory/ansible-ppyu",
+            base_branch="main",
+            base_sha=head_sha,
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=3,
+            builder_model="gemini-helium-high",
+            workspace_id="ws-ppyu",
+            orch_pane="p1",
+            brain_pane="p2",
+            build_pane="p3",
+        )
+        ledger.update_lane(lane.lane_id, stage="done", status="DONE", completed_at=time.time() - 10.0)
+        fdir = wt / ".factory"
+        fdir.mkdir(parents=True, exist_ok=True)
+        write_json(fdir / "delivery.json", {"status": "delivered", "remote_verified": True, "merge_commit_sha": head_sha})
+        write_json(fdir / "closeout.json", {"status": "done", "honcho": "saved", "wiki": "relayed"})
+        write_json(fdir / "hq_approved.json", {"approved": True, "approved_by": "auto_done"})
+        blocker_payload = {
+            "failure": "Cannot close ansible-ppyu before live db-prod execution",
+            "options": ["Option A: split bead", "Option B: keep open"],
+            "recommended": "Option A",
+            "needs_human": False,
+        }
+        write_json(fdir / "blocker.json", blocker_payload)
+        hq_mtime = (fdir / "hq_approved.json").stat().st_mtime
+        os.utime(fdir / "blocker.json", (hq_mtime + 2.0, hq_mtime + 2.0))
+
+        wakes: list[tuple[str, dict]] = []
+        with mock.patch.object(ctl, "_is_bead_closed", return_value=False), \
+             mock.patch.object(ctl, "_wake_ceo", side_effect=lambda l, k, p, **_kw: wakes.append((k, p))):
+            res = ctl._process_done_cleanup(ledger.get_lane(lane.lane_id), agent_statuses={"p1": "idle", "p2": "idle", "p3": "idle"})
+        self.assertEqual(len(wakes), 1)
+        wake_key, packet = wakes[0]
+        self.assertTrue(wake_key.startswith("done_blocker:"))
+        self.assertEqual(packet["event"], "BLOCKED")
+        self.assertEqual(packet["reason"], "bead_not_closed_blocker")
+        self.assertEqual(packet["blocker"]["recommended"], "Option A")
+        self.assertTrue((res.blocker_summary or "").startswith("done_blocker:"))
+
 
 if __name__ == "__main__":
     unittest.main()

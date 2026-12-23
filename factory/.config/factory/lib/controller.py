@@ -10139,6 +10139,43 @@ class FactoryController:
             return self._maybe_escalate_stale_done(lane, reason="missing_hq_approval", statuses=agent_statuses)
         bead_closed = self._is_bead_closed(lane, fdir)
         if not bead_closed:
+            blocker_path = fdir / "blocker.json"
+            if blocker_path.is_file():
+                blocker = read_json(blocker_path)
+                if isinstance(blocker, dict) and (blocker.get("failure") or blocker.get("options")):
+                    hq_path = fdir / "hq_approved.json"
+                    try:
+                        blocker_is_newer = (
+                            not hq_path.is_file()
+                            or blocker_path.stat().st_mtime >= hq_path.stat().st_mtime
+                        )
+                    except OSError:
+                        blocker_is_newer = True
+                    if blocker_is_newer:
+                        self._done_idle_since.pop(lane.lane_id, None)
+                        raw_hash = hashlib.sha256(
+                            json.dumps(blocker, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                        ).hexdigest()[:12]
+                        failure_text = str(blocker.get("failure") or "close gate blocked").strip()
+                        summary = f"done_blocker: {failure_text[:140]}"
+                        if lane.blocker_summary != summary:
+                            lane = self.ledger.update_lane(lane.lane_id, blocker_summary=summary)
+                        self._wake_ceo(
+                            lane,
+                            f"done_blocker:{raw_hash}",
+                            {
+                                "event": "BLOCKED",
+                                "lane_id": lane.lane_id,
+                                "issue_id": lane.issue_id,
+                                "stage": "done",
+                                "status": lane.status,
+                                "reason": "bead_not_closed_blocker",
+                                "blocker": blocker,
+                                "needs_human": bool(blocker.get("needs_human", False)),
+                            },
+                            notify_user=bool(blocker.get("needs_human", False)),
+                        )
+                        return self.ledger.get_lane(lane.lane_id) or lane
             return self._maybe_escalate_stale_done(lane, reason="bead_not_closed", statuses=agent_statuses)
 
         if delivery.get("status") != "delivered" or not bool(delivery.get("remote_verified")):
@@ -15212,9 +15249,26 @@ class FactoryController:
                         break
             if matched is None:
                 continue
-            progressed = matched.status in ("RUN", "CLEANED", "CANCELLED") or (
-                matched.status == "DONE" and not is_cleanup_hold(matched) and al.source != "cleanup_hold"
-            )
+            alert_ts = float(al.created_at or 0.0)
+            lane_updated = float(matched.updated_at or 0.0)
+            lane_completed = float(matched.completed_at or matched.updated_at or 0.0)
+            if matched.status in ("CLEANED", "CANCELLED"):
+                progressed = True
+            elif al.source == "ceo_notify":
+                # Preserve explicit CEO-escalated human decisions on DONE (uncleaned) lanes
+                # and on RUN lanes that were already running before the alert was created.
+                progressed = (
+                    matched.status == "RUN"
+                    and matched.stage != "done"
+                    and lane_updated > alert_ts + 5.0
+                )
+            else:
+                progressed = matched.status == "RUN" or (
+                    matched.status == "DONE"
+                    and not is_cleanup_hold(matched)
+                    and al.source != "cleanup_hold"
+                    and lane_completed > alert_ts
+                )
             if progressed:
                 resolved += self.ledger.resolve_alerts(
                     alert_id=al.alert_id,
