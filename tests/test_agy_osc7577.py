@@ -211,6 +211,20 @@ class AgyOsc7577Tests(unittest.TestCase):
             osc7577.sanitize_agy_resume_argv(["/home/linroot/.local/bin/agy", "--model", "gemini-4-neon-high"], "sess-3"),
             ["agy", "--model", "gemini-4-neon-high", "--resume", "sess-3"],
         )
+        self.assertEqual(
+            osc7577.sanitize_agy_resume_argv(
+                ["agy", "--model", "gemini-helium-high", "--log-file", "/tmp/cli-factory-a.log"],
+                "sess-log-1",
+            ),
+            ["agy", "--model", "gemini-helium-high", "--log-file", "/tmp/cli-factory-a.log", "--resume", "sess-log-1"],
+        )
+        self.assertEqual(
+            osc7577.sanitize_agy_resume_argv(
+                ["agy", "--model", "gemini-helium-high", "--log-file=/tmp/cli-factory-b.log"],
+                None,
+            ),
+            ["agy", "--model", "gemini-helium-high", "--log-file=/tmp/cli-factory-b.log"],
+        )
 
     def test_extract_session_id_from_cmdline(self):
         self.assertEqual(osc7577.extract_session_id_from_cmdline(["agy", "--resume", "conv-1234"]), "conv-1234")
@@ -413,6 +427,8 @@ class AgyOsc7577Tests(unittest.TestCase):
             (["agy", "--hub-port=4400"], "sess-1"),
             (["agy", "--project", "help", "--agent", "models"], None),
             (["agy", "--project", "help", "--agent", "models"], "sess-2"),
+            (["agy", "--model", "gemini-helium-high", "--log-file", "/tmp/cli-factory-a.log"], "sess-log-1"),
+            (["agy", "--model", "gemini-helium-high", "--log-file=/tmp/cli-factory-b.log"], None),
         ]
         for cmdline, sid in sanitize_cases:
             self.assertEqual(
@@ -432,6 +448,8 @@ class AgyOsc7577Tests(unittest.TestCase):
                 (["--model", "m1", "--agent", "reviewer", "--agent=extra", "--settings", "{}"], "sess-missing"),
                 (["--agent", "--no-server", "--", "--hub", "--agent", "literal"], "sess-valid-1"),
                 (["--model", "gemini-4-hydrogen-high", "--effort", "high", "--add-dir", "/tmp/d"], None),
+                (["--model", "gemini-helium-high", "--log-file", "/tmp/cli-factory-a.log", "--no-server"], "sess-valid-1"),
+                (["--model", "gemini-helium-high", "--log-file=/tmp/cli-factory-b.log", "--sandbox"], "sess-valid-1"),
             ]
             for base_args, sid in resume_arg_cases:
                 self.assertEqual(

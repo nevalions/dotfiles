@@ -2455,6 +2455,206 @@ class TestHerdrClientFacadeAndIntegration(unittest.TestCase):
             base_st = herdr_backends.HerdrBackend.agy_bootstrap_status(object(), "p1")
             self.assertEqual(base_st["eligibility_errors"], 0)
             self.assertFalse(base_st["model_flag_network_induced"])
+            self.assertFalse(base_st["shared_log"])
+
+    def test_agy_log_file_resolution_and_shared_log_detection(self) -> None:
+        self.assertEqual(
+            herdr_backends._extract_log_file_from_agy_args(["agy", "--log-file", "/tmp/a.log", "--mode", "auto"]),
+            Path("/tmp/a.log"),
+        )
+        self.assertEqual(
+            herdr_backends._extract_log_file_from_agy_args(["agy", "--log-file=/tmp/b.log"]),
+            Path("/tmp/b.log"),
+        )
+        self.assertEqual(
+            herdr_backends._extract_log_file_from_agy_args(
+                ["agy", "--log-file", "/tmp/first.log", "--log-file=/tmp/last.log"]
+            ),
+            Path("/tmp/last.log"),
+        )
+        self.assertEqual(
+            herdr_backends._extract_log_file_from_agy_args(
+                ["agy", "--log-file", "/tmp/real.log", "--", "--log-file", "/tmp/ignored.log"]
+            ),
+            Path("/tmp/real.log"),
+        )
+        self.assertIsNone(herdr_backends._extract_log_file_from_agy_args(["agy", "--mode", "auto"]))
+        self.assertIsNone(herdr_backends._extract_log_file_from_agy_args(["agy", "--log-file", "  "]))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc_root = root / "proc"
+            custom_log = root / "custom-pane.log"
+            custom_log.write_text("ok\n", encoding="utf-8")
+            cli_log = root / "cli-20261223_074132.log"
+            cli_log.write_text("ok\n", encoding="utf-8")
+            other_log = root / "cli-20261223_074199.log"
+            other_log.write_text("ok\n", encoding="utf-8")
+
+            def make_proc(
+                pid: int,
+                *,
+                comm: str,
+                ppid: int,
+                fd1: Path | None = None,
+                fd2: Path | None = None,
+                cmdline: list[str] | None = None,
+            ) -> None:
+                pdir = proc_root / str(pid)
+                (pdir / "fd").mkdir(parents=True, exist_ok=True)
+                (pdir / "comm").write_text(f"{comm}\n", encoding="utf-8")
+                (pdir / "stat").write_text(f"{pid} ({comm}) S {ppid} 1 1 0\n", encoding="utf-8")
+                if fd1 is not None:
+                    os.symlink(str(fd1), str(pdir / "fd" / "1"))
+                if fd2 is not None:
+                    os.symlink(str(fd2), str(pdir / "fd" / "2"))
+                if cmdline is not None:
+                    (pdir / "cmdline").write_bytes(b"\x00".join(s.encode("utf-8") for s in cmdline) + b"\x00")
+
+            make_proc(1001, comm="agy", ppid=500, fd1=cli_log, cmdline=["agy", "--log-file", str(custom_log)])
+            self.assertEqual(
+                herdr_backends._resolve_agy_cli_log_path(
+                    1001,
+                    argv=["agy", "--log-file", str(custom_log)],
+                    proc_root=proc_root,
+                ),
+                custom_log,
+            )
+            self.assertEqual(
+                herdr_backends._resolve_agy_cli_log_path(1001, argv=["agy", "--mode", "auto"], proc_root=proc_root),
+                cli_log,
+            )
+            make_proc(1002, comm="agy", ppid=500, cmdline=["agy", f"--log-file={custom_log}"])
+            self.assertEqual(
+                herdr_backends._resolve_agy_cli_log_path(1002, proc_root=proc_root),
+                custom_log,
+            )
+
+            self.assertFalse(herdr_backends._is_agy_log_shared_in_proc(cli_log, 1001, proc_root=proc_root))
+            make_proc(1003, comm="agy", ppid=501, fd1=other_log)
+            self.assertFalse(herdr_backends._is_agy_log_shared_in_proc(cli_log, 1001, proc_root=proc_root))
+            make_proc(1004, comm="python3", ppid=502, fd1=cli_log)
+            self.assertFalse(herdr_backends._is_agy_log_shared_in_proc(cli_log, 1001, proc_root=proc_root))
+            make_proc(1005, comm="agy", ppid=1001, fd1=cli_log)
+            self.assertFalse(herdr_backends._is_agy_log_shared_in_proc(cli_log, 1001, proc_root=proc_root))
+            make_proc(500, comm="agy", ppid=1, fd1=cli_log)
+            self.assertFalse(herdr_backends._is_agy_log_shared_in_proc(cli_log, 1001, proc_root=proc_root))
+            make_proc(2002, comm="agy", ppid=900, fd2=cli_log)
+            self.assertTrue(herdr_backends._is_agy_log_shared_in_proc(cli_log, 1001, proc_root=proc_root))
+
+    def test_agy_bootstrap_shared_log_fails_open_without_false_model_mismatch(self) -> None:
+        backend = herdr_backends.HerdrAppBackend()
+        own_pid = os.getpid()
+        raw_idle = {
+            "address": "t4",
+            "pid": 1000,
+            "foreground": {
+                "name": "agy",
+                "pid": own_pid,
+                "argv": ["agy", "--model", "gemini-helium-high"],
+            },
+            "status": {"app": "antigravity", "state": "idle"},
+            "state": "live",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            shared_log = Path(tmp) / "cli-20261223_074132.log"
+            shared_log.write_text(
+                f"I1223 07:41:32.100 1 server.go:100] Starting language server process with pid {own_pid}\n"
+                "I1223 07:41:32.200 1 server.go:100] Starting language server process with pid 999999\n"
+                'I1223 07:41:43.095 1052 model_config_manager.go:504] Propagating selected model override to backend: label="Gemini Neon (High)"\n'
+                "I1223 07:41:43.200 260 experiment_manager.go:118] Experiments refreshed after login\n",
+                encoding="utf-8",
+            )
+            st_multi = herdr_backends._agy_log_bootstrap_status(
+                shared_log,
+                require_model=True,
+                expected_model="gemini-helium-high",
+                expected_pid=own_pid,
+            )
+            self.assertTrue(st_multi["shared_log"])
+            self.assertTrue(st_multi["ready"])
+            self.assertFalse(st_multi["log_readable"])
+            self.assertFalse(st_multi["model_mismatch"])
+            self.assertIsNone(st_multi["propagated_model_label"])
+
+            with (
+                mock.patch.object(backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=shared_log),
+                mock.patch.object(herdr_backends, "_is_agy_log_shared_in_proc", return_value=False),
+            ):
+                st_backend = backend.agy_bootstrap_status("t4", require_model=True, expected_model="gemini-helium-high")
+                self.assertTrue(st_backend["shared_log"])
+                self.assertTrue(st_backend["ready"])
+                self.assertFalse(st_backend["model_mismatch"])
+                self.assertIsNone(st_backend["propagated_model_label"])
+                backend._wait_for_agent_ready(
+                    "build-1",
+                    "t4",
+                    30000,
+                    agent_kind="agy",
+                    experiment_timeout_s=1.0,
+                    require_model=True,
+                    expected_model="gemini-helium-high",
+                )
+
+            foreign_log = Path(tmp) / "cli-foreign.log"
+            foreign_log.write_text(
+                "I1223 07:41:32.200 1 server.go:100] Starting language server process with pid 2002\n"
+                'I1223 07:41:43.095 1052 model_config_manager.go:504] Propagating selected model override to backend: label="Gemini Neon (High)"\n',
+                encoding="utf-8",
+            )
+            st_foreign = herdr_backends._agy_log_bootstrap_status(
+                foreign_log,
+                require_model=True,
+                expected_model="gemini-helium-high",
+                expected_pid=1001,
+            )
+            self.assertTrue(st_foreign["shared_log"])
+            self.assertTrue(st_foreign["ready"])
+            self.assertFalse(st_foreign["model_mismatch"])
+
+            own_mismatch_log = Path(tmp) / "cli-own-mismatch.log"
+            own_mismatch_log.write_text(
+                f"I1223 07:41:32.100 1 server.go:100] Starting language server process with pid {own_pid}\n"
+                'I1223 07:41:43.095 1052 model_config_manager.go:504] Propagating selected model override to backend: label="Gemini Neon (High)"\n'
+                "I1223 07:41:43.200 260 experiment_manager.go:118] Experiments refreshed after login\n",
+                encoding="utf-8",
+            )
+            mismatch_clock = iter([0.0, 0.0, 0.0, 0.5, 1.0, 1.5])
+            with (
+                mock.patch.object(backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=own_mismatch_log),
+                mock.patch.object(herdr_backends, "_is_agy_log_shared_in_proc", return_value=False),
+                mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(mismatch_clock, 2.0)),
+                mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+            ):
+                st_real = backend.agy_bootstrap_status("t4", require_model=True, expected_model="gemini-helium-high")
+                self.assertFalse(st_real["shared_log"])
+                self.assertFalse(st_real["ready"])
+                self.assertTrue(st_real["model_mismatch"])
+                with self.assertRaisesRegex(HerdrError, r"agent_not_ready.*model mismatch.*gemini-helium-high.*Gemini Neon"):
+                    backend._wait_for_agent_ready(
+                        "build-1",
+                        "t4",
+                        30000,
+                        agent_kind="agy",
+                        experiment_timeout_s=1.0,
+                        require_model=True,
+                        expected_model="gemini-helium-high",
+                    )
+
+            with (
+                mock.patch.object(backend, "_resolve_terminal", return_value="t4"),
+                mock.patch.object(backend, "_hc", return_value={"ok": True, "result": raw_idle}),
+                mock.patch.object(herdr_backends, "_resolve_agy_cli_log_path", return_value=own_mismatch_log),
+                mock.patch.object(herdr_backends, "_is_agy_log_shared_in_proc", return_value=True),
+            ):
+                st_hint = backend.agy_bootstrap_status("t4", require_model=True, expected_model="gemini-helium-high")
+                self.assertTrue(st_hint["shared_log"])
+                self.assertTrue(st_hint["ready"])
+                self.assertFalse(st_hint["model_mismatch"])
 
 
 if __name__ == "__main__":

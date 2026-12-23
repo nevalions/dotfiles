@@ -636,6 +636,7 @@ class HerdrClient:
             "model_permanently_failed": False,
             "network_timeouts": 0,
             "log_readable": False,
+            "shared_log": False,
         }
         if self.dry_run:
             return default_ready

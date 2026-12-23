@@ -43,6 +43,7 @@ AGY_MODEL_PROPAGATED_MARKER = "Propagating selected model override to backend:"
 AGY_MODEL_PROPAGATED_LABEL_RE = re.compile(
     r'Propagating selected model override to backend:\s*label="([^"]+)"'
 )
+AGY_SERVER_PID_RE = re.compile(r"Starting language server process with pid (\d+)\b")
 AGY_AUTO_MODE_OVERRIDE_MARKER = "--mode: overriding agent mode to auto"
 AGY_AUTO_MODE_ACTIVE_MARKER = "SetCycleMode called: auto"
 AGY_CCPA_FALLBACK_MARKER = "falling back to CCPA"
@@ -154,17 +155,136 @@ def _extract_agy_pid_from_hc_raw(raw: Mapping[str, Any] | None) -> int | None:
     return None
 
 
-def _resolve_agy_cli_log_path(pid: int) -> Path | None:
+def _extract_agy_argv_from_hc_raw(raw: Mapping[str, Any] | None) -> list[str] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    fg = raw.get("foreground")
+    if isinstance(fg, Mapping):
+        fg_argv = fg.get("argv")
+        if isinstance(fg_argv, list):
+            return [item for item in fg_argv if isinstance(item, str)]
+    return None
+
+
+def _extract_log_file_from_agy_args(args: Sequence[str] | None) -> Path | None:
+    if not args:
+        return None
+    last_val: str | None = None
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok == "--log-file":
+            if i + 1 < n:
+                cand = str(args[i + 1]).strip()
+                if cand:
+                    last_val = cand
+                i += 2
+                continue
+            break
+        if tok.startswith("--log-file="):
+            cand = tok.split("=", 1)[1].strip()
+            if cand:
+                last_val = cand
+        i += 1
+    return Path(last_val) if last_val else None
+
+
+def _normalize_proc_path(path: Path | str) -> str:
+    raw = str(path)
+    try:
+        return os.path.realpath(raw)
+    except OSError:
+        return os.path.abspath(raw)
+
+
+def _read_proc_ppid(pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
+    try:
+        stat_text = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    rparen = stat_text.rfind(")")
+    if rparen < 0:
+        return None
+    fields = stat_text[rparen + 1 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return int(fields[1])
+    except ValueError:
+        return None
+
+
+def _is_agy_log_shared_in_proc(
+    log_path: Path,
+    own_pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    if own_pid <= 0:
+        return False
+    target_norm = _normalize_proc_path(log_path)
+    own_ppid = _read_proc_ppid(own_pid, proc_root=proc_root)
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        other_pid = int(entry.name)
+        if other_pid == own_pid or other_pid == own_ppid:
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+        except OSError:
+            continue
+        if comm not in _AGY_PROCESS_NAMES:
+            continue
+        other_ppid = _read_proc_ppid(other_pid, proc_root=proc_root)
+        if other_ppid == own_pid:
+            continue
+        for fd in ("1", "2"):
+            try:
+                link_target = os.readlink(str(entry / "fd" / fd))
+            except OSError:
+                continue
+            if _normalize_proc_path(link_target) == target_norm:
+                return True
+    return False
+
+
+def _resolve_agy_cli_log_path(
+    pid: int,
+    *,
+    argv: Sequence[str] | None = None,
+    proc_root: Path = Path("/proc"),
+) -> Path | None:
     if pid <= 0:
         return None
+    if argv is not None:
+        cand = _extract_log_file_from_agy_args(argv)
+        if cand is not None and cand.is_file():
+            return cand
     for fd in ("1", "2"):
         try:
-            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+            target = os.readlink(str(proc_root / str(pid) / "fd" / fd))
         except OSError:
             continue
         p = Path(target)
         if p.name.startswith("cli-") and p.name.endswith(".log") and p.is_file():
             return p
+    if argv is None:
+        try:
+            raw_cmdline = (proc_root / str(pid) / "cmdline").read_bytes()
+        except OSError:
+            return None
+        cmdline = [part.decode("utf-8", errors="ignore") for part in raw_cmdline.split(b"\x00") if part]
+        cand = _extract_log_file_from_agy_args(cmdline)
+        if cand is not None and cand.is_file():
+            return cand
     return None
 
 
@@ -174,6 +294,8 @@ def _agy_log_bootstrap_status(
     require_model: bool = False,
     require_auto_mode: bool | None = None,
     expected_model: str | None = None,
+    expected_pid: int | None = None,
+    shared_log_hint: bool = False,
 ) -> dict[str, Any]:
     try:
         text = log_path.read_text(encoding="utf-8", errors="ignore")
@@ -194,6 +316,34 @@ def _agy_log_bootstrap_status(
             "network_timeouts": 0,
             "eligibility_errors": 0,
             "log_readable": False,
+            "shared_log": False,
+            "log_path": str(log_path),
+            "excerpt": "",
+        }
+    server_pids = {int(m.group(1)) for m in AGY_SERVER_PID_RE.finditer(text)}
+    shared_log = (
+        bool(shared_log_hint)
+        or len(server_pids) > 1
+        or (expected_pid is not None and bool(server_pids) and int(expected_pid) not in server_pids)
+    )
+    if shared_log:
+        return {
+            "ready": True,
+            "experiments_refreshed": True,
+            "model_propagated": True,
+            "propagated_model_label": None,
+            "model_mismatch": False,
+            "auto_mode": "not_requested",
+            "ccpa_fallback": False,
+            "model_resolution_errors": 0,
+            "model_flag_failed": 0,
+            "experiments_failed": False,
+            "model_permanently_failed": False,
+            "model_flag_network_induced": False,
+            "network_timeouts": 0,
+            "eligibility_errors": 0,
+            "log_readable": False,
+            "shared_log": True,
             "log_path": str(log_path),
             "excerpt": "",
         }
@@ -293,6 +443,7 @@ def _agy_log_bootstrap_status(
         "network_timeouts": network_timeouts,
         "eligibility_errors": eligibility_errors,
         "log_readable": True,
+        "shared_log": False,
         "log_path": str(log_path),
         "excerpt": excerpt,
     }
@@ -905,6 +1056,7 @@ class HerdrBackend(ABC):
             "network_timeouts": 0,
             "eligibility_errors": 0,
             "log_readable": False,
+            "shared_log": False,
             "log_path": "",
             "excerpt": "",
         }
@@ -2633,6 +2785,7 @@ class HerdrAppBackend(HerdrBackend):
             "network_timeouts": 0,
             "eligibility_errors": 0,
             "log_readable": False,
+            "shared_log": False,
             "log_path": "",
             "excerpt": "",
         }
@@ -2648,14 +2801,18 @@ class HerdrAppBackend(HerdrBackend):
         agy_pid = _extract_agy_pid_from_hc_raw(raw)
         if agy_pid is None or not os.path.exists(f"/proc/{agy_pid}"):
             return default_ready
-        log_path = _resolve_agy_cli_log_path(agy_pid)
+        fg_argv = _extract_agy_argv_from_hc_raw(raw)
+        log_path = _resolve_agy_cli_log_path(agy_pid, argv=fg_argv)
         if log_path is None:
             return default_ready
+        shared_hint = _is_agy_log_shared_in_proc(log_path, agy_pid)
         return _agy_log_bootstrap_status(
             log_path,
             require_model=require_model,
             require_auto_mode=require_auto_mode,
             expected_model=expected_model,
+            expected_pid=agy_pid,
+            shared_log_hint=shared_hint,
         )
 
     def is_agy_bootstrap_ready(
@@ -2737,16 +2894,20 @@ class HerdrAppBackend(HerdrBackend):
                 cand_pid = _extract_agy_pid_from_hc_raw(raw)
                 if cand_pid is not None:
                     agy_pid = cand_pid
-                    log_path = _resolve_agy_cli_log_path(agy_pid)
+                    fg_argv = _extract_agy_argv_from_hc_raw(raw)
+                    log_path = _resolve_agy_cli_log_path(agy_pid, argv=fg_argv)
                     if log_path is None and not os.path.exists(f"/proc/{agy_pid}"):
                         return
                 if log_path is None and time.monotonic() >= discovery_deadline:
                     return
             if log_path is not None:
+                shared_hint = _is_agy_log_shared_in_proc(log_path, agy_pid) if agy_pid is not None else False
                 st_poll = _agy_log_bootstrap_status(
                     log_path,
                     require_model=require_model,
                     expected_model=expected_model,
+                    expected_pid=agy_pid,
+                    shared_log_hint=shared_hint,
                 )
                 if st_poll["ready"]:
                     return
@@ -2773,12 +2934,16 @@ class HerdrAppBackend(HerdrBackend):
             cand_pid = _extract_agy_pid_from_hc_raw(raw)
             if cand_pid is not None:
                 agy_pid = cand_pid
-                log_path = _resolve_agy_cli_log_path(agy_pid)
+                fg_argv = _extract_agy_argv_from_hc_raw(raw)
+                log_path = _resolve_agy_cli_log_path(agy_pid, argv=fg_argv)
         if log_path is not None and (agy_pid is None or os.path.exists(f"/proc/{agy_pid}")):
+            shared_hint = _is_agy_log_shared_in_proc(log_path, agy_pid) if agy_pid is not None else False
             st = _agy_log_bootstrap_status(
                 log_path,
                 require_model=require_model,
                 expected_model=expected_model,
+                expected_pid=agy_pid,
+                shared_log_hint=shared_hint,
             )
             if not st["ready"]:
                 if st.get("model_mismatch"):

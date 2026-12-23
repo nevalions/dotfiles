@@ -15362,6 +15362,107 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
         self.assertIn("--no-server", pane_base)
         self.assertIn("--effort", pane_base)
         self.assertEqual(pane_base[pane_base.index("--effort") + 1], "medium")
+        self.assertNotIn("--log-file", pane_base)
+
+        pane_logged = ctl_mod._build_agy_pane_args(
+            model="gemini-4-hydrogen-high",
+            effort="high",
+            settings_path="/tmp/pane.json",
+            log_file="/tmp/agy/log/cli-factory-build-1.log",
+        )
+        self.assertIn("--log-file", pane_logged)
+        self.assertEqual(pane_logged[pane_logged.index("--log-file") + 1], "/tmp/agy/log/cli-factory-build-1.log")
+
+        with tempfile.TemporaryDirectory(prefix="factory-log-paths-") as td_logs:
+            fake_home = Path(td_logs) / "agy-home"
+            with mock.patch("lib.controller.time.strftime", return_value="20261223_074132"):
+                lp1 = ctl_mod._agy_pane_log_path("build-dotfiles-55b", agy_home=fake_home)
+                lp2 = ctl_mod._agy_pane_log_path("build-dotfiles-55b", agy_home=fake_home)
+            self.assertNotEqual(lp1, lp2)
+            self.assertEqual(lp1.parent, fake_home / "log")
+            self.assertRegex(lp1.name, r"^cli-factory-build-dotfiles-55b-20261223_074132-[0-9a-f]{8}\.log$")
+            self.assertRegex(lp2.name, r"^cli-factory-build-dotfiles-55b-20261223_074132-[0-9a-f]{8}\.log$")
+
+            (fake_home / "conversations").mkdir(parents=True)
+            (fake_home / "conversations" / "sess-log-1.db").write_text("", encoding="utf-8")
+            resumed_logged = fac_osc.build_agy_resume_args(pane_logged, "sess-log-1", agy_home=fake_home)
+            self.assertIn("--log-file", resumed_logged)
+            self.assertEqual(resumed_logged[resumed_logged.index("--log-file") + 1], "/tmp/agy/log/cli-factory-build-1.log")
+            self.assertIn("--resume", resumed_logged)
+            self.assertEqual(resumed_logged[resumed_logged.index("--resume") + 1], "sess-log-1")
+
+            from lib.fleet import FleetConfig
+
+            repo = Path(td_logs) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+            class LogIsoHerdr(FakeHerdr):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.shell_panes: set[str] = set()
+                    self.known_panes: list[dict[str, Any]] = []
+
+                def is_inside_herdr(self) -> bool:
+                    return True
+
+                def agent_list(self) -> list[dict[str, Any]]:
+                    return []
+
+                def pane_list(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
+                    if workspace_id is not None:
+                        return [p for p in self.known_panes if p.get("workspace_id") == workspace_id]
+                    return list(self.known_panes)
+
+                def pane_is_shell(self, pane_id: str) -> bool:
+                    return pane_id in self.shell_panes
+
+            herdr = LogIsoHerdr()
+            ledger = FactoryLedger(db_path=Path(td_logs) / "state.db")
+            jev, sink = _make_stub_jev({})
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                agy_brain_dir=fake_home / "brain",
+                dry_run=True,
+                fleet_config=FleetConfig(role="standalone", host_name="test-host"),
+            )
+            ctl.up(hq_cwd=Path(td_logs) / "hq")
+            ctl._launch_proactive_in_pane("p-pro-log", Path(td_logs) / "pro.json")
+            lane = ctl.spawn(repo, "log-iso-1", title="Log isolation", lanes_opt="3", worktree_base_dir=Path(td_logs) / "wts")
+            lane, rotated_ok = ctl._rotate_pane(lane, "build")
+            self.assertTrue(rotated_ok)
+            lane_panes = [p for p in (lane.orch_pane, lane.brain_pane, lane.build_pane) if p]
+            herdr.known_panes = [{"pane_id": p, "workspace_id": lane.workspace_id} for p in lane_panes]
+            herdr.shell_panes = set(lane_panes)
+            ctl.dry_run = False
+            restored = ctl.restore_agents(include_hq=False)
+            self.assertEqual(len(restored["restored"]), len(lane_panes))
+
+            starts = [c for c in herdr.calls if c[0] == "agent_start"]
+            self.assertGreaterEqual(len(starts), 9)
+            launched_names = [c[1][0] for c in starts]
+            self.assertIn("ceo", launched_names)
+            self.assertIn("proactive", launched_names)
+            self.assertIn(f"orch-{lane.lane_id}", launched_names)
+            self.assertIn(f"brain-{lane.lane_id}", launched_names)
+            self.assertIn(f"build-{lane.lane_id}", launched_names)
+            seen_logs: list[str] = []
+            for _op, _call_args, kwargs in starts:
+                argv = kwargs["args"]
+                self.assertIn("--log-file", argv)
+                lp = argv[argv.index("--log-file") + 1]
+                self.assertTrue(Path(lp).name.startswith("cli-factory-"))
+                self.assertTrue(Path(lp).name.endswith(".log"))
+                self.assertEqual(Path(lp).parent, fake_home / "log")
+                seen_logs.append(lp)
+            self.assertEqual(len(seen_logs), len(set(seen_logs)))
 
         self.assertEqual(
             fac_osc.build_agy_resume_args(

@@ -1410,14 +1410,25 @@ def _lane_add_dir_args(repo_root: str | Path | None) -> list[str]:
     return args
 
 
+def _agy_pane_log_path(label: str, *, agy_home: Path | None = None) -> Path:
+    base = (
+        agy_home
+        if agy_home is not None
+        else Path(os.environ.get("AGY_HOME") or (Path.home() / ".gemini" / "antigravity-cli"))
+    )
+    slug = re.sub(r"[^a-z0-9_-]+", "-", str(label or "pane").strip().lower()).strip("-")[:48] or "pane"
+    return base / "log" / f"cli-factory-{slug}-{time.strftime('%Y%m%d_%H%M%S')}-{uuid.uuid4().hex[:8]}.log"
+
+
 def _build_agy_pane_args(
     *,
     model: str,
     effort: str,
     settings_path: Path | str,
     add_dir_args: Sequence[str] = (),
+    log_file: Path | str | None = None,
 ) -> list[str]:
-    return [
+    args = [
         *agy_model_args(model, effort),
         "--mode",
         "auto",
@@ -1427,6 +1438,9 @@ def _build_agy_pane_args(
         str(settings_path),
         *add_dir_args,
     ]
+    if log_file is not None and str(log_file).strip():
+        args.extend(["--log-file", str(log_file).strip()])
+    return args
 
 
 def _cleanup_factory_dir_preserving_tracked(wt: Path, lane_id: str) -> None:
@@ -2394,6 +2408,9 @@ class FactoryController:
             return self.agy_brain_dir.parent
         return None
 
+    def _agy_pane_log_path(self, label: str) -> Path:
+        return _agy_pane_log_path(label, agy_home=self._agy_home())
+
     def _hq_sessions_path(self) -> Path:
         return self.ledger.db_path.parent / "hq-sessions.json"
 
@@ -2575,6 +2592,7 @@ class FactoryController:
             effort="high",
             settings_path=ceo_settings,
             add_dir_args=add_dir_args,
+            log_file=self._agy_pane_log_path("ceo"),
         )
         ceo_args = build_agy_resume_args(ceo_args, resume_session_id, agy_home=self._agy_home())
         resumed = "--resume" in ceo_args
@@ -3022,6 +3040,7 @@ class FactoryController:
                     "--add-dir",
                     str(Path.home() / ".herdr/worktrees"),
                 ],
+                log_file=self._agy_pane_log_path("proactive"),
             )
             args = build_agy_resume_args(args, resume_session_id, agy_home=self._agy_home())
         else:
@@ -6051,6 +6070,7 @@ class FactoryController:
                         effort=model_effort_for(MODEL_ORCHESTRATOR, default="xhigh"),
                         settings_path=lane_settings,
                         add_dir_args=add_dir_args,
+                        log_file=self._agy_pane_log_path(_agent_name("orch", lane_id)),
                     ),
                     sessions_map.get("orch"),
                     agy_home=agy_home,
@@ -6065,6 +6085,7 @@ class FactoryController:
                         effort=eff_brain,
                         settings_path=lane_settings,
                         add_dir_args=add_dir_args,
+                        log_file=self._agy_pane_log_path(_agent_name("brain", lane_id)),
                     ),
                     sessions_map.get("brain"),
                     agy_home=agy_home,
@@ -6079,6 +6100,7 @@ class FactoryController:
                         effort=builder_effort,
                         settings_path=lane_settings,
                         add_dir_args=add_dir_args,
+                        log_file=self._agy_pane_log_path(_agent_name("build", lane_id)),
                     ),
                     sessions_map.get("build"),
                     agy_home=agy_home,
@@ -6941,6 +6963,7 @@ class FactoryController:
                     effort=effort,
                     settings_path=lane_settings,
                     add_dir_args=add_dir_args,
+                    log_file=self._agy_pane_log_path(_agent_name(role, lane.lane_id)),
                 )
             elif role == "orch":
                 args = _build_agy_pane_args(
@@ -6948,6 +6971,7 @@ class FactoryController:
                     effort=model_effort_for(MODEL_ORCHESTRATOR, default="xhigh"),
                     settings_path=lane_settings,
                     add_dir_args=add_dir_args,
+                    log_file=self._agy_pane_log_path(_agent_name(role, lane.lane_id)),
                 )
             else:
                 lane_brain_model = self._lane_brain_model(lane)
@@ -6956,6 +6980,7 @@ class FactoryController:
                     effort=model_effort_for(lane_brain_model, default="high"),
                     settings_path=lane_settings,
                     add_dir_args=add_dir_args,
+                    log_file=self._agy_pane_log_path(_agent_name(role, lane.lane_id)),
                 )
             resumed_session: str | None = None
             if resume_sid:
@@ -10520,6 +10545,7 @@ class FactoryController:
             "network_timeouts": 0,
             "eligibility_errors": 0,
             "log_readable": False,
+            "shared_log": False,
         }
         if not pane_id or self.dry_run:
             return default_ready
@@ -13219,6 +13245,7 @@ class FactoryController:
                         effort="high",
                         settings_path=lane_settings,
                         add_dir_args=add_dir_args,
+                        log_file=self._agy_pane_log_path(_agent_name("orch", lane.lane_id)),
                     ),
                 ),
                 (
@@ -13229,6 +13256,7 @@ class FactoryController:
                         effort=model_effort_for(lane_brain_model, default="high"),
                         settings_path=lane_settings,
                         add_dir_args=add_dir_args,
+                        log_file=self._agy_pane_log_path(_agent_name("brain", lane.lane_id)),
                     ),
                 ),
                 (
@@ -13239,6 +13267,7 @@ class FactoryController:
                         effort=model_effort_for(lane.builder_model, default="medium"),
                         settings_path=lane_settings,
                         add_dir_args=add_dir_args,
+                        log_file=self._agy_pane_log_path(_agent_name("build", lane.lane_id)),
                     ),
                 ),
             ]
