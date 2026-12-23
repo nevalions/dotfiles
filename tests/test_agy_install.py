@@ -75,6 +75,83 @@ class AgyInstallTests(unittest.TestCase):
             self.assertIn("Failed to read", msg)
             self.assertEqual(settings.read_text(encoding="utf-8"), "{broken")
 
+    def test_creates_keybindings_with_defaults_and_0600_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            ok, changed, _msg = inst.merge_keybindings(home, check=True)
+            self.assertTrue(ok)
+            self.assertEqual(changed, ["vim.insert.insert_newline", "vim.insert.submit"])
+            keybindings = home / ".gemini/antigravity-cli/keybindings.json"
+            self.assertFalse(keybindings.exists())
+
+            ok, changed, _msg = inst.merge_keybindings(home, check=False)
+            self.assertTrue(ok)
+            self.assertEqual(changed, ["vim.insert.insert_newline", "vim.insert.submit"])
+            self.assertEqual(stat.S_IMODE(keybindings.stat().st_mode), 0o600)
+            self.assertEqual(
+                json.loads(keybindings.read_text(encoding="utf-8")),
+                {
+                    "vim.insert.insert_newline": ["alt+enter", "ctrl+j", "shift+enter"],
+                    "vim.insert.submit": ["ctrl+enter", "ctrl+s", "enter"],
+                },
+            )
+
+    def test_merges_keybindings_without_overwriting_existing_keys_or_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            keybindings = home / ".gemini/antigravity-cli/keybindings.json"
+            keybindings.parent.mkdir(parents=True, exist_ok=True)
+            keybindings.write_text(
+                json.dumps(
+                    {
+                        "cli.clear_screen": ["ctrl+l"],
+                        "vim.insert.submit": ["enter"],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            keybindings.chmod(0o640)
+
+            ok, changed, _msg = inst.merge_keybindings(home)
+            self.assertTrue(ok)
+            self.assertEqual(changed, ["vim.insert.insert_newline"])
+            self.assertEqual(stat.S_IMODE(keybindings.stat().st_mode), 0o640)
+            self.assertEqual(
+                json.loads(keybindings.read_text(encoding="utf-8")),
+                {
+                    "cli.clear_screen": ["ctrl+l"],
+                    "vim.insert.submit": ["enter"],
+                    "vim.insert.insert_newline": ["alt+enter", "ctrl+j", "shift+enter"],
+                },
+            )
+
+    def test_rejects_corrupt_keybindings_without_overwriting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            keybindings = home / ".gemini/antigravity-cli/keybindings.json"
+            keybindings.parent.mkdir(parents=True, exist_ok=True)
+            keybindings.write_text("{broken", encoding="utf-8")
+
+            ok, _changed, msg = inst.merge_keybindings(home)
+            self.assertFalse(ok)
+            self.assertIn("Failed to read", msg)
+            self.assertEqual(keybindings.read_text(encoding="utf-8"), "{broken")
+
+    def test_main_applies_settings_and_keybindings_and_reports_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self.assertEqual(inst.main(["--target", str(home), "--check"]), 0)
+            self.assertFalse((home / ".gemini/antigravity-cli/settings.json").exists())
+            self.assertFalse((home / ".gemini/antigravity-cli/keybindings.json").exists())
+
+            self.assertEqual(inst.main(["--target", str(home)]), 0)
+            self.assertTrue((home / ".gemini/antigravity-cli/settings.json").is_file())
+            self.assertTrue((home / ".gemini/antigravity-cli/keybindings.json").is_file())
+
+            (home / ".gemini/antigravity-cli/keybindings.json").write_text("{broken", encoding="utf-8")
+            self.assertEqual(inst.main(["--target", str(home), "--check"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

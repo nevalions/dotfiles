@@ -6925,6 +6925,7 @@ class TestFleetSyncDotfiles(unittest.TestCase):
             self.assertTrue(dry["ok"], dry)
             self.assertEqual(dry["would_apply"], ["agy"])
             self.assertFalse((home / ".gemini/config/plugins/workflow/plugin.json").exists())
+            self.assertFalse((home / ".gemini/antigravity-cli/keybindings.json").exists())
 
             applied = fleet.sync_local_dotfiles(
                 repo_dir=repo,
@@ -6943,6 +6944,15 @@ class TestFleetSyncDotfiles(unittest.TestCase):
             self.assertEqual(
                 json.loads(agy_settings.read_text(encoding="utf-8")),
                 {"editorMode": "vim", "altScreenMode": "always"},
+            )
+            agy_keybindings = home / ".gemini/antigravity-cli/keybindings.json"
+            self.assertTrue(agy_keybindings.is_file())
+            self.assertEqual(
+                json.loads(agy_keybindings.read_text(encoding="utf-8")),
+                {
+                    "vim.insert.insert_newline": ["alt+enter", "ctrl+j", "shift+enter"],
+                    "vim.insert.submit": ["ctrl+enter", "ctrl+s", "enter"],
+                },
             )
 
     def test_sync_local_dotfiles_rejects_dirty_worktree_on_pull(self) -> None:
