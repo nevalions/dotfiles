@@ -218,6 +218,7 @@ class LLMProviderSpec:
     usage_source: str = "opencode_api"
     extra_headers: tuple[tuple[str, str], ...] = ()
     requires_opencode_session: bool = False
+    reasoning_effort: str = ""
     api_key_override: str | None = None
 
     @property
@@ -253,6 +254,7 @@ def default_flash_providers(
             usage_source="opencode_api",
             extra_headers=(("User-Agent", "opencode/1.0"),),
             requires_opencode_session=True,
+            reasoning_effort="none",
         ),
         LLMProviderSpec(
             provider="kimi-coding",
@@ -298,6 +300,9 @@ def load_flash_providers_from_config(raw: Any) -> tuple[LLMProviderSpec, ...]:
         usage_source = str(item.get("usage_source") or (base_spec.usage_source if base_spec else f"{runtime}_api"))
         extra_headers = base_spec.extra_headers if base_spec else ()
         req_session = bool(item.get("requires_opencode_session", base_spec.requires_opencode_session if base_spec else False))
+        reasoning_effort = str(
+            item.get("reasoning_effort", base_spec.reasoning_effort if base_spec else "") or ""
+        ).strip()
         specs.append(
             LLMProviderSpec(
                 provider=provider,
@@ -309,6 +314,7 @@ def load_flash_providers_from_config(raw: Any) -> tuple[LLMProviderSpec, ...]:
                 usage_source=usage_source,
                 extra_headers=extra_headers,
                 requires_opencode_session=req_session,
+                reasoning_effort=reasoning_effort,
             )
         )
     return tuple(specs) if specs else default_flash_providers()
@@ -412,6 +418,7 @@ class FlashRouter:
         role: str = "triage",
         scope: str = "flash_router",
         lane_id: str = "",
+        reasoning_effort: str | None = None,
     ) -> FlashRouteResult:
         """Attempt each configured provider in order until one returns a valid JSON object."""
         now = float(self._now())
@@ -448,9 +455,23 @@ class FlashRouter:
                     {"role": "user", "content": user_prompt},
                 ],
             }
+            eff_reasoning = spec.reasoning_effort if reasoning_effort is None else reasoning_effort.strip()
+            if eff_reasoning:
+                req_payload["reasoning_effort"] = eff_reasoning
 
             try:
-                raw_resp = self.transport(url, headers, req_payload, self.timeout)
+                try:
+                    raw_resp = self.transport(url, headers, req_payload, self.timeout)
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 400 and "reasoning_effort" in req_payload:
+                        try:
+                            exc.close()
+                        except Exception:
+                            pass
+                        retry_payload = {k: v for k, v in req_payload.items() if k != "reasoning_effort"}
+                        raw_resp = self.transport(url, headers, retry_payload, self.timeout)
+                    else:
+                        raise
                 choices = raw_resp.get("choices") or []
                 if not choices or not isinstance(choices[0], Mapping):
                     raise ValueError("LLM response missing choices[0]")

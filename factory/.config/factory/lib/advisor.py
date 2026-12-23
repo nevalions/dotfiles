@@ -554,11 +554,11 @@ def run_advisor(
 
     if not use_llm:
         status = "degraded_no_llm"
-        digest = _fallback_digest(report, jev_result_dict, recommendations)
+        digest = _fallback_digest(report, jev_result_dict, recommendations) + " (LLM fallback: disabled)"
     elif llm_client is not None:
         if not llm_client.api_key:
             status = "degraded_no_llm"
-            digest = _fallback_digest(report, jev_result_dict, recommendations)
+            digest = _fallback_digest(report, jev_result_dict, recommendations) + " (LLM fallback: missing_api_key)"
         else:
             try:
                 llm_out = llm_client.summarize(
@@ -614,8 +614,8 @@ def run_advisor(
         )
         if not routed.ok or not isinstance(routed.parsed, dict):
             status = "degraded_no_llm"
-            suffix = f" (LLM fallback: {routed.error})" if routed.error else ""
-            digest = _fallback_digest(report, jev_result_dict, recommendations) + suffix
+            reason = routed.error or "invalid_json_response"
+            digest = _fallback_digest(report, jev_result_dict, recommendations) + f" (LLM fallback: {reason})"
         else:
             parsed = routed.parsed
             llm_model = f"{routed.provider}/{routed.model}" if routed.provider and "/" not in routed.model else routed.model

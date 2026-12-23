@@ -4823,7 +4823,19 @@ class TestAdvisorAndGate7(unittest.TestCase):
                     latest_path=latest_path,
                 )
             self.assertEqual(degraded["status"], "degraded_no_llm")
+            self.assertIn("LLM fallback: missing_api_key", degraded["digest"])
             self.assertEqual(degraded["filed_beads"], [])
+
+            disabled = run_advisor(
+                ledger,
+                sync_tokens=False,
+                jev_router=router_reg,
+                use_llm=False,
+                file_beads=False,
+                latest_path=latest_path,
+            )
+            self.assertEqual(disabled["status"], "degraded_no_llm")
+            self.assertIn("LLM fallback: disabled", disabled["digest"])
 
     def test_advisor_surfaces_skill_maintenance_recommendations(self) -> None:
         from lib.advisor import build_deterministic_recommendations

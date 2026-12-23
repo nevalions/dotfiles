@@ -191,6 +191,51 @@ class TestFlashRouterFallbacks(unittest.TestCase):
         self.assertIsNone(res.parsed)
         self.assertIn("transport_TimeoutError", res.error)
 
+    def test_default_opencode_reasoning_effort_none_and_400_retry(self) -> None:
+        from lib.llm_router import default_flash_providers
+
+        defaults = default_flash_providers()
+        self.assertEqual(defaults[0].provider, "opencode-go")
+        self.assertEqual(defaults[0].reasoning_effort, "none")
+        self.assertEqual(defaults[1].reasoning_effort, "")
+        self.assertEqual(defaults[2].reasoning_effort, "")
+
+        payloads: list[dict[str, object]] = []
+
+        def retry_on_400(url, headers, payload, timeout):
+            payloads.append(dict(payload))
+            if "reasoning_effort" in payload:
+                raise urllib.error.HTTPError(url, 400, "unsupported param", hdrs=None, fp=None)
+            return {
+                "model": "deepseek-v4.1-flash",
+                "choices": [{"message": {"content": '{"summary": "retried ok"}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            }
+
+        spec = LLMProviderSpec(
+            provider="opencode-go",
+            model="deepseek-v4.1-flash",
+            base_url="https://opencode.ai/zen/go/v1",
+            api_key_env="OPENCODE_GO_API_KEY",
+            runtime="opencode_go",
+            usage_source="opencode_api",
+            extra_headers=(("User-Agent", "opencode/1.0"),),
+            requires_opencode_session=True,
+            reasoning_effort="none",
+            api_key_override="k-opencode",
+        )
+        router = FlashRouter(providers=(spec,), ledger=self.ledger, transport=retry_on_400)
+        res = router.chat_json(system_prompt="s", user_prompt="u")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.parsed, {"summary": "retried ok"})
+        self.assertEqual(len(payloads), 2)
+        self.assertEqual(payloads[0].get("reasoning_effort"), "none")
+        self.assertNotIn("reasoning_effort", payloads[1])
+        health = self.ledger.get_provider_health("opencode-go/deepseek-v4.1-flash")
+        self.assertIsNotNone(health)
+        assert health is not None
+        self.assertEqual(health.consecutive_failures, 0)
+
 
 class TestJevGates8And9(unittest.TestCase):
     def setUp(self) -> None:
