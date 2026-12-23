@@ -167,7 +167,7 @@ class ForgejoClient:
                 can_retry = (
                     method == "GET"
                     and attempt < self.attempts
-                    and (exc.code in (429, 502, 503, 504) or (exc.code == 404 and retry_404))
+                    and (exc.code in (429, 500, 502, 503, 504) or (exc.code == 404 and retry_404))
                 )
                 if not can_retry:
                     raise ForgejoAPIError(method, path, exc.code, err_body) from exc
@@ -180,8 +180,23 @@ class ForgejoClient:
                 delay *= 2.0
         raise ForgejoAPIError(method, path, None, "exhausted retries")
 
-    def list_pulls(self, repo: str, *, state: str = "open", limit: int = 50) -> list[dict[str, Any]]:
-        query = urllib.parse.urlencode({"state": state, "limit": limit})
+    def list_pulls(
+        self,
+        repo: str,
+        *,
+        state: str = "open",
+        limit: int = 50,
+        page: int = 1,
+        sort: str | None = None,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {
+            "state": state,
+            "limit": limit,
+            "page": max(1, int(page)),
+        }
+        if sort:
+            params["sort"] = sort
+        query = urllib.parse.urlencode(params)
         data = self.request("GET", f"repos/{repo}/pulls?{query}")
         return data if isinstance(data, list) else []
 
@@ -366,7 +381,7 @@ def _find_merged_pr(
     base_branch: str,
     head_sha: str,
 ) -> dict[str, Any] | None:
-    for pr in client.list_pulls(repo, state="closed", limit=50):
+    for pr in client.list_pulls(repo, state="closed", limit=50, sort="recentupdate"):
         if not pr.get("merged"):
             continue
         head = pr.get("head") if isinstance(pr.get("head"), dict) else {}

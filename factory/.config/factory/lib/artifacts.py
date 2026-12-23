@@ -15,6 +15,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .jev_questions import agy_model_args, model_effort_for, read_secure_env_key
+from .ssh_mux import (
+    DEFAULT_GIT_RETRY_ATTEMPTS,
+    DEFAULT_GIT_RETRY_BACKOFF_S,
+    run_git_with_transient_retry,
+)
 from .telemetry import parse_agy_stream_json
 
 FACTORY_DIR_NAME = ".factory"
@@ -166,12 +171,20 @@ def push_feature_branch(
     base_branch: str,
     allow_force_with_lease: bool = False,
     log_fn: Callable[[str], None] | None = None,
+    retry_attempts: int = DEFAULT_GIT_RETRY_ATTEMPTS,
+    retry_backoff_s: float = DEFAULT_GIT_RETRY_BACKOFF_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> bool:
     """Push a feature branch, retrying with --force-with-lease only for guarded factory/* NFF rejections.
 
     Returns True when --force-with-lease was used, False when plain push succeeded.
     """
-    push_proc = _git(wt, "push", "-u", remote, lane_branch)
+    push_proc = run_git_with_transient_retry(
+        lambda: _git(wt, "push", "-u", remote, lane_branch),
+        attempts=retry_attempts,
+        backoff_s=retry_backoff_s,
+        sleep_fn=sleep_fn,
+    )
     if push_proc.returncode == 0:
         return False
     combined = f"{push_proc.stderr}\n{push_proc.stdout}"
@@ -185,7 +198,12 @@ def push_feature_branch(
                 f"Plain push to {remote}/{lane_branch} rejected non-fast-forward; "
                 "retrying with --force-with-lease."
             )
-        lease_proc = _git(wt, "push", "--force-with-lease", "-u", remote, lane_branch)
+        lease_proc = run_git_with_transient_retry(
+            lambda: _git(wt, "push", "--force-with-lease", "-u", remote, lane_branch),
+            attempts=retry_attempts,
+            backoff_s=retry_backoff_s,
+            sleep_fn=sleep_fn,
+        )
         if lease_proc.returncode != 0:
             raise RuntimeError(
                 f"git push --force-with-lease failed: {lease_proc.stderr.strip() or lease_proc.stdout.strip()}"

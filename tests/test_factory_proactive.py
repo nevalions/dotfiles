@@ -56,7 +56,7 @@ class TestProactiveBeadsSyncConfig(unittest.TestCase):
             cfg_path = td / "proactive.json"
             default_cfg = ProactiveConfig()
             self.assertEqual(default_cfg.beads_sync_interval_s, DEFAULT_BEADS_SYNC_INTERVAL_S)
-            self.assertEqual(default_cfg.to_dict()["beads_sync_interval_s"], 600.0)
+            self.assertEqual(default_cfg.to_dict()["beads_sync_interval_s"], 900.0)
 
             save_proactive_config(ProactiveConfig(enabled=True, beads_sync_interval_s=300.0), config_path=cfg_path)
             loaded = load_proactive_config(config_path=cfg_path, env={})

@@ -5578,7 +5578,15 @@ class FakeForgejoClient:
         self.merge_calls: list[dict[str, Any]] = []
         self.create_calls: list[dict[str, Any]] = []
 
-    def list_pulls(self, repo: str, *, state: str = "open", limit: int = 50) -> list[dict[str, Any]]:
+    def list_pulls(
+        self,
+        repo: str,
+        *,
+        state: str = "open",
+        limit: int = 50,
+        page: int = 1,
+        sort: str | None = None,
+    ) -> list[dict[str, Any]]:
         return [dict(p) for p in self.pulls.values() if p.get("state") == state]
 
     def get_pull(self, repo: str, number: int) -> dict[str, Any]:
@@ -6351,7 +6359,15 @@ class TestReleaseWatcherAndTui(unittest.TestCase):
                     return status_queue.pop(0)
                 return status_queue[0] if status_queue else {"state": "", "statuses": []}
 
-            def list_pulls(self, repo: str, *, state: str = "open", limit: int = 50) -> list[dict[str, Any]]:
+            def list_pulls(
+                self,
+                repo: str,
+                *,
+                state: str = "open",
+                limit: int = 50,
+                page: int = 1,
+                sort: str | None = None,
+            ) -> list[dict[str, Any]]:
                 if state == "closed":
                     return [dict(p) for p in closed_list]
                 if state == "open":

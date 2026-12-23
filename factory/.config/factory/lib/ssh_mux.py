@@ -9,11 +9,15 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 
 DEFAULT_SSH_MUX_PERSIST_S = 30
 DEFAULT_SSH_CONNECT_TIMEOUT_S = 15
+DEFAULT_GIT_FETCH_TIMEOUT_S = 45.0
+DEFAULT_GIT_RETRY_ATTEMPTS = 2
+DEFAULT_GIT_RETRY_BACKOFF_S = 3.0
 
 _FALSEY_ENV = frozenset({"0", "false", "no", "off"})
 _NETWORK_SCHEMES = frozenset({"ssh", "git+ssh", "http", "https", "git"})
@@ -21,6 +25,83 @@ _SSH_SCHEMES = frozenset({"ssh", "git+ssh"})
 _SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*)://")
 _SCP_SSH_RE = re.compile(r"^(?:[^@/\s]+@)?(?:\[[^\]]+\]|[^:/\s]+):.+")
 _WIN_DRIVE_RE = re.compile(r"^[a-zA-Z]:[\\/]")
+_TRANSIENT_GIT_TRANSPORT_RE = re.compile(
+    r"(?:"
+    r"timed out"
+    r"|connection reset by peer"
+    r"|kex_exchange_identification"
+    r"|could not read from remote repository"
+    r"|broken pipe"
+    r"|early eof"
+    r")",
+    re.IGNORECASE,
+)
+_PERMANENT_GIT_TRANSPORT_RE = re.compile(
+    r"(?:"
+    r"does not appear to be a git repository"
+    r"|repository not found"
+    r"|permission denied"
+    r"|authentication failed"
+    r"|host key verification failed"
+    r"|could not read username"
+    r"|terminal prompts disabled"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_transient_git_transport_error(output: str | BaseException | None) -> bool:
+    """Return True when git transport failed due to a transient SSH/network/timeout error."""
+    if isinstance(output, subprocess.TimeoutExpired):
+        return True
+    text = str(output or "")
+    if not text:
+        return False
+    if _PERMANENT_GIT_TRANSPORT_RE.search(text):
+        return False
+    return bool(_TRANSIENT_GIT_TRANSPORT_RE.search(text))
+
+
+def _timeout_to_completed(exc: subprocess.TimeoutExpired) -> subprocess.CompletedProcess[str]:
+    out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+    err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+    note = f"timed out after {exc.timeout}s" if exc.timeout is not None else "timed out"
+    stderr = f"{err.strip()}\n{note}".strip() if err.strip() else note
+    return subprocess.CompletedProcess(exc.cmd, 124, stdout=out, stderr=stderr)
+
+
+def run_git_with_transient_retry(
+    run_fn: Callable[[], subprocess.CompletedProcess[str]],
+    *,
+    attempts: int = DEFAULT_GIT_RETRY_ATTEMPTS,
+    backoff_s: float = DEFAULT_GIT_RETRY_BACKOFF_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> subprocess.CompletedProcess[str]:
+    """Run a git command callable with bounded retries on transient transport/timeout errors."""
+    max_attempts = max(1, int(attempts))
+    delay = max(0.0, float(backoff_s))
+    last_proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            proc = run_fn()
+        except subprocess.TimeoutExpired as exc:
+            last_proc = _timeout_to_completed(exc)
+            if attempt < max_attempts:
+                if delay > 0:
+                    sleep_fn(delay)
+                continue
+            return last_proc
+        if proc.returncode == 0:
+            return proc
+        last_proc = proc
+        combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+        if attempt < max_attempts and is_transient_git_transport_error(combined):
+            if delay > 0:
+                sleep_fn(delay)
+            continue
+        return proc
+    assert last_proc is not None
+    return last_proc
 
 
 def ssh_mux_enabled(env: Mapping[str, str] | None = None) -> bool:

@@ -22,6 +22,12 @@ from .forgejo_pr import ForgejoAPIError, ForgejoClient, load_forgejo_token, pars
 from .herdr_client import HerdrClient
 from .ledger import DEFAULT_DB_PATH, FactoryLedger, ReleaseRecord, is_watch_running
 from .repo_policy import resolve_repo_policy
+from .ssh_mux import (
+    DEFAULT_GIT_FETCH_TIMEOUT_S,
+    DEFAULT_GIT_RETRY_ATTEMPTS,
+    DEFAULT_GIT_RETRY_BACKOFF_S,
+    run_git_with_transient_retry,
+)
 
 DEFAULT_DEPLOY_TARGETS_PATH = Path(__file__).resolve().parent.parent / "deploy-targets.json"
 DEFAULT_KUBE_REPO = Path.home() / "code/kube-lvl47"
@@ -621,19 +627,40 @@ def _run_cmd(
     *,
     cwd: Path | None = None,
     timeout: float = 20.0,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         argv,
         cwd=str(cwd) if cwd else None,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=timeout,
         check=False,
+        env=dict(env) if env is not None else None,
     )
 
 
 def _git(repo_dir: Path, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
-    return _run_cmd(["git", "-C", str(repo_dir), *args], timeout=timeout)
+    git_env = dict(os.environ)
+    git_env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    return _run_cmd(["git", "-C", str(repo_dir), *args], timeout=timeout, env=git_env)
+
+
+def _git_fetch(
+    repo_dir: Path,
+    *args: str,
+    timeout: float = DEFAULT_GIT_FETCH_TIMEOUT_S,
+    attempts: int = DEFAULT_GIT_RETRY_ATTEMPTS,
+    backoff_s: float = DEFAULT_GIT_RETRY_BACKOFF_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> subprocess.CompletedProcess[str]:
+    return run_git_with_transient_retry(
+        lambda: _git(repo_dir, "fetch", *args, timeout=timeout),
+        attempts=attempts,
+        backoff_s=backoff_s,
+        sleep_fn=sleep_fn,
+    )
 
 
 def _strip_yaml_scalar(value: str) -> str:
@@ -922,9 +949,9 @@ def commit_matches_trigger_paths(
     if proc.returncode != 0:
         # Server-side squash merges may not be fetched locally yet; fetch once before failing open.
         fetch_ref = (base_branch or "").strip() or commit_sha
-        fetched = _git(repo_root, "fetch", "--quiet", "origin", fetch_ref, timeout=20.0)
+        fetched = _git_fetch(repo_root, "--quiet", "origin", fetch_ref, timeout=DEFAULT_GIT_FETCH_TIMEOUT_S)
         if fetched.returncode != 0 and base_branch:
-            _git(repo_root, "fetch", "--quiet", "origin", timeout=20.0)
+            _git_fetch(repo_root, "--quiet", "origin", timeout=DEFAULT_GIT_FETCH_TIMEOUT_S)
         proc = _git(repo_root, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-m", "--first-parent", commit_sha)
         if proc.returncode != 0:
             return True
@@ -1131,7 +1158,7 @@ def resolve_release_tag(
             pass
 
     if not tags_at_sha and repo_root.is_dir():
-        _git(repo_root, "fetch", "--tags", "--quiet", "origin")
+        _git_fetch(repo_root, "--tags", "--quiet", "origin", timeout=DEFAULT_GIT_FETCH_TIMEOUT_S)
         pt = _git(repo_root, "tag", "--points-at", commit_sha)
         if pt.returncode == 0:
             tags_at_sha = [ln.strip() for ln in pt.stdout.splitlines() if ln.strip()]
@@ -1162,7 +1189,7 @@ def _is_commit_on_origin_branch(repo_dir: Path, base_branch: str, commit_sha: st
     sha = (commit_sha or "").strip()
     if not branch or not sha or not repo_dir.is_dir():
         return None
-    fetch = _git(repo_dir, "fetch", "--quiet", "origin", branch)
+    fetch = _git_fetch(repo_dir, "--quiet", "origin", branch, timeout=DEFAULT_GIT_FETCH_TIMEOUT_S)
     if fetch.returncode != 0:
         return None
     rev = _git(repo_dir, "rev-parse", "--verify", f"origin/{branch}")
@@ -1181,7 +1208,7 @@ def _is_ancestor_in_repo(repo_dir: Path, ancestor: str, descendant: str) -> bool
         return False
     if _git(repo_dir, "merge-base", "--is-ancestor", ancestor, descendant).returncode == 0:
         return True
-    _git(repo_dir, "fetch", "--quiet", "origin", "master")
+    _git_fetch(repo_dir, "--quiet", "origin", "master", timeout=DEFAULT_GIT_FETCH_TIMEOUT_S)
     return _git(repo_dir, "merge-base", "--is-ancestor", ancestor, descendant).returncode == 0
 
 
@@ -1261,7 +1288,7 @@ def _read_overlay_kustomization(
         return ("", "")
     if (kube_repo / ".git").exists():
         if fetch_origin:
-            _git(kube_repo, "fetch", "--quiet", "origin", "master")
+            _git_fetch(kube_repo, "--quiet", "origin", "master", timeout=DEFAULT_GIT_FETCH_TIMEOUT_S)
         rev = _git(kube_repo, "rev-parse", "--verify", "origin/master")
         ref = "origin/master" if rev.returncode == 0 else "HEAD"
         show = _git(kube_repo, "show", f"{ref}:{rel_file}")
@@ -1584,7 +1611,7 @@ def _parse_bump_log(log_path: Path, kube_repo: Path) -> tuple[int | None, str | 
     for m in _MERGED_SHA_RE.finditer(text):
         merge_sha = m.group(1).lower()
     if merge_sha and len(merge_sha) < 40 and kube_repo.is_dir():
-        _git(kube_repo, "fetch", "--quiet", "origin", "master")
+        _git_fetch(kube_repo, "--quiet", "origin", "master", timeout=DEFAULT_GIT_FETCH_TIMEOUT_S)
         full = _git(kube_repo, "rev-parse", "--verify", merge_sha)
         if full.returncode == 0 and full.stdout.strip():
             merge_sha = full.stdout.strip().lower()
@@ -3307,7 +3334,7 @@ class ReleaseWatcher:
             try:
                 api_base, slug = self._resolve_repo_api(kube_repo)
                 client = self._get_client(api_base)
-                open_prs = client.request("GET", f"/repos/{slug}/pulls?state=open&limit=50")
+                open_prs = client.list_pulls(slug, state="open", limit=50)
                 if isinstance(open_prs, list):
                     for pr in open_prs:
                         head = pr.get("head") if isinstance(pr, Mapping) else None

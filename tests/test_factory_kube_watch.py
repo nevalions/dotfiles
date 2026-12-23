@@ -357,7 +357,7 @@ class _FakeForgejoClient:
         self._branch_sha = branch_sha
         self._req_contexts = req_contexts or ["security-pr / semgrep (pull_request)"]
 
-    def list_pulls(self, repo: str, *, state: str = "open", limit: int = 50):
+    def list_pulls(self, repo: str, *, state: str = "open", limit: int = 50, page: int = 1, sort: str | None = None):
         return list(self._pulls)
 
     def get_branch(self, repo: str, branch: str):

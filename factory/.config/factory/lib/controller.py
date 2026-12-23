@@ -416,12 +416,20 @@ from .git_freshness import (
     RepoFreshness,
     RepoHealResult,
     RepoPullResult,
+    SpawnBaseResolution,
     auto_pull_repo,
     heal_repo,
     probe_local_repo_freshness,
     resolve_origin_base,
     summarize_repo_freshness,
     summarize_repo_heal,
+)
+from .ssh_mux import (
+    DEFAULT_GIT_FETCH_TIMEOUT_S,
+    DEFAULT_GIT_RETRY_ATTEMPTS,
+    DEFAULT_GIT_RETRY_BACKOFF_S,
+    is_transient_git_transport_error,
+    run_git_with_transient_retry,
 )
 
 DEFAULT_GIT_FRESHNESS_INTERVAL_S = 900.0
@@ -1273,19 +1281,62 @@ def _append_corrupted_python_hook_hint(repo_root: Path, message: str) -> str:
     return f"{message}{suffix}"
 
 
-def _resolve_spawn_base(
+def _resolve_spawn_base_with_retry(
     repo_root: Path,
     default_branch: str,
     *,
     remote: str = "origin",
-    fetch_timeout: float = 20.0,
-) -> tuple[str, str]:
-    """Fetch origin/<default_branch> and return (base_ref, base_sha), falling back locally if offline."""
+    fetch_timeout: float = DEFAULT_GIT_FETCH_TIMEOUT_S,
+    retry_attempts: int = DEFAULT_GIT_RETRY_ATTEMPTS,
+    retry_backoff_s: float = DEFAULT_GIT_RETRY_BACKOFF_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> SpawnBaseResolution:
+    """Resolve origin/<default_branch>, retrying once on transient git transport errors."""
+    max_attempts = max(1, int(retry_attempts))
+    delay = max(0.0, float(retry_backoff_s))
     res = resolve_origin_base(
         repo_root,
         default_branch,
         remote=remote,
         fetch_timeout=fetch_timeout,
+    )
+    for _ in range(1, max_attempts):
+        if not (
+            res.fetch_attempted
+            and res.fetch_ok is False
+            and is_transient_git_transport_error(res.fetch_error)
+        ):
+            break
+        if delay > 0:
+            sleep_fn(delay)
+        res = resolve_origin_base(
+            repo_root,
+            default_branch,
+            remote=remote,
+            fetch_timeout=fetch_timeout,
+        )
+    return res
+
+
+def _resolve_spawn_base(
+    repo_root: Path,
+    default_branch: str,
+    *,
+    remote: str = "origin",
+    fetch_timeout: float = DEFAULT_GIT_FETCH_TIMEOUT_S,
+    retry_attempts: int = DEFAULT_GIT_RETRY_ATTEMPTS,
+    retry_backoff_s: float = DEFAULT_GIT_RETRY_BACKOFF_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[str, str]:
+    """Fetch origin/<default_branch> and return (base_ref, base_sha), falling back locally if offline."""
+    res = _resolve_spawn_base_with_retry(
+        repo_root,
+        default_branch,
+        remote=remote,
+        fetch_timeout=fetch_timeout,
+        retry_attempts=retry_attempts,
+        retry_backoff_s=retry_backoff_s,
+        sleep_fn=sleep_fn,
     )
     return (res.base_ref, res.base_sha)
 
@@ -3836,7 +3887,7 @@ class FactoryController:
             repos=repos,
             wiki_dir=wiki_dir,
             fetch=fetch,
-            fetch_timeout=20.0,
+            fetch_timeout=DEFAULT_GIT_FETCH_TIMEOUT_S,
         )
 
         dotfiles_post_pull_pending = False
@@ -4196,7 +4247,7 @@ class FactoryController:
             wiki_dir=wiki_dir,
             home=home,
             fetch=fetch,
-            fetch_timeout=20.0,
+            fetch_timeout=DEFAULT_GIT_FETCH_TIMEOUT_S,
         )
 
         try:
@@ -5823,7 +5874,11 @@ class FactoryController:
                 f"Lane {existing_active.lane_id} already exists for {issue_id} in {policy.repo_name}."
             )
         delivery_mode = effective_delivery_mode(policy, requested_mode)
-        spawn_base = resolve_origin_base(repo_root, policy.default_branch)
+        spawn_base = _resolve_spawn_base_with_retry(
+            repo_root,
+            policy.default_branch,
+            fetch_timeout=DEFAULT_GIT_FETCH_TIMEOUT_S,
+        )
         base_ref = spawn_base.base_ref
         base_sha = spawn_base.base_sha
 
@@ -10287,12 +10342,15 @@ class FactoryController:
                 event_payload={"source": "jev_gate6", "reason": reason},
             )
 
-        fetch_proc = subprocess.run(
-            ["git", "fetch", "origin", lane.base_branch],
-            cwd=str(lane.repo_root),
-            capture_output=True,
-            text=True,
-            check=False,
+        fetch_proc = run_git_with_transient_retry(
+            lambda: subprocess.run(
+                ["git", "fetch", "origin", lane.base_branch],
+                cwd=str(lane.repo_root),
+                capture_output=True,
+                text=True,
+                timeout=DEFAULT_GIT_FETCH_TIMEOUT_S,
+                check=False,
+            ),
         )
         if fetch_proc.returncode != 0:
             fetch_err = (fetch_proc.stderr or fetch_proc.stdout or "").strip()[:160]
@@ -10332,12 +10390,15 @@ class FactoryController:
                 and delivery["branch"] != lane.base_branch
             ):
                 pr_branch = delivery["branch"]
-                pr_fetch = subprocess.run(
-                    ["git", "fetch", "origin", pr_branch],
-                    cwd=str(lane.repo_root),
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                pr_fetch = run_git_with_transient_retry(
+                    lambda: subprocess.run(
+                        ["git", "fetch", "origin", pr_branch],
+                        cwd=str(lane.repo_root),
+                        capture_output=True,
+                        text=True,
+                        timeout=DEFAULT_GIT_FETCH_TIMEOUT_S,
+                        check=False,
+                    ),
                 )
                 if pr_fetch.returncode == 0:
                     pr_anc = subprocess.run(

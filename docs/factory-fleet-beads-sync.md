@@ -10,13 +10,13 @@ Set `beads_sync_interval_s` in `~/.config/factory/proactive.json`:
 
 ```json
 {
-  "beads_sync_interval_s": 600.0
+  "beads_sync_interval_s": 900.0
 }
 ```
 
 | Interface | Name | Default | Notes |
 | --- | --- | --- | --- |
-| Config key | `beads_sync_interval_s` | `600.0` | Seconds between periodic fleet syncs in `proactive tick`; `0` disables |
+| Config key | `beads_sync_interval_s` | `900.0` | Seconds between periodic fleet syncs in `proactive tick`; `0` disables |
 | Env override | `FACTORY_PROACTIVE_BEADS_SYNC_INTERVAL_S` | unset | Overrides `proactive.json`; clamped to `>= 0.0` |
 | CLI flag | `factory-ctl proactive init --beads-sync-interval <seconds>` | preserves existing | Writes `beads_sync_interval_s` into `proactive.json` |
 

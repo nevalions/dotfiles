@@ -7,6 +7,7 @@ while escalating critical cluster/infra/data alerts to the human operator.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import fnmatch
@@ -50,6 +51,10 @@ DEFAULT_ALERT_POLL_S = 300.0
 DEFAULT_RENOVATE_POLL_S = 600.0
 DEFAULT_CVE_POLL_S = 21600.0
 DEFAULT_CVE_CLOSED_COOLDOWN_S = 7 * 86400.0
+DEFAULT_RENOVATE_CACHE_MAX_ENTRIES = 256
+DEFAULT_RENOVATE_STATUS_PENDING_TTL_S = 120.0
+DEFAULT_RENOVATE_STATUS_TERMINAL_TTL_S = 900.0
+_TERMINAL_COMMIT_STATUS_STATES: frozenset[str] = frozenset({"success", "failure", "error", "skipped"})
 DEFAULT_KUBECTL_TIMEOUT = "10s"
 DEFAULT_ALERTMANAGER_NAMESPACE = "monitoring"
 DEFAULT_ALERTMANAGER_SERVICE = "http:kube-prometheus-stack-alertmanager:9093"
@@ -1442,10 +1447,141 @@ def evaluate_raw_statuses_strict(
     }
 
 
+class RenovatePRCache:
+    """Bounded in-memory cache for Renovate PR files and commit statuses."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = DEFAULT_RENOVATE_CACHE_MAX_ENTRIES,
+        pending_ttl_s: float = DEFAULT_RENOVATE_STATUS_PENDING_TTL_S,
+        terminal_ttl_s: float = DEFAULT_RENOVATE_STATUS_TERMINAL_TTL_S,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._pending_ttl_s = max(0.0, float(pending_ttl_s))
+        self._terminal_ttl_s = max(0.0, float(terminal_ttl_s))
+        self._files: OrderedDict[tuple[str, int, str, str], list[str]] = OrderedDict()
+        self._statuses: OrderedDict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = OrderedDict()
+
+    def clear(self) -> None:
+        self._files.clear()
+        self._statuses.clear()
+
+    def get_files(
+        self,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        base_sha: str,
+    ) -> list[str] | None:
+        if not head_sha:
+            return None
+        key = (repo, int(pr_number), head_sha, base_sha)
+        cached = self._files.get(key)
+        if cached is None:
+            return None
+        self._files.move_to_end(key)
+        return list(cached)
+
+    def set_files(
+        self,
+        repo: str,
+        pr_number: int,
+        head_sha: str,
+        base_sha: str,
+        changed_paths: Sequence[str],
+    ) -> None:
+        if not head_sha:
+            return
+        key = (repo, int(pr_number), head_sha, base_sha)
+        self._files[key] = list(changed_paths)
+        self._files.move_to_end(key)
+        while len(self._files) > self._max_entries:
+            self._files.popitem(last=False)
+
+    @staticmethod
+    def _all_statuses_terminal(
+        statuses: Sequence[Mapping[str, Any]],
+        *,
+        required_contexts: Sequence[str] = (),
+    ) -> bool:
+        if not statuses:
+            return False
+        latest_by_ctx: dict[str, tuple[int, str]] = {}
+        unnamed_states: list[str] = []
+        for entry in statuses:
+            if not isinstance(entry, Mapping):
+                continue
+            ctx = str(entry.get("context") or "").strip()
+            try:
+                sid = int(entry.get("id") or 0)
+            except (TypeError, ValueError):
+                sid = 0
+            state = str(entry.get("status") or entry.get("state") or "").strip().lower()
+            if not ctx:
+                unnamed_states.append(state)
+                continue
+            prev = latest_by_ctx.get(ctx)
+            if prev is None or sid >= prev[0]:
+                latest_by_ctx[ctx] = (sid, state)
+        all_states = [st for _, st in latest_by_ctx.values()] + unnamed_states
+        if not all_states:
+            return False
+        for req_ctx in required_contexts:
+            if req_ctx not in latest_by_ctx:
+                return False
+        return all(st in _TERMINAL_COMMIT_STATUS_STATES for st in all_states)
+
+    def get_statuses(
+        self,
+        repo: str,
+        head_sha: str,
+        *,
+        now: float,
+    ) -> list[dict[str, Any]] | None:
+        if not head_sha:
+            return None
+        key = (repo, head_sha)
+        entry = self._statuses.get(key)
+        if entry is None:
+            return None
+        expires_at, cached = entry
+        if now >= expires_at:
+            self._statuses.pop(key, None)
+            return None
+        self._statuses.move_to_end(key)
+        return [dict(item) for item in cached]
+
+    def set_statuses(
+        self,
+        repo: str,
+        head_sha: str,
+        statuses: Sequence[Mapping[str, Any]],
+        *,
+        now: float,
+        required_contexts: Sequence[str] = (),
+    ) -> None:
+        if not head_sha:
+            return
+        ttl = (
+            self._terminal_ttl_s
+            if self._all_statuses_terminal(statuses, required_contexts=required_contexts)
+            else self._pending_ttl_s
+        )
+        key = (repo, head_sha)
+        self._statuses[key] = (now + ttl, [dict(item) for item in statuses])
+        self._statuses.move_to_end(key)
+        while len(self._statuses) > self._max_entries:
+            self._statuses.popitem(last=False)
+
+
 def collect_renovate_pr_signals(
     cfg: KubeWatchConfig,
     *,
     client_factory: Callable[[str], ForgejoClient] | None = None,
+    cache: RenovatePRCache | None = None,
+    bypass_cache: bool = False,
+    now_fn: Callable[[], float] | None = None,
 ) -> tuple[list[WatchSignal], list[str], list[str]]:
     """Inspect open `renovate/*` PRs across configured Forgejo repos using strict-merge2 checks."""
     if not cfg.renovate_repos:
@@ -1456,6 +1592,7 @@ def collect_renovate_pr_signals(
         return ForgejoClient(api_base, token, timeout=30.0)
 
     make_client = client_factory or _default_factory
+    clock = now_fn or time.time
     signals: list[WatchSignal] = []
     ok_repos: list[str] = []
     errors: list[str] = []
@@ -1522,20 +1659,50 @@ def collect_renovate_pr_signals(
 
             live_base_sha, required_contexts = branch_cache[base_ref]
             behind_base = bool(live_base_sha and merge_base and merge_base != live_base_sha)
+            pr_base_sha = str(base.get("sha") or merge_base or live_base_sha or "")
 
-            try:
-                raw_statuses = client.list_commit_statuses(target.repo, head_sha) if head_sha else []
-            except Exception as exc:
-                errors.append(f"renovate:{target.repo}#{pr_number}:statuses:{exc}")
-                raw_statuses = []
+            now_ts = float(clock())
+            cached_statuses = (
+                cache.get_statuses(target.repo, head_sha, now=now_ts)
+                if (cache is not None and not bypass_cache and head_sha)
+                else None
+            )
+            if cached_statuses is not None:
+                raw_statuses = cached_statuses
+            else:
+                try:
+                    raw_statuses = client.list_commit_statuses(target.repo, head_sha) if head_sha else []
+                except Exception as exc:
+                    errors.append(f"renovate:{target.repo}#{pr_number}:statuses:{exc}")
+                    raw_statuses = []
+                else:
+                    if cache is not None and head_sha:
+                        cache.set_statuses(
+                            target.repo,
+                            head_sha,
+                            raw_statuses,
+                            now=now_ts,
+                            required_contexts=required_contexts,
+                        )
 
             strict = evaluate_raw_statuses_strict(raw_statuses, required_contexts)
 
-            try:
-                files = client.list_pull_files(target.repo, pr_number)
-                changed_paths = [str(f.get("filename") or "").strip() for f in files if f.get("filename")]
-            except Exception:
-                changed_paths = []
+            cached_files = (
+                cache.get_files(target.repo, pr_number, head_sha, pr_base_sha)
+                if (cache is not None and not bypass_cache and head_sha)
+                else None
+            )
+            if cached_files is not None:
+                changed_paths = cached_files
+            else:
+                try:
+                    files = client.list_pull_files(target.repo, pr_number)
+                    changed_paths = [str(f.get("filename") or "").strip() for f in files if f.get("filename")]
+                except Exception:
+                    changed_paths = []
+                else:
+                    if cache is not None and head_sha:
+                        cache.set_files(target.repo, pr_number, head_sha, pr_base_sha, changed_paths)
 
             semver_delta = classify_semver_delta(title, body)
             blocked_paths = [p for p in changed_paths if _match_any_glob(p, cfg.renovate_blocked_paths)]
@@ -2549,6 +2716,7 @@ class KubeWatcher:
         self._last_alert_poll: float = 0.0
         self._last_renovate_poll: float = 0.0
         self._last_cve_poll: float = 0.0
+        self._renovate_cache = RenovatePRCache()
 
     def _effective_action_for_mode(self, mode: str, raw_action: str, signal: WatchSignal) -> str:
         if raw_action == "escalate_human":
@@ -2688,7 +2856,13 @@ class KubeWatcher:
         if "renovate" in requested and cfg.watch_renovate and (force or now - self._last_renovate_poll >= cfg.renovate_poll_interval_s):
             self._last_renovate_poll = now
             polled_sources.append("renovate")
-            sigs, ok_r, errs = collect_renovate_pr_signals(cfg, client_factory=self.forgejo_client_factory)
+            sigs, ok_r, errs = collect_renovate_pr_signals(
+                cfg,
+                client_factory=self.forgejo_client_factory,
+                cache=self._renovate_cache,
+                bypass_cache=force,
+                now_fn=self._now,
+            )
             all_signals.extend(sigs)
             ok_renovate_repos.update(ok_r)
             errors.extend(errs)

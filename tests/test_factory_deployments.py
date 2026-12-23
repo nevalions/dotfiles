@@ -1417,7 +1417,15 @@ class ReleaseStallAndDoneHoldFixesTests(unittest.TestCase):
             actions: list[tuple[str, int, str]] = []
 
             class FakeClient:
-                def list_pulls(self, repo: str, *, state: str = "open", limit: int = 50):
+                def list_pulls(
+                    self,
+                    repo: str,
+                    *,
+                    state: str = "open",
+                    limit: int = 50,
+                    page: int = 1,
+                    sort: str | None = None,
+                ):
                     if state == "closed":
                         return []
                     return [
