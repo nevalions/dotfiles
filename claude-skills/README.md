@@ -35,6 +35,7 @@ Symlinked into `codex-skills/.agents/skills/` so Claude Code, Codex, and AGY sha
 | Skill | Purpose | Source |
 |-------|---------|--------|
 | `beads` | Dolt-powered `bd` issue tracker workflow, dependencies, and compaction recovery. | `codex-skills/.agents/skills/beads` |
+| `beads-hygiene` | Read-only-by-default Beads (`bd`) hygiene, reconciliation, and authorized cleanup (including `[cve-lever]` triage). | `codex-skills/.agents/skills/beads-hygiene` |
 | `factory-audit` | Read-only Workday Herdr Agent Factory pipeline, telemetry, and Jev audit. | `codex-skills/.agents/skills/factory-audit` |
 | `kube-onboard-app` | Onboard a new application across `ci-images`, Harbor, `kube-lvl47`, and Ansible DNS. | `codex-skills/.agents/skills/kube-onboard-app` |
 | `repo-init` | Initialize a Git + Forgejo repository with 4-point `bd` sync and CI conventions. | `codex-skills/.agents/skills/repo-init` |

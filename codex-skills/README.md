@@ -1,6 +1,6 @@
 # Codex skills
 
-The tracked skills in `codex-skills/.agents/skills/` (24 total — adapted from
+The tracked skills in `codex-skills/.agents/skills/` (25 total — adapted from
 `claude-skills`, shared infrastructure/factory skills, and the upstream Beads
 skill) are stowed to `~/.agents/skills`. Install with `python3 codex/install.py`
 from the repo root, or `stow codex-skills` for a fresh skills-only installation.
@@ -10,7 +10,7 @@ discovery.
 
 Use `$work`, `$create`, `$commit-task`, `$pr`, `$merge`, `$docs-commit`, `$search`,
 `$triage`, `$scan-security`, `$check-agents`, `$shell-history`, `$tools-audit`,
-`$herdr`, `$beads`, `$claude-to-codex`, `$codex-to-kimi`, `$factory-audit`,
+`$herdr`, `$beads`, `$beads-hygiene`, `$claude-to-codex`, `$codex-to-kimi`, `$factory-audit`,
 `$find-skills`, `$honcho-save`, `$kube-bump-and-deploy`, `$kube-onboard-app`,
 `$repo-init`, `$reverse-engineer-anything`, and `$typesafe-ai`, or describe the
 matching task in plain language. Supply the task id or topic in the prompt. Ten
@@ -66,6 +66,7 @@ and tool counts without conversation content or credentials.
 | Skill | Focus |
 |-------|-------|
 | `beads` | Upstream Dolt-powered `bd` issue tracker workflow (vendored below) |
+| `beads-hygiene` | Read-only-by-default Beads (`bd`) hygiene, reconciliation, and authorized cleanup (including `[cve-lever]` triage) |
 | `check-agents` | Global and project `AGENTS.md` / instruction scope verification |
 | `claude-to-codex` | Add or refresh a Codex companion alongside existing Claude Code config |
 | `codex-to-kimi` | Add or refresh a Kimi Code companion alongside existing Codex config |

@@ -27,9 +27,10 @@ from lib.alert_reader_kubeconfig import (  # noqa: E402
     render_alert_reader_kubeconfig,
     write_kubeconfig_atomic,
 )
-from lib.beads import BeadDetail, BeadIssue  # noqa: E402
+from lib.beads import BeadDetail, BeadIssue, list_closed_beads  # noqa: E402
 from lib.jev_questions import DEFAULT_ACTIVE_GATES, FactoryJevRouter, load_jevgate  # noqa: E402
 from lib.kube_watch import (  # noqa: E402
+    DEFAULT_CVE_CLOSED_COOLDOWN_S,
     AlertmanagerClusterAuth,
     KubeWatchConfig,
     KubeWatcher,
@@ -37,9 +38,13 @@ from lib.kube_watch import (  # noqa: E402
     WatchSignal,
     _format_bead_description,
     classify_semver_delta,
+    collapse_cve_levers,
     collect_alertmanager_signals,
     collect_cve_triage_signals,
     collect_renovate_pr_signals,
+    cve_lever_condition_key,
+    cve_version_minor_branch,
+    cve_version_sort_key,
     evaluate_raw_statuses_strict,
     fetch_alertmanager_alerts,
     load_kube_watch_config,
@@ -2041,6 +2046,757 @@ class TestAlertmanagerClusterAuth(unittest.TestCase):
             ]
         )
         self.assertNotIn("bay", clear_res["config"]["alertmanager_clusters"])
+
+
+class TestCveLeverDedupeAndSuppression(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp_dir = Path(self._tmp.name)
+        self.kube_repo = self.tmp_dir / "kube-lvl47"
+        (self.kube_repo / "scripts").mkdir(parents=True)
+        (self.kube_repo / "scripts" / "cve-triage.py").write_text("# stub\n", encoding="utf-8")
+        self.db_path = self.tmp_dir / "state.db"
+        self.ledger = FactoryLedger(self.db_path)
+
+    def _cfg(self, **overrides) -> KubeWatchConfig:
+        base = dict(
+            enabled=True,
+            mode="propose",
+            kube_repo=str(self.kube_repo),
+            clusters=("bay",),
+            watch_alerts=False,
+            watch_renovate=False,
+            watch_cves=True,
+            use_jev=False,
+            use_flash=False,
+            sync_dolt=False,
+            max_beads_per_tick=10,
+            cve_closed_cooldown_s=DEFAULT_CVE_CLOSED_COOLDOWN_S,
+        )
+        base.update(overrides)
+        return KubeWatchConfig(**base)
+
+    def _cve_runner(self, levers: list[dict], *, waivers: list | None = None, pins: list | None = None):
+        def _run(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+            subcmd = argv[2]
+            if subcmd == "aggregate":
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"levers": levers}), "")
+            if subcmd == "waivers":
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"stale": waivers or []}), "")
+            if subcmd == "pins":
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"at_risk": pins or []}), "")
+            return subprocess.CompletedProcess(argv, 1, "", "unknown subcmd")
+
+        return _run
+
+    def test_version_minor_branch_and_sort_key(self) -> None:
+        self.assertEqual(cve_version_minor_branch("1.37.0-r32"), "1.37")
+        self.assertEqual(cve_version_minor_branch("1.37.0-r35"), "1.37")
+        self.assertEqual(cve_version_minor_branch("1.38.0-r12"), "1.38")
+        self.assertEqual(cve_version_minor_branch("3.5.9-r2"), "3.5")
+        self.assertEqual(cve_version_minor_branch("3.5.10-r0"), "3.5")
+        self.assertEqual(cve_version_minor_branch("v1.24.3"), "1.24")
+        self.assertEqual(cve_version_minor_branch("1:2.4.1-r0"), "1:2.4")
+        self.assertEqual(cve_version_minor_branch("rolling"), "rolling")
+
+        self.assertGreater(cve_version_sort_key("1.37.0-r35"), cve_version_sort_key("1.37.0-r32"))
+        self.assertGreater(cve_version_sort_key("1.37.0-r10"), cve_version_sort_key("1.37.0-r9"))
+        self.assertGreater(cve_version_sort_key("3.5.10-r0"), cve_version_sort_key("3.5.9-r2"))
+        self.assertGreater(cve_version_sort_key("1.1.1w-r0"), cve_version_sort_key("1.1.1t-r0"))
+        self.assertGreater(cve_version_sort_key("3.5.10"), cve_version_sort_key("3.5.10-rc1"))
+        self.assertGreater(cve_version_sort_key("3.5.10-r0"), cve_version_sort_key("3.5.10"))
+        self.assertGreater(cve_version_sort_key("1:2.4.1-r0"), cve_version_sort_key("9.9.9-r0"))
+
+        self.assertEqual(cve_lever_condition_key("SSL_Client", "1.37.0-r35"), "cve_lever:ssl_client:1.37")
+        self.assertEqual(cve_lever_condition_key("ssl_client", "1.37"), "cve_lever:ssl_client:1.37")
+
+    def test_collapse_cve_levers_same_branch_and_distinct_branches(self) -> None:
+        levers = [
+            {
+                "package": "ssl_client",
+                "fix_version": "1.37.0-r32",
+                "critical": 0,
+                "high": 2,
+                "images": [{"ref": "harbor.butakov.su/lvl47/web:1.0"}],
+                "cves": ["CVE-2026-0001"],
+            },
+            {
+                "package": "ssl_client",
+                "fix_version": "1.37.0-r32",
+                "critical": 0,
+                "high": 2,
+                "images": ["harbor.butakov.su/lvl47/web:1.0", "harbor.butakov.su/lvl47/api:1.0"],
+                "cve_ids": ["CVE-2026-0001", "CVE-2026-0002"],
+            },
+            {
+                "package": "ssl_client",
+                "fix_version": "1.37.0-r35",
+                "critical": 1,
+                "high": 1,
+                "images": ["harbor.butakov.su/lvl47/web:1.0", "harbor.butakov.su/lvl47/worker:2.0"],
+                "cves": ["CVE-2026-0003"],
+            },
+            {
+                "package": "ssl_client",
+                "fix_version": "1.38.0-r12",
+                "critical": 0,
+                "high": 1,
+                "images": ["harbor.butakov.su/lvl47/edge:3.0"],
+                "cves": ["CVE-2026-0004"],
+            },
+            {
+                "package": "busybox",
+                "fix_version": "1.37.0-r32",
+                "critical": 0,
+                "high": 1,
+                "images": ["harbor.butakov.su/lvl47/bb:1.0"],
+            },
+            {
+                "package": "busybox",
+                "fix_version": "1.37.0-r35",
+                "critical": 0,
+                "high": 3,
+                "images": ["harbor.butakov.su/lvl47/bb:1.0"],
+            },
+            {
+                "package": "libssl3",
+                "fix_version": "3.5.9-r2",
+                "critical": 1,
+                "high": 0,
+                "images": ["harbor.butakov.su/lvl47/tls:1.0"],
+            },
+            {
+                "package": "libssl3",
+                "fix_version": "3.5.10-r0",
+                "critical": 0,
+                "high": 2,
+                "images": ["harbor.butakov.su/lvl47/tls:1.0"],
+            },
+            {"package": "zero", "fix_version": "1.0.0", "critical": 0, "high": 0, "images": ["a:1"]},
+            {"package": "", "fix_version": "1.0.0", "critical": 1, "high": 0},
+        ]
+        collapsed = collapse_cve_levers(levers)
+        by_key = {(c["package"], c["minor_branch"]): c for c in collapsed}
+        self.assertEqual(
+            set(by_key.keys()),
+            {
+                ("ssl_client", "1.37"),
+                ("ssl_client", "1.38"),
+                ("busybox", "1.37"),
+                ("libssl3", "3.5"),
+            },
+        )
+        ssl137 = by_key[("ssl_client", "1.37")]
+        self.assertEqual(ssl137["fix_version"], "1.37.0-r35")
+        self.assertEqual(ssl137["superseded_fix_versions"], ["1.37.0-r32"])
+        self.assertEqual(ssl137["critical"], 1)
+        self.assertEqual(ssl137["high"], 3)
+        self.assertEqual(
+            ssl137["images"],
+            [
+                "harbor.butakov.su/lvl47/web:1.0",
+                "harbor.butakov.su/lvl47/api:1.0",
+                "harbor.butakov.su/lvl47/worker:2.0",
+            ],
+        )
+        self.assertEqual(ssl137["cves"], ["CVE-2026-0001", "CVE-2026-0002", "CVE-2026-0003"])
+        self.assertEqual(by_key[("ssl_client", "1.38")]["fix_version"], "1.38.0-r12")
+        self.assertEqual(by_key[("busybox", "1.37")]["fix_version"], "1.37.0-r35")
+        self.assertEqual(by_key[("busybox", "1.37")]["high"], 4)
+        self.assertEqual(by_key[("libssl3", "3.5")]["fix_version"], "3.5.10-r0")
+        self.assertEqual(by_key[("libssl3", "3.5")]["critical"], 1)
+        self.assertEqual(by_key[("libssl3", "3.5")]["high"], 2)
+
+    def test_collect_cve_signals_collapses_before_top_15_cap_and_formats_description(self) -> None:
+        levers = []
+        for idx in range(18):
+            levers.append(
+                {
+                    "package": "ssl_client",
+                    "fix_version": f"1.37.0-r{idx}",
+                    "critical": 0,
+                    "high": 1,
+                    "images": [f"harbor.butakov.su/lvl47/img{idx}:1.0"],
+                    "cves": [f"CVE-2026-10{idx:02d}"],
+                }
+            )
+        levers.append(
+            {
+                "package": "ssl_client",
+                "fix_version": "1.38.0-r12",
+                "critical": 1,
+                "high": 0,
+                "images": ["harbor.butakov.su/lvl47/edge:1.0"],
+                "cves": ["CVE-2026-2001"],
+            }
+        )
+        sigs, ok, errs = collect_cve_triage_signals(self._cfg(), cmd_runner=self._cve_runner(levers))
+        self.assertTrue(ok)
+        self.assertEqual(errs, [])
+        by_fp = {s.fingerprint: s for s in sigs}
+        self.assertEqual(set(by_fp.keys()), {"kube-cve-lever:ssl_client:1.37", "kube-cve-lever:ssl_client:1.38"})
+        s137 = by_fp["kube-cve-lever:ssl_client:1.37"]
+        self.assertIn("1.37.0-r17", s137.title)
+        self.assertIn("Superseded lower fixes", s137.summary)
+        self.assertEqual(s137.payload["lever"]["high"], 18)
+        self.assertEqual(len(s137.payload["lever"]["superseded_fix_versions"]), 17)
+        desc, _ = _format_bead_description(
+            s137,
+            triage_action="propose",
+            jev_meta=None,
+            flash_text="",
+            flash_model="",
+        )
+        self.assertIn("Affected images:", desc)
+        self.assertIn("CVEs:", desc)
+        self.assertIn("Superseded fix versions:", desc)
+
+    def test_config_cve_closed_cooldown_load_save_and_clamp(self) -> None:
+        cfg_path = self.tmp_dir / "kube-watch.json"
+        save_kube_watch_config(self._cfg(cve_closed_cooldown_s=3600.0), cfg_path)
+        loaded = load_kube_watch_config(cfg_path)
+        self.assertEqual(loaded.cve_closed_cooldown_s, 3600.0)
+
+        cfg_path.write_text(json.dumps({"cve_closed_cooldown_s": -5}), encoding="utf-8")
+        self.assertEqual(load_kube_watch_config(cfg_path).cve_closed_cooldown_s, 0.0)
+
+        cfg_path.write_text(json.dumps({"cve_closed_cooldown_s": 0}), encoding="utf-8")
+        self.assertEqual(load_kube_watch_config(cfg_path).cve_closed_cooldown_s, 0.0)
+
+    def test_list_closed_beads_command_and_filtering(self) -> None:
+        captured: dict = {}
+
+        def _fake_run(cmd, cwd, capture_output, text, timeout, check):
+            captured["cmd"] = list(cmd)
+            payload = [
+                {
+                    "id": "kube-cfq18",
+                    "title": "[cve-lever] Bump ssl_client -> 1.38.0-r12",
+                    "status": "closed",
+                    "description": "Fingerprint: `kube-cve-lever:ssl_client:1.38.0-r12`",
+                    "closed_at": "2026-12-23T14:10:04Z",
+                    "close_reason": "Consolidated into canonical bead",
+                },
+                {
+                    "id": "kube-open1",
+                    "title": "Still open",
+                    "status": "open",
+                },
+            ]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+        with mock.patch("lib.beads.subprocess.run", side_effect=_fake_run):
+            issues, err = list_closed_beads(self.kube_repo, closed_after="2026-12-16T14:10:04Z")
+
+        self.assertIsNone(err)
+        self.assertNotIn("--brief", captured["cmd"])
+        self.assertIn("--status", captured["cmd"])
+        self.assertIn("closed", captured["cmd"])
+        self.assertIn("--closed-after", captured["cmd"])
+        self.assertIn("2026-12-16T14:10:04Z", captured["cmd"])
+        self.assertEqual([i.id for i in issues], ["kube-cfq18"])
+        self.assertEqual(issues[0].closed_at, "2026-12-23T14:10:04Z")
+        self.assertEqual(issues[0].close_reason, "Consolidated into canonical bead")
+
+    def test_legacy_sqlite_item_and_open_bead_dedupe_collapsed_branch(self) -> None:
+        now = 1_766_500_000.0
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-cve-lever:ssl_client:1.37.0-r32",
+            source_type="cve_lever",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[cve-lever] Bump ssl_client -> 1.37.0-r32 (0C/2H across 1 imgs)",
+            severity="warning",
+            bead_id="kube-ssl32",
+            status="open",
+            now=now - 3600,
+        )
+        open_beads = [
+            BeadIssue(
+                id="kube-ssl32",
+                title="[cve-lever] Bump ssl_client -> 1.37.0-r32 (0C/2H across 1 imgs)",
+                status="open",
+            ),
+            BeadIssue(
+                id="kube-bb32",
+                title="[cve-lever] Bump busybox -> 1.37.0-r32 (0C/1H across 1 imgs)",
+                status="open",
+            ),
+        ]
+        levers = [
+            {
+                "package": "ssl_client",
+                "fix_version": "1.37.0-r35",
+                "critical": 0,
+                "high": 2,
+                "images": ["harbor.butakov.su/lvl47/app:1.0"],
+            },
+            {
+                "package": "busybox",
+                "fix_version": "1.37.0-r35",
+                "critical": 0,
+                "high": 2,
+                "images": ["harbor.butakov.su/lvl47/app:1.0"],
+            },
+        ]
+        created: list[str] = []
+        watcher = KubeWatcher(
+            self.ledger,
+            cve_cmd_runner=self._cve_runner(levers),
+            list_open_beads_fn=lambda _r: (open_beads, None),
+            list_closed_beads_fn=lambda _r, **_: ([], None),
+            create_bead_fn=lambda _r, title, **_: (created.append(title) or BeadIssue(id="bad", title=title, status="open")),
+            now_fn=lambda: now,
+        )
+        res = watcher.tick(cfg_override=self._cfg(), force=True)
+        self.assertEqual(created, [])
+        self.assertEqual(res["created"], [])
+        actions = {u["fingerprint"]: (u["action"], u["bead_id"]) for u in res["updated"]}
+        self.assertEqual(actions["kube-cve-lever:ssl_client:1.37"], ("condition_deduped", "kube-ssl32"))
+        self.assertEqual(actions["kube-cve-lever:busybox:1.37"], ("condition_deduped", "kube-bb32"))
+
+    def test_closed_bead_refile_suppression_dry_run_and_expiry(self) -> None:
+        closed_at_iso = "2026-12-23T14:10:04Z"
+        closed_epoch = 1798035004.0
+        now_22m = closed_epoch + 22 * 60.0
+        levers = [
+            {
+                "package": "ssl_client",
+                "fix_version": "1.38.0-r12",
+                "critical": 0,
+                "high": 2,
+                "images": ["harbor.butakov.su/lvl47/edge:1.0"],
+            }
+        ]
+        closed_beads = [
+            BeadIssue(
+                id="kube-cfq18",
+                title="[cve-lever] Bump ssl_client -> 1.38.0-r12 (0C/2H across 1 imgs)",
+                status="closed",
+                description="Fingerprint: `kube-cve-lever:ssl_client:1.38.0-r12`",
+                closed_at=closed_at_iso,
+                close_reason="Resolved",
+            )
+        ]
+        created: list[str] = []
+        notified: list[str] = []
+
+        def _create(_r, title, **_kw):
+            created.append(title)
+            return BeadIssue(id="kube-new1", title=title, status="open")
+
+        watcher = KubeWatcher(
+            self.ledger,
+            cve_cmd_runner=self._cve_runner(levers),
+            list_open_beads_fn=lambda _r: ([], None),
+            list_closed_beads_fn=lambda _r, **_: (closed_beads, None),
+            create_bead_fn=_create,
+            notify_human_fn=lambda title, _body: notified.append(title),
+            now_fn=lambda: now_22m,
+        )
+        cfg = self._cfg(cve_closed_cooldown_s=3600.0)
+
+        dry_res = watcher.tick(cfg_override=cfg, force=True, dry_run=True)
+        self.assertEqual(dry_res["created"], [])
+        self.assertEqual(dry_res["updated"][0]["action"], "closed_bead_suppressed")
+        self.assertIsNone(self.ledger.get_kube_watch_item("kube-cve-lever:ssl_client:1.38"))
+
+        live_res = watcher.tick(cfg_override=cfg, force=True)
+        self.assertEqual(created, [])
+        self.assertEqual(notified, [])
+        self.assertEqual(live_res["updated"][0]["action"], "closed_bead_suppressed")
+        self.assertEqual(live_res["updated"][0]["bead_id"], "kube-cfq18")
+        stored = self.ledger.get_kube_watch_item("kube-cve-lever:ssl_client:1.38")
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored.status, "suppressed")
+        self.assertEqual(stored.meta["closed_bead_id"], "kube-cfq18")
+
+        after_cooldown = closed_epoch + 3601.0
+        watcher_later = KubeWatcher(
+            self.ledger,
+            cve_cmd_runner=self._cve_runner(levers),
+            list_open_beads_fn=lambda _r: ([], None),
+            list_closed_beads_fn=lambda _r, **_: (closed_beads, None),
+            create_bead_fn=_create,
+            notify_human_fn=lambda title, _body: notified.append(title),
+            now_fn=lambda: after_cooldown,
+        )
+        later_res = watcher_later.tick(cfg_override=cfg, force=True)
+        self.assertEqual(len(later_res["created"]), 1)
+        self.assertEqual(created[0], later_res["created"][0]["title"])
+
+    def test_closed_prior_sqlite_bead_suppression_and_duplicate_link(self) -> None:
+        now = 1_766_500_000.0
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-cve-lever:ssl_client:1.38.0-r12",
+            source_type="cve_lever",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[cve-lever] Bump ssl_client -> 1.38.0-r12",
+            severity="warning",
+            bead_id="kube-cfq18",
+            status="open",
+            now=now - 600,
+        )
+        levers = [
+            {
+                "package": "ssl_client",
+                "fix_version": "1.38.0-r12",
+                "critical": 0,
+                "high": 2,
+                "images": ["harbor.butakov.su/lvl47/edge:1.0"],
+            }
+        ]
+        watcher = KubeWatcher(
+            self.ledger,
+            cve_cmd_runner=self._cve_runner(levers),
+            list_open_beads_fn=lambda _r: ([], None),
+            list_closed_beads_fn=lambda _r, **_: ([], None),
+            get_bead_detail_fn=lambda _r, _id: (None, "not found"),
+            create_bead_fn=lambda _r, title, **_: (_ for _ in ()).throw(AssertionError(f"unexpected create {title}")),
+            now_fn=lambda: now,
+        )
+        res = watcher.tick(cfg_override=self._cfg(), force=True)
+        self.assertEqual(res["updated"][0]["action"], "closed_bead_suppressed")
+        self.assertEqual(res["updated"][0]["bead_id"], "kube-cfq18")
+
+        db2 = self.tmp_dir / "state_dup.db"
+        ledger2 = FactoryLedger(db2)
+        closed_dup = BeadIssue(
+            id="kube-cfq18",
+            title="[cve-lever] Bump ssl_client -> 1.38.0-r12",
+            status="closed",
+            description="Fingerprint: `kube-cve-lever:ssl_client:1.38.0-r12`",
+            closed_at="2026-12-23T14:10:04Z",
+            close_reason="duplicate_of:kube-aeeek",
+        )
+        open_canon = BeadIssue(
+            id="kube-aeeek",
+            title="[cve-lever] Consolidated base images",
+            status="open",
+            description="Images: other:1.0",
+        )
+        watcher_dup = KubeWatcher(
+            ledger2,
+            cve_cmd_runner=self._cve_runner(levers),
+            list_open_beads_fn=lambda _r: ([open_canon], None),
+            list_closed_beads_fn=lambda _r, **_: ([closed_dup], None),
+            create_bead_fn=lambda _r, title, **_: (_ for _ in ()).throw(AssertionError(f"unexpected create {title}")),
+            now_fn=lambda: 1798035004.0 + 1200.0,
+        )
+        dup_res = watcher_dup.tick(cfg_override=self._cfg(), force=True)
+        self.assertEqual(dup_res["updated"][0]["action"], "closed_duplicate_linked")
+        self.assertEqual(dup_res["updated"][0]["bead_id"], "kube-aeeek")
+
+    def test_non_lever_pin_risk_not_suppressed_by_cve_cooldown(self) -> None:
+        now = 1_766_500_000.0
+        pins = [{"ref": "harbor.butakov.su/lvl47/db:16.1"}]
+        closed = [
+            BeadIssue(
+                id="kube-pin-old",
+                title="[harbor-pin] Deployed tag at retention/missing risk: harbor.butakov.su/lvl47/db:16.1",
+                status="closed",
+                description="Fingerprint: `kube-cve-pin-risk:harbor.butakov.su/lvl47/db:16.1`",
+                closed_at="2026-12-23T14:10:04Z",
+            )
+        ]
+        created: list[str] = []
+        watcher = KubeWatcher(
+            self.ledger,
+            cve_cmd_runner=self._cve_runner([], pins=pins),
+            list_open_beads_fn=lambda _r: ([], None),
+            list_closed_beads_fn=lambda _r, **_: (closed, None),
+            create_bead_fn=lambda _r, title, **_: (created.append(title) or BeadIssue(id="kube-pin2", title=title, status="open")),
+            now_fn=lambda: now,
+        )
+        res = watcher.tick(cfg_override=self._cfg(), force=True)
+        self.assertEqual(len(res["created"]), 1)
+        self.assertIn("harbor-pin", created[0])
+
+    def test_triaged_stale_suppression_with_legacy_condition_key(self) -> None:
+        now = 1_766_500_000.0
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-cve-lever:ssl_client:1.38.0-r12",
+            source_type="cve_lever",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[cve-lever] Bump ssl_client -> 1.38.0-r12",
+            severity="warning",
+            bead_id="kube-cfq18",
+            status="resolved",
+            now=now - 3600,
+        )
+        self.ledger.upsert_proactive_triage(
+            dedupe_key="kube-lvl47:kube-cfq18",
+            issue_id="kube-cfq18",
+            repo="kube-lvl47",
+            verdict="stale",
+            reason="already_consolidated",
+            evidence="handled elsewhere",
+            now=now - 1800,
+        )
+        levers = [
+            {
+                "package": "ssl_client",
+                "fix_version": "1.38.0-r12",
+                "critical": 0,
+                "high": 2,
+                "images": ["harbor.butakov.su/lvl47/edge:1.0"],
+            }
+        ]
+        watcher = KubeWatcher(
+            self.ledger,
+            cve_cmd_runner=self._cve_runner(levers),
+            list_open_beads_fn=lambda _r: ([], None),
+            list_closed_beads_fn=lambda _r, **_: ([], None),
+            create_bead_fn=lambda _r, title, **_: (_ for _ in ()).throw(AssertionError(f"unexpected create {title}")),
+            now_fn=lambda: now,
+        )
+        cfg = self._cfg(cve_closed_cooldown_s=3600.0)
+        res = watcher.tick(cfg_override=cfg, force=True)
+        self.assertEqual(res["updated"][0]["action"], "triage_stale_suppressed")
+
+        watcher_expired = KubeWatcher(
+            self.ledger,
+            cve_cmd_runner=self._cve_runner(levers),
+            list_open_beads_fn=lambda _r: ([], None),
+            list_closed_beads_fn=lambda _r, **_: ([], None),
+            create_bead_fn=lambda _r, title, **_: BeadIssue(id="kube-new", title=title, status="open"),
+            now_fn=lambda: now + 3600.0,
+        )
+        res_exp = watcher_expired.tick(cfg_override=cfg, force=True)
+        self.assertEqual(len(res_exp["created"]), 1)
+
+    def test_fail_closed_when_list_open_beads_errors(self) -> None:
+        now = 1_766_500_000.0
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-cve-lever:ssl_client:1.38",
+            source_type="cve_lever",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[cve-lever] Bump ssl_client -> 1.38.0-r12",
+            severity="warning",
+            bead_id="kube-cfq18",
+            status="open",
+            now=now - 600,
+        )
+        levers = [
+            {
+                "package": "ssl_client",
+                "fix_version": "1.38.0-r12",
+                "critical": 0,
+                "high": 2,
+                "images": ["harbor.butakov.su/lvl47/edge:1.0"],
+            }
+        ]
+        closed_called = []
+        watcher = KubeWatcher(
+            self.ledger,
+            cve_cmd_runner=self._cve_runner(levers),
+            list_open_beads_fn=lambda _r: ([], "dolt lock timeout"),
+            list_closed_beads_fn=lambda _r, **_: (closed_called.append(True) or ([], None)),
+            create_bead_fn=lambda _r, title, **_: (_ for _ in ()).throw(AssertionError(f"unexpected create {title}")),
+            now_fn=lambda: now,
+        )
+        res = watcher.tick(cfg_override=self._cfg(), force=True)
+        self.assertEqual(res["updated"][0]["action"], "skipped_bead_list_error")
+        self.assertEqual(closed_called, [])
+        self.assertEqual(self.ledger.get_kube_watch_item("kube-cve-lever:ssl_client:1.38").status, "open")
+
+    def test_canonical_image_coverage_multi_bead_hydration_and_edges(self) -> None:
+        now = 1_766_500_000.0
+        open_beads = [
+            BeadIssue(id="kube-aeeek", title="[cve-lever] Rebuild web & api base images", status="open", description=""),
+            BeadIssue(id="kube-514zo", title="[cve-lever] Rebuild worker base image", status="open", description=""),
+            BeadIssue(
+                id="kube-vdcwh",
+                title="[cve-lever] Rebuild edge image",
+                status="open",
+                description="Affected images: `lvl47/edge:3.0`\n- `harbor.butakov.su/lvl47/old:0.1` (0C/0H, already clean)",
+            ),
+            BeadIssue(
+                id="kube-other",
+                title="Docs note for Harbor retention",
+                status="open",
+                description="Affected images: `harbor.butakov.su/lvl47/uncovered:1.0`",
+            ),
+        ]
+        details = {
+            "kube-aeeek": BeadDetail(
+                id="kube-aeeek",
+                title="[cve-lever] Rebuild web & api base images",
+                status="open",
+                description="Affected images: `harbor.butakov.su/lvl47/web:1.0`, `harbor.butakov.su/lvl47/api:2.0`",
+            ),
+            "kube-514zo": BeadDetail(
+                id="kube-514zo",
+                title="[cve-lever] Rebuild worker base image",
+                status="open",
+                description="- `harbor.butakov.su/lvl47/worker:4.0@sha256:abcdef012345`\n- `harbor.butakov.su/lvl47/clean:1.0` (already clean)",
+            ),
+        }
+        detail_calls: list[str] = []
+
+        def _get_detail(_r, bid):
+            detail_calls.append(bid)
+            return details.get(bid), None
+
+        covered_levers = [
+            {
+                "package": "ssl_client",
+                "fix_version": "1.37.0-r35",
+                "critical": 0,
+                "high": 3,
+                "images": [
+                    "harbor.butakov.su/lvl47/web:1.0",
+                    "lvl47/api:2.0",
+                    "harbor.butakov.su/lvl47/worker:4.0",
+                    "harbor.butakov.su/lvl47/edge:3.0",
+                ],
+            }
+        ]
+        created: list[str] = []
+
+        def _create(_r, title, **_kw):
+            created.append(title)
+            return BeadIssue(id=f"kube-new-{len(created)}", title=title, status="open")
+
+        watcher = KubeWatcher(
+            self.ledger,
+            cve_cmd_runner=self._cve_runner(covered_levers),
+            list_open_beads_fn=lambda _r: (open_beads, None),
+            get_bead_detail_fn=_get_detail,
+            list_closed_beads_fn=lambda _r, **_: ([], None),
+            create_bead_fn=_create,
+            now_fn=lambda: now,
+        )
+        res = watcher.tick(cfg_override=self._cfg(), force=True)
+        self.assertEqual(created, [])
+        self.assertEqual(res["updated"][0]["action"], "canonical_image_covered")
+        self.assertEqual(set(res["updated"][0]["covering_bead_ids"]), {"kube-aeeek", "kube-514zo", "kube-vdcwh"})
+        self.assertEqual(set(detail_calls), {"kube-aeeek", "kube-514zo"})
+
+        watcher_new_img = KubeWatcher(
+            self.ledger,
+            cve_cmd_runner=self._cve_runner(
+                [
+                    {
+                        "package": "ssl_client",
+                        "fix_version": "1.37.0-r35",
+                        "critical": 0,
+                        "high": 4,
+                        "images": [
+                            "harbor.butakov.su/lvl47/web:1.0",
+                            "harbor.butakov.su/lvl47/uncovered:1.0",
+                        ],
+                    }
+                ]
+            ),
+            list_open_beads_fn=lambda _r: (open_beads, None),
+            get_bead_detail_fn=_get_detail,
+            list_closed_beads_fn=lambda _r, **_: ([], None),
+            create_bead_fn=_create,
+            now_fn=lambda: now + 60,
+        )
+        res_new = watcher_new_img.tick(cfg_override=self._cfg(), force=True)
+        self.assertEqual(len(res_new["created"]), 1)
+
+        db_edges = self.tmp_dir / "state_edges.db"
+        ledger_edges = FactoryLedger(db_edges)
+        edge_created: list[str] = []
+
+        def _create_edge(_r, title, **_kw):
+            edge_created.append(title)
+            return BeadIssue(id=f"kube-e-{len(edge_created)}", title=title, status="open")
+
+        edge_levers = [
+            {
+                "package": "busybox",
+                "fix_version": "1.37.0-r35",
+                "critical": 0,
+                "high": 1,
+                "images": [],
+            },
+            {
+                "package": "libssl3",
+                "fix_version": "3.5.10-r0",
+                "critical": 0,
+                "high": 1,
+                "images": ["harbor.butakov.su/lvl47/clean:1.0"],
+            },
+            {
+                "package": "zlib",
+                "fix_version": "1.3.1-r2",
+                "critical": 0,
+                "high": 1,
+                "images": ["harbor.butakov.su/lvl47/web:2.0"],
+            },
+        ]
+        watcher_edges = KubeWatcher(
+            ledger_edges,
+            cve_cmd_runner=self._cve_runner(edge_levers),
+            list_open_beads_fn=lambda _r: (open_beads, None),
+            get_bead_detail_fn=_get_detail,
+            list_closed_beads_fn=lambda _r, **_: ([], None),
+            create_bead_fn=_create_edge,
+            now_fn=lambda: now,
+        )
+        res_edges = watcher_edges.tick(cfg_override=self._cfg(), force=True)
+        self.assertEqual(len(res_edges["created"]), 3)
+
+    def test_canonical_coverage_reevaluates_when_covering_bead_closes(self) -> None:
+        now = 1_766_500_000.0
+        levers = [
+            {
+                "package": "ssl_client",
+                "fix_version": "1.37.0-r35",
+                "critical": 0,
+                "high": 2,
+                "images": ["harbor.butakov.su/lvl47/web:1.0"],
+            }
+        ]
+        canon = BeadIssue(
+            id="kube-aeeek",
+            title="[cve-lever] Rebuild web image",
+            status="open",
+            description="Affected images: `harbor.butakov.su/lvl47/web:1.0`",
+        )
+        created: list[str] = []
+        watcher_open = KubeWatcher(
+            self.ledger,
+            cve_cmd_runner=self._cve_runner(levers),
+            list_open_beads_fn=lambda _r: ([canon], None),
+            list_closed_beads_fn=lambda _r, **_: ([], None),
+            create_bead_fn=lambda _r, title, **_: (created.append(title) or BeadIssue(id="kube-new", title=title, status="open")),
+            now_fn=lambda: now,
+        )
+        res1 = watcher_open.tick(cfg_override=self._cfg(), force=True)
+        self.assertEqual(res1["updated"][0]["action"], "canonical_image_covered")
+        self.assertEqual(created, [])
+
+        closed_canon = BeadIssue(
+            id="kube-aeeek",
+            title="[cve-lever] Rebuild web image",
+            status="closed",
+            description="Affected images: `harbor.butakov.su/lvl47/web:1.0`",
+            closed_at="2026-12-23T14:10:04Z",
+        )
+        watcher_closed = KubeWatcher(
+            self.ledger,
+            cve_cmd_runner=self._cve_runner(levers),
+            list_open_beads_fn=lambda _r: ([], None),
+            list_closed_beads_fn=lambda _r, **_: ([closed_canon], None),
+            create_bead_fn=lambda _r, title, **_: (created.append(title) or BeadIssue(id="kube-new", title=title, status="open")),
+            now_fn=lambda: now + 60,
+        )
+        res2 = watcher_closed.tick(cfg_override=self._cfg(), force=True)
+        self.assertEqual(len(res2["created"]), 1)
+        self.assertEqual(len(created), 1)
 
 
 if __name__ == "__main__":

@@ -26,8 +26,10 @@ from .beads import (
     close_bead,
     create_bead,
     get_bead_detail,
+    list_closed_beads,
     list_open_beads,
     normalize_issue_title_key,
+    parse_iso_timestamp,
     select_semantic_dedupe_candidates,
 )
 from .forgejo_pr import (
@@ -47,6 +49,7 @@ VALID_KUBE_WATCH_MODES: frozenset[str] = frozenset({"propose", "propose_and_reno
 DEFAULT_ALERT_POLL_S = 300.0
 DEFAULT_RENOVATE_POLL_S = 600.0
 DEFAULT_CVE_POLL_S = 21600.0
+DEFAULT_CVE_CLOSED_COOLDOWN_S = 7 * 86400.0
 DEFAULT_KUBECTL_TIMEOUT = "10s"
 DEFAULT_ALERTMANAGER_NAMESPACE = "monitoring"
 DEFAULT_ALERTMANAGER_SERVICE = "http:kube-prometheus-stack-alertmanager:9093"
@@ -193,6 +196,7 @@ class KubeWatchConfig:
     alert_poll_interval_s: float = DEFAULT_ALERT_POLL_S
     renovate_poll_interval_s: float = DEFAULT_RENOVATE_POLL_S
     cve_poll_interval_s: float = DEFAULT_CVE_POLL_S
+    cve_closed_cooldown_s: float = DEFAULT_CVE_CLOSED_COOLDOWN_S
     watch_alerts: bool = True
     watch_renovate: bool = True
     watch_cves: bool = True
@@ -222,6 +226,7 @@ class KubeWatchConfig:
             "alert_poll_interval_s": self.alert_poll_interval_s,
             "renovate_poll_interval_s": self.renovate_poll_interval_s,
             "cve_poll_interval_s": self.cve_poll_interval_s,
+            "cve_closed_cooldown_s": self.cve_closed_cooldown_s,
             "watch_alerts": self.watch_alerts,
             "watch_renovate": self.watch_renovate,
             "watch_cves": self.watch_cves,
@@ -426,6 +431,7 @@ def load_kube_watch_config(
         alert_poll_interval_s=_flt("alert_poll_interval_s", DEFAULT_ALERT_POLL_S, 30.0),
         renovate_poll_interval_s=_flt("renovate_poll_interval_s", DEFAULT_RENOVATE_POLL_S, 60.0),
         cve_poll_interval_s=_flt("cve_poll_interval_s", DEFAULT_CVE_POLL_S, 300.0),
+        cve_closed_cooldown_s=_flt("cve_closed_cooldown_s", DEFAULT_CVE_CLOSED_COOLDOWN_S, 0.0),
         watch_alerts=bool(data.get("watch_alerts", True)),
         watch_renovate=bool(data.get("watch_renovate", True)),
         watch_cves=bool(data.get("watch_cves", True)),
@@ -579,8 +585,371 @@ def canonical_alert_condition_key(
     return ""
 
 
+_CVE_MINOR_BRANCH_RE = re.compile(r"^(?:(\d+):)?[vV]?(\d+)\.(\d+)(?:$|[.\-+~_a-zA-Z])")
+_CVE_EPOCH_RE = re.compile(r"^(\d+):(.*)$")
+_CVE_PRERELEASE_SUFFIX_RE = re.compile(r"^(?:alpha|beta|rc|pre|dev)(?:$|[.\-+~_0-9])", re.IGNORECASE)
+_CVE_ALNUM_TOKEN_RE = re.compile(r"\d+|[a-zA-Z]+")
+_CVE_DIGEST_SUFFIX_RE = re.compile(r"@[a-z0-9]+:[0-9a-fA-F]+$")
+_CLEAN_IMAGE_LINE_RE = re.compile(r"(?:\b0\s*c\s*/\s*0\s*h\b|\balready\s+clean\b)", re.IGNORECASE)
+_IMAGES_HEADER_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:affected\s+)?images?\s*:\s*(.*)$", re.IGNORECASE)
+_PATH_IMAGE_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9:/._-])"
+    r"(?:[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]+)?/)*"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*:"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*(?:@sha256:[0-9a-fA-F]+)?"
+)
+_BACKTICK_IMAGE_REF_RE = re.compile(
+    r"`([A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*(?:@sha256:[0-9a-fA-F]+)?)`"
+)
+_CVE_LEVER_FP_RE = re.compile(r"\bkube-cve-lever:([A-Za-z0-9._+-]+):([^\s`'\"),;]+)", re.IGNORECASE)
+_CVE_LEVER_TITLE_RE = re.compile(
+    r"\[cve-lever\]\s+Bump\s+([A-Za-z0-9._+-]+)\s*(?:->|→)\s*([^\s(`'\"),;]+)",
+    re.IGNORECASE,
+)
+_NON_IMAGE_REF_PREFIXES: tuple[str, ...] = (
+    "kube-cve-lever:",
+    "kube-cve-",
+    "kube-alert:",
+    "renovate:",
+    "cve_lever:",
+    "cve-lever:",
+    "duplicate_of:",
+    "sha256:",
+    "http:",
+    "https:",
+    "ftp:",
+    "source:",
+    "fingerprint:",
+    "cluster:",
+    "triage:",
+)
+
+
+def cve_version_minor_branch(version: str) -> str:
+    raw = str(version or "").strip()
+    if not raw:
+        return ""
+    m = _CVE_MINOR_BRANCH_RE.match(raw)
+    if m:
+        epoch, major, minor = m.group(1), m.group(2), m.group(3)
+        return f"{epoch}:{major}.{minor}" if epoch is not None else f"{major}.{minor}"
+    return raw.lower()
+
+
+def _tokenize_version_part(text: str) -> tuple[tuple[int, int, str], ...]:
+    tokens: list[tuple[int, int, str]] = []
+    for tok in _CVE_ALNUM_TOKEN_RE.findall(text):
+        if tok.isdigit():
+            tokens.append((1, int(tok), ""))
+        else:
+            tokens.append((0, 0, tok.lower()))
+    return tuple(tokens)
+
+
+def cve_version_sort_key(
+    version: str,
+) -> tuple[
+    int,
+    tuple[tuple[tuple[int, int, str], ...], ...],
+    int,
+    tuple[tuple[int, int, str], ...],
+    str,
+]:
+    raw = str(version or "").strip()
+    epoch = 0
+    rest = raw
+    m_epoch = _CVE_EPOCH_RE.match(rest)
+    if m_epoch:
+        epoch = int(m_epoch.group(1))
+        rest = m_epoch.group(2)
+    if len(rest) >= 2 and rest[0] in ("v", "V") and rest[1].isdigit():
+        rest = rest[1:]
+
+    delim_pos = -1
+    delim = ""
+    for idx, ch in enumerate(rest):
+        if ch in ("-", "~", "+"):
+            delim_pos = idx
+            delim = ch
+            break
+    if delim_pos >= 0:
+        upstream = rest[:delim_pos]
+        suffix = rest[delim_pos + 1 :]
+    else:
+        upstream = rest
+        suffix = ""
+
+    upstream_segments = tuple(
+        _tokenize_version_part(seg) for seg in upstream.split(".") if seg
+    )
+    if not delim:
+        suffix_rank = 1
+    elif delim == "~":
+        suffix_rank = 0
+    elif delim == "-" and _CVE_PRERELEASE_SUFFIX_RE.match(suffix):
+        suffix_rank = 0
+    else:
+        suffix_rank = 2
+    suffix_tokens = _tokenize_version_part(suffix)
+    return (epoch, upstream_segments, suffix_rank, suffix_tokens, raw)
+
+
+def _normalize_cve_image_ref(raw: Any) -> str:
+    if isinstance(raw, Mapping):
+        val = raw.get("ref") or raw.get("image") or raw.get("name") or ""
+    else:
+        val = raw
+    text = str(val or "").strip()
+    text = text.strip("`'\"()[]{},;")
+    text = text.strip()
+    if not text:
+        return ""
+    text = _CVE_DIGEST_SUFFIX_RE.sub("", text)
+    return text.lower()
+
+
+def _cve_image_match_variants(raw: Any) -> set[str]:
+    norm = _normalize_cve_image_ref(raw)
+    if not norm:
+        return set()
+    variants = {norm}
+    if "/" in norm:
+        first, rest = norm.split("/", 1)
+        if rest and ("." in first or ":" in first):
+            variants.add(rest)
+    return variants
+
+
+def _is_probable_image_token(token: str, *, allow_simple_tag: bool) -> bool:
+    norm = _normalize_cve_image_ref(token)
+    if not norm:
+        return False
+    if "://" in norm:
+        return False
+    if any(norm.startswith(prefix) for prefix in _NON_IMAGE_REF_PREFIXES):
+        return False
+    if norm.endswith(":") or norm.endswith("/"):
+        return False
+    if re.search(r"\d{4}-\d{2}-\d{2}t\d{2}:", norm):
+        return False
+    if "/" in norm:
+        return ":" in norm or allow_simple_tag
+    if not allow_simple_tag or ":" not in norm:
+        return False
+    name_part, _, tag_part = norm.partition(":")
+    if not name_part or not tag_part:
+        return False
+    if name_part.isdigit():
+        return False
+    if re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2}z?)?", norm):
+        return False
+    return True
+
+
+def _extract_bead_tracked_images(text: str) -> set[str]:
+    variants: set[str] = set()
+    for line in (text or "").splitlines():
+        if _CLEAN_IMAGE_LINE_RE.search(line):
+            continue
+        m_hdr = _IMAGES_HEADER_RE.match(line)
+        if m_hdr:
+            tail = m_hdr.group(1)
+            for raw_tok in re.split(r"[\s,;]+", tail):
+                cleaned = raw_tok.strip("`'\"()[]{},;")
+                if not cleaned:
+                    continue
+                if _is_probable_image_token(cleaned, allow_simple_tag=True):
+                    variants.update(_cve_image_match_variants(cleaned))
+        for m_path in _PATH_IMAGE_REF_RE.finditer(line):
+            start = m_path.start()
+            if start >= 3 and line[start - 3 : start] == "://":
+                continue
+            cand = m_path.group(0)
+            if _is_probable_image_token(cand, allow_simple_tag=False):
+                variants.update(_cve_image_match_variants(cand))
+        for m_bt in _BACKTICK_IMAGE_REF_RE.finditer(line):
+            cand = m_bt.group(1)
+            if _is_probable_image_token(cand, allow_simple_tag=True):
+                variants.update(_cve_image_match_variants(cand))
+    return variants
+
+
+def _is_canonical_cve_lever_bead(issue: BeadIssue, detail: BeadDetail | None = None) -> bool:
+    if "[cve-lever]" in (issue.title or "").lower():
+        return True
+    if detail is not None:
+        if any(str(lbl).strip().lower() == "cve-lever" for lbl in (detail.labels or ())):
+            return True
+        desc_low = (detail.description or "").lower()
+    else:
+        desc_low = (issue.description or "").lower()
+    return "kube-cve-lever:" in desc_low or "source: cve_lever" in desc_low
+
+
+def cve_lever_condition_key(pkg: str, version_or_branch: str) -> str:
+    clean_pkg = str(pkg or "").strip().lower()
+    branch = cve_version_minor_branch(version_or_branch)
+    if not clean_pkg or not branch:
+        return ""
+    return f"cve_lever:{clean_pkg}:{branch}"
+
+
+def _extract_cve_lever_condition_keys(title: str, description: str) -> set[str]:
+    text = f"{title or ''}\n{description or ''}"
+    keys: set[str] = set()
+    for m in _CVE_LEVER_FP_RE.finditer(text):
+        ck = cve_lever_condition_key(m.group(1), m.group(2))
+        if ck:
+            keys.add(ck)
+    for m in _CVE_LEVER_TITLE_RE.finditer(text):
+        ck = cve_lever_condition_key(m.group(1), m.group(2))
+        if ck:
+            keys.add(ck)
+    return keys
+
+
+def _extract_lever_cves(lever: Mapping[str, Any]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for key in ("cves", "cve_ids"):
+        raw = lever.get(key)
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if isinstance(item, Mapping):
+                cid = str(item.get("id") or item.get("cve") or "").strip()
+            else:
+                cid = str(item or "").strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                out.append(cid)
+    return out
+
+
+def _extract_lever_images(lever: Mapping[str, Any]) -> list[str]:
+    raw = lever.get("images")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        norm = _normalize_cve_image_ref(item)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def collapse_cve_levers(levers: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    exact_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    for lever in levers:
+        if not isinstance(lever, Mapping):
+            continue
+        pkg = str(lever.get("package") or lever.get("pkg") or "").strip()
+        fix_ver = str(lever.get("fix_version") or lever.get("fixed_version") or "").strip()
+        if not pkg or not fix_ver:
+            continue
+        crit = int(lever.get("critical") or 0)
+        high = int(lever.get("high") or 0)
+        if crit + high <= 0:
+            continue
+        pkg_key = pkg.lower()
+        exact_key = (pkg_key, fix_ver)
+        imgs = _extract_lever_images(lever)
+        cves = _extract_lever_cves(lever)
+        bucket = exact_buckets.get(exact_key)
+        if bucket is None:
+            exact_buckets[exact_key] = {
+                "package": pkg,
+                "pkg_key": pkg_key,
+                "fix_version": fix_ver,
+                "critical": crit,
+                "high": high,
+                "images": list(imgs),
+                "image_set": set(imgs),
+                "cves": set(cves),
+            }
+        else:
+            bucket["critical"] = max(bucket["critical"], crit)
+            bucket["high"] = max(bucket["high"], high)
+            for img in imgs:
+                if img not in bucket["image_set"]:
+                    bucket["image_set"].add(img)
+                    bucket["images"].append(img)
+            bucket["cves"].update(cves)
+
+    branch_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for bucket in exact_buckets.values():
+        branch = cve_version_minor_branch(bucket["fix_version"])
+        group_key = (bucket["pkg_key"], branch)
+        branch_groups.setdefault(group_key, []).append(bucket)
+
+    collapsed: list[dict[str, Any]] = []
+    for (pkg_key, branch), group in branch_groups.items():
+        ordered = sorted(group, key=lambda b: cve_version_sort_key(b["fix_version"]))
+        winner = ordered[-1]
+        superseded = [b["fix_version"] for b in ordered[:-1]]
+        total_crit = sum(b["critical"] for b in ordered)
+        total_high = sum(b["high"] for b in ordered)
+        merged_images: list[str] = []
+        seen_imgs: set[str] = set()
+        merged_cves: set[str] = set()
+        for b in ordered:
+            for img in b["images"]:
+                if img not in seen_imgs:
+                    seen_imgs.add(img)
+                    merged_images.append(img)
+            merged_cves.update(b["cves"])
+        collapsed.append(
+            {
+                "package": winner["package"],
+                "fix_version": winner["fix_version"],
+                "minor_branch": branch,
+                "superseded_fix_versions": superseded,
+                "critical": total_crit,
+                "high": total_high,
+                "images": merged_images,
+                "cves": sorted(merged_cves),
+            }
+        )
+
+    collapsed.sort(
+        key=lambda item: (
+            -item["critical"],
+            -item["high"],
+            -len(item["images"]),
+            item["package"].lower(),
+            item["minor_branch"],
+        )
+    )
+    return collapsed
+
+
+def _signal_cve_images(signal: WatchSignal) -> list[str]:
+    payload = signal.payload if isinstance(signal.payload, Mapping) else {}
+    lever = payload.get("lever") if isinstance(payload.get("lever"), Mapping) else {}
+    return _extract_lever_images(lever)
+
+
 def _signal_condition_key(signal: WatchSignal) -> str:
     payload = signal.payload if isinstance(signal.payload, Mapping) else {}
+    if signal.source_type == "cve_lever":
+        kind = str(payload.get("kind") or "")
+        if kind == "aggregate_lever" or signal.fingerprint.startswith("kube-cve-lever:"):
+            lever = payload.get("lever") if isinstance(payload.get("lever"), Mapping) else {}
+            pkg = str(lever.get("package") or lever.get("pkg") or "").strip()
+            ver = str(
+                lever.get("minor_branch")
+                or lever.get("fix_version")
+                or lever.get("fixed_version")
+                or ""
+            ).strip()
+            if (not pkg or not ver) and signal.fingerprint.startswith("kube-cve-lever:"):
+                parts = signal.fingerprint.split(":", 2)
+                if len(parts) == 3:
+                    pkg = pkg or parts[1]
+                    ver = ver or parts[2]
+            return cve_lever_condition_key(pkg, ver)
     return canonical_alert_condition_key(
         cluster=signal.cluster or str(payload.get("cluster") or ""),
         alertname=str(payload.get("alertname") or ""),
@@ -888,21 +1257,21 @@ def collect_cve_triage_signals(
     else:
         levers = []
 
-    for lever in levers[:15]:
-        if not isinstance(lever, Mapping):
-            continue
-        pkg = str(lever.get("package") or lever.get("pkg") or "").strip()
-        fix_ver = str(lever.get("fix_version") or lever.get("fixed_version") or "").strip()
-        if not pkg or not fix_ver:
-            continue
-        crit = int(lever.get("critical") or 0)
-        high = int(lever.get("high") or 0)
-        images = lever.get("images") if isinstance(lever.get("images"), list) else []
-        if crit + high <= 0:
-            continue
-        fp = f"kube-cve-lever:{pkg}:{fix_ver}"
+    collapsed_levers = collapse_cve_levers(levers)
+    for lever in collapsed_levers[:15]:
+        pkg = lever["package"]
+        fix_ver = lever["fix_version"]
+        minor_branch = lever["minor_branch"]
+        superseded = lever["superseded_fix_versions"]
+        crit = lever["critical"]
+        high = lever["high"]
+        images = lever["images"]
+        fp = f"kube-cve-lever:{pkg}:{minor_branch}"
         sev = "critical" if crit > 0 else "warning"
         prio = 1 if crit > 0 else 2
+        summary = f"Fixable vulnerability lever: {pkg} -> {fix_ver} (Critical={crit}, High={high}, images={len(images)})."
+        if superseded:
+            summary += f" Superseded lower fixes in branch {minor_branch}: {', '.join(superseded)}."
         signals.append(
             WatchSignal(
                 fingerprint=fp,
@@ -911,7 +1280,7 @@ def collect_cve_triage_signals(
                 repo_name=kube_name,
                 repo_root=kube_root,
                 title=f"[cve-lever] Bump {pkg} -> {fix_ver} ({crit}C/{high}H across {len(images) or '?'} imgs)"[:140],
-                summary=f"Fixable vulnerability lever: {pkg} -> {fix_ver} (Critical={crit}, High={high}, images={len(images)}).",
+                summary=summary,
                 severity=sev,
                 priority=prio,
                 policy_allowlisted=False,
@@ -1401,6 +1770,20 @@ def _format_bead_description(
             "when all required checks pass on the exact head SHA, and verify post-merge CI + Flux rollout."
         )
     elif signal.source_type == "cve_lever":
+        if signal.payload.get("kind") == "aggregate_lever":
+            lever = signal.payload.get("lever") if isinstance(signal.payload.get("lever"), Mapping) else {}
+            images = _extract_lever_images(lever)
+            if images:
+                lines.append("\nAffected images: " + ", ".join(f"`{img}`" for img in images))
+            cves = _extract_lever_cves(lever)
+            if cves:
+                lines.append("CVEs: " + ", ".join(cves))
+            superseded = lever.get("superseded_fix_versions") or []
+            if isinstance(superseded, list) and superseded:
+                lines.append(
+                    "Superseded fix versions: "
+                    + ", ".join(f"`{ver}`" for ver in superseded if str(ver).strip())
+                )
         acceptance = (
             "Follow docs/security/cve-image-fix-reference.md: verify producer revision, rebuild affected "
             "image(s) with unique tags, capture raw unfiltered Trivy before/after evidence, and verify "
@@ -2143,6 +2526,8 @@ class KubeWatcher:
         forgejo_client_factory: Callable[[str], ForgejoClient] | None = None,
         create_bead_fn: Callable[..., BeadIssue] | None = None,
         list_open_beads_fn: Callable[[str | Path], tuple[list[BeadIssue], str | None]] | None = None,
+        get_bead_detail_fn: Callable[[str | Path, str], tuple[BeadDetail | None, str | None]] | None = None,
+        list_closed_beads_fn: Callable[..., tuple[list[BeadIssue], str | None]] | None = None,
         close_bead_fn: Callable[..., dict[str, Any]] | None = None,
         notify_human_fn: Callable[[str, str], None] | None = None,
         now_fn: Callable[[], float] | None = None,
@@ -2156,6 +2541,8 @@ class KubeWatcher:
         self.forgejo_client_factory = forgejo_client_factory
         self._create_bead = create_bead_fn or create_bead
         self._list_open_beads = list_open_beads_fn or list_open_beads
+        self._get_bead_detail = get_bead_detail_fn or get_bead_detail
+        self._list_closed_beads = list_closed_beads_fn or list_closed_beads
         self._close_bead = close_bead_fn or close_bead
         self._notify_human = notify_human_fn
         self._now = now_fn or time.time
@@ -2339,8 +2726,82 @@ class KubeWatcher:
         open_norm_titles_by_repo: dict[str, dict[str, str]] = {}
         open_beads_ok_repos: set[str] = set()
         open_beads_errors_by_repo: dict[str, str] = {}
+        bead_detail_cache: dict[tuple[str, str], BeadDetail | None] = {}
+        closed_beads_by_repo: dict[str, list[BeadIssue]] = {}
         pulled_repos: set[str] = set()
         dirty_dolt_repos: set[str] = set()
+
+        def _get_cached_detail(repo_root: str, bead_id: str) -> BeadDetail | None:
+            key = (repo_root, bead_id)
+            if key in bead_detail_cache:
+                return bead_detail_cache[key]
+            try:
+                detail, err = self._get_bead_detail(repo_root, bead_id)
+            except Exception:
+                detail, err = None, "error"
+            result = detail if (not err and detail is not None) else None
+            bead_detail_cache[key] = result
+            return result
+
+        def _ensure_repo_closed_beads(repo_root: str, cooldown_s: float) -> list[BeadIssue]:
+            if repo_root in closed_beads_by_repo:
+                return closed_beads_by_repo[repo_root]
+            closed_after = datetime.fromtimestamp(
+                max(0.0, now - cooldown_s), tz=timezone.utc
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            try:
+                try:
+                    issues, err = self._list_closed_beads(repo_root, closed_after=closed_after)
+                except TypeError:
+                    issues, err = self._list_closed_beads(repo_root)
+            except Exception as exc:
+                issues, err = [], str(exc)
+            result = list(issues) if not err else []
+            closed_beads_by_repo[repo_root] = result
+            return result
+
+        def _item_condition_key(item: KubeWatchItem) -> str:
+            meta_ck = str((item.meta or {}).get("condition_key") or "").strip()
+            if meta_ck:
+                return meta_ck
+            parts = (item.fingerprint or "").split(":")
+            if len(parts) >= 5 and parts[0] == "kube-alert":
+                return canonical_alert_condition_key(
+                    cluster=parts[1],
+                    alertname=parts[2],
+                    namespace=parts[3],
+                    target=":".join(parts[4:]),
+                    source_type=item.source_type,
+                    title=item.title,
+                    summary=str((item.meta or {}).get("last_summary") or ""),
+                )
+            if (item.fingerprint or "").startswith("kube-cve-lever:"):
+                lever_parts = item.fingerprint.split(":", 2)
+                if len(lever_parts) == 3:
+                    return cve_lever_condition_key(lever_parts[1], lever_parts[2])
+            return ""
+
+        open_condition_beads: dict[str, str] = {}
+        try:
+            for tracked in self.ledger.list_kube_watch_items(status="open"):
+                if not tracked.bead_id:
+                    continue
+                if (tracked.meta or {}).get("canonical_image_covered"):
+                    continue
+                tck = _item_condition_key(tracked)
+                if tck and tck not in open_condition_beads:
+                    open_condition_beads[tck] = tracked.bead_id
+        except Exception:
+            open_condition_beads = {}
+
+        prior_condition_items: dict[str, list[KubeWatchItem]] = {}
+        try:
+            for tracked in self.ledger.list_kube_watch_items(status=None, source_type="cve_lever", limit=1000):
+                tck = _item_condition_key(tracked)
+                if tck:
+                    prior_condition_items.setdefault(tck, []).append(tracked)
+        except Exception:
+            prior_condition_items = {}
 
         def _ensure_repo_beads(repo_root: str) -> None:
             if repo_root in open_beads_by_repo:
@@ -2360,6 +2821,14 @@ class KubeWatcher:
                 nk = normalize_issue_title_key(b.title)
                 if nk and nk not in norm_map:
                     norm_map[nk] = b.id
+                if _is_canonical_cve_lever_bead(b):
+                    for ck in _extract_cve_lever_condition_keys(b.title, b.description):
+                        prev_id = open_condition_beads.get(ck, "")
+                        if not prev_id or (
+                            prev_id not in open_beads_by_repo[repo_root]
+                            and prev_id not in active_issue_ids
+                        ):
+                            open_condition_beads[ck] = b.id
             open_norm_titles_by_repo[repo_root] = norm_map
 
         triage_by_issue: dict[str, Any] = {}
@@ -2372,34 +2841,6 @@ class KubeWatcher:
                     triage_by_issue[rec.issue_id] = rec
         except Exception:
             triage_by_issue = {}
-
-        def _item_condition_key(item: KubeWatchItem) -> str:
-            meta_ck = str((item.meta or {}).get("condition_key") or "").strip()
-            if meta_ck:
-                return meta_ck
-            parts = (item.fingerprint or "").split(":")
-            if len(parts) >= 5 and parts[0] == "kube-alert":
-                return canonical_alert_condition_key(
-                    cluster=parts[1],
-                    alertname=parts[2],
-                    namespace=parts[3],
-                    target=":".join(parts[4:]),
-                    source_type=item.source_type,
-                    title=item.title,
-                    summary=str((item.meta or {}).get("last_summary") or ""),
-                )
-            return ""
-
-        open_condition_beads: dict[str, str] = {}
-        try:
-            for tracked in self.ledger.list_kube_watch_items(status="open"):
-                if not tracked.bead_id:
-                    continue
-                tck = _item_condition_key(tracked)
-                if tck and tck not in open_condition_beads:
-                    open_condition_beads[tck] = tracked.bead_id
-        except Exception:
-            open_condition_beads = {}
 
         created: list[dict[str, Any]] = []
         updated: list[dict[str, Any]] = []
@@ -2426,6 +2867,29 @@ class KubeWatcher:
                     or (existing.bead_id and existing.bead_id in active_issue_ids)
                 )
             )
+            if already_tracked_open and existing is not None and existing.meta.get("canonical_image_covered"):
+                cov_ids = [
+                    str(cid).strip()
+                    for cid in (existing.meta.get("covering_bead_ids") or [])
+                    if str(cid).strip()
+                ]
+                cov_imgs = {
+                    str(img).strip()
+                    for img in (existing.meta.get("covered_images") or [])
+                    if str(img).strip()
+                }
+                cur_imgs = _signal_cve_images(signal)
+                all_cov_open = bool(cov_ids) and all(
+                    (cid in repo_open_beads or cid in active_issue_ids) for cid in cov_ids
+                )
+                all_imgs_cov = bool(cur_imgs) and all(
+                    bool(_cve_image_match_variants(img) & cov_imgs) for img in cur_imgs
+                )
+                if not (all_cov_open and all_imgs_cov):
+                    already_tracked_open = False
+                else:
+                    for cid in cov_ids:
+                        seen_bead_ids.add(cid)
             already_handled_same_renovate_sha = bool(
                 existing is not None
                 and signal.source_type == "renovate_pr"
@@ -2470,9 +2934,21 @@ class KubeWatcher:
                 updated.append({"fingerprint": signal.fingerprint, "bead_id": existing.bead_id, "action": "deduped"})
                 continue
 
-            if not already_tracked_open and existing is not None and existing.bead_id:
-                prev_triage = triage_by_issue.get(existing.bead_id)
-                if prev_triage is not None:
+            if not already_tracked_open:
+                triage_cand_ids: list[str] = []
+                if existing is not None and existing.bead_id and not (existing.meta or {}).get("canonical_image_covered"):
+                    triage_cand_ids.append(existing.bead_id)
+                if cond_key:
+                    for prior_item in prior_condition_items.get(cond_key, []):
+                        if (prior_item.meta or {}).get("canonical_image_covered"):
+                            continue
+                        if prior_item.bead_id and prior_item.bead_id not in triage_cand_ids:
+                            triage_cand_ids.append(prior_item.bead_id)
+                triage_suppressed = False
+                for cand_id in triage_cand_ids:
+                    prev_triage = triage_by_issue.get(cand_id)
+                    if prev_triage is None:
+                        continue
                     dup_match = _DUPLICATE_OF_RE.search(f"{prev_triage.evidence or ''} {prev_triage.reason or ''}")
                     if dup_match:
                         canon_id = dup_match.group(1).strip()
@@ -2481,7 +2957,11 @@ class KubeWatcher:
                             if cond_key:
                                 open_condition_beads[cond_key] = canon_id
                             if not dry_run:
-                                meta_out = {**existing.meta, "last_summary": signal.summary, "linked_duplicate_of": canon_id}
+                                meta_out = {
+                                    **(existing.meta if existing is not None else {}),
+                                    "last_summary": signal.summary,
+                                    "linked_duplicate_of": canon_id,
+                                }
                                 if cond_key:
                                     meta_out["condition_key"] = cond_key
                                 self.ledger.upsert_kube_watch_item(
@@ -2495,16 +2975,38 @@ class KubeWatcher:
                                     bead_id=canon_id,
                                     pr_number=signal.pr_number,
                                     head_sha=signal.head_sha,
-                                    triage_action=existing.triage_action,
+                                    triage_action=(
+                                        existing.triage_action if existing is not None else signal.deterministic_action
+                                    ),
                                     status="open",
                                     meta=meta_out,
                                     now=now,
                                 )
                             updated.append({"fingerprint": signal.fingerprint, "bead_id": canon_id, "action": "triage_duplicate_linked"})
-                            continue
-                    if prev_triage.verdict == "stale" and prev_triage.snooze_until > now:
-                        updated.append({"fingerprint": signal.fingerprint, "bead_id": existing.bead_id, "action": "triage_snoozed"})
-                        continue
+                            triage_suppressed = True
+                            break
+                    if prev_triage.verdict == "stale":
+                        if prev_triage.snooze_until > now:
+                            updated.append({"fingerprint": signal.fingerprint, "bead_id": cand_id, "action": "triage_snoozed"})
+                            triage_suppressed = True
+                            break
+                        if (
+                            signal.source_type == "cve_lever"
+                            and signal.fingerprint.startswith("kube-cve-lever:")
+                            and cfg.cve_closed_cooldown_s > 0
+                            and (now - prev_triage.triaged_at) < cfg.cve_closed_cooldown_s
+                        ):
+                            updated.append(
+                                {
+                                    "fingerprint": signal.fingerprint,
+                                    "bead_id": cand_id,
+                                    "action": "triage_stale_suppressed",
+                                }
+                            )
+                            triage_suppressed = True
+                            break
+                if triage_suppressed:
+                    continue
 
             if not already_tracked_open and cond_key:
                 cond_bead = open_condition_beads.get(cond_key, "")
@@ -2563,8 +3065,301 @@ class KubeWatcher:
                 updated.append({"fingerprint": signal.fingerprint, "bead_id": existing_title_bead, "action": "title_deduped"})
                 continue
 
+            if (
+                not already_tracked_open
+                and signal.source_type == "cve_lever"
+                and (
+                    signal.payload.get("kind") == "aggregate_lever"
+                    or signal.fingerprint.startswith("kube-cve-lever:")
+                )
+                and signal.repo_root in open_beads_ok_repos
+            ):
+                cur_imgs = _signal_cve_images(signal)
+                if cur_imgs:
+                    img_variant_map = {img: _cve_image_match_variants(img) for img in cur_imgs}
+                    bead_hits: list[tuple[int, str, set[str]]] = []
+                    for cand_bead in repo_open_beads.values():
+                        if not _is_canonical_cve_lever_bead(cand_bead):
+                            continue
+                        detail: BeadDetail | None = None
+                        if not (cand_bead.description or "").strip():
+                            detail = _get_cached_detail(signal.repo_root, cand_bead.id)
+                        if not _is_canonical_cve_lever_bead(cand_bead, detail):
+                            continue
+                        desc_text = (detail.description if detail is not None else "") or cand_bead.description
+                        notes_text = detail.notes if detail is not None else ""
+                        tracked_imgs = _extract_bead_tracked_images(
+                            f"{cand_bead.title}\n{desc_text}\n{notes_text}"
+                        )
+                        if not tracked_imgs:
+                            continue
+                        matched_imgs = {
+                            img for img, variants in img_variant_map.items() if variants & tracked_imgs
+                        }
+                        if matched_imgs:
+                            bead_hits.append((len(matched_imgs), cand_bead.id, matched_imgs))
+                    if bead_hits:
+                        bead_hits.sort(key=lambda entry: (-entry[0], entry[1]))
+                        covered_set: set[str] = set()
+                        covering_bead_ids: list[str] = []
+                        covered_variants: set[str] = set()
+                        for _, bid, matched_imgs in bead_hits:
+                            if matched_imgs - covered_set:
+                                covering_bead_ids.append(bid)
+                                covered_set.update(matched_imgs)
+                                for img in matched_imgs:
+                                    covered_variants.update(img_variant_map[img])
+                                if len(covered_set) == len(cur_imgs):
+                                    break
+                        if len(covered_set) == len(cur_imgs) and covering_bead_ids:
+                            for cid in covering_bead_ids:
+                                seen_bead_ids.add(cid)
+                            if not dry_run:
+                                meta_out = {
+                                    **(existing.meta if existing is not None else {}),
+                                    "last_summary": signal.summary,
+                                    "canonical_image_covered": True,
+                                    "covering_bead_ids": covering_bead_ids,
+                                    "covered_images": sorted(covered_variants),
+                                }
+                                if cond_key:
+                                    meta_out["condition_key"] = cond_key
+                                self.ledger.upsert_kube_watch_item(
+                                    fingerprint=signal.fingerprint,
+                                    source_type=signal.source_type,
+                                    cluster=signal.cluster,
+                                    repo_name=signal.repo_name,
+                                    repo_root=signal.repo_root,
+                                    title=signal.title,
+                                    severity=signal.severity,
+                                    bead_id=covering_bead_ids[0],
+                                    pr_number=signal.pr_number,
+                                    head_sha=signal.head_sha,
+                                    triage_action=(
+                                        existing.triage_action if existing is not None else signal.deterministic_action
+                                    ),
+                                    status="open",
+                                    meta=meta_out,
+                                    now=now,
+                                )
+                            updated.append(
+                                {
+                                    "fingerprint": signal.fingerprint,
+                                    "bead_id": covering_bead_ids[0],
+                                    "covering_bead_ids": covering_bead_ids,
+                                    "action": "canonical_image_covered",
+                                }
+                            )
+                            continue
+
+            if (
+                not already_tracked_open
+                and signal.source_type == "cve_lever"
+                and signal.fingerprint.startswith("kube-cve-lever:")
+                and cfg.cve_closed_cooldown_s > 0
+                and signal.repo_root in open_beads_ok_repos
+            ):
+                prior_items_for_sig: list[KubeWatchItem] = []
+                seen_prior_fps: set[str] = set()
+                if existing is not None:
+                    prior_items_for_sig.append(existing)
+                    seen_prior_fps.add(existing.fingerprint)
+                if cond_key:
+                    for pitem in prior_condition_items.get(cond_key, []):
+                        if pitem.fingerprint not in seen_prior_fps:
+                            prior_items_for_sig.append(pitem)
+                            seen_prior_fps.add(pitem.fingerprint)
+
+                persisted_closed_hit: tuple[str, float] | None = None
+                for pitem in prior_items_for_sig:
+                    raw_ep = (pitem.meta or {}).get("closed_at_epoch")
+                    if raw_ep is None:
+                        continue
+                    try:
+                        ep_val = float(raw_ep)
+                    except (TypeError, ValueError):
+                        continue
+                    if ep_val > 0 and (now - ep_val) < cfg.cve_closed_cooldown_s:
+                        persisted_closed_hit = (
+                            str((pitem.meta or {}).get("closed_bead_id") or pitem.bead_id),
+                            ep_val,
+                        )
+                        break
+
+                if persisted_closed_hit is not None:
+                    closed_id, closed_ep = persisted_closed_hit
+                    updated.append(
+                        {
+                            "fingerprint": signal.fingerprint,
+                            "bead_id": closed_id,
+                            "action": "closed_bead_suppressed",
+                            "closed_at_epoch": closed_ep,
+                        }
+                    )
+                    continue
+
+                repo_closed_beads = _ensure_repo_closed_beads(signal.repo_root, cfg.cve_closed_cooldown_s)
+                closed_by_id = {cb.id: cb for cb in repo_closed_beads if cb.id}
+                linked_dup_id = ""
+                closed_match: tuple[str, float, str] | None = None
+
+                for pitem in prior_items_for_sig:
+                    if (pitem.meta or {}).get("canonical_image_covered"):
+                        continue
+                    pbid = (pitem.bead_id or "").strip()
+                    if not pbid or pbid in repo_open_beads or pbid in active_issue_ids:
+                        continue
+                    c_issue = closed_by_id.get(pbid)
+                    c_detail: BeadDetail | None = None
+                    if c_issue is None:
+                        c_detail = _get_cached_detail(signal.repo_root, pbid)
+                    c_reason = (c_issue.close_reason if c_issue is not None else (c_detail.close_reason if c_detail is not None else "")) or ""
+                    c_desc = (c_issue.description if c_issue is not None else (c_detail.description if c_detail is not None else "")) or ""
+                    dup_match = _DUPLICATE_OF_RE.search(f"{c_reason} {c_desc}")
+                    if dup_match:
+                        canon_id = dup_match.group(1).strip()
+                        if canon_id and (canon_id in repo_open_beads or canon_id in active_issue_ids):
+                            linked_dup_id = canon_id
+                            break
+                    c_ts_str = (
+                        (c_issue.closed_at or c_issue.updated_at)
+                        if c_issue is not None
+                        else ((c_detail.closed_at or c_detail.updated_at) if c_detail is not None else "")
+                    )
+                    c_ts = parse_iso_timestamp(c_ts_str)
+                    if c_ts is not None:
+                        if (now - c_ts) < cfg.cve_closed_cooldown_s:
+                            closed_match = (pbid, c_ts, c_reason)
+                            break
+                    elif (
+                        c_issue is None
+                        and c_detail is None
+                        and pitem.status == "open"
+                        and not (pitem.meta or {}).get("canonical_image_covered")
+                        and (now - pitem.last_seen_at) < cfg.cve_closed_cooldown_s
+                    ):
+                        closed_match = (pbid, now, "prior_tracked_bead_closed")
+                        break
+
+                if not linked_dup_id and closed_match is None:
+                    sig_fp_low = signal.fingerprint.lower()
+                    sig_title_low = signal.title.strip().lower()
+                    sig_title_norm = normalize_issue_title_key(signal.title)
+                    for cb in repo_closed_beads:
+                        cb_desc = cb.description or ""
+                        cb_title = cb.title or ""
+                        matches_sig = (
+                            sig_fp_low in cb_desc.lower()
+                            or (bool(cond_key) and cond_key in _extract_cve_lever_condition_keys(cb_title, cb_desc))
+                            or cb_title.strip().lower() == sig_title_low
+                            or (bool(sig_title_norm) and normalize_issue_title_key(cb_title) == sig_title_norm)
+                        )
+                        if not matches_sig:
+                            continue
+                        dup_match = _DUPLICATE_OF_RE.search(f"{cb.close_reason or ''} {cb_desc}")
+                        if dup_match:
+                            canon_id = dup_match.group(1).strip()
+                            if canon_id and (canon_id in repo_open_beads or canon_id in active_issue_ids):
+                                linked_dup_id = canon_id
+                                break
+                        cb_ts = parse_iso_timestamp(cb.closed_at or cb.updated_at)
+                        if cb_ts is not None and (now - cb_ts) < cfg.cve_closed_cooldown_s:
+                            closed_match = (cb.id, cb_ts, cb.close_reason or "")
+                            break
+
+                if linked_dup_id:
+                    seen_bead_ids.add(linked_dup_id)
+                    if cond_key:
+                        open_condition_beads[cond_key] = linked_dup_id
+                    if not dry_run:
+                        meta_out = {
+                            **(existing.meta if existing is not None else {}),
+                            "last_summary": signal.summary,
+                            "linked_duplicate_of": linked_dup_id,
+                        }
+                        if cond_key:
+                            meta_out["condition_key"] = cond_key
+                        self.ledger.upsert_kube_watch_item(
+                            fingerprint=signal.fingerprint,
+                            source_type=signal.source_type,
+                            cluster=signal.cluster,
+                            repo_name=signal.repo_name,
+                            repo_root=signal.repo_root,
+                            title=signal.title,
+                            severity=signal.severity,
+                            bead_id=linked_dup_id,
+                            pr_number=signal.pr_number,
+                            head_sha=signal.head_sha,
+                            triage_action=(
+                                existing.triage_action if existing is not None else signal.deterministic_action
+                            ),
+                            status="open",
+                            meta=meta_out,
+                            now=now,
+                        )
+                    updated.append(
+                        {
+                            "fingerprint": signal.fingerprint,
+                            "bead_id": linked_dup_id,
+                            "action": "closed_duplicate_linked",
+                        }
+                    )
+                    continue
+
+                if closed_match is not None:
+                    closed_id, closed_ep, _ = closed_match
+                    if not dry_run:
+                        meta_out = {
+                            **(existing.meta if existing is not None else {}),
+                            "last_summary": signal.summary,
+                            "closed_bead_id": closed_id,
+                            "closed_at_epoch": closed_ep,
+                            "suppression_reason": "closed_bead_cooldown",
+                        }
+                        if cond_key:
+                            meta_out["condition_key"] = cond_key
+                        self.ledger.upsert_kube_watch_item(
+                            fingerprint=signal.fingerprint,
+                            source_type=signal.source_type,
+                            cluster=signal.cluster,
+                            repo_name=signal.repo_name,
+                            repo_root=signal.repo_root,
+                            title=signal.title,
+                            severity=signal.severity,
+                            bead_id=closed_id,
+                            pr_number=signal.pr_number,
+                            head_sha=signal.head_sha,
+                            triage_action=(
+                                existing.triage_action if existing is not None else signal.deterministic_action
+                            ),
+                            status="suppressed",
+                            meta=meta_out,
+                            now=now,
+                        )
+                    updated.append(
+                        {
+                            "fingerprint": signal.fingerprint,
+                            "bead_id": closed_id,
+                            "action": "closed_bead_suppressed",
+                            "closed_at_epoch": closed_ep,
+                        }
+                    )
+                    continue
+
             if not already_tracked_open and jev is not None and cfg.use_jev and repo_open_beads:
-                sem_pool = [(b.id, b.title, b.description) for b in repo_open_beads.values()]
+                sem_pool = [
+                    (
+                        b.id,
+                        b.title,
+                        (
+                            bead_detail_cache[(signal.repo_root, b.id)].description
+                            if (signal.repo_root, b.id) in bead_detail_cache
+                            and bead_detail_cache[(signal.repo_root, b.id)] is not None
+                            else b.description
+                        ),
+                    )
+                    for b in repo_open_beads.values()
+                ]
                 sem_cands = select_semantic_dedupe_candidates(
                     f"{signal.title} {signal.summary}",
                     sem_pool,

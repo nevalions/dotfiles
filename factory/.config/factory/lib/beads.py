@@ -237,6 +237,8 @@ class BeadIssue:
     repo: str = ""
     repo_path: str = ""
     machine: str = ""
+    closed_at: str = ""
+    close_reason: str = ""
 
     def sort_key(self) -> tuple[str, int, str]:
         """Sort newest created first (falling back to updated), then priority ascending, then id ascending."""
@@ -270,6 +272,8 @@ class BeadDetail:
     repo: str = ""
     repo_path: str = ""
     machine: str = ""
+    closed_at: str = ""
+    close_reason: str = ""
 
 
 def _extract_json_with_span(stdout: str) -> tuple[Any, int, int] | None:
@@ -1289,6 +1293,8 @@ def _issue_from_dict(
         assignee=str(raw.get("assignee") or ""),
         repo=repo,
         repo_path=repo_path,
+        closed_at=str(raw.get("closed_at") or ""),
+        close_reason=str(raw.get("close_reason") or ""),
     )
 
 
@@ -1489,6 +1495,59 @@ def list_open_beads(
     return (issues, None)
 
 
+def list_closed_beads(
+    repo_root: str | Path,
+    *,
+    closed_after: str = "",
+    limit: int = 0,
+    timeout: float = 25.0,
+) -> tuple[list[BeadIssue], str | None]:
+    """List closed/tombstone beads for `repo_root`, optionally bounded by `closed_after`."""
+    root_path = Path(repo_root).expanduser()
+    try:
+        resolved = root_path.resolve()
+    except OSError:
+        resolved = root_path
+    repo_name = resolved.name or str(resolved)
+    repo_path = str(resolved)
+
+    subcmd = ["list", "--status", "closed", "--skip-labels", "--limit", str(limit), "--json"]
+    after = str(closed_after or "").strip()
+    if after:
+        subcmd.extend(["--closed-after", after])
+
+    try:
+        proc = _run_bd_readonly(repo_path, subcmd, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return ([], str(exc))
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"bd list exited with code {proc.returncode}").strip()
+        return ([], err)
+
+    parsed = _extract_json(proc.stdout)
+    if parsed is None:
+        if proc.stdout.strip():
+            return ([], "malformed JSON from bd list")
+        return ([], None)
+
+    if not isinstance(parsed, (list, dict)) or (
+        isinstance(parsed, dict) and parsed.get("issues") is not None and not isinstance(parsed.get("issues"), list)
+    ):
+        return ([], "unexpected JSON payload from bd list")
+
+    issues: list[BeadIssue] = []
+    for item in _extract_issue_list(parsed):
+        if not item.get("id"):
+            continue
+        issue = _issue_from_dict(item, default_status="closed", repo=repo_name, repo_path=repo_path)
+        if issue.status.strip().lower() not in EXCLUDED_STATUSES:
+            continue
+        issues.append(issue)
+
+    return (issues, None)
+
+
 def list_labeled_ready_beads(
     repo_root: str | Path,
     label: str,
@@ -1680,6 +1739,8 @@ def get_bead_detail(
         comment_count=_parse_int(raw.get("comment_count"), 0),
         repo=repo_name,
         repo_path=repo_path,
+        closed_at=str(raw.get("closed_at") or ""),
+        close_reason=str(raw.get("close_reason") or ""),
     )
     return (detail, None)
 
