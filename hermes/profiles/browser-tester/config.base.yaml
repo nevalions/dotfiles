@@ -1,5 +1,5 @@
-model.default: kimi-for-coding
-model.provider: kimi-coding
+model.default: deepseek-v4.1-flash
+model.provider: opencode-go
 agent.reasoning_effort: medium
 agent.max_turns: 30
 platform_toolsets.cli: ["terminal","file","skills","clarify","todo","browser","no_mcp"]

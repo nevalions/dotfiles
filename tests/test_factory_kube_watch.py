@@ -99,13 +99,13 @@ class TestFlashRouterFallbacks(unittest.TestCase):
                 api_key_override="k-opencode",
             ),
             LLMProviderSpec(
-                provider="kimi-coding",
-                model="kimi-for-coding",
-                base_url="https://api.kimi.com/coding/v1",
-                api_key_env="KIMI_API_KEY",
-                runtime="kimi_coding",
-                usage_source="kimi_api",
-                api_key_override="k-kimi",
+                provider="deepseek",
+                model="deepseek-flash",
+                base_url="https://api.deepseek.com/v1",
+                api_key_env="DEEPSEEK_API_KEY",
+                runtime="deepseek",
+                usage_source="deepseek_api",
+                api_key_override="k-deepseek",
             ),
         )
 
@@ -140,7 +140,7 @@ class TestFlashRouterFallbacks(unittest.TestCase):
             if "opencode.ai" in url:
                 raise urllib.error.HTTPError(url, 429, "rate limited", hdrs=None, fp=None)
             return {
-                "model": "kimi-for-coding",
+                "model": "deepseek-flash",
                 "choices": [{"message": {"content": '```json\n{"summary": "fallback ok"}\n```'}}],
                 "usage": {"prompt_tokens": 80, "completion_tokens": 20},
             }
@@ -157,11 +157,11 @@ class TestFlashRouterFallbacks(unittest.TestCase):
         r1 = router.chat_json(system_prompt="s", user_prompt="u")
         self.assertTrue(r1.ok)
         self.assertTrue(r1.fallback_used)
-        self.assertEqual(r1.provider, "kimi-coding")
+        self.assertEqual(r1.provider, "deepseek")
 
         r2 = router.chat_json(system_prompt="s", user_prompt="u")
         self.assertTrue(r2.ok)
-        self.assertEqual(r2.provider, "kimi-coding")
+        self.assertEqual(r2.provider, "deepseek")
 
         health = self.ledger.get_provider_health("opencode-go/deepseek-v4.1-flash")
         self.assertIsNotNone(health)
@@ -172,7 +172,7 @@ class TestFlashRouterFallbacks(unittest.TestCase):
         r3 = router.chat_json(system_prompt="s", user_prompt="u")
         self.assertTrue(r3.ok)
         self.assertEqual(len(calls), 1)
-        self.assertIn("kimi.com", calls[0])
+        self.assertIn("api.deepseek.com", calls[0])
         self.assertEqual(r3.attempts[0]["reason"], "circuit_open")
 
         clock[0] += 301.0
@@ -195,10 +195,11 @@ class TestFlashRouterFallbacks(unittest.TestCase):
         from lib.llm_router import default_flash_providers
 
         defaults = default_flash_providers()
+        self.assertEqual(len(defaults), 2)
         self.assertEqual(defaults[0].provider, "opencode-go")
         self.assertEqual(defaults[0].reasoning_effort, "none")
+        self.assertEqual(defaults[1].provider, "deepseek")
         self.assertEqual(defaults[1].reasoning_effort, "")
-        self.assertEqual(defaults[2].reasoning_effort, "")
 
         payloads: list[dict[str, object]] = []
 

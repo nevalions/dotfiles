@@ -1,8 +1,8 @@
 # Authentication in new profiles
 
-Verify authentication in the exact consumer profile before reporting it ready. A working sibling or a key in the server environment does not prove access: the observed Kimi error explicitly said the named profile reads keys only from its own `.env`.
+Verify authentication in the exact consumer profile before reporting it ready. A working sibling or a key in the server environment does not prove access: a named profile reads keys only from its own `.env`.
 
-Verified Kimi Code identifiers: provider `kimi-coding`, model `kimi-for-coding`. Its authentication error names `KIMI_API_KEY` and `KIMI_CODING_API_KEY`. Inspect credential names and nonempty status without printing values. A working sibling may also have `KIMI_BASE_URL`; account for its connection settings deliberately.
+Inspect credential names and nonempty status without printing values (for example `OPENCODE_GO_API_KEY` and `OPENCODE_GO_BASE_URL` for `opencode-go`). The `kimi-coding` provider is deprecated and no longer used for Hermes profiles.
 
 A separate profile does not inherently require a distinct provider key. Reusing an existing credential requires authorization; do not copy credentials merely because profile creation was requested. Keep them local and outside Git. Once permission is given, apply the scoped fix rather than repeatedly requesting it.
 

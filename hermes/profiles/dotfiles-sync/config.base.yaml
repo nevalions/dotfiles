@@ -1,5 +1,5 @@
-model.default: kimi-for-coding
-model.provider: kimi-coding
+model.default: deepseek-v4.1-flash
+model.provider: opencode-go
 agent.reasoning_effort: medium
 
 # Shared maintained skills owned by other profiles, referenced home-relative

@@ -99,11 +99,11 @@ and redirected profile/skills parents are rejected. Correct existing managed
 links are idempotent. No automatic conflict removal or backup flag is provided
 for named profiles.
 
-The `dotfiles-sync` package selects **Kimi Code** (`kimi-coding`,
-`kimi-for-coding`). Authenticate that profile independently using supported
+The `dotfiles-sync` package selects **OpenCode Go** (`opencode-go`,
+`deepseek-v4.1-flash`). Authenticate that profile independently using supported
 Hermes setup; credentials are not installed by dotfiles. A previous runtime
-smoke test with Astra does not validate Kimi: Kimi runtime verification remains
-pending authentication, as reported by the parent setup session.
+smoke test with Astra does not validate `opencode-go`: runtime verification
+remains pending authentication in the consumer profile.
 
 ## Dry run, preflight, and limits
 

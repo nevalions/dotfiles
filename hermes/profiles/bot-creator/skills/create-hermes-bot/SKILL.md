@@ -100,7 +100,7 @@ Place:
 
 Choose a model and reasoning effort appropriate to the work, not the model
 used by the authoring assistant. For routine dotfiles synchronization and
-installer maintenance, prefer Kimi Code for this user rather than inheriting
+installer maintenance, prefer `opencode-go` (`deepseek-v4.1-flash`) rather than inheriting
 Astra; honor any explicit choice for the current bot. Verify the installed
 provider/model identifiers before configuring them.
 

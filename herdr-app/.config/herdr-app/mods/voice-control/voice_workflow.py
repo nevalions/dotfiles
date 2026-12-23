@@ -24,7 +24,6 @@ WORKFLOW_CONFIRM_TTL_SEC = 60.0
 MAX_OBSERVATION_CHARS = 3600
 
 OPENCODE_GO_CHAT_URL = "https://opencode.ai/zen/go/v1/chat/completions"
-KIMI_CODING_CHAT_URL = "https://api.kimi.com/coding/v1/chat/completions"
 DEEPSEEK_CHAT_URL = "https://api.deepseek.com/v1/chat/completions"
 
 FLASH_PROVIDER_SPECS: tuple[dict[str, str], ...] = (
@@ -35,14 +34,6 @@ FLASH_PROVIDER_SPECS: tuple[dict[str, str], ...] = (
         "base_url_env": "OPENCODE_GO_BASE_URL",
         "default_url": OPENCODE_GO_CHAT_URL,
         "reasoning_effort": "none",
-    },
-    {
-        "name": "kimi-coding",
-        "model": "kimi-for-coding",
-        "api_key_env": "KIMI_API_KEY",
-        "base_url_env": "KIMI_BASE_URL",
-        "default_url": KIMI_CODING_CHAT_URL,
-        "reasoning_effort": "",
     },
     {
         "name": "deepseek",
@@ -931,7 +922,7 @@ def call_flash_workflow_step(
     http_post: Optional[Callable[[str, dict[str, Any], dict[str, str]], dict[str, Any]]] = None,
     timeout: float = DEFAULT_STEP_TIMEOUT_SEC,
 ) -> tuple[dict[str, Any], str]:
-    """Call the Flash LLM fallback chain (OpenCode Go DeepSeek Flash -> Kimi -> DeepSeek) for next step."""
+    """Call the Flash LLM fallback chain (OpenCode Go DeepSeek Flash -> DeepSeek) for next step."""
     compact_history: list[dict[str, Any]] = []
     for st in steps_history[-8:]:
         compact_history.append(
@@ -1013,7 +1004,7 @@ def call_flash_workflow_step(
 
     if not errors:
         raise RuntimeError(
-            "No Flash LLM API key configured (set OPENCODE_GO_API_KEY, KIMI_API_KEY, or DEEPSEEK_API_KEY)"
+            "No Flash LLM API key configured (set OPENCODE_GO_API_KEY or DEEPSEEK_API_KEY)"
         )
     raise RuntimeError("; ".join(errors[:3]))
 

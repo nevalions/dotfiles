@@ -2,9 +2,8 @@
 
 Default provider order (matching Hermes / Pi Team conventions):
   1. opencode-go / deepseek-v4.1-flash (OPENCODE_GO_API_KEY, OPENCODE_GO_BASE_URL)
-  2. kimi-coding / kimi-for-coding     (KIMI_API_KEY, KIMI_BASE_URL)
-  3. deepseek    / deepseek-flash      (DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL)
-  4. Deterministic fail-closed (caller handles `FlashRouteResult.ok == False`)
+  2. deepseek    / deepseek-flash      (DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL)
+  3. Deterministic fail-closed (caller handles `FlashRouteResult.ok == False`)
 """
 
 from __future__ import annotations
@@ -35,8 +34,6 @@ DEFAULT_ENV_PATHS: tuple[Path, ...] = (
 
 DEFAULT_OPENCODE_BASE_URL = "https://opencode.ai/zen/go/v1"
 DEFAULT_OPENCODE_MODEL = "deepseek-v4.1-flash"
-DEFAULT_KIMI_BASE_URL = "https://api.kimi.com/coding/v1"
-DEFAULT_KIMI_MODEL = "kimi-for-coding"
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
 
@@ -242,7 +239,7 @@ def default_flash_providers(
     *,
     primary_model: str = DEFAULT_OPENCODE_MODEL,
 ) -> tuple[LLMProviderSpec, ...]:
-    """Return the default Flash -> Kimi -> DeepSeek fallback chain."""
+    """Return the default Flash -> DeepSeek fallback chain."""
     return (
         LLMProviderSpec(
             provider="opencode-go",
@@ -255,15 +252,6 @@ def default_flash_providers(
             extra_headers=(("User-Agent", "opencode/1.0"),),
             requires_opencode_session=True,
             reasoning_effort="none",
-        ),
-        LLMProviderSpec(
-            provider="kimi-coding",
-            model=DEFAULT_KIMI_MODEL,
-            base_url=DEFAULT_KIMI_BASE_URL,
-            api_key_env="KIMI_API_KEY",
-            base_url_env="KIMI_BASE_URL",
-            runtime="kimi_coding",
-            usage_source="kimi_api",
         ),
         LLMProviderSpec(
             provider="deepseek",

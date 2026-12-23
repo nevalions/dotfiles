@@ -117,7 +117,7 @@ nothing and only reports where an unforced install would fail closed.
 
 | Profile | Model | Skill |
 |---------|-------|-------|
-| `dotfiles-sync` | kimi-for-coding | dotfiles-sync (+ shared-skill references via `skills.external_dirs`) |
+| `dotfiles-sync` | deepseek-v4.1-flash (opencode-go) | dotfiles-sync (+ shared-skill references via `skills.external_dirs`) |
 | `beads-coordinator` | gpt-6-luna (openai-codex) | beads-coordination |
 | `bot-creator` | gpt-6-astra (openai-codex) | create-hermes-bot |
 | `cluster-operator` | gpt-6.1-sol (openai-codex) | cluster-operations |
@@ -125,7 +125,7 @@ nothing and only reports where an unforced install would fail closed.
 | `feature-wiki` | gpt-6.1-sol (openai-codex) | feature-wiki |
 | `git-puller` | deepseek-v4.1-flash (opencode-go) | — |
 | `orchestrator` | gpt-6-astra (openai-codex) | orchestration |
-| `repo-scout` | kimi-for-coding (kimi-coding) | — |
+| `repo-scout` | deepseek-v4.1-flash (opencode-go) | — |
 | `skill-creator` | gpt-6.1-sol (openai-codex) | — |
 | `wiki-skill` | gpt-6.1-sol (openai-codex) | — |
 

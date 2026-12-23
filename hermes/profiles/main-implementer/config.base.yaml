@@ -1,6 +1,5 @@
-model.default: kimi-for-coding
-model.provider: kimi-coding
-model.base_url: https://api.kimi.ai/coding/v1
+model.default: deepseek-v4-pro
+model.provider: opencode-go
 agent.reasoning_effort: medium
 platform_toolsets.cli: ["terminal","file","skills","code_execution","clarify","todo","web","session_search","memory","no_mcp"]
 skills.disabled: ["apple-notes","apple-reminders","architecture-diagram","arxiv","ascii-video","baoyu-infographic","blocked-page-recovery","claude-code","claude-design","codex","competitor-news-monitor","computer-use","document-to-action-items","dogfood","email-inbox-triage","findmy","google-workspace","grounded-citations","himalaya","humanizer","imessage","manim-video","maps","meeting-action-items","microsoft-office","obsidian","p5js","pdf","popular-web-designs","product-price-monitor","simplify-code","songwriting-and-ai-music","spike","teams-meeting-pipeline","weekly-review-planning","xurl","youtube-content"]

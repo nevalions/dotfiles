@@ -1,7 +1,7 @@
 model.default: deepseek-v4.1-flash
 model.provider: opencode-go
 agent.reasoning_effort: low
-fallback_providers: [{"provider":"kimi-coding","model":"kimi-for-coding"}]
+fallback_providers: [{"provider":"deepseek","model":"deepseek-flash"}]
 platform_toolsets.cli: ["terminal","skills","clarify","no_mcp"]
 memory.memory_enabled: false
 memory.user_profile_enabled: false
