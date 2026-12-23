@@ -305,6 +305,49 @@ class TestProactiveTickPeriodicBeadsSync(unittest.TestCase):
             self.assertEqual(len(evs), 1)
             self.assertFalse(evs[0].payload["ok"])
 
+    def test_tick_defers_beads_sync_while_git_freshness_thread_alive(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            ctl = self._make_controller(td, beads_sync_interval_s=600.0)
+            release_ev = threading.Event()
+            started_ev = threading.Event()
+
+            def _hold() -> None:
+                started_ev.set()
+                release_ev.wait(timeout=5.0)
+
+            bg = threading.Thread(target=_hold, daemon=True)
+            bg.start()
+            self.assertTrue(started_ev.wait(timeout=2.0))
+            ctl._git_freshness_thread = bg
+            state_path = td / "proactive-beads-sync.json"
+
+            with (
+                mock.patch.object(controller, "discover_local_bead_repos", return_value=[]),
+                mock.patch.object(controller, "collect_local_beads", return_value={"issues": [], "errors": {}}),
+                mock.patch.object(controller, "collect_fleet_snapshots", return_value=[]),
+                mock.patch.object(
+                    controller,
+                    "sync_fleet_beads",
+                    return_value={"summary": {"ok": True, "synced_repos": 0, "skipped_no_remote": 0, "failed_repos": 0}},
+                ) as sync_mock,
+            ):
+                res_deferred = ctl.tick_proactive(force=True)
+                self.assertEqual(res_deferred["beads_sync"]["reason"], "git_freshness_active")
+                self.assertFalse(state_path.exists())
+                sync_mock.assert_not_called()
+
+                release_ev.set()
+                bg.join(timeout=2.0)
+
+                res_next = ctl.tick_proactive(force=True)
+                self.assertTrue(res_next["beads_sync"]["attempted"])
+                self.assertTrue(res_next["beads_sync"]["ok"])
+                self.assertTrue(state_path.exists())
+                sync_mock.assert_called_once()
+
 
 class TestExecuteProactivePlanMissingIssueRetry(unittest.TestCase):
     def _candidate(self, *, machine: str = "archlinux", repo: str = "thinker", repo_path: str = "/remote/thinker", issue_id: str = "thinker-9g3") -> ProactiveCandidate:

@@ -31,6 +31,7 @@ from lib.beads import (  # noqa: E402
     is_missing_issue_error,
     list_dolt_remotes,
     probe_remote_dolt_ref,
+    sync_local_beads_repos,
     sync_local_repo_dolt,
 )
 from lib.capabilities import (  # noqa: E402
@@ -1368,8 +1369,18 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self._tmp.name)
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "FACTORY_BEADS_SYNC_STATE_DIR": str(self.tmp_path / "sync-state"),
+                "FACTORY_BEADS_LOCK_DIR": str(self.tmp_path / "bd-locks"),
+            },
+            clear=False,
+        )
+        self._env_patch.start()
 
     def tearDown(self) -> None:
+        self._env_patch.stop()
         self._tmp.cleanup()
 
     def test_merge_beads_snapshots_dedupes_by_canonical_repo_and_freshness(self) -> None:
@@ -1637,6 +1648,7 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
                 ["bd", "dolt", "remote", "list", "--json"],
                 ["bd", "dolt", "pull", "--strategy", "theirs"],
                 ["bd", "dolt", "push", "--no-adopt"],
+                ["bd", "--readonly", "vc", "status", "--json"],
             ],
         )
         for cmd in calls:
@@ -1786,6 +1798,7 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
                 ["bd", "dolt", "remote", "list", "--json"],
                 ["bd", "dolt", "pull"],
                 ["bd", "dolt", "push", "--no-adopt"],
+                ["bd", "--readonly", "vc", "status", "--json"],
             ],
         )
         for cmd in live_calls:
@@ -2211,6 +2224,275 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
         )
         self.assertTrue(ok_report["summary"]["ok"])
         self.assertEqual(ok_report["summary"]["synced_repos"], 3)
+
+    def test_sync_local_repo_dolt_noop_push_skip_and_failsafe_matrix(self) -> None:
+        class _Proc:
+            def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = "") -> None:
+                self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = stderr
+
+        repo_dir = self.tmp_path / "repo-noop"
+        repo_dir.mkdir()
+        state = {
+            "remote": '[{"name": "origin", "url": "git+ssh://git@git.butakov.su:2222/org/repo.git"}]',
+            "vc_seq": [],
+            "pull_out": "Already up to date",
+            "vc_rc": 0,
+        }
+        calls: list[list[str]] = []
+
+        def runner(cmd, **_kw):
+            calls.append(list(cmd))
+            if cmd[:3] == ["bd", "dolt", "remote"]:
+                return _Proc(0, state["remote"])
+            if cmd[:4] == ["bd", "--readonly", "vc", "status"]:
+                if state["vc_rc"] != 0:
+                    return _Proc(state["vc_rc"], "", "vc failed")
+                payload = state["vc_seq"].pop(0) if state["vc_seq"] else {"branch": "main", "commit": "aaa"}
+                return _Proc(0, json.dumps(payload))
+            if cmd[:3] == ["bd", "dolt", "pull"]:
+                return _Proc(0, state["pull_out"])
+            return _Proc(0, "")
+
+        state["vc_seq"] = [{"branch": "main", "commit": "c1"}]
+        r1 = sync_local_repo_dolt(repo_dir, run_fn=runner)
+        self.assertTrue(r1["ok"])
+        self.assertTrue(r1["pushed"])
+        self.assertFalse(r1["push_skipped_noop"])
+        self.assertIn(["bd", "dolt", "push", "--no-adopt"], calls)
+        self.assertFalse((repo_dir / ".beads").exists())
+
+        calls.clear()
+        state["vc_seq"] = [{"branch": "main", "commit": "c1"}, {"branch": "main", "commit": "c1"}]
+        r2 = sync_local_repo_dolt(repo_dir, run_fn=runner)
+        self.assertTrue(r2["ok"])
+        self.assertFalse(r2["pushed"])
+        self.assertTrue(r2["push_skipped_noop"])
+        self.assertNotIn(["bd", "dolt", "push", "--no-adopt"], calls)
+
+        calls.clear()
+        state["pull_out"] = "Fast-forward"
+        state["vc_seq"] = [{"branch": "main", "commit": "c1"}, {"branch": "main", "commit": "c2"}]
+        r3 = sync_local_repo_dolt(repo_dir, run_fn=runner)
+        self.assertTrue(r3["ok"])
+        self.assertFalse(r3["pushed"])
+        self.assertTrue(r3["push_skipped_noop"])
+        self.assertNotIn(["bd", "dolt", "push", "--no-adopt"], calls)
+
+        calls.clear()
+        state["pull_out"] = "Already up to date"
+        state["vc_seq"] = [{"branch": "main", "commit": "c3"}, {"branch": "main", "commit": "c3"}]
+        r4 = sync_local_repo_dolt(repo_dir, run_fn=runner)
+        self.assertTrue(r4["ok"])
+        self.assertTrue(r4["pushed"])
+        self.assertIn(["bd", "dolt", "push", "--no-adopt"], calls)
+
+        calls.clear()
+        state["vc_seq"] = [
+            {"branch": "main", "commit": "c3", "uncommitted": True},
+            {"branch": "main", "commit": "c3"},
+        ]
+        r5 = sync_local_repo_dolt(repo_dir, run_fn=runner)
+        self.assertTrue(r5["pushed"])
+        self.assertIn(["bd", "dolt", "push", "--no-adopt"], calls)
+
+        calls.clear()
+        state["pull_out"] = "Merged remote changes"
+        state["vc_seq"] = [
+            {"branch": "main", "commit": "c3"},
+            {"branch": "main", "commit": "c4"},
+            {"branch": "main", "commit": "c4"},
+        ]
+        r6 = sync_local_repo_dolt(repo_dir, run_fn=runner)
+        self.assertTrue(r6["pushed"])
+        self.assertIn(["bd", "dolt", "push", "--no-adopt"], calls)
+
+        calls.clear()
+        state["pull_out"] = "Already up to date"
+        state["remote"] = '[{"name": "origin", "url": "git+ssh://git@git.butakov.su:2222/org/moved.git"}]'
+        state["vc_seq"] = [{"branch": "main", "commit": "c5"}]
+        r7 = sync_local_repo_dolt(repo_dir, run_fn=runner)
+        self.assertTrue(r7["pushed"])
+        self.assertIn(["bd", "dolt", "push", "--no-adopt"], calls)
+
+        calls.clear()
+        state["vc_rc"] = 1
+        r8 = sync_local_repo_dolt(repo_dir, run_fn=runner)
+        self.assertTrue(r8["pushed"])
+        self.assertIn(["bd", "dolt", "push", "--no-adopt"], calls)
+
+        calls.clear()
+        state["vc_rc"] = 0
+        state["vc_seq"] = [{"branch": "main", "commit": "c5"}, {"branch": "main", "commit": "c5"}]
+        sync_local_repo_dolt(repo_dir, run_fn=runner)
+        calls.clear()
+        state["vc_seq"] = [{"branch": "main", "commit": "c5"}, {"branch": "main", "commit": "c5"}]
+        r9 = sync_local_repo_dolt(repo_dir, skip_noop_push=False, run_fn=runner)
+        self.assertTrue(r9["pushed"])
+        self.assertIn(["bd", "dolt", "push", "--no-adopt"], calls)
+
+        calls.clear()
+        state["vc_seq"] = [{"branch": "main", "commit": "c5"}, {"branch": "main", "commit": "c6"}]
+        r_pull = sync_local_repo_dolt(repo_dir, pull=True, push=False, run_fn=runner)
+        self.assertTrue(r_pull["ok"])
+        calls.clear()
+        state["vc_seq"] = [{"branch": "main", "commit": "c6"}, {"branch": "main", "commit": "c6"}]
+        r_skip_after_pull = sync_local_repo_dolt(repo_dir, run_fn=runner)
+        self.assertTrue(r_skip_after_pull["push_skipped_noop"])
+
+        calls.clear()
+        state["vc_seq"] = [{"branch": "main", "commit": "c6"}, {"branch": "other", "commit": "c6"}, {"branch": "other", "commit": "c6"}]
+        r_branch_change = sync_local_repo_dolt(repo_dir, run_fn=runner)
+        self.assertTrue(r_branch_change["pushed"])
+        self.assertIn(["bd", "dolt", "push", "--no-adopt"], calls)
+
+    def test_sync_local_beads_repos_mux_pacing_and_pushed_repos(self) -> None:
+        class _Proc:
+            def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = "") -> None:
+                self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = stderr
+
+        r1 = self.tmp_path / "alpha"
+        r2 = self.tmp_path / "beta"
+        r3 = self.tmp_path / "noremote"
+        for d in (r1, r2, r3):
+            d.mkdir()
+
+        seen_envs: list[str] = []
+
+        def runner(cmd, cwd="", env=None, **_kw):
+            name = Path(cwd).name
+            if cmd[:3] == ["bd", "dolt", "remote"]:
+                if name == "noremote":
+                    return _Proc(0, "[]")
+                return _Proc(0, f'[{{"name":"origin","url":"git+ssh://git@git.butakov.su:2222/org/{name}.git"}}]')
+            if cmd[:4] == ["bd", "--readonly", "vc", "status"]:
+                return _Proc(0, json.dumps({"branch": "main", "commit": f"{name}-c1"}))
+            if env and "GIT_SSH_COMMAND" in env:
+                seen_envs.append(env["GIT_SSH_COMMAND"])
+            return _Proc(0, "")
+
+        sleeps: list[float] = []
+        with mock.patch.dict(os.environ, {"FACTORY_SSH_MUX": "1"}, clear=False):
+            os.environ.pop("GIT_SSH_COMMAND", None)
+            dry_out = sync_local_beads_repos([r1, r2, r3], dry_run=True, run_fn=runner, sleep_fn=sleeps.append)
+        self.assertEqual(sleeps, [])
+        self.assertFalse(dry_out["ssh_mux_active"])
+
+        with mock.patch.dict(os.environ, {"FACTORY_SSH_MUX": "1"}, clear=False):
+            os.environ.pop("GIT_SSH_COMMAND", None)
+            res = sync_local_beads_repos([r1, r2, r3], run_fn=runner, sleep_fn=sleeps.append)
+        self.assertTrue(res["ssh_mux_active"])
+        self.assertEqual(res["pushed"], 2)
+        self.assertEqual(res["push_skipped_noop"], 0)
+        self.assertEqual(res["pushed_repos"], ["alpha", "beta"])
+        self.assertEqual(sleeps, [0.4, 0.4])
+        self.assertTrue(seen_envs)
+        self.assertTrue(all("ControlMaster=auto" in cmd for cmd in seen_envs))
+
+        sleeps_warm: list[float] = []
+        with mock.patch.dict(os.environ, {"FACTORY_SSH_MUX": "0"}, clear=False):
+            res_warm = sync_local_beads_repos([r3, r3], run_fn=runner, sleep_fn=sleeps_warm.append)
+        self.assertFalse(res_warm["ssh_mux_active"])
+        self.assertEqual(sleeps_warm, [])
+
+    def test_sync_fleet_beads_targeted_converge_pull_and_legacy_fallback(self) -> None:
+        cfg = FleetConfig(role="master", host_name="bay-claw")
+        machines = [FleetMachine(name="archlinux", state="connected")]
+
+        conv_calls_zero: list[tuple[str, dict[str, object]]] = []
+        rep_zero = sync_fleet_beads(
+            cfg,
+            local_repos=[],
+            machines_override=machines,
+            local_beads_fn=lambda _r: {"repo_paths": [], "issues": [], "closed_issues": {}},
+            remote_snapshot_fn=lambda m: RemoteHostSnapshot(
+                machine=m,
+                state="connected",
+                ok=True,
+                beads_snapshot={"repo_paths": [], "issues": [], "closed_issues": {}},
+            ),
+            local_sync_fn=lambda _r, **kw: (
+                conv_calls_zero.append(("local", dict(kw)))
+                or {"ok": True, "synced": 2, "pushed": 0, "push_skipped_noop": 2, "pushed_repos": [], "failed": 0, "repos": []}
+            ),
+            remote_sync_fn=lambda m, **kw: (
+                conv_calls_zero.append((m, dict(kw)))
+                or {"ok": True, "synced": 2, "pushed": 0, "push_skipped_noop": 2, "pushed_repos": [], "failed": 0, "repos": []}
+            ),
+            timeout_s=30.0,
+        )
+        self.assertEqual(len(conv_calls_zero), 2)
+        self.assertEqual(conv_calls_zero[1][1]["timeout_s"], 180.0)
+        self.assertEqual(rep_zero["hosts"]["bay-claw"]["converge_pull"]["reason"], "no_remote_pushes")
+        self.assertEqual(rep_zero["summary"]["pushed_repos"], 0)
+        self.assertEqual(rep_zero["summary"]["push_skipped_noop"], 4)
+
+        conv_calls_subset: list[tuple[str, dict[str, object]]] = []
+        rep_subset = sync_fleet_beads(
+            cfg,
+            local_repos=[],
+            machines_override=machines,
+            local_beads_fn=lambda _r: {"repo_paths": [], "issues": [], "closed_issues": {}},
+            remote_snapshot_fn=lambda m: RemoteHostSnapshot(
+                machine=m,
+                state="connected",
+                ok=True,
+                beads_snapshot={"repo_paths": [], "issues": [], "closed_issues": {}},
+            ),
+            local_sync_fn=lambda _r, **kw: (
+                conv_calls_subset.append(("local", dict(kw)))
+                or {"ok": True, "synced": 2, "pushed": 0, "push_skipped_noop": 2, "pushed_repos": [], "failed": 0, "repos": []}
+            ),
+            remote_sync_fn=lambda m, **kw: (
+                conv_calls_subset.append((m, dict(kw)))
+                or {"ok": True, "synced": 2, "pushed": 1, "push_skipped_noop": 1, "pushed_repos": ["dotfiles"], "failed": 0, "repos": []}
+            ),
+            timeout_s=30.0,
+        )
+        self.assertEqual(len(conv_calls_subset), 3)
+        self.assertEqual(list(conv_calls_subset[2][1]["repo_filter"]), ["dotfiles"])
+        self.assertEqual(rep_subset["summary"]["pushed_repos"], 1)
+        self.assertEqual(rep_subset["summary"]["push_skipped_noop"], 3)
+
+        conv_calls_legacy: list[tuple[str, dict[str, object]]] = []
+        sync_fleet_beads(
+            cfg,
+            local_repos=[],
+            machines_override=machines,
+            local_beads_fn=lambda _r: {"repo_paths": [], "issues": [], "closed_issues": {}},
+            remote_snapshot_fn=lambda m: RemoteHostSnapshot(
+                machine=m,
+                state="connected",
+                ok=True,
+                beads_snapshot={"repo_paths": [], "issues": [], "closed_issues": {}},
+            ),
+            local_sync_fn=lambda _r, **kw: (
+                conv_calls_legacy.append(("local", dict(kw)))
+                or {"ok": True, "synced": 2, "failed": 0, "repos": []}
+            ),
+            remote_sync_fn=lambda m, **kw: (
+                conv_calls_legacy.append((m, dict(kw)))
+                or {"ok": True, "synced": 2, "failed": 0, "repos": []}
+            ),
+            timeout_s=30.0,
+        )
+        self.assertEqual(len(conv_calls_legacy), 3)
+        self.assertEqual(list(conv_calls_legacy[2][1]["repo_filter"]), [])
+
+        seen_timeouts: list[float] = []
+
+        def fake_remote_ctl(_machine, _argv, *, timeout_s=60.0, **_kw):
+            seen_timeouts.append(timeout_s)
+            return subprocess.CompletedProcess(["hc"], 0, '{"ok": true, "repos": []}', "")
+
+        with mock.patch.object(fleet, "run_remote_factory_ctl", side_effect=fake_remote_ctl):
+            fleet._run_remote_sync_beads("archlinux", timeout_s=30.0)
+            fleet._run_remote_sync_beads("archlinux", timeout_s=30.0, repo_filter=["dotfiles"])
+            fleet._run_remote_sync_beads("archlinux", timeout_s=30.0, remote_timeout_s=25.0)
+        self.assertEqual(seen_timeouts, [180.0, 45.0, 25.0])
 
     def test_relay_ceo_packet_to_master_finds_labeled_ceo_without_labels_field(self) -> None:
         calls: list[list[str]] = []

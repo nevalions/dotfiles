@@ -13,15 +13,53 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from .ssh_mux import ScopedSshMux, is_network_remote_url
 
-def _git_env(*, non_interactive: bool = True) -> dict[str, str]:
+DEFAULT_FRESHNESS_MAX_WORKERS = 1
+DEFAULT_FRESHNESS_PACE_S = 0.5
+DEFAULT_FRESHNESS_PACE_UNMUXED_S = 1.5
+
+
+def _resolve_freshness_max_workers(max_workers: int | None) -> int:
+    if max_workers is not None:
+        return max(1, int(max_workers))
+    raw = os.environ.get("FACTORY_GIT_FRESHNESS_MAX_WORKERS", "").strip()
+    if not raw:
+        return DEFAULT_FRESHNESS_MAX_WORKERS
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return DEFAULT_FRESHNESS_MAX_WORKERS
+    return max(1, min(parsed, 4))
+
+
+def _resolve_freshness_pace_s(pace_s: float | None, *, mux_active: bool) -> float:
+    if pace_s is not None:
+        return max(0.0, float(pace_s))
+    raw = os.environ.get("FACTORY_GIT_FRESHNESS_PACE_S", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return DEFAULT_FRESHNESS_PACE_S if mux_active else DEFAULT_FRESHNESS_PACE_UNMUXED_S
+
+
+def _git_env(
+    *,
+    non_interactive: bool = True,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     env = dict(os.environ)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     if non_interactive:
         env["GIT_TERMINAL_PROMPT"] = "0"
+    if extra_env:
+        env.update(extra_env)
     return env
 
 
@@ -30,6 +68,7 @@ def _run_git(
     *args: str,
     timeout: float = 10.0,
     non_interactive: bool = True,
+    extra_env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args],
@@ -37,7 +76,7 @@ def _run_git(
         capture_output=True,
         text=True,
         check=False,
-        env=_git_env(non_interactive=non_interactive),
+        env=_git_env(non_interactive=non_interactive, extra_env=extra_env),
         timeout=timeout,
     )
 
@@ -247,6 +286,7 @@ def _fetch_origin_branch(
     *,
     remote: str = "origin",
     fetch_timeout: float = 15.0,
+    extra_env: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
     try:
         proc = _run_git(
@@ -257,6 +297,7 @@ def _fetch_origin_branch(
             default_branch,
             timeout=fetch_timeout,
             non_interactive=True,
+            extra_env=extra_env,
         )
     except subprocess.TimeoutExpired:
         return (False, f"fetch timed out after {fetch_timeout:.0f}s")
@@ -371,6 +412,7 @@ def probe_repo_freshness(
     fetch: bool = False,
     fetch_timeout: float = 15.0,
     repo_name: str = "",
+    extra_env: Mapping[str, str] | None = None,
 ) -> RepoFreshness:
     """Inspect a primary git checkout without modifying its working tree or local branches."""
     raw = Path(repo_path).expanduser()
@@ -430,6 +472,7 @@ def probe_repo_freshness(
             eff_branch,
             remote=remote,
             fetch_timeout=fetch_timeout,
+            extra_env=extra_env,
         )
 
     remote_sha = (
@@ -713,6 +756,18 @@ def discover_freshness_repos(
     return out
 
 
+def _repo_will_network_fetch(repo_path: Path, *, remote: str = "origin") -> bool:
+    remote_url = _git_remote_url(repo_path, remote)
+    if not remote_url or not is_network_remote_url(remote_url):
+        return False
+    current_branch = _git_current_branch(repo_path)
+    eff_branch = _detect_default_branch(repo_path, remote=remote, current_branch=current_branch)
+    existing_remote_sha = _git_rev_parse(repo_path, f"refs/remotes/{remote}/{eff_branch}")
+    if not existing_remote_sha and not _remote_tracks_branches(repo_path, remote):
+        return False
+    return True
+
+
 def probe_local_repo_freshness(
     *,
     repos: Sequence[str | Path | tuple[str, Path]] | None = None,
@@ -721,7 +776,10 @@ def probe_local_repo_freshness(
     fetch: bool = False,
     fetch_timeout: float = 15.0,
     home: Path | None = None,
-    max_workers: int = 4,
+    max_workers: int | None = None,
+    pace_s: float | None = None,
+    use_ssh_mux: bool | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[RepoFreshness]:
     """Probe freshness for discovered or explicit local repositories."""
     base_home = (home or Path.home()).expanduser()
@@ -757,29 +815,84 @@ def probe_local_repo_freshness(
     if not targets:
         return []
 
-    if fetch and len(targets) > 1:
-        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(targets)))) as pool:
-            futs = [
-                pool.submit(
-                    probe_repo_freshness,
+    if not fetch:
+        return [
+            probe_repo_freshness(
+                path,
+                fetch=False,
+                fetch_timeout=fetch_timeout,
+                repo_name=name,
+            )
+            for name, path in targets
+        ]
+
+    eff_workers = min(_resolve_freshness_max_workers(max_workers), len(targets))
+    connect_timeout_s = int(max(5, min(fetch_timeout, 30)))
+
+    with ScopedSshMux(
+        enabled=use_ssh_mux,
+        connect_timeout_s=connect_timeout_s,
+    ) as mux:
+        extra_env = mux.env_overlay() or None
+        eff_pace_s = _resolve_freshness_pace_s(pace_s, mux_active=mux.active)
+
+        if eff_workers > 1:
+            gate_lock = threading.Lock()
+            next_slot: list[float | None] = [None]
+
+            def _paced_probe(name: str, path: Path) -> RepoFreshness:
+                if eff_pace_s > 0.0:
+                    should_pace = not path.exists() or (
+                        (path / ".git").exists() and _repo_will_network_fetch(path)
+                    )
+                    if should_pace:
+                        with gate_lock:
+                            now = time.monotonic()
+                            slot = next_slot[0]
+                            if slot is None:
+                                next_slot[0] = now + eff_pace_s
+                                wait_s = 0.0
+                            elif now < slot:
+                                wait_s = slot - now
+                                next_slot[0] = slot + eff_pace_s
+                            else:
+                                next_slot[0] = now + eff_pace_s
+                                wait_s = 0.0
+                        if wait_s > 0.0:
+                            sleep_fn(wait_s)
+                return probe_repo_freshness(
                     path,
                     fetch=True,
                     fetch_timeout=fetch_timeout,
                     repo_name=name,
+                    extra_env=extra_env,
                 )
-                for name, path in targets
-            ]
-            return [fut.result() for fut in futs]
 
-    return [
-        probe_repo_freshness(
-            path,
-            fetch=fetch,
-            fetch_timeout=fetch_timeout,
-            repo_name=name,
-        )
-        for name, path in targets
-    ]
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                futs = [pool.submit(_paced_probe, name, path) for name, path in targets]
+                return [fut.result() for fut in futs]
+
+        results: list[RepoFreshness] = []
+        pending_pace = False
+        for name, path in targets:
+            if pending_pace and eff_pace_s > 0.0:
+                skip_pace = path.exists() and (
+                    not (path / ".git").exists() or not _repo_will_network_fetch(path)
+                )
+                if not skip_pace:
+                    sleep_fn(eff_pace_s)
+                    pending_pace = False
+            res = probe_repo_freshness(
+                path,
+                fetch=True,
+                fetch_timeout=fetch_timeout,
+                repo_name=name,
+                extra_env=extra_env,
+            )
+            results.append(res)
+            if res.fetch_attempted and is_network_remote_url(res.remote_url):
+                pending_pace = True
+        return results
 
 
 @dataclass(frozen=True)

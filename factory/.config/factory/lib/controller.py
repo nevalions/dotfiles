@@ -15,6 +15,7 @@ import subprocess
 import threading
 import time
 import uuid
+import zlib
 from dataclasses import replace
 from datetime import tzinfo
 from pathlib import Path
@@ -421,6 +422,11 @@ from .git_freshness import (
     summarize_repo_freshness,
     summarize_repo_heal,
 )
+
+DEFAULT_GIT_FRESHNESS_INTERVAL_S = 900.0
+DEFAULT_GIT_FRESHNESS_WORKER_INTERVAL_S = 1800.0
+DEFAULT_GIT_FRESHNESS_MASTER_OFFSET_S = 180.0
+DEFAULT_GIT_FRESHNESS_BEADS_OFFSET_S = 120.0
 from .herdr_backends import (
     AGY_ELIGIBILITY_ERROR_RE,
     _probe_hc,
@@ -1589,6 +1595,7 @@ class FactoryController:
         self._wiki_hub_thread: threading.Thread | None = None
         self._git_freshness_thread: threading.Thread | None = None
         self._git_freshness_last_check: float = 0.0
+        self._git_freshness_init_monotonic: float = time.monotonic()
         self._git_freshness_offline_streaks: dict[str, int] = {}
         self._kube_watch_thread: threading.Thread | None = None
         self._proactive_thread: threading.Thread | None = None
@@ -4071,19 +4078,84 @@ class FactoryController:
                 }
         return report
 
-    def _maybe_kick_git_freshness_async(self) -> bool:
-        raw_interval = os.environ.get("FACTORY_GIT_FRESHNESS_INTERVAL_S", "600").strip()
+    def _resolve_git_freshness_interval_s(self) -> float:
+        raw_interval = os.environ.get("FACTORY_GIT_FRESHNESS_INTERVAL_S", "").strip()
+        if raw_interval:
+            try:
+                return float(raw_interval)
+            except ValueError:
+                pass
+        if self.fleet_config.is_worker():
+            raw_worker = os.environ.get("FACTORY_GIT_FRESHNESS_WORKER_INTERVAL_S", "").strip()
+            if raw_worker:
+                try:
+                    return float(raw_worker)
+                except ValueError:
+                    pass
+            return DEFAULT_GIT_FRESHNESS_WORKER_INTERVAL_S
+        return DEFAULT_GIT_FRESHNESS_INTERVAL_S
+
+    def _git_freshness_startup_offset_s(self, interval_s: float) -> float:
+        if interval_s <= 0.0:
+            return 0.0
+        raw_offset = os.environ.get("FACTORY_GIT_FRESHNESS_OFFSET_S", "").strip()
+        if raw_offset:
+            try:
+                return max(0.0, float(raw_offset))
+            except ValueError:
+                pass
+        if self.fleet_config.is_master():
+            return min(DEFAULT_GIT_FRESHNESS_MASTER_OFFSET_S, interval_s / 2.0)
+        if self.fleet_config.is_worker():
+            host_name = self.fleet_config.resolved_host_name() or ""
+            bucket = zlib.crc32(host_name.encode("utf-8", errors="replace")) % 600
+            offset = 300.0 + float(bucket)
+            return min(offset, max(0.0, interval_s - 1.0))
+        return 0.0
+
+    def _resolve_git_freshness_beads_offset_s(self) -> float:
+        raw_offset = os.environ.get("FACTORY_GIT_FRESHNESS_BEADS_OFFSET_S", "").strip()
+        if not raw_offset:
+            return DEFAULT_GIT_FRESHNESS_BEADS_OFFSET_S
         try:
-            interval_s = float(raw_interval)
+            return float(raw_offset)
         except ValueError:
-            interval_s = 600.0
+            return DEFAULT_GIT_FRESHNESS_BEADS_OFFSET_S
+
+    def _proactive_beads_sync_recent_or_active(self, beads_offset_s: float) -> bool:
+        if self._proactive_beads_sync_lock.locked():
+            return True
+        if beads_offset_s <= 0.0:
+            return False
+        persisted_last_ts = 0.0
+        state_path = self.ledger.db_path.parent / "proactive-beads-sync.json"
+        if state_path.is_file():
+            try:
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    persisted_last_ts = float(loaded.get("last_sync_at") or 0.0)
+            except (OSError, TypeError, ValueError):
+                persisted_last_ts = 0.0
+        last_ts = max(self._proactive_last_beads_sync, persisted_last_ts)
+        return last_ts > 0.0 and (time.time() - last_ts) < beads_offset_s
+
+    def _maybe_kick_git_freshness_async(self) -> bool:
+        interval_s = self._resolve_git_freshness_interval_s()
         if interval_s <= 0.0:
             return False
         if self._git_freshness_thread is not None and self._git_freshness_thread.is_alive():
             return False
         mono_now = time.monotonic()
-        if self._git_freshness_last_check > 0.0 and (mono_now - self._git_freshness_last_check) < interval_s:
+        if self._git_freshness_last_check == 0.0:
+            offset_s = self._git_freshness_startup_offset_s(interval_s)
+            if offset_s > 0.0 and (mono_now - self._git_freshness_init_monotonic) < offset_s:
+                return False
+        elif (mono_now - self._git_freshness_last_check) < interval_s:
             return False
+        if self.fleet_config.is_master():
+            beads_offset_s = self._resolve_git_freshness_beads_offset_s()
+            if self._proactive_beads_sync_recent_or_active(beads_offset_s):
+                return False
         self._git_freshness_last_check = mono_now
 
         def _runner() -> None:
@@ -4335,6 +4407,8 @@ class FactoryController:
             return {"attempted": False, "skipped": True, "reason": "dry_run"}
         if not self.fleet_config.is_master():
             return {"attempted": False, "skipped": True, "reason": "not_master"}
+        if self._git_freshness_thread is not None and self._git_freshness_thread.is_alive():
+            return {"attempted": False, "skipped": True, "reason": "git_freshness_active"}
         if not self._proactive_beads_sync_lock.acquire(blocking=False):
             return {"attempted": False, "skipped": True, "reason": "busy"}
 
@@ -4386,6 +4460,7 @@ class FactoryController:
                     local_repos=local_repos,
                     hc_binary=self.herdr.hc_binary,
                     timeout_s=timeout_s,
+                    remote_timeout_s=max(timeout_s, 180.0),
                 )
                 summary = raw.get("summary") if isinstance(raw, Mapping) and isinstance(raw.get("summary"), Mapping) else {}
                 ok = bool(summary.get("ok", raw.get("ok", False) if isinstance(raw, Mapping) else False))

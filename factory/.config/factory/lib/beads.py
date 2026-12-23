@@ -22,7 +22,33 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+
+from .ssh_mux import ScopedSshMux
+
+DEFAULT_BEADS_SYNC_PACE_S = 0.4
+DEFAULT_BEADS_SYNC_PACE_UNMUXED_S = 1.5
+_PULL_MERGE_STRIP_RE = re.compile(r"\b(?:no|0)\s+(?:merge(?:s|d)?|conflict(?:s|ed)?)\b", re.IGNORECASE)
+_PULL_MERGE_RE = re.compile(r"\b(?:merge(?:d|s|r)?|merging|conflict(?:s|ed)?)\b", re.IGNORECASE)
+_VC_UNCOMMITTED_KEYS = (
+    "uncommitted",
+    "dirty",
+    "has_uncommitted",
+    "staged",
+    "unstaged",
+    "untracked",
+    "changes",
+    "working_set",
+    "working_changes",
+)
+_VC_MERGING_KEYS = (
+    "merging",
+    "is_merging",
+    "merge_in_progress",
+    "in_merge",
+    "conflicts",
+    "merge_conflicts",
+)
 
 
 EXCLUDED_STATUSES: frozenset[str] = frozenset({"closed", "tombstone"})
@@ -2681,11 +2707,183 @@ def _normalize_git_remote_for_ls_remote(remote: str) -> str:
     return "origin"
 
 
+def _resolve_bd_sync_state_dir() -> Path:
+    candidates: list[Path] = []
+    env_dir = os.environ.get("FACTORY_BEADS_SYNC_STATE_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    else:
+        env_lock_dir = os.environ.get("FACTORY_BEADS_LOCK_DIR", "").strip()
+        if env_lock_dir:
+            candidates.append(Path(env_lock_dir).expanduser() / "sync-state")
+        else:
+            xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+            if xdg_state:
+                candidates.append(Path(xdg_state).expanduser() / "factory" / "beads-sync-state")
+            else:
+                candidates.append(Path.home() / ".local" / "state" / "factory" / "beads-sync-state")
+    candidates.append(Path(tempfile.gettempdir()) / f"factory-bd-sync-state-{os.getuid()}")
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            if os.access(candidate, os.W_OK | os.X_OK):
+                return candidate
+        except OSError:
+            continue
+    return Path(tempfile.gettempdir())
+
+
+def _dolt_sync_state_path(repo_root: Path) -> Path:
+    try:
+        resolved = repo_root.resolve()
+    except OSError:
+        resolved = repo_root
+    digest = hashlib.sha1(str(resolved).encode("utf-8", errors="replace")).hexdigest()[:16]
+    return _resolve_bd_sync_state_dir() / f"bd-sync-{digest}.json"
+
+
+def _remotes_signature(remotes: Sequence[Mapping[str, Any]]) -> str:
+    pairs = sorted(
+        (str(item.get("name") or ""), str(item.get("url") or ""))
+        for item in remotes
+        if isinstance(item, Mapping)
+    )
+    encoded = json.dumps(pairs, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha1(encoded).hexdigest()
+
+
+def _resolve_beads_sync_pace_s(pace_s: float | None, *, mux_active: bool) -> float:
+    if pace_s is not None:
+        return max(0.0, float(pace_s))
+    raw = os.environ.get("FACTORY_BEADS_SYNC_PACE_S", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return DEFAULT_BEADS_SYNC_PACE_S if mux_active else DEFAULT_BEADS_SYNC_PACE_UNMUXED_S
+
+
+def _run_with_extra_env(
+    runner: Any,
+    cmd: list[str],
+    *,
+    cwd: str,
+    timeout: float,
+    extra_env: Mapping[str, str] | None = None,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "check": False,
+    }
+    if extra_env:
+        env = dict(os.environ)
+        env.update(extra_env)
+        kwargs["env"] = env
+    return runner(cmd, **kwargs)
+
+
+def _read_bd_vc_status(
+    repo_path: str | Path,
+    *,
+    timeout: float = 10.0,
+    run_fn: Any = None,
+) -> dict[str, Any]:
+    runner = run_fn or subprocess.run
+    try:
+        proc = runner(
+            ["bd", "--readonly", "vc", "status", "--json"],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {"ok": False}
+    if proc.returncode != 0:
+        return {"ok": False}
+    parsed = _extract_json(proc.stdout or "")
+    if not isinstance(parsed, dict):
+        return {"ok": False}
+    commit = str(parsed.get("commit") or "").strip()
+    if not commit:
+        return {"ok": False}
+    branch = str(parsed.get("branch") or "").strip()
+    has_uncommitted = any(bool(parsed.get(k)) for k in _VC_UNCOMMITTED_KEYS)
+    merging = any(bool(parsed.get(k)) for k in _VC_MERGING_KEYS)
+    return {
+        "ok": True,
+        "branch": branch,
+        "commit": commit,
+        "has_uncommitted": has_uncommitted,
+        "merging": merging,
+    }
+
+
+def _load_dolt_sync_state(repo_root: Path) -> dict[str, Any] | None:
+    path = _dolt_sync_state_path(repo_root)
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    if not loaded.get("remote_sig") or not loaded.get("commit"):
+        return None
+    return loaded
+
+
+def _save_dolt_sync_state(
+    repo_root: Path,
+    *,
+    branch: str,
+    remote_sig: str,
+    commit: str,
+) -> None:
+    if not remote_sig or not commit:
+        return
+    path = _dolt_sync_state_path(repo_root)
+    tmp_path = path.with_suffix(".json.tmp")
+    payload = {
+        "branch": branch,
+        "remote_sig": remote_sig,
+        "commit": commit,
+        "updated_at": time.time(),
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, path)
+    except OSError:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+
+
+def _pull_output_indicates_merge(proc: Any) -> bool:
+    stdout = getattr(proc, "stdout", "") or ""
+    stderr = getattr(proc, "stderr", "") or ""
+    combined = f"{stdout}\n{stderr}".strip()
+    if not combined:
+        return False
+    cleaned = _PULL_MERGE_STRIP_RE.sub("", combined)
+    return bool(_PULL_MERGE_RE.search(cleaned))
+
+
 def probe_remote_dolt_ref(
     repo_root: str | Path,
     *,
     timeout: float = 15.0,
     run_fn: Any = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Check whether the repo's sync.remote (or origin) advertises `refs/dolt/data` via `git ls-remote`."""
     root_path = Path(repo_root).expanduser()
@@ -2699,13 +2897,12 @@ def probe_remote_dolt_ref(
     cmd = ["git", "ls-remote", target_remote, "refs/dolt/data"]
     runner = run_fn or subprocess.run
     try:
-        proc = runner(
+        proc = _run_with_extra_env(
+            runner,
             cmd,
             cwd=str(resolved),
-            capture_output=True,
-            text=True,
             timeout=timeout,
-            check=False,
+            extra_env=extra_env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {
@@ -2752,6 +2949,8 @@ def sync_local_repo_dolt(
     bootstrap: bool = False,
     timeout: float = 30.0,
     run_fn: Any = None,
+    extra_env: Mapping[str, str] | None = None,
+    skip_noop_push: bool = True,
 ) -> dict[str, Any]:
     """Safely pull then push embedded Dolt beads for `repo_root` when a remote is configured."""
     root_path = Path(repo_root).expanduser()
@@ -2804,7 +3003,12 @@ def sync_local_repo_dolt(
                         "error": remote_err,
                         "hint": "Local embedded Dolt DB missing; run factory-ctl fleet sync-beads --bootstrap --dry-run to probe remote refs/dolt/data.",
                     }
-                probe = probe_remote_dolt_ref(resolved, timeout=min(timeout, 15.0), run_fn=runner)
+                probe = probe_remote_dolt_ref(
+                    resolved,
+                    timeout=min(timeout, 15.0),
+                    run_fn=runner,
+                    extra_env=extra_env,
+                )
                 if not probe["ok"]:
                     return {
                         "repo": repo_name,
@@ -2878,16 +3082,16 @@ def sync_local_repo_dolt(
                         "ref_sha": probe["ref_sha"],
                     }
                 ]
+                pushed = False
                 try:
                     with _repo_bd_lock(resolved, timeout=timeout):
                         try:
-                            boot_proc = runner(
+                            boot_proc = _run_with_extra_env(
+                                runner,
                                 bootstrap_cmd,
                                 cwd=repo_path,
-                                capture_output=True,
-                                text=True,
                                 timeout=timeout,
-                                check=False,
+                                extra_env=extra_env,
                             )
                         except (OSError, subprocess.TimeoutExpired) as exc:
                             err = str(exc)
@@ -2901,6 +3105,9 @@ def sync_local_repo_dolt(
                                 "git_remote": probe["remote"],
                                 "remote_dolt_ref": probe["ref_sha"],
                                 "actions": actions,
+                                "did_network_io": True,
+                                "pushed": False,
+                                "push_skipped_noop": False,
                                 "error": err,
                             }
                         if boot_proc.returncode != 0:
@@ -2919,6 +3126,9 @@ def sync_local_repo_dolt(
                                 "git_remote": probe["remote"],
                                 "remote_dolt_ref": probe["ref_sha"],
                                 "actions": actions,
+                                "did_network_io": True,
+                                "pushed": False,
+                                "push_skipped_noop": False,
                                 "error": err,
                             }
                         actions.append({"action": "bootstrap", "cmd": bootstrap_cmd, "ok": True})
@@ -2938,6 +3148,9 @@ def sync_local_repo_dolt(
                                 "git_remote": probe["remote"],
                                 "remote_dolt_ref": probe["ref_sha"],
                                 "actions": actions,
+                                "did_network_io": True,
+                                "pushed": False,
+                                "push_skipped_noop": False,
                                 "error": post_remote_err,
                             }
                         if remotes:
@@ -2948,13 +3161,12 @@ def sync_local_repo_dolt(
                                 post_steps.append(("push", push_cmd))
                             for action_name, cmd in post_steps:
                                 try:
-                                    proc = runner(
+                                    proc = _run_with_extra_env(
+                                        runner,
                                         cmd,
                                         cwd=repo_path,
-                                        capture_output=True,
-                                        text=True,
                                         timeout=timeout,
-                                        check=False,
+                                        extra_env=extra_env,
                                     )
                                 except (OSError, subprocess.TimeoutExpired) as exc:
                                     err = str(exc)
@@ -2969,6 +3181,9 @@ def sync_local_repo_dolt(
                                         "git_remote": probe["remote"],
                                         "remote_dolt_ref": probe["ref_sha"],
                                         "actions": actions,
+                                        "did_network_io": True,
+                                        "pushed": pushed,
+                                        "push_skipped_noop": False,
                                         "error": err,
                                     }
                                 if proc.returncode != 0:
@@ -2988,9 +3203,31 @@ def sync_local_repo_dolt(
                                         "git_remote": probe["remote"],
                                         "remote_dolt_ref": probe["ref_sha"],
                                         "actions": actions,
+                                        "did_network_io": True,
+                                        "pushed": pushed,
+                                        "push_skipped_noop": False,
                                         "error": err,
                                     }
                                 actions.append({"action": action_name, "cmd": cmd, "ok": True})
+                                if action_name == "push":
+                                    pushed = True
+                            if pushed and skip_noop_push:
+                                vc_post = _read_bd_vc_status(
+                                    resolved,
+                                    timeout=min(timeout, 10.0),
+                                    run_fn=runner,
+                                )
+                                if (
+                                    vc_post["ok"]
+                                    and not vc_post["has_uncommitted"]
+                                    and not vc_post["merging"]
+                                ):
+                                    _save_dolt_sync_state(
+                                        resolved,
+                                        branch=vc_post["branch"],
+                                        remote_sig=_remotes_signature(remotes),
+                                        commit=vc_post["commit"],
+                                    )
                 except OSError as exc:
                     return {
                         "repo": repo_name,
@@ -3001,6 +3238,9 @@ def sync_local_repo_dolt(
                         "git_remote": probe["remote"],
                         "remote_dolt_ref": probe["ref_sha"],
                         "actions": actions,
+                        "did_network_io": True,
+                        "pushed": False,
+                        "push_skipped_noop": False,
                         "error": str(exc),
                     }
                 return {
@@ -3013,6 +3253,9 @@ def sync_local_repo_dolt(
                     "remote_dolt_ref": probe["ref_sha"],
                     "remotes": remotes,
                     "actions": actions,
+                    "did_network_io": True,
+                    "pushed": pushed,
+                    "push_skipped_noop": False,
                 }
         return {
             "repo": repo_name,
@@ -3049,27 +3292,39 @@ def sync_local_repo_dolt(
         }
 
     actions: list[dict[str, Any]] = []
-    steps: list[tuple[str, list[str]]] = []
-    if pull:
-        steps.append(("pull", pull_cmd))
-    if push:
-        steps.append(("push", push_cmd))
+    remote_sig = _remotes_signature(remotes)
+    pushed = False
+    push_skipped_noop = False
+    did_network_io = False
 
     try:
         with _repo_bd_lock(resolved, timeout=timeout):
-            for action_name, cmd in steps:
+            saved_state = _load_dolt_sync_state(resolved) if skip_noop_push else None
+            state_matches_remote = bool(
+                saved_state and saved_state.get("remote_sig") == remote_sig
+            )
+            vc_pre: dict[str, Any] | None = None
+            if skip_noop_push and state_matches_remote:
+                vc_pre = _read_bd_vc_status(
+                    resolved,
+                    timeout=min(timeout, 10.0),
+                    run_fn=runner,
+                )
+
+            pull_proc: Any = None
+            if pull:
+                did_network_io = True
                 try:
-                    proc = runner(
-                        cmd,
+                    pull_proc = _run_with_extra_env(
+                        runner,
+                        pull_cmd,
                         cwd=repo_path,
-                        capture_output=True,
-                        text=True,
                         timeout=timeout,
-                        check=False,
+                        extra_env=extra_env,
                     )
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     err = str(exc)
-                    actions.append({"action": action_name, "cmd": cmd, "ok": False, "error": err})
+                    actions.append({"action": "pull", "cmd": pull_cmd, "ok": False, "error": err})
                     return {
                         "repo": repo_name,
                         "repo_path": repo_path,
@@ -3077,11 +3332,14 @@ def sync_local_repo_dolt(
                         "status": "error",
                         "remotes": remotes,
                         "actions": actions,
+                        "did_network_io": did_network_io,
+                        "pushed": False,
+                        "push_skipped_noop": False,
                         "error": err,
                     }
-                if proc.returncode != 0:
-                    err = (proc.stderr or proc.stdout or f"bd dolt {action_name} exited with code {proc.returncode}").strip()
-                    actions.append({"action": action_name, "cmd": cmd, "ok": False, "error": err})
+                if pull_proc.returncode != 0:
+                    err = (pull_proc.stderr or pull_proc.stdout or f"bd dolt pull exited with code {pull_proc.returncode}").strip()
+                    actions.append({"action": "pull", "cmd": pull_cmd, "ok": False, "error": err})
                     return {
                         "repo": repo_name,
                         "repo_path": repo_path,
@@ -3089,9 +3347,141 @@ def sync_local_repo_dolt(
                         "status": "error",
                         "remotes": remotes,
                         "actions": actions,
+                        "did_network_io": did_network_io,
+                        "pushed": False,
+                        "push_skipped_noop": False,
                         "error": err,
                     }
-                actions.append({"action": action_name, "cmd": cmd, "ok": True})
+                actions.append({"action": "pull", "cmd": pull_cmd, "ok": True})
+
+            pre_matches = bool(
+                skip_noop_push
+                and state_matches_remote
+                and saved_state is not None
+                and vc_pre is not None
+                and vc_pre.get("ok")
+                and vc_pre.get("branch") == saved_state.get("branch")
+                and vc_pre.get("commit") == saved_state.get("commit")
+                and not vc_pre.get("has_uncommitted")
+                and not vc_pre.get("merging")
+            )
+
+            if push:
+                can_skip_push = False
+                vc_post_skip: dict[str, Any] | None = None
+                if pre_matches:
+                    if pull:
+                        vc_post_skip = _read_bd_vc_status(
+                            resolved,
+                            timeout=min(timeout, 10.0),
+                            run_fn=runner,
+                        )
+                        can_skip_push = bool(
+                            vc_post_skip.get("ok")
+                            and saved_state is not None
+                            and vc_post_skip.get("branch") == saved_state.get("branch")
+                            and not vc_post_skip.get("has_uncommitted")
+                            and not vc_post_skip.get("merging")
+                            and not _pull_output_indicates_merge(pull_proc)
+                        )
+                    else:
+                        can_skip_push = True
+
+                if can_skip_push:
+                    push_skipped_noop = True
+                    actions.append(
+                        {
+                            "action": "push",
+                            "cmd": push_cmd,
+                            "ok": True,
+                            "skipped": True,
+                            "reason": "no_unpushed_commits",
+                        }
+                    )
+                    state_vc = vc_post_skip if vc_post_skip is not None else vc_pre
+                    if state_vc and state_vc.get("ok"):
+                        _save_dolt_sync_state(
+                            resolved,
+                            branch=state_vc["branch"],
+                            remote_sig=remote_sig,
+                            commit=state_vc["commit"],
+                        )
+                else:
+                    did_network_io = True
+                    try:
+                        push_proc = _run_with_extra_env(
+                            runner,
+                            push_cmd,
+                            cwd=repo_path,
+                            timeout=timeout,
+                            extra_env=extra_env,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        err = str(exc)
+                        actions.append({"action": "push", "cmd": push_cmd, "ok": False, "error": err})
+                        return {
+                            "repo": repo_name,
+                            "repo_path": repo_path,
+                            "ok": False,
+                            "status": "error",
+                            "remotes": remotes,
+                            "actions": actions,
+                            "did_network_io": did_network_io,
+                            "pushed": False,
+                            "push_skipped_noop": False,
+                            "error": err,
+                        }
+                    if push_proc.returncode != 0:
+                        err = (push_proc.stderr or push_proc.stdout or f"bd dolt push exited with code {push_proc.returncode}").strip()
+                        actions.append({"action": "push", "cmd": push_cmd, "ok": False, "error": err})
+                        return {
+                            "repo": repo_name,
+                            "repo_path": repo_path,
+                            "ok": False,
+                            "status": "error",
+                            "remotes": remotes,
+                            "actions": actions,
+                            "did_network_io": did_network_io,
+                            "pushed": False,
+                            "push_skipped_noop": False,
+                            "error": err,
+                        }
+                    actions.append({"action": "push", "cmd": push_cmd, "ok": True})
+                    pushed = True
+                    if skip_noop_push:
+                        vc_post = _read_bd_vc_status(
+                            resolved,
+                            timeout=min(timeout, 10.0),
+                            run_fn=runner,
+                        )
+                        if (
+                            vc_post["ok"]
+                            and not vc_post["has_uncommitted"]
+                            and not vc_post["merging"]
+                        ):
+                            _save_dolt_sync_state(
+                                resolved,
+                                branch=vc_post["branch"],
+                                remote_sig=remote_sig,
+                                commit=vc_post["commit"],
+                            )
+            elif pull and pre_matches and not _pull_output_indicates_merge(pull_proc):
+                vc_post = _read_bd_vc_status(
+                    resolved,
+                    timeout=min(timeout, 10.0),
+                    run_fn=runner,
+                )
+                if (
+                    vc_post["ok"]
+                    and not vc_post["has_uncommitted"]
+                    and not vc_post["merging"]
+                ):
+                    _save_dolt_sync_state(
+                        resolved,
+                        branch=vc_post["branch"],
+                        remote_sig=remote_sig,
+                        commit=vc_post["commit"],
+                    )
     except OSError as exc:
         return {
             "repo": repo_name,
@@ -3100,6 +3490,9 @@ def sync_local_repo_dolt(
             "status": "error",
             "remotes": remotes,
             "actions": actions,
+            "did_network_io": did_network_io,
+            "pushed": pushed,
+            "push_skipped_noop": push_skipped_noop,
             "error": str(exc),
         }
 
@@ -3110,6 +3503,9 @@ def sync_local_repo_dolt(
         "status": "synced",
         "remotes": remotes,
         "actions": actions,
+        "did_network_io": did_network_io,
+        "pushed": pushed,
+        "push_skipped_noop": push_skipped_noop,
     }
 
 
@@ -3124,6 +3520,10 @@ def sync_local_beads_repos(
     repo_filter: Sequence[str] = (),
     timeout: float = 30.0,
     run_fn: Any = None,
+    skip_noop_push: bool = True,
+    pace_s: float | None = None,
+    use_ssh_mux: bool | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Run `sync_local_repo_dolt` across unique discovered repos, returning a summary dict."""
     unique_repos: list[Path] = []
@@ -3149,46 +3549,99 @@ def sync_local_beads_repos(
         unique_repos = filtered
 
     results: list[dict[str, Any]] = []
+    pushed_repos: list[str] = []
     synced = 0
     would_sync = 0
+    pushed = 0
+    push_skipped_noop = 0
     bootstrapped = 0
     would_bootstrap = 0
     skipped_no_remote = 0
     skipped_no_remote_dolt_ref = 0
     failed = 0
-    for path in unique_repos:
-        res = sync_local_repo_dolt(
-            path,
-            pull=pull,
-            push=push,
-            dry_run=dry_run,
-            strategy=strategy,
-            bootstrap=bootstrap,
-            timeout=timeout,
-            run_fn=run_fn,
-        )
-        results.append(res)
-        status = res.get("status")
-        if not res.get("ok"):
-            failed += 1
-        elif status == "skipped_no_remote":
-            skipped_no_remote += 1
-        elif status == "skipped_no_remote_dolt_ref":
-            skipped_no_remote_dolt_ref += 1
-        elif status == "would_sync":
-            would_sync += 1
-        elif status == "would_bootstrap":
-            would_bootstrap += 1
-        elif status == "bootstrapped":
-            bootstrapped += 1
-        elif status == "synced":
-            synced += 1
+    ssh_mux_active = False
+
+    use_mux_ctx = bool(not dry_run and (pull or push) and unique_repos)
+    connect_timeout_s = int(max(5, min(timeout, 30)))
+
+    def _run_loop(extra_env: Mapping[str, str] | None, eff_pace_s: float) -> None:
+        nonlocal synced, would_sync, pushed, push_skipped_noop
+        nonlocal bootstrapped, would_bootstrap, skipped_no_remote
+        nonlocal skipped_no_remote_dolt_ref, failed
+        pending_pace = False
+        for path in unique_repos:
+            if not dry_run and pending_pace and eff_pace_s > 0.0:
+                sleep_fn(eff_pace_s)
+                pending_pace = False
+            res = sync_local_repo_dolt(
+                path,
+                pull=pull,
+                push=push,
+                dry_run=dry_run,
+                strategy=strategy,
+                bootstrap=bootstrap,
+                timeout=timeout,
+                run_fn=run_fn,
+                extra_env=extra_env,
+                skip_noop_push=skip_noop_push,
+            )
+            results.append(res)
+            status = res.get("status")
+            if res.get("pushed") or res.get("bootstrapped"):
+                canon = canonical_repo_name(str(res.get("repo") or path.name), str(path))
+                if canon:
+                    pushed_repos.append(canon)
+            if res.get("pushed"):
+                pushed += 1
+            if res.get("push_skipped_noop"):
+                push_skipped_noop += 1
+            if not res.get("ok"):
+                failed += 1
+            elif status == "skipped_no_remote":
+                skipped_no_remote += 1
+            elif status == "skipped_no_remote_dolt_ref":
+                skipped_no_remote_dolt_ref += 1
+            elif status == "would_sync":
+                would_sync += 1
+            elif status == "would_bootstrap":
+                would_bootstrap += 1
+            elif status == "bootstrapped":
+                bootstrapped += 1
+            elif status == "synced":
+                synced += 1
+            did_net = bool(res.get("did_network_io"))
+            if not did_net:
+                for act in res.get("actions") or ():
+                    if (
+                        isinstance(act, Mapping)
+                        and not act.get("skipped")
+                        and act.get("action") in ("pull", "push", "bootstrap", "probe_remote_dolt_ref")
+                    ):
+                        did_net = True
+                        break
+            if did_net:
+                pending_pace = True
+
+    if use_mux_ctx:
+        with ScopedSshMux(
+            enabled=use_ssh_mux,
+            connect_timeout_s=connect_timeout_s,
+        ) as mux:
+            ssh_mux_active = bool(mux.active)
+            eff_pace_s = _resolve_beads_sync_pace_s(pace_s, mux_active=mux.active)
+            _run_loop(mux.env_overlay() or None, eff_pace_s)
+    else:
+        _run_loop(None, 0.0)
 
     return {
         "dry_run": dry_run,
         "repos": results,
         "synced": synced,
         "would_sync": would_sync,
+        "pushed": pushed,
+        "push_skipped_noop": push_skipped_noop,
+        "pushed_repos": pushed_repos,
+        "ssh_mux_active": ssh_mux_active,
         "bootstrapped": bootstrapped,
         "would_bootstrap": would_bootstrap,
         "skipped_no_remote": skipped_no_remote,
@@ -3208,7 +3661,23 @@ def _best_effort_bd_dolt_push(repo_path: Path, *, timeout: float = 30.0) -> bool
                 timeout=timeout,
                 check=False,
             )
-            return proc.returncode == 0
+            if proc.returncode != 0:
+                return False
+            remotes, remote_err = list_dolt_remotes(repo_path, timeout=min(timeout, 10.0))
+            if not remote_err and remotes:
+                vc_post = _read_bd_vc_status(repo_path, timeout=min(timeout, 10.0))
+                if (
+                    vc_post["ok"]
+                    and not vc_post["has_uncommitted"]
+                    and not vc_post["merging"]
+                ):
+                    _save_dolt_sync_state(
+                        repo_path,
+                        branch=vc_post["branch"],
+                        remote_sig=_remotes_signature(remotes),
+                        commit=vc_post["commit"],
+                    )
+            return True
     except (OSError, subprocess.TimeoutExpired):
         return False
 

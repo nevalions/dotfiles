@@ -1889,5 +1889,226 @@ class TestPinnedTagOrphanedRebaseAndHealRepos(unittest.TestCase):
             self.assertIn('OK:{"summary":{"ok":false}}', fw.stdout)
 
 
+class TestSshThrottlingMuxAndStagger(unittest.TestCase):
+    def test_max_workers_default_and_env_clamp(self) -> None:
+        self.assertEqual(gf_mod.DEFAULT_FRESHNESS_MAX_WORKERS, 1)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FACTORY_GIT_FRESHNESS_MAX_WORKERS", None)
+            self.assertEqual(gf_mod._resolve_freshness_max_workers(None), 1)
+        with mock.patch.dict(os.environ, {"FACTORY_GIT_FRESHNESS_MAX_WORKERS": "99"}, clear=False):
+            self.assertEqual(gf_mod._resolve_freshness_max_workers(None), 4)
+        with mock.patch.dict(os.environ, {"FACTORY_GIT_FRESHNESS_MAX_WORKERS": "0"}, clear=False):
+            self.assertEqual(gf_mod._resolve_freshness_max_workers(None), 1)
+        with mock.patch.dict(os.environ, {"FACTORY_GIT_FRESHNESS_MAX_WORKERS": "bad"}, clear=False):
+            self.assertEqual(gf_mod._resolve_freshness_max_workers(None), 1)
+        self.assertEqual(gf_mod._resolve_freshness_max_workers(2), 2)
+
+    def test_probe_local_repo_freshness_mux_env_and_pacing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            local_a, _ = _init_repo_with_origin(base, name="local_a")
+            local_b, _ = _init_repo_with_origin(base, name="local_b")
+            sleeps_local: list[float] = []
+            local_res = probe_local_repo_freshness(
+                repos=[local_a, local_b],
+                fetch=True,
+                sleep_fn=sleeps_local.append,
+            )
+            self.assertEqual(len(local_res), 2)
+            self.assertEqual(sleeps_local, [])
+
+            seen_envs: list[dict[str, str] | None] = []
+
+            def fake_probe(path, *, fetch=False, fetch_timeout=15.0, repo_name="", extra_env=None):
+                seen_envs.append(dict(extra_env) if extra_env else None)
+                is_net = repo_name.startswith("net")
+                return gf_mod.RepoFreshness(
+                    repo_name=repo_name,
+                    repo_path=str(path),
+                    default_branch="main",
+                    current_branch="main",
+                    remote="origin",
+                    remote_url="ssh://git@git.butakov.su:2222/o/r.git" if is_net else str(path),
+                    head_sha="abc",
+                    local_default_sha="abc",
+                    remote_sha="abc",
+                    behind_count=0,
+                    ahead_count=0,
+                    dirty=False,
+                    fetch_attempted=fetch and is_net,
+                    fetch_ok=True if (fetch and is_net) else None,
+                    fetch_error="",
+                    status="fresh",
+                    checked_at=0.0,
+                )
+
+            targets = [
+                ("net1", base / "missing-net1"),
+                ("net2", base / "missing-net2"),
+                ("local1", local_a),
+                ("net3", base / "missing-net3"),
+            ]
+            sleeps_net: list[float] = []
+            with mock.patch.object(gf_mod, "probe_repo_freshness", side_effect=fake_probe):
+                res_no_fetch = probe_local_repo_freshness(
+                    repos=targets,
+                    fetch=False,
+                    sleep_fn=sleeps_net.append,
+                )
+            self.assertEqual([r.repo_name for r in res_no_fetch], ["net1", "net2", "local1", "net3"])
+            self.assertEqual(sleeps_net, [])
+            self.assertTrue(all(e is None for e in seen_envs))
+
+            seen_envs.clear()
+            with (
+                mock.patch.dict(os.environ, {"FACTORY_SSH_MUX": "1"}, clear=False),
+                mock.patch.object(gf_mod, "probe_repo_freshness", side_effect=fake_probe),
+            ):
+                os.environ.pop("GIT_SSH_COMMAND", None)
+                res_mux = probe_local_repo_freshness(
+                    repos=targets,
+                    fetch=True,
+                    sleep_fn=sleeps_net.append,
+                )
+            self.assertEqual([r.repo_name for r in res_mux], ["net1", "net2", "local1", "net3"])
+            self.assertEqual(sleeps_net, [0.5, 0.5])
+            self.assertEqual(len(seen_envs), 4)
+            for env_map in seen_envs:
+                self.assertIsNotNone(env_map)
+                self.assertIn("ControlMaster=auto", env_map["GIT_SSH_COMMAND"])
+                self.assertIn("ConnectionAttempts=1", env_map["GIT_SSH_COMMAND"])
+
+            seen_envs.clear()
+            sleeps_unmuxed: list[float] = []
+            with (
+                mock.patch.dict(os.environ, {"FACTORY_SSH_MUX": "0"}, clear=False),
+                mock.patch.object(gf_mod, "probe_repo_freshness", side_effect=fake_probe),
+            ):
+                probe_local_repo_freshness(
+                    repos=[targets[0], targets[1]],
+                    fetch=True,
+                    sleep_fn=sleeps_unmuxed.append,
+                )
+            self.assertEqual(sleeps_unmuxed, [1.5])
+            self.assertEqual(seen_envs, [None, None])
+
+    def test_probe_local_repo_freshness_multi_worker_order_and_pacing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            targets = [
+                ("net1", base / "n1"),
+                ("net2", base / "n2"),
+                ("net3", base / "n3"),
+            ]
+            sleeps: list[float] = []
+
+            def fake_probe(path, *, fetch=False, fetch_timeout=15.0, repo_name="", extra_env=None):
+                return gf_mod.RepoFreshness(
+                    repo_name=repo_name,
+                    repo_path=str(path),
+                    default_branch="main",
+                    current_branch="main",
+                    remote="origin",
+                    remote_url="ssh://git@git.butakov.su:2222/o/r.git",
+                    head_sha="abc",
+                    local_default_sha="abc",
+                    remote_sha="abc",
+                    behind_count=0,
+                    ahead_count=0,
+                    dirty=False,
+                    fetch_attempted=True,
+                    fetch_ok=True,
+                    fetch_error="",
+                    status="fresh",
+                    checked_at=0.0,
+                )
+
+            with mock.patch.object(gf_mod, "probe_repo_freshness", side_effect=fake_probe):
+                results = probe_local_repo_freshness(
+                    repos=targets,
+                    fetch=True,
+                    max_workers=2,
+                    pace_s=0.5,
+                    sleep_fn=sleeps.append,
+                )
+            self.assertEqual([r.repo_name for r in results], ["net1", "net2", "net3"])
+            self.assertEqual(len(sleeps), 2)
+            self.assertTrue(all(w > 0.0 for w in sleeps))
+
+    def test_controller_git_freshness_role_intervals_stagger_and_beads_deferral(self) -> None:
+        from lib.fleet import FleetConfig
+
+        def _make_ctl(td: Path, *, role: str, host_name: str) -> FactoryController:
+            return FactoryController(
+                ledger=FactoryLedger(td / f"{role}-{host_name}.db"),
+                herdr=HerdrClient(dry_run=True),
+                jev=FactoryJevRouter(active_gates={}, jev_client=_StubJevClient(), sink=lambda _r: None),
+                fleet_config=FleetConfig(role=role, host_name=host_name),
+                dry_run=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            master = _make_ctl(td, role="master", host_name="bay-claw")
+            worker_a = _make_ctl(td, role="worker", host_name="archlinux")
+            worker_b = _make_ctl(td, role="worker", host_name="asus-nix")
+            standalone = _make_ctl(td, role="standalone", host_name="solo")
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("FACTORY_GIT_FRESHNESS_")
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                self.assertEqual(master._resolve_git_freshness_interval_s(), 900.0)
+                self.assertEqual(standalone._resolve_git_freshness_interval_s(), 900.0)
+                self.assertEqual(worker_a._resolve_git_freshness_interval_s(), 1800.0)
+
+                master_off = master._git_freshness_startup_offset_s(900.0)
+                self.assertEqual(master_off, 180.0)
+                self.assertEqual(standalone._git_freshness_startup_offset_s(900.0), 0.0)
+
+                wa_off_1 = worker_a._git_freshness_startup_offset_s(1800.0)
+                wa_off_2 = worker_a._git_freshness_startup_offset_s(1800.0)
+                wb_off = worker_b._git_freshness_startup_offset_s(1800.0)
+                self.assertEqual(wa_off_1, wa_off_2)
+                self.assertGreaterEqual(wa_off_1, 300.0)
+                self.assertLess(wa_off_1, 900.0)
+                self.assertGreaterEqual(wb_off, 300.0)
+                self.assertLess(wb_off, 900.0)
+                self.assertLess(worker_a._git_freshness_startup_offset_s(400.0), 400.0)
+
+                with mock.patch.object(master, "sync_git_freshness_alerts") as sync_mock:
+                    self.assertFalse(master._maybe_kick_git_freshness_async())
+                    sync_mock.assert_not_called()
+
+                    master._git_freshness_init_monotonic -= 181.0
+                    state_path = master.ledger.db_path.parent / "proactive-beads-sync.json"
+                    import time as _time
+
+                    state_path.write_text(
+                        json.dumps({"last_sync_at": _time.time(), "ok": True}),
+                        encoding="utf-8",
+                    )
+                    self.assertFalse(master._maybe_kick_git_freshness_async())
+                    sync_mock.assert_not_called()
+
+                    state_path.write_text(
+                        json.dumps({"last_sync_at": _time.time() - 125.0, "ok": True}),
+                        encoding="utf-8",
+                    )
+                    master._proactive_beads_sync_lock.acquire()
+                    try:
+                        self.assertFalse(master._maybe_kick_git_freshness_async())
+                    finally:
+                        master._proactive_beads_sync_lock.release()
+                    sync_mock.assert_not_called()
+
+                    self.assertTrue(master._maybe_kick_git_freshness_async())
+                    if master._git_freshness_thread is not None:
+                        master._git_freshness_thread.join(timeout=2.0)
+                    sync_mock.assert_called_once_with(fetch=True)
+
+
 if __name__ == "__main__":
     unittest.main()

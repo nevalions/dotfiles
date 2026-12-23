@@ -85,3 +85,58 @@ All Dolt sync operations reuse `fleet.py:sync_fleet_beads` ->
 - Multi-host 2-pass `converge_pull` remains intact inside `sync_fleet_beads`.
 - Periodic lock and throttle files live alongside the ledger DB, never inside
   repository `.beads/` directories.
+
+## SSH Rate Limiting, Multiplexing & Staggering
+
+To stay well below HAProxy's per-source `sc0_conn_rate > 60/60s` cap on
+`git.butakov.su:2222` without editing `~/.ssh/config` or weakening HAProxy
+guardrails:
+
+- **Scoped OpenSSH ControlMaster (`lib/ssh_mux.py`):** During background
+  `probe_local_repo_freshness(fetch=True)` and `sync_local_beads_repos` sweeps,
+  Factory injects a temporary `GIT_SSH_COMMAND` with `BatchMode=yes`,
+  `ControlMaster=auto`, `ControlPath=<0700-tmp-dir>/%C`, `ControlPersist=30s`,
+  `ConnectionAttempts=1`, and bounded `ConnectTimeout`. OpenSSH CLI `-o` flags
+  override `~/.ssh/config`'s `ControlMaster no` and `ConnectionAttempts 3`
+  only for that sweep. Existing caller-supplied `GIT_SSH_COMMAND` values are
+  preserved untouched, and sockets are explicitly exited (`ssh -O exit`) and
+  removed when the sweep finishes.
+- **No-op `bd dolt push` skip:** After a successful push (or clean pull matching
+  saved state), `beads.py` records the remote signature, branch, and Dolt commit
+  hash from `bd --readonly vc status --json` outside `.beads/`. Subsequent ticks
+  skip `bd dolt push --no-adopt` only when the remote signature, branch, and
+  commit match with no uncommitted changes, no active merge, and no merge
+  activity from `bd dolt pull`. Any missing state, probe error, commit delta,
+  uncommitted change, merge, or remote change fails safe and pushes.
+- **Targeted convergence pull:** In `sync_fleet_beads`, the 2nd-pass
+  `converge_pull` inspects `pushed_repos` reported by later hosts. If no later
+  host pushed any repo (and `bootstrap` is false), the convergence pull is
+  skipped (`reason: "no_remote_pushes"`); otherwise it passes only the union of
+  pushed repos as `repo_filter`. Legacy remote payloads lacking explicit push
+  tracking fail safe to a full convergence pull.
+- **Inter-repo pacing & remote timeout budget:** Network-backed repos are paced
+  between sweeps (`0.5s` default for `git_freshness`, `0.4s` for `beads` sync;
+  `1.5s` automatically when `FACTORY_SSH_MUX=0`). Local filesystem remotes,
+  `no_remote`, `pinned`, and `dry_run` paths never sleep. Full-fleet periodic
+  remote `sync-beads` RPCs use a `180s` minimum timeout budget (`45s` for
+  targeted `--repo` syncs) while preserving per-repo timeouts.
+- **`git_freshness` staggering & collision avoidance:** Master/standalone hosts
+  default to `900s` (`master` starts offset by `180s` from startup) and worker
+  hosts default to `1800s` with a deterministic hostname hash offset in
+  `[300s, 900s)`. On Master HQ, `_maybe_kick_git_freshness_async` defers while
+  `proactive` `sync_fleet_beads` is locked or ran within `120s`, and
+  `_maybe_sync_fleet_beads_for_proactive` defers with
+  `reason: "git_freshness_active"` while the background `git_freshness` thread
+  is running.
+
+| Env var | Default | Notes |
+| --- | --- | --- |
+| `FACTORY_SSH_MUX` | `1` | `0`/`false`/`no`/`off` disables scoped ControlMaster |
+| `FACTORY_GIT_FRESHNESS_MAX_WORKERS` | `1` | Clamped `1..4` |
+| `FACTORY_GIT_FRESHNESS_PACE_S` | `0.5` (`1.5` unmuxed) | Seconds between network fetches |
+| `FACTORY_GIT_FRESHNESS_INTERVAL_S` | `900` (`1800` worker) | `<= 0` disables background watcher |
+| `FACTORY_GIT_FRESHNESS_WORKER_INTERVAL_S` | `1800` | Worker default when `INTERVAL_S` unset |
+| `FACTORY_GIT_FRESHNESS_OFFSET_S` | role-based | Explicit startup stagger override (`>= 0`) |
+| `FACTORY_GIT_FRESHNESS_BEADS_OFFSET_S` | `120` | Min gap after `proactive` beads sync (`0` disables) |
+| `FACTORY_BEADS_SYNC_PACE_S` | `0.4` (`1.5` unmuxed) | Seconds between networked Beads repo syncs |
+| `FACTORY_BEADS_SYNC_STATE_DIR` | XDG state / lock dir sibling | Overrides Dolt sync-state directory (outside `.beads/`) |
