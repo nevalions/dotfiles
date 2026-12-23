@@ -30,6 +30,10 @@ const LANE_SORTS = ["urgency", "updated", "created", "stage", "elapsed", "lane"]
 const BEAD_STATUSES = ["all", "open", "in_progress", "blocked", "closed"];
 const REPO_FILTERS = ["all", "enabled", "prioritized", "disabled"];
 
+function cfgNumeric(v) {
+  return v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null;
+}
+
 export function parseCfgNumber(raw, { min = 0, max = null, allowFloat = false } = {}) {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) return { ok: false, empty: true, value: null, error: "empty" };
@@ -834,6 +838,7 @@ export default class FactoryHq extends View {
       this.spawnNoteInput.on("submit", (_e, cx) => {
         if (this.spawnDraft) this.submitSpawnWork(cx);
       });
+      this.syncCfgInputs();
     }
     const every = Math.max(5000, num(p0.interval_ms, DEFAULT_INTERVAL_MS));
     cx.timer.every(every, (cx) => {
@@ -943,6 +948,7 @@ export default class FactoryHq extends View {
       this.loaded.skills = true;
       this.loadedSince.skills = this.since;
     }
+    this.syncCfgInputs();
   }
 
   async _fetchSection(opts) {
@@ -1037,6 +1043,7 @@ export default class FactoryHq extends View {
     }
     this.tab = id;
     this.pending = null;
+    if (id === "config") this.syncCfgInputs();
     if (!cx || !this.data) return;
     const needs = this.tabNeeds(id);
     const missingBeads = needs.beads && !this.loaded.beads;
@@ -5427,7 +5434,7 @@ export default class FactoryHq extends View {
 
   commitCfgInput(id, cx) {
     const entry = this.cfgInputs.get(id);
-    if (!entry || entry.disabled || this.busyAction) return;
+    if (!entry || entry.disabled || this.busyAction || typeof entry.onCommit !== "function") return;
     const raw = String(entry.state?.value?.() ?? entry.draft ?? "");
     const parsed = parseCfgNumber(raw, { min: entry.min, max: entry.max, allowFloat: entry.allowFloat });
     if (parsed.empty) {
@@ -5467,8 +5474,79 @@ export default class FactoryHq extends View {
     cx.notify();
   }
 
+  cfgInputSpecs() {
+    const cfg = this.configData();
+    const p = cfg.proactive ?? {};
+    const kw = cfg.kube_watch ?? null;
+    const hosts = Array.isArray(cfg.hosts) ? cfg.hosts : [];
+    const hasData = Boolean(this.data);
+    const specs = [
+      { id: "cfg-max-auto", label: "Fleet auto lanes", numericValue: hasData ? num(p.max_auto_lanes, 2) : null, placeholder: "", min: 0, allowFloat: false, disabled: false },
+      { id: "cfg-def-w-auto", label: "Def worker auto", numericValue: hasData ? cfgNumeric(p.worker_max_auto_lanes) : null, placeholder: "∞", min: 0, allowFloat: false, disabled: false },
+      { id: "cfg-def-w-work", label: "Def worker work", numericValue: hasData ? cfgNumeric(p.worker_max_work_lanes) : null, placeholder: "auto", min: 0, allowFloat: false, disabled: false },
+      { id: "cfg-held-ov", label: "Global held cap", numericValue: hasData ? cfgNumeric(p.max_held_lanes) : null, placeholder: "auto", min: 0, allowFloat: false, disabled: false },
+      { id: "cfg-props", label: "Proposals/tick", numericValue: hasData ? num(p.max_proposals_per_tick, 3) : null, placeholder: "", min: 0, allowFloat: false, disabled: false },
+      { id: "cfg-rel-al", label: "Rel alerts/tick", numericValue: hasData ? num(p.max_release_alerts_per_tick, 3) : null, placeholder: "", min: 0, allowFloat: false, disabled: false },
+      { id: "cfg-ram", label: "Min RAM GiB", numericValue: hasData ? num(p.min_free_ram_gb, 3) : null, placeholder: "", min: 0, allowFloat: true, disabled: false },
+      { id: "cfg-disk", label: "Min Disk GiB", numericValue: hasData ? num(p.min_free_disk_gb, 10) : null, placeholder: "", min: 0, allowFloat: true, disabled: false },
+      { id: "cfg-kw-beads", label: "Max beads/tick", numericValue: hasData && kw ? num(kw.max_beads_per_tick, 5) : null, placeholder: "", min: 1, allowFloat: false, disabled: false },
+    ];
+    for (const h of hosts) {
+      if (!h?.host) continue;
+      const remoteOffline = !h.is_local && !Boolean(h.online);
+      const heldOver = h.max_held_lanes_override;
+      specs.push(
+        { id: `host-${h.host}-max`, label: "Total lanes", numericValue: cfgNumeric(h.max_lanes), placeholder: "?", min: 1, allowFloat: false, disabled: remoteOffline },
+        { id: `host-${h.host}-auto`, label: "Auto lanes", numericValue: cfgNumeric(h.auto_lanes), placeholder: "∞", min: 0, allowFloat: false, disabled: false },
+        { id: `host-${h.host}-work`, label: "Work lanes", numericValue: cfgNumeric(h.work_lanes), placeholder: "∞", min: 0, allowFloat: false, disabled: false },
+        { id: `host-${h.host}-held`, label: "Held cap", numericValue: heldOver === 0 ? 0 : cfgNumeric(h.max_held_lanes), placeholder: "auto", min: 0, allowFloat: false, disabled: remoteOffline },
+      );
+    }
+    return specs;
+  }
+
+  syncCfgInputs() {
+    if (checking() || typeof InputState?.new !== "function") return;
+    for (const spec of this.cfgInputSpecs()) {
+      const entry = this.ensureCfgInput(spec.id, {
+        label: spec.label,
+        numericValue: spec.numericValue,
+        placeholder: spec.placeholder,
+        min: spec.min,
+        allowFloat: spec.allowFloat,
+        disabled: spec.disabled,
+      });
+      if (!entry) continue;
+      if (spec.disabled) {
+        if (entry.focused) {
+          entry.focused = false;
+          if (this.cfgFocusedId === spec.id) this.cfgFocusedId = null;
+          entry.state?.blur?.();
+        }
+        if (entry.dirty || entry.error) {
+          entry.dirty = false;
+          entry.error = null;
+        }
+      }
+      if (!entry.focused && !entry.dirty) {
+        const syncedText = this.formatCfgNumber(entry.numericValue, spec.allowFloat);
+        if (entry.lastSynced !== syncedText) {
+          entry.suppressChange = true;
+          try {
+            entry.state.set_value(syncedText);
+          } finally {
+            entry.suppressChange = false;
+          }
+          entry.draft = syncedText;
+          entry.lastSynced = syncedText;
+          entry.error = null;
+        }
+      }
+    }
+  }
+
   ensureCfgInput(id, { label, numericValue, placeholder, min = 0, max = null, allowFloat = false, disabled = false, onCommit = null }) {
-    if (checking() || typeof InputState?.new !== "function" || typeof onCommit !== "function") return null;
+    if (checking() || typeof InputState?.new !== "function") return null;
     let entry = this.cfgInputs.get(id);
     if (!entry) {
       const state = InputState.new({ placeholder: String(placeholder ?? "") });
@@ -5517,34 +5595,8 @@ export default class FactoryHq extends View {
     entry.max = max;
     entry.allowFloat = allowFloat;
     entry.disabled = disabled;
-    entry.onCommit = onCommit;
-    entry.numericValue =
-      numericValue !== null && numericValue !== undefined && Number.isFinite(Number(numericValue)) ? Number(numericValue) : null;
-    if (disabled) {
-      if (entry.focused) {
-        entry.focused = false;
-        if (this.cfgFocusedId === id) this.cfgFocusedId = null;
-        entry.state?.blur?.();
-      }
-      if (entry.dirty || entry.error) {
-        entry.dirty = false;
-        entry.error = null;
-      }
-    }
-    if (!entry.focused && !entry.dirty) {
-      const syncedText = this.formatCfgNumber(entry.numericValue, allowFloat);
-      if (entry.lastSynced !== syncedText) {
-        entry.suppressChange = true;
-        try {
-          entry.state.set_value(syncedText);
-        } finally {
-          entry.suppressChange = false;
-        }
-        entry.draft = syncedText;
-        entry.lastSynced = syncedText;
-        entry.error = null;
-      }
-    }
+    if (typeof onCommit === "function") entry.onCommit = onCommit;
+    entry.numericValue = cfgNumeric(numericValue);
     return entry;
   }
 
@@ -5581,17 +5633,17 @@ export default class FactoryHq extends View {
           : /^-?\d+(?:\.\d+)?$/.test(String(valueText))
             ? Number(valueText)
             : null;
-    const entry = this.ensureCfgInput(id, {
-      label,
-      numericValue: rawNum,
-      placeholder: placeholder ?? (rawNum === null ? String(valueText) : ""),
-      min,
-      max,
-      allowFloat,
-      disabled: inputDisabled,
-      onCommit,
-    });
-    const editable = Boolean(entry && !inputDisabled && !busy);
+    const entry = this.cfgInputs.get(id) ?? null;
+    if (entry) {
+      entry.label = label;
+      entry.min = min;
+      entry.max = max;
+      entry.allowFloat = allowFloat;
+      entry.disabled = inputDisabled;
+      if (typeof onCommit === "function") entry.onCommit = onCommit;
+      entry.numericValue = cfgNumeric(rawNum);
+    }
+    const editable = Boolean(entry && typeof onCommit === "function" && !inputDisabled && !busy);
     const statusText = entry?.error ? entry.error : entry?.focused ? "enter ↵" : entry?.dirty ? "unsaved" : sub;
     const statusTone = entry?.error ? c.alert : entry?.focused ? t.accent : entry?.dirty ? c.warn : t.muted;
     const wrapStep = (fn) => (e, cx) => {
@@ -5633,7 +5685,21 @@ export default class FactoryHq extends View {
                   .bg(t.background)
                   .text_size(12)
                   .text_color(entry.error ? c.alert : accent)
-              : div().flex_1().min_w(44).text_center().text_size(12).font_semibold().text_color(accent).child(String(valueText)),
+              : div()
+                  .flex_1()
+                  .min_w(44)
+                  .text_center()
+                  .text_size(12)
+                  .font_semibold()
+                  .text_color(accent)
+                  .when(!entry && typeof onCommit === "function" && !inputDisabled && !busy, (el) =>
+                    el.cursor_pointer().on_click((_e, cx) => {
+                      this.syncCfgInputs();
+                      this.cfgInputs.get(id)?.state?.focus?.();
+                      cx.notify();
+                    }),
+                  )
+                  .child(String(valueText)),
           )
           .child(this.button(t, `${id}-inc`, "+", { tone: c.info, disabled: busy || incDisabled, onClick: wrapStep(onInc) }))
           .when(editable && entry.dirty, (el) =>

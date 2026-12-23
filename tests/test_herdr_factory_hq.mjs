@@ -9,7 +9,7 @@ const STUBS = {
     "export const v_flex = () => globalThis.__hq.el('v_flex');",
     "export const h_flex = () => globalThis.__hq.el('h_flex');",
     "export const ScrollHandle = { new: () => ({}) };",
-    "export const InputState = { new: (opts = {}) => { let val = opts.value ?? ''; const ls = new Map(); return { value: () => val, set_value: (v) => { val = String(v ?? ''); }, on: (ev, fn) => { ls.set(ev, fn); return true; }, emit: (ev, e, cx) => ls.get(ev)?.(e, cx), focus: () => {}, blur: () => {} }; } };",
+    "export const InputState = { new: (opts = {}) => { if (globalThis.__hq?.inRender) throw new Error('InputState.new(...) cannot run during render'); let val = opts.value ?? ''; const ls = new Map(); return { value: () => val, set_value: (v) => { if (globalThis.__hq?.inRender) throw new Error('InputState.set_value(...) cannot run during render'); val = String(v ?? ''); }, on: (ev, fn) => { ls.set(ev, fn); return true; }, emit: (ev, e, cx) => ls.get(ev)?.(e, cx), focus: () => {}, blur: () => { if (globalThis.__hq?.inRender) throw new Error('InputState.blur() cannot run during render'); } }; } };",
     "export const Input = { new: () => globalThis.__hq.el('input') };",
   ].join("\n"),
   herdr: [
@@ -188,6 +188,15 @@ const { default: FactoryHq, parseCfgNumber } = await import("../herdr-app/.confi
 async function boot(snapshot, overrides) {
   const h = harness(snapshot, overrides);
   const view = new FactoryHq();
+  const origRender = view.render.bind(view);
+  view.render = (...args) => {
+    globalThis.__hq.inRender = true;
+    try {
+      return origRender(...args);
+    } finally {
+      globalThis.__hq.inRender = false;
+    }
+  };
   view.init(overrides?.props ?? {}, h.cx);
   await h.settle();
   return { view, ...h };
