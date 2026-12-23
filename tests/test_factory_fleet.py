@@ -6895,6 +6895,15 @@ class TestFleetSyncDotfiles(unittest.TestCase):
         pkg_file = repo / "agy" / ".gemini" / "config" / "plugins" / "workflow" / "plugin.json"
         pkg_file.parent.mkdir(parents=True, exist_ok=True)
         pkg_file.write_text('{"name":"workflow"}\n', encoding="utf-8")
+        repo_root = Path(__file__).resolve().parent.parent
+        (repo / "agy" / ".stow-local-ignore").write_text(
+            (repo_root / "agy" / ".stow-local-ignore").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (repo / "agy" / "install.py").write_text(
+            (repo_root / "agy" / "install.py").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
         subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True, text=True)
 
@@ -6929,6 +6938,12 @@ class TestFleetSyncDotfiles(unittest.TestCase):
             target_link = home / ".gemini/config/plugins/workflow/plugin.json"
             self.assertTrue(target_link.is_symlink())
             self.assertEqual(target_link.resolve(), (repo / "agy/.gemini/config/plugins/workflow/plugin.json").resolve())
+            agy_settings = home / ".gemini/antigravity-cli/settings.json"
+            self.assertTrue(agy_settings.is_file())
+            self.assertEqual(
+                json.loads(agy_settings.read_text(encoding="utf-8")),
+                {"editorMode": "vim", "altScreenMode": "always"},
+            )
 
     def test_sync_local_dotfiles_rejects_dirty_worktree_on_pull(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

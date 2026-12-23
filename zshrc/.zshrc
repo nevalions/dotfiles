@@ -501,6 +501,18 @@ agy() {
   typeset -U bypass_entries
   local bypass=${(j:,:)bypass_entries}
 
+  local agy_bin
+  agy_bin=$(whence -p agy 2>/dev/null || true)
+  local nav_script="$HOME/.gemini/antigravity-cli/agy_nav.py"
+  if [[ -t 0 && -t 1 && ${AGY_VIM_NAV:-1} != 0 && -n $agy_bin && -f $nav_script ]] &&
+    command -v python3 >/dev/null 2>&1; then
+    HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy" \
+      http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy" \
+      NO_PROXY="$bypass" no_proxy="$bypass" \
+      command python3 "$nav_script" "$agy_bin" "$@"
+    return $?
+  fi
+
   HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" ALL_PROXY="$proxy" \
     http_proxy="$proxy" https_proxy="$proxy" all_proxy="$proxy" \
     NO_PROXY="$bypass" no_proxy="$bypass" \

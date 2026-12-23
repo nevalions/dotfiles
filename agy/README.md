@@ -17,6 +17,22 @@ This links `~/.gemini/antigravity-cli/statusline.py` without folding
 directories (`brain/`, `conversations/`, `daemon/`, `settings.json`) remain
 outside the repository.
 
+Merge tracked non-secret defaults (`"editorMode": "vim"`, `"altScreenMode": "always"`)
+into `~/.gemini/antigravity-cli/settings.json` without overwriting existing keys:
+
+```sh
+python3 agy/install.py
+```
+
+`factory-ctl fleet sync-dotfiles` runs `agy/install.py` automatically after stowing `agy`.
+
+Interactive `agy` sessions launched from `zshrc` also route through sibling
+`agy_nav.py` to translate standalone `j`/`k` (and `h`/`l` where `←/→` or
+`→/enter` hints appear) into arrow keys strictly on active menu/decision
+footers, preserving normal `j`/`k` typing in prompts, Vim Insert mode,
+`/` command popups, `/agents`, `/tasks`, `/resume`, and `/config` search.
+Set `AGY_VIM_NAV=0` to bypass the wrapper.
+
 Enable the script inside `agy`:
 
 ```text

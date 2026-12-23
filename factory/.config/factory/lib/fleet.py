@@ -3652,6 +3652,26 @@ def sync_local_dotfiles(
             )
             continue
         if dry_run:
+            if pkg == "agy":
+                installer = repo / "agy" / "install.py"
+                if installer.is_file():
+                    cfg_proc = subprocess.run(
+                        [sys.executable, str(installer), "--target", str(home), "--check"],
+                        cwd=str(repo),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                    if cfg_proc.returncode != 0:
+                        conflicts.append(
+                            {
+                                "package": pkg,
+                                "error": (cfg_proc.stderr or cfg_proc.stdout or "agy/install.py --check failed").strip(),
+                            }
+                        )
+                        continue
             would_apply.append(pkg)
             continue
         apply_cmd = ["stow", "-R", *stow_flags, "--dir", str(repo), "--target", str(home), pkg]
@@ -3672,6 +3692,26 @@ def sync_local_dotfiles(
                 }
             )
             continue
+        if pkg == "agy":
+            installer = repo / "agy" / "install.py"
+            if installer.is_file():
+                cfg_proc = subprocess.run(
+                    [sys.executable, str(installer), "--target", str(home)],
+                    cwd=str(repo),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                    check=False,
+                )
+                if cfg_proc.returncode != 0:
+                    conflicts.append(
+                        {
+                            "package": pkg,
+                            "error": (cfg_proc.stderr or cfg_proc.stdout or "agy/install.py failed").strip(),
+                        }
+                    )
+                    continue
         applied.append(pkg)
 
     svc_info = (
