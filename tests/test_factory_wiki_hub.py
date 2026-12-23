@@ -1524,6 +1524,268 @@ class TestFactoryWikiHub(unittest.TestCase):
             self.assertIn(d1["receipt_id"], dropped_ids)
             self.assertIn(d_rl["receipt_id"], dropped_ids)
 
+    def test_timeout_is_retryable_with_backoff_and_self_heals_after_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-timeout-heal-") as td:
+            base = Path(td)
+            bare, _ = _create_wiki_origin(base)
+            hub = base / "hub"
+            cfg = WikiHubConfig(
+                wiki_dir=hub,
+                remote_url=str(bare),
+                branch="main",
+                max_attempts=2,
+                retry_backoff_base_s=30.0,
+                retry_backoff_max_s=120.0,
+                failed_transient_cooldown_s=600.0,
+            )
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            delta = validate_wiki_delta(_sample_delta(601, lane_id="lane-timeout"))
+            ledger.enqueue_wiki_delta(delta["receipt_id"], delta, lane_id="lane-timeout", title=delta["title"])
+
+            # Attempt 1: raw subprocess.TimeoutExpired on fetch -> must stay pending (retryable=True) with backoff.
+            with mock.patch(
+                "lib.wiki_hub._run_git",
+                side_effect=subprocess.TimeoutExpired(["git", "fetch", "origin", "main"], 60.0),
+            ):
+                res1 = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertFalse(res1["ok"])
+            self.assertTrue(res1["retryable"])
+            self.assertEqual(res1["error_kind"], "transient")
+            rec1 = ledger.get_wiki_queue_item(delta["receipt_id"])
+            self.assertIsNotNone(rec1)
+            self.assertEqual(rec1.status, "pending")
+            self.assertEqual(rec1.attempts, 1)
+            self.assertEqual(rec1.error_kind, "transient")
+            self.assertIsNotNone(rec1.next_retry_at)
+            self.assertGreater(rec1.next_retry_at, time.time())
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            # During backoff window: daemon tick skips it and has_due_wiki_queue_work() is False.
+            self.assertFalse(ledger.has_due_wiki_queue_work(include_transient_heal=True))
+            res_idle = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertTrue(res_idle["ok"])
+            self.assertEqual(res_idle["action"], "idle")
+
+            # Attempt 2 (manual ignore_backoff=True): still timing out -> hits max_attempts=2, marks failed + opens alert, sets cooldown.
+            with mock.patch(
+                "lib.wiki_hub._run_git",
+                side_effect=subprocess.TimeoutExpired(["git", "fetch", "origin", "main"], 60.0),
+            ):
+                res2 = process_next_wiki_delta(
+                    ledger,
+                    cfg,
+                    push=True,
+                    ignore_backoff=True,
+                    run_markdownlint=lambda _w, _f: (True, ""),
+                )
+            self.assertFalse(res2["ok"])
+            self.assertTrue(res2["retryable"])
+            rec2 = ledger.get_wiki_queue_item(delta["receipt_id"])
+            self.assertIsNotNone(rec2)
+            self.assertEqual(rec2.status, "failed")
+            self.assertEqual(rec2.error_kind, "transient")
+            self.assertIsNotNone(rec2.next_retry_at)
+            alerts = [a for a in ledger.list_alerts(open_only=True) if a.source == "wiki_queue_failed"]
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("auto-retrying every 600s", alerts[0].body)
+
+            # While cooldown is active, daemon does not spin.
+            self.assertFalse(ledger.has_due_wiki_queue_work(include_transient_heal=True))
+            self.assertEqual(
+                process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))["action"],
+                "idle",
+            )
+
+            # Also add a validation-failed item to verify it NEVER auto-retries even when transient heals.
+            val_delta = validate_wiki_delta(_sample_delta(602, lane_id="lane-val"))
+            ledger.enqueue_wiki_delta(val_delta["receipt_id"], val_delta, lane_id="lane-val", title=val_delta["title"])
+            res_val = process_next_wiki_delta(
+                ledger,
+                cfg,
+                push=True,
+                run_markdownlint=lambda _w, _f: (False, "MD034 bare url"),
+            )
+            self.assertFalse(res_val["ok"])
+            self.assertFalse(res_val["retryable"])
+            self.assertEqual(ledger.get_wiki_queue_item(val_delta["receipt_id"]).error_kind, "validation")
+
+            # Expire transient cooldown -> daemon wakes, applies delta, and auto-resolves wiki_queue_failed alert!
+            with ledger._connect() as conn:
+                conn.execute(
+                    "UPDATE wiki_queue SET next_retry_at = ? WHERE receipt_id = ?",
+                    (time.time() - 5.0, delta["receipt_id"]),
+                )
+            self.assertTrue(ledger.has_due_wiki_queue_work(include_transient_heal=True))
+            res_heal = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertTrue(res_heal["ok"], res_heal)
+            self.assertEqual(res_heal["action"], "applied")
+            self.assertEqual(res_heal["receipt_id"], delta["receipt_id"])
+            self.assertEqual(res_heal["alerts_resolved"], 1)
+
+            # Validation-failed item remains untouched and not due for auto-retry.
+            self.assertFalse(ledger.has_due_wiki_queue_work(include_transient_heal=True))
+            self.assertEqual(ledger.get_wiki_queue_item(val_delta["receipt_id"]).status, "failed")
+
+    def test_push_timeout_idempotency_via_receipt_trailer_avoids_duplicate_commits(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-push-idemp-") as td:
+            base = Path(td)
+            bare, _ = _create_wiki_origin(base)
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main", max_attempts=3)
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            delta = validate_wiki_delta(_sample_delta(603, lane_id="lane-push-to"))
+            ledger.enqueue_wiki_delta(delta["receipt_id"], delta, lane_id="lane-push-to", title=delta["title"])
+
+            orig_run_git = __import__("lib.wiki_hub", fromlist=["_run_git"])._run_git
+            simulated = {"timed_out": False}
+
+            def _push_lands_then_timeouts(args, *, cwd=None, timeout_s=30.0):
+                if args and args[0] == "push" and not simulated["timed_out"]:
+                    simulated["timed_out"] = True
+                    # Actually land the push on origin/main, then report a client-side timeout and hide ls-remote once.
+                    real = orig_run_git(args, cwd=cwd, timeout_s=timeout_s)
+                    assert real.returncode == 0, real.stderr
+                    return subprocess.CompletedProcess(["git", *args], 124, stdout="", stderr="timed out after 60.0s")
+                if args and args[0] == "ls-remote" and simulated["timed_out"]:
+                    simulated["timed_out"] = False
+                    return subprocess.CompletedProcess(["git", *args], 124, stdout="", stderr="ls-remote timed out")
+                return orig_run_git(args, cwd=cwd, timeout_s=timeout_s)
+
+            with mock.patch("lib.wiki_hub._run_git", side_effect=_push_lands_then_timeouts):
+                res_fail = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertFalse(res_fail["ok"])
+            self.assertTrue(res_fail["retryable"])
+            commits_after_first = _git(["rev-list", "--count", "refs/heads/main"], cwd=bare)
+
+            # Retry immediately with ignore_backoff=True: detects Factory-Wiki-Receipt trailer on origin/main and does NOT duplicate!
+            res_retry = process_next_wiki_delta(
+                ledger,
+                cfg,
+                push=True,
+                ignore_backoff=True,
+                run_markdownlint=lambda _w, _f: (True, ""),
+            )
+            self.assertTrue(res_retry["ok"], res_retry)
+            self.assertEqual(res_retry["action"], "applied")
+            self.assertTrue(res_retry["already_on_remote"])
+            self.assertEqual(_git(["rev-list", "--count", "refs/heads/main"], cwd=bare), commits_after_first)
+            log_text = (hub / "RW" / "log.md").read_text(encoding="utf-8")
+            self.assertEqual(log_text.count("ingest | Lane 603 delivery"), 1)
+
+            # Prefix of an existing receipt_id must NOT falsely match _find_existing_receipt_commit.
+            from lib.wiki_hub import _find_existing_receipt_commit
+
+            self.assertIsNotNone(_find_existing_receipt_commit(hub, "origin/main", delta["receipt_id"]))
+            self.assertIsNone(_find_existing_receipt_commit(hub, "origin/main", delta["receipt_id"][:-1]))
+
+    def test_multi_nff_conflicts_and_legacy_transient_heal_and_sync_timeout(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-nff-legacy-") as td:
+            base = Path(td)
+            bare, seed = _create_wiki_origin(base)
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main", nff_push_retries=3)
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            # ensure_wiki_hub_synced catches TimeoutExpired cleanly instead of raising.
+            orig_run_git = __import__("lib.wiki_hub", fromlist=["_run_git"])._run_git
+
+            def _fetch_timeout(args, *, cwd=None, timeout_s=30.0):
+                if args and args[0] == "fetch":
+                    raise subprocess.TimeoutExpired(["git", "fetch", "origin", "main"], 60.0)
+                return orig_run_git(args, cwd=cwd, timeout_s=timeout_s)
+
+            with mock.patch("lib.wiki_hub._run_git", side_effect=_fetch_timeout):
+                sync_res = ensure_wiki_hub_synced(cfg)
+            self.assertFalse(sync_res["ok"])
+            self.assertEqual(sync_res["action"], "fetch_failed")
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            delta = validate_wiki_delta(_sample_delta(604, lane_id="lane-nff2"))
+            ledger.enqueue_wiki_delta(delta["receipt_id"], delta, lane_id="lane-nff2", title=delta["title"])
+
+            # Simulate 2 consecutive non-fast-forward rejections (previously failed after 1 retry).
+            nff_count = {"n": 0}
+
+            def _two_nff_pushes(args, *, cwd=None, timeout_s=30.0):
+                if args and args[0] == "push" and nff_count["n"] < 2:
+                    nff_count["n"] += 1
+                    idx = nff_count["n"]
+                    (seed / "RW" / "entities").mkdir(exist_ok=True)
+                    (seed / "RW" / "entities" / f"obs-{idx}.md").write_text(
+                        f"---\ntype: entity\ntitle: Obs {idx}\ncreated: 2026-12-23\nupdated: 2026-12-23\n"
+                        f"status: stub\nsources: []\ntags: []\n---\n\n# Obs {idx}\n",
+                        encoding="utf-8",
+                    )
+                    _git(["add", f"RW/entities/obs-{idx}.md"], cwd=seed)
+                    _git(["commit", "-m", f"concurrent push {idx}"], cwd=seed)
+                    _git(["push", "origin", "main"], cwd=seed)
+                return orig_run_git(args, cwd=cwd, timeout_s=timeout_s)
+
+            with mock.patch("lib.wiki_hub._run_git", side_effect=_two_nff_pushes):
+                res = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["action"], "applied")
+            self.assertEqual(nff_count["n"], 2)
+
+            # Simulate legacy failed row (error_kind='', next_retry_at=NULL, timeout error older than 60s) -> auto-heals!
+            legacy = validate_wiki_delta(_sample_delta(605, lane_id="lane-legacy-to"))
+            ledger.enqueue_wiki_delta(legacy["receipt_id"], legacy, lane_id="lane-legacy-to", title=legacy["title"])
+            with ledger._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE wiki_queue
+                    SET status = 'failed', attempts = 1, error_kind = '', next_retry_at = NULL,
+                        last_error = ?, updated_at = ?
+                    WHERE receipt_id = ?
+                    """,
+                    (
+                        "Command '['git', '-C', '/tmp/x', 'fetch', 'origin', 'main']' timed out after 30.0 seconds",
+                        time.time() - 120.0,
+                        legacy["receipt_id"],
+                    ),
+                )
+            ledger.open_alert(
+                f"Wiki delta failed: {legacy['title']}",
+                source="wiki_queue_failed",
+                lane_id="lane-legacy-to",
+                dedupe_key=f"wiki_queue:{legacy['receipt_id']}",
+                body="timed out after 30.0 seconds",
+            )
+            self.assertTrue(ledger.has_due_wiki_queue_work(include_transient_heal=True))
+            res_leg = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertTrue(res_leg["ok"], res_leg)
+            self.assertEqual(res_leg["action"], "applied")
+            self.assertEqual(res_leg["alerts_resolved"], 1)
+
+            # drain_wiki_queue breaks cleanly on retryable failure instead of tight-looping.
+            d_fail = validate_wiki_delta(_sample_delta(606, lane_id="lane-drain-stop"))
+            ledger.enqueue_wiki_delta(d_fail["receipt_id"], d_fail, lane_id="lane-drain-stop", title=d_fail["title"])
+            with mock.patch(
+                "lib.wiki_hub._run_git",
+                side_effect=subprocess.TimeoutExpired(["git", "fetch", "origin", "main"], 60.0),
+            ):
+                drained = drain_wiki_queue(
+                    ledger,
+                    cfg,
+                    max_items=10,
+                    push=True,
+                    ignore_backoff=True,
+                    run_markdownlint=lambda _w, _f: (True, ""),
+                )
+            self.assertFalse(drained["ok"])
+            self.assertEqual(drained["processed_count"], 1)
+            self.assertEqual(ledger.get_wiki_queue_item(d_fail["receipt_id"]).attempts, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

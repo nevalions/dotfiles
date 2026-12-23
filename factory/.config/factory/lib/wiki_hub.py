@@ -96,8 +96,13 @@ class WikiHubConfig:
     branch: str = DEFAULT_WIKI_BRANCH
     mode: str = "queue"
     sync_interval_s: float = 300.0
-    max_attempts: int = 3
+    max_attempts: int = 5
     writer_lock_stale_s: float = 300.0
+    git_network_timeout_s: float = 60.0
+    retry_backoff_base_s: float = 30.0
+    retry_backoff_max_s: float = 300.0
+    failed_transient_cooldown_s: float = 600.0
+    nff_push_retries: int = 3
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +114,11 @@ class WikiHubConfig:
             "sync_interval_s": self.sync_interval_s,
             "max_attempts": self.max_attempts,
             "writer_lock_stale_s": self.writer_lock_stale_s,
+            "git_network_timeout_s": self.git_network_timeout_s,
+            "retry_backoff_base_s": self.retry_backoff_base_s,
+            "retry_backoff_max_s": self.retry_backoff_max_s,
+            "failed_transient_cooldown_s": self.failed_transient_cooldown_s,
+            "nff_push_retries": self.nff_push_retries,
         }
 
 
@@ -165,8 +175,13 @@ def load_wiki_config(path: Path | None = None) -> WikiHubConfig:
         branch=branch,
         mode=mode,
         sync_interval_s=_pos_float(raw.get("sync_interval_s"), 300.0),
-        max_attempts=_pos_int(raw.get("max_attempts"), 3),
+        max_attempts=_pos_int(raw.get("max_attempts"), 5),
         writer_lock_stale_s=_pos_float(raw.get("writer_lock_stale_s"), 300.0),
+        git_network_timeout_s=_pos_float(raw.get("git_network_timeout_s"), 60.0),
+        retry_backoff_base_s=_pos_float(raw.get("retry_backoff_base_s"), 30.0),
+        retry_backoff_max_s=_pos_float(raw.get("retry_backoff_max_s"), 300.0),
+        failed_transient_cooldown_s=_pos_float(raw.get("failed_transient_cooldown_s"), 600.0),
+        nff_push_retries=_pos_int(raw.get("nff_push_retries"), 3),
     )
 
 
@@ -186,6 +201,8 @@ def resolve_wiki_dir(cfg: WikiHubConfig | None = None) -> Path:
 def _git_env() -> dict[str, str]:
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    if not env.get("GIT_SSH_COMMAND"):
+        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
     return env
 
 
@@ -199,15 +216,39 @@ def _run_git(
     if cwd is not None:
         cmd.extend(["-C", str(cwd)])
     cmd.extend(args)
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        stdin=subprocess.DEVNULL,
-        env=_git_env(),
-        timeout=timeout_s,
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            env=_git_env(),
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            cmd,
+            124,
+            stdout="",
+            stderr=f"Command {cmd!r} timed out after {timeout_s} seconds",
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            cmd,
+            126,
+            stdout="",
+            stderr=f"git execution error: {exc}",
+        )
+
+
+def _prune_wiki_worktrees(wiki_dir: Path) -> None:
+    if not wiki_dir.exists():
+        return
+    try:
+        _run_git(["worktree", "prune"], cwd=wiki_dir, timeout_s=15.0)
+    except Exception:
+        pass
 
 
 def find_markdownlint() -> str | None:
@@ -276,10 +317,18 @@ def ensure_wiki_hub_synced(
                 "error": "wiki_dir does not exist",
             }
         wiki_dir.parent.mkdir(parents=True, exist_ok=True)
-        clone_proc = _run_git(
-            ["clone", "--branch", conf.branch, conf.remote_url, str(wiki_dir)],
-            timeout_s=60.0,
-        )
+        try:
+            clone_proc = _run_git(
+                ["clone", "--branch", conf.branch, conf.remote_url, str(wiki_dir)],
+                timeout_s=max(60.0, conf.git_network_timeout_s),
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {
+                "ok": False,
+                "action": "clone_failed",
+                "wiki_dir": str(wiki_dir),
+                "error": str(exc)[:400],
+            }
         if clone_proc.returncode != 0:
             return {
                 "ok": False,
@@ -304,6 +353,8 @@ def ensure_wiki_hub_synced(
             "error": f"{wiki_dir} exists but is not a git repository",
         }
 
+    _prune_wiki_worktrees(wiki_dir)
+
     br_proc = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=wiki_dir, timeout_s=10.0)
     current_branch = br_proc.stdout.strip() if br_proc.returncode == 0 else ""
     st_proc = _run_git(["status", "--porcelain"], cwd=wiki_dir, timeout_s=10.0)
@@ -320,7 +371,19 @@ def ensure_wiki_hub_synced(
     before_proc = _run_git(["rev-parse", "HEAD"], cwd=wiki_dir, timeout_s=10.0)
     before_sha = before_proc.stdout.strip() if before_proc.returncode == 0 else ""
 
-    fetch_proc = _run_git(["fetch", conf.remote, conf.branch], cwd=wiki_dir, timeout_s=30.0)
+    try:
+        fetch_proc = _run_git(
+            ["fetch", conf.remote, conf.branch],
+            cwd=wiki_dir,
+            timeout_s=conf.git_network_timeout_s,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {
+            "ok": False,
+            "action": "fetch_failed",
+            "wiki_dir": str(wiki_dir),
+            "error": str(exc)[:400],
+        }
     if fetch_proc.returncode != 0:
         return {
             "ok": False,
@@ -1551,7 +1614,11 @@ def _run_commit_cycle_in_worktree(
     if add1.returncode != 0:
         raise WikiTransientError(f"git add failed: {(add1.stderr or add1.stdout).strip()}")
 
-    commit1 = _run_git(["commit", "-m", f"docs: ingest {delta['title']}"], cwd=wt, timeout_s=20.0)
+    commit1_args = ["commit", "-m", f"docs: ingest {delta['title']}"]
+    receipt_id = str(delta.get("receipt_id") or "").strip()
+    if receipt_id:
+        commit1_args.extend(["-m", f"Factory-Wiki-Receipt: {receipt_id}"])
+    commit1 = _run_git(commit1_args, cwd=wt, timeout_s=20.0)
     if commit1.returncode != 0:
         raise WikiTransientError(f"git commit 1 failed: {(commit1.stderr or commit1.stdout).strip()}")
 
@@ -1598,12 +1665,49 @@ def _run_commit_cycle_in_worktree(
     return head_proc.stdout.strip(), combined_warnings, list(verify_res.get("lint_targets", []))
 
 
+def _find_existing_receipt_commit(wiki_dir: Path, ref: str, receipt_id: str) -> str | None:
+    rid = (receipt_id or "").strip()
+    if not rid or not wiki_dir.exists():
+        return None
+    expected_line = f"Factory-Wiki-Receipt: {rid}"
+    proc = _run_git(
+        [
+            "log",
+            "-n",
+            "100",
+            "--fixed-strings",
+            f"--grep={expected_line}",
+            "--format=%H%x00%B%x1e",
+            ref,
+        ],
+        cwd=wiki_dir,
+        timeout_s=15.0,
+    )
+    if proc.returncode != 0:
+        return None
+    for record in proc.stdout.split("\x1e"):
+        record = record.strip()
+        if not record or "\x00" not in record:
+            continue
+        sha, body = record.split("\x00", 1)
+        sha = sha.strip()
+        if sha and any(line.strip() == expected_line for line in body.splitlines()):
+            return sha
+    return None
+
+
+def _compute_retry_backoff_s(attempts: int, cfg: WikiHubConfig) -> float:
+    base = max(0.0, float(cfg.retry_backoff_base_s))
+    cap = max(base, float(cfg.retry_backoff_max_s))
+    return min(cap, base * (2 ** max(0, int(attempts) - 1)))
+
+
 def _create_temp_wiki_worktree(cfg: WikiHubConfig) -> Path:
     wiki_dir = cfg.wiki_dir
     if not wiki_dir.exists():
         raise WikiTransientError(f"wiki_dir missing: {wiki_dir}")
 
-    fetch = _run_git(["fetch", cfg.remote, cfg.branch], cwd=wiki_dir, timeout_s=30.0)
+    fetch = _run_git(["fetch", cfg.remote, cfg.branch], cwd=wiki_dir, timeout_s=cfg.git_network_timeout_s)
     if fetch.returncode != 0:
         raise WikiTransientError(f"git fetch failed: {(fetch.stderr or fetch.stdout).strip()}")
 
@@ -1623,9 +1727,13 @@ def _remove_temp_wiki_worktree(cfg: WikiHubConfig, wt: Path | None) -> None:
     if wt is None:
         return
     if cfg.wiki_dir.exists():
-        _run_git(["worktree", "remove", "--force", str(wt)], cwd=cfg.wiki_dir, timeout_s=15.0)
+        try:
+            _run_git(["worktree", "remove", "--force", str(wt)], cwd=cfg.wiki_dir, timeout_s=15.0)
+        except Exception:
+            pass
     if wt.exists():
         shutil.rmtree(wt, ignore_errors=True)
+    _prune_wiki_worktrees(cfg.wiki_dir)
 
 
 def _acquire_writer_lock(ledger: FactoryLedger, cfg: WikiHubConfig) -> tuple[bool, str, bool]:
@@ -1703,6 +1811,7 @@ def process_next_wiki_delta(
     cfg: WikiHubConfig | None = None,
     *,
     push: bool = True,
+    ignore_backoff: bool = False,
     run_markdownlint: Callable[[Path, Sequence[str]], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
     conf = cfg or load_wiki_config()
@@ -1716,6 +1825,7 @@ def process_next_wiki_delta(
             stale_after_s=conf.writer_lock_stale_s,
             max_attempts=conf.max_attempts,
             force=recovered_stale,
+            cooldown_s=conf.failed_transient_cooldown_s,
         )
         for rec in reclaimed:
             if rec.status == "failed":
@@ -1727,19 +1837,34 @@ def process_next_wiki_delta(
                     dedupe_key=f"wiki_queue:{rec.receipt_id}",
                     body=rec.last_error,
                 )
-        item = ledger.claim_next_wiki_queue_item()
+        item = ledger.claim_next_wiki_queue_item(
+            allow_transient_heal=True,
+            ignore_backoff=ignore_backoff,
+        )
         if item is None:
             alerts_resolved = _reconcile_wiki_queue_alerts(ledger)
             return {"ok": True, "action": "idle", "alerts_resolved": alerts_resolved}
 
         delta = validate_wiki_delta(item.payload)
         applied_sha = ""
+        already_on_remote = False
         preexisting_warnings: list[str] = []
         checked_lint_targets: list[str] = []
-        for attempt in range(2):
+        max_nff_attempts = max(1, int(conf.nff_push_retries)) + 1
+        ls_timeout_s = min(30.0, max(20.0, conf.git_network_timeout_s))
+        for attempt in range(max_nff_attempts):
             wt: Path | None = None
             try:
                 wt = _create_temp_wiki_worktree(conf)
+                existing_remote_sha = _find_existing_receipt_commit(
+                    conf.wiki_dir,
+                    f"{conf.remote}/{conf.branch}",
+                    item.receipt_id,
+                )
+                if existing_remote_sha:
+                    applied_sha = existing_remote_sha
+                    already_on_remote = True
+                    break
                 applied_sha, preexisting_warnings, checked_lint_targets = _run_commit_cycle_in_worktree(
                     wt,
                     conf,
@@ -1750,18 +1875,30 @@ def process_next_wiki_delta(
                     push_proc = _run_git(
                         ["push", conf.remote, f"HEAD:refs/heads/{conf.branch}"],
                         cwd=wt,
-                        timeout_s=30.0,
+                        timeout_s=conf.git_network_timeout_s,
                     )
                     if push_proc.returncode != 0:
                         err_text = (push_proc.stderr or push_proc.stdout).strip()
-                        if attempt == 0 and _is_non_fast_forward(err_text):
+                        if push_proc.returncode == 124 or "timed out" in err_text.lower():
+                            verify_ls = _run_git(
+                                ["ls-remote", conf.remote, f"refs/heads/{conf.branch}"],
+                                cwd=wt,
+                                timeout_s=ls_timeout_s,
+                            )
+                            if (
+                                verify_ls.returncode == 0
+                                and verify_ls.stdout.strip()
+                                and verify_ls.stdout.strip().split()[0] == applied_sha
+                            ):
+                                break
+                        if attempt < (max_nff_attempts - 1) and _is_non_fast_forward(err_text):
                             continue
                         raise WikiTransientError(f"git push failed: {err_text}")
 
                     ls_proc = _run_git(
                         ["ls-remote", conf.remote, f"refs/heads/{conf.branch}"],
                         cwd=wt,
-                        timeout_s=20.0,
+                        timeout_s=ls_timeout_s,
                     )
                     if ls_proc.returncode != 0 or not ls_proc.stdout.strip():
                         raise WikiTransientError("git ls-remote verification failed")
@@ -1807,6 +1944,7 @@ def process_next_wiki_delta(
                 "hub_sync": sync_res.get("action"),
                 "alerts_resolved": alerts_resolved,
                 "preexisting_lint_count": len(preexisting_warnings),
+                "already_on_remote": already_on_remote,
             },
             lane_id=item.lane_id or None,
         )
@@ -1815,6 +1953,7 @@ def process_next_wiki_delta(
             "action": "applied",
             "receipt_id": item.receipt_id,
             "applied_sha": applied_sha,
+            "already_on_remote": already_on_remote,
             "hub_sync": sync_res,
             "alerts_resolved": alerts_resolved,
             "preexisting_lint_warnings": preexisting_warnings,
@@ -1827,10 +1966,16 @@ def process_next_wiki_delta(
                 err,
                 retryable=False,
                 max_attempts=conf.max_attempts,
+                error_kind="validation",
             )
             ledger.record_event(
                 "wiki_delta_failed",
-                {"receipt_id": item.receipt_id, "error": err, "retryable": False},
+                {
+                    "receipt_id": item.receipt_id,
+                    "error": err,
+                    "retryable": False,
+                    "error_kind": "validation",
+                },
                 lane_id=item.lane_id or None,
             )
             if updated is not None and updated.status == "failed":
@@ -1848,30 +1993,52 @@ def process_next_wiki_delta(
             "receipt_id": item.receipt_id if item else None,
             "error": err,
             "retryable": False,
+            "error_kind": "validation",
         }
     except Exception as exc:
         err = str(exc)
-        retryable = isinstance(exc, WikiTransientError)
+        retryable = isinstance(exc, (WikiTransientError, subprocess.TimeoutExpired, OSError))
+        error_kind = "transient" if retryable else "validation"
+        next_retry_at: float | None = None
         if item is not None:
+            backoff_s = _compute_retry_backoff_s(item.attempts, conf) if retryable else 0.0
             updated = ledger.fail_wiki_queue_item(
                 item.receipt_id,
                 err,
                 retryable=retryable,
                 max_attempts=conf.max_attempts,
+                backoff_s=backoff_s,
+                cooldown_s=conf.failed_transient_cooldown_s if retryable else 0.0,
+                error_kind=error_kind,
             )
+            next_retry_at = updated.next_retry_at if updated is not None else None
             ledger.record_event(
                 "wiki_delta_failed",
-                {"receipt_id": item.receipt_id, "error": err, "retryable": retryable},
+                {
+                    "receipt_id": item.receipt_id,
+                    "error": err,
+                    "retryable": retryable,
+                    "error_kind": error_kind,
+                    "attempts": updated.attempts if updated is not None else item.attempts,
+                    "next_retry_at": next_retry_at,
+                },
                 lane_id=item.lane_id or None,
             )
             if updated is not None and updated.status == "failed":
+                alert_body = err
+                if retryable and conf.failed_transient_cooldown_s > 0:
+                    alert_body = (
+                        f"{err}\n\n"
+                        f"(Transient git/network error after {updated.attempts} attempt(s); "
+                        f"auto-retrying every {int(conf.failed_transient_cooldown_s)}s until remote recovers.)"
+                    )
                 ledger.open_alert(
                     f"Wiki delta failed: {item.title or item.receipt_id}",
                     source="wiki_queue_failed",
                     lane_id=item.lane_id or None,
                     repo=item.repo_name or "",
                     dedupe_key=f"wiki_queue:{item.receipt_id}",
-                    body=err,
+                    body=alert_body,
                 )
         return {
             "ok": False,
@@ -1879,6 +2046,8 @@ def process_next_wiki_delta(
             "receipt_id": item.receipt_id if item else None,
             "error": err,
             "retryable": retryable,
+            "error_kind": error_kind,
+            "next_retry_at": next_retry_at,
         }
     finally:
         ledger.release_lock("wiki_writer", holder)
@@ -1973,6 +2142,7 @@ def drain_wiki_queue(
     *,
     max_items: int = 20,
     push: bool = True,
+    ignore_backoff: bool = False,
     run_markdownlint: Callable[[Path, Sequence[str]], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
     conf = cfg or load_wiki_config()
@@ -1982,11 +2152,14 @@ def drain_wiki_queue(
             ledger,
             conf,
             push=push,
+            ignore_backoff=ignore_backoff,
             run_markdownlint=run_markdownlint,
         )
         if res.get("action") in ("idle", "lock_busy"):
             break
         processed.append(res)
+        if not res.get("ok") and res.get("retryable"):
+            break
     return {
         "ok": all(r.get("ok") for r in processed),
         "processed_count": len(processed),

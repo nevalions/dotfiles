@@ -440,6 +440,8 @@ CREATE TABLE IF NOT EXISTS wiki_queue (
     status TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
+    error_kind TEXT NOT NULL DEFAULT '',
+    next_retry_at REAL,
     applied_sha TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
@@ -539,6 +541,46 @@ _ALERT_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("machine", "TEXT NOT NULL DEFAULT ''"),
     ("dedupe_key", "TEXT NOT NULL DEFAULT ''"),
 )
+
+_WIKI_QUEUE_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("error_kind", "TEXT NOT NULL DEFAULT ''"),
+    ("next_retry_at", "REAL"),
+)
+
+_TRANSIENT_WIKI_ERROR_MARKERS: tuple[str, ...] = (
+    "timed out",
+    "timeoutexpired",
+    "connection reset",
+    "connection refused",
+    "connection closed",
+    "kex_exchange_identification",
+    "non-fast-forward",
+    "[rejected]",
+    "fetch first",
+    "remote unpack failed",
+    "could not read from remote repository",
+    "git fetch failed",
+    "git push failed",
+    "git ls-remote",
+    "git worktree",
+    "git execution error",
+    "wiki_dir missing",
+    "reclaimed stale processing lock",
+    "broken pipe",
+    "network is unreachable",
+    "temporary failure in name resolution",
+    "ssh: connect",
+    "ssh: could not resolve",
+)
+
+
+def classify_wiki_error_kind(error: str) -> str:
+    low = (error or "").strip().lower()
+    if not low:
+        return ""
+    if any(marker in low for marker in _TRANSIENT_WIKI_ERROR_MARKERS):
+        return "transient"
+    return "validation"
 
 _ALERT_BEAD_LINE_RE = re.compile(r"(?m)^(?:Beads?|Issue):\s*(.+)$")
 _ALERT_PIPE_REPO_RE = re.compile(r"\|\s*Repo:\s*([A-Za-z0-9_.-]+)")
@@ -934,6 +976,8 @@ class WikiQueueRecord:
     created_at: float
     updated_at: float
     applied_at: float | None = None
+    error_kind: str = ""
+    next_retry_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -947,6 +991,8 @@ class WikiQueueRecord:
             "status": self.status,
             "attempts": self.attempts,
             "last_error": self.last_error,
+            "error_kind": self.error_kind,
+            "next_retry_at": self.next_retry_at,
             "applied_sha": self.applied_sha,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -1733,6 +1779,10 @@ class FactoryLedger:
         for col_name, col_def in _ALERT_MIGRATIONS:
             if col_name not in alert_cols:
                 conn.execute(f"ALTER TABLE alerts ADD COLUMN {col_name} {col_def}")
+        wiki_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(wiki_queue)").fetchall()}
+        for col_name, col_def in _WIKI_QUEUE_MIGRATIONS:
+            if col_name not in wiki_cols:
+                conn.execute(f"ALTER TABLE wiki_queue ADD COLUMN {col_name} {col_def}")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_issue_status ON alerts (issue_id, status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_dedupe_status ON alerts (dedupe_key, status)")
 
@@ -5316,6 +5366,9 @@ class FactoryLedger:
                 payload = {}
         except ValueError:
             payload = {}
+        keys = set(row.keys())
+        error_kind = str(row["error_kind"] or "") if "error_kind" in keys else ""
+        next_retry_raw = row["next_retry_at"] if "next_retry_at" in keys else None
         return WikiQueueRecord(
             receipt_id=str(row["receipt_id"]),
             lane_id=str(row["lane_id"] or ""),
@@ -5331,6 +5384,8 @@ class FactoryLedger:
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
             applied_at=float(row["applied_at"]) if row["applied_at"] is not None else None,
+            error_kind=error_kind,
+            next_retry_at=float(next_retry_raw) if next_retry_raw is not None else None,
         )
 
     def enqueue_wiki_delta(
@@ -5367,6 +5422,7 @@ class FactoryLedger:
                     UPDATE wiki_queue
                     SET lane_id = ?, source_machine = ?, repo_name = ?, commit_sha = ?,
                         title = ?, payload_json = ?, status = ?, attempts = 0, last_error = '',
+                        error_kind = '', next_retry_at = NULL,
                         applied_sha = '', updated_at = ?, applied_at = NULL
                     WHERE receipt_id = ?
                     """,
@@ -5444,19 +5500,63 @@ class FactoryLedger:
             ).fetchall()
         return [self._row_to_wiki_queue(r) for r in rows]
 
-    def claim_next_wiki_queue_item(self) -> WikiQueueRecord | None:
-        now = time.time()
+    def claim_next_wiki_queue_item(
+        self,
+        *,
+        now: float | None = None,
+        allow_transient_heal: bool = False,
+        ignore_backoff: bool = False,
+    ) -> WikiQueueRecord | None:
+        ts = time.time() if now is None else float(now)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT * FROM wiki_queue WHERE status = 'pending' ORDER BY created_at ASC, receipt_id ASC LIMIT 1"
-            ).fetchone()
+            if ignore_backoff:
+                row = conn.execute(
+                    "SELECT * FROM wiki_queue WHERE status = 'pending' ORDER BY created_at ASC, receipt_id ASC LIMIT 1"
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT * FROM wiki_queue
+                    WHERE status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                    ORDER BY created_at ASC, receipt_id ASC LIMIT 1
+                    """,
+                    (ts,),
+                ).fetchone()
+            if row is None and allow_transient_heal:
+                candidates = conn.execute(
+                    """
+                    SELECT * FROM wiki_queue
+                    WHERE status = 'failed' AND (error_kind = 'transient' OR error_kind = '')
+                    ORDER BY COALESCE(next_retry_at, updated_at) ASC, updated_at ASC, receipt_id ASC
+                    """
+                ).fetchall()
+                for cand in candidates:
+                    ek = str(cand["error_kind"] or "")
+                    if ek == "":
+                        if classify_wiki_error_kind(str(cand["last_error"] or "")) != "transient":
+                            continue
+                        nra = cand["next_retry_at"]
+                        if not ignore_backoff:
+                            due_at = float(nra) if nra is not None else (float(cand["updated_at"]) + 60.0)
+                            if due_at > ts:
+                                continue
+                    else:
+                        nra = cand["next_retry_at"]
+                        if not ignore_backoff and (nra is None or float(nra) > ts):
+                            continue
+                    row = cand
+                    break
             if row is None:
                 return None
             receipt_id = str(row["receipt_id"])
             conn.execute(
-                "UPDATE wiki_queue SET status = 'processing', attempts = attempts + 1, updated_at = ? WHERE receipt_id = ?",
-                (now, receipt_id),
+                """
+                UPDATE wiki_queue
+                SET status = 'processing', attempts = attempts + 1, updated_at = ?, next_retry_at = NULL
+                WHERE receipt_id = ?
+                """,
+                (ts, receipt_id),
             )
             updated = conn.execute(
                 "SELECT * FROM wiki_queue WHERE receipt_id = ?",
@@ -5465,12 +5565,61 @@ class FactoryLedger:
         assert updated is not None
         return self._row_to_wiki_queue(updated)
 
+    def has_due_wiki_queue_work(
+        self,
+        *,
+        now: float | None = None,
+        include_transient_heal: bool = True,
+    ) -> bool:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(wiki_queue)").fetchall()}
+            has_retry_cols = "next_retry_at" in cols and "error_kind" in cols
+            if not has_retry_cols:
+                pending_row = conn.execute(
+                    "SELECT 1 FROM wiki_queue WHERE status = 'pending' LIMIT 1"
+                ).fetchone()
+                return pending_row is not None
+            pending_row = conn.execute(
+                """
+                SELECT 1 FROM wiki_queue
+                WHERE status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                LIMIT 1
+                """,
+                (ts,),
+            ).fetchone()
+            if pending_row is not None:
+                return True
+            if not include_transient_heal:
+                return False
+            failed_rows = conn.execute(
+                """
+                SELECT error_kind, last_error, next_retry_at, updated_at
+                FROM wiki_queue
+                WHERE status = 'failed' AND (error_kind = 'transient' OR error_kind = '')
+                """
+            ).fetchall()
+            for row in failed_rows:
+                ek = str(row["error_kind"] or "")
+                nra = row["next_retry_at"]
+                if ek == "":
+                    if classify_wiki_error_kind(str(row["last_error"] or "")) != "transient":
+                        continue
+                    due_at = float(nra) if nra is not None else (float(row["updated_at"]) + 60.0)
+                    if due_at <= ts:
+                        return True
+                else:
+                    if nra is not None and float(nra) <= ts:
+                        return True
+        return False
+
     def reclaim_stale_wiki_processing(
         self,
         *,
         stale_after_s: float = 300.0,
         max_attempts: int = 3,
         force: bool = False,
+        cooldown_s: float = 600.0,
     ) -> list[WikiQueueRecord]:
         now = time.time()
         cutoff = now - max(0.0, float(stale_after_s))
@@ -5492,12 +5641,18 @@ class FactoryLedger:
                 if attempts < max(1, int(max_attempts)):
                     new_status = "pending"
                     err = "reclaimed stale processing lock"
+                    next_retry_at: float | None = None
                 else:
                     new_status = "failed"
                     err = "reclaimed stale processing lock (max attempts exceeded)"
+                    next_retry_at = (now + max(0.0, float(cooldown_s))) if cooldown_s > 0 else None
                 conn.execute(
-                    "UPDATE wiki_queue SET status = ?, last_error = ?, updated_at = ? WHERE receipt_id = ?",
-                    (new_status, err, now, receipt_id),
+                    """
+                    UPDATE wiki_queue
+                    SET status = ?, last_error = ?, error_kind = 'transient', next_retry_at = ?, updated_at = ?
+                    WHERE receipt_id = ?
+                    """,
+                    (new_status, err, next_retry_at, now, receipt_id),
                 )
                 updated = conn.execute(
                     "SELECT * FROM wiki_queue WHERE receipt_id = ?",
@@ -5535,7 +5690,8 @@ class FactoryLedger:
             conn.execute(
                 """
                 UPDATE wiki_queue
-                SET status = 'applied', applied_sha = ?, last_error = '', updated_at = ?, applied_at = ?
+                SET status = 'applied', applied_sha = ?, last_error = '', error_kind = '',
+                    next_retry_at = NULL, updated_at = ?, applied_at = ?
                 WHERE receipt_id = ?
                 """,
                 (applied_sha, now, now, receipt_id),
@@ -5553,8 +5709,12 @@ class FactoryLedger:
         *,
         retryable: bool = True,
         max_attempts: int = 3,
+        backoff_s: float = 0.0,
+        cooldown_s: float = 600.0,
+        error_kind: str = "",
     ) -> WikiQueueRecord | None:
         now = time.time()
+        resolved_kind = error_kind or ("transient" if retryable else "validation")
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -5564,10 +5724,22 @@ class FactoryLedger:
             if row is None:
                 return None
             attempts = int(row["attempts"])
-            new_status = "pending" if (retryable and attempts < max(1, int(max_attempts))) else "failed"
+            if retryable and attempts < max(1, int(max_attempts)):
+                new_status = "pending"
+                next_retry_at: float | None = (now + float(backoff_s)) if backoff_s > 0 else None
+            elif retryable:
+                new_status = "failed"
+                next_retry_at = (now + float(cooldown_s)) if cooldown_s > 0 else None
+            else:
+                new_status = "failed"
+                next_retry_at = None
             conn.execute(
-                "UPDATE wiki_queue SET status = ?, last_error = ?, updated_at = ? WHERE receipt_id = ?",
-                (new_status, error[:2000], now, receipt_id),
+                """
+                UPDATE wiki_queue
+                SET status = ?, last_error = ?, error_kind = ?, next_retry_at = ?, updated_at = ?
+                WHERE receipt_id = ?
+                """,
+                (new_status, error[:2000], resolved_kind, next_retry_at, now, receipt_id),
             )
             updated = conn.execute(
                 "SELECT * FROM wiki_queue WHERE receipt_id = ?",
@@ -5581,7 +5753,8 @@ class FactoryLedger:
             conn.execute(
                 """
                 UPDATE wiki_queue
-                SET status = 'pending', attempts = 0, last_error = '', updated_at = ?
+                SET status = 'pending', attempts = 0, last_error = '', error_kind = '',
+                    next_retry_at = NULL, updated_at = ?
                 WHERE receipt_id = ?
                 """,
                 (now, receipt_id),

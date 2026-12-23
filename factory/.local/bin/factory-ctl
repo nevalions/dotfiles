@@ -2406,6 +2406,11 @@ def cmd_wiki(args: argparse.Namespace) -> int:
             sync_interval_s=cfg.sync_interval_s,
             max_attempts=cfg.max_attempts,
             writer_lock_stale_s=cfg.writer_lock_stale_s,
+            git_network_timeout_s=cfg.git_network_timeout_s,
+            retry_backoff_base_s=cfg.retry_backoff_base_s,
+            retry_backoff_max_s=cfg.retry_backoff_max_s,
+            failed_transient_cooldown_s=cfg.failed_transient_cooldown_s,
+            nff_push_retries=cfg.nff_push_retries,
         )
         res = init_wiki_hub(new_cfg, clone=not bool(args.no_clone))
         print(json.dumps(res, indent=2))
@@ -2528,12 +2533,18 @@ def cmd_wiki(args: argparse.Namespace) -> int:
         return 0
 
     if action == "tick":
-        res = process_next_wiki_delta(ledger, cfg, push=not bool(args.no_push))
+        res = process_next_wiki_delta(ledger, cfg, push=not bool(args.no_push), ignore_backoff=True)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 
     if action == "drain":
-        res = drain_wiki_queue(ledger, cfg, max_items=args.max_items, push=not bool(args.no_push))
+        res = drain_wiki_queue(
+            ledger,
+            cfg,
+            max_items=args.max_items,
+            push=not bool(args.no_push),
+            ignore_backoff=True,
+        )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 

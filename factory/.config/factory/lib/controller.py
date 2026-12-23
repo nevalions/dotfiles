@@ -3784,7 +3784,7 @@ class FactoryController:
                 return False
         else:
             sync_due = self._wiki_last_sync == 0.0 or (mono_now - self._wiki_last_sync) >= cfg.sync_interval_s
-            has_pending = bool(self.ledger.list_wiki_queue(status="pending", limit=1))
+            has_pending = self.ledger.has_due_wiki_queue_work(include_transient_heal=True)
             if not sync_due and not has_pending:
                 return False
 
@@ -15861,7 +15861,7 @@ class FactoryController:
         if force or self._wiki_last_sync == 0.0 or (mono_now - self._wiki_last_sync) >= cfg.sync_interval_s:
             self._wiki_last_sync = mono_now
             sync_res = ensure_wiki_hub_synced(cfg)
-        proc_res = process_next_wiki_delta(self.ledger, cfg)
+        proc_res = process_next_wiki_delta(self.ledger, cfg, ignore_backoff=force)
         return {"ok": bool(proc_res.get("ok")), "sync": sync_res, "process": proc_res}
 
     def process_all(self) -> list[LaneRecord]:
