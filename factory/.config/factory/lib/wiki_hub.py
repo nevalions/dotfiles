@@ -1012,22 +1012,67 @@ def _sanitize_field(text: str, stats: dict[str, bool] | None = None) -> str:
     return cleaned
 
 
+_ATX_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
+
+
+def _scan_markdown_headings(lines: Sequence[str]) -> list[tuple[int, int, str]]:
+    """Return (line_idx, level, text) for ATX headings outside fenced code blocks."""
+    headings: list[tuple[int, int, str]] = []
+    in_fence = False
+    close_re: re.Pattern[str] | None = None
+    for idx, line in enumerate(lines):
+        if not in_fence:
+            fm = FENCE_OPEN_RE.match(line)
+            if fm is not None:
+                marker = fm.group(2)
+                info = fm.group(3)
+                if marker[0] != "`" or "`" not in info:
+                    in_fence = True
+                    close_re = re.compile(
+                        rf"^ {{0,3}}{re.escape(marker[0])}{{{len(marker)},}}[ \t]*$"
+                    )
+                    continue
+            hm = _ATX_HEADING_RE.match(line)
+            if hm is not None:
+                headings.append((idx, len(hm.group(1)), hm.group(2).strip()))
+        else:
+            if close_re is not None and close_re.match(line):
+                in_fence = False
+                close_re = None
+    return headings
+
+
 def _ensure_section_bullets(body: str, section: str, bullets: Sequence[str]) -> str:
-    heading = f"## {section}"
+    target_section = section.strip()
+    heading = f"## {target_section}"
     lines = body.splitlines()
+    headings = _scan_markdown_headings(lines)
+
     sec_idx = -1
-    for i, line in enumerate(lines):
-        if line.strip() == heading:
-            sec_idx = i
+    sec_level = 2
+    target_cf = target_section.casefold()
+    # Prefer exact `## <section>` match first, then case-insensitive match across H2..H6
+    # so existing `### <section>` subsections are updated in place instead of creating
+    # a duplicate `## <section>` heading (MD024/no-duplicate-heading).
+    for idx, level, text in headings:
+        if level == 2 and text == target_section:
+            sec_idx = idx
+            sec_level = level
             break
+    if sec_idx == -1:
+        for idx, level, text in headings:
+            if level >= 2 and text.casefold() == target_cf:
+                sec_idx = idx
+                sec_level = level
+                break
 
     formatted_bullets = [b if b.startswith("- ") else f"- {b}" for b in bullets]
 
     if sec_idx != -1:
         end_idx = len(lines)
-        for i in range(sec_idx + 1, len(lines)):
-            if lines[i].startswith("## "):
-                end_idx = i
+        for idx, level, _text in headings:
+            if idx > sec_idx and level <= sec_level:
+                end_idx = idx
                 break
         sec_lines = lines[sec_idx + 1 : end_idx]
         non_empty = [ln.strip() for ln in sec_lines if ln.strip()]
@@ -1051,16 +1096,27 @@ def _ensure_section_bullets(body: str, section: str, bullets: Sequence[str]) -> 
             suffix = [""] + suffix
         return "\n".join(prefix + to_add + suffix)
 
-    anchor_names = ("## Conflict", "## Open questions", "## Related", "## Sources")
+    # Avoid MD024 if the requested section text duplicates an existing H1 title.
+    h1_titles = {text.casefold() for _idx, level, text in headings if level == 1}
+    if target_cf in h1_titles:
+        candidates = ["Updates", "Additional updates"] + [f"Updates {n}" for n in range(2, len(h1_titles) + 4)]
+        fallback = next(c for c in candidates if c.casefold() not in h1_titles)
+        return _ensure_section_bullets(body, fallback, bullets)
+
+    anchor_names = {"conflict", "open questions", "related", "sources"}
     insert_at = len(lines)
-    for i, line in enumerate(lines):
-        if line.strip() in anchor_names:
-            insert_at = i
+    for idx, level, text in headings:
+        if level == 2 and text.casefold() in anchor_names:
+            insert_at = idx
             break
-    new_block = ["", heading, ""] + formatted_bullets
-    if insert_at < len(lines):
+    prefix = lines[:insert_at]
+    while prefix and prefix[-1].strip() == "":
+        prefix.pop()
+    suffix = lines[insert_at:]
+    new_block = ([""] if prefix else []) + [heading, ""] + formatted_bullets
+    if suffix and suffix[0].strip() != "":
         new_block.append("")
-    return "\n".join(lines[:insert_at] + new_block + lines[insert_at:])
+    return "\n".join(prefix + new_block + suffix)
 
 
 def _bullet_line(text: str) -> str:

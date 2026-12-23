@@ -1786,6 +1786,94 @@ class TestFactoryWikiHub(unittest.TestCase):
             self.assertEqual(drained["processed_count"], 1)
             self.assertEqual(ledger.get_wiki_queue_item(d_fail["receipt_id"]).attempts, 1)
 
+    @unittest.skipUnless(find_markdownlint() is not None, "markdownlint-cli2 required")
+    def test_topic_update_reuses_h3_subsection_and_avoids_md024_duplicate_heading(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-md024-") as td:
+            base = Path(td)
+            bare, seed = _create_wiki_origin(base)
+            # Create a topic page matching ansible-kuber-upgrade.md with an H3 subsection
+            # and a fenced code block containing a decoy heading.
+            topic_file = seed / "RW" / "topics" / "ansible-kuber-upgrade.md"
+            topic_file.write_text(
+                "---\n"
+                "type: topic\n"
+                "title: Ansible Kubernetes Upgrade\n"
+                "created: 2026-12-16\n"
+                "updated: 2026-12-16\n"
+                "status: stable\n"
+                "sources: [initial-source]\n"
+                "tags: [ansible]\n"
+                "---\n\n"
+                "# Ansible Kubernetes Upgrade\n\n"
+                "## Operational contract\n\n"
+                "```markdown\n"
+                "## Addon pin alignment and cross-repo compatibility\n"
+                "```\n\n"
+                "### Addon pin alignment and cross-repo compatibility\n\n"
+                "- Existing pin sync note.\n\n"
+                "## Live fleet baseline\n\n"
+                "- Existing baseline note.\n\n"
+                "## Related\n\n"
+                "- [[initial-source]]\n",
+                encoding="utf-8",
+            )
+            _git(["add", "RW/topics/ansible-kuber-upgrade.md"], cwd=seed)
+            _git(["commit", "-m", "add ansible-kuber-upgrade topic"], cwd=seed)
+            _git(["push", "origin", "main"], cwd=seed)
+
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            delta_raw = _sample_delta(701, lane_id="ansible-lxix")
+            delta_raw["topic_updates"] = [
+                {
+                    "category": "topics",
+                    "slug": "ansible-kuber-upgrade",
+                    "title": "Ansible Kubernetes Upgrade",
+                    "section": "Addon pin alignment and cross-repo compatibility",
+                    "bullets": ["2026-12-23 cert-manager v1.22.0 pin sync verified."],
+                    "tags": ["ansible", "cert-manager"],
+                    "related": ["lane-701-delivery"],
+                },
+                {
+                    "category": "topics",
+                    "slug": "ansible-kuber-upgrade",
+                    "title": "Ansible Kubernetes Upgrade",
+                    "section": "Ansible Kubernetes Upgrade",
+                    "bullets": ["H1-colliding section falls back cleanly to Updates."],
+                    "tags": ["ansible"],
+                    "related": [],
+                },
+            ]
+            delta = validate_wiki_delta(delta_raw)
+            ledger.enqueue_wiki_delta(delta["receipt_id"], delta, lane_id="ansible-lxix", title=delta["title"])
+
+            res = process_next_wiki_delta(ledger, cfg, push=True)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["action"], "applied")
+
+            updated = (hub / "RW" / "topics" / "ansible-kuber-upgrade.md").read_text(encoding="utf-8")
+            self.assertEqual(updated.count("Addon pin alignment and cross-repo compatibility"), 2)  # 1 in fence + 1 H3
+            self.assertIn(
+                "### Addon pin alignment and cross-repo compatibility\n\n"
+                "- Existing pin sync note.\n"
+                "- 2026-12-23 cert-manager v1.22.0 pin sync verified.\n\n"
+                "## Live fleet baseline",
+                updated,
+            )
+            self.assertIn("## Updates\n\n- H1-colliding section falls back cleanly to Updates.", updated)
+
+            # Double-H1 fallback must terminate cleanly without recursion when both Updates and Additional updates are H1s.
+            from lib.wiki_hub import _ensure_section_bullets
+
+            double_h1 = "# Updates\n\n# Additional updates\n"
+            rendered_h1 = _ensure_section_bullets(double_h1, "Updates", ["Safe fallback bullet."])
+            self.assertIn("## Updates 2\n\n- Safe fallback bullet.", rendered_h1)
+
 
 if __name__ == "__main__":
     unittest.main()
