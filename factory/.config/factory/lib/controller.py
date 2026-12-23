@@ -539,6 +539,7 @@ CLEANUP_TRANSIENT_COOLDOWN_RETRY_S = 600.0
 DEFAULT_WIKI_LOCK_STALE_SECONDS = 600.0
 INTAKE_IDLE_GRACE_SECONDS = 15.0
 FLEET_WATCH_REVIVE_COOLDOWN_S = 120.0
+FLEET_DOTFILES_AUTO_SYNC_COOLDOWN_S = 1800.0
 DEFAULT_HQ_ROTATE_CONTEXT_TOKENS = 250_000
 DEFAULT_HQ_ROTATE_MIN_CONTEXT_TOKENS = 90_000
 DEFAULT_HQ_ROTATE_TURNS = 120
@@ -1651,6 +1652,9 @@ class FactoryController:
         self._relayed_fleet_wake_keys: set[str] = self._load_relayed_fleet_wake_keys()
         self._last_ceo_session_epoch_ts: float = self._load_last_ceo_session_epoch_ts()
         self._fleet_revive_cooldown: dict[str, float] = {}
+        self._fleet_last_ok: dict[str, bool] = {}
+        self._fleet_dotfiles_sync_cooldown: dict[str, float] = {}
+        self._fleet_dotfiles_sync_threads: dict[str, threading.Thread] = {}
         self._fleet_auto_deploy_cooldown: dict[str, float] = {}
         self._proactive_last_tick: float = 0.0
         self._proactive_beads_sync_lock = threading.Lock()
@@ -3840,10 +3844,39 @@ class FactoryController:
         def _is_wiki(entry: RepoFreshness) -> bool:
             return entry.repo_name == "wiki" or Path(entry.repo_path).name == "linroot-wiki-code"
 
-        def _default_dotfiles_sync(repo_dir: Path) -> Mapping[str, Any]:
-            from .fleet import sync_local_dotfiles
+        def _dotfiles_units_changed(repo_dir: Path, before_sha: str) -> bool:
+            if not before_sha:
+                return False
+            try:
+                proc = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(repo_dir),
+                        "diff",
+                        "--name-only",
+                        f"{before_sha}..HEAD",
+                        "--",
+                        "factory/.config/systemd/user/",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"},
+                    timeout=5.0,
+                    check=False,
+                )
+                return proc.returncode == 0 and bool((proc.stdout or "").strip())
+            except (OSError, subprocess.SubprocessError):
+                return False
 
-            return sync_local_dotfiles(repo_dir=repo_dir, pull=False, ensure_services=False)
+        def _make_default_dotfiles_sync(before_sha: str) -> Callable[[Path], Mapping[str, Any]]:
+            def _sync(repo_dir: Path) -> Mapping[str, Any]:
+                from .fleet import sync_local_dotfiles
+
+                units_changed = _dotfiles_units_changed(repo_dir, before_sha)
+                return sync_local_dotfiles(repo_dir=repo_dir, pull=False, ensure_services=units_changed)
+
+            return _sync
 
         final_entries: list[RepoFreshness] = []
         pull_results: list[RepoPullResult] = []
@@ -3873,17 +3906,35 @@ class FactoryController:
                         except OSError:
                             entry_resolved = Path(entry.repo_path)
                         if entry_resolved == real_dotfiles_path:
-                            post_fn = _default_dotfiles_sync
+                            post_fn = _make_default_dotfiles_sync(entry.local_default_sha or entry.head_sha)
 
                 wiki_lock_acquired = False
+                wiki_writer_lock_acquired = False
                 skip_reason = ""
                 if is_wk and entry.is_behind:
                     try:
                         wiki_lock_acquired, _holder = self.ledger.acquire_lock("wiki", holder="git_freshness")
                         if not wiki_lock_acquired:
                             skip_reason = "wiki_locked"
+                        else:
+                            wiki_writer_lock_acquired, _wholder = self.ledger.acquire_lock(
+                                "wiki_writer", holder="git_freshness"
+                            )
+                            if not wiki_writer_lock_acquired:
+                                skip_reason = "wiki_locked"
+                                try:
+                                    self.ledger.release_lock("wiki", holder="git_freshness")
+                                except Exception:
+                                    pass
+                                wiki_lock_acquired = False
                     except Exception:
                         skip_reason = "wiki_locked"
+                        if wiki_lock_acquired:
+                            try:
+                                self.ledger.release_lock("wiki", holder="git_freshness")
+                            except Exception:
+                                pass
+                            wiki_lock_acquired = False
                 try:
                     pull_res = auto_pull_repo(
                         entry,
@@ -3892,6 +3943,11 @@ class FactoryController:
                         force_post_pull=bool(is_df and dotfiles_post_pull_pending),
                     )
                 finally:
+                    if wiki_writer_lock_acquired:
+                        try:
+                            self.ledger.release_lock("wiki_writer", holder="git_freshness")
+                        except Exception:
+                            pass
                     if wiki_lock_acquired:
                         try:
                             self.ledger.release_lock("wiki", holder="git_freshness")
@@ -4137,10 +4193,36 @@ class FactoryController:
         def _is_wiki(entry: RepoFreshness) -> bool:
             return entry.repo_name == "wiki" or Path(entry.repo_path).name == "linroot-wiki-code"
 
-        def _default_dotfiles_sync(repo_dir: Path) -> Mapping[str, Any]:
-            from .fleet import sync_local_dotfiles
+        def _make_heal_dotfiles_sync(before_sha: str) -> Callable[[Path], Mapping[str, Any]]:
+            def _sync(repo_dir: Path) -> Mapping[str, Any]:
+                from .fleet import sync_local_dotfiles
 
-            return sync_local_dotfiles(repo_dir=repo_dir, pull=False, ensure_services=False)
+                units_changed = False
+                if before_sha:
+                    try:
+                        proc = subprocess.run(
+                            [
+                                "git",
+                                "-C",
+                                str(repo_dir),
+                                "diff",
+                                "--name-only",
+                                f"{before_sha}..HEAD",
+                                "--",
+                                "factory/.config/systemd/user/",
+                            ],
+                            capture_output=True,
+                            text=True,
+                            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"},
+                            timeout=5.0,
+                            check=False,
+                        )
+                        units_changed = proc.returncode == 0 and bool((proc.stdout or "").strip())
+                    except (OSError, subprocess.SubprocessError):
+                        units_changed = False
+                return sync_local_dotfiles(repo_dir=repo_dir, pull=False, ensure_services=units_changed)
+
+            return _sync
 
         results: list[RepoHealResult] = []
         for entry in raw_entries:
@@ -4156,14 +4238,31 @@ class FactoryController:
                     except OSError:
                         entry_resolved = Path(entry.repo_path)
                     if entry_resolved == real_dotfiles_path:
-                        post_fn = _default_dotfiles_sync
+                        post_fn = _make_heal_dotfiles_sync(entry.local_default_sha or entry.head_sha)
 
             wiki_lock_acquired = False
+            wiki_writer_lock_acquired = False
             if is_wk and not dry_run:
                 try:
                     wiki_lock_acquired, _holder = self.ledger.acquire_lock("wiki", holder="git_freshness_heal")
+                    if wiki_lock_acquired:
+                        wiki_writer_lock_acquired, _wholder = self.ledger.acquire_lock(
+                            "wiki_writer", holder="git_freshness_heal"
+                        )
+                        if not wiki_writer_lock_acquired:
+                            try:
+                                self.ledger.release_lock("wiki", holder="git_freshness_heal")
+                            except Exception:
+                                pass
+                            wiki_lock_acquired = False
                 except Exception:
+                    if wiki_lock_acquired:
+                        try:
+                            self.ledger.release_lock("wiki", holder="git_freshness_heal")
+                        except Exception:
+                            pass
                     wiki_lock_acquired = False
+                    wiki_writer_lock_acquired = False
                 if not wiki_lock_acquired:
                     sha = entry.local_default_sha or entry.head_sha
                     results.append(
@@ -4198,6 +4297,11 @@ class FactoryController:
                     post_pull_fn=post_fn,
                 )
             finally:
+                if wiki_writer_lock_acquired:
+                    try:
+                        self.ledger.release_lock("wiki_writer", holder="git_freshness_heal")
+                    except Exception:
+                        pass
                 if wiki_lock_acquired:
                     try:
                         self.ledger.release_lock("wiki", holder="git_freshness_heal")
@@ -15203,14 +15307,113 @@ class FactoryController:
                 except Exception:
                     pass
 
+    def _resolve_fleet_dotfiles_auto_sync_cooldown_s(self) -> float:
+        raw_ap = os.environ.get("FACTORY_GIT_AUTO_PULL", "1").strip().lower()
+        if raw_ap in ("0", "false", "no", "off"):
+            return 0.0
+        raw = os.environ.get("FACTORY_FLEET_DOTFILES_AUTO_SYNC_COOLDOWN_S", "").strip()
+        if raw:
+            try:
+                return max(0.0, float(raw))
+            except ValueError:
+                pass
+        return FLEET_DOTFILES_AUTO_SYNC_COOLDOWN_S
+
+    def _maybe_auto_sync_worker_dotfiles(
+        self,
+        snap: RemoteHostSnapshot,
+        *,
+        prev_ok: bool | None,
+        local_dotfiles_sha: str,
+        mono_now: float,
+    ) -> bool:
+        cooldown_s = self._resolve_fleet_dotfiles_auto_sync_cooldown_s()
+        if cooldown_s <= 0.0 or snap.role != "worker" or not snap.ok:
+            return False
+        reconnected = prev_ok is False
+        sha_drifted = bool(local_dotfiles_sha and snap.dotfiles_sha and snap.dotfiles_sha != local_dotfiles_sha)
+        if not reconnected and not sha_drifted:
+            return False
+        last_try = self._fleet_dotfiles_sync_cooldown.get(snap.machine)
+        if last_try is not None and (mono_now - last_try) < cooldown_s:
+            return False
+        existing_thread = self._fleet_dotfiles_sync_threads.get(snap.machine)
+        if existing_thread is not None and existing_thread.is_alive():
+            return False
+        self._fleet_dotfiles_sync_cooldown[snap.machine] = mono_now
+        trigger_reason = "reconnected" if reconnected else "dotfiles_sha_drift"
+        machine = snap.machine
+        hc_binary = self.herdr.hc_binary
+
+        def _bg_sync() -> None:
+            try:
+                from .fleet import _run_remote_sync_dotfiles
+
+                res = _run_remote_sync_dotfiles(
+                    machine,
+                    pull=True,
+                    dry_run=False,
+                    hc_binary=hc_binary,
+                    timeout_s=90.0,
+                )
+                self.ledger.record_event(
+                    "fleet_worker_dotfiles_synced",
+                    {
+                        "machine": machine,
+                        "reason": trigger_reason,
+                        "ok": bool(res.get("ok")),
+                        "pulled": bool(res.get("pulled")),
+                        "head_sha": str(res.get("head_sha") or ""),
+                        "error": str(res.get("error") or "")[:240],
+                    },
+                )
+            except Exception as exc:
+                try:
+                    self.ledger.record_event(
+                        "fleet_worker_dotfiles_synced",
+                        {
+                            "machine": machine,
+                            "reason": trigger_reason,
+                            "ok": False,
+                            "error": f"{type(exc).__name__}: {exc}"[:240],
+                        },
+                    )
+                except Exception:
+                    pass
+
+        t = threading.Thread(
+            target=_bg_sync,
+            name=f"factory-fleet-dotfiles-sync-{machine}",
+            daemon=True,
+        )
+        self._fleet_dotfiles_sync_threads[machine] = t
+        t.start()
+        return True
+
     def _apply_fleet_snapshots(self, snapshots: list[RemoteHostSnapshot], *, mono_now: float) -> None:
         self._fleet_snapshots = snapshots
         self._persist_master_fleet_discovery(snapshots)
         self._reconcile_remote_lane_alerts(snapshots)
         self._auto_deploy_remote_releases(snapshots, mono_now=mono_now)
+        local_dotfiles_sha = ""
+        if any(s.ok and s.role == "worker" and s.dotfiles_sha for s in snapshots):
+            try:
+                from .fleet import _local_dotfiles_head_sha
+
+                local_dotfiles_sha = _local_dotfiles_head_sha()
+            except Exception:
+                local_dotfiles_sha = ""
         for snap in snapshots:
+            prev_ok = self._fleet_last_ok.get(snap.machine)
+            self._fleet_last_ok[snap.machine] = bool(snap.ok)
             if not snap.ok:
                 continue
+            self._maybe_auto_sync_worker_dotfiles(
+                snap,
+                prev_ok=prev_ok,
+                local_dotfiles_sha=local_dotfiles_sha,
+                mono_now=mono_now,
+            )
             has_active_worker_lanes = any(
                 ln.status not in ("DONE", "CLEANED", "CANCELLED", "HELD") for ln in snap.lanes
             )

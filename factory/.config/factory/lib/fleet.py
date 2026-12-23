@@ -216,6 +216,7 @@ class RemoteHostSnapshot:
     permission_requests: list[PermissionRequestRecord] = field(default_factory=list)
     agy_startup_errors: list[AgyStartupErrorRecord] = field(default_factory=list)
     agy_version: str = ""
+    dotfiles_sha: str = ""
     host_resources: dict[str, Any] = field(default_factory=dict)
 
     def summary_dict(self) -> dict[str, Any]:
@@ -254,6 +255,7 @@ class RemoteHostSnapshot:
             "tokens_total": tokens_total,
             "agent_tasks_total": len(self.agent_tasks),
             "agy_version": self.agy_version,
+            "dotfiles_sha": self.dotfiles_sha,
             "agy_startup_errors": len(self.agy_startup_errors),
             "host_resources": dict(self.host_resources),
             "ts": self.ts,
@@ -1152,6 +1154,8 @@ def build_local_snapshot(
     except Exception:
         local_agy_version = ""
 
+    local_dotfiles_sha = _local_dotfiles_head_sha()
+
     if host_resources is not None:
         local_host_resources: dict[str, Any] = dict(host_resources)
     else:
@@ -1168,6 +1172,7 @@ def build_local_snapshot(
         "role": active_cfg.role,
         "ts": ref_now,
         "agy_version": local_agy_version,
+        "dotfiles_sha": local_dotfiles_sha,
         "host_resources": local_host_resources,
         "lanes": [ln.to_dict() for ln in lanes],
         "releases": [rel.to_dict() for rel in releases],
@@ -1357,6 +1362,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         permission_requests=permission_requests,
         agy_startup_errors=agy_startup_errors,
         agy_version=str(payload.get("agy_version") or "").strip(),
+        dotfiles_sha=str(payload.get("dotfiles_sha") or "").strip(),
         host_resources=dict(payload.get("host_resources") or {}) if isinstance(payload.get("host_resources"), Mapping) else {},
     )
 
@@ -2903,8 +2909,28 @@ def sync_fleet_beads(
     local_sync_res.setdefault("ok", int(local_sync_res.get("failed", 0)) == 0)
     hosts_out[local_host] = local_sync_res
 
+    def _host_can_participate_in_converge(res: Mapping[str, Any]) -> bool:
+        if res.get("error"):
+            return False
+        if res.get("ok", True) and int(res.get("failed", 0)) == 0:
+            return True
+        if int(res.get("synced", 0)) > 0:
+            return True
+        pushed = res.get("pushed_repos")
+        return isinstance(pushed, list) and bool(pushed)
+
+    def _host_failed_repos(res: Mapping[str, Any]) -> set[str]:
+        failed_set: set[str] = set()
+        for item in res.get("repos") or []:
+            if isinstance(item, Mapping) and item.get("ok") is False:
+                rname = str(item.get("repo") or "").strip()
+                if rname:
+                    failed_set.add(rname)
+                    failed_set.add(canonical_repo_name(rname))
+        return failed_set
+
     participating_hosts: list[str] = []
-    if local_sync_res.get("ok", True) and int(local_sync_res.get("failed", 0)) == 0:
+    if _host_can_participate_in_converge(local_sync_res):
         participating_hosts.append(local_host)
 
     eff_remote_timeout = (
@@ -2945,7 +2971,7 @@ def sync_fleet_beads(
                 "failed": 1,
             }
         hosts_out[machine] = host_res
-        if host_res.get("ok", True) and int(host_res.get("failed", 0)) == 0:
+        if _host_can_participate_in_converge(host_res):
             participating_hosts.append(machine)
 
     if not dry_run and pull and push and len(participating_hosts) >= 2:
@@ -2955,30 +2981,47 @@ def sync_fleet_beads(
             h: _extract_host_pushed_repos(hosts_out.get(h) or {})
             for h in participating_hosts
         }
+        failed_by_host: dict[str, set[str]] = {
+            h: _host_failed_repos(hosts_out.get(h) or {})
+            for h in participating_hosts
+        }
         for idx, host_name in enumerate(participating_hosts[:-1]):
             later_hosts = participating_hosts[idx + 1 :]
+            host_failed = failed_by_host.get(host_name, set())
             conv_filter: Sequence[str] = repo_filter
             if not bootstrap and all(pushed_by_host[h][0] for h in later_hosts):
                 union_pushed: set[str] = set()
                 for h in later_hosts:
                     union_pushed.update(pushed_by_host[h][1])
                 if allowed_raw:
-                    needed_repos = sorted(
-                        r for r in union_pushed if r in allowed_canon or r in allowed_raw
-                    )
+                    eligible = sorted(r for r in union_pushed if r in allowed_canon or r in allowed_raw)
                 else:
-                    needed_repos = sorted(union_pushed)
+                    eligible = sorted(union_pushed)
+                needed_repos = [
+                    r for r in eligible if r not in host_failed and canonical_repo_name(r) not in host_failed
+                ]
                 if not needed_repos:
+                    skip_reason_conv = "all_pushed_failed_on_host" if eligible else "no_remote_pushes"
                     hosts_out[host_name]["converge_pull"] = {
                         "ok": True,
                         "skipped": True,
-                        "reason": "no_remote_pushes",
+                        "reason": skip_reason_conv,
                         "synced": 0,
                         "failed": 0,
                         "repos": [],
                     }
                     continue
                 conv_filter = needed_repos
+            elif host_failed and not conv_filter:
+                ok_repos = [
+                    str(item.get("repo") or "").strip()
+                    for item in (hosts_out[host_name].get("repos") or [])
+                    if isinstance(item, Mapping)
+                    and item.get("ok") is not False
+                    and str(item.get("repo") or "").strip()
+                ]
+                if ok_repos:
+                    conv_filter = ok_repos
             if host_name == local_host:
                 conv_local_kwargs: dict[str, Any] = {
                     "pull": True,
@@ -3158,11 +3201,39 @@ CORE_DOTFILES_PACKAGES: tuple[str, ...] = ("agy", "factory")
 _DOTFILES_IGNORE_NAMES: frozenset[str] = frozenset({"__pycache__", ".stow-local-ignore", "README.md", "install.py"})
 
 
+def _non_interactive_git_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def _local_dotfiles_head_sha(home: Path | None = None) -> str:
+    repo = ((home or Path.home()).expanduser() / "dotfiles")
+    if not repo.is_dir():
+        return ""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "HEAD"],
+            capture_output=True,
+            text=True,
+            env=_non_interactive_git_env(),
+            timeout=3.0,
+            check=False,
+        )
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def _resolve_dotfiles_default_branch(repo_path: Path) -> str:
+    git_env = _non_interactive_git_env()
     res = subprocess.run(
         ["git", "-C", str(repo_path), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
         capture_output=True,
         text=True,
+        env=git_env,
+        timeout=10.0,
         check=False,
     )
     if res.returncode == 0 and res.stdout.strip():
@@ -3172,6 +3243,8 @@ def _resolve_dotfiles_default_branch(repo_path: Path) -> str:
             ["git", "-C", str(repo_path), "show-ref", "--verify", "--quiet", f"refs/heads/{cand}"],
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=10.0,
             check=False,
         )
         if chk.returncode == 0:
@@ -3397,10 +3470,12 @@ def sync_local_dotfiles(
             "failed": 1,
         }
 
+    git_env = _non_interactive_git_env()
     status_res = subprocess.run(
         ["git", "-C", str(repo), "status", "--porcelain"],
         capture_output=True,
         text=True,
+        env=git_env,
         timeout=timeout_s,
         check=False,
     )
@@ -3410,6 +3485,7 @@ def sync_local_dotfiles(
         ["git", "-C", str(repo), "symbolic-ref", "--short", "HEAD"],
         capture_output=True,
         text=True,
+        env=git_env,
         timeout=timeout_s,
         check=False,
     )
@@ -3441,13 +3517,30 @@ def sync_local_dotfiles(
         elif dry_run:
             pull_skipped = "dry_run"
         else:
-            pull_res = subprocess.run(
-                ["git", "-C", str(repo), "pull", "--ff-only", "origin", default_branch],
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-            )
+            from .git_freshness import repo_git_lock
+
+            with repo_git_lock(repo, blocking=True, timeout_s=min(15.0, float(timeout_s))) as locked:
+                if not locked:
+                    return {
+                        "ok": False,
+                        "repo": str(repo),
+                        "branch": branch,
+                        "dirty": False,
+                        "pulled": False,
+                        "error": "dotfiles git lock is held by another operation",
+                        "applied": [],
+                        "would_apply": [],
+                        "conflicts": [],
+                        "failed": 1,
+                    }
+                pull_res = subprocess.run(
+                    ["git", "-C", str(repo), "pull", "--ff-only", "origin", default_branch],
+                    capture_output=True,
+                    text=True,
+                    env=git_env,
+                    timeout=timeout_s,
+                    check=False,
+                )
             if pull_res.returncode != 0:
                 pull_error = (pull_res.stderr or pull_res.stdout or f"git pull exited {pull_res.returncode}").strip()
                 return {
@@ -3468,6 +3561,7 @@ def sync_local_dotfiles(
         ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
         capture_output=True,
         text=True,
+        env=git_env,
         timeout=timeout_s,
         check=False,
     )
@@ -3659,10 +3753,13 @@ def _run_remote_sync_dotfiles(
             "-c",
             (
                 'PATH="$HOME/.local/bin:$HOME/.gemini/antigravity-cli/bin:$PATH"; export PATH; '
+                'GIT_TERMINAL_PROMPT=0; GIT_OPTIONAL_LOCKS=0; export GIT_TERMINAL_PROMPT GIT_OPTIONAL_LOCKS; '
                 'REPO="${DOTFILES_DIR:-$HOME/dotfiles}"; '
                 'if [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]; then '
                 'echo "dirty dotfiles worktree on remote host" >&2; exit 3; fi; '
-                'git -C "$REPO" pull --ff-only >&2 && '
+                'BRANCH="$(git -C "$REPO" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed "s|^origin/||")"; '
+                'if [ -z "$BRANCH" ]; then BRANCH="main"; fi; '
+                'git -C "$REPO" pull --ff-only origin "$BRANCH" >&2 && '
                 'exec "$REPO/factory/.local/bin/factory-ctl" "$@"'
             ),
             "_",

@@ -1427,7 +1427,7 @@ class TestPinnedTagOrphanedRebaseAndHealRepos(unittest.TestCase):
             self.assertEqual(ap_res.action, "pulled")
             self.assertFalse(ap_res.breaking)
             self.assertEqual(_git(repo, "rev-parse", "HEAD"), ap_origin_up)
-            rebase_head.unlink()
+            self.assertFalse(rebase_head.exists())
 
     def test_permission_denied_vendor_chmod_dry_run_non_owner_and_confinement(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gf-perm-") as td:
@@ -2108,6 +2108,184 @@ class TestSshThrottlingMuxAndStagger(unittest.TestCase):
                     if master._git_freshness_thread is not None:
                         master._git_freshness_thread.join(timeout=2.0)
                     sync_mock.assert_called_once_with(fetch=True)
+
+    def test_discover_freshness_repos_skips_linked_worktrees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            code_dir = home / "code"
+            code_dir.mkdir()
+            _origin, primary = _init_repo_with_origin(code_dir, name="vidarh")
+            linked_wt = code_dir / "vidarh-wt1"
+            _git(primary, "worktree", "add", "-b", "fix/wt1", str(linked_wt), "HEAD")
+            self.assertTrue((linked_wt / ".git").is_file())
+
+            discovered = discover_freshness_repos(home=home)
+            names = [name for name, _p in discovered]
+            self.assertIn("vidarh", names)
+            self.assertNotIn("vidarh-wt1", names)
+
+    def test_auto_pull_cleans_orphaned_rebase_head_and_repairs_user_owned_perm_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin, local = _init_repo_with_origin(root, name="local")
+            vendor_dir = local / "vendor"
+            vendor_dir.mkdir()
+            (vendor_dir / "a.txt").write_text("v1\n", encoding="utf-8")
+            _git(local, "add", "vendor")
+            _git(local, "commit", "-m", "add vendor")
+            _git(local, "push", "origin", "main")
+
+            rebase_head = local / ".git" / "REBASE_HEAD"
+            rebase_head.write_text(_git(local, "rev-parse", "HEAD") + "\n", encoding="utf-8")
+
+            up_entry = probe_repo_freshness(local, fetch=False)
+            res_clean = auto_pull_repo(up_entry)
+            self.assertEqual(res_clean.action, "up_to_date")
+            self.assertFalse(res_clean.breaking)
+            self.assertFalse(rebase_head.exists())
+
+            _advance_origin(root, origin, filename="vendor/b.txt", content="v2\n", message="add vendor/b")
+            os.chmod(vendor_dir, 0o555)
+            try:
+                behind_entry = probe_repo_freshness(local, fetch=True)
+                self.assertTrue(behind_entry.is_behind)
+                res_pull = auto_pull_repo(behind_entry)
+                self.assertEqual(res_pull.action, "pulled")
+                self.assertFalse(res_pull.breaking)
+                if os.geteuid() != 0:
+                    self.assertIn("auto-repaired user-owned permissions", res_pull.detail)
+                self.assertEqual((local / "vendor" / "b.txt").read_text(encoding="utf-8"), "v2\n")
+            finally:
+                if vendor_dir.exists():
+                    os.chmod(vendor_dir, 0o755)
+
+    def test_auto_pull_skips_cleanly_when_repo_git_lock_held(self) -> None:
+        import fcntl
+        from lib.git_freshness import _repo_git_lock_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin, local = _init_repo_with_origin(root, name="local")
+            _advance_origin(root, origin, filename="f.txt", content="v2\n", message="update")
+
+            with mock.patch.dict(os.environ, {"FACTORY_GIT_LOCK_DIR": str(root / "locks")}, clear=False):
+                entry = probe_repo_freshness(local, fetch=True)
+                lock_path = _repo_git_lock_path(local)
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    res = auto_pull_repo(entry)
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                self.assertEqual(res.action, "skipped")
+                self.assertFalse(res.breaking)
+                self.assertEqual(res.reason, "repo_locked")
+
+    def test_wiki_auto_pull_respects_wiki_writer_lock(self) -> None:
+        from lib.controller import FactoryController
+        from lib.fleet import FleetConfig
+        from lib.herdr_client import HerdrClient
+        from lib.jev_questions import FactoryJevRouter
+        from lib.ledger import FactoryLedger
+
+        class _StubJevClient:
+            def ask_choice(self, *args: object, **kwargs: object) -> object:
+                raise RuntimeError("unused")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin, local_wiki = _init_repo_with_origin(root, name="linroot-wiki-code")
+            _advance_origin(root, origin, filename="RW/index.md", content="v2\n", message="update")
+            _git(local_wiki, "fetch", "origin", "main")
+
+            ledger = FactoryLedger(root / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=HerdrClient(dry_run=True),
+                jev=FactoryJevRouter(active_gates={}, jev_client=_StubJevClient(), sink=lambda _r: None),
+                fleet_config=FleetConfig(role="master", host_name="bay-claw"),
+                dry_run=True,
+            )
+            ok, _holder = ledger.acquire_lock("wiki_writer", holder="writer:9999")
+            self.assertTrue(ok)
+            try:
+                rep = ctl.sync_git_freshness_alerts(
+                    fetch=False,
+                    repos=[("wiki", local_wiki)],
+                    wiki_dir=local_wiki,
+                )
+            finally:
+                ledger.release_lock("wiki_writer", holder="writer:9999")
+            self.assertEqual(rep["pulled_count"], 0)
+            self.assertEqual(rep["breaking_count"], 0)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+
+            rep2 = ctl.sync_git_freshness_alerts(
+                fetch=False,
+                repos=[("wiki", local_wiki)],
+                wiki_dir=local_wiki,
+            )
+            self.assertEqual(rep2["pulled_count"], 1)
+            self.assertEqual(rep2["breaking_count"], 0)
+
+    def test_dotfiles_auto_pull_reloads_services_only_when_systemd_units_change(self) -> None:
+        from lib.controller import FactoryController
+        from lib.fleet import FleetConfig
+        from lib.herdr_client import HerdrClient
+        from lib.jev_questions import FactoryJevRouter
+        from lib.ledger import FactoryLedger
+
+        class _StubJevClient:
+            def ask_choice(self, *args: object, **kwargs: object) -> object:
+                raise RuntimeError("unused")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin, local_df = _init_repo_with_origin(root, name="dotfiles")
+
+            ledger = FactoryLedger(root / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=HerdrClient(dry_run=True),
+                jev=FactoryJevRouter(active_gates={}, jev_client=_StubJevClient(), sink=lambda _r: None),
+                fleet_config=FleetConfig(role="master", host_name="bay-claw"),
+                dry_run=True,
+            )
+
+            seen_ensure: list[bool] = []
+
+            def fake_sync_local_dotfiles(**kwargs: object) -> dict[str, object]:
+                seen_ensure.append(bool(kwargs.get("ensure_services")))
+                return {"ok": True}
+
+            _advance_origin(root, origin, filename="README.md", content="v2\n", message="docs change", peer_name="p1")
+            _git(local_df, "fetch", "origin", "main")
+            with (
+                mock.patch("pathlib.Path.home", return_value=root),
+                mock.patch("lib.fleet.sync_local_dotfiles", side_effect=fake_sync_local_dotfiles),
+            ):
+                rep1 = ctl.sync_git_freshness_alerts(fetch=False, repos=[("dotfiles", local_df)])
+            self.assertEqual(rep1["pulled_count"], 1)
+            self.assertEqual(seen_ensure, [False])
+
+            _advance_origin(
+                root,
+                origin,
+                filename="factory/.config/systemd/user/factory-watch.service",
+                content="[Unit]\nDescription=Updated\n",
+                message="systemd unit update",
+                peer_name="p1",
+            )
+            _git(local_df, "fetch", "origin", "main")
+            with (
+                mock.patch("pathlib.Path.home", return_value=root),
+                mock.patch("lib.fleet.sync_local_dotfiles", side_effect=fake_sync_local_dotfiles),
+            ):
+                rep2 = ctl.sync_git_freshness_alerts(fetch=False, repos=[("dotfiles", local_df)])
+            self.assertEqual(rep2["pulled_count"], 1)
+            self.assertEqual(seen_ensure, [False, True])
 
 
 if __name__ == "__main__":

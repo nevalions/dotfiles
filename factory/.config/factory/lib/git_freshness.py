@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+import fcntl
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -89,6 +91,153 @@ def _is_git_repo(path: Path) -> bool:
         return proc.returncode == 0 and proc.stdout.strip() == "true"
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _is_linked_worktree(path: Path) -> bool:
+    """Return True when path is a linked git worktree (.git file pointing to a worktree gitdir with commondir)."""
+    try:
+        dot_git = path / ".git"
+        if not dot_git.is_file():
+            return False
+        first_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+        if not first_line or not first_line[0].startswith("gitdir:"):
+            return False
+        raw_gitdir = first_line[0].split(":", 1)[1].strip()
+        if not raw_gitdir:
+            return False
+        gitdir = Path(raw_gitdir)
+        if not gitdir.is_absolute():
+            gitdir = (path / gitdir).resolve()
+        return (gitdir / "commondir").is_file()
+    except OSError:
+        return False
+
+
+_REPO_GIT_LOCK_STATE = threading.local()
+
+
+def _resolve_git_lock_dir() -> Path:
+    candidates: list[Path] = []
+    override = os.environ.get("FACTORY_GIT_LOCK_DIR", "").strip()
+    if override:
+        candidates.append(Path(override).expanduser())
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg_state:
+        candidates.append(Path(xdg_state).expanduser() / "factory" / "locks")
+    else:
+        candidates.append(Path.home() / ".local" / "state" / "factory" / "locks")
+    candidates.append(Path(tempfile.gettempdir()) / f"factory-git-locks-{os.getuid()}")
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            if os.access(cand, os.W_OK | os.X_OK):
+                return cand
+        except OSError:
+            continue
+    return Path(tempfile.gettempdir())
+
+
+def _git_common_dir(repo_path: Path) -> Path:
+    try:
+        proc = _run_git(repo_path, "rev-parse", "--git-common-dir", timeout=5.0)
+        if proc.returncode == 0 and proc.stdout.strip():
+            raw = Path(proc.stdout.strip())
+            resolved = raw if raw.is_absolute() else (repo_path / raw)
+            return resolved.resolve()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        dot_git = repo_path / ".git"
+        if dot_git.is_dir():
+            return dot_git.resolve()
+        return repo_path.resolve()
+    except OSError:
+        return repo_path
+
+
+def _repo_git_lock_path(repo_path: Path) -> Path:
+    key = str(_git_common_dir(repo_path))
+    digest = hashlib.sha1(key.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return _resolve_git_lock_dir() / f"git-repo-{digest}.lock"
+
+
+@contextlib.contextmanager
+def repo_git_lock(
+    repo_path: Path,
+    *,
+    blocking: bool = False,
+    timeout_s: float = 0.0,
+) -> Iterator[bool]:
+    """Acquire a cross-process, thread-reentrant advisory flock for mutating git operations on a repo."""
+    lock_path = _repo_git_lock_path(repo_path)
+    depths: dict[str, int] | None = getattr(_REPO_GIT_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _REPO_GIT_LOCK_STATE.depths = depths
+    lock_key = str(lock_path)
+    if depths.get(lock_key, 0) > 0:
+        depths[lock_key] += 1
+        try:
+            yield True
+        finally:
+            depths[lock_key] -= 1
+            if depths[lock_key] <= 0:
+                depths.pop(lock_key, None)
+        return
+
+    fd: int | None = None
+    acquired = False
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        if not blocking:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except BlockingIOError:
+                acquired = False
+        elif timeout_s <= 0:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            acquired = True
+        else:
+            deadline = time.monotonic() + float(timeout_s)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        acquired = False
+                        break
+                    time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
+    except OSError:
+        acquired = True
+    if not acquired:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        yield False
+        return
+
+    depths[lock_key] = 1
+    try:
+        yield True
+    finally:
+        depths[lock_key] -= 1
+        if depths[lock_key] <= 0:
+            depths.pop(lock_key, None)
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _git_rev_parse(repo_path: Path, ref: str) -> str:
@@ -731,7 +880,7 @@ def discover_freshness_repos(
         except OSError:
             children = []
         for child in children:
-            if child.is_dir() and not child.name.startswith("."):
+            if child.is_dir() and not child.name.startswith(".") and not _is_linked_worktree(child):
                 _add(child.name, child)
 
     resolved_wiki: Path | None = None
@@ -1173,15 +1322,16 @@ def auto_pull_repo(
     if entry.status == "offline":
         return _make(action="skipped", breaking=False, reason="offline", detail=entry.fetch_error)
     on_default = bool(entry.current_branch and entry.current_branch == entry.default_branch)
-    if not entry.is_behind:
-        if force_post_pull and on_default and post_pull_fn is not None:
-            post_err = _run_post_pull(entry)
-            if post_err is not None:
-                return post_err
+    git_dir_for_orphan = _git_dir(repo_path)
+    has_orphaned_rebase = bool(
+        git_dir_for_orphan is not None and _is_orphaned_rebase_head(repo_path, git_dir_for_orphan)
+    )
+    needs_post_pull_only = bool(not entry.is_behind and force_post_pull and on_default and post_pull_fn is not None)
+    if not entry.is_behind and not needs_post_pull_only and not has_orphaned_rebase:
         return _make(action="up_to_date", breaking=False)
-    if skip_reason:
+    if entry.is_behind and skip_reason:
         return _make(action="skipped", breaking=False, reason=skip_reason)
-    if not entry.remote_sha:
+    if entry.is_behind and not entry.remote_sha:
         return _make(
             action="failed",
             breaking=True,
@@ -1189,68 +1339,85 @@ def auto_pull_repo(
             detail=f"missing ref {entry.remote}/{entry.default_branch}",
         )
 
-    in_prog = _git_in_progress_op(repo_path)
-    if in_prog:
-        return _make(
-            action="blocked",
-            breaking=True,
-            reason="git_operation_in_progress",
-            detail=f"{in_prog} in progress",
-        )
+    with contextlib.ExitStack() as lock_stack:
+        if not lock_stack.enter_context(repo_git_lock(repo_path, blocking=False)):
+            return _make(
+                action="skipped",
+                breaking=False,
+                reason="repo_locked",
+                detail="repository git lock is held by another operation",
+            )
 
-    if entry.ahead_count is not None and entry.ahead_count > 0:
-        return _make(
-            action="blocked",
-            breaking=True,
-            reason="diverged",
-            detail=(
-                f"local {entry.default_branch} diverged from {entry.remote}/{entry.default_branch} "
-                f"(ahead {entry.ahead_count}, behind {entry.behind_count})"
-            ),
-        )
+        if has_orphaned_rebase and not skip_reason and git_dir_for_orphan is not None:
+            if _is_orphaned_rebase_head(repo_path, git_dir_for_orphan):
+                try:
+                    os.unlink(git_dir_for_orphan / "REBASE_HEAD")
+                except OSError:
+                    pass
 
-    if on_default:
-        if _git_has_staged_changes(repo_path):
+        if not entry.is_behind:
+            if needs_post_pull_only:
+                post_err = _run_post_pull(entry)
+                if post_err is not None:
+                    return post_err
+            return _make(action="up_to_date", breaking=False)
+
+        in_prog = _git_in_progress_op(repo_path)
+        if in_prog:
             return _make(
                 action="blocked",
                 breaking=True,
-                reason="staged_changes",
-                detail="staged changes in index block automatic fast-forward pull",
+                reason="git_operation_in_progress",
+                detail=f"{in_prog} in progress",
             )
-        try:
-            proc = _run_git(
-                repo_path,
-                "merge",
-                "--ff-only",
-                f"{entry.remote}/{entry.default_branch}",
-                timeout=timeout,
-                non_interactive=True,
-            )
-        except subprocess.TimeoutExpired:
+
+        if entry.ahead_count is not None and entry.ahead_count > 0:
             return _make(
-                action="failed",
+                action="blocked",
                 breaking=True,
-                reason="pull_failed",
-                detail=f"git merge --ff-only timed out after {timeout:.0f}s",
+                reason="diverged",
+                detail=(
+                    f"local {entry.default_branch} diverged from {entry.remote}/{entry.default_branch} "
+                    f"(ahead {entry.ahead_count}, behind {entry.behind_count})"
+                ),
             )
-        except OSError as exc:
-            return _make(
-                action="failed",
-                breaking=True,
-                reason="pull_failed",
-                detail=f"{type(exc).__name__}: {exc}",
-            )
-        if proc.returncode != 0:
-            raw_err = (proc.stderr or proc.stdout or f"git merge --ff-only exited {proc.returncode}").strip()
-            err_reason = _classify_ff_error(raw_err)
-            if err_reason == "dirty_conflict":
-                recovered, recovery_detail, underlying_err = _try_ff_identical_dirty_conflict(
-                    repo_path,
-                    remote=entry.remote,
-                    default_branch=entry.default_branch,
-                    timeout=timeout,
+
+        if on_default:
+            if _git_has_staged_changes(repo_path):
+                return _make(
+                    action="blocked",
+                    breaking=True,
+                    reason="staged_changes",
+                    detail="staged changes in index block automatic fast-forward pull",
                 )
-                if recovered:
+            repaired_perm_dirs: list[str] = []
+            perm_repair_rounds = 0
+            max_perm_repair_rounds = 3
+            while True:
+                try:
+                    proc = _run_git(
+                        repo_path,
+                        "merge",
+                        "--ff-only",
+                        f"{entry.remote}/{entry.default_branch}",
+                        timeout=timeout,
+                        non_interactive=True,
+                    )
+                except subprocess.TimeoutExpired:
+                    return _make(
+                        action="failed",
+                        breaking=True,
+                        reason="pull_failed",
+                        detail=f"git merge --ff-only timed out after {timeout:.0f}s",
+                    )
+                except OSError as exc:
+                    return _make(
+                        action="failed",
+                        breaking=True,
+                        reason="pull_failed",
+                        detail=f"{type(exc).__name__}: {exc}",
+                    )
+                if proc.returncode == 0:
                     updated = probe_repo_freshness(
                         repo_path,
                         default_branch=entry.default_branch,
@@ -1261,16 +1428,100 @@ def auto_pull_repo(
                     post_err = _run_post_pull(updated)
                     if post_err is not None:
                         return post_err
-                    return _make(action="pulled", breaking=False, detail=recovery_detail, freshness=updated)
-                if underlying_err:
-                    raw_err = underlying_err
-                    err_reason = _classify_ff_error(raw_err)
+                    detail = ""
+                    if repaired_perm_dirs:
+                        detail = f"auto-repaired user-owned permissions ({', '.join(repaired_perm_dirs[:3])})"
+                    return _make(action="pulled", breaking=False, detail=detail, freshness=updated)
+
+                raw_err = (proc.stderr or proc.stdout or f"git merge --ff-only exited {proc.returncode}").strip()
+                err_reason = _classify_ff_error(raw_err)
+                if err_reason == "dirty_conflict":
+                    recovered, recovery_detail, underlying_err = _try_ff_identical_dirty_conflict(
+                        repo_path,
+                        remote=entry.remote,
+                        default_branch=entry.default_branch,
+                        timeout=timeout,
+                    )
+                    if recovered:
+                        updated = probe_repo_freshness(
+                            repo_path,
+                            default_branch=entry.default_branch,
+                            remote=entry.remote,
+                            fetch=False,
+                            repo_name=entry.repo_name,
+                        )
+                        post_err = _run_post_pull(updated)
+                        if post_err is not None:
+                            return post_err
+                        if repaired_perm_dirs:
+                            perm_note = f"auto-repaired user-owned permissions ({', '.join(repaired_perm_dirs[:3])})"
+                            recovery_detail = f"{perm_note}; {recovery_detail}" if recovery_detail else perm_note
+                        return _make(action="pulled", breaking=False, detail=recovery_detail, freshness=updated)
+                    if underlying_err:
+                        raw_err = underlying_err
+                        err_reason = _classify_ff_error(raw_err)
+                if err_reason == "permission_denied" and perm_repair_rounds < max_perm_repair_rounds:
+                    denied_paths = _extract_permission_denied_paths(raw_err)
+                    if denied_paths:
+                        fixed_dirs, non_owner, _rejected = _repair_permission_denied_subtrees(
+                            repo_path,
+                            denied_paths,
+                            dry_run=False,
+                        )
+                        if fixed_dirs and not non_owner:
+                            for d in fixed_dirs:
+                                if d not in repaired_perm_dirs:
+                                    repaired_perm_dirs.append(d)
+                            perm_repair_rounds += 1
+                            continue
+                err_line = " | ".join(ln.strip() for ln in raw_err.splitlines()[:3] if ln.strip())[:240]
+                return _make(
+                    action="failed",
+                    breaking=True,
+                    reason=err_reason,
+                    detail=err_line or f"git merge --ff-only exited {proc.returncode}",
+                )
+
+        if not entry.local_default_sha:
+            return _make(
+                action="skipped",
+                breaking=False,
+                reason="detached_head",
+                detail=f"no local {entry.default_branch} branch to fast-forward",
+            )
+
+        try:
+            proc = _run_git(
+                repo_path,
+                "fetch",
+                "--quiet",
+                ".",
+                f"refs/remotes/{entry.remote}/{entry.default_branch}:refs/heads/{entry.default_branch}",
+                timeout=timeout,
+                non_interactive=True,
+            )
+        except subprocess.TimeoutExpired:
+            return _make(
+                action="failed",
+                breaking=True,
+                reason="pull_failed",
+                detail=f"fast-forward ref update timed out after {timeout:.0f}s",
+            )
+        except OSError as exc:
+            return _make(
+                action="failed",
+                breaking=True,
+                reason="pull_failed",
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+        if proc.returncode != 0:
+            raw_err = (proc.stderr or proc.stdout or f"git fetch exited {proc.returncode}").strip()
             err_line = " | ".join(ln.strip() for ln in raw_err.splitlines()[:3] if ln.strip())[:240]
             return _make(
                 action="failed",
                 breaking=True,
-                reason=err_reason,
-                detail=err_line or f"git merge --ff-only exited {proc.returncode}",
+                reason=_classify_ff_error(raw_err),
+                detail=err_line or f"git fetch exited {proc.returncode}",
             )
         updated = probe_repo_freshness(
             repo_path,
@@ -1279,66 +1530,13 @@ def auto_pull_repo(
             fetch=False,
             repo_name=entry.repo_name,
         )
-        post_err = _run_post_pull(updated)
-        if post_err is not None:
-            return post_err
-        return _make(action="pulled", breaking=False, freshness=updated)
-
-    if not entry.local_default_sha:
+        branch_note = f"checked-out branch {entry.current_branch}" if entry.current_branch else "detached HEAD"
         return _make(
-            action="skipped",
+            action="pulled",
             breaking=False,
-            reason="detached_head",
-            detail=f"no local {entry.default_branch} branch to fast-forward",
+            detail=f"fast-forwarded local {entry.default_branch} without touching {branch_note}",
+            freshness=updated,
         )
-
-    try:
-        proc = _run_git(
-            repo_path,
-            "fetch",
-            "--quiet",
-            ".",
-            f"refs/remotes/{entry.remote}/{entry.default_branch}:refs/heads/{entry.default_branch}",
-            timeout=timeout,
-            non_interactive=True,
-        )
-    except subprocess.TimeoutExpired:
-        return _make(
-            action="failed",
-            breaking=True,
-            reason="pull_failed",
-            detail=f"fast-forward ref update timed out after {timeout:.0f}s",
-        )
-    except OSError as exc:
-        return _make(
-            action="failed",
-            breaking=True,
-            reason="pull_failed",
-            detail=f"{type(exc).__name__}: {exc}",
-        )
-    if proc.returncode != 0:
-        raw_err = (proc.stderr or proc.stdout or f"git fetch exited {proc.returncode}").strip()
-        err_line = " | ".join(ln.strip() for ln in raw_err.splitlines()[:3] if ln.strip())[:240]
-        return _make(
-            action="failed",
-            breaking=True,
-            reason=_classify_ff_error(raw_err),
-            detail=err_line or f"git fetch exited {proc.returncode}",
-        )
-    updated = probe_repo_freshness(
-        repo_path,
-        default_branch=entry.default_branch,
-        remote=entry.remote,
-        fetch=False,
-        repo_name=entry.repo_name,
-    )
-    branch_note = f"checked-out branch {entry.current_branch}" if entry.current_branch else "detached HEAD"
-    return _make(
-        action="pulled",
-        breaking=False,
-        detail=f"fast-forwarded local {entry.default_branch} without touching {branch_note}",
-        freshness=updated,
-    )
 
 
 def summarize_repo_freshness(
@@ -1738,6 +1936,58 @@ def heal_repo(
     post_pull_fn: Callable[[Path], Mapping[str, Any]] | None = None,
 ) -> RepoHealResult:
     """Attempt explicit, bounded recovery on a blocked local primary checkout."""
+    repo_path = Path(entry.repo_path)
+    if not dry_run:
+        with repo_git_lock(repo_path, blocking=True, timeout_s=min(5.0, float(timeout))) as locked:
+            if not locked:
+                sha = entry.local_default_sha or entry.head_sha
+                return RepoHealResult(
+                    repo_name=entry.repo_name,
+                    repo_path=entry.repo_path,
+                    default_branch=entry.default_branch,
+                    current_branch=entry.current_branch,
+                    action="skipped",
+                    reason="repo_locked",
+                    detail="repository git lock is held by another operation",
+                    dry_run=dry_run,
+                    before_sha=sha,
+                    after_sha=sha,
+                    actions_taken=(),
+                    chmod_dirs=(),
+                    non_owner_dirs=(),
+                    removed_rebase_head=False,
+                    stash_ref="",
+                    backup_branch="",
+                    backup_sha="",
+                    freshness=entry,
+                )
+            return _heal_repo_impl(
+                entry,
+                stash_conflicts=stash_conflicts,
+                backup_diverged=backup_diverged,
+                dry_run=dry_run,
+                timeout=timeout,
+                post_pull_fn=post_pull_fn,
+            )
+    return _heal_repo_impl(
+        entry,
+        stash_conflicts=stash_conflicts,
+        backup_diverged=backup_diverged,
+        dry_run=dry_run,
+        timeout=timeout,
+        post_pull_fn=post_pull_fn,
+    )
+
+
+def _heal_repo_impl(
+    entry: RepoFreshness,
+    *,
+    stash_conflicts: bool = False,
+    backup_diverged: bool = False,
+    dry_run: bool = False,
+    timeout: float = 30.0,
+    post_pull_fn: Callable[[Path], Mapping[str, Any]] | None = None,
+) -> RepoHealResult:
     repo_path = Path(entry.repo_path)
     before_sha = entry.local_default_sha or entry.head_sha
     on_default = bool(entry.current_branch and entry.current_branch == entry.default_branch)

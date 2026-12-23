@@ -7546,6 +7546,126 @@ class TestFleetSyncDotfiles(unittest.TestCase):
             task_p = json.loads((Path(lane_p.worktree_path) / ".factory" / "task.json").read_text(encoding="utf-8"))
             self.assertEqual(task_p["title"], "p-1")
 
+    def test_sync_fleet_beads_converge_pull_survives_single_repo_failure(self) -> None:
+        cfg = FleetConfig(role="master", host_name="bay-claw")
+        machines = [FleetMachine(name="archlinux", state="connected")]
+        local_calls: list[dict[str, object]] = []
+
+        def fake_local(_repos, **kw):
+            local_calls.append(dict(kw))
+            if kw.get("push") is False:
+                return {"ok": True, "synced": 1, "failed": 0, "repos": [{"repo": "ansible", "ok": True}]}
+            return {
+                "ok": False,
+                "synced": 1,
+                "pushed": 0,
+                "pushed_repos": [],
+                "failed": 1,
+                "repos": [
+                    {"repo": "ansible", "ok": True},
+                    {"repo": "vidarh", "ok": False, "error": "merge conflict"},
+                ],
+            }
+
+        def fake_remote(_m, **kw):
+            return {
+                "ok": False,
+                "synced": 1,
+                "pushed": 2,
+                "pushed_repos": ["ansible", "vidarh"],
+                "failed": 1,
+                "repos": [
+                    {"repo": "ansible", "ok": True},
+                    {"repo": "uploader", "ok": False, "error": "no branches"},
+                ],
+            }
+
+        rep = sync_fleet_beads(
+            cfg,
+            local_repos=[],
+            machines_override=machines,
+            local_beads_fn=lambda _r: {"repo_paths": [], "issues": [], "closed_issues": {}},
+            remote_snapshot_fn=lambda m: RemoteHostSnapshot(
+                machine=m,
+                state="connected",
+                ok=True,
+                beads_snapshot={"repo_paths": [], "issues": [], "closed_issues": {}},
+            ),
+            local_sync_fn=fake_local,
+            remote_sync_fn=fake_remote,
+        )
+        self.assertEqual(len(local_calls), 2)
+        self.assertEqual(list(local_calls[1]["repo_filter"]), ["ansible"])
+        self.assertTrue(rep["hosts"]["bay-claw"]["converge_pull"]["ok"])
+        self.assertEqual(rep["summary"]["failed_repos"], 2)
+
+    def test_master_auto_syncs_worker_dotfiles_on_reconnect_and_sha_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            ledger = FactoryLedger(db_path=td / "master.db")
+            herdr = HerdrClient(dry_run=True)
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                prompts_dir=FACTORY_CFG_DIR / "prompts",
+                fleet_config=FleetConfig(role="master", host_name="bay-claw"),
+                dry_run=True,
+            )
+            synced_machines: list[str] = []
+
+            def fake_remote_sync(machine: str, **_kw: object) -> dict[str, object]:
+                synced_machines.append(machine)
+                return {"ok": True, "pulled": True, "head_sha": "aaaa111"}
+
+            with (
+                mock.patch("lib.fleet._run_remote_sync_dotfiles", side_effect=fake_remote_sync),
+                mock.patch("lib.fleet._local_dotfiles_head_sha", return_value="aaaa1111"),
+                mock.patch.dict(os.environ, {"FACTORY_GIT_AUTO_PULL": "1"}, clear=False),
+            ):
+                ctl._apply_fleet_snapshots(
+                    [
+                        RemoteHostSnapshot(machine="asus-nix", state="unreachable", ok=False, role="worker"),
+                        RemoteHostSnapshot(
+                            machine="archlinux",
+                            state="connected",
+                            ok=True,
+                            role="worker",
+                            dotfiles_sha="bbbb2222",
+                        ),
+                    ],
+                    mono_now=100.0,
+                )
+                for th in list(ctl._fleet_dotfiles_sync_threads.values()):
+                    th.join(timeout=2.0)
+                self.assertEqual(synced_machines, ["archlinux"])
+
+                ctl._apply_fleet_snapshots(
+                    [
+                        RemoteHostSnapshot(
+                            machine="asus-nix",
+                            state="connected",
+                            ok=True,
+                            role="worker",
+                            dotfiles_sha="aaaa1111",
+                        ),
+                        RemoteHostSnapshot(
+                            machine="archlinux",
+                            state="connected",
+                            ok=True,
+                            role="worker",
+                            dotfiles_sha="bbbb2222",
+                        ),
+                    ],
+                    mono_now=150.0,
+                )
+                for th in list(ctl._fleet_dotfiles_sync_threads.values()):
+                    th.join(timeout=2.0)
+                self.assertEqual(synced_machines, ["archlinux", "asus-nix"])
+
+            events = ledger.list_events(kind="fleet_worker_dotfiles_synced", limit=20)
+            reasons = {e.payload["machine"]: e.payload["reason"] for e in events}
+            self.assertEqual(reasons, {"archlinux": "dotfiles_sha_drift", "asus-nix": "reconnected"})
+
 
 if __name__ == "__main__":
     unittest.main()

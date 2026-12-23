@@ -1032,60 +1032,66 @@ def deliver_push(
 
     if not repo_root.is_dir():
         raise RuntimeError(f"Target repository root not found: {repo_root}")
-    cur_branch = _git(repo_root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-    if cur_branch != base_branch:
-        raise RuntimeError(f"Refusing push: {repo_root} is on {cur_branch!r}, expected {base_branch!r}.")
-    main_status = _git(repo_root, "status", "--porcelain").stdout.strip()
-    if main_status:
-        raise RuntimeError(f"Refusing push: {repo_root} has uncommitted changes.")
 
-    fetch_pre = _git(repo_root, "fetch", remote)
-    if fetch_pre.returncode != 0:
-        raise RuntimeError(f"git fetch {remote} failed: {fetch_pre.stderr.strip()}")
+    from .git_freshness import repo_git_lock
 
-    delivered_commit: str | None = None
-    lane_head = _git(wt, "rev-parse", "HEAD").stdout.strip()
-    if squash:
-        if not lane_branch:
-            raise RuntimeError("Missing task branch in .factory/task.json for --squash.")
-        if pf.get("dirty_non_factory"):
-            raise RuntimeError(f"Commit worktree changes before --squash: {pf['dirty_non_factory'][:5]}")
-        if _git(repo_root, "rev-parse", "--verify", "--quiet", f"{remote}/{base_branch}").returncode == 0:
-            ff = _git(repo_root, "merge", "--ff-only", f"{remote}/{base_branch}")
-            if ff.returncode != 0:
-                raise RuntimeError(f"Cannot fast-forward {base_branch} to {remote}/{base_branch}: {ff.stderr.strip()}")
-        sq = _git(repo_root, "merge", "--squash", lane_branch)
-        if sq.returncode != 0:
-            _git(repo_root, "reset", "--merge")
-            raise RuntimeError(f"git merge --squash {lane_branch} failed: {sq.stderr.strip() or sq.stdout.strip()}")
-        if commit_msg_file is not None:
-            cm = _git(repo_root, "commit", "-F", str(Path(commit_msg_file).resolve()))
+    with repo_git_lock(repo_root, blocking=True, timeout_s=30.0) as locked:
+        if not locked:
+            raise RuntimeError(f"Refusing push: {repo_root} git lock is held by another operation.")
+        cur_branch = _git(repo_root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        if cur_branch != base_branch:
+            raise RuntimeError(f"Refusing push: {repo_root} is on {cur_branch!r}, expected {base_branch!r}.")
+        main_status = _git(repo_root, "status", "--porcelain").stdout.strip()
+        if main_status:
+            raise RuntimeError(f"Refusing push: {repo_root} has uncommitted changes.")
+
+        fetch_pre = _git(repo_root, "fetch", remote)
+        if fetch_pre.returncode != 0:
+            raise RuntimeError(f"git fetch {remote} failed: {fetch_pre.stderr.strip()}")
+
+        delivered_commit: str | None = None
+        lane_head = _git(wt, "rev-parse", "HEAD").stdout.strip()
+        if squash:
+            if not lane_branch:
+                raise RuntimeError("Missing task branch in .factory/task.json for --squash.")
+            if pf.get("dirty_non_factory"):
+                raise RuntimeError(f"Commit worktree changes before --squash: {pf['dirty_non_factory'][:5]}")
+            if _git(repo_root, "rev-parse", "--verify", "--quiet", f"{remote}/{base_branch}").returncode == 0:
+                ff = _git(repo_root, "merge", "--ff-only", f"{remote}/{base_branch}")
+                if ff.returncode != 0:
+                    raise RuntimeError(f"Cannot fast-forward {base_branch} to {remote}/{base_branch}: {ff.stderr.strip()}")
+            sq = _git(repo_root, "merge", "--squash", lane_branch)
+            if sq.returncode != 0:
+                _git(repo_root, "reset", "--merge")
+                raise RuntimeError(f"git merge --squash {lane_branch} failed: {sq.stderr.strip() or sq.stdout.strip()}")
+            if commit_msg_file is not None:
+                cm = _git(repo_root, "commit", "-F", str(Path(commit_msg_file).resolve()))
+            else:
+                msg = (commit_message or "").strip() or f"feat: {task.get('title') or task.get('issue_id') or lane_branch}"
+                cm = _git(repo_root, "commit", "-m", msg)
+            if cm.returncode != 0:
+                raise RuntimeError(f"git commit failed after squash: {cm.stderr.strip() or cm.stdout.strip()}")
         else:
-            msg = (commit_message or "").strip() or f"feat: {task.get('title') or task.get('issue_id') or lane_branch}"
-            cm = _git(repo_root, "commit", "-m", msg)
-        if cm.returncode != 0:
-            raise RuntimeError(f"git commit failed after squash: {cm.stderr.strip() or cm.stdout.strip()}")
-    else:
-        if not lane_head:
-            raise RuntimeError("Refusing non-squash push: could not resolve lane HEAD.")
-        anc = _git(repo_root, "merge-base", "--is-ancestor", lane_head, base_branch)
-        if anc.returncode != 0:
-            raise RuntimeError(
-                f"Refusing non-squash push: lane HEAD {lane_head} is not an ancestor of {base_branch}; "
-                "the lane's commits would not be delivered. Merge the lane branch first."
-            )
-        delivered_commit = lane_head
+            if not lane_head:
+                raise RuntimeError("Refusing non-squash push: could not resolve lane HEAD.")
+            anc = _git(repo_root, "merge-base", "--is-ancestor", lane_head, base_branch)
+            if anc.returncode != 0:
+                raise RuntimeError(
+                    f"Refusing non-squash push: lane HEAD {lane_head} is not an ancestor of {base_branch}; "
+                    "the lane's commits would not be delivered. Merge the lane branch first."
+                )
+            delivered_commit = lane_head
 
-    push_proc = _git(repo_root, "push", remote, base_branch)
-    if push_proc.returncode != 0:
-        raise RuntimeError(f"git push {remote} {base_branch} failed: {push_proc.stderr.strip() or push_proc.stdout.strip()}")
-    fetch_post = _git(repo_root, "fetch", remote)
-    if fetch_post.returncode != 0:
-        raise RuntimeError(f"git fetch verification failed: {fetch_post.stderr.strip()}")
-    local_sha = _git(repo_root, "rev-parse", base_branch).stdout.strip()
-    remote_sha = _git(repo_root, "rev-parse", f"{remote}/{base_branch}").stdout.strip()
-    if not local_sha or local_sha != remote_sha:
-        raise RuntimeError(f"Remote verification mismatch: {base_branch} {local_sha} != {remote}/{base_branch} {remote_sha}")
+        push_proc = _git(repo_root, "push", remote, base_branch)
+        if push_proc.returncode != 0:
+            raise RuntimeError(f"git push {remote} {base_branch} failed: {push_proc.stderr.strip() or push_proc.stdout.strip()}")
+        fetch_post = _git(repo_root, "fetch", remote)
+        if fetch_post.returncode != 0:
+            raise RuntimeError(f"git fetch verification failed: {fetch_post.stderr.strip()}")
+        local_sha = _git(repo_root, "rev-parse", base_branch).stdout.strip()
+        remote_sha = _git(repo_root, "rev-parse", f"{remote}/{base_branch}").stdout.strip()
+        if not local_sha or local_sha != remote_sha:
+            raise RuntimeError(f"Remote verification mismatch: {base_branch} {local_sha} != {remote}/{base_branch} {remote_sha}")
 
     result = {
         "status": "delivered",

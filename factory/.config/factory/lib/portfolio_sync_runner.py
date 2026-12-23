@@ -188,11 +188,14 @@ def _execute_tier_a_metrics_pr(
 ) -> dict[str, Any]:
     branch = f"portfolio-sync/{as_of_date}"
     worktree_dir = Path(tempfile.mkdtemp(prefix="portfolio-sync-wt-"))
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
     try:
         fetch = run_cmd(
             ["git", "-C", str(portfolio_dir), "fetch", "origin", "main"],
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=30.0,
             check=False,
         )
         if fetch.returncode != 0:
@@ -202,6 +205,8 @@ def _execute_tier_a_metrics_pr(
             ["git", "-C", str(portfolio_dir), "rev-parse", "origin/main"],
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=15.0,
             check=False,
         )
         base_sha = base_sha_proc.stdout.strip() if base_sha_proc.returncode == 0 else ""
@@ -222,6 +227,8 @@ def _execute_tier_a_metrics_pr(
             ],
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=30.0,
             check=False,
         )
         if add_wt.returncode != 0:
@@ -241,6 +248,7 @@ def _execute_tier_a_metrics_pr(
             cwd=worktree_dir,
             capture_output=True,
             text=True,
+            timeout=120.0,
             check=False,
         )
         if apply_proc.returncode != 0:
@@ -252,6 +260,7 @@ def _execute_tier_a_metrics_pr(
             cwd=worktree_dir,
             capture_output=True,
             text=True,
+            timeout=120.0,
             check=False,
         )
         if val_proc.returncode != 0:
@@ -261,6 +270,8 @@ def _execute_tier_a_metrics_pr(
             ["git", "-C", str(worktree_dir), "status", "--porcelain", "-uall"],
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=15.0,
             check=False,
         )
         if status_proc.returncode != 0:
@@ -295,7 +306,7 @@ def _execute_tier_a_metrics_pr(
             ["git", "-C", str(worktree_dir), "add", "--", *sorted_changed],
             ["git", "-C", str(worktree_dir), "commit", "-m", title],
         ):
-            proc = run_cmd(cmd, capture_output=True, text=True, check=False)
+            proc = run_cmd(cmd, capture_output=True, text=True, env=git_env, timeout=30.0, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(f"{' '.join(cmd)} failed: {proc.stderr.strip()}")
 
@@ -365,6 +376,8 @@ def _execute_tier_a_metrics_pr(
             ["git", "-C", str(portfolio_dir), "worktree", "remove", "--force", str(worktree_dir)],
             capture_output=True,
             text=True,
+            env=git_env,
+            timeout=30.0,
             check=False,
         )
         shutil.rmtree(worktree_dir, ignore_errors=True)
